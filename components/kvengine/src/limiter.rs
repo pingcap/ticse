@@ -7,12 +7,18 @@ use std::{
 };
 
 use prometheus::{IntCounter, IntGauge};
-use tikv_util::time::{Instant, Limiter};
+use tikv_util::{
+    memory::{MemoryLimiter, MemoryLimiterGuard},
+    time::{Instant, Limiter},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    KvEngineConfig, ShardTag,
-    metrics::{ENGINE_LIMITER_THROTTLE_ACTION_COUNTER, ENGINE_LIMITER_THROTTLE_COUNTER},
+    KvEngineConfig, Options, ShardTag,
+    metrics::{
+        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION, ENGINE_LIMITER_THROTTLE_ACTION_COUNTER,
+        ENGINE_LIMITER_THROTTLE_COUNTER,
+    },
 };
 
 /// Default ratio applied to `hard_limit` to define the bursting threshold
@@ -386,16 +392,24 @@ impl RegionLimiter {
 #[derive(Clone)]
 pub(crate) struct DfsLoadLimiter {
     semaphore: Arc<Semaphore>,
+    memory_limiter: MemoryLimiter,
 }
 
 pub(crate) type DfsLoadLimiterPermit = OwnedSemaphorePermit;
 
 impl DfsLoadLimiter {
-    pub(crate) fn new(cfg: &KvEngineConfig) -> DfsLoadLimiter {
+    pub(crate) fn new(cfg: &KvEngineConfig, opts: &Options) -> DfsLoadLimiter {
         let num_cores = tikv_util::sys::SysQuota::cpu_cores_quota();
         let global_concurrency = (num_cores.max(1.0) as usize) * cfg.dfs_load_concurrency_per_core;
         let semaphore = Arc::new(Semaphore::new(global_concurrency));
-        Self { semaphore }
+        let memory_limiter = MemoryLimiter::new(
+            opts.dfs_load_memory_limit,
+            Some(crate::metrics::ENGINE_DFS_LOAD_MEMORY_USAGE.clone()),
+        );
+        Self {
+            semaphore,
+            memory_limiter,
+        }
     }
 
     pub(crate) async fn acquire_permit(&self) -> DfsLoadLimiterPermit {
@@ -406,6 +420,47 @@ impl DfsLoadLimiter {
 
     pub(crate) fn available_permits(&self) -> usize {
         self.semaphore.available_permits()
+    }
+
+    /// Acquires memory for loading one DFS file.
+    ///
+    /// For large file loading we cannot proceed without memory budget; this
+    /// waits until enough budget is available. If one file itself is larger
+    /// than total capacity, it skips memory accounting for that file to avoid
+    /// deadlock.
+    pub(crate) async fn acquire_memory_blocking(&self, file_size: u64) -> MemoryLimiterGuard {
+        let capacity = self.memory_limiter.capacity();
+        if file_size > capacity {
+            warn!(
+                "file size exceeds dfs load memory capacity, skipping memory limit for this file";
+                "file_size" => file_size,
+                "capacity" => capacity,
+                "file_size_mb" => file_size / (1024 * 1024),
+                "capacity_mb" => capacity / (1024 * 1024),
+            );
+            return self
+                .memory_limiter
+                .acquire(0)
+                .expect("acquiring 0 bytes should always succeed");
+        }
+
+        let start = Instant::now();
+        let mut waited = false;
+        loop {
+            match self.memory_limiter.acquire(file_size) {
+                Ok(guard) => {
+                    if waited {
+                        ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION
+                            .observe(start.saturating_elapsed_secs());
+                    }
+                    return guard;
+                }
+                Err(_) => {
+                    waited = true;
+                    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+                }
+            }
+        }
     }
 }
 
@@ -712,5 +767,145 @@ mod tests {
             "Forcibly throttling should equal min_speed_limit: {}",
             result_forced
         );
+    }
+
+    #[tokio::test]
+    async fn test_acquire_memory_blocking() {
+        use crate::Options;
+
+        // Test case 1: file_size within capacity - should acquire memory successfully
+        {
+            let config = KvEngineConfig {
+                dfs_load_concurrency_per_core: 64,
+                dfs_load_memory_ratio: 0.25,
+                ..Default::default()
+            };
+            let mut opts = Options::default();
+            opts.dfs_load_memory_limit = 1024 * 1024; // 1 MB capacity
+
+            let limiter = DfsLoadLimiter::new(&config, &opts);
+
+            // Try to acquire 512 KB (within capacity)
+            let file_size = 512 * 1024;
+            let guard = limiter.acquire_memory_blocking(file_size).await;
+
+            // Should succeed and track the memory
+            assert_eq!(limiter.memory_limiter.used(), file_size);
+
+            // Drop the guard to release memory
+            drop(guard);
+            assert_eq!(limiter.memory_limiter.used(), 0);
+        }
+
+        // Test case 2: file_size exceeds capacity - should skip memory limiting
+        {
+            let config = KvEngineConfig {
+                dfs_load_concurrency_per_core: 64,
+                dfs_load_memory_ratio: 0.25,
+                ..Default::default()
+            };
+            let mut opts = Options::default();
+            opts.dfs_load_memory_limit = 1024 * 1024; // 1 MB capacity
+
+            let limiter = DfsLoadLimiter::new(&config, &opts);
+
+            // Try to acquire 2 MB (exceeds capacity)
+            let file_size = 2 * 1024 * 1024;
+            let guard = limiter.acquire_memory_blocking(file_size).await;
+
+            // Should succeed but not track the memory (returns 0-size guard)
+            // Memory usage should be 0 because we skipped memory limiting
+            assert_eq!(limiter.memory_limiter.used(), 0);
+
+            // Drop the guard - should still be 0
+            drop(guard);
+            assert_eq!(limiter.memory_limiter.used(), 0);
+        }
+
+        // Test case 3: Multiple concurrent acquisitions within capacity
+        {
+            let config = KvEngineConfig {
+                dfs_load_concurrency_per_core: 64,
+                dfs_load_memory_ratio: 0.25,
+                ..Default::default()
+            };
+            let mut opts = Options::default();
+            opts.dfs_load_memory_limit = 1024 * 1024; // 1 MB capacity
+
+            let limiter = DfsLoadLimiter::new(&config, &opts);
+
+            // Acquire 400 KB three times in sequence (total 1.2 MB would exceed)
+            let file_size = 400 * 1024;
+
+            let guard1 = limiter.acquire_memory_blocking(file_size).await;
+            assert_eq!(limiter.memory_limiter.used(), file_size);
+
+            let guard2 = limiter.acquire_memory_blocking(file_size).await;
+            assert_eq!(limiter.memory_limiter.used(), file_size * 2);
+
+            // Release first guard
+            drop(guard1);
+            assert_eq!(limiter.memory_limiter.used(), file_size);
+
+            // Now we can acquire another one
+            let guard3 = limiter.acquire_memory_blocking(file_size).await;
+            assert_eq!(limiter.memory_limiter.used(), file_size * 2);
+
+            drop(guard2);
+            drop(guard3);
+            assert_eq!(limiter.memory_limiter.used(), 0);
+        }
+
+        // Test case 4: Verify wait duration metric is recorded when blocking occurs
+        {
+            let config = KvEngineConfig {
+                dfs_load_concurrency_per_core: 64,
+                dfs_load_memory_ratio: 0.25,
+                ..Default::default()
+            };
+            let mut opts = Options::default();
+            opts.dfs_load_memory_limit = 500 * 1024; // 500 KB capacity
+
+            let limiter = DfsLoadLimiter::new(&config, &opts);
+
+            // Get the initial metric count
+            let initial_count =
+                crate::metrics::ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION.get_sample_count();
+
+            // Acquire 400 KB - should succeed immediately (no wait)
+            let guard1 = limiter.acquire_memory_blocking(400 * 1024).await;
+            assert_eq!(limiter.memory_limiter.used(), 400 * 1024);
+
+            // Spawn a task that will try to acquire 300 KB (total would be 700 KB > 500 KB)
+            // This should block and wait
+            let limiter_clone = limiter.clone();
+            let handle =
+                tokio::spawn(
+                    async move { limiter_clone.acquire_memory_blocking(300 * 1024).await },
+                );
+
+            // Give the task time to start and begin waiting
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+            // Release the first guard to allow the second task to proceed
+            drop(guard1);
+
+            // Wait for the second task to complete
+            let guard2 = handle.await.unwrap();
+            assert_eq!(limiter.memory_limiter.used(), 300 * 1024);
+
+            // Verify the wait duration metric was recorded
+            let final_count =
+                crate::metrics::ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION.get_sample_count();
+            assert!(
+                final_count > initial_count,
+                "Wait duration metric should be recorded when blocking occurs. Initial: {}, Final: {}",
+                initial_count,
+                final_count
+            );
+
+            drop(guard2);
+            assert_eq!(limiter.memory_limiter.used(), 0);
+        }
     }
 }

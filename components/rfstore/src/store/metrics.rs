@@ -18,6 +18,22 @@ make_auto_flush_static_metric! {
     }
 }
 
+make_static_metric! {
+    pub struct StoreBusyOnApplyRegionsGaugeVec: IntGauge {
+        "type" => {
+            busy_apply_peers,
+            completed_apply_peers,
+        },
+    }
+
+    pub struct StoreBusyStateGaugeVec: IntGauge {
+        "type" => {
+            raftstore_busy,
+            applystore_busy,
+        },
+    }
+}
+
 lazy_static! {
     pub static ref STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER: IntCounter = register_int_counter!(
         "rfstore_propose_switch_mem_table_counter",
@@ -36,9 +52,52 @@ lazy_static! {
         &["status"]
     )
     .unwrap();
+
+    pub static ref STORE_RECV_MSGS_COUNT_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_receive_msgs_count",
+        "Bucketed histogram of receive messages count",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+
+    pub static ref STORE_RECV_MSGS_SIZE_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_receive_msgs_size_bytes",
+        "Bucketed histogram of receive messages size",
+        exponential_buckets(512.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+
+    pub static ref STORE_STORE_MSG_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_store_msg_duration_seconds",
+        "Bucketed histogram of store message handling duration",
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+
+    pub static ref STORE_RECV_MSGS_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_receive_msgs_duration_seconds",
+        "Bucketed histogram of receive messages duration",
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+
     pub static ref STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "rfstore_sync_aux_worker_duration_seconds",
         "Bucketed histogram of syncing aux workers",
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+
+    pub static ref STORE_SEND_AUX_TASK_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_send_aux_task_duration_seconds",
+        "Bucketed histogram of send aux task duration",
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+
+    pub static ref STORE_PROC_MSGS_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_process_msgs_duration_seconds",
+        "Bucketed histogram of process messages duration",
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
@@ -58,5 +117,21 @@ lazy_static! {
             "rfstore_raft_entry_fetches_task_duration_seconds",
             "Bucketed histogram of raft entry fetches task duration.",
             exponential_buckets(0.0005, 2.0, 21).unwrap()  // 500us ~ 8.7m
+        ).unwrap();
+
+    pub static ref STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC: StoreBusyOnApplyRegionsGaugeVec =
+        register_static_int_gauge_vec!(
+            StoreBusyOnApplyRegionsGaugeVec,
+            "tikv_raftstore_busy_on_apply_region_total",
+            "Total number of regions busy on apply or complete apply.",
+            &["type"]
+        ).unwrap();
+
+    pub static ref STORE_PROCESS_BUSY_GAUGE_VEC: StoreBusyStateGaugeVec =
+        register_static_int_gauge_vec!(
+            StoreBusyStateGaugeVec,
+            "tikv_raftstore_process_busy",
+            "Is raft process busy or not",
+            &["type"]
         ).unwrap();
 }

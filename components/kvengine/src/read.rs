@@ -20,7 +20,6 @@ use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
-use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use tidb_query_datatype::{
     FieldTypeFlag,
@@ -455,8 +454,6 @@ impl SnapAccessCore {
             skip_blob: true,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
             total_blob_read_size: 0,
             is_blob_value_read: false,
         }
@@ -500,8 +497,6 @@ impl SnapAccessCore {
             skip_blob: false,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
             total_blob_read_size: 0,
             is_blob_value_read: false,
         }
@@ -530,8 +525,6 @@ impl SnapAccessCore {
             skip_blob: true,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
             total_blob_read_size: 0,
             is_blob_value_read: false,
         }
@@ -559,8 +552,6 @@ impl SnapAccessCore {
             skip_blob: false,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
             total_blob_read_size: 0,
             is_blob_value_read: false,
         }
@@ -603,8 +594,6 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_coarse_timer();
-
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -631,8 +620,6 @@ impl SnapAccessCore {
     }
 
     pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_coarse_timer();
-
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -1266,8 +1253,6 @@ impl SnapAccessCore {
             skip_blob: true,
             data,
             range: None,
-            next_time: ENGINE_SEEK_DURATION.next.local(),
-            seek_time: ENGINE_SEEK_DURATION.seek.local(),
             total_blob_read_size: 0,
             is_blob_value_read: false,
         };
@@ -1357,8 +1342,6 @@ impl SnapAccessCore {
 
     #[maybe_async::both]
     pub async fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let _t = ENGINE_GET_DURATION.start_coarse_timer();
-
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -2312,9 +2295,7 @@ pub struct Iterator {
     skip_blob: bool,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
-    next_time: LocalHistogram,
-    seek_time: LocalHistogram,
-
+    
     is_blob_value_read: bool,
     // extra value read size for blob value.
     total_blob_read_size: usize,
@@ -2385,7 +2366,8 @@ impl Iterator {
         next!(self.inner).await;
         self.parse_item().await;
 
-        self.next_time
+        ENGINE_SEEK_DURATION_STATIC
+            .next
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -2459,7 +2441,8 @@ impl Iterator {
         }
         self.parse_item().await;
 
-        self.seek_time
+        ENGINE_SEEK_DURATION_STATIC
+            .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
@@ -2486,7 +2469,8 @@ impl Iterator {
         }
         self.parse_item().await;
 
-        self.seek_time
+        ENGINE_SEEK_DURATION_STATIC
+            .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
