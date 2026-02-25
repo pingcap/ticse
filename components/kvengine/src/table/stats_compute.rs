@@ -26,7 +26,19 @@ use crate::{
     },
 };
 
-const STATS_SAMPLE_DENOMINATOR: u64 = 100;
+/// Target number of sample keys per shard. Matches TiDB's default of
+/// `DefRowsForSampleRate = 110,000` rows for histogram construction.
+const TARGET_SAMPLES_PER_SHARD: u64 = 110_000;
+
+/// Compute the Bernoulli sample denominator from the shard's estimated entry
+/// count. For shards smaller than the target, denominator=1 (sample everything).
+fn sample_denominator_for_shard(estimated_shard_entries: u64) -> u64 {
+    if estimated_shard_entries > TARGET_SAMPLES_PER_SHARD {
+        estimated_shard_entries / TARGET_SAMPLES_PER_SHARD
+    } else {
+        1
+    }
+}
 
 /// Compute a companion stats file from a finished SST buffer.
 ///
@@ -36,19 +48,21 @@ pub fn compute_stats_for_sst(
     sst_data: Bytes,
     sst_id: u64,
     encryption_key: Option<EncryptionKey>,
+    estimated_shard_entries: u64,
 ) -> Vec<u8> {
     let file = InMemFile::new(sst_id, sst_data);
     let sst = SsTable::new(Arc::new(file), BlockCache::None, encryption_key)
         .expect("failed to open in-memory SST for stats computation");
-    compute_stats_for_table(&sst)
+    compute_stats_for_table(&sst, estimated_shard_entries)
 }
 
 /// Compute a companion stats file from an opened SsTable.
 ///
 /// This is the core function: iterates all entries, collects block stats,
 /// FM sketches, counters, and samples.
-pub fn compute_stats_for_table(sst: &SsTable) -> Vec<u8> {
-    let mut stats_builder = StatsFileBuilder::new(STATS_SAMPLE_DENOMINATOR);
+pub fn compute_stats_for_table(sst: &SsTable, estimated_shard_entries: u64) -> Vec<u8> {
+    let denominator = sample_denominator_for_shard(estimated_shard_entries);
+    let mut stats_builder = StatsFileBuilder::new(denominator);
     let mut it = sst.new_iterator(false, false);
     let mut prev_b_pos: i32 = 0;
 
@@ -82,8 +96,9 @@ pub fn compute_stats_for_table(sst: &SsTable) -> Vec<u8> {
 /// Same pattern as `compute_stats_for_table()` but without block position
 /// tracking (memtables have no blocks). All entries are treated as a single
 /// logical block.
-pub fn compute_stats_for_memtable(skl: &SkipListExt) -> Vec<u8> {
-    let mut stats_builder = StatsFileBuilder::new(STATS_SAMPLE_DENOMINATOR);
+pub fn compute_stats_for_memtable(skl: &SkipListExt, estimated_shard_entries: u64) -> Vec<u8> {
+    let denominator = sample_denominator_for_shard(estimated_shard_entries);
+    let mut stats_builder = StatsFileBuilder::new(denominator);
     let mut it = skl.new_iterator(false);
     it.rewind();
     while it.valid() {
@@ -114,6 +129,7 @@ pub fn compute_stats_for_l0(
     l0_data: Bytes,
     l0_id: u64,
     encryption_key: Option<EncryptionKey>,
+    estimated_shard_entries: u64,
 ) -> Vec<u8> {
     let data_len = l0_data.len();
     // CF offsets are stored just before the L0 footer: NUM_CFS × u32.
@@ -130,12 +146,13 @@ pub fn compute_stats_for_l0(
     };
     if start == end {
         // WRITE_CF is empty — return empty stats.
-        return StatsFileBuilder::new(STATS_SAMPLE_DENOMINATOR).finish();
+        let denominator = sample_denominator_for_shard(estimated_shard_entries);
+        return StatsFileBuilder::new(denominator).finish();
     }
     let file = InMemFile::new(l0_id, l0_data);
     let sst = SsTable::new_l0_cf(Arc::new(file), start, end, BlockCache::None, encryption_key)
         .expect("failed to open L0 CF for stats computation");
-    compute_stats_for_table(&sst)
+    compute_stats_for_table(&sst, estimated_shard_entries)
 }
 
 #[cfg(test)]
@@ -150,7 +167,7 @@ mod tests {
     fn test_compute_stats_for_sst() {
         let kvs = generate_key_values("key", 100);
         let sst = build_test_table_with_kvs(&kvs);
-        let stats_data = compute_stats_for_table(&sst);
+        let stats_data = compute_stats_for_table(&sst, 100);
         let stats_file = StatsFile::open(&stats_data).unwrap();
         // Should have at least one block of stats.
         assert!(stats_file.block_count() > 0);
@@ -175,7 +192,7 @@ mod tests {
         builder.finish(0, &mut buf);
         let sst_bytes = Bytes::from(buf);
 
-        let stats_data = compute_stats_for_sst(sst_bytes, sst_fid, None);
+        let stats_data = compute_stats_for_sst(sst_bytes, sst_fid, None, 50);
         let stats_file = StatsFile::open(&stats_data).unwrap();
         assert!(stats_file.block_count() > 0);
     }

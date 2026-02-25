@@ -377,7 +377,9 @@ impl SnapAccess {
         let mem_tbl_count = self.data.mem_tbls.len();
         for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
             let skl = mem_tbl.get_cf(WRITE_CF);
-            let stats_data = stats_compute::compute_stats_for_memtable(skl);
+            // estimated_shard_entries=0 → denominator=1 (sample everything).
+            // Memtables are small; subsampling happens at ANALYZE time.
+            let stats_data = stats_compute::compute_stats_for_memtable(skl, 0);
             if let Ok(sf) = StatsFile::open(&stats_data) {
                 Self::merge_one_stats_file(&mut merged, &sf);
             }
@@ -397,7 +399,8 @@ impl SnapAccess {
                 if let Some(sf) = sst.stats_file() {
                     Self::merge_one_stats_file(&mut merged, sf);
                 } else {
-                    let stats_data = stats_compute::compute_stats_for_table(sst);
+                    // On-demand backfill: estimated_shard_entries=0 → sample everything.
+                    let stats_data = stats_compute::compute_stats_for_table(sst, 0);
                     if let Ok(sf) = StatsFile::open(&stats_data) {
                         Self::merge_one_stats_file(&mut merged, &sf);
                     }
@@ -420,7 +423,8 @@ impl SnapAccess {
                 if let Some(sf) = sst.stats_file() {
                     Self::merge_one_stats_file(&mut merged, sf);
                 } else {
-                    let stats_data = stats_compute::compute_stats_for_table(sst);
+                    // On-demand backfill: estimated_shard_entries=0 → sample everything.
+                    let stats_data = stats_compute::compute_stats_for_table(sst, 0);
                     if let Ok(sf) = StatsFile::open(&stats_data) {
                         Self::merge_one_stats_file(&mut merged, &sf);
                     }

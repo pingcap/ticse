@@ -42,6 +42,7 @@ pub(crate) struct FlushTask {
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
     pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) estimated_shard_entries: u64,
 }
 
 impl FlushTask {
@@ -57,6 +58,7 @@ impl FlushTask {
             normal,
             initial,
             encryption_key,
+            estimated_shard_entries: shard.get_estimated_entries(),
         }
     }
 
@@ -467,6 +469,7 @@ impl Engine {
                         data.clone(),
                         l0_create.get_id(),
                         task.encryption_key.clone(),
+                        task.estimated_shard_entries,
                     );
                     l0s.push((l0_create, data, Some(stats_data)));
                     let next_fid = match fids.pop() {
@@ -485,6 +488,7 @@ impl Engine {
                     data.clone(),
                     l0_create.get_id(),
                     task.encryption_key.clone(),
+                    task.estimated_shard_entries,
                 );
                 l0s.push((l0_create, data, Some(stats_data)));
             }
@@ -531,6 +535,7 @@ impl Engine {
                 data.clone(),
                 l0_create.get_id(),
                 task.encryption_key.clone(),
+                task.estimated_shard_entries,
             );
             l0s.push((l0_create, data, Some(stats_data)));
         }

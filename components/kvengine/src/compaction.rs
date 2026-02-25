@@ -400,6 +400,10 @@ pub struct CompactionRequest {
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
+
+    /// Estimated total entries in the shard, used for adaptive sample rate.
+    #[serde(default)]
+    pub estimated_shard_entries: u64,
 }
 
 impl CompactionRequest {
@@ -1077,14 +1081,16 @@ impl Engine {
             .unwrap_or_default()
             .to_vec();
         let inner_key_off = shard.get_data().inner_key_off;
-        self.new_compact_request(
+        let mut req = self.new_compact_request(
             shard.engine_id,
             shard.id,
             shard.ver,
             shard.range.clone(),
             inner_key_off,
             exported_encryption_key,
-        )
+        );
+        req.estimated_shard_entries = shard.get_estimated_entries();
+        req
     }
 
     pub(crate) fn new_compact_request_with_meta(&self, meta: &ShardMeta) -> CompactionRequest {
@@ -1125,6 +1131,7 @@ impl Engine {
             safe_ts: self.get_keyspace_gc_safepoint_v2(range.keyspace_id),
             exported_encryption_key,
             input_size: 0,
+            estimated_shard_entries: 0,
         }
     }
 
@@ -4930,6 +4937,7 @@ fn persist_sst(
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
     encryption_key: Option<EncryptionKey>,
+    estimated_shard_entries: u64,
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
     let res = builder.finish(0, &mut buf);
@@ -4949,6 +4957,7 @@ fn persist_sst(
             sst_bytes.clone(),
             id,
             encryption_key,
+            estimated_shard_entries,
         ))
     } else {
         None
@@ -5125,6 +5134,7 @@ async fn compact_for_cf(
                         fs.clone(),
                         opts,
                         ctx.encryption_key.clone(),
+                        ctx.req.estimated_shard_entries,
                     );
                     cur_sst_id = id_allocator.alloc_id().await;
                     sst_builder.reset(cur_sst_id);
@@ -5282,6 +5292,7 @@ async fn compact_for_cf(
             fs.clone(),
             opts,
             ctx.encryption_key.clone(),
+            ctx.req.estimated_shard_entries,
         );
     }
     if let Some((_, bt_builder)) = &mut blob_table_builder {
