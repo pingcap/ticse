@@ -441,7 +441,7 @@ fn test_columnar_major_compaction() {
     let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
     for tbl in [l1_tbl_0, l1_tbl_1, l2_tbl_0, l2_tbl_1] {
         let iter = tbl.new_iterator(false, false);
-        let reader = ColumnarRowTableReader::new(schema.clone(), iter, None, false, None);
+        let reader = ColumnarRowTableReader::new(schema.clone(), iter, None, false, None).unwrap();
         columnar_readers.push(Box::new(reader));
     }
     let merged_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
@@ -640,7 +640,8 @@ fn test_columnar_major_compaction_multiple_tables() {
                 continue;
             }
             let iter = tbl.new_iterator(false, false);
-            let reader = ColumnarRowTableReader::new(schema.clone(), iter, None, false, None);
+            let reader =
+                ColumnarRowTableReader::new(schema.clone(), iter, None, false, None).unwrap();
             columnar_readers.push(Box::new(reader));
         }
         let merged_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
