@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use core::panic;
 use std::{
     collections::{HashMap, HashSet, btree_map::BTreeMap},
     ops::{
@@ -8,7 +9,10 @@ use std::{
     },
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{
+            AtomicU64,
+            Ordering::{self, SeqCst},
+        },
     },
     thread::JoinHandle,
     time::Duration,
@@ -41,7 +45,7 @@ use resource_control::ResourceController;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
-    RingQueue, box_err,
+    GLOBAL_SERVER_READINESS, RingQueue, box_err,
     codec::bytes::encode_bytes,
     config::VersionTrack,
     debug, error, info,
@@ -57,11 +61,19 @@ use time::Timespec;
 use super::{Config, *};
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
-    store::{peer_worker::ApplyWorker, worker::ReadRunner},
+    store::{metrics::*, peer_worker::ApplyWorker, worker::ReadRunner},
 };
 
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
+// When the store is started, it will take some time for applying pending
+// snapshots and delayed raft logs. Before the store is ready, it will report
+// `is_busy` to PD, so PD will not schedule operators to the store.
+const STORE_CHECK_PENDING_APPLY_DURATION: Duration = Duration::from_secs(5 * 60);
+// The minimal percent of region finishing applying pending logs.
+// Only when the count of regions which finish applying logs exceed
+// the threshold, can the raftstore supply service.
+const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
@@ -175,6 +187,10 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
+                busy_apply_peers: HashSet::default(),
+                completed_apply_peers_count: Some(0),
+            })),
         };
         let mut region_peers = {
             let mut store_meta_guard = store_meta.lock().unwrap();
@@ -674,6 +690,71 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
+}
+
+pub(crate) struct BusyApplyStatus {
+    /// Record peers are busy with applying logs
+    /// (applied_index <= last_idx - leader_transfer_max_log_lag).
+    /// `busy_apply_peers` and `completed_apply_peers_count` are used
+    /// to record the accurate count of busy apply peers and peers complete
+    /// applying logs
+    pub(crate) busy_apply_peers: HashSet<u64>,
+    /// Record the number of peers done for applying logs.
+    /// Without `completed_apply_peers_count`, it's hard to know whether all
+    /// peers are ready for applying logs.
+    /// If None, it means the store is start from empty, no need to check and
+    /// update it anymore.
+    pub(crate) completed_apply_peers_count: Option<u64>,
+}
+
+impl BusyApplyStatus {
+    #[inline]
+    pub(crate) fn insert_busy_peer(&mut self, peer_id: u64) {
+        self.busy_apply_peers.insert(peer_id);
+    }
+
+    #[inline]
+    pub(crate) fn remove_busy_peer(&mut self, peer_id: u64) {
+        self.busy_apply_peers.remove(&peer_id);
+    }
+
+    #[inline]
+    pub(crate) fn mark_peer_apply_completed(&mut self, peer_id: u64) {
+        self.remove_busy_peer(peer_id);
+        if let Some(count) = self.completed_apply_peers_count.as_mut() {
+            *count += 1;
+        }
+    }
+
+    /// Updates busy-apply counters when a peer is being destroyed.
+    ///
+    /// `is_apply_tracking_enabled` indicates whether the peer is still in
+    /// startup busy-on-apply tracking (`busy_on_apply.is_some()`).
+    #[inline]
+    pub(crate) fn on_peer_destroyed(&mut self, peer_id: u64, is_apply_tracking_enabled: bool) {
+        if is_apply_tracking_enabled {
+            self.mark_peer_apply_completed(peer_id);
+        } else {
+            self.remove_busy_peer(peer_id);
+        }
+    }
+
+    /// Rearms apply tracking for a peer that had already been counted as
+    /// completed.
+    ///
+    /// Returns true if store-level startup check is still enabled.
+    #[inline]
+    pub(crate) fn rearm_peer_apply_tracking(&mut self, peer_id: u64) -> bool {
+        self.remove_busy_peer(peer_id);
+        match self.completed_apply_peers_count.as_mut() {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 pub(crate) struct RaftContext {
@@ -946,6 +1027,10 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::Stop => {
                 self.store.stopped = true;
             }
+            #[cfg(any(test, feature = "testexport"))]
+            StoreMsg::PdStoreHeartbeatTick => {
+                self.on_pd_heartbeat_tick();
+            }
         }
         apply_region
     }
@@ -986,16 +1071,118 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn store_heartbeat_pd(&mut self) {
-        let mut stats = pdpb::StoreStats::default();
+    fn check_store_is_busy_on_apply(
+        &self,
+        start_ts_sec: u32,
+        region_count: u64,
+        busy_apply_peers_count: u64,
+        completed_apply_peers_count: Option<u64>,
+    ) -> bool {
+        STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC
+            .busy_apply_peers
+            .set(busy_apply_peers_count as i64);
+        STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC
+            .completed_apply_peers
+            .set(completed_apply_peers_count.unwrap_or_default() as i64);
+        // No need to check busy status if there are no regions.
+        if completed_apply_peers_count.is_none() || region_count == 0 {
+            return false;
+        }
 
+        let completed_apply_peers_count = completed_apply_peers_count.unwrap();
+        let during_starting_stage = {
+            (time::get_time().sec as u32).saturating_sub(start_ts_sec)
+                <= STORE_CHECK_PENDING_APPLY_DURATION.as_secs() as u32
+        };
+        // If the store is busy in handling applying logs when starting, it should not
+        // be treated as a normal store for balance. Only when the store is
+        // almost idle (no more pending regions on applying logs), it can be
+        // regarded as the candidate for balancing leaders.
+        if during_starting_stage {
+            let completed_target_count = (|| {
+                fail_point!("on_mock_store_completed_target_count", |_| 0);
+                std::cmp::max(
+                    1,
+                    STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT * region_count / 100,
+                )
+            })();
+            // If the number of regions on completing applying logs does not occupy the
+            // majority of regions, the store is regarded as busy.
+            if completed_apply_peers_count < completed_target_count {
+                debug!("check store is busy on apply";
+                    "region_count" => region_count,
+                    "completed_apply_peers_count" => completed_apply_peers_count,
+                    "completed_target_count" => completed_target_count);
+                true
+            } else {
+                let pending_target_count = std::cmp::min(
+                    self.ctx.cfg.min_pending_apply_region_count,
+                    region_count.saturating_sub(completed_target_count),
+                );
+                debug!("check store is busy on apply, has pending peers";
+                    "region_count" => region_count,
+                    "completed_apply_peers_count" => completed_apply_peers_count,
+                    "completed_target_count" => completed_target_count,
+                    "pending_target_count" => pending_target_count,
+                    "busy_apply_peers_count" => busy_apply_peers_count,
+                );
+                pending_target_count > 0 && busy_apply_peers_count >= pending_target_count
+            }
+        } else {
+            // Already started for a fairly long time.
+            false
+        }
+    }
+
+    fn store_heartbeat_pd(&mut self) {
+        let start_time = self.store.start_time.unwrap().sec as u32;
+
+        let mut stats = pdpb::StoreStats::default();
+        stats.set_start_time(start_time);
         stats.set_store_id(self.store.id);
         stats.set_region_count(self.ctx.store_meta.lock().unwrap().region_map.len() as u32);
 
-        stats.set_start_time(self.store.start_time.unwrap().sec as u32);
-
         stats.set_bytes_written(self.ctx.global.engine_total_bytes_written.swap(0, SeqCst));
         stats.set_keys_written(self.ctx.global.engine_total_keys_written.swap(0, SeqCst));
+
+        // TODO: set is_busy in stats.
+        let completed_apply_peers_count: Option<u64>;
+        let busy_apply_peers_count: u64;
+        {
+            let meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            completed_apply_peers_count = meta.completed_apply_peers_count;
+            busy_apply_peers_count = meta.busy_apply_peers.len() as u64;
+        }
+
+        let busy_on_apply = self.check_store_is_busy_on_apply(
+            start_time,
+            stats.get_region_count() as u64,
+            busy_apply_peers_count,
+            completed_apply_peers_count,
+        );
+
+        if !busy_on_apply {
+            // If the store already passes the check, it should clear the
+            // `completed_apply_peers_count` to skip the check next time.
+            if completed_apply_peers_count.is_some() {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.completed_apply_peers_count = None;
+                meta.busy_apply_peers.clear();
+            }
+
+            if GLOBAL_SERVER_READINESS
+                .raft_peers_caught_up
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                // Log when the server readiness condition changes.
+                info!("ServerReadiness: Raft pending peers have caught up applying logs");
+            }
+        }
+        stats.set_is_busy(busy_on_apply);
+        STORE_PROCESS_BUSY_GAUGE_VEC
+            .applystore_busy
+            .set(busy_on_apply as i64);
 
         let store_info = StoreInfo {
             kv_engine: self.ctx.global.engines.kv.clone(),
@@ -1820,6 +2007,12 @@ impl<'a> StoreMsgHandler<'a> {
             RegionChangeEvent::Destroy,
             peer_fsm.peer.get_role(),
         );
+        // Clear the busy apply status for this peer.
+        {
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            let peer_id = peer_fsm.peer_id();
+            meta.on_peer_destroyed(peer_id, peer_fsm.peer.busy_on_apply.is_some());
+        }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
         let task = PdTask::DestroyPeer {
             region_id,
@@ -2247,5 +2440,54 @@ mod tests {
                 expect.1,
             );
         }
+    }
+
+    #[test]
+    fn test_busy_apply_status_rearm_and_complete() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: Some(2),
+        };
+
+        status.mark_peer_apply_completed(1);
+        assert_eq!(status.completed_apply_peers_count, Some(3));
+        assert!(status.busy_apply_peers.is_empty());
+
+        assert!(status.rearm_peer_apply_tracking(1));
+        assert_eq!(status.completed_apply_peers_count, Some(2));
+        assert!(status.busy_apply_peers.is_empty());
+
+        status.mark_peer_apply_completed(1);
+        assert_eq!(status.completed_apply_peers_count, Some(3));
+    }
+
+    #[test]
+    fn test_busy_apply_status_destroyed_peer_counting() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: Some(0),
+        };
+
+        // Peer is still tracked, destroy should count it as completed exactly once.
+        status.on_peer_destroyed(1, true);
+        assert_eq!(status.completed_apply_peers_count, Some(1));
+        assert!(status.busy_apply_peers.is_empty());
+
+        // A repeated cleanup with tracking disabled must not double count.
+        status.on_peer_destroyed(1, false);
+        assert_eq!(status.completed_apply_peers_count, Some(1));
+        assert!(status.busy_apply_peers.is_empty());
+    }
+
+    #[test]
+    fn test_busy_apply_status_rearm_when_check_disabled() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: None,
+        };
+
+        assert!(!status.rearm_peer_apply_tracking(1));
+        assert!(status.busy_apply_peers.is_empty());
+        assert_eq!(status.completed_apply_peers_count, None);
     }
 }
