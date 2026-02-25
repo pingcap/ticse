@@ -1397,6 +1397,7 @@ impl TikvServer {
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
+        kv_opts.recovery_concurrency = conf.kvengine.recovery_concurrency;
         kv_opts.for_restore = for_restore;
 
         kv_opts.flow_control.enable = conf.storage.flow_control.enable;

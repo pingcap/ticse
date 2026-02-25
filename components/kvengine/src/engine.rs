@@ -2,12 +2,11 @@
 
 use std::{
     collections::HashMap,
-    env, fmt,
+    fmt,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
     ops::Deref,
     path::{Path, PathBuf},
-    str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
@@ -20,7 +19,7 @@ use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::BufMut;
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use collections::HashSet;
-use crossbeam::channel::RecvTimeoutError;
+use crossbeam::channel::{self as cbchannel, RecvTimeoutError};
 use dashmap::{mapref::entry::Entry, DashMap};
 use fail::fail_point;
 use file_system::IoRateLimiter;
@@ -28,8 +27,8 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, HandyRwLock,
+    box_err, mpsc, rolling_retriever::RollingRetriever, sys::thread::StdThreadBuildWrapper,
+    HandyRwLock,
 };
 use txn_chunk_manager::with_pool_size;
 use txn_types::ClusterGcStates;
@@ -276,41 +275,112 @@ impl Engine {
                 }
             }
         }
-        let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
-            .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
-        info!("recovery concurrency {}", concurrency);
-        let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
-        for _ in 0..concurrency {
-            token_tx.send(true).unwrap();
+        let concurrency = if self.opts.recovery_concurrency > 0 {
+            self.opts.recovery_concurrency
+        } else {
+            std::cmp::min(num_cpus::get() * 8, 64)
+        };
+        let load_concurrency = concurrency;
+        let recover_concurrency = concurrency;
+        let recover_queue_size = std::cmp::max(load_concurrency.saturating_mul(2), 1);
+        info!(
+            "recovery concurrency {}", concurrency;
+            "load_concurrency" => load_concurrency,
+            "recover_concurrency" => recover_concurrency,
+            "recover_queue_size" => recover_queue_size,
+        );
+
+        let (load_task_tx, load_task_rx) =
+            cbchannel::unbounded::<(ShardMeta, Option<Arc<Shard>>)>();
+        let (recover_task_tx, recover_task_rx) =
+            cbchannel::bounded::<(ShardMeta, Arc<Shard>)>(recover_queue_size);
+        let (err_tx, err_rx) = cbchannel::unbounded::<Error>();
+
+        let mut load_workers = Vec::with_capacity(load_concurrency);
+        for i in 0..load_concurrency {
+            let engine = self.clone();
+            let load_task_rx = load_task_rx.clone();
+            let recover_task_tx = recover_task_tx.clone();
+            let err_tx = err_tx.clone();
+            let load_table_filter = load_table_filter.clone();
+            let worker = thread::Builder::new()
+                .name(format!("recovery-load-{i}"))
+                .spawn_wrapper(move || {
+                    while let Ok((meta, parent_shard)) = load_task_rx.recv() {
+                        tikv_util::set_current_region(meta.id);
+                        let res: Result<()> = (|| {
+                            let shard =
+                                engine.load_and_ingest_shard(&meta, load_table_filter.clone())?;
+                            if let Some(parent) = parent_shard {
+                                shard.add_parent_data(parent);
+                            }
+                            recover_task_tx.send((meta, shard)).map_err(|e| {
+                                Error::ErrOpen(format!("failed to send recover task: {e}"))
+                            })?;
+                            Ok(())
+                        })();
+                        if let Err(err) = res {
+                            let _ = err_tx.send(err);
+                            break;
+                        }
+                    }
+                })
+                .unwrap();
+            load_workers.push(worker);
         }
+
+        let mut recover_workers = Vec::with_capacity(recover_concurrency);
+        for i in 0..recover_concurrency {
+            let engine = self.clone();
+            let recoverer = recoverer.clone();
+            let recover_task_rx = recover_task_rx.clone();
+            let err_tx = err_tx.clone();
+            let worker = thread::Builder::new()
+                .name(format!("recovery-recover-{i}"))
+                .spawn_wrapper(move || {
+                    while let Ok((meta, shard)) = recover_task_rx.recv() {
+                        tikv_util::set_current_region(meta.id);
+                        if let Err(err) = recoverer.recover(&engine, &shard, &meta) {
+                            let _ = err_tx.send(err);
+                            break;
+                        }
+                    }
+                })
+                .unwrap();
+            recover_workers.push(worker);
+        }
+        drop(load_task_rx);
+        drop(recover_task_rx);
+
         for meta in metas.values() {
             tikv_util::set_current_region(meta.id);
             let meta = meta.clone();
-            let engine = self.clone();
-            let recoverer = recoverer.clone();
-            let token_tx = token_tx.clone();
-            token_rx.recv().unwrap();
             let parent_shard = meta.parent.as_ref().map(|parent_meta| {
                 parents
                     .get(&IdVer::new(parent_meta.id, parent_meta.ver))
                     .cloned()
                     .unwrap()
             });
-            let load_table_filter = load_table_filter.clone();
-            spawn_anonymous_thread_with!(move || {
-                tikv_util::set_current_region(meta.id);
-                let shard = engine
-                    .load_and_ingest_shard(&meta, load_table_filter)
-                    .unwrap();
-                if let Some(parent) = parent_shard {
-                    shard.add_parent_data(parent)
-                }
-                recoverer.recover(&engine, &shard, &meta).unwrap();
-                token_tx.send(true).unwrap();
-            });
+            load_task_tx
+                .send((meta, parent_shard))
+                .map_err(|e| Error::ErrOpen(format!("failed to send load task: {e}")))?;
         }
-        for _ in 0..concurrency {
-            token_rx.recv().unwrap();
+        drop(load_task_tx);
+
+        for worker in load_workers {
+            worker
+                .join()
+                .map_err(|e| Error::ErrOpen(format!("recovery load worker panicked: {:?}", e)))?;
+        }
+        drop(recover_task_tx);
+        for worker in recover_workers {
+            worker.join().map_err(|e| {
+                Error::ErrOpen(format!("recovery recover worker panicked: {:?}", e))
+            })?;
+        }
+
+        if let Ok(err) = err_rx.try_recv() {
+            return Err(err);
         }
         Ok(())
     }

@@ -55,6 +55,8 @@ pub struct Options {
 
     pub remote_compactor_addr: String,
 
+    /// Concurrency of loading shards during recovery.
+    /// `0` means auto-tune by CPU count.
     pub recovery_concurrency: usize,
 
     pub preparation_concurrency: usize,
@@ -124,7 +126,7 @@ impl Default for Options {
             columnar_build_options: Default::default(),
             vector_index_build_options: Default::default(),
             remote_compactor_addr: Default::default(),
-            recovery_concurrency: Default::default(),
+            recovery_concurrency: 0,
             preparation_concurrency: Default::default(),
             max_mem_table_size: 96 << 20,
             allow_fallback_local: true,

@@ -124,6 +124,11 @@ pub struct Config {
     /// The maximum size of a fetch request for recovery.
     pub recover_fetch_max_size: ReadableSize,
 
+    /// Concurrency of loading shards during recovery.
+    ///
+    /// If set to `0`, it is auto-tuned to `min(num_cpus * 8, 64)`.
+    pub recovery_concurrency: usize,
+
     /// Open-file cache TTL (seconds).
     /// Controls how long an idle opened file (FD) is kept in the
     /// kvengine file cache to avoid reopen overhead; once a file is idle
@@ -177,6 +182,7 @@ impl Default for Config {
             flush_on_shutdown_timeout: None,
             recover_skip_replay_threshold: None,
             recover_fetch_max_size: ReadableSize::mb(32),
+            recovery_concurrency: 0,
             ia: IaConfig {
                 mem_cap: AbsoluteOrPercentSize::Percent(15.0),
                 disk_cap: AbsoluteOrPercentSize::Percent(70.0),

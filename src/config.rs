@@ -6057,6 +6057,7 @@ mod tests {
     fn test_kv_engine() {
         let content = r#"
             [kvengine]
+            recovery-concurrency = 8
             per-keyspace-configs = [
                 {keyspace = 1, split-size-factor = 1.5},
                 {keyspace = 2, enable-blob = true},
@@ -6064,6 +6065,7 @@ mod tests {
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
+        assert_eq!(cfg.kvengine.recovery_concurrency, 8);
         let per_keyspace_configs = cfg.kvengine.get_per_keyspace_configs();
         assert_eq!(per_keyspace_configs.len(), 2);
         assert_eq!(per_keyspace_configs[&1].keyspace, 1);
