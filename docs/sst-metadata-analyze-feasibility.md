@@ -67,7 +67,7 @@ The CBO uses five key inputs. Here's how SST metadata ANALYZE performs on each:
 - **CBO impact**: Moderate — selectivity = 1/NDV, so 10% NDV error → ~10%
   selectivity error. Usually acceptable.
 
-### How TiDB Uses the Samples (TopN, Histograms, CM Sketch)
+### How TiDB Uses the Samples (TopN, Histograms)
 
 TiDB's `BuildHistAndTopN()` (`pkg/statistics/builder.go`) receives the
 `RowSampleCollector` proto from TiKV and builds **all column-level statistics**
@@ -86,12 +86,13 @@ the scaling context.
    buckets. Bucket boundaries, counts, and repeats are all scaled by
    `sampleFactor`.
 
-3. **CM sketch** — **Not built in the SST metadata path.** The
-   `RowSampleCollector` proto has no `CMSketch` field (unlike the older
-   `SampleCollector` which does). In the traditional V2 path, TiKV builds the
-   CM sketch from the full scan and sends it back. In the SST metadata path,
-   TiDB receives `nil` for CM sketch and falls back to TopN + histogram for
-   point query estimation.
+**Note on CM sketch:** CM sketch is a V1 ANALYZE feature only. The V2 path
+(`BuildHistAndTopN`, used by both `TypeFullSampling` and `TypeSstMetadata`)
+does not build or use CM sketch at all — `BuildHistAndTopN` has zero CM sketch
+references. The `RowSampleCollector` proto has no `CMSketch` field. The V2
+ANALYZE path in `analyze_col_v2.go` explicitly sets `CMSketchDepth=0` and
+`CMSketchWidth=0`. TiDB uses TopN + histogram for all selectivity estimation
+in V2.
 
 **What comes from FM sketches (not samples):**
 
@@ -119,13 +120,6 @@ but also no chance to capture different rare values.
 **Stale values.** Samples collected at flush time carry the row's value at that
 point. After updates, older SST samples contain pre-update values that pollute
 histograms. After deletes, samples reference rows that no longer exist.
-
-**CM sketch absence.** The `RowSampleCollector` proto has no `CMSketch` field.
-The CBO uses CM sketch for point query selectivity estimation (e.g.,
-`WHERE status = 'active'`). Without it, TiDB falls back to TopN lookup (exact
-if the value is in TopN) or histogram-based estimation (less precise for
-non-bucket-boundary values). For point-lookup heavy OLTP this is a significant
-gap.
 
 #### Planned improvement: key-only samples with point-read resolution (B12)
 
