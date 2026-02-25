@@ -168,7 +168,17 @@ fn evaluate_auto_dump_and_prepare(
 ) -> Option<(u64, u64, f64)> {
     let usage = refresh_global_memory_usage(component);
     let memory_limit = SysQuota::memory_limit_in_bytes();
+    evaluate_auto_dump_with_snapshot(component, auto_dump_cfg, state, now, usage, memory_limit)
+}
 
+fn evaluate_auto_dump_with_snapshot(
+    component: &'static str,
+    auto_dump_cfg: &MemoryProfileAutoDumpConfig,
+    state: &mut AutoDumpObserverState,
+    now: Instant,
+    usage: u64,
+    memory_limit: u64,
+) -> Option<(u64, u64, f64)> {
     if !auto_dump_cfg.enabled {
         MEMORY_PROFILE_AUTO_DUMP_ACTION_COUNTER_VEC
             .with_label_values(&[component, "skip_disabled"])
