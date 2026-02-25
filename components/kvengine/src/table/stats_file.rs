@@ -32,6 +32,10 @@ pub const SECTION_INDEX_SIZE: usize = 40; // 5 sections × 8 bytes each
 pub const FOOTER_SIZE: usize = 12;
 pub const FM_SKETCH_DEFAULT_MAX_SIZE: usize = 1024;
 
+/// Sentinel column ID for the PK integer handle in FM sketches and column
+/// stats.  Real TiDB column IDs start at 1, so 0 is unused.
+pub const HANDLE_COL_ID_SENTINEL: i64 = 0;
+
 // ---------------------------------------------------------------------------
 // Footer
 // ---------------------------------------------------------------------------
@@ -409,6 +413,12 @@ fn is_record_key(key: &[u8]) -> bool {
     sep == RECORD_PREFIX_SEP
 }
 
+/// Extract the table_id (big-endian i64) from a table-encoded key.
+/// The caller must ensure `key.len() >= PREFIX_LEN`.
+fn extract_table_id(key: &[u8]) -> i64 {
+    NumberCodec::decode_i64(&key[TABLE_PREFIX_LEN..TABLE_PREFIX_LEN + ID_LEN])
+}
+
 /// Decode variable-length v2 bytes as u64 for min/max comparison at
 /// collection time (where the column type is unknown).
 ///
@@ -697,8 +707,17 @@ impl FmSketchCollector {
         if !is_record_key(key) {
             return;
         }
-        let columns = extract_columns(value_bytes);
         let max_size = self.max_size;
+        // Hash integer handle from record key for PK NDV estimation.
+        if key.len() >= PREFIX_LEN + 8 {
+            let handle_bytes = &key[PREFIX_LEN..PREFIX_LEN + 8];
+            self.sketches
+                .entry(HANDLE_COL_ID_SENTINEL)
+                .or_insert_with(|| FmSketch::new(max_size))
+                .insert(handle_bytes);
+        }
+        // Hash columns from v2 row value.
+        let columns = extract_columns(value_bytes);
         for (col_id, col_bytes) in columns {
             self.sketches
                 .entry(col_id)
@@ -753,17 +772,30 @@ impl FmSketchCollector {
 // Column Stats Collector
 // ---------------------------------------------------------------------------
 
-/// Per-column null count and total value size.
+/// Per-column null count, non-null count, and total value size.
 #[derive(Clone, Debug, Default)]
 pub struct ColumnStats {
     pub null_count: u64,
+    pub non_null_count: u64,
     pub total_size: u64,
 }
 
-/// Tracks per-column null counts and total value sizes across record rows.
+/// Tracks per-column null counts, non-null counts, and total value sizes
+/// across record rows, keyed by `(table_id, col_id)`.
+///
+/// TiDB's v2 row encoder omits columns entirely when `value == NULL` and the
+/// column's default is also NULL. These "implicit NULLs" cannot be detected
+/// from the row bytes alone, so the handler computes:
+///   `null_count = table_row_count - non_null_count`
 pub struct ColumnStatsCollector {
-    stats: HashMap<i64, ColumnStats>,
+    stats: HashMap<(i64, i64), ColumnStats>,
 }
+
+/// Column stats section format version marker. When the first byte of the
+/// section is 0xFF, a versioned format follows.
+const COLUMN_STATS_VERSION_MARKER: u8 = 0xFF;
+/// Current version of the column stats section format.
+const COLUMN_STATS_FORMAT_V1: u8 = 0x01;
 
 impl ColumnStatsCollector {
     pub fn new() -> Self {
@@ -776,6 +808,19 @@ impl ColumnStatsCollector {
         if !is_record_key(key) {
             return;
         }
+        let table_id = extract_table_id(key);
+
+        // Track PK handle stats: every record key has a non-null integer handle.
+        if key.len() >= PREFIX_LEN + 8 {
+            let entry = self
+                .stats
+                .entry((table_id, HANDLE_COL_ID_SENTINEL))
+                .or_default();
+            entry.non_null_count += 1;
+            entry.total_size += 8;
+        }
+
+        // Track column stats from v2 row value.
         if value_bytes.is_empty() || value_bytes[0] != CODEC_VERSION {
             return;
         }
@@ -787,11 +832,13 @@ impl ColumnStatsCollector {
         for col_id in 1..=max_col as i64 {
             match row.get(col_id) {
                 Ok(Some(bytes)) => {
-                    self.stats.entry(col_id).or_default().total_size += bytes.len() as u64;
+                    let entry = self.stats.entry((table_id, col_id)).or_default();
+                    entry.non_null_count += 1;
+                    entry.total_size += bytes.len() as u64;
                 }
                 Ok(None) => {
                     if row.search_in_null_ids(col_id) {
-                        self.stats.entry(col_id).or_default().null_count += 1;
+                        self.stats.entry((table_id, col_id)).or_default().null_count += 1;
                     }
                 }
                 Err(_) => {}
@@ -799,41 +846,94 @@ impl ColumnStatsCollector {
         }
     }
 
-    pub fn stats(&self) -> &HashMap<i64, ColumnStats> {
+    pub fn stats(&self) -> &HashMap<(i64, i64), ColumnStats> {
         &self.stats
     }
 
     pub fn serialize(&self) -> Vec<u8> {
-        // Format: [column_count: u32]
-        // For each column (sorted by col_id):
-        //   [col_id: i64] [null_count: u64] [total_size: u64]
+        // V1 format:
+        //   [0xFF: u8] [0x01: u8] [entry_count: u32]
+        //   For each entry (sorted by (table_id, col_id)):
+        //     [table_id: i64] [col_id: i64] [non_null_count: u64]
+        //     [null_count: u64] [total_size: u64]
         let mut buf = Vec::new();
+        buf.put_u8(COLUMN_STATS_VERSION_MARKER);
+        buf.put_u8(COLUMN_STATS_FORMAT_V1);
         let mut sorted: Vec<_> = self.stats.iter().collect();
-        sorted.sort_by_key(|(&col_id, _)| col_id);
+        sorted.sort_by_key(|(&key, _)| key);
         buf.put_u32_le(sorted.len() as u32);
-        for (&col_id, cs) in &sorted {
+        for (&(table_id, col_id), cs) in &sorted {
+            buf.put_i64_le(table_id);
             buf.put_i64_le(col_id);
+            buf.put_u64_le(cs.non_null_count);
             buf.put_u64_le(cs.null_count);
             buf.put_u64_le(cs.total_size);
         }
         buf
     }
 
-    pub fn deserialize(mut data: &[u8]) -> Result<Self, String> {
+    pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        if data.is_empty() {
+            return Ok(ColumnStatsCollector { stats: HashMap::new() });
+        }
+        // Detect format: V1 starts with 0xFF marker, V0 starts with column_count u32.
+        if data[0] == COLUMN_STATS_VERSION_MARKER {
+            Self::deserialize_v1(data)
+        } else {
+            Self::deserialize_v0(data)
+        }
+    }
+
+    /// Deserialize V0 format (legacy): keyed by col_id only, no non_null_count.
+    fn deserialize_v0(mut data: &[u8]) -> Result<Self, String> {
         if data.len() < 4 {
-            return Err("column stats section too short".to_string());
+            return Err("column stats v0 section too short".to_string());
         }
         let col_count = data.get_u32_le() as usize;
         let mut stats = HashMap::with_capacity(col_count);
         for _ in 0..col_count {
             if data.len() < 24 {
-                return Err("truncated column stats entry".to_string());
+                return Err("truncated column stats v0 entry".to_string());
             }
             let col_id = data.get_i64_le();
             let null_count = data.get_u64_le();
             let total_size = data.get_u64_le();
-            stats.insert(col_id, ColumnStats {
+            // V0 files don't have table_id or non_null_count. Use table_id=0
+            // as a sentinel meaning "unknown table".
+            stats.insert((0_i64, col_id), ColumnStats {
                 null_count,
+                non_null_count: 0,
+                total_size,
+            });
+        }
+        Ok(ColumnStatsCollector { stats })
+    }
+
+    /// Deserialize V1 format: keyed by (table_id, col_id), with non_null_count.
+    fn deserialize_v1(mut data: &[u8]) -> Result<Self, String> {
+        if data.len() < 6 {
+            return Err("column stats v1 section too short".to_string());
+        }
+        let marker = data.get_u8();
+        let version = data.get_u8();
+        debug_assert_eq!(marker, COLUMN_STATS_VERSION_MARKER);
+        if version != COLUMN_STATS_FORMAT_V1 {
+            return Err(format!("unsupported column stats version: {}", version));
+        }
+        let entry_count = data.get_u32_le() as usize;
+        let mut stats = HashMap::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            if data.len() < 40 {
+                return Err("truncated column stats v1 entry".to_string());
+            }
+            let table_id = data.get_i64_le();
+            let col_id = data.get_i64_le();
+            let non_null_count = data.get_u64_le();
+            let null_count = data.get_u64_le();
+            let total_size = data.get_u64_le();
+            stats.insert((table_id, col_id), ColumnStats {
+                null_count,
+                non_null_count,
                 total_size,
             });
         }
@@ -1021,7 +1121,7 @@ impl StatsFile {
         self.fm_sketches.sketches()
     }
 
-    pub fn column_stats(&self) -> &HashMap<i64, ColumnStats> {
+    pub fn column_stats(&self) -> &HashMap<(i64, i64), ColumnStats> {
         self.column_stats.stats()
     }
 }
@@ -2342,6 +2442,48 @@ mod tests {
     }
 
     #[test]
+    fn test_fm_sketch_collector_pk_handle() {
+        let mut collector = FmSketchCollector::new(1024);
+        let n = 500;
+        for i in 0..n {
+            let key = make_record_key(1, i);
+            let row = make_v2_row(vec![(1, i)]);
+            collector.observe_entry(&key, &row);
+        }
+        let sketches = collector.sketches();
+        // Should have a sketch for the PK handle sentinel (col_id=0).
+        assert!(
+            sketches.contains_key(&HANDLE_COL_ID_SENTINEL),
+            "missing PK handle sketch"
+        );
+        let handle_ndv = sketches[&HANDLE_COL_ID_SENTINEL].ndv();
+        assert!(
+            handle_ndv > 350 && handle_ndv < 650,
+            "handle ndv {} not near 500",
+            handle_ndv
+        );
+    }
+
+    #[test]
+    fn test_column_stats_collector_pk_handle() {
+        let mut collector = ColumnStatsCollector::new();
+        // 3 rows for table_id=5.
+        for i in 1..=3 {
+            let key = make_record_key(5, i);
+            let row = make_v2_row(vec![(1, i)]);
+            collector.observe_entry(&key, &row);
+        }
+        let stats = collector.stats();
+        // PK handle should be tracked under (table_id=5, sentinel=0).
+        let pk = stats
+            .get(&(5, HANDLE_COL_ID_SENTINEL))
+            .expect("missing PK handle stats");
+        assert_eq!(pk.non_null_count, 3);
+        assert_eq!(pk.null_count, 0);
+        assert_eq!(pk.total_size, 24); // 3 × 8 bytes
+    }
+
+    #[test]
     fn test_stats_file_v2_round_trip() {
         let mut builder = StatsFileBuilder::new(1);
         let n = 200;
@@ -2415,28 +2557,30 @@ mod tests {
     #[test]
     fn test_column_stats_collector_basic() {
         let mut collector = ColumnStatsCollector::new();
-        let key = make_record_key(1, 1);
+        let key = make_record_key(1, 1); // table_id=1
 
         // Row with col1=10, col2=20 (both non-null).
         let row = make_v2_row(vec![(1, 10), (2, 20)]);
         collector.observe_entry(&key, &row);
 
         let stats = collector.stats();
-        // Both columns should have total_size > 0, null_count = 0.
-        assert!(stats.contains_key(&1));
-        assert!(stats.contains_key(&2));
-        assert_eq!(stats[&1].null_count, 0);
-        assert_eq!(stats[&2].null_count, 0);
-        assert!(stats[&1].total_size > 0);
-        assert!(stats[&2].total_size > 0);
+        // Both columns should have non_null_count=1, null_count=0, total_size > 0.
+        assert!(stats.contains_key(&(1, 1)));
+        assert!(stats.contains_key(&(1, 2)));
+        assert_eq!(stats[&(1, 1)].null_count, 0);
+        assert_eq!(stats[&(1, 1)].non_null_count, 1);
+        assert_eq!(stats[&(1, 2)].null_count, 0);
+        assert_eq!(stats[&(1, 2)].non_null_count, 1);
+        assert!(stats[&(1, 1)].total_size > 0);
+        assert!(stats[&(1, 2)].total_size > 0);
     }
 
     #[test]
     fn test_column_stats_collector_nulls() {
         let mut collector = ColumnStatsCollector::new();
-        let key = make_record_key(1, 1);
+        let key = make_record_key(1, 1); // table_id=1
 
-        // Row 1: col1=10, col2=NULL
+        // Row 1: col1=10, col2=NULL (explicit null in null_ids)
         let row1 = make_v2_row_with_nulls(vec![(1, 10)], vec![2]);
         collector.observe_entry(&key, &row1);
 
@@ -2449,12 +2593,63 @@ mod tests {
         collector.observe_entry(&key, &row3);
 
         let stats = collector.stats();
-        // col1: 1 non-null (row1) + 2 nulls (row2, row3).
-        assert_eq!(stats[&1].null_count, 2);
-        assert!(stats[&1].total_size > 0); // from row1
-        // col2: 1 non-null (row2) + 2 nulls (row1, row3).
-        assert_eq!(stats[&2].null_count, 2);
-        assert!(stats[&2].total_size > 0); // from row2
+        // col1: 1 non-null (row1) + 2 explicit nulls (row2, row3).
+        assert_eq!(stats[&(1, 1)].non_null_count, 1);
+        assert_eq!(stats[&(1, 1)].null_count, 2);
+        assert!(stats[&(1, 1)].total_size > 0); // from row1
+        // col2: 1 non-null (row2) + 2 explicit nulls (row1, row3).
+        assert_eq!(stats[&(1, 2)].non_null_count, 1);
+        assert_eq!(stats[&(1, 2)].null_count, 2);
+        assert!(stats[&(1, 2)].total_size > 0); // from row2
+    }
+
+    /// Test implicit NULLs: TiDB omits columns from both non_null_ids and
+    /// null_ids when value == NULL and column default is NULL. The column
+    /// doesn't appear in the row at all. We detect this at the handler level
+    /// via: null_count = total_rows - non_null_count.
+    #[test]
+    fn test_column_stats_collector_implicit_nulls() {
+        let mut collector = ColumnStatsCollector::new();
+        let key = make_record_key(1, 1); // table_id=1
+
+        // 10 rows: col1 always present, col2 present in 7, absent in 3.
+        // "absent" means col2 isn't encoded at all (simulating TiDB's behavior).
+        for i in 0..10 {
+            let row = if i < 7 {
+                make_v2_row(vec![(1, i), (2, i * 10)])
+            } else {
+                // Only col1 — col2 is implicitly NULL (omitted entirely).
+                make_v2_row(vec![(1, i)])
+            };
+            collector.observe_entry(&key, &row);
+        }
+
+        let stats = collector.stats();
+        assert_eq!(stats[&(1, 1)].non_null_count, 10);
+        assert_eq!(stats[&(1, 2)].non_null_count, 7);
+        // null_count stays 0 because null_ids is empty for omitted columns.
+        assert_eq!(stats[&(1, 2)].null_count, 0);
+        // At handler level: null_count = 10 (total_rows) - 7 (non_null) = 3.
+    }
+
+    #[test]
+    fn test_column_stats_collector_multi_table() {
+        let mut collector = ColumnStatsCollector::new();
+        let key_t1 = make_record_key(1, 1); // table_id=1
+        let key_t2 = make_record_key(2, 1); // table_id=2
+
+        let row1 = make_v2_row(vec![(1, 10), (2, 20)]);
+        collector.observe_entry(&key_t1, &row1);
+
+        let row2 = make_v2_row(vec![(1, 30), (2, 40)]);
+        collector.observe_entry(&key_t2, &row2);
+
+        let stats = collector.stats();
+        // Table 1 and table 2 have separate entries.
+        assert_eq!(stats[&(1, 1)].non_null_count, 1);
+        assert_eq!(stats[&(2, 1)].non_null_count, 1);
+        assert_eq!(stats[&(1, 2)].non_null_count, 1);
+        assert_eq!(stats[&(2, 2)].non_null_count, 1);
     }
 
     #[test]
@@ -2469,7 +2664,7 @@ mod tests {
     #[test]
     fn test_column_stats_round_trip() {
         let mut collector = ColumnStatsCollector::new();
-        let key = make_record_key(1, 1);
+        let key = make_record_key(1, 1); // table_id=1
 
         let row1 = make_v2_row_with_nulls(vec![(1, 10)], vec![2]);
         collector.observe_entry(&key, &row1);
@@ -2480,16 +2675,42 @@ mod tests {
         let parsed = ColumnStatsCollector::deserialize(&data).unwrap();
         let stats = parsed.stats();
 
-        assert_eq!(stats[&1].null_count, collector.stats()[&1].null_count);
-        assert_eq!(stats[&1].total_size, collector.stats()[&1].total_size);
-        assert_eq!(stats[&2].null_count, collector.stats()[&2].null_count);
-        assert_eq!(stats[&2].total_size, collector.stats()[&2].total_size);
+        let k1 = (1_i64, 1_i64);
+        let k2 = (1_i64, 2_i64);
+        assert_eq!(stats[&k1].null_count, collector.stats()[&k1].null_count);
+        assert_eq!(stats[&k1].non_null_count, collector.stats()[&k1].non_null_count);
+        assert_eq!(stats[&k1].total_size, collector.stats()[&k1].total_size);
+        assert_eq!(stats[&k2].null_count, collector.stats()[&k2].null_count);
+        assert_eq!(stats[&k2].non_null_count, collector.stats()[&k2].non_null_count);
+        assert_eq!(stats[&k2].total_size, collector.stats()[&k2].total_size);
+    }
+
+    #[test]
+    fn test_column_stats_v0_backward_compat() {
+        // Simulate a V0-format column stats section (legacy, keyed by col_id only).
+        let mut buf = Vec::new();
+        buf.put_u32_le(2); // 2 entries
+        buf.put_i64_le(1); // col_id=1
+        buf.put_u64_le(5); // null_count=5
+        buf.put_u64_le(100); // total_size=100
+        buf.put_i64_le(2); // col_id=2
+        buf.put_u64_le(0); // null_count=0
+        buf.put_u64_le(200); // total_size=200
+
+        let parsed = ColumnStatsCollector::deserialize(&buf).unwrap();
+        let stats = parsed.stats();
+        // V0 uses table_id=0 as sentinel.
+        assert_eq!(stats[&(0, 1)].null_count, 5);
+        assert_eq!(stats[&(0, 1)].non_null_count, 0); // not tracked in v0
+        assert_eq!(stats[&(0, 1)].total_size, 100);
+        assert_eq!(stats[&(0, 2)].null_count, 0);
+        assert_eq!(stats[&(0, 2)].total_size, 200);
     }
 
     #[test]
     fn test_stats_file_column_stats_round_trip() {
         let mut builder = StatsFileBuilder::new(1);
-        let key = make_record_key(1, 1);
+        let key = make_record_key(1, 1); // table_id=1
 
         // Row 1: col1=10, col2=NULL
         let row1 = make_v2_row_with_nulls(vec![(1, 10)], vec![2]);
@@ -2506,12 +2727,14 @@ mod tests {
         let file = StatsFile::open(&data).unwrap();
 
         let cs = file.column_stats();
-        // col1: 1 null (row2), 2 non-null (row1, row3).
-        assert_eq!(cs[&1].null_count, 1);
-        assert!(cs[&1].total_size > 0);
-        // col2: 1 null (row1), 2 non-null (row2, row3).
-        assert_eq!(cs[&2].null_count, 1);
-        assert!(cs[&2].total_size > 0);
+        // col1: 1 explicit null (row2), 2 non-null (row1, row3).
+        assert_eq!(cs[&(1, 1)].null_count, 1);
+        assert_eq!(cs[&(1, 1)].non_null_count, 2);
+        assert!(cs[&(1, 1)].total_size > 0);
+        // col2: 1 explicit null (row1), 2 non-null (row2, row3).
+        assert_eq!(cs[&(1, 2)].null_count, 1);
+        assert_eq!(cs[&(1, 2)].non_null_count, 2);
+        assert!(cs[&(1, 2)].total_size > 0);
     }
 
 }

@@ -48,9 +48,13 @@
   SSTs use consistent encoding
 
 ### Per-column null counts and total sizes (B5)
-- `ColumnStatsCollector` tracks per-column null_count and total_size from v2 rows
-- Persisted as 5th section in stats files, merged across SSTs in `merge_sst_stats()`
-- `handle_sst_metadata()` returns real values; single-column groups copy from their column
+- `ColumnStatsCollector` tracks per-column non_null_count, null_count, and total_size
+- Keyed by `(table_id, col_id)` to handle multi-table shards correctly
+- V1 serialization format with backward-compatible V0 deserialization
+- `handle_sst_metadata()` computes `null_count = table_row_count - non_null_count`
+  (handles TiDB's implicit NULL encoding where NULL-default columns are omitted entirely)
+- Target table identified as largest table in `table_counters`; row count uses target only
+- Single-column groups copy from their column
 
 ### Samples for histogram building (B4)
 - `SampleEntry` stores raw v2 row `value_bytes` alongside key/commit_ts
@@ -119,6 +123,29 @@ Unsupported types (returns `Unknown`, no block skipping):
 
 This would significantly increase the fraction of queries that benefit from block skipping.
 
+#### A2b. String/binary collation support for predicate pushdown and ANALYZE
+
+**Status**: Not started
+**Files**: `table/stats_file.rs` (`cmp_v2_with_literal`, `is_row_filter_support_type`,
+`FmSketchCollector`, `ColumnStatsCollector`)
+
+Add support for `Char`, `VarChar`, `VarString`, `String`, `Blob`, `TinyBlob`,
+`MediumBlob`, `LongBlob` with **binary collation only** (`binary`, `utf8mb4_bin`,
+`latin1_bin`, etc.). Binary collations compare by raw bytes, so no collation-aware
+sort key transformation is needed.
+
+For predicate pushdown: raw byte comparison of v2 column bytes against literal already
+gives correct ordering for binary collations. Add the type codes to
+`is_row_filter_support_type()` (gated on collation being binary) and handle the
+variable-length comparison in `cmp_v2_with_literal()`.
+
+For ANALYZE: FM sketches already hash raw v2 bytes, which is correct for binary
+collations. No change needed for NDV. Column stats (non_null_count, total_size) already
+work for any type.
+
+This enables testing with realistic string columns (e.g. VARCHAR names, CHAR codes)
+without implementing full collation-aware hashing (B7).
+
 #### A3. Column null tracking in block stats
 
 **Files**: `table/stats_file.rs` (BlockStatsCollector)
@@ -133,6 +160,25 @@ Currently block stats track min/max but not whether nulls are present. Adding a
 ---
 
 ### B. Fast ANALYZE from SST Metadata — Enhancements
+
+#### ~~B8. PK (handle) stats — NDV and total_size for primary key column~~ ✓ Done
+
+Implemented via `HANDLE_COL_ID_SENTINEL = 0` in `stats_file.rs`.
+`FmSketchCollector::observe_entry()` hashes the 8-byte integer handle from
+`key[PREFIX_LEN..PREFIX_LEN+8]` under sentinel col_id 0.
+`ColumnStatsCollector::observe_entry()` tracks non_null_count and total_size
+(8 bytes per handle) under `(table_id, 0)`.
+`handle_sst_metadata()` in `analyze.rs` looks up sentinel col_id when
+`col_info.get_pk_handle()` is true, for both FM sketches and column stats.
+
+#### B9. FM sketch multi-table mixing
+
+**Status**: Low priority (error is small in practice)
+**Files**: `table/stats_file.rs` (FmSketchCollector)
+
+FM sketches are keyed by col_id only. System tables with the same col_ids contribute
+extra distinct values. In practice the target table dominates, so the NDV error is
+small. Could key by (table_id, col_id) like column stats for correctness.
 
 #### ~~B6. L0 stats inclusion in merge_sst_stats()~~ ✓ Done
 

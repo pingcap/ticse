@@ -344,7 +344,16 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         entry: &kvengine::table::stats_file::SampleEntry,
         columns_info: &[ColumnInfo],
     ) -> Option<tipb::RowSample> {
-        if entry.value_bytes.is_empty() {
+        // Only record-key entries (`_r`) carry v2 row values.  Index entries
+        // (`_i`) and other non-row data must be skipped — RowSlice::from_bytes()
+        // panics (assert_eq!) if the first byte is not the v2 codec version.
+        let is_record = entry.key.len() >= table::PREFIX_LEN
+            && entry.key.get(table::PREFIX_LEN - 2..table::PREFIX_LEN)
+                == Some(table::RECORD_PREFIX_SEP);
+        if !is_record {
+            return None;
+        }
+        if entry.value_bytes.is_empty() || entry.value_bytes[0] != 128 {
             return None;
         }
         let row = RowSlice::from_bytes(&entry.value_bytes).ok()?;
@@ -398,13 +407,43 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         let column_groups = col_req.get_column_groups();
         let col_count = columns_info.len() + column_groups.len();
 
-        let total_count: u64 = merged.table_counters.values().sum();
+        // Identify the target table: the largest table in the shard by row count.
+        // ANALYZE is dispatched per-region, so the target table dominates.
+        let target_table_id = merged
+            .table_counters
+            .iter()
+            .max_by_key(|(_, &count)| count)
+            .map(|(&tid, _)| tid)
+            .unwrap_or(0);
+        let table_row_count = merged
+            .table_counters
+            .get(&target_table_id)
+            .copied()
+            .unwrap_or(0);
+
+        for (&tid, &count) in &merged.table_counters {
+            info!(
+                "handle_sst_metadata: table_counter: table_id={}, row_count={} {}",
+                tid, count,
+                if tid == target_table_id { "<-- target" } else { "" },
+            );
+        }
+        info!(
+            "handle_sst_metadata: target_table_id={}, table_row_count={}, \
+             sst_count={}, ssts_with_stats={}",
+            target_table_id, table_row_count,
+            merged.sst_count, merged.ssts_with_stats,
+        );
 
         // Build per-column FM sketches in columns_info order.
         let mut fm_protos = Vec::with_capacity(col_count);
         for col_info in columns_info {
-            let col_id = col_info.get_column_id();
-            if let Some(sketch) = merged.fm_sketches.remove(&col_id) {
+            let lookup_id = if col_info.get_pk_handle() {
+                kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL
+            } else {
+                col_info.get_column_id()
+            };
+            if let Some(sketch) = merged.fm_sketches.remove(&lookup_id) {
                 fm_protos.push(sketch.into_tipb_proto());
             } else {
                 fm_protos.push(tipb::FmSketch::default());
@@ -421,12 +460,20 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         }
 
         // Build per-column null_counts and total_size in columns_info order.
+        // Column stats are keyed by (table_id, col_id); filter for the target
+        // table. Null count is derived: table_row_count − non_null_count,
+        // because TiDB's v2 row encoder omits NULL-default columns entirely.
         let mut null_counts = Vec::with_capacity(col_count);
         let mut total_sizes = Vec::with_capacity(col_count);
         for col_info in columns_info {
-            let col_id = col_info.get_column_id();
-            if let Some(cs) = merged.column_stats.get(&col_id) {
-                null_counts.push(cs.null_count as i64);
+            let lookup_id = if col_info.get_pk_handle() {
+                kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL
+            } else {
+                col_info.get_column_id()
+            };
+            if let Some(cs) = merged.column_stats.get(&(target_table_id, lookup_id)) {
+                let null_count = table_row_count.saturating_sub(cs.non_null_count);
+                null_counts.push(null_count as i64);
                 total_sizes.push(cs.total_size as i64);
             } else {
                 null_counts.push(0);
@@ -455,7 +502,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             .collect();
 
         let mut collector = tipb::RowSampleCollector::default();
-        collector.set_count(total_count as i64);
+        collector.set_count(table_row_count as i64);
         collector.set_fm_sketch(fm_protos.into());
         collector.set_null_counts(null_counts);
         collector.set_total_size(total_sizes);

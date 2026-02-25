@@ -341,8 +341,8 @@ pub struct MergedStats {
     pub fm_sketches: HashMap<i64, crate::table::stats_file::FmSketch>,
     /// Per-table row counts from CounterCollector.
     pub table_counters: HashMap<i64, u64>,
-    /// Per-column null counts and total sizes, keyed by column_id.
-    pub column_stats: HashMap<i64, crate::table::stats_file::ColumnStats>,
+    /// Per-column stats keyed by (table_id, col_id).
+    pub column_stats: HashMap<(i64, i64), crate::table::stats_file::ColumnStats>,
     /// Bernoulli-sampled entries collected from all SSTs' stats files.
     pub samples: Vec<crate::table::stats_file::SampleEntry>,
     /// The sample denominator used during stats collection (e.g. 100 = 1%).
@@ -362,10 +362,21 @@ impl SnapAccess {
         let mut merged = MergedStats::default();
         let mut backfill: Vec<(u64, Vec<u8>)> = Vec::new();
 
+        let shard_start = &self.data.outer_start;
+        let shard_end = &self.data.outer_end;
+        info!(
+            "merge_sst_stats: shard_id={}, shard_start_len={}, shard_end_len={}",
+            self.tag.id_ver.id,
+            shard_start.len(),
+            shard_end.len(),
+        );
+
         // Merge L0 stats.
-        for l0 in &self.data.l0_tbls {
+        let l0_count = self.data.l0_tbls.len();
+        for (i, l0) in self.data.l0_tbls.iter().enumerate() {
             if let Some(sst) = l0.get_cf(WRITE_CF) {
                 merged.sst_count += 1;
+                let has_stats = sst.stats_file().is_some();
                 if let Some(sf) = sst.stats_file() {
                     Self::merge_one_stats_file(&mut merged, sf);
                 } else {
@@ -375,14 +386,20 @@ impl SnapAccess {
                     }
                     backfill.push((sst.id(), stats_data));
                 }
+                info!(
+                    "merge_sst_stats: L0[{}/{}] id={}, has_stats={}",
+                    i, l0_count, sst.id(), has_stats,
+                );
             }
         }
 
         // Merge Ln stats.
         let write_cf = self.data.get_cf(WRITE_CF);
-        for level_handler in &write_cf.levels {
-            for sst in level_handler.tables.iter() {
+        for (level_idx, level_handler) in write_cf.levels.iter().enumerate() {
+            let level_count = level_handler.tables.len();
+            for (i, sst) in level_handler.tables.iter().enumerate() {
                 merged.sst_count += 1;
+                let has_stats = sst.stats_file().is_some();
                 if let Some(sf) = sst.stats_file() {
                     Self::merge_one_stats_file(&mut merged, sf);
                 } else {
@@ -392,6 +409,10 @@ impl SnapAccess {
                     }
                     backfill.push((sst.id(), stats_data));
                 }
+                info!(
+                    "merge_sst_stats: L{}[{}/{}] id={}, has_stats={}",
+                    level_idx + 1, i, level_count, sst.id(), has_stats,
+                );
             }
         }
 
@@ -427,10 +448,15 @@ impl SnapAccess {
                 .or_insert_with(|| sketch.clone());
         }
         for (table_id, counter) in &sf.counters().table_counters {
+            info!(
+                "merge_one_stats_file: table_id={}, row_count={}",
+                table_id, counter.row_count,
+            );
             *merged.table_counters.entry(*table_id).or_default() += counter.row_count;
         }
-        for (&col_id, cs) in sf.column_stats() {
-            let entry = merged.column_stats.entry(col_id).or_default();
+        for (&key, cs) in sf.column_stats() {
+            let entry = merged.column_stats.entry(key).or_default();
+            entry.non_null_count += cs.non_null_count;
             entry.null_count += cs.null_count;
             entry.total_size += cs.total_size;
         }
