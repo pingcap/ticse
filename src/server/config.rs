@@ -255,6 +255,12 @@ pub struct Config {
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub end_point_max_tasks: Option<usize>,
+
+    #[doc(hidden)]
+    #[online_config(skip)]
+    /// Minimum interval to send health feedback information in each
+    /// `BatchCommands` gRPC stream. 0 to disable sending health feedback.
+    pub health_feedback_interval: ReadableDuration,
 }
 
 impl Default for Config {
@@ -320,6 +326,7 @@ impl Default for Config {
             simplify_metrics: false,
             push_metrics_addr: "".to_owned(),
             push_metrics_interval: ReadableDuration::secs(30),
+            health_feedback_interval: ReadableDuration::secs(1),
         }
     }
 }

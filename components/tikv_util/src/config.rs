@@ -371,7 +371,7 @@ impl AbsoluteOrPercentSize {
     pub fn as_disk_size(&self, path: &Path) -> std::io::Result<u64> {
         match self {
             Self::Abs(size) => Ok(size.0),
-            Self::Percent(_) => Ok(self.absolute(get_disk_capacity(path)?)),
+            Self::Percent(_) => Ok(self.absolute(get_capacity(path)?)),
         }
     }
 
@@ -1325,7 +1325,7 @@ use std::collections::HashMap;
 
 use num_traits::Zero;
 
-use crate::sys::disk::{get_disk_capacity, get_disks_stats};
+use crate::sys::disk::{get_capacity, get_disks_stats};
 
 /// TomlLine use to parse one line content of a toml file
 #[derive(Debug)]

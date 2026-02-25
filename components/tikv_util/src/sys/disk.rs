@@ -9,6 +9,42 @@ use std::{
 use fail::fail_point;
 pub use kvproto::disk_usage::DiskUsage;
 
+// The following variables are used to store the disk capacity, used size, and
+// available size.
+static DISK_CAPACITY: AtomicU64 = AtomicU64::new(0);
+static DISK_USED_SIZE: AtomicU64 = AtomicU64::new(0);
+static DISK_AVAILABLE_SIZE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn set_disk_capacity(v: u64) {
+    DISK_CAPACITY.store(v, Ordering::Release)
+}
+
+#[inline]
+pub fn get_disk_capacity() -> u64 {
+    DISK_CAPACITY.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_disk_used_size(v: u64) {
+    DISK_USED_SIZE.store(v, Ordering::Release)
+}
+
+#[inline]
+pub fn get_disk_used_size() -> u64 {
+    DISK_USED_SIZE.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_disk_available_size(v: u64) {
+    DISK_AVAILABLE_SIZE.store(v, Ordering::Release)
+}
+
+#[inline]
+pub fn get_disk_available_size() -> u64 {
+    DISK_AVAILABLE_SIZE.load(Ordering::Acquire)
+}
+
 // DISK_RESERVED_SPACE means if left space is less than this, tikv will
 // turn to maintenance mode. There are another 2 value derived from this,
 // 50% for a migration only mode and 20% for disk space holder size.
@@ -84,7 +120,7 @@ pub fn get_disk_status(_store_id: u64) -> DiskUsage {
     }
 }
 
-pub fn get_disk_capacity(dir: impl AsRef<Path>) -> io::Result<u64> {
+pub fn get_capacity(dir: impl AsRef<Path>) -> io::Result<u64> {
     fs2::total_space(dir)
 }
 
@@ -119,4 +155,17 @@ pub fn get_disks_stats(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
     let num_dirs = dirs.len() as u64;
     let available_space = available_spaces.into_iter().min().unwrap_or_default() * num_dirs;
     Ok((total_space, available_space))
+}
+
+pub fn get_disk_space_stats<P: AsRef<Path>>(path: P) -> std::io::Result<(u64, u64)> {
+    fail_point!("mock_disk_space_stats", |stats| {
+        let stats = stats.unwrap();
+        let values = stats.split(',').collect::<Vec<_>>();
+        Ok((
+            values[0].parse::<u64>().unwrap(),
+            values[1].parse::<u64>().unwrap(),
+        ))
+    });
+    let disk_stats = fs2::statvfs(path)?;
+    Ok((disk_stats.total_space(), disk_stats.available_space()))
 }
