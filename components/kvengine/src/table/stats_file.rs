@@ -1182,6 +1182,15 @@ fn decode_v2_unsigned(bytes: &[u8]) -> Option<u64> {
     }
 }
 
+/// Decode v2 float bytes: 4-byte LE → f32→f64, 8-byte LE → f64.
+fn decode_v2_as_f64(bytes: &[u8]) -> Option<f64> {
+    match bytes.len() {
+        4 => Some(f32::from_le_bytes(bytes[..4].try_into().ok()?) as f64),
+        8 => Some(f64::from_le_bytes(bytes[..8].try_into().ok()?)),
+        _ => None,
+    }
+}
+
 /// Decode a filter literal (always 8-byte LE) as i64.
 fn decode_literal_signed(bytes: &[u8]) -> Option<i64> {
     if bytes.len() == 8 {
@@ -1215,6 +1224,8 @@ fn is_row_filter_support_type(tp: FieldTypeTp) -> bool {
             | FieldTypeTp::Duration
             | FieldTypeTp::DateTime
             | FieldTypeTp::Timestamp
+            | FieldTypeTp::Float
+            | FieldTypeTp::Double
     )
 }
 
@@ -1222,6 +1233,39 @@ fn is_unsigned_col(col_info: &ColumnInfo) -> bool {
     use tidb_query_datatype::FieldTypeFlag;
     FieldTypeFlag::from_bits_truncate(col_info.get_flag() as u32)
         .contains(FieldTypeFlag::UNSIGNED)
+}
+
+/// Returns true if the column uses a binary-compatible collation where
+/// raw byte ordering matches the semantic ordering.
+fn is_binary_collation(col_info: &ColumnInfo) -> bool {
+    use tidb_query_datatype::Collation;
+    match Collation::from_i32(col_info.get_collation()) {
+        Ok(c) => matches!(
+            c,
+            Collation::Binary
+                | Collation::Utf8Mb4Bin
+                | Collation::Utf8Mb4BinNoPadding
+                | Collation::Latin1Bin
+                | Collation::GbkBin
+                | Collation::Utf8Mb40900Bin
+                | Collation::Gb18030Bin
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Returns true if the field type is a string/blob type.
+fn is_string_type(tp: FieldTypeTp) -> bool {
+    matches!(
+        tp,
+        FieldTypeTp::VarChar
+            | FieldTypeTp::VarString
+            | FieldTypeTp::String
+            | FieldTypeTp::Blob
+            | FieldTypeTp::TinyBlob
+            | FieldTypeTp::MediumBlob
+            | FieldTypeTp::LongBlob
+    )
 }
 
 /// Compare a v2-encoded value against an 8-byte filter literal.
@@ -1261,6 +1305,18 @@ fn cmp_v2_with_literal(
             let lit = decode_literal_unsigned(literal)?;
             Some(v.cmp(&lit))
         }
+        FieldTypeTp::Float | FieldTypeTp::Double => {
+            let v = decode_v2_as_f64(v2_bytes)?;
+            let lit = f64::from_le_bytes(literal.try_into().ok()?);
+            v.partial_cmp(&lit)
+        }
+        FieldTypeTp::VarChar
+        | FieldTypeTp::VarString
+        | FieldTypeTp::String
+        | FieldTypeTp::Blob
+        | FieldTypeTp::TinyBlob
+        | FieldTypeTp::MediumBlob
+        | FieldTypeTp::LongBlob => Some(v2_bytes.cmp(literal)),
         _ => None,
     }
 }
@@ -1356,7 +1412,8 @@ impl RowBlockFilter {
         };
 
         let tp = col_info.tp();
-        if !is_row_filter_support_type(tp) {
+        let is_str = is_string_type(tp);
+        if !is_row_filter_support_type(tp) && !(is_str && is_binary_collation(col_info)) {
             return FilterOpResult::Unknown;
         }
 
@@ -1372,7 +1429,14 @@ impl RowBlockFilter {
         // knowing the column type). For signed columns with mixed positive/negative
         // values, the unsigned ordering may not match the signed numeric ordering,
         // causing decoded min > decoded max. In that case, fall back to Unknown.
-        let min_max_valid = if is_unsigned {
+        let min_max_valid = if matches!(tp, FieldTypeTp::Float | FieldTypeTp::Double) {
+            match (decode_v2_as_f64(min), decode_v2_as_f64(max)) {
+                (Some(mn), Some(mx)) => !mn.is_nan() && !mx.is_nan() && mn <= mx,
+                _ => false,
+            }
+        } else if is_str {
+            min <= max
+        } else if is_unsigned {
             match (decode_v2_unsigned(min), decode_v2_unsigned(max)) {
                 (Some(mn), Some(mx)) => mn <= mx,
                 _ => false,
@@ -2218,9 +2282,9 @@ mod tests {
 
     #[test]
     fn test_row_block_filter_unsupported_type() {
-        // String type is unsupported → Unknown (no skip)
+        // Decimal type is unsupported → Unknown (no skip)
         let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
-        let columns = vec![make_column_info(1, FieldTypeTp::VarChar, false)];
+        let columns = vec![make_column_info(1, FieldTypeTp::NewDecimal, false)];
 
         let filter = FilterOperator::new_compare(
             FilterType::Equal,
@@ -2339,6 +2403,249 @@ mod tests {
         let filter = FilterOperator::default();
         let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
         assert!(!rbf.should_skip_block(0));
+    }
+
+    // -----------------------------------------------------------------------
+    // Float/Double block filter tests
+    // -----------------------------------------------------------------------
+
+    fn make_column_info_with_collation(
+        col_id: i64,
+        tp: FieldTypeTp,
+        unsigned: bool,
+        collation_id: i32,
+    ) -> tipb::ColumnInfo {
+        let mut ci = make_column_info(col_id, tp, unsigned);
+        ci.set_collation(collation_id);
+        ci
+    }
+
+    fn make_block_stats_float(cols: &[(i64, f64, f64)]) -> BlockStats {
+        let columns = cols
+            .iter()
+            .map(|&(col_id, min_val, max_val)| ColumnMinMax {
+                col_id,
+                min: min_val.to_le_bytes().to_vec(),
+                max: max_val.to_le_bytes().to_vec(),
+            })
+            .collect();
+        BlockStats { columns }
+    }
+
+    fn make_literal_f64(val: f64) -> Vec<u8> {
+        val.to_le_bytes().to_vec()
+    }
+
+    fn make_block_stats_bytes(cols: &[(i64, &[u8], &[u8])]) -> BlockStats {
+        let columns = cols
+            .iter()
+            .map(|&(col_id, min_val, max_val)| ColumnMinMax {
+                col_id,
+                min: min_val.to_vec(),
+                max: max_val.to_vec(),
+            })
+            .collect();
+        BlockStats { columns }
+    }
+
+    #[test]
+    fn test_row_block_filter_float() {
+        // Block: col1 min=1.5, max=3.5 (Double)
+        let blocks = vec![make_block_stats_float(&[(1, 1.5, 3.5)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::Double, false)];
+
+        // Equal 2.0: within range → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(2.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // Equal 0.5: below range → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(0.5)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Equal 5.0: above range → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(5.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Less (col < 1.0): need min < 1.0 → 1.5 < 1.0 false → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Less,
+            CompareOperator::new(1, vec![make_literal_f64(1.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Greater (col > 2.0): need max > 2.0 → 3.5 > 2.0 true → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Greater,
+            CompareOperator::new(1, vec![make_literal_f64(2.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // Float type (4-byte block stats)
+        let blocks_f32 = vec![BlockStats {
+            columns: vec![ColumnMinMax {
+                col_id: 1,
+                min: (1.5f32).to_le_bytes().to_vec(),
+                max: (3.5f32).to_le_bytes().to_vec(),
+            }],
+        }];
+        let columns_f32 = vec![make_column_info(1, FieldTypeTp::Float, false)];
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(2.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks_f32, &filter, &columns_f32);
+        assert!(!rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_float_mixed_sign() {
+        // Block stats were collected with unsigned byte ordering, so for floats
+        // with mixed signs the decoded min > max → should return Unknown (no skip).
+        // Negative floats have a different bit pattern that unsigned ordering gets wrong.
+        let blocks = vec![make_block_stats_float(&[(1, -2.0, 3.0)])];
+        let columns = vec![make_column_info(1, FieldTypeTp::Double, false)];
+
+        // The unsigned byte comparator would place the negative float "above"
+        // the positive float, so decoded min > max. Validation catches this.
+        // However, -2.0 < 3.0 is actually valid in f64 ordering, so this block
+        // will pass validation if the stats happened to be collected correctly.
+        // The real issue is when unsigned byte comparison reorders them:
+        // f64 -2.0 bytes > f64 3.0 bytes in unsigned ordering, so the collector
+        // would have stored min=3.0, max=-2.0 → decoded min(3.0) > max(-2.0) → Unknown.
+        let blocks_wrong = vec![make_block_stats_float(&[(1, 3.0, -2.0)])];
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(1.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks_wrong, &filter, &columns);
+        // min(3.0) > max(-2.0) → validation fails → Unknown → don't skip
+        assert!(!rbf.should_skip_block(0));
+
+        // Correct ordering block (-2.0, 3.0) should work fine
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(1.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+    }
+
+    // -----------------------------------------------------------------------
+    // Binary-collation string block filter tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_row_block_filter_binary_string() {
+        use tidb_query_datatype::Collation;
+
+        // Block: col1 min=b"apple", max=b"mango"
+        let blocks = vec![make_block_stats_bytes(&[(1, b"apple", b"mango")])];
+        let columns = vec![make_column_info_with_collation(
+            1,
+            FieldTypeTp::VarChar,
+            false,
+            Collation::Utf8Mb4Bin as i32,
+        )];
+
+        // Equal "cherry": within byte range → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![b"cherry".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // Equal "aaa": below min → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![b"aaa".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Equal "zzz": above max → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![b"zzz".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Less (col < "aaa"): need min < "aaa" → "apple" < "aaa" false → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Less,
+            CompareOperator::new(1, vec![b"aaa".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0));
+
+        // Greater (col > "banana"): need max > "banana" → "mango" > "banana" true → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Greater,
+            CompareOperator::new(1, vec![b"banana".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // Also works with Blob type + Binary collation
+        let blocks_blob = vec![make_block_stats_bytes(&[(2, b"\x00\x01", b"\x00\xff")])];
+        let columns_blob = vec![make_column_info_with_collation(
+            2,
+            FieldTypeTp::Blob,
+            false,
+            Collation::Binary as i32,
+        )];
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(2, vec![b"\x00\x80".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks_blob, &filter, &columns_blob);
+        assert!(!rbf.should_skip_block(0));
+    }
+
+    #[test]
+    fn test_row_block_filter_string_non_binary_collation() {
+        use tidb_query_datatype::Collation;
+
+        // Non-binary collation (case-insensitive) → byte ordering doesn't match
+        // semantic ordering → should return Unknown (no skip).
+        let blocks = vec![make_block_stats_bytes(&[(1, b"apple", b"mango")])];
+        let columns = vec![make_column_info_with_collation(
+            1,
+            FieldTypeTp::VarChar,
+            false,
+            Collation::Utf8Mb4GeneralCi as i32,
+        )];
+
+        // Even though "cherry" is in byte range, non-binary collation → Unknown
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![b"cherry".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0));
+
+        // Below range with non-binary collation → still Unknown (no skip)
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![b"aaa".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0)); // Unknown, not skip
     }
 
     // -----------------------------------------------------------------------
