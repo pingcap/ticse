@@ -32,6 +32,18 @@ make_auto_flush_static_metric! {
         unknown,
     }
 
+    pub label_enum RemoteCacheReqType {
+        hit,
+        expired,
+        timeout,
+        error,
+    }
+
+    pub label_enum RemoteCacheThroughputType {
+        hit,
+        miss,
+    }
+
     pub struct KvEngineDfsThroughput: LocalIntCounter {
         "dfs_type" => DfsType,
         "type" => S3ApiType,
@@ -56,6 +68,18 @@ make_auto_flush_static_metric! {
     pub struct KvEngineDfsRetryCounter: LocalIntCounter {
         "type" => S3ApiType,
         "file_type" => MetricsFileType,
+    }
+
+    pub struct KvEngineRemoteCacheReqCount: LocalIntCounter {
+        "type" => RemoteCacheReqType,
+    }
+
+    pub struct KvEngineRemoteCacheLatency: LocalHistogram {
+        "type" => RemoteCacheThroughputType,
+    }
+
+    pub struct KvEngineRemoteCacheThroughput: LocalIntCounter {
+        "type" => RemoteCacheThroughputType,
     }
 }
 
@@ -107,9 +131,22 @@ lazy_static! {
         &["type", "file_type"]
     )
     .unwrap();
-    pub static ref KVENGINE_CACHEFS_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_cachefs_req_count",
-        "Count of kvengine cachefs requests hit/miss",
+    pub static ref KVENGINE_REMOTE_CACHE_REQ_COUNT_VEC: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_remote_cache_req_count",
+        "Count of remote cache requests by result type",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref KVENGINE_REMOTE_CACHE_LATENCY_VEC: HistogramVec = register_histogram_vec!(
+        "kv_engine_remote_cache_latency_seconds",
+        "Latency of remote cache reads in seconds",
+        &["type"],
+        exponential_buckets(0.001, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref KVENGINE_REMOTE_CACHE_THROUGHPUT_VEC: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_remote_cache_throughput_bytes",
+        "Bytes read through remote cache by result type",
         &["type"]
     )
     .unwrap();
@@ -128,4 +165,16 @@ lazy_static! {
         auto_flush_from!(KVENGINE_DFS_REQUEST_COUNTER_VEC, KvEngineDfsRequestCounter);
     pub static ref KVENGINE_DFS_RETRY_COUNTER: KvEngineDfsRetryCounter =
         auto_flush_from!(KVENGINE_DFS_RETRY_COUNTER_VEC, KvEngineDfsRetryCounter);
+    pub static ref KVENGINE_REMOTE_CACHE_REQ_COUNT: KvEngineRemoteCacheReqCount = auto_flush_from!(
+        KVENGINE_REMOTE_CACHE_REQ_COUNT_VEC,
+        KvEngineRemoteCacheReqCount
+    );
+    pub static ref KVENGINE_REMOTE_CACHE_LATENCY: KvEngineRemoteCacheLatency = auto_flush_from!(
+        KVENGINE_REMOTE_CACHE_LATENCY_VEC,
+        KvEngineRemoteCacheLatency
+    );
+    pub static ref KVENGINE_REMOTE_CACHE_THROUGHPUT: KvEngineRemoteCacheThroughput = auto_flush_from!(
+        KVENGINE_REMOTE_CACHE_THROUGHPUT_VEC,
+        KvEngineRemoteCacheThroughput
+    );
 }

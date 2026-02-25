@@ -5888,38 +5888,66 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="CacheFS Hit",
-                description="Count of CacheFS hit",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_cachefs_req_count",
-                            label_selectors=['type="hit"'],
-                            by_labels=["instance"],
-                        ),
-                        legend_format="count-{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="CacheFS Hit Rate",
-                description="CacheFS hit rate",
+                title="Remote Cache Hit Rate",
+                description="Remote cache hit rate: hit / (hit + expired + timeout + error)",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
                 targets=[
                     target(
                         expr=expr_operator(
                             expr_sum_rate(
-                                "kv_engine_cachefs_req_count",
+                                "kv_engine_remote_cache_req_count",
                                 label_selectors=['type="hit"'],
                                 by_labels=["instance"],
                             ),
                             "/",
                             expr_sum_rate(
-                                "kv_engine_cachefs_req_count",
+                                "kv_engine_remote_cache_req_count",
                                 by_labels=["instance"],
                             ),
                         ),
-                        legend_format="rate-{{instance}}",
+                        legend_format="{{instance}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Remote Cache Request Count",
+                description="Rate of remote cache requests by result type",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_remote_cache_req_count",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Remote Cache Latency",
+                description="Latency of remote cache reads by hit/miss",
+                metric="kv_engine_remote_cache_latency_seconds",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                by_labels=["type"],
+                hide_count=True,
+            ),
+            graph_panel(
+                title="Remote Cache Throughput",
+                description="Bytes per second read through remote cache by hit/miss",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_remote_cache_throughput_bytes",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
                         additional_groupby=True,
                     ),
                 ],
