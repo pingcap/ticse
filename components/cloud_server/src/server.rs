@@ -31,9 +31,7 @@ use tikv::{
     coprocessor::Endpoint,
     read_pool::ReadPool,
     server::{
-        Config, Proxy,
-        load_statistics::*,
-        metrics::{MEMORY_USAGE_GAUGE, SERVER_INFO_GAUGE_VEC},
+        Config, Proxy, load_statistics::*, metrics::SERVER_INFO_GAUGE_VEC,
         resolve::StoreAddrResolver,
     },
     storage::{
@@ -42,12 +40,8 @@ use tikv::{
     tikv_build_version,
 };
 use tikv_util::{
-    Either,
-    codec::Error as CodecError,
-    config::VersionTrack,
-    sys::{get_global_memory_usage, record_global_memory_usage, thread::ThreadBuildWrapper},
-    timer::GLOBAL_TIMER_HANDLE,
-    worker::Scheduler,
+    Either, codec::Error as CodecError, config::VersionTrack, sys::thread::ThreadBuildWrapper,
+    timer::GLOBAL_TIMER_HANDLE, worker::Scheduler,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 use tokio_timer::timer::Handle;
@@ -60,7 +54,6 @@ use crate::{RaftKv, service::KvService};
 
 const LOAD_STATISTICS_SLOTS: usize = 4;
 const LOAD_STATISTICS_INTERVAL: Duration = Duration::from_millis(100);
-const MEMORY_USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 pub const GRPC_THREAD_PREFIX: &str = "grpc-server";
 pub const READPOOL_NORMAL_THREAD_PREFIX: &str = "store-read-norm";
 pub const STATS_THREAD_PREFIX: &str = "transport-stats";
@@ -342,16 +335,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             p.spawn(async move {
                 while let Some(Ok(i)) = delay.next().await {
                     grpc_load_stats.record(i);
-                }
-            });
-            let mut delay = self
-                .timer
-                .interval(Instant::now(), MEMORY_USAGE_REFRESH_INTERVAL)
-                .compat();
-            p.spawn(async move {
-                while let Some(Ok(_)) = delay.next().await {
-                    record_global_memory_usage();
-                    MEMORY_USAGE_GAUGE.set(get_global_memory_usage() as i64);
                 }
             });
         };

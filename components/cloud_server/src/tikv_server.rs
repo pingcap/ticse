@@ -49,6 +49,7 @@ use kvproto::{
     kvrpcpb::ApiVersion, raft_serverpb::StoreIdent,
     resource_usage_agent::create_resource_metering_pub_sub,
 };
+use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
     INVALID_ID, PdClient, RpcClient, keyspace::init_keyspace_manager,
@@ -182,6 +183,7 @@ pub struct TikvServer {
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
     resource_controller: ResourceController,
+    dfs: Arc<dyn Dfs>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
 
     #[cfg(feature = "testexport")]
@@ -312,7 +314,7 @@ impl TikvServer {
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
-            dfs,
+            dfs.clone(),
             io_rate_limiter.clone(),
             store_limiter,
             master_key,
@@ -446,6 +448,7 @@ impl TikvServer {
             overload_protector,
             flow_controller: Arc::new(flow_controller),
             resource_controller,
+            dfs,
             causal_ts_provider,
 
             #[cfg(feature = "testexport")]
@@ -474,6 +477,11 @@ impl TikvServer {
         self.init_cgroup_monitor();
         self.run_server(server_config);
         self.run_status_server();
+        spawn_auto_dump_observer(
+            AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER,
+            self.config.memory_profile_auto_dump.clone(),
+            self.dfs.clone(),
+        );
         if self.config.gc.enable_safe_point_v2 {
             self.run_watch_ks_gc_safepoint();
         }

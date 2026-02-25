@@ -42,6 +42,18 @@
 ## to release memory.
 # memory-usage-limit = "0B"
 
+[memory-profile-auto-dump]
+## Whether to enable periodic memory usage checks and auto-dump heap profile to DFS.
+# enabled = true
+## Trigger auto dump when process memory usage reaches this ratio.
+# usage-threshold = 0.8
+## Re-arm auto dump only after usage drops below this ratio.
+# rearm-usage-threshold = 0.6
+## Memory usage must stay above threshold for this long before triggering.
+# trigger-hold-duration = "10s"
+## Minimum interval between two auto dumps.
+# min-dump-interval = "10m"
+
 [quota]
 ## Quota is use to add some limitation for the read write flow and then
 ## gain predictable stable performance.

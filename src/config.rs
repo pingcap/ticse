@@ -30,6 +30,7 @@ use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
 use kvengine::{KvEngineConfig, dfs::DFSConfig};
 use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
+use memory_profile::MemoryProfileAutoDumpConfig;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
@@ -2581,6 +2582,9 @@ pub struct TikvConfig {
     pub memory_usage_high_water: f64,
 
     #[online_config(skip)]
+    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
+
+    #[online_config(skip)]
     pub black_list_path: String,
 
     #[doc(hidden)]
@@ -2696,6 +2700,7 @@ impl Default for TikvConfig {
             abort_on_panic: false,
             memory_usage_limit: None,
             memory_usage_high_water: 0.9,
+            memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
             black_list_path: "".to_owned(),
             recovery_mode: false,
             log: LogConfig::default(),
@@ -2856,6 +2861,7 @@ impl TikvConfig {
         self.resolved_ts.validate()?;
         self.resource_metering.validate()?;
         self.quota.validate()?;
+        self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
 
         if self.storage.flow_control.enable {
@@ -4684,6 +4690,23 @@ mod tests {
         cfg.storage.block_cache.capacity = Some(ReadableSize(system * 3 / 4));
         cfg.validate().unwrap();
         assert_eq!(cfg.memory_usage_limit.unwrap(), ReadableSize(system));
+    }
+
+    #[test]
+    fn test_memory_profile_auto_dump_config_validate() {
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.6;
+        cfg.memory_profile_auto_dump.rearm_usage_threshold = 0.6;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.6;
+        cfg.memory_profile_auto_dump.rearm_usage_threshold = 0.5;
+        cfg.validate().unwrap();
     }
 
     #[test]
