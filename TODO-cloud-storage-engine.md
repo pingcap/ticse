@@ -17,7 +17,7 @@
 - `RowBlockFilter` evaluates `FilterOperator` trees against block-level min/max
 - Supports: Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, In, NotIn
 - Supports: And, Or, Not logical combinators
-- Type support: signed/unsigned integers, dates, timestamps, durations
+- Type support: signed/unsigned integers, dates, timestamps, durations, float/double, binary-collation strings/blobs
 - Integrated into `TableIterator` via `advance_past_filtered_blocks()` / `retreat_past_filtered_blocks()`
 - Wired into scan path: `read.rs:new_table_iterator_with_filter()` → Ln SSTs with stats
 - `ConcatIterator::new_with_filter()` propagates filter across multi-SST scans
@@ -128,51 +128,21 @@ Implemented in commit b9de90cbb. `new_table_iterator_with_filter()` in `read.rs`
 now uses `new_iterator_with_filter()` for L0 tables, which applies block-level
 filtering when stats are available and falls back to a plain iterator otherwise.
 
-#### A2. Extend type support for predicate pushdown
+#### ~~A2. Extend type support for predicate pushdown~~ ✓ Done
 
-**Files**: `table/stats_file.rs` (`RowBlockFilter`, `cmp_v2_with_literal`, `is_row_filter_support_type`)
+Added Float/Double support (f32/f64 LE decoding, `partial_cmp` with NaN safety)
+and binary-collation string/blob support (raw byte comparison gated on collation
+check). Remaining unsupported: Decimal (needs schema info at collection time for
+correct ordering), Enum, Set, Bit, JSON (low priority).
 
-Currently supported types in `cmp_v2_with_literal()`:
-- **Signed integers**: `Tiny`, `Short`, `Long`, `LongLong`, `Int24`
-- **Unsigned integers**: same types with `UNSIGNED` flag
-- **Temporal (signed)**: `Year`, `Duration`
-- **Temporal (unsigned)**: `Timestamp`, `DateTime`, `Date`, `NewDate`
+#### ~~A2b. String/binary collation support for predicate pushdown~~ ✓ Done
 
-Unsupported types (returns `Unknown`, no block skipping):
-- **Float/Double**: Decode v2 IEEE 754 bytes and compare (watch NaN handling).
-  Common in numeric queries — high value.
-- **Bytes/String**: `VarChar`, `VarString`, `String`, `Blob`, `TinyBlob`,
-  `MediumBlob`, `LongBlob`. Use raw byte comparison — min/max bytes are already
-  collected, the comparison logic just needs to be added. Very common in WHERE
-  clauses — high value.
-- **Decimal**: `NewDecimal`. Decode v2 decimal bytes and compare. Common in
-  financial data.
-- **Other**: `Enum`, `Set`, `Bit`, `JSON` — lower priority.
-
-This would significantly increase the fraction of queries that benefit from block skipping.
-
-#### A2b. String/binary collation support for predicate pushdown and ANALYZE
-
-**Status**: Not started
-**Files**: `table/stats_file.rs` (`cmp_v2_with_literal`, `is_row_filter_support_type`,
-`FmSketchCollector`, `ColumnStatsCollector`)
-
-Add support for `Char`, `VarChar`, `VarString`, `String`, `Blob`, `TinyBlob`,
-`MediumBlob`, `LongBlob` with **binary collation only** (`binary`, `utf8mb4_bin`,
-`latin1_bin`, etc.). Binary collations compare by raw bytes, so no collation-aware
-sort key transformation is needed.
-
-For predicate pushdown: raw byte comparison of v2 column bytes against literal already
-gives correct ordering for binary collations. Add the type codes to
-`is_row_filter_support_type()` (gated on collation being binary) and handle the
-variable-length comparison in `cmp_v2_with_literal()`.
-
-For ANALYZE: FM sketches already hash raw v2 bytes, which is correct for binary
-collations. No change needed for NDV. Column stats (non_null_count, total_size) already
-work for any type.
-
-This enables testing with realistic string columns (e.g. VARCHAR names, CHAR codes)
-without implementing full collation-aware hashing (B7).
+Binary-collation string types (`VarChar`, `VarString`, `String`, `Blob`,
+`TinyBlob`, `MediumBlob`, `LongBlob`) supported for predicate pushdown via
+`is_binary_collation()` gate checking 7 binary-compatible collations (`Binary`,
+`Utf8Mb4Bin`, `Utf8Mb4BinNoPadding`, `Latin1Bin`, `GbkBin`, `Utf8Mb40900Bin`,
+`Gb18030Bin`). Non-binary collations return `Unknown` (safe fallback). ANALYZE
+path already worked for binary collations (FM sketches hash raw v2 bytes).
 
 #### A3. Column null tracking in block stats
 
