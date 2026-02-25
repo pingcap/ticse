@@ -19,8 +19,7 @@ use dashmap::DashMap;
 use http::Request;
 use hyper::Body;
 use kvengine::{
-    dfs,
-    dfs::Dfs,
+    dfs::{self, Dfs},
     table::{
         columnar,
         columnar::{
@@ -320,7 +319,7 @@ impl SchemaManager {
         config: SchemaManagerConfig,
         endpoints: &[String],
     ) -> Self {
-        let runtime = ctx.s3fs.get_runtime();
+        let runtime = ctx.dfs.get_runtime();
         let mut client_config = tikv_client::Config::default();
         if !security_config.ca_path.is_empty()
             || !security_config.cert_path.is_empty()
@@ -434,7 +433,7 @@ impl SchemaManager {
         stores: &[Store],
     ) -> Result<()> {
         let (tx, rx) = tikv_util::mpsc::unbounded();
-        let runtime = self.ctx.s3fs.get_runtime();
+        let runtime = self.ctx.dfs.get_runtime();
         let mut spawn_task_count = 0;
         for (&keyspace_id, keyspace_shard_stats) in keyspace_stats.iter().filter(|(_, v)| {
             v.iter().map(|s| s.total_size).sum::<u64>() > self.config.schema_refresh_threshold
@@ -604,7 +603,7 @@ impl SchemaManager {
                 .map_err(|e| Error::Other(box_err!(e.to_string())))?
                 .first()
                 .unwrap();
-            let dfs = self.ctx.s3fs.clone();
+            let dfs = self.ctx.dfs.clone();
             let tx_clone = tx.clone();
             spawn_task_count += 1;
             runtime.spawn(async move {

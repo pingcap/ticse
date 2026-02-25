@@ -19,7 +19,7 @@ use hyper::{
 use kvengine::{
     context::{IaCtx, PrepareType, SnapCtx},
     dfs,
-    dfs::{CacheFs, S3Fs, DFS_REMOTE_CACHE_ADDR_HEADER},
+    dfs::{Dfs, DFS_REMOTE_CACHE_ADDR_HEADER},
     table::{columnar::SchemaFile, sstable::BlockCache, ChecksumType},
     txn_chunk_manager::TxnChunkManager,
     CompactionRequest, SnapAccess,
@@ -65,8 +65,7 @@ pub(crate) struct Context {
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
-    pub s3fs: Arc<S3Fs>,
-    pub cache_fs: Arc<CacheFs>,
+    pub dfs: Arc<dyn Dfs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
     pub replication_scheduler: Option<ReplicationScheduler>,
@@ -89,22 +88,16 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    pub(crate) fn get_snap_ctx(
-        &self,
-        use_cache_fs: bool,
-        dfs_remote_cache_addr: Option<&str>,
-    ) -> SnapCtx {
-        let dfs: Arc<dyn dfs::Dfs> = if use_cache_fs {
-            self.cache_fs.clone()
-        } else if let Some(dfs_cache_addr) = dfs_remote_cache_addr {
+    pub(crate) fn get_snap_ctx(&self, dfs_remote_cache_addr: Option<&str>) -> SnapCtx {
+        let dfs: Arc<dyn dfs::Dfs> = if let Some(dfs_cache_addr) = dfs_remote_cache_addr {
             Arc::new(dfs::RemoteCachedDfs::new(
-                self.s3fs.clone(),
+                self.dfs.clone(),
                 dfs_cache_addr.to_string(),
                 self.http_client.clone(),
                 self.remote_cache_ttl,
             ))
         } else {
-            self.s3fs.clone()
+            self.dfs.clone()
         };
         SnapCtx {
             dfs,
@@ -267,7 +260,7 @@ async fn handle_compaction_internal(
     let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
     let resp = kvengine::handle_remote_compaction(
         ctx.thread_pool.clone(),
-        ctx.s3fs.clone(),
+        ctx.dfs.clone(),
         comp_req,
         ctx.compression_lvl,
         ctx.checksum_type,
@@ -443,8 +436,7 @@ async fn handle_remote_coprocessor_internal(
 
     let req_type = cop_req.get_tp();
     let snap_start = Instant::now_coarse();
-    let use_cache_fs = matches!(req_type, REQ_TYPE_DAG);
-    let snap_ctx = ctx.get_snap_ctx(use_cache_fs, dfs_remote_cache_addr);
+    let snap_ctx = ctx.get_snap_ctx(dfs_remote_cache_addr);
     let mem_limiter = ctx.memory_limiter.clone();
     let snap_access_res =
         SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data, mem_limiter).await;

@@ -18,7 +18,7 @@ use std::{
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use http::{Method, StatusCode};
 use hyper::{Body, Response};
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::Dfs;
 use native_br::{
     backup,
     backup::IncrementalBackupFile,
@@ -681,7 +681,7 @@ type KeyspacesMap = HashMap<String /* keyspace */, u64 /* restore_id */>;
 pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
-    pub s3fs: Arc<S3Fs>,
+    pub dfs: Arc<dyn Dfs>,
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
@@ -914,7 +914,7 @@ impl BrContext {
             target_keyspace_name,
             backup_file.name(),
             Some(working_path),
-            self.s3fs.clone(),
+            self.dfs.clone(),
             self.pd_client.clone(),
             &self.runtime,
             truncate_ts,
@@ -1206,7 +1206,7 @@ impl NativeBrManager {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         pd_client: Arc<dyn PdClient>,
-        s3fs: Arc<S3Fs>,
+        dfs: Arc<dyn Dfs>,
         data_dir: PathBuf,
         config: Config,
     ) -> Self {
@@ -1253,7 +1253,7 @@ impl NativeBrManager {
         };
         let mut context = BrContext {
             pd_client,
-            s3fs,
+            dfs,
             data_dir,
             runtime,
             restore_tasks: Default::default(),
@@ -1293,7 +1293,7 @@ impl NativeBrManager {
         max_count: usize,
     ) -> Result<(Vec<IncrementalBackupFile>, bool)> {
         let (backups, has_more) = get_all_incremental_backups(
-            &self.context.s3fs,
+            self.context.dfs.as_ref(),
             &start_backup_time.date_naive(),
             Some(&start_backup_time.time()),
             max_count,
@@ -1503,22 +1503,22 @@ pub mod v1x {
             .and_utc()
     }
 
-    struct AsyncDropS3Fs(Option<Arc<S3Fs>>);
+    struct AsyncDropDfs(Option<Arc<dyn Dfs>>);
 
-    impl From<Arc<S3Fs>> for AsyncDropS3Fs {
-        fn from(s3fs: Arc<S3Fs>) -> Self {
-            Self(Some(s3fs))
+    impl From<Arc<dyn Dfs>> for AsyncDropDfs {
+        fn from(dfs: Arc<dyn Dfs>) -> Self {
+            Self(Some(dfs))
         }
     }
 
-    impl std::ops::Deref for AsyncDropS3Fs {
-        type Target = Arc<S3Fs>;
+    impl std::ops::Deref for AsyncDropDfs {
+        type Target = Arc<dyn Dfs>;
         fn deref(&self) -> &Self::Target {
             self.0.as_ref().unwrap()
         }
     }
 
-    impl Drop for AsyncDropS3Fs {
+    impl Drop for AsyncDropDfs {
         fn drop(&mut self) {
             let ptr = self.0.take().unwrap();
             if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -1940,7 +1940,7 @@ pub mod v1x {
         ) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
-            let s3fs = br_cx.s3fs.clone();
+            let s3fs = br_cx.dfs.clone();
             let pd_cli = br_cx.pd_client.clone();
 
             let exec = async {
@@ -2255,13 +2255,14 @@ pub mod v1x {
     }
 
     impl NativeBrManager {
-        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropS3Fs {
+        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropDfs {
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
                 s3_override.apply(&mut cfg);
-                Arc::new(S3Fs::new_from_config(cfg)).into()
+                let dfs: Arc<dyn Dfs> = Arc::new(S3Fs::new_from_config(cfg));
+                dfs.into()
             } else {
-                self.context.s3fs.clone().into()
+                self.context.dfs.clone().into()
             }
         }
 
@@ -2679,14 +2680,14 @@ pub mod v1x {
         let (files, more, _) = ctx
             .br
             .context
-            .s3fs
+            .dfs
             .list(
                 &params.from_prefix,
                 Some(backup_prefix),
                 Some(params.max_count as _),
             )
             .await?;
-        let full_prefix = format!("{}/{}", ctx.br.context.s3fs.get_prefix(), backup_prefix);
+        let full_prefix = format!("{}/{}", ctx.br.context.dfs.get_prefix(), backup_prefix);
 
         let mut backups = Vec::with_capacity(files.len());
         let max_conc = 128;
@@ -2704,7 +2705,7 @@ pub mod v1x {
                         name: name.clone(),
                         last_modify_time: v.last_modified,
                         details: if load_details {
-                            Some(fetch_backup_details(&br_ctx.s3fs, &name).await?)
+                            Some(fetch_backup_details(&br_ctx.dfs, &name).await?)
                         } else {
                             None
                         },
@@ -2801,8 +2802,8 @@ pub mod v1x {
         Ok(FlushResult::default())
     }
 
-    async fn fetch_backup_details(s3fs: &Arc<S3Fs>, backup_name: &str) -> Result<BackupDetails> {
-        let (backup_meta, _) = load_norm_backup_meta(s3fs, backup_name).await?;
+    async fn fetch_backup_details(dfs: &Arc<dyn Dfs>, backup_name: &str) -> Result<BackupDetails> {
+        let (backup_meta, _) = load_norm_backup_meta(dfs, backup_name).await?;
 
         let offline_pd = OfflinePd::new(backup_meta.cluster_id, backup_meta.keyspace_meta).await?;
         let keyspaces = offline_pd.get_all_keyspaces()?;
@@ -3201,14 +3202,14 @@ mod tests {
         );
 
         let file_data = "abcdefgh".to_string().into_bytes();
-        let s3fs = Arc::new(new_test_s3fs(&file_data));
+        let dfs = Arc::new(new_test_s3fs(&file_data));
         let temp_dir = tempfile::tempdir().unwrap();
 
         (
             NativeBrManager::new(
                 thread_pool,
                 Arc::new(MockPdClient {}),
-                s3fs,
+                dfs,
                 temp_dir.path().to_path_buf(),
                 Config {
                     native_br: NativeBrConfig {

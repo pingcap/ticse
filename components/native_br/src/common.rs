@@ -5,9 +5,7 @@ use std::{
     fmt::{self, Formatter},
     fs,
     fs::OpenOptions,
-    io,
-    io::BufWriter,
-    ops,
+    io, ops,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -20,17 +18,17 @@ use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use chrono::{NaiveTime, Utc};
 use collections::HashMap;
-use engine_traits::{GetObjectOptions, ObjectCacheWithHook, ObjectStorage};
+use engine_traits::{GetObjectOptions, ObjectCacheWithHook};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::{Request, StatusCode};
 use hyper::Body;
-use kvengine::dfs::{self, Dfs, S3Fs};
+use kvengine::dfs::{self, Dfs};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfengine::{
-    find_latest_snapshot, get_integral_wal_chunks, parse_epoch_from_snapshot_key,
+    find_latest_snapshot, get_integral_wal_chunks, parse_delayed_to_epoch_from_snapshot_key,
     snapshot_store_meta_key, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine, WalChunkMeta,
     MAX_EPOCH_BACKWARD,
 };
@@ -48,13 +46,15 @@ use crate::{
     backup::IncrementalBackupFile,
     error::{Error, HttpRequestError, Result},
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
-    wal::{AssembledWalData, LocalWalChunks, WalChunkData, WalOnlineChunk},
+    wal::{
+        assemble_wal_chunks_to_wal_file, AssembledWalData, LocalWal, LocalWalChunks, WalChunkData,
+        WalOnlineChunk,
+    },
 };
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
 pub const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 pub const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
-pub const PACKED_META_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 
 pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Config) -> RpcClient {
     let security_mgr = Arc::new(
@@ -64,40 +64,6 @@ pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Con
     let env = Arc::new(EnvBuilder::new().cq_count(1).build());
     RpcClient::new(pd_conf, Some(env), security_mgr)
         .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e))
-}
-
-pub fn get_all_stores_except_tiflash(pd_client: &dyn PdClient) -> Result<Vec<Store>> {
-    Ok(pd_client
-        .get_all_stores(true)?
-        .into_iter()
-        .filter(|s| {
-            !s.get_labels().iter().any(|l| {
-                // including "tiflash" & "tiflash_compute"
-                l.key.to_lowercase() == "engine" && l.value.to_lowercase().starts_with("tiflash")
-            })
-        })
-        .collect())
-}
-
-pub fn get_tiflash_storage_stores(pd_client: &dyn PdClient) -> Result<Vec<Store>> {
-    Ok(pd_client
-        .get_all_stores(true)?
-        .into_iter()
-        .filter(|s| {
-            let mut is_tiflash = false;
-            let mut is_write_role = false;
-            for l in s.get_labels().iter() {
-                if l.key.to_lowercase() == "engine" && l.value.to_lowercase() == "tiflash" {
-                    is_tiflash = true;
-                }
-                // exclude the tiflash write node
-                if l.key.to_lowercase() == "engine_role" && l.value.to_lowercase() == "write" {
-                    is_write_role = true;
-                }
-            }
-            is_tiflash && !is_write_role
-        })
-        .collect())
 }
 
 pub async fn send_request_to_store(
@@ -112,10 +78,7 @@ pub async fn send_request_to_store(
         .await
         .map_err(|_| HttpRequestError::Timeout(format!("send request to {uri_str}"), timeout))?;
     if let Err(err) = resp {
-        error!(
-            "send request to store failed, store {}, err {:?}, uri {:?}",
-            store.id, err, uri_str
-        );
+        error!("send request to store failed"; "store" => store.id, "err" => ?err, "uri" => ?uri_str);
         return Err(HttpRequestError::Http(uri_str, err).into());
     }
     let resp = resp.unwrap();
@@ -128,10 +91,8 @@ pub async fn send_request_to_store(
         let body = body.unwrap_or_default();
         if !is_pb_resp {
             let err_msg = body.to_str_lossy().to_string();
-            error!(
-                "send request to store failed, store {}, status {:?}, err {}, uri {:?}",
-                store.id, status, err_msg, uri_str
-            );
+            error!("send request to store failed"; "store" => store.id, "uri" => ?uri_str,
+                "err" => &err_msg, "status" => ?status);
             return Err(Error::HttpError(status, err_msg));
         } else {
             let mut err = kvproto::errorpb::Error::default();
@@ -139,10 +100,8 @@ pub async fn send_request_to_store(
                 debug_assert!(false, "body: {:?}: {:?}", body, e);
                 box_err!("invalid errorpb::Error: {:?}", e)
             })?;
-            error!(
-                "send request to store failed, store {}, status {:?}, err {:?}, uri {:?}",
-                store.id, status, err, uri_str
-            );
+            error!("send request to store failed"; "store" => store.id, "uri" => ?uri_str,
+                "err" => ?err, "status" => ?status);
             return Err(Error::HttpPbError(status, err));
         }
     }
@@ -219,15 +178,6 @@ pub fn generate_etcd_connect_opt(security: &SecurityConfig) -> Result<ConnectOpt
         )),
         Err(e) => Err(box_err!("Load security fail {:?}", e)),
     }
-}
-
-pub fn load_rf_engine_meta(rf: &rfengine::RfEngine, peer_id: u64) -> Option<kvenginepb::ChangeSet> {
-    rf.get_state(peer_id, rfengine::KV_ENGINE_META_KEY)
-        .map(|engine_meta_val| {
-            let mut cs = kvenginepb::ChangeSet::new();
-            cs.merge_from_bytes(&engine_meta_val).unwrap();
-            cs
-        })
 }
 
 pub fn load_peer_raft_state(
@@ -349,25 +299,29 @@ macro_rules! step_error( ($($args:tt)+) => {
     }
 };);
 
-pub fn retain_sst_files(files: Vec<TableFile>, s3fs: &S3Fs) -> Result<usize> {
+pub fn retain_sst_files(files: Vec<TableFile>, dfs: Arc<dyn Dfs>) -> Result<usize> {
     let mut idx = 0;
     let mut total_cnt = 0;
     while idx < files.len() {
         let end_idx = std::cmp::min(files.len(), idx + MAX_S3_REQ_BATCH_SIZE);
-        total_cnt += retain_sst_files_in_batch(&files[idx..end_idx], s3fs, idx == 0)?;
+        total_cnt += retain_sst_files_in_batch(&files[idx..end_idx], dfs.clone(), idx == 0)?;
         idx = end_idx;
     }
     Ok(total_cnt)
 }
 
-fn retain_sst_files_in_batch(files: &[TableFile], s3fs: &S3Fs, first_batch: bool) -> Result<usize> {
-    let runtime = s3fs.get_runtime();
+fn retain_sst_files_in_batch(
+    files: &[TableFile],
+    dfs: Arc<dyn Dfs>,
+    first_batch: bool,
+) -> Result<usize> {
+    let runtime = dfs.get_runtime();
     let file_cnt = files.len();
     let mut handles = Vec::with_capacity(file_cnt);
     for f in files {
-        let s3fs = s3fs.clone();
-        let file_key = s3fs.file_key(f.id, f.ftype);
-        handles.push(runtime.spawn(async move { s3fs.retain_file(&file_key).await }));
+        let dfs = dfs.clone();
+        let file_key = dfs.file_key(f.id, f.ftype);
+        handles.push(runtime.spawn(async move { dfs.retain_file(&file_key).await }));
     }
     // To avoid too much request to cause s3 SlowDown issue.
     if !first_batch {
@@ -422,7 +376,7 @@ async fn fetch_rfengine_wal_chunk(
 
 pub struct ReplayWalLogsContext<'a> {
     pub pd_client: Arc<dyn PdClient>,
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn Dfs>,
     pub store_id: u64,
     pub cluster_backup: &'a ClusterBackupMeta,
     pub rf_engine: &'a RfEngine,
@@ -470,7 +424,7 @@ pub fn replay_wal_logs_from_backup(
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in snap_epoch + 1..=backup_epoch {
-        let (chunks, last_chunk, _) = collect_wal_chunks_with_retry(
+        let (chunks, online_chunk, _) = collect_wal_chunks_with_retry(
             tag,
             &collect_ctx,
             epoch_id,
@@ -481,7 +435,7 @@ pub fn replay_wal_logs_from_backup(
             tag,
             ctx,
             chunks,
-            last_chunk,
+            online_chunk,
             epoch_id,
             backup_epoch,
             backup_offset,
@@ -508,7 +462,8 @@ fn replay_wal_logs_from_archive(
 
     let wal_addrs = get_archived_wal_addresses(&store_meta)?;
     for (epoch, addrs) in wal_addrs {
-        let chunks = get_archived_wals_from_addresses(&ctx.dfs, date, addrs)?;
+        let chunks =
+            get_archived_wals_from_addresses(ctx.dfs.clone(), date, addrs, ctx.cache_dir.clone())?;
         replay_wal_chunks(tag, ctx, chunks, None, epoch, backup_epoch, backup_offset)?;
     }
 
@@ -517,12 +472,14 @@ fn replay_wal_logs_from_archive(
 
 pub struct CollectWalChunksContext {
     pub pd_client: Arc<dyn PdClient>,
-    pub dfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn Dfs>,
     pub store_id: u64,
     pub complete_wal_chunks: bool,
     pub fetch_wal_timeout: Duration,
     pub cache_dir: Option<PathBuf>,
     pub wal_chunks_cache: Option<ObjectCacheWithHook>,
+    /// Whether to retry for `Error::WalChunkIntegrityError`.
+    pub retry_for_wal_chunk_integrity_error: bool,
 }
 
 impl From<&ReplayWalLogsContext<'_>> for CollectWalChunksContext {
@@ -535,6 +492,7 @@ impl From<&ReplayWalLogsContext<'_>> for CollectWalChunksContext {
             fetch_wal_timeout: ctx.fetch_wal_timeout,
             cache_dir: ctx.cache_dir.clone(),
             wal_chunks_cache: ctx.wal_chunks_cache.clone(),
+            retry_for_wal_chunk_integrity_error: true,
         }
     }
 }
@@ -577,14 +535,14 @@ pub fn collect_wal_chunks_with_retry(
         || {
             if let Some(cache_dir) = &ctx.cache_dir {
                 collect_all_chunk_files_with_cache_dir(
-                    ctx.dfs.as_ref(),
+                    ctx.dfs.clone(),
                     epoch_id,
                     chunk_metas.clone(),
                     cache_dir,
                 )
             } else {
                 collect_all_chunk_files(
-                    ctx.dfs.as_ref(),
+                    ctx.dfs.clone(),
                     epoch_id,
                     chunk_metas.clone(),
                     ctx.wal_chunks_cache.as_ref(),
@@ -649,28 +607,21 @@ fn collect_wal_chunk_metas(
 
     // Get integral WAL chunk files.
     let check_last = end_off == u64::MAX;
-    match get_integral_wal_chunks(&chunk_metas) {
-        Ok((integral_chunks, last_end_off, has_last_chunk)) => {
-            let ok = if check_last {
-                has_last_chunk
-            } else {
-                last_end_off >= end_off
-            };
-            if ok {
-                Ok((integral_chunks, last_end_off))
-            } else {
-                error!("{} collect wal chunk keys: chunks not ready", tag;
-                    "epoch" => epoch_id, "end_off" => end_off, "last_end_off" => last_end_off, "integral_chunks" => ?integral_chunks);
-                Err(Error::WalChunkIntegrityError(format!(
-                    "chunks not ready for offset {end_off}"
-                )))
-            }
-        }
-        Err(msg) => {
-            error!("{} collect wal chunk keys: integrity check failed", tag;
-                "epoch" => epoch_id, "end_off" => end_off, "chunks" => ?chunk_metas, "msg" => &msg);
-            Err(Error::WalChunkIntegrityError(msg))
-        }
+    let (integral_chunks, last_end_off, has_last_chunk) =
+        get_integral_wal_chunks(&chunk_metas, epoch_id);
+    let ok = if check_last {
+        has_last_chunk
+    } else {
+        last_end_off >= end_off
+    };
+    if ok {
+        Ok((integral_chunks, last_end_off))
+    } else {
+        error!("{} collect wal chunk keys: chunks not ready", tag;
+            "epoch" => epoch_id, "end_off" => end_off, "last_end_off" => last_end_off, "integral_chunks" => ?integral_chunks);
+        Err(Error::WalChunkIntegrityError(format!(
+            "chunks not ready for offset {end_off}"
+        )))
     }
 }
 
@@ -694,8 +645,10 @@ fn collect_complete_wal_chunk_metas_with_retry(
         |err| -> bool {
             match err {
                 Error::WalChunkIntegrityError(msg) => {
-                    warn!("{} collect complete wal chunk keys: wal chunk integrity check failed", tag; "msg" => msg);
-                    true
+                    let retry = ctx.retry_for_wal_chunk_integrity_error;
+                    warn!("{} collect complete wal chunk keys: wal chunk integrity check failed", tag;
+                        "msg" => msg, "retry" => retry);
+                    retry
                 }
                 _ => {
                     error!("{} collect complete wal chunk keys: failed", tag; "err" => ?err);
@@ -825,7 +778,7 @@ fn collect_wal_chunk_metas_with_online_rfengine(
 // size about 512MB (see `target_file_size`) at most, so it's safe to keep all
 // data in memory.
 fn collect_all_chunk_files(
-    dfs: &S3Fs,
+    dfs: Arc<dyn Dfs>,
     epoch_id: u32,
     chunk_metas: Vec<WalChunkMeta>,
     wal_chunks_cache: Option<&ObjectCacheWithHook>,
@@ -837,7 +790,7 @@ fn collect_all_chunk_files(
 
     let runtime = dfs.get_runtime();
     let mut chunks = runtime.block_on(get_objects_with_cache(
-        dfs,
+        dfs.clone(),
         chunk_metas_with_option,
         wal_chunks_cache,
     ))?;
@@ -858,7 +811,7 @@ fn collect_all_chunk_files(
 }
 
 fn collect_all_chunk_files_with_cache_dir(
-    dfs: &S3Fs,
+    dfs: Arc<dyn Dfs>,
     epoch_id: u32,
     chunk_metas: Vec<WalChunkMeta>,
     cache_dir: &Path,
@@ -870,7 +823,7 @@ fn collect_all_chunk_files_with_cache_dir(
 
     let runtime = dfs.get_runtime();
     let mut chunks = runtime.block_on(get_objects_to_files(
-        dfs,
+        dfs.clone(),
         chunk_metas_with_option,
         cache_dir,
     ))?;
@@ -914,11 +867,21 @@ pub fn assemble_wal_chunks(
             AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
         }
         (false, _) => {
-            let wal_chunks = chunks
-                .into_iter()
-                .map(|x| x.must_into_local_file())
-                .collect::<Vec<_>>();
-            AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
+            let without_meta = chunks.first().unwrap().without_meta();
+            if without_meta {
+                let wal_chunks = chunks
+                    .into_iter()
+                    .map(|x| x.must_into_local_file_without_meta())
+                    .collect::<Vec<_>>();
+                let local_wal = assemble_wal_chunks_to_wal_file(wal_chunks)?;
+                AssembledWalData::Local(LocalWal::new(local_wal))
+            } else {
+                let wal_chunks = chunks
+                    .into_iter()
+                    .map(|x| x.must_into_local_file())
+                    .collect::<Vec<_>>();
+                AssembledWalData::LocalChunks(LocalWalChunks::new(wal_chunks))
+            }
         }
     })
 }
@@ -982,7 +945,7 @@ fn replay_wal_chunks(
 }
 
 pub fn collect_snapshot_meta_rlog_files(
-    dfs: Arc<S3Fs>,
+    dfs: Arc<dyn Dfs>,
     prefix: &str,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
@@ -1005,9 +968,9 @@ pub fn collect_snapshot_meta_rlog_files(
         "try to find snapshot before backup epoch {} for store {} ",
         epoch_id, store_id,
     );
-    let snap_key = find_latest_snapshot(dfs.clone(), prefix, store_meta)?;
-    let snap_epoch = parse_epoch_from_snapshot_key(snap_key.as_deref());
-    if snap_epoch.is_none() {
+    let snap_key = find_latest_snapshot(dfs.clone(), prefix, store_id, epoch_id)?;
+    let snap_delayed_to_epoch = parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref());
+    if snap_delayed_to_epoch.is_none() {
         // If no snapshot available and the epoch_id > MAX_EPOCH_BACKWARD, it means
         // data incomplete.
         if epoch_id > MAX_EPOCH_BACKWARD {
@@ -1028,15 +991,15 @@ pub fn collect_snapshot_meta_rlog_files(
             ..Default::default()
         });
     }
-    let snap_epoch = snap_epoch.unwrap();
+    let snap_delayed_to_epoch = snap_delayed_to_epoch.unwrap();
     info!(
-        "fetch last snapshot {} snap epoch {} before backup epoch {} for store {}",
+        "fetch last snapshot {} snap_delayed_to_epoch {} before backup epoch {} for store {}",
         snap_key.as_deref().unwrap(),
-        snap_epoch,
+        snap_delayed_to_epoch,
         epoch_id,
         store_id
     );
-    let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
+    let store_meta_key = snapshot_store_meta_key(store_id, snap_delayed_to_epoch);
     let full_key = format!("{}/{}", dfs.get_prefix(), store_meta_key);
     let meta_data = dfs
         .get_runtime()
@@ -1059,7 +1022,9 @@ pub fn collect_snapshot_meta_rlog_files(
     store_backup_meta
         .merge_from_bytes(meta_data.chunk())
         .unwrap();
-    assert_eq!(snap_epoch, store_backup_meta.get_manifest().epoch_id);
+    let snap_epoch = store_backup_meta.get_manifest().get_epoch_id();
+    let delayed_epoches = store_backup_meta.get_manifest().get_delayed_epoches();
+    assert_eq!(snap_delayed_to_epoch, snap_epoch + delayed_epoches);
 
     info!(
         "collect snapshot rlog {:?} for store {}",
@@ -1156,15 +1121,15 @@ impl fmt::Debug for StoreRlog {
 pub fn collect_store_wal_rlog_files(
     tag: &str,
     pd_client: Arc<dyn PdClient>,
-    s3fs: Arc<S3Fs>,
+    dfs: Arc<dyn Dfs>,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
     timeout: Duration,
 ) -> Result<StoreWalRlog> {
     // collect snap files.
     let store_rlog = collect_snapshot_meta_rlog_files(
-        s3fs.clone(),
-        &s3fs.get_prefix(),
+        dfs.clone(),
+        &dfs.get_prefix(),
         cluster_backup,
         store_id,
         None,
@@ -1181,12 +1146,13 @@ pub fn collect_store_wal_rlog_files(
     let mut wals = Vec::with_capacity((backup_epoch - store_rlog.snap_epoch) as usize);
     let ctx = CollectWalChunksContext {
         pd_client,
-        dfs: s3fs,
+        dfs,
         store_id,
         complete_wal_chunks: true,
         fetch_wal_timeout: timeout,
         cache_dir: None, // TODO: cache_dir
         wal_chunks_cache: None,
+        retry_for_wal_chunk_integrity_error: true,
     };
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
@@ -1213,13 +1179,16 @@ pub fn collect_store_wal_rlog_files(
 }
 
 /// Return full path of incremental backups in S3.
+///
+/// Note: The `start_date + start_time` are inclusive.
 pub async fn get_all_incremental_backups(
-    s3fs: &S3Fs,
+    dfs: &dyn Dfs,
     start_date: &chrono::NaiveDate,
     start_time: Option<&NaiveTime>,
     max_count: usize,
 ) -> dfs::Result<(Vec<IncrementalBackupFile>, bool)> {
     let mut files = Vec::with_capacity(std::cmp::min(max_count, 1000));
+    // No ".meta" postfix to make `start_date + start_time` inclusive.
     let mut start_key = format!(
         "{}/{}",
         start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
@@ -1232,7 +1201,7 @@ pub async fn get_all_incremental_backups(
     let mut reach_limit = false;
     loop {
         // TODO: pass in `max_count` for limit.
-        match s3fs.list(&start_key, Some(prefix), None).await {
+        match dfs.list(&start_key, Some(prefix), None).await {
             Ok((backup_files, more, next_start_after)) => {
                 let mut inc_files = backup_files
                     .into_iter()
@@ -1257,17 +1226,17 @@ pub async fn get_all_incremental_backups(
 }
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
-pub async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
+pub async fn get_latest_backup_meta(dfs: &dyn Dfs, cluster_id: u64) -> Result<ClusterBackupMeta> {
     let now = Utc::now();
-    let (files, _) = get_all_incremental_backups(s3fs, &now.date_naive(), None, usize::MAX).await?;
+    let (files, _) = get_all_incremental_backups(dfs, &now.date_naive(), None, usize::MAX).await?;
     if files.is_empty() {
         return Err(Error::MetaNotFound(cluster_id));
     }
     // Incremental backup file name is generated with `backup_file_full_path` named
     // by creation time. The last should be the latest one.
     let last_file = files.last().unwrap();
-    let full_path = last_file.full_path(&s3fs.get_prefix());
-    let object = s3fs
+    let full_path = last_file.full_path(&dfs.get_prefix());
+    let object = dfs
         .get_object(
             full_path.clone(),
             full_path.clone(),
@@ -1289,11 +1258,11 @@ pub async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<Clus
     Ok(meta)
 }
 
-pub fn check_store_id_exists(s3fs: &S3Fs, store_id: u64) -> Result<bool> {
+pub fn check_store_id_exists(dfs: &dyn Dfs, store_id: u64) -> Result<bool> {
     let prefix = format!("store_backup/{:016x}/", store_id);
-    let (files, ..) = s3fs
+    let (files, ..) = dfs
         .get_runtime()
-        .block_on(s3fs.list("", Some(&prefix), None))?;
+        .block_on(dfs.list("", Some(&prefix), None))?;
     Ok(!files.is_empty())
 }
 
@@ -1363,12 +1332,11 @@ impl RegionMetaGetter {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TableFile {
     pub(crate) id: u64,
     pub(crate) ftype: kvengine::dfs::FileType,
-    /// Estimated file size in bytes. Used for rate limiting pre-consume.
-    pub(crate) size: u64,
+    pub(crate) shard_id: u64,
 }
 
 pub fn with_retry<T, E, F, FnOnError, FnNextSleep>(
@@ -1519,7 +1487,7 @@ impl ObjectMeta for WalChunkMeta {
 
 // Note: The order of metas in result will change.
 pub async fn get_objects_to_files<M>(
-    dfs: &S3Fs,
+    dfs: Arc<dyn Dfs>,
     metas: Vec<(M, GetObjectOptions)>,
     dir: &Path,
 ) -> Result<Vec<(M, TempLocalObject)>>
@@ -1532,18 +1500,17 @@ where
         let path = dir.join(meta_key.replace('/', "_"));
         let dfs = dfs.clone();
         async move {
-            let build_writer = move || -> io::Result<_> {
-                let temp_obj = TempLocalObject::create(path.clone())?;
-                Ok(BufWriter::new(temp_obj))
-            };
             match dfs
-                .get_object_to_writer(full_key, meta_key, opts, build_writer)
+                .get_object_to_path(full_key, meta_key, opts, &path)
                 .await
             {
-                Ok((writer, len)) => {
-                    let temp_obj = box_try!(writer.into_inner()); // Writer will flush here.
-                    debug_assert_eq!(temp_obj.len, len);
-                    Ok((meta, temp_obj))
+                Ok(len) => {
+                    let local_obj = LocalObject {
+                        file: None,
+                        path: Arc::new(path),
+                        len,
+                    };
+                    Ok((meta, TempLocalObject::from(local_obj)))
                 }
                 Err(err) => Err(Error::DfsError(err)),
             }
@@ -1563,7 +1530,7 @@ where
 
     let mut objects = vec![];
     while let Some(res) = join_set.join_next().await {
-        let res = res.expect("task panic")?;
+        let res = box_try_join!(res)?;
         objects.push(res);
     }
     Ok(objects)
@@ -1572,7 +1539,7 @@ where
 // Note: The order of metas in result will change.
 // TODO: eliminate duplicated codes with `get_objects_to_files`.
 pub async fn get_objects_with_cache<M>(
-    dfs: &S3Fs,
+    dfs: Arc<dyn Dfs>,
     metas: Vec<(M, GetObjectOptions)>,
     cache: Option<&ObjectCacheWithHook>,
 ) -> Result<Vec<(M, Bytes)>>
