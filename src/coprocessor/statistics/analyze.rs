@@ -430,9 +430,9 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         }
         info!(
             "handle_sst_metadata: target_table_id={}, table_row_count={}, \
-             sst_count={}, ssts_with_stats={}",
+             sst_count={}, ssts_with_stats={}, memtable_count={}",
             target_table_id, table_row_count,
-            merged.sst_count, merged.ssts_with_stats,
+            merged.sst_count, merged.ssts_with_stats, merged.memtable_count,
         );
 
         // Build per-column FM sketches in columns_info order.

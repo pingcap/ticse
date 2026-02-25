@@ -351,6 +351,8 @@ pub struct MergedStats {
     pub sst_count: u32,
     /// Number of SSTs that had companion stats files.
     pub ssts_with_stats: u32,
+    /// Number of memtables examined.
+    pub memtable_count: u32,
 }
 
 impl SnapAccess {
@@ -370,6 +372,21 @@ impl SnapAccess {
             shard_start.len(),
             shard_end.len(),
         );
+
+        // Merge memtable stats.
+        let mem_tbl_count = self.data.mem_tbls.len();
+        for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
+            let skl = mem_tbl.get_cf(WRITE_CF);
+            let stats_data = stats_compute::compute_stats_for_memtable(skl);
+            if let Ok(sf) = StatsFile::open(&stats_data) {
+                Self::merge_one_stats_file(&mut merged, &sf);
+            }
+            merged.memtable_count += 1;
+            info!(
+                "merge_sst_stats: memtable[{}/{}]",
+                i, mem_tbl_count,
+            );
+        }
 
         // Merge L0 stats.
         let l0_count = self.data.l0_tbls.len();

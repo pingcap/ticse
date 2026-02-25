@@ -19,6 +19,7 @@ use crate::{
     NUM_CFS, WRITE_CF, next,
     table::{
         file::InMemFile,
+        memtable::skl_ext::SkipListExt,
         sstable::{BlockCache, SsTable},
         stats_file::StatsFileBuilder,
         table::Iterator,
@@ -71,6 +72,32 @@ pub fn compute_stats_for_table(sst: &SsTable) -> Vec<u8> {
         stats_builder.observe_entry(it.key().deref(), val.get_value(), commit_ts);
 
         next!(it);
+    }
+    stats_builder.finish_block();
+    stats_builder.finish()
+}
+
+/// Compute a companion stats file from a memtable's WRITE_CF SkipListExt.
+///
+/// Same pattern as `compute_stats_for_table()` but without block position
+/// tracking (memtables have no blocks). All entries are treated as a single
+/// logical block.
+pub fn compute_stats_for_memtable(skl: &SkipListExt) -> Vec<u8> {
+    let mut stats_builder = StatsFileBuilder::new(STATS_SAMPLE_DENOMINATOR);
+    let mut it = skl.new_iterator(false);
+    it.rewind();
+    while it.valid() {
+        let val = it.value();
+        let commit_ts = {
+            let um = val.user_meta();
+            if um.len() == crate::USER_META_SIZE {
+                crate::UserMeta::from_slice(um).commit_ts
+            } else {
+                0
+            }
+        };
+        stats_builder.observe_entry(it.key().deref(), val.get_value(), commit_ts);
+        it.next();
     }
     stats_builder.finish_block();
     stats_builder.finish()
