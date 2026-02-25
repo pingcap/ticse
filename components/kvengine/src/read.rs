@@ -2295,7 +2295,7 @@ pub struct Iterator {
     skip_blob: bool,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
-    
+
     is_blob_value_read: bool,
     // extra value read size for blob value.
     total_blob_read_size: usize,
