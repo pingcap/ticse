@@ -44,7 +44,7 @@ use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
 use rfstore::{
     RaftStoreRouter,
-    store::{Callback, CustomBuilder, cmd_resp::message_error},
+    store::{Callback, CustomBuilder, StoreMsg, cmd_resp::message_error},
 };
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
@@ -489,6 +489,11 @@ impl ServerCluster {
             }
         }
         None
+    }
+
+    pub fn send_store_msg(&self, node_id: u16, msg: StoreMsg) {
+        let server = self.servers.get(&node_id).unwrap();
+        server.get_raft_router().send_store_msg(msg);
     }
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
