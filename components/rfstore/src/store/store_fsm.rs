@@ -148,9 +148,9 @@ impl RaftBatchSystem {
     ) -> Result<()> {
         assert!(self.workers.is_none());
 
-        let (kvdb_dir, kvdb_wal_dir) = (engines.kv.db_dir(), engines.kv.wal_dir());
-        assert!(kvdb_dir.is_some() && kvdb_wal_dir.is_none());
-        let kvdb_dir_str = kvdb_dir.unwrap().to_str().unwrap();
+        let kvdb_dirs = engines.kv.db_dirs();
+        let kvdb_wal_dir = engines.kv.wal_dir();
+        assert!(!kvdb_dirs.is_empty() && kvdb_wal_dir.is_none());
         let (rfdb_dir, rf_wal_dir) = (engines.raft.db_dir(), engines.raft.wal_dir());
         assert!(rfdb_dir.is_some() && rf_wal_dir.is_some());
         let (rfdb_dir_str, rf_wal_dir_str) = (
@@ -161,7 +161,7 @@ impl RaftBatchSystem {
         // Optimize Rfstore configurations if necessary.
         {
             cfg.update(|conf| {
-                conf.optimize_for(rf_wal_dir_str, rfdb_dir_str, kvdb_dir_str);
+                conf.optimize_for(rf_wal_dir_str, rfdb_dir_str, kvdb_dirs);
                 Ok::<(), ()>(())
             })
             .unwrap();
@@ -181,12 +181,19 @@ impl RaftBatchSystem {
             let disk_check_scheduler =
                 background_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
-            // Inspect disk of kvengine if necessary.
-            let kvengine_independent_with_rfengine =
-                path_in_diff_mount_point(rfdb_dir_str, kvdb_dir_str)
-                    && path_in_diff_mount_point(rf_wal_dir_str, kvdb_dir_str);
-            if kvengine_independent_with_rfengine {
-                let disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
+            // Inspect kvengine disks that are not on rfengine mounts.
+            let independent_kvdb_dirs = kvdb_dirs
+                .iter()
+                .filter(|dir| {
+                    dir.to_str().is_none_or(|dir| {
+                        path_in_diff_mount_point(rfdb_dir_str, dir)
+                            && path_in_diff_mount_point(rf_wal_dir_str, dir)
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !independent_kvdb_dirs.is_empty() {
+                let disk_check_runner = DiskCheckRunner::new_multi(independent_kvdb_dirs);
                 let disk_check_scheduler =
                     background_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
@@ -476,24 +483,35 @@ impl RaftBatchSystem {
         if !need_update_disk_status {
             info!("ignore updating disk status as no reserve space is set");
         }
-        let kvdb_data_dir = engines.kv.db_dir().unwrap().to_str().unwrap();
+        let kvdb_data_dirs = engines.kv.db_dirs().to_vec();
+        assert!(!kvdb_data_dirs.is_empty());
         let (rfdb_data_dir, rfdb_wal_dir) = (
-            engines.raft.db_dir().unwrap().to_str().unwrap(),
-            engines.raft.wal_dir().unwrap().to_str().unwrap(),
+            engines.raft.db_dir().unwrap().to_path_buf(),
+            engines.raft.wal_dir().unwrap().to_path_buf(),
         );
-        let separated_raft_mount_path = path_in_diff_mount_point(kvdb_data_dir, rfdb_data_dir);
+        let (rfdb_data_dir_str, rfdb_wal_dir_str) = (
+            rfdb_data_dir.to_str().unwrap(),
+            rfdb_wal_dir.to_str().unwrap(),
+        );
+        let separated_raft_mount_path = kvdb_data_dirs.iter().all(|dir| {
+            dir.to_str()
+                .is_none_or(|dir| path_in_diff_mount_point(rfdb_data_dir_str, dir))
+        });
         let (separated_raft_auxillay_mount_path, separated_raft_auxiliary_with_kvdb) = {
-            let seperated_with_kvdb = path_in_diff_mount_point(rfdb_wal_dir, kvdb_data_dir);
-            let seperated_with_raft = path_in_diff_mount_point(rfdb_wal_dir, rfdb_data_dir);
+            let seperated_with_kvdb = kvdb_data_dirs.iter().all(|dir| {
+                dir.to_str()
+                    .is_none_or(|dir| path_in_diff_mount_point(rfdb_wal_dir_str, dir))
+            });
+            let seperated_with_raft = path_in_diff_mount_point(rfdb_wal_dir_str, rfdb_data_dir_str);
             (
                 seperated_with_kvdb && seperated_with_raft,
                 seperated_with_kvdb,
             )
         };
         let disk_usage_checker = DiskUsageChecker::new(
-            kvdb_data_dir.to_string(),
-            rfdb_data_dir.to_string(),
-            Some(rfdb_wal_dir.to_string()),
+            kvdb_data_dirs,
+            rfdb_data_dir,
+            Some(rfdb_wal_dir),
             separated_raft_mount_path,
             separated_raft_auxillay_mount_path,
             separated_raft_auxiliary_with_kvdb,

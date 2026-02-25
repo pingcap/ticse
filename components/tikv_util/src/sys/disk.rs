@@ -126,6 +126,14 @@ pub fn get_capacity(dir: impl AsRef<Path>) -> io::Result<u64> {
 
 /// get_disk_stats returns (total, available) disk space in bytes.
 pub fn get_disks_stats(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
+    fail_point!("mock_disk_space_stats", |stats| {
+        let stats = stats.unwrap();
+        let values = stats.split(',').collect::<Vec<_>>();
+        Ok((
+            values[0].parse::<u64>().unwrap(),
+            values[1].parse::<u64>().unwrap(),
+        ))
+    });
     let mut available_spaces = vec![];
 
     // It is possible that multiple dirs are created on the same device, in this
@@ -155,17 +163,4 @@ pub fn get_disks_stats(dirs: &[PathBuf]) -> io::Result<(u64, u64)> {
     let num_dirs = dirs.len() as u64;
     let available_space = available_spaces.into_iter().min().unwrap_or_default() * num_dirs;
     Ok((total_space, available_space))
-}
-
-pub fn get_disk_space_stats<P: AsRef<Path>>(path: P) -> std::io::Result<(u64, u64)> {
-    fail_point!("mock_disk_space_stats", |stats| {
-        let stats = stats.unwrap();
-        let values = stats.split(',').collect::<Vec<_>>();
-        Ok((
-            values[0].parse::<u64>().unwrap(),
-            values[1].parse::<u64>().unwrap(),
-        ))
-    });
-    let disk_stats = fs2::statvfs(path)?;
-    Ok((disk_stats.total_space(), disk_stats.available_space()))
 }

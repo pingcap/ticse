@@ -1,16 +1,18 @@
+use std::path::PathBuf;
+
 use health_controller::space_usage::DiskUsageChecker;
 use tikv_util::sys::disk;
 
 #[test]
 fn test_disk_usage_checker() {
-    let kvdb_path = "/tmp/tikv-kvdb".to_owned();
-    let raft_path = "/tmp/tikv-raft".to_owned();
-    let raft_spill_path = "/tmp/tikv-raft/spill".to_owned();
+    let kvdb_path = PathBuf::from("/tmp/tikv-kvdb");
+    let raft_path = PathBuf::from("/tmp/tikv-raft");
+    let raft_spill_path = PathBuf::from("/tmp/tikv-raft/spill");
 
     // Case 1: mock the kvdb and raft engine are not separated.
     fail::cfg("mock_disk_space_stats", "return(10000,5000)").unwrap();
     let disk_usage_checker = DiskUsageChecker::new(
-        kvdb_path.clone(),
+        vec![kvdb_path.clone()],
         raft_path.clone(),
         Some(raft_spill_path.clone()),
         false,
@@ -26,7 +28,7 @@ fn test_disk_usage_checker() {
     assert_eq!(raft_status, disk::DiskUsage::Normal);
 
     let disk_usage_checker = DiskUsageChecker::new(
-        kvdb_path.clone(),
+        vec![kvdb_path.clone()],
         raft_path.clone(),
         Some(raft_spill_path.clone()),
         false,
@@ -46,6 +48,28 @@ fn test_disk_usage_checker() {
     assert_eq!(disk_status, disk::DiskUsage::Normal);
     fail::remove("mock_disk_space_stats");
 
+    // Case 1.1: mock the checker works with multiple kvdb paths.
+    fail::cfg("mock_disk_space_stats", "return(8000,4000)").unwrap();
+    let disk_usage_checker = DiskUsageChecker::new(
+        vec![kvdb_path.clone(), PathBuf::from("/tmp/tikv-kvdb-2")],
+        raft_path.clone(),
+        Some(raft_spill_path.clone()),
+        false,
+        true,
+        false,
+        100,
+        100,
+        0,
+    );
+    let (disk_status, kvdb_status, raft_status, capacity, available) =
+        disk_usage_checker.inspect(3500, 1000);
+    assert_eq!(raft_status, disk::DiskUsage::Normal);
+    assert_eq!(kvdb_status, disk::DiskUsage::Normal);
+    assert_eq!(disk_status, disk::DiskUsage::Normal);
+    assert_eq!(capacity, 8000);
+    assert_eq!(available, 4000);
+    fail::remove("mock_disk_space_stats");
+
     // Case 2: mock the kvdb and raft engine are separated.
     fail::cfg(
             "mock_disk_space_stats",
@@ -53,7 +77,7 @@ fn test_disk_usage_checker() {
         )
         .unwrap();
     let disk_usage_checker = DiskUsageChecker::new(
-        kvdb_path.clone(),
+        vec![kvdb_path.clone()],
         raft_path.clone(),
         Some(raft_spill_path.clone()),
         true,
@@ -83,7 +107,7 @@ fn test_disk_usage_checker() {
         )
         .unwrap();
     let disk_usage_checker = DiskUsageChecker::new(
-        kvdb_path.clone(),
+        vec![kvdb_path.clone()],
         raft_path.clone(),
         Some(raft_spill_path.clone()),
         true,
@@ -116,7 +140,7 @@ fn test_disk_usage_checker() {
     )
     .unwrap();
     let disk_usage_checker = DiskUsageChecker::new(
-        kvdb_path.clone(),
+        vec![kvdb_path.clone()],
         raft_path.clone(),
         Some(raft_spill_path.clone()),
         true,

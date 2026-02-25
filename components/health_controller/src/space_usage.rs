@@ -1,5 +1,6 @@
 use std::{
     cmp,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -35,12 +36,12 @@ fn calculate_disk_usage(a: disk::DiskUsage, b: disk::DiskUsage) -> disk::DiskUsa
 /// manually.
 #[derive(Clone)]
 pub struct DiskUsageChecker {
-    /// The path of kv engine.
-    kvdb_path: String,
+    /// The data paths of kv engine.
+    kvdb_paths: Vec<PathBuf>,
     /// The path of raft engine.
-    raft_path: String,
+    raft_path: PathBuf,
     /// The path of auxiliary directory of raft engine if specified.
-    raft_auxiliary_path: Option<String>,
+    raft_auxiliary_path: Option<PathBuf>,
     /// Whether the main directory of raft engine is separated from kv engine.
     separated_raft_mount_path: bool,
     /// Whether the auxiliary directory of raft engine is separated from kv
@@ -61,9 +62,9 @@ pub struct DiskUsageChecker {
 
 impl DiskUsageChecker {
     pub fn new(
-        kvdb_path: String,
-        raft_path: String,
-        raft_auxiliary_path: Option<String>,
+        kvdb_paths: Vec<PathBuf>,
+        raft_path: PathBuf,
+        raft_auxiliary_path: Option<PathBuf>,
         separated_raft_mount_path: bool,
         separated_raft_auxiliary_mount_path: bool,
         separated_raft_auxiliary_and_kvdb_mount_path: bool,
@@ -72,7 +73,7 @@ impl DiskUsageChecker {
         config_disk_capacity: u64,
     ) -> Self {
         DiskUsageChecker {
-            kvdb_path,
+            kvdb_paths,
             raft_path,
             raft_auxiliary_path,
             separated_raft_mount_path,
@@ -110,13 +111,14 @@ impl DiskUsageChecker {
             if !self.separated_raft_mount_path || self.raft_almost_full_thd == 0 {
                 disk::DiskUsage::Normal
             } else {
-                let (raft_disk_cap, raft_disk_avail) = match disk::get_disk_space_stats(
-                    &self.raft_path,
-                ) {
+                let (raft_disk_cap, raft_disk_avail) = match disk::get_disks_stats(&[self
+                    .raft_path
+                    .clone()])
+                {
                     Err(e) => {
                         error!(
                             "get disk stat for raft engine failed";
-                            "raft_engine_path" => &self.raft_path,
+                            "raft_engine_path" => %self.raft_path.display(),
                             "err" => ?e
                         );
                         return (
@@ -141,13 +143,16 @@ impl DiskUsageChecker {
                             // checked.
                             assert!(self.raft_auxiliary_path.is_some());
                             let (auxiliary_disk_cap, auxiliary_disk_avail) =
-                                match disk::get_disk_space_stats(
-                                    self.raft_auxiliary_path.as_ref().unwrap(),
-                                ) {
+                                match disk::get_disks_stats(&[self
+                                    .raft_auxiliary_path
+                                    .as_ref()
+                                    .unwrap()
+                                    .to_path_buf()])
+                                {
                                     Err(e) => {
                                         error!(
                                             "get auxiliary disk stat for raft engine failed";
-                                            "raft_engine_path" => self.raft_auxiliary_path.as_ref().unwrap(),
+                                            "raft_engine_path" => %self.raft_auxiliary_path.as_ref().unwrap().display(),
                                             "err" => ?e
                                         );
                                         (0_u64, 0_u64)
@@ -176,11 +181,11 @@ impl DiskUsageChecker {
             }
         };
         // Check the disk space of kv engine.
-        let (disk_cap, disk_avail) = match disk::get_disk_space_stats(&self.kvdb_path) {
+        let (disk_cap, disk_avail) = match disk::get_disks_stats(&self.kvdb_paths) {
             Err(e) => {
                 error!(
                     "get disk stat for kv store failed";
-                    "kv_path" => &self.kvdb_path,
+                    "kv_paths" => ?self.kvdb_paths,
                     "err" => ?e
                 );
                 return (
