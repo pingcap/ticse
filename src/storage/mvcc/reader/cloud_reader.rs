@@ -115,8 +115,8 @@ impl CloudReader {
         let mut item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
         if item.user_meta_len() == 0 {
             let candidates = [
-                kvengine::encode_extra_txn_status_key_revbits(&raw_key, start_ts_u64),
-                kvengine::encode_extra_txn_status_key_desc(&raw_key, start_ts_u64),
+                kvengine::encode_extra_txn_status_key_revbits(raw_key, start_ts_u64),
+                kvengine::encode_extra_txn_status_key_desc(raw_key, start_ts_u64),
             ];
             for candidate in candidates {
                 if candidate.as_ref() == extra_key.as_ref() {
