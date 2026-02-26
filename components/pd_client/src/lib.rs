@@ -356,6 +356,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Returns PD leader client URLs for HTTP APIs.
+    fn get_leader_client_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Creates the cluster with cluster ID, node, stores and first Region.
     /// If the cluster is already bootstrapped, return ClusterBootstrapped
     /// error. When a node starts, if it finds nothing in the node and
