@@ -58,7 +58,7 @@ const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
 const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
 const DEFAULT_SHARED_POOL_NAME: &str = "ldw-shared";
 const DEFAULT_SHARED_MIN_REPLICAS: usize = 1;
-const DEFAULT_SHARED_MAX_REPLICAS: usize = 32;
+const DEFAULT_SHARED_MAX_REPLICAS: usize = 64;
 const DEFAULT_SHARED_SCALE_UP_TASKS_PER_POD: usize = 16;
 const DEFAULT_SHARED_MAX_TASKS_PER_POD: usize = 24;
 const DEFAULT_SHARED_IDLE_POD_EXPIRE_SEC: i64 = 60 * 10;
@@ -1661,20 +1661,24 @@ impl WorkerScaler {
             let desired = self.shared_desired_replicas(total_running_tasks + 1);
             let current_replicas = self.shared_pool_current_replicas().await.unwrap_or(0);
             if desired > current_replicas {
-                if let Err(err) = self
-                    .update_shared_replicas(self.config.shared_pool_name.clone(), desired)
+                self.update_shared_replicas(self.config.shared_pool_name.clone(), desired)
                     .await
-                {
-                    warn!("scale shared pool failed: {}", err);
-                }
-            }
-            self.wait_shared_pod_ready(Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
+                    .map_err(|err| {
+                        Error::K8sError(format!("scale shared pool to {} failed: {}", desired, err))
+                    })?;
+
+                let wait_pod_id = desired.saturating_sub(1);
+                self.wait_shared_pod_ready(
+                    wait_pod_id,
+                    Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT),
+                )
                 .await
                 .map_err(|err| Error::CheckError(err.to_string()))?;
-            if let Err(err) = self.refresh_shared_pods().await {
-                warn!("refresh shared pool pods failed: {}", err);
+                if let Err(err) = self.refresh_shared_pods().await {
+                    warn!("refresh shared pool pods failed: {}", err);
+                }
+                candidates = self.shared_pool_candidates().await?;
             }
-            candidates = self.shared_pool_candidates().await?;
         }
 
         if candidates.is_empty() {
@@ -1781,26 +1785,31 @@ impl WorkerScaler {
         Ok(candidates)
     }
 
-    async fn wait_shared_pod_ready(&self, timeout: Duration) -> kube::Result<()> {
+    async fn wait_shared_pod_ready(&self, pod_id: usize, timeout: Duration) -> kube::Result<()> {
         let start = Instant::now();
-        let list_params = ListParams::default()
-            .labels(&self.config.shared_label_selector())
-            .timeout(15);
+        let shared_name = self.config.shared_pool_name.clone();
+        let pod_name = format!("{}-{}", shared_name, pod_id);
         loop {
             if start.saturating_elapsed() > timeout {
                 return Err(kube::Error::Service(box_err!(
-                    "wait shared pool pod ready timeout"
+                    "wait shared pool pod {} ready timeout",
+                    pod_name
                 )));
             }
-            let pods = self.pod_api.list(&list_params).await?;
-            let has_running = pods.items.iter().any(|pod| {
-                pod.status
-                    .as_ref()
-                    .and_then(|status| status.phase.as_deref())
-                    == Some("Running")
-            });
-            if has_running {
-                return Ok(());
+
+            match self.pod_api.get(&pod_name).await {
+                Ok(pod) => {
+                    let is_running = pod
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.phase.as_deref())
+                        == Some("Running");
+                    if is_running {
+                        return Ok(());
+                    }
+                }
+                Err(kube::Error::Api(err)) if err.code == 404 => {}
+                Err(err) => return Err(err),
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
