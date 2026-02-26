@@ -25,7 +25,7 @@ fn test_set_block_returns_error_on_io_failure() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let sst_path = tmp_dir.path().join("test.sst");
     std::fs::write(&sst_path, &buf).unwrap();
-    let local_file = LocalFile::open(1, sst_path, None, false).unwrap();
+    let local_file = LocalFile::open(1, &sst_path, false).unwrap();
     let cache = BlockCache::new(BlockCacheType::None, 0, 0);
     let sst = SsTable::new(Arc::new(local_file), cache, None).unwrap();
     let mut iter = sst.new_iterator(false, false);

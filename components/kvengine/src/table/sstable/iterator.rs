@@ -284,6 +284,9 @@ impl TableIterator {
             Ok(b) => b,
             Err(e) => {
                 self.err = Some(e);
+                self.bi.b.clear();
+                self.bi.reset_current_entry();
+                self.key_buf.clear();
                 return false;
             }
         };
@@ -309,6 +312,8 @@ impl TableIterator {
             Ok(b) => b,
             Err(e) => {
                 self.err = Some(e);
+                self.old_bi.b.clear();
+                self.old_bi.reset_current_entry();
                 return false;
             }
         };
