@@ -822,9 +822,7 @@ fn test_split_pessimistic_locks_with_concurrent_rollback() {
         )])
         .unwrap();
 
-    let ctx = client
-        .new_rpc_ctx(region_id, &key)
-        .unwrap();
+    let ctx = client.new_rpc_ctx(region_id, &key).unwrap();
     let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
     let mut req = kvrpcpb::BatchRollbackRequest::default();
@@ -896,7 +894,8 @@ fn test_split_pessimistic_locks_with_concurrent_rollback() {
 
     let resp = resp_rx.recv_timeout(Duration::from_millis(1000)).unwrap();
     assert!(
-        resp.get_region_error().has_epoch_not_match() || resp.get_region_error().has_stale_command(),
+        resp.get_region_error().has_epoch_not_match()
+            || resp.get_region_error().has_stale_command(),
         "{:?}",
         resp
     );
@@ -960,9 +959,7 @@ fn test_in_memory_pessimistic_lock_mark_deleted_and_removes_after_apply() {
             )])
             .unwrap();
 
-        let ctx = client
-            .new_rpc_ctx(region_id, &prewrite_key)
-            .unwrap();
+        let ctx = client.new_rpc_ctx(region_id, &prewrite_key).unwrap();
         let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
         let mut mutation = kvrpcpb::Mutation::default();
@@ -1049,9 +1046,7 @@ fn test_in_memory_pessimistic_lock_mark_deleted_and_removes_after_apply() {
             )])
             .unwrap();
 
-        let ctx = client
-            .new_rpc_ctx(region_id, &rollback_key)
-            .unwrap();
+        let ctx = client.new_rpc_ctx(region_id, &rollback_key).unwrap();
         let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
         let mut req = kvrpcpb::BatchRollbackRequest::default();
