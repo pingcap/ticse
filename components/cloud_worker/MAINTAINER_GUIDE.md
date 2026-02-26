@@ -158,7 +158,8 @@ Key categories and why they exist:
   - `memory_upper_threshold` caps memory usage for snapshots and compaction.
   - `memory_profile_auto_dump.usage_threshold` controls when heap profile
     auto-dump is triggered (default 80%).
-  - Auto dump uploads one symbolized heap pprof object (`.heap.raw`) per dump.
+  - Auto dump uploads two symbolized heap profile objects per dump:
+    pprof (`.heap.raw`) and flamegraph SVG (`.heap.svg`).
   - `memory_profile_auto_dump.rearm_usage_threshold` controls when auto-dump is
     re-armed after one trigger (default 60%).
   - `memory_profile_auto_dump.trigger_hold_duration` requires sustained high

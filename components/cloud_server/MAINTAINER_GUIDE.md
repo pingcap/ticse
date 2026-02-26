@@ -1094,7 +1094,6 @@ Where metrics come from.
 
 Startup info metrics.
 - SERVER_INFO_GAUGE_VEC records build version and startup timestamp.
-- MEMORY_USAGE_GAUGE is updated on a periodic timer.
 
 Logging practices.
 - Startup logs record key configuration and addresses.
