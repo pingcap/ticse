@@ -317,7 +317,9 @@ impl EventHub {
                     data.collect_metrics(metrics);
                     metrics.clear();
                 }
-                info!("resource control event hub tick");
+                if self.get_debug() {
+                    info!("resource control event hub tick");
+                }
                 data.on_tick();
             }
             ResourceEvent::Stop => {

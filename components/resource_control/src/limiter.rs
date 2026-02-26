@@ -3,7 +3,7 @@
 use std::{
     ops::{Add, Deref, Sub},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -12,7 +12,10 @@ use std::{
 use dashmap::DashMap;
 use tikv_util::{deadline::DeadlineError, error, info};
 
-use crate::{ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, TimeUnit};
+use crate::{
+    ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleManager,
+    ServiceLimitFetcher, ThrottleError, TimeUnit, metrics::keyspace_label,
+};
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -38,6 +41,8 @@ pub struct ReadLimiterCore {
     pub(crate) stats_interval: AtomicDuration,
     pub(crate) max_wait_time: AtomicDuration,
     pub(crate) keyspace_limiters: DashMap<u32, (Instant, KeyspaceReadLimiter)>,
+    pub(crate) cpu_throttle_manager: RwLock<Option<Arc<CpuThrottleManager>>>,
+    pub(crate) service_limit_fetcher: RwLock<Option<Arc<ServiceLimitFetcher>>>,
 }
 
 impl Deref for ReadLimiter {
@@ -58,6 +63,8 @@ impl ReadLimiterCore {
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
             keyspace_limiters: DashMap::new(),
+            cpu_throttle_manager: RwLock::new(None),
+            service_limit_fetcher: RwLock::new(None),
         }
     }
 }
@@ -98,13 +105,87 @@ impl ReadLimiter {
         }
         self.keyspace_limiters.iter().for_each(|keyspace_limiter_ref|{
             let keyspace_id = *keyspace_limiter_ref.key();
-            let keyspace_label = keyspace_id.to_string();
-            let keyspace_str = keyspace_label.as_str();
+            let keyspace_label = keyspace_label(keyspace_id);
+            let keyspace_str = keyspace_label.as_ref();
             let _ =  ACTIVE_KEYSPACE_READ_BYTES.remove_label_values(&[keyspace_str]).map_err(
                 |err| error!("failed to remove active keyspace read bytes metric"; "keyspace_id" => keyspace_str, "err" => %err),
             );
         });
         self.keyspace_limiters.clear();
+    }
+
+    pub fn set_cpu_throttle_manager(&self, manager: Arc<CpuThrottleManager>) {
+        info!("set cpu throttle manager");
+        let mut guard = self.cpu_throttle_manager.write().unwrap();
+        *guard = Some(manager);
+    }
+
+    pub fn get_cpu_throttle_manager(&self) -> Option<Arc<CpuThrottleManager>> {
+        self.cpu_throttle_manager.read().unwrap().clone()
+    }
+
+    pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
+        let mut guard = self.service_limit_fetcher.write().unwrap();
+        *guard = Some(fetcher);
+    }
+
+    pub fn register_keyspace_for_service_limit(&self, keyspace_id: u32) {
+        if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
+            fetcher.register_keyspace(keyspace_id);
+        }
+    }
+
+    pub fn try_allocate_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<crate::CpuTokenHandle, ThrottleError> {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.try_allocate(keyspace_id, estimated_cpu_us, request_deadline)
+        } else {
+            // CPU throttling not enabled - return a no-op token handle
+            Ok(crate::CpuTokenHandle {
+                keyspace_id,
+                allocated_us: std::sync::atomic::AtomicU64::new(estimated_cpu_us),
+                keyspace_allocated_us: std::sync::atomic::AtomicU64::new(0),
+                global_allocated_us: std::sync::atomic::AtomicU64::new(0),
+                actual_used_us: std::sync::atomic::AtomicU64::new(0),
+                global_bucket: Arc::new(crate::CpuTokenBucket::new(
+                    u64::MAX,
+                    u64::MAX,
+                    Duration::from_millis(100),
+                    0, // interval_allocation_limit (0 = disabled)
+                )),
+                keyspace_bucket: None,
+                keyspace_inflight_allocated_us: None,
+                is_burst: std::sync::atomic::AtomicBool::new(false),
+                request_deadline,
+                skip_throttle: true,
+                keyspace_burst_allowed: true,
+                cpu_usage_monitor: None,
+                config: None,
+                adaptive_estimator: None,
+                burst_usage_token: None,
+                burst_usage_tracker: None,
+                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            })
+        }
+    }
+
+    /// Get the estimated CPU time per request for a keyspace
+    /// Returns the configured value if CPU throttling is enabled, otherwise
+    /// returns default value
+    pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.get_estimated_cpu_per_request_us(keyspace_id)
+        } else {
+            // Return default value when CPU throttling is not enabled
+            1000 // 1ms default
+        }
     }
 
     pub(crate) fn update_limit(
@@ -163,8 +244,8 @@ impl ReadLimiter {
 
     fn remove_limiter(&self, keyspace_id: u32) {
         self.keyspace_limiters.remove(&keyspace_id);
-        let keyspace_label = keyspace_id.to_string();
-        let keyspace_str = keyspace_label.as_str();
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_str = keyspace_label.as_ref();
         let _ =  ACTIVE_KEYSPACE_READ_BYTES.remove_label_values(&[keyspace_str]).map_err(
             |err| error!("failed to remove active keyspace read bytes metric"; "keyspace_id" => keyspace_str, "err" => %err),
         );
@@ -320,7 +401,7 @@ impl KeyspaceReadLimiter {
     pub fn wait_time(&self) -> Duration {
         let update = |allowed_time: Instant| {
             let now = Instant::now();
-            let dur = allowed_time.duration_since(now);
+            let dur = allowed_time.saturating_duration_since(now);
             if dur < MIN_WAIT_TIME_INTERVAL {
                 return (None, dur);
             };
@@ -579,7 +660,7 @@ impl TransferLeaderLimiter {
         }
         let allow = self.rate_limiter.allow(1);
 
-        self.update_statistics(); // TODO： Remove this line after implementing dynamic speed adjustment.
+        self.update_statistics(); // TODO: Remove this line after implementing dynamic speed adjustment.
         allow
     }
 
