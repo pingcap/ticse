@@ -211,16 +211,6 @@ fn evaluate_auto_dump_with_snapshot(
         return None;
     }
 
-    if matches!(
-        state.last_dump_at,
-        Some(last_dump_at) if now.duration_since(last_dump_at) < auto_dump_cfg.min_dump_interval.0
-    ) {
-        MEMORY_PROFILE_AUTO_DUMP_ACTION_COUNTER_VEC
-            .with_label_values(&[component, "skip_waiting_min_dump_interval"])
-            .inc();
-        return None;
-    }
-
     match state.high_since {
         Some(high_since)
             if now.duration_since(high_since) >= auto_dump_cfg.trigger_hold_duration.0 => {}
@@ -237,6 +227,16 @@ fn evaluate_auto_dump_with_snapshot(
                 .inc();
             return None;
         }
+    }
+
+    if matches!(
+        state.last_dump_at,
+        Some(last_dump_at) if now.duration_since(last_dump_at) < auto_dump_cfg.min_dump_interval.0
+    ) {
+        MEMORY_PROFILE_AUTO_DUMP_ACTION_COUNTER_VEC
+            .with_label_values(&[component, "skip_waiting_min_dump_interval"])
+            .inc();
+        return None;
     }
 
     state.last_dump_at = Some(now);
@@ -349,14 +349,6 @@ async fn upload_heap_profile_to_dfs(
     Ok(vec![pprof_object_key, svg_object_key])
 }
 
-fn build_heap_profile_object_key(
-    dfs_prefix: &str,
-    component: &'static str,
-    now: chrono::DateTime<Utc>,
-) -> String {
-    build_heap_profile_object_key_with_ext(dfs_prefix, component, now, HEAP_PROFILE_PPROF_FILE_EXT)
-}
-
 fn build_heap_profile_object_key_with_ext(
     dfs_prefix: &str,
     component: &'static str,
@@ -412,11 +404,15 @@ mod tests {
     #[async_trait]
     impl Dfs for FakeObjectDfs {
         async fn exists(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<bool> {
-            unreachable!("unused in test");
+            Err(kvengine::dfs::Error::Other("unused in test".to_owned()))
+        }
+
+        async fn size(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<u64> {
+            Err(kvengine::dfs::Error::Other("unused in test".to_owned()))
         }
 
         async fn read_file(&self, _file_id: u64, _opts: Options) -> kvengine::dfs::Result<Bytes> {
-            unreachable!("unused in test");
+            Err(kvengine::dfs::Error::Other("unused in test".to_owned()))
         }
 
         async fn create(
@@ -425,11 +421,11 @@ mod tests {
             _data: Bytes,
             _opts: Options,
         ) -> kvengine::dfs::Result<()> {
-            unreachable!("unused in test");
+            Err(kvengine::dfs::Error::Other("unused in test".to_owned()))
         }
 
         async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: Options) {
-            unreachable!("unused in test");
+            // Not exercised by current unit tests.
         }
 
         async fn permanently_remove(
@@ -437,7 +433,7 @@ mod tests {
             _file_id: u64,
             _opts: Options,
         ) -> kvengine::dfs::Result<()> {
-            unreachable!("unused in test");
+            Err(kvengine::dfs::Error::Other("unused in test".to_owned()))
         }
 
         fn get_runtime(&self) -> &tokio::runtime::Runtime {
@@ -669,13 +665,28 @@ mod tests {
     #[test]
     fn test_build_heap_profile_object_key_trims_prefix_slash() {
         let now = Utc::now();
-        let with_slash = build_heap_profile_object_key("abc/", "cloud_worker", now);
-        let without_slash = build_heap_profile_object_key("abc", "cloud_worker", now);
+        let with_slash = build_heap_profile_object_key_with_ext(
+            "abc/",
+            "cloud_worker",
+            now,
+            HEAP_PROFILE_PPROF_FILE_EXT,
+        );
+        let without_slash = build_heap_profile_object_key_with_ext(
+            "abc",
+            "cloud_worker",
+            now,
+            HEAP_PROFILE_PPROF_FILE_EXT,
+        );
         assert_eq!(with_slash, without_slash);
         assert!(with_slash.starts_with("abc/diagnostics/memory-profile/cloud_worker-"));
         assert!(with_slash.ends_with(".heap.raw"));
 
-        let no_prefix = build_heap_profile_object_key("", "cloud_server", now);
+        let no_prefix = build_heap_profile_object_key_with_ext(
+            "",
+            "cloud_server",
+            now,
+            HEAP_PROFILE_PPROF_FILE_EXT,
+        );
         assert!(no_prefix.starts_with("diagnostics/memory-profile/cloud_server-"));
     }
 

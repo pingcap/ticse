@@ -4711,7 +4711,8 @@ mod tests {
 
     #[test]
     fn test_validate_tikv_wal_config() {
-        let tmp_path = tempfile::Builder::new().tempdir().unwrap().into_path();
+        let tmp_dir = tempfile::Builder::new().tempdir().unwrap();
+        let tmp_path = tmp_dir.path().to_path_buf();
         macro_rules! tmp_path_string_generate {
             ($base:expr, $($sub:expr),+) => {{
                 let mut path: ::std::path::PathBuf = $base.clone();
