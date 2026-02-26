@@ -9,19 +9,20 @@ use std::{
 
 use async_trait::async_trait;
 use collections::{HashMap, HashMapEntry, HashMapExt};
+use engine_traits::GetObjectOptions;
 use http::StatusCode;
 use kvengine::dfs::Dfs;
 use merged_engine::StoreProgress;
 use native_br::{
     common::{
-        CollectWalChunksContext, TempLocalObject, TempLocalObjectWriter, assemble_wal_chunks,
-        collect_wal_chunks_with_retry,
+        CollectWalChunksContext, TempLocalObject, TempLocalObjectWriter,
+        collect_wal_chunk_metas_with_retry, get_objects_to_files,
     },
-    wal::AssembledWalData,
+    wal::{AssembledWalData, LocalWalChunks, WalChunkDataHolder},
 };
 use parking_lot::Mutex;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
-use rfengine::MIN_EPOCH_ROTATE_LEN;
+use rfengine::{MIN_EPOCH_ROTATE_LEN, WalChunkMeta};
 use tikv_util::{
     box_err, box_try, debug, info,
     time::{Instant, Limiter},
@@ -236,16 +237,24 @@ trait WalFetcherIo: Send + Sync {
         &self,
         store_id: u64,
         epoch_id: u32,
-        target: StoreProgress,
+        start_off: u64,
+        end_off: u64, // 0 means "read to end-of-epoch" (when possible)
     ) -> Result<(
         SharedWal,
-        u64,  // end_off
+        u64,  // effective_end_off
         bool, // rotate
     )>;
 }
 
 struct RealWalFetcherIo {
     inner: Arc<RealWalFetcherIoInner>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedWalWindow {
+    start_off: u64,
+    end_off: u64,
+    has_last_chunk: bool,
 }
 
 #[derive(Default)]
@@ -329,12 +338,57 @@ impl RealWalFetcherIo {
         Ok(cache_dir)
     }
 
-    fn take_or_fetch_epoch_wal_from_dfs(&self, store_id: u64, epoch_id: u32) -> Result<SharedWal> {
-        if let Some(wal) = self.inner.wal_cache.lock().get(store_id, epoch_id) {
-            return Ok(wal);
-        }
+    fn fetch_from_dfs_sync(
+        &self,
+        store_id: u64,
+        epoch_id: u32,
+        start_off: u64,
+        end_off: u64,
+    ) -> Result<(SharedWal, u64, bool)> {
+        debug_assert!(end_off == 0 || start_off <= end_off);
 
-        let cache_dir = self.ensure_store_cache_dir(store_id)?;
+        // Fast path from cache: when the cached window already covers the requested
+        // range.
+        let cached_wal_data = { self.inner.wal_cache.lock().get(store_id, epoch_id) };
+        if let Some(wal_data) = cached_wal_data {
+            match self.cached_wal_window(&wal_data) {
+                Some(window) if window.start_off <= start_off && start_off <= window.end_off => {
+                    // If `end_off > 0`, we can serve without DFS listing when the request end is
+                    // within the cached window.
+                    if end_off > 0 && end_off <= window.end_off {
+                        let effective_end_off = end_off;
+                        let rotate = window.has_last_chunk && effective_end_off == window.end_off;
+                        if rotate {
+                            self.inner.wal_cache.lock().remove_cache(store_id);
+                        }
+                        return Ok((wal_data, effective_end_off, rotate));
+                    }
+
+                    // For `end_off == 0`, return the cached window end when there are bytes left
+                    // to apply. If the cached window already includes `.last`, this can also be a
+                    // rotate step.
+                    if end_off == 0 && start_off < window.end_off {
+                        let effective_end_off = window.end_off;
+                        let rotate = window.has_last_chunk;
+                        if rotate {
+                            self.inner.wal_cache.lock().remove_cache(store_id);
+                        }
+                        return Ok((wal_data, effective_end_off, rotate));
+                    }
+
+                    // Rotate-only: no bytes to apply, but `.last` is known and the caller intends
+                    // to finish the epoch (`end_off == 0`).
+                    if end_off == 0 && start_off == window.end_off && window.has_last_chunk {
+                        self.inner.wal_cache.lock().remove_cache(store_id);
+                        return Ok((empty_local_chunks_wal(), start_off, true));
+                    }
+                }
+                // Stale or unexpected cache entry.
+                _ => {
+                    self.inner.wal_cache.lock().remove_cache(store_id);
+                }
+            }
+        }
 
         let collect_ctx = CollectWalChunksContext {
             pd_client: self.inner.pd.clone(),
@@ -342,25 +396,224 @@ impl RealWalFetcherIo {
             store_id,
             complete_wal_chunks: true,
             fetch_wal_timeout: FETCH_WAL_TIMEOUT,
-            cache_dir: Some(cache_dir),
+            cache_dir: None,
             wal_chunks_cache: None,
             retry_for_wal_chunk_integrity_error: false,
         };
         let tag = format!("{}:{}", store_id, epoch_id);
-        let (chunks, online_chunk, has_last_chunk) =
-            collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id, u64::MAX)?;
-        debug_assert!(online_chunk.is_none());
-        debug_assert!(has_last_chunk);
+        let (integral_metas, available_end_off, has_last_chunk) =
+            collect_wal_chunk_metas_with_retry(&tag, &collect_ctx, epoch_id, 0)?;
 
-        let mut epoch_wal = assemble_wal_chunks(chunks, false)?;
-        epoch_wal.freeze();
-        let wal_data = Arc::new(Mutex::new(epoch_wal));
+        let mut effective_end_off = if end_off > 0 {
+            end_off.min(available_end_off)
+        } else {
+            available_end_off
+        };
+        if effective_end_off < start_off {
+            effective_end_off = start_off;
+        }
+
+        let rotate = has_last_chunk
+            && effective_end_off == available_end_off
+            && (end_off == 0 || end_off == available_end_off);
+
+        if effective_end_off == start_off {
+            if rotate {
+                self.inner.wal_cache.lock().remove_cache(store_id);
+            }
+            return Ok((empty_local_chunks_wal(), effective_end_off, rotate));
+        }
+
+        let (start_idx, end_idx) =
+            select_chunk_meta_slice(&integral_metas, start_off, effective_end_off)?;
+        let required_metas = &integral_metas[start_idx..=end_idx];
+        let required_cache_end_off = required_metas.last().unwrap().end_off;
+
+        let cache_dir = self.ensure_store_cache_dir(store_id)?;
+
+        // Extend the cache when possible to avoid re-downloading earlier chunks.
+        let cached_wal_data = { self.inner.wal_cache.lock().get(store_id, epoch_id) };
+        if let Some(wal_data) = cached_wal_data {
+            match self.cached_wal_window(&wal_data) {
+                Some(window) if window.start_off <= start_off && start_off <= window.end_off => {
+                    if window.end_off >= required_cache_end_off {
+                        if rotate {
+                            self.inner.wal_cache.lock().remove_cache(store_id);
+                        }
+                        return Ok((wal_data, effective_end_off, rotate));
+                    }
+
+                    // Download metas starting at the current cache end, and append them.
+                    let missing_metas: Vec<WalChunkMeta> = required_metas
+                        .iter()
+                        .filter(|meta| meta.start_off >= window.end_off)
+                        .cloned()
+                        .collect();
+                    if let Some(first) = missing_metas.first()
+                        && first.start_off != window.end_off
+                    {
+                        // The cached boundaries do not match the latest integral meta sequence
+                        // (e.g. overlapping rewrites). Rebuild from scratch for the requested
+                        // window. Drop the old cache first to avoid deleting newly downloaded
+                        // temp files on `Drop`.
+                        self.inner.wal_cache.lock().remove_cache(store_id);
+                        drop(wal_data);
+                        let wal_data = self.rebuild_cache_from_metas(
+                            store_id,
+                            epoch_id,
+                            required_metas,
+                            &cache_dir,
+                        )?;
+                        if rotate {
+                            self.inner.wal_cache.lock().remove_cache(store_id);
+                        }
+                        return Ok((wal_data, effective_end_off, rotate));
+                    }
+
+                    // `missing_metas` are already a contiguous tail of `required_metas`.
+                    let appended = self.download_chunk_files(missing_metas, &cache_dir)?;
+                    {
+                        let mut wal_guard = wal_data.lock();
+                        let AssembledWalData::LocalChunks(chunks) = &mut *wal_guard else {
+                            // Unexpected cache entry type; rebuild from scratch.
+                            drop(wal_guard);
+                            self.inner.wal_cache.lock().remove_cache(store_id);
+                            drop(wal_data);
+                            let wal_data = self.rebuild_cache_from_metas(
+                                store_id,
+                                epoch_id,
+                                required_metas,
+                                &cache_dir,
+                            )?;
+                            if rotate {
+                                self.inner.wal_cache.lock().remove_cache(store_id);
+                            }
+                            return Ok((wal_data, effective_end_off, rotate));
+                        };
+                        if let Err(err) = chunks.append_chunks(appended) {
+                            drop(wal_guard);
+                            warn!("{} fetch_from_dfs: append_chunks failed, rebuild cache", tag; "err" => ?err);
+                            self.inner.wal_cache.lock().remove_cache(store_id);
+                            drop(wal_data);
+                            let wal_data = self.rebuild_cache_from_metas(
+                                store_id,
+                                epoch_id,
+                                required_metas,
+                                &cache_dir,
+                            )?;
+                            if rotate {
+                                self.inner.wal_cache.lock().remove_cache(store_id);
+                            }
+                            return Ok((wal_data, effective_end_off, rotate));
+                        }
+                    }
+
+                    if rotate {
+                        self.inner.wal_cache.lock().remove_cache(store_id);
+                    }
+                    return Ok((wal_data, effective_end_off, rotate));
+                }
+                _ => {
+                    self.inner.wal_cache.lock().remove_cache(store_id);
+                }
+            }
+        }
+
+        let wal_data =
+            self.rebuild_cache_from_metas(store_id, epoch_id, required_metas, &cache_dir)?;
+        if rotate {
+            self.inner.wal_cache.lock().remove_cache(store_id);
+        }
+        Ok((wal_data, effective_end_off, rotate))
+    }
+
+    fn cached_wal_window(&self, wal_data: &SharedWal) -> Option<CachedWalWindow> {
+        let wal_guard = wal_data.lock();
+        let AssembledWalData::LocalChunks(chunks) = &*wal_guard else {
+            return None;
+        };
+        if chunks.is_empty() {
+            return None;
+        }
+        Some(CachedWalWindow {
+            start_off: chunks.start_off()?,
+            end_off: chunks.end_off()?,
+            has_last_chunk: chunks.has_last_chunk(),
+        })
+    }
+
+    fn rebuild_cache_from_metas(
+        &self,
+        store_id: u64,
+        epoch_id: u32,
+        required_metas: &[WalChunkMeta],
+        cache_dir: &Path,
+    ) -> Result<SharedWal> {
+        debug_assert!(!required_metas.is_empty());
+        let holders = self.download_chunk_files(required_metas.to_vec(), cache_dir)?;
+
+        let mut wal_data = AssembledWalData::LocalChunks(LocalWalChunks::new(holders));
+        wal_data.freeze();
+        let wal_data = Arc::new(Mutex::new(wal_data));
         self.inner
             .wal_cache
             .lock()
             .put(store_id, epoch_id, wal_data.clone());
         Ok(wal_data)
     }
+
+    fn download_chunk_files(
+        &self,
+        metas: Vec<WalChunkMeta>,
+        cache_dir: &Path,
+    ) -> Result<Vec<(WalChunkMeta, WalChunkDataHolder)>> {
+        let meta_opts = metas
+            .into_iter()
+            .map(|meta| (meta, GetObjectOptions::default()))
+            .collect::<Vec<_>>();
+        let runtime = self.inner.fs.get_runtime();
+        let mut files = runtime.block_on(get_objects_to_files(
+            self.inner.fs.clone(),
+            meta_opts,
+            cache_dir,
+        ))?;
+        files.sort_by(|a, b| a.0.start_off.cmp(&b.0.start_off));
+        Ok(files
+            .into_iter()
+            .map(|(meta, local_obj)| (meta, WalChunkDataHolder::LocalObject(local_obj)))
+            .collect())
+    }
+}
+
+fn empty_local_chunks_wal() -> SharedWal {
+    Arc::new(Mutex::new(AssembledWalData::LocalChunks(
+        LocalWalChunks::new(vec![]),
+    )))
+}
+
+fn select_chunk_meta_slice(
+    metas: &[WalChunkMeta],
+    start_off: u64,
+    end_off: u64,
+) -> Result<(usize, usize)> {
+    debug_assert!(start_off < end_off);
+    if metas.is_empty() {
+        return Err(box_err!("select_chunk_meta_slice: empty metas"));
+    }
+
+    // Find the first chunk whose `end_off` is greater than `start_off`.
+    let start_idx = metas.partition_point(|meta| meta.end_off <= start_off);
+    // Find the first chunk whose `end_off` is at least `end_off`.
+    let end_idx = metas.partition_point(|meta| meta.end_off < end_off);
+    if start_idx >= metas.len() || end_idx >= metas.len() || start_idx > end_idx {
+        return Err(box_err!(
+            "select_chunk_meta_slice: invalid range start_off {} end_off {} on metas {:?}",
+            start_off,
+            end_off,
+            metas
+        ));
+    }
+    Ok((start_idx, end_idx))
 }
 
 struct RealWalFetcherIoInner {
@@ -418,27 +671,13 @@ impl WalFetcherIo for RealWalFetcherIo {
         &self,
         store_id: u64,
         epoch_id: u32,
-        target: StoreProgress,
+        start_off: u64,
+        end_off: u64,
     ) -> Result<(SharedWal, u64, bool)> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || -> Result<(SharedWal, u64, bool)> {
             let io = RealWalFetcherIo { inner };
-
-            let wal_data = io.take_or_fetch_epoch_wal_from_dfs(store_id, epoch_id)?;
-            let wal_len = { wal_data.lock().len() };
-            let end_off = if epoch_id == target.epoch {
-                target.offset
-            } else {
-                wal_len
-            };
-            let rotate = end_off == wal_len; // `wal_data` must be a complete epoch.
-
-            // Keep the per-store epoch cache unless we are sure this epoch is complete.
-            if rotate {
-                io.inner.wal_cache.lock().remove_cache(store_id);
-            }
-
-            Ok((wal_data, end_off, rotate))
+            io.fetch_from_dfs_sync(store_id, epoch_id, start_off, end_off)
         })
         .await
         .map_err(|e| -> Error { box_err!("fetch wal from dfs task join failed: {:?}", e) })?
@@ -884,7 +1123,10 @@ async fn fetch_one_store(
     if store_status_addr.is_none()
         || epoch_id <= near_overwritten_epoch(target.epoch, MIN_EPOCH_ROTATE_LEN)
     {
-        return match io.fetch_from_dfs(store_id, epoch_id, target).await {
+        return match io
+            .fetch_from_dfs(store_id, epoch_id, start_off, end_off)
+            .await
+        {
             Ok((wal_data, effective_end_off, rotate)) => {
                 record_store_metrics("ok");
                 let size = effective_end_off.saturating_sub(start_off);
@@ -924,14 +1166,16 @@ async fn fetch_one_store(
 
     if status == StatusCode::GONE {
         drop(spool);
-        let (wal_data, effective_end_off, rotate) =
-            match io.fetch_from_dfs(store_id, epoch_id, target).await {
-                Ok(res) => res,
-                Err(err) => {
-                    record_store_metrics(error_label(&err));
-                    return Err((store_id, target, err));
-                }
-            };
+        let (wal_data, effective_end_off, rotate) = match io
+            .fetch_from_dfs(store_id, epoch_id, start_off, end_off)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                record_store_metrics(error_label(&err));
+                return Err((store_id, target, err));
+            }
+        };
         record_store_metrics("ok");
         let size = effective_end_off.saturating_sub(start_off);
         REP_FETCH_STORE_WAL_BYTES
@@ -1197,10 +1441,21 @@ fn decide_advance_to(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{
+        io::{Read, Write},
+        sync::Arc,
+    };
 
+    use bytes::Bytes;
+    use engine_traits::{GetObjectOptions, ListObjectContent};
+    use kvengine::dfs::{Error as DfsError, Options as DfsOptions};
+    use rfengine::{
+        ChunkHeader, CompressionType, get_integral_wal_chunks, last_wal_chunk_file_key,
+        wal_chunk_file_key,
+    };
     use test_pd_client::TestPdClient;
     use tikv_util::config::ReadableSize;
+    use tokio::runtime::Runtime;
 
     use super::*;
     use crate::error::BrError;
@@ -1463,6 +1718,415 @@ mod tests {
         assert!(!err.is_force_advance_eligible());
     }
 
+    #[test]
+    fn test_select_chunk_meta_slice() {
+        let metas = vec![
+            WalChunkMeta {
+                key: "k0".to_string(),
+                epoch: 7,
+                start_off: 0,
+                end_off: 10,
+                last: false,
+            },
+            WalChunkMeta {
+                key: "k1".to_string(),
+                epoch: 7,
+                start_off: 10,
+                end_off: 20,
+                last: false,
+            },
+            WalChunkMeta {
+                key: "k2".to_string(),
+                epoch: 7,
+                start_off: 20,
+                end_off: 30,
+                last: true,
+            },
+        ];
+
+        // Start in the middle of a chunk.
+        assert_eq!(select_chunk_meta_slice(&metas, 5, 7).unwrap(), (0, 0));
+        // Start at a chunk boundary.
+        assert_eq!(select_chunk_meta_slice(&metas, 10, 12).unwrap(), (1, 1));
+        // End at a chunk boundary.
+        assert_eq!(select_chunk_meta_slice(&metas, 5, 20).unwrap(), (0, 1));
+        // Multi-chunk span.
+        assert_eq!(select_chunk_meta_slice(&metas, 19, 21).unwrap(), (1, 2));
+    }
+
+    #[test]
+    fn test_select_chunk_meta_slice_with_overlapping_metas() {
+        let raw = vec![
+            WalChunkMeta {
+                key: "k0_small".to_string(),
+                epoch: 7,
+                start_off: 0,
+                end_off: 10,
+                last: false,
+            },
+            WalChunkMeta {
+                key: "k0_big".to_string(),
+                epoch: 7,
+                start_off: 0,
+                end_off: 12,
+                last: false,
+            },
+            WalChunkMeta {
+                key: "k1".to_string(),
+                epoch: 7,
+                start_off: 12,
+                end_off: 20,
+                last: true,
+            },
+        ];
+        let (integral, ..) = get_integral_wal_chunks(&raw, 7);
+        assert_eq!(integral.len(), 2);
+        assert_eq!(integral[0].start_off, 0);
+        assert_eq!(integral[0].end_off, 12);
+        assert_eq!(integral[1].start_off, 12);
+        assert_eq!(integral[1].end_off, 20);
+
+        // Range spans across the rewritten chunk boundary.
+        assert_eq!(select_chunk_meta_slice(&integral, 11, 13).unwrap(), (0, 1));
+    }
+
+    fn make_lz4_chunk(data: &[u8]) -> Bytes {
+        let header = ChunkHeader::new(CompressionType::Lz4Compression);
+        let mut buf = Vec::with_capacity(ChunkHeader::len() + data.len());
+        header.encode_to(&mut buf);
+        rfengine::compress_lz4(data, &mut buf).unwrap();
+        Bytes::from(buf)
+    }
+
+    struct TestObjectDfs {
+        prefix: String,
+        runtime: Runtime,
+        objects: parking_lot::Mutex<HashMap<String, Bytes>>,
+        downloaded: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl TestObjectDfs {
+        fn new(prefix: String) -> Self {
+            Self {
+                prefix,
+                runtime: tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                objects: parking_lot::Mutex::new(HashMap::default()),
+                downloaded: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn insert_object(&self, meta_key: &str, data: Bytes) {
+            let full_key = format!("{}/{}", self.prefix, meta_key);
+            self.objects.lock().insert(full_key, data);
+        }
+
+        fn downloaded_keys(&self) -> Vec<String> {
+            self.downloaded.lock().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Dfs for TestObjectDfs {
+        async fn exists(&self, _file_id: u64, _opts: DfsOptions) -> kvengine::dfs::Result<bool> {
+            Ok(false)
+        }
+
+        async fn size(&self, _file_id: u64, _opts: DfsOptions) -> kvengine::dfs::Result<u64> {
+            Err(DfsError::Other("size is unsupported".to_string()))
+        }
+
+        async fn read_file(
+            &self,
+            _file_id: u64,
+            _opts: DfsOptions,
+        ) -> kvengine::dfs::Result<Bytes> {
+            Err(DfsError::Other("read_file is unsupported".to_string()))
+        }
+
+        async fn create(
+            &self,
+            _file_id: u64,
+            _data: Bytes,
+            _opts: DfsOptions,
+        ) -> kvengine::dfs::Result<()> {
+            Err(DfsError::ReadOnly)
+        }
+
+        async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: DfsOptions) {}
+
+        async fn permanently_remove(
+            &self,
+            _file_id: u64,
+            _opts: DfsOptions,
+        ) -> kvengine::dfs::Result<()> {
+            Ok(())
+        }
+
+        fn get_runtime(&self) -> &Runtime {
+            &self.runtime
+        }
+
+        fn get_prefix(&self) -> String {
+            self.prefix.clone()
+        }
+
+        fn list_objects(
+            &self,
+            start_after: &str,
+            prefix: Option<&str>,
+            _max_keys: Option<u32>,
+        ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
+            let full_prefix = format!("{}/{}", self.prefix, prefix.unwrap_or_default());
+            let start_after = format!("{}{}", full_prefix, start_after);
+
+            let objects = self.objects.lock();
+            let mut keys = objects
+                .iter()
+                .map(|(k, v)| (k.clone(), v.len() as u64))
+                .filter(|(k, _)| k.starts_with(&full_prefix) && k.as_str() > start_after.as_str())
+                .collect::<Vec<_>>();
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok((
+                keys.into_iter()
+                    .map(|(key, size)| ListObjectContent {
+                        key,
+                        size,
+                        ..Default::default()
+                    })
+                    .collect(),
+                None,
+            ))
+        }
+
+        async fn get_object_to_path(
+            &self,
+            key: String,
+            file_name: String,
+            _opts: GetObjectOptions,
+            path: &std::path::Path,
+        ) -> kvengine::dfs::Result<u64> {
+            let Some(data) = self.objects.lock().get(&key).cloned() else {
+                return Err(DfsError::NoSuchKey(key));
+            };
+            self.downloaded.lock().push(file_name);
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .read(true)
+                .truncate(true)
+                .open(path)
+                .map_err(|e| DfsError::Io(e.to_string()))?;
+            file.write_all(&data)
+                .map_err(|e| DfsError::Io(e.to_string()))?;
+            file.flush().map_err(|e| DfsError::Io(e.to_string()))?;
+            Ok(data.len() as u64)
+        }
+    }
+
+    #[test]
+    fn test_fetch_from_dfs_sync_downloads_only_needed_chunks_and_caches() {
+        let store_id = 42;
+        let epoch_id = 7;
+        let prefix = "test_prefix".to_string();
+        let dfs = Arc::new(TestObjectDfs::new(prefix.clone()));
+
+        // WAL data: 4 chunks, 16 bytes each.
+        let wal = (0u8..64).collect::<Vec<_>>();
+        let chunks = [
+            (0u64, 16u64, false),
+            (16u64, 32u64, false),
+            (32u64, 48u64, false),
+            (48u64, 64u64, true),
+        ];
+        for (start, end, last) in chunks {
+            let meta_key = if last {
+                last_wal_chunk_file_key(store_id, epoch_id, start, end)
+            } else {
+                wal_chunk_file_key(store_id, epoch_id, start, end)
+            };
+            dfs.insert_object(
+                &meta_key,
+                make_lz4_chunk(&wal[start as usize..end as usize]),
+            );
+        }
+
+        let dir = test_util::temp_dir(Some("wal_fetcher_fetch_from_dfs"), false);
+        let pd = Arc::new(TestPdClient::new(1, false));
+        let http_client = Arc::new(security::HttpClient::Http(hyper::Client::new()));
+        let io = RealWalFetcherIo::new(
+            pd,
+            dfs.clone(),
+            http_client,
+            dir.path().to_path_buf(),
+            &WalConfig::default(),
+        );
+
+        // Fetch a small tail range within chunk [32,48): download one chunk.
+        {
+            let (wal_data, effective_end_off, rotate) =
+                io.fetch_from_dfs_sync(store_id, epoch_id, 34, 36).unwrap();
+            assert_eq!(effective_end_off, 36);
+            assert!(!rotate);
+            assert_eq!(
+                dfs.downloaded_keys(),
+                vec![wal_chunk_file_key(store_id, epoch_id, 32, 48)]
+            );
+
+            let mut wal_guard = wal_data.lock();
+            let mut reader = wal_guard.range_reader(34, 36).unwrap();
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).unwrap();
+            assert_eq!(&buf, &wal[34..36]);
+        }
+
+        // Cache hit within the same chunk: no download.
+        {
+            let (wal_data, effective_end_off, rotate) =
+                io.fetch_from_dfs_sync(store_id, epoch_id, 36, 40).unwrap();
+            assert_eq!(effective_end_off, 40);
+            assert!(!rotate);
+            assert_eq!(dfs.downloaded_keys().len(), 1);
+
+            let mut wal_guard = wal_data.lock();
+            let mut reader = wal_guard.range_reader(36, 40).unwrap();
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).unwrap();
+            assert_eq!(&buf, &wal[36..40]);
+        }
+
+        // Extend cache across chunk boundary: download only the new chunk [48,64).
+        {
+            let (_wal_data, effective_end_off, rotate) =
+                io.fetch_from_dfs_sync(store_id, epoch_id, 40, 50).unwrap();
+            assert_eq!(effective_end_off, 50);
+            assert!(!rotate);
+            assert_eq!(
+                dfs.downloaded_keys(),
+                vec![
+                    wal_chunk_file_key(store_id, epoch_id, 32, 48),
+                    last_wal_chunk_file_key(store_id, epoch_id, 48, 64),
+                ]
+            );
+        }
+
+        // Rotate with `end_off == 0`: no additional download, cache is cleared.
+        {
+            let (wal_data, effective_end_off, rotate) =
+                io.fetch_from_dfs_sync(store_id, epoch_id, 50, 0).unwrap();
+            assert_eq!(effective_end_off, 64);
+            assert!(rotate);
+            assert_eq!(dfs.downloaded_keys().len(), 2);
+
+            // Drop returned WAL data to mimic apply-side lifecycle.
+            drop(wal_data);
+        }
+    }
+
+    #[test]
+    fn test_fetch_from_dfs_sync_no_progress_when_dfs_not_ahead() {
+        let store_id = 42;
+        let epoch_id = 7;
+        let prefix = "test_prefix_no_progress".to_string();
+        let dfs = Arc::new(TestObjectDfs::new(prefix.clone()));
+
+        // WAL data: 2 chunks, 16 bytes each. No `.last` chunk yet.
+        let wal = (0u8..32).collect::<Vec<_>>();
+        for (start, end) in [(0u64, 16u64), (16u64, 32u64)] {
+            let meta_key = wal_chunk_file_key(store_id, epoch_id, start, end);
+            dfs.insert_object(
+                &meta_key,
+                make_lz4_chunk(&wal[start as usize..end as usize]),
+            );
+        }
+
+        let dir = test_util::temp_dir(Some("wal_fetcher_fetch_from_dfs_no_progress"), false);
+        let pd = Arc::new(TestPdClient::new(1, false));
+        let http_client = Arc::new(security::HttpClient::Http(hyper::Client::new()));
+        let io = RealWalFetcherIo::new(
+            pd,
+            dfs.clone(),
+            http_client,
+            dir.path().to_path_buf(),
+            &WalConfig::default(),
+        );
+
+        // DFS is behind `start_off`: return no progress without downloading any chunk
+        // file.
+        {
+            let (wal_data, effective_end_off, rotate) =
+                io.fetch_from_dfs_sync(store_id, epoch_id, 40, 0).unwrap();
+            assert_eq!(effective_end_off, 40);
+            assert!(!rotate);
+            assert!(dfs.downloaded_keys().is_empty());
+            assert!(!io.store_cache_dir(store_id).exists());
+
+            let mut wal_guard = wal_data.lock();
+            let mut reader = wal_guard.range_reader(40, 40).unwrap();
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).unwrap();
+            assert!(buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_fetch_from_dfs_sync_rotate_only_does_not_download() {
+        let store_id = 42;
+        let epoch_id = 7;
+        let prefix = "test_prefix_rotate_only".to_string();
+        let dfs = Arc::new(TestObjectDfs::new(prefix.clone()));
+
+        // WAL data: 4 chunks, 16 bytes each, last chunk is marked as `.last`.
+        let wal = (0u8..64).collect::<Vec<_>>();
+        let chunks = [
+            (0u64, 16u64, false),
+            (16u64, 32u64, false),
+            (32u64, 48u64, false),
+            (48u64, 64u64, true),
+        ];
+        for (start, end, last) in chunks {
+            let meta_key = if last {
+                last_wal_chunk_file_key(store_id, epoch_id, start, end)
+            } else {
+                wal_chunk_file_key(store_id, epoch_id, start, end)
+            };
+            dfs.insert_object(
+                &meta_key,
+                make_lz4_chunk(&wal[start as usize..end as usize]),
+            );
+        }
+
+        let dir = test_util::temp_dir(Some("wal_fetcher_fetch_from_dfs_rotate_only"), false);
+        let pd = Arc::new(TestPdClient::new(1, false));
+        let http_client = Arc::new(security::HttpClient::Http(hyper::Client::new()));
+        let io = RealWalFetcherIo::new(
+            pd,
+            dfs.clone(),
+            http_client,
+            dir.path().to_path_buf(),
+            &WalConfig::default(),
+        );
+
+        // Rotate-only: `.last` is present and `start_off` already equals end-of-epoch.
+        {
+            let (wal_data, effective_end_off, rotate) =
+                io.fetch_from_dfs_sync(store_id, epoch_id, 64, 0).unwrap();
+            assert_eq!(effective_end_off, 64);
+            assert!(rotate);
+            assert!(dfs.downloaded_keys().is_empty());
+            assert!(!io.store_cache_dir(store_id).exists());
+
+            let mut wal_guard = wal_data.lock();
+            let mut reader = wal_guard.range_reader(64, 64).unwrap();
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).unwrap();
+            assert!(buf.is_empty());
+        }
+    }
+
     struct FakeIo {
         worker_dir: PathBuf,
     }
@@ -1499,7 +2163,8 @@ mod tests {
             &self,
             _store_id: u64,
             _epoch_id: u32,
-            _target: StoreProgress,
+            _start_off: u64,
+            _end_off: u64,
         ) -> Result<(SharedWal, u64, bool)> {
             Err(box_err!("unexpected dfs fetch in test"))
         }

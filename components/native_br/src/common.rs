@@ -564,6 +564,58 @@ pub fn collect_wal_chunks_with_retry(
     Ok((chunks_data, online_chunk, has_last_chunk))
 }
 
+/// Collect WAL chunk metadata with retry and integrity checks.
+///
+/// `end_off`:
+/// - 0: return the current contiguous chunk sequence (the epoch may still be
+///   open).
+/// - u64::MAX: require that the `.last` chunk is present.
+/// - Other value: require that the returned contiguous sequence reaches at
+///   least `end_off`.
+///
+/// Return:
+/// - `metas`: the contiguous (integral) chunk metas selected by
+///   `rfengine::get_integral_wal_chunks`.
+/// - `last_end_off`: the `end_off` of the last returned chunk meta.
+/// - `has_last_chunk`: whether the returned chunk sequence includes the `.last`
+///   chunk.
+pub fn collect_wal_chunk_metas_with_retry(
+    tag: &str,
+    ctx: &CollectWalChunksContext,
+    epoch_id: u32,
+    end_off: u64,
+) -> Result<(
+    Vec<WalChunkMeta>,
+    u64,  // last_end_off
+    bool, // has_last_chunk
+)> {
+    let start_time = Instant::now_coarse();
+    let (chunk_metas, last_end_off) = with_retry(
+        tag,
+        || collect_wal_chunk_metas(tag, ctx, epoch_id, end_off),
+        |err| -> bool {
+            match err {
+                Error::WalChunkIntegrityError(msg) => {
+                    let retry = ctx.retry_for_wal_chunk_integrity_error;
+                    warn!("{} collect wal chunk metas: wal chunk integrity check failed", tag;
+                        "msg" => msg, "retry" => retry);
+                    retry
+                }
+                _ => {
+                    error!("{} collect wal chunk metas: failed", tag; "err" => ?err);
+                    false
+                }
+            }
+        },
+        |dur| dur + dur,
+        Duration::from_secs(1),
+        ctx.fetch_wal_timeout,
+        Some(start_time),
+    )?;
+    let has_last_chunk = chunk_metas.last().is_some_and(|meta| meta.last);
+    Ok((chunk_metas, last_end_off, has_last_chunk))
+}
+
 /// `end_off`:
 /// - 0: Get the current chunks (must be continuous).
 /// - u64::MAX: Get all chunks of the epoch, the ".last" chunk must be included.

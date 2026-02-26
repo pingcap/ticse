@@ -337,10 +337,15 @@
     `Arc<dyn Dfs>`).
   - In cloud_worker, subsystems typically share a single DFS instance, so this
     behaves like a process-wide cap in the common deployment.
-- The WAL fetcher assembles a full epoch into an in-memory `WalCache` and then
-  slices ranges using `range_reader`.
-- `WalCache` reduces repeated downloads when multiple ranges are needed.
-- The cache is cleared once the epoch is known complete and rotated.
+- DFS fetching lists WAL chunk metas for an epoch and downloads only the minimal
+  contiguous **chunk window** needed for the requested range (chunk-aligned).
+- The per-store epoch cache may cover only a tail window
+  `[cache_start_off, cache_end_off)` (not necessarily a full epoch), and can be
+  extended by appending later chunks.
+- Apply always slices with `range_reader(start_off, end_off)` so it never
+  re-downloads bytes within already cached chunks.
+- The cache is cleared once the epoch is known complete (`.last` present) and
+  rotated.
 
 ### Rotation rules
 - Rotation is triggered when the end offset reaches the end of an epoch.

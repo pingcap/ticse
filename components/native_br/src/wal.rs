@@ -10,11 +10,12 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use rfengine::WalChunkMeta;
-use tikv_util::error;
+use tikv_util::{box_err, error};
 
 use crate::{
     Result,
     common::{LocalObject, TempLocalObject},
+    error::Error,
 };
 
 /// Data of remote WAL chunk. Resides in memory or local file.
@@ -329,6 +330,58 @@ impl LocalWalChunks {
         }
     }
 
+    /// Append WAL chunks to the end of this `LocalWalChunks`.
+    ///
+    /// Requirements:
+    /// - `self` must not contain an online chunk (`online_chunk` must be
+    ///   `None`).
+    /// - If `self` is non-empty, the first appended chunk must start at
+    ///   `self.end_off()`.
+    /// - Appended chunks must be contiguous (`prev.end_off == next.start_off`).
+    pub fn append_chunks(&mut self, chunks: Vec<(WalChunkMeta, WalChunkDataHolder)>) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        if self.online_chunk.is_some() {
+            return Err(Error::Other(box_err!(
+                "append_chunks is unsupported when online_chunk is set"
+            )));
+        }
+        if self.is_empty() {
+            *self = Self::new(chunks);
+            return Ok(());
+        }
+
+        let expected_start_off = self.end_off().unwrap();
+        let first_meta = &chunks[0].0;
+        if first_meta.start_off != expected_start_off {
+            return Err(Error::Other(box_err!(
+                "append_chunks: non-contiguous start_off {}, expected {}",
+                first_meta.start_off,
+                expected_start_off
+            )));
+        }
+        for window in chunks.windows(2) {
+            let prev = &window[0].0;
+            let next = &window[1].0;
+            if prev.end_off != next.start_off {
+                return Err(Error::Other(box_err!(
+                    "append_chunks: non-contiguous chunk end_off {}, next start_off {}",
+                    prev.end_off,
+                    next.start_off
+                )));
+            }
+        }
+
+        let (appended_metas, appended_holders): (Vec<_>, Vec<_>) = chunks.into_iter().unzip();
+        let mut metas = Vec::with_capacity(self.metas.len() + appended_metas.len());
+        metas.extend(self.metas.iter().cloned());
+        metas.extend(appended_metas);
+        self.metas = Arc::new(metas);
+        self.data_holders.extend(appended_holders);
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.metas.is_empty() && self.online_chunk.is_none()
     }
@@ -624,6 +677,168 @@ mod tests {
         });
 
         Ok(())
+    }
+
+    fn make_lz4_chunk(data: &[u8]) -> Bytes {
+        let chunk_header = ChunkHeader::new(CompressionType::Lz4Compression);
+        let mut chunk = Vec::with_capacity(ChunkHeader::len() + data.len());
+        chunk_header.encode_to(&mut chunk);
+        rfengine::compress_lz4(data, &mut chunk).unwrap();
+        Bytes::from(chunk)
+    }
+
+    #[test]
+    fn test_local_wal_chunks_append_into_empty() {
+        let meta0 = WalChunkMeta {
+            key: "k0".to_string(),
+            epoch: 1,
+            start_off: 0,
+            end_off: 4,
+            last: false,
+        };
+        let meta1 = WalChunkMeta {
+            key: "k1".to_string(),
+            epoch: 1,
+            start_off: 4,
+            end_off: 8,
+            last: true,
+        };
+        let data0 = [0u8, 1, 2, 3];
+        let data1 = [4u8, 5, 6, 7];
+
+        let mut chunks = LocalWalChunks::new(vec![]);
+        chunks
+            .append_chunks(vec![
+                (meta0, WalChunkDataHolder::Memory(make_lz4_chunk(&data0))),
+                (meta1, WalChunkDataHolder::Memory(make_lz4_chunk(&data1))),
+            ])
+            .unwrap();
+
+        let mut reader = chunks.range_reader(0, 8);
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, [data0.as_slice(), data1.as_slice()].concat());
+        assert!(chunks.has_last_chunk());
+    }
+
+    #[test]
+    fn test_local_wal_chunks_append_contiguous() {
+        let meta0 = WalChunkMeta {
+            key: "k0".to_string(),
+            epoch: 1,
+            start_off: 0,
+            end_off: 4,
+            last: false,
+        };
+        let meta1 = WalChunkMeta {
+            key: "k1".to_string(),
+            epoch: 1,
+            start_off: 4,
+            end_off: 8,
+            last: false,
+        };
+        let meta2 = WalChunkMeta {
+            key: "k2".to_string(),
+            epoch: 1,
+            start_off: 8,
+            end_off: 12,
+            last: true,
+        };
+        let data0 = [0u8, 1, 2, 3];
+        let data1 = [4u8, 5, 6, 7];
+        let data2 = [8u8, 9, 10, 11];
+
+        let mut chunks = LocalWalChunks::new(vec![
+            (meta0, WalChunkDataHolder::Memory(make_lz4_chunk(&data0))),
+            (meta1, WalChunkDataHolder::Memory(make_lz4_chunk(&data1))),
+        ]);
+        chunks
+            .append_chunks(vec![(
+                meta2,
+                WalChunkDataHolder::Memory(make_lz4_chunk(&data2)),
+            )])
+            .unwrap();
+
+        let mut reader = chunks.range_reader(0, 12);
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).unwrap();
+        assert_eq!(
+            buf,
+            [data0.as_slice(), data1.as_slice(), data2.as_slice()].concat()
+        );
+        assert!(chunks.has_last_chunk());
+    }
+
+    #[test]
+    fn test_local_wal_chunks_append_rejects_non_contiguous() {
+        let meta0 = WalChunkMeta {
+            key: "k0".to_string(),
+            epoch: 1,
+            start_off: 0,
+            end_off: 4,
+            last: false,
+        };
+        let meta_bad = WalChunkMeta {
+            key: "k_bad".to_string(),
+            epoch: 1,
+            start_off: 5,
+            end_off: 8,
+            last: false,
+        };
+
+        let data0 = [0u8, 1, 2, 3];
+        let data_bad = [5u8, 6, 7];
+
+        let mut chunks = LocalWalChunks::new(vec![(
+            meta0,
+            WalChunkDataHolder::Memory(make_lz4_chunk(&data0)),
+        )]);
+        assert!(
+            chunks
+                .append_chunks(vec![(
+                    meta_bad,
+                    WalChunkDataHolder::Memory(make_lz4_chunk(&data_bad))
+                )])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_local_wal_chunks_append_rejects_when_online_chunk_set() {
+        let meta0 = WalChunkMeta {
+            key: "k0".to_string(),
+            epoch: 1,
+            start_off: 0,
+            end_off: 4,
+            last: false,
+        };
+        let data0 = [0u8, 1, 2, 3];
+
+        let mut chunks = LocalWalChunks {
+            metas: Arc::new(vec![meta0]),
+            data_holders: vec![WalChunkDataHolder::Memory(make_lz4_chunk(&data0))],
+            online_chunk: Some(WalOnlineChunk {
+                data: Bytes::from_static(b"abcd"),
+                start_off: 4,
+            }),
+        };
+        let meta1 = WalChunkMeta {
+            key: "k1".to_string(),
+            epoch: 1,
+            start_off: 4,
+            end_off: 8,
+            last: true,
+        };
+        let data1 = [4u8, 5, 6, 7];
+
+        assert!(
+            chunks
+                .append_chunks(vec![(
+                    meta1,
+                    WalChunkDataHolder::Memory(make_lz4_chunk(&data1))
+                )])
+                .is_err()
+        );
     }
 
     #[derive(Debug)]
