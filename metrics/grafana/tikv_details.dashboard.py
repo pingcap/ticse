@@ -9143,6 +9143,40 @@ def ResourceControl() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Service Limit Keyspace Value",
+                description="Current keyspace service limit value from PD (RU/s)",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_service_limit_keyspace_value",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Service Limit Keyspace Quota",
+                description="CPU quota derived from PD service limit (us per interval)",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_service_limit_keyspace_quota_us",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 
