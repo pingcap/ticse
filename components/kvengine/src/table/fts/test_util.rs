@@ -29,7 +29,7 @@ use tipb::ColumnInfo;
 use crate::{
     Iterator, WRITE_CF,
     table::{
-        ChecksumType, Error, InnerKey, SnapVersion, Value,
+        ChecksumType, InnerKey, SnapVersion, Value,
         columnar::{
             Block, ColumnarFile, ColumnarFileBuilder, ColumnarMetaCache, ColumnarTableBuildOptions,
             ColumnarTableBuilder,
@@ -98,11 +98,7 @@ impl File for CountingFile {
 
     fn read_footer(&self, footer_length: usize) -> crate::table::Result<Bytes> {
         self.footer_reads.fetch_add(1, Ordering::Relaxed);
-        let size = self.inner.size();
-        let Some(off) = size.checked_sub(footer_length as u64) else {
-            return Err(Error::InvalidFileSize);
-        };
-        self.inner.read(off, footer_length)
+        self.inner.read_footer(footer_length)
     }
 
     async fn read_async(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {

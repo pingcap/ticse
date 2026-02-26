@@ -81,6 +81,7 @@ fn test_packed_meta_cache_skips_meta_reads() -> Result<()> {
     assert_eq!(file.footer_reads(), 0);
     Ok(())
 }
+
 #[async_trait::async_trait]
 impl File for SegmentedMmapFile {
     fn id(&self) -> u64 {
