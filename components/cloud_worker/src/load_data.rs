@@ -225,6 +225,40 @@ pub(crate) async fn handle_load_data(
                             }
                             Err(err) => {
                                 warn!("{} assign shared worker failed: {:?}", task_id, err);
+                                if worker_scaler.is_shared_pool_reached_max_replicas().await {
+                                    warn!(
+                                        "{} shared pool reached max replicas, fallback to dedicated worker",
+                                        task_id
+                                    );
+                                    let data_size_gb = data_size / 1024 / 1024 / 1024;
+                                    match worker_scaler
+                                        .create_worker(&task_id, data_size_gb as usize)
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            let worker_addr = worker_scaler
+                                                .get_worker_addr_by_task_id(&task_id)
+                                                .await
+                                                .unwrap();
+                                            info!(
+                                                "{} fallback to dedicated worker {}",
+                                                task_id, worker_addr
+                                            );
+                                            let resp = Response::builder()
+                                                .header("Location", worker_addr)
+                                                .status(StatusCode::FOUND)
+                                                .body(Body::empty())
+                                                .unwrap();
+                                            return Ok(resp);
+                                        }
+                                        Err(fallback_err) => {
+                                            warn!(
+                                                "{} fallback to dedicated worker failed: {:?}",
+                                                task_id, fallback_err
+                                            );
+                                        }
+                                    }
+                                }
                                 return Ok(make_response(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     format!("{:?}", err),

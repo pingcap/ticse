@@ -789,7 +789,7 @@ impl WorkerScaler {
             return false;
         }
         if !shared_pod.is_running {
-            return true;
+            return false;
         }
         if !shared_pod.is_healthy() {
             return false;
@@ -1604,28 +1604,34 @@ impl WorkerScaler {
     }
 
     async fn get_shared_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
+        self.shared_task_map.get(task_id)?;
+
         let start = Instant::now();
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
-            if let Some(pod_name) = self.shared_task_map.get(task_id).map(|x| x.value().clone()) {
-                if let Some(addr) = self
-                    .get_shared_worker_addr_by_pod_name_if_ready(pod_name.as_str())
-                    .await
-                {
-                    return Some(addr);
-                }
+            let pod_name = self
+                .shared_task_map
+                .get(task_id)
+                .map(|x| x.value().clone())?;
+            if let Some(addr) = self
+                .get_shared_worker_addr_by_pod_name_if_ready(pod_name.as_str())
+                .await
+            {
+                return Some(addr);
             }
             if let Err(err) = self.refresh_shared_pods().await {
                 warn!("refresh shared pool pods failed: {}", err);
                 return None;
             }
-            if let Some(pod_name) = self.shared_task_map.get(task_id).map(|x| x.value().clone()) {
-                if let Some(addr) = self
-                    .get_shared_worker_addr_by_pod_name_if_ready(pod_name.as_str())
-                    .await
-                {
-                    return Some(addr);
-                }
+            let pod_name = self
+                .shared_task_map
+                .get(task_id)
+                .map(|x| x.value().clone())?;
+            if let Some(addr) = self
+                .get_shared_worker_addr_by_pod_name_if_ready(pod_name.as_str())
+                .await
+            {
+                return Some(addr);
             }
             if start.saturating_elapsed() > timeout {
                 warn!("{} wait for shared load data worker timeout", task_id);
@@ -1863,6 +1869,12 @@ impl WorkerScaler {
             .as_ref()
             .and_then(|spec| spec.replicas)
             .map(|replicas| replicas.max(0) as usize)
+    }
+
+    pub(crate) async fn is_shared_pool_reached_max_replicas(&self) -> bool {
+        self.shared_pool_current_replicas()
+            .await
+            .is_some_and(|replicas| replicas >= self.config.shared_max_replicas)
     }
 
     async fn shared_pool_candidates(&self) -> Result<Vec<(String, usize, i64)>> {
@@ -2348,7 +2360,7 @@ mod tests {
             is_running: false,
             ..Default::default()
         };
-        assert!(WorkerScaler::can_scale_down_shared_pod(
+        assert!(!WorkerScaler::can_scale_down_shared_pod(
             &not_running_pod,
             now_ts,
             idle_expire
