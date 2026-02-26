@@ -13,6 +13,7 @@ use file_system::IoRateLimiter;
 use health_controller::types::InspectFactor;
 use kvengine::limiter::StoreLimiter;
 use kvproto::{
+    disk_usage::DiskUsage,
     kvrpcpb::ApiVersion,
     metapb::{self},
     raft_serverpb::RaftMessage,
@@ -197,6 +198,7 @@ fn new_test_raft_ctx(
         coprocessor_host: CoprocessorHost::default(),
         importer,
         disk_check_schedulers: Arc::new(disk_check_schedulers),
+        disk_usage: DiskUsage::Normal,
         destroying: HashSet::default(),
         engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
         engine_total_keys_written: Arc::new(AtomicU64::new(0)),

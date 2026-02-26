@@ -82,3 +82,27 @@ macro_rules! debug(($($args:tt)+) => {
 macro_rules! trace(($($args:tt)+) => {
     ::slog_global::trace!($($args)+)
 };);
+
+/// Logs a info or debug level message using the slog global logger.
+#[macro_export]
+macro_rules! info_or_debug{
+  ($cond:expr; $($args:tt)+) => {
+        if $cond {
+            info!($($args)+)
+        } else {
+            debug!($($args)+)
+        }
+  };
+}
+
+/// Logs a info or error level message using the slog global logger.
+#[macro_export]
+macro_rules! info_or_error{
+  ($cond:expr; $($args:tt)+) => {
+        if $cond {
+            info!($($args)+)
+        } else {
+            error!($($args)+)
+        }
+  };
+}

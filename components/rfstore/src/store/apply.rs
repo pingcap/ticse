@@ -1185,6 +1185,17 @@ impl Applier {
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
         assert!(request.has_change_peer_v2());
+        fail_point!(
+            "apply_on_conf_change_1_1",
+            self.id() == 1 && self.region_id() == 1,
+            |_| unreachable!()
+        );
+        fail_point!(
+            "apply_on_conf_change_3_1",
+            self.id() == 3 && self.region_id() == 1,
+            |_| unreachable!()
+        );
+
         let star_time = Instant::now();
         let changes = request.get_change_peer_v2().get_change_peers().to_vec();
 
@@ -1258,6 +1269,11 @@ impl Applier {
         ctx: &mut ApplyContext,
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
+        fail_point!(
+            "apply_before_split_1_1",
+            self.id() == 1 && self.region_id() == 1,
+            |_| { unreachable!() }
+        );
         fail_point!(
             "apply_before_split_1_3",
             self.id() == 3 && self.region_id() == 1,

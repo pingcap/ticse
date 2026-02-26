@@ -54,11 +54,13 @@ use raftstore::{
         RegionReadProgress, TxnExt,
     },
 };
+use rand::seq::SliceRandom;
 use rfengine::KV_ENGINE_META_KEY;
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
     debug, error, info,
+    store::is_learner,
     time::{duration_to_sec, monotonic_raw_now, Instant, InstantExt},
     warn,
     worker::Scheduler,
@@ -3425,17 +3427,6 @@ impl Peer {
     }
 
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
-        // Checks if safe to transfer leader.
-        if self.raft_group.raft.has_pending_conf() {
-            info!(
-                "reject transfer leader due to pending conf change";
-                "tag" => self.tag(),
-                "peer_id" => self.peer.get_id(),
-                "peer" => ?peer,
-            );
-            return false;
-        }
-
         // Broadcast heartbeat to make sure followers commit the entries immediately.
         // It's only necessary to ping the target peer, but ping all for simplicity.
         self.raft_group.ping();
@@ -3449,6 +3440,46 @@ impl Peer {
         msg.set_log_term(self.term());
         self.raft_group.raft.msgs.push(msg);
         true
+    }
+
+    /// Check if the transferee is eligible to receive the leadership. It
+    /// rejects the transfer leader request if any of the following
+    /// conditions is met:
+    /// * The peer is applying a snapshot
+    /// * The peer is a learner peer.
+    /// * The message is sent by a different leader.
+    /// * Its disk is almost full.
+    ///
+    /// Called by transferee.
+    pub(crate) fn maybe_reject_transfer_leader_msg(
+        &mut self,
+        ctx: &mut RaftContext,
+        msg: &eraftpb::Message,
+        peer_disk_usage: DiskUsage,
+    ) -> bool {
+        let pending_snapshot = self.is_applying_snapshot() || self.has_pending_snapshot();
+        // shouldn't transfer leader to witness peer or non-witness waiting data
+        if is_learner(&self.peer)
+            || pending_snapshot
+            || msg.get_from() != self.leader_id()
+            // Transfer leader to node with disk full will lead to write availablity downback.
+            // But if the current leader is disk full, and send such request, we should allow it,
+            // because it may be a read leader balance request.
+            || (!matches!(ctx.global.disk_usage, DiskUsage::Normal) &&
+            matches!(peer_disk_usage, DiskUsage::Normal))
+        {
+            info!(
+                "reject transferring leader";
+                "region_id" => self.region_id,
+                "peer_id" => self.peer.get_id(),
+                "from" => msg.get_from(),
+                "pending_snapshot" => pending_snapshot,
+                "disk_usage" => ?ctx.global.disk_usage,
+                "is_learner" => is_learner(&self.peer),
+            );
+            return true;
+        }
+        false
     }
 
     pub(crate) fn ready_to_transfer_leader(
@@ -3478,10 +3509,34 @@ impl Peer {
             }
         }
 
-        if self.raft_group.raft.has_pending_conf()
-            || self.raft_group.raft.pending_conf_index > index
-        {
+        // It's safe to transfer leader to a target peer that has already applied the
+        // configuration change, even if the current leader has not yet applied
+        // it. For more details, refer to the issue at:
+        // https://github.com/tikv/tikv/issues/17363#issuecomment-2404227253.
+        if self.raft_group.raft.pending_conf_index > index {
+            info!(
+                "not ready to transfer leader, transferee has an unapplied conf change";
+                "region_id" => self.region_id,
+                "transferee_peer_id" => peer_id,
+                "pending_conf_index" => self.raft_group.raft.pending_conf_index,
+                "applied_index" => self.raft_group.raft.raft_log.applied,
+                "transferee_applied_index" => index
+            );
             return Some("pending conf change");
+        }
+
+        if self.raft_group.raft.has_pending_conf() {
+            info!(
+                "transfer leader with pending conf on current leader";
+                "region_id" => self.region_id,
+                "transferee_peer_id" => peer_id,
+                "transferee_applied_index" => index,
+                "pending_conf_index" => self.raft_group.raft.pending_conf_index,
+                "last_index" => self.get_store().last_index(),
+                "persist_index" => self.raft_group.raft.raft_log.persisted,
+                "committed_index" => self.raft_group.raft.raft_log.committed,
+                "applied_index" => self.raft_group.raft.raft_log.applied,
+            );
         }
 
         let last_index = self.get_store().last_index();
@@ -3958,9 +4013,38 @@ impl Peer {
         ctx.raft_metrics.propose.transfer_leader.inc();
 
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
-        let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(peer);
+        let prs = self.raft_group.raft.prs();
+
+        let (_, peers) = transfer_leader
+            .get_peers()
+            .iter()
+            .filter(|peer| peer.id != self.peer.id)
+            .fold((0, vec![]), |(max_matched, mut chosen), peer| {
+                if let Some(pr) = prs.get(peer.id) {
+                    match pr.matched.cmp(&max_matched) {
+                        cmp::Ordering::Greater => (pr.matched, vec![peer]),
+                        cmp::Ordering::Equal => {
+                            chosen.push(peer);
+                            (max_matched, chosen)
+                        }
+                        cmp::Ordering::Less => (max_matched, chosen),
+                    }
+                } else {
+                    (max_matched, chosen)
+                }
+            });
+        let peer = match peers.len() {
+            0 => transfer_leader.get_peer(),
+            1 => peers.first().unwrap(),
+            _ => peers.choose(&mut rand::thread_rng()).unwrap(),
+        };
+
+        let transferred = if peer.id == self.peer.id {
+            false
+        } else {
+            self.pre_transfer_leader(peer)
+        };
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as
