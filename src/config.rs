@@ -2582,9 +2582,6 @@ pub struct TikvConfig {
     pub memory_usage_high_water: f64,
 
     #[online_config(skip)]
-    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
-
-    #[online_config(skip)]
     pub black_list_path: String,
 
     #[doc(hidden)]
@@ -2682,6 +2679,9 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     pub resource_control: ResourceControlConfig,
+
+    #[online_config(skip)]
+    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
 }
 
 impl Default for TikvConfig {
@@ -2700,7 +2700,6 @@ impl Default for TikvConfig {
             abort_on_panic: false,
             memory_usage_limit: None,
             memory_usage_high_water: 0.9,
-            memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
             black_list_path: "".to_owned(),
             recovery_mode: false,
             log: LogConfig::default(),
@@ -2730,6 +2729,7 @@ impl Default for TikvConfig {
             dfs: DFSConfig::default(),
             overload: OverloadConfig::default(),
             resource_control: ResourceControlConfig::default(),
+            memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
         }
     }
 }
