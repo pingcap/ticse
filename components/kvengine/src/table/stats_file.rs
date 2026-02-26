@@ -476,6 +476,13 @@ fn bloom_hashes_for_v2_value(col_bytes: &[u8]) -> Vec<u64> {
     hashes
 }
 
+/// SST-level per-column bloom filter data.
+#[derive(Clone, Debug, Default)]
+pub struct SstColumnBloom {
+    pub col_id: i64,
+    pub bloom_data: Vec<u8>,
+}
+
 pub struct BlockStatsCollector {
     /// Min/max accumulators for the current (in-progress) block, keyed by column_id.
     current_block: HashMap<i64, ColumnMinMax>,
@@ -487,6 +494,10 @@ pub struct BlockStatsCollector {
     current_block_col_hashes: HashMap<i64, Vec<u64>>,
     /// Completed blocks.
     completed_blocks: Vec<BlockStats>,
+    /// SST-level per-column bloom hashes accumulated across all blocks.
+    sst_col_hashes: HashMap<i64, Vec<u64>>,
+    /// SST-level per-column bloom filters (built at serialize time).
+    sst_blooms: Vec<SstColumnBloom>,
 }
 
 impl BlockStatsCollector {
@@ -497,6 +508,8 @@ impl BlockStatsCollector {
             current_block_non_null_counts: HashMap::new(),
             current_block_col_hashes: HashMap::new(),
             completed_blocks: Vec::new(),
+            sst_col_hashes: HashMap::new(),
+            sst_blooms: Vec::new(),
         }
     }
 
@@ -536,6 +549,14 @@ impl BlockStatsCollector {
     }
 
     pub fn finish_block(&mut self) {
+        // Accumulate SST-level hashes before clearing per-block hashes.
+        for (col_id, hashes) in &self.current_block_col_hashes {
+            self.sst_col_hashes
+                .entry(*col_id)
+                .or_default()
+                .extend_from_slice(hashes);
+        }
+
         let row_count = self.current_block_row_count;
         let non_null_counts = &self.current_block_non_null_counts;
         let col_hashes = &mut self.current_block_col_hashes;
@@ -586,8 +607,29 @@ impl BlockStatsCollector {
     ///     [min_len: u32] [min: bytes]
     ///     [max_len: u32] [max: bytes]
     ///     [bloom_len: u32] [bloom: bytes]   // 0 = no bloom
+    /// [sst_bloom_col_count: u32]
+    /// For each SST-level bloom:
+    ///   [col_id: i64]
+    ///   [bloom_len: u32] [bloom: bytes]     // 0 = no bloom for this column
     /// ```
-    pub fn serialize(&self) -> Vec<u8> {
+    pub fn serialize(&mut self) -> Vec<u8> {
+        // Build SST-level bloom filters from accumulated hashes.
+        self.sst_blooms.clear();
+        let mut col_ids: Vec<i64> = self.sst_col_hashes.keys().copied().collect();
+        col_ids.sort_unstable();
+        for col_id in col_ids {
+            if let Some(hashes) = self.sst_col_hashes.get_mut(&col_id) {
+                hashes.sort_unstable();
+                hashes.dedup();
+                let bloom_data = if let Ok(filter) = BinaryFuse8::try_from(hashes.as_slice()) {
+                    filter.to_vec()
+                } else {
+                    Vec::new()
+                };
+                self.sst_blooms.push(SstColumnBloom { col_id, bloom_data });
+            }
+        }
+
         let mut buf = Vec::new();
         buf.put_u8(BLOCK_STATS_VERSION_MARKER);
         buf.put_u8(BLOCK_STATS_FORMAT_VERSION);
@@ -606,6 +648,15 @@ impl BlockStatsCollector {
                 buf.extend_from_slice(&col.bloom_data);
             }
         }
+
+        // Append SST-level bloom filters.
+        buf.put_u32_le(self.sst_blooms.len() as u32);
+        for bloom in &self.sst_blooms {
+            buf.put_i64_le(bloom.col_id);
+            buf.put_u32_le(bloom.bloom_data.len() as u32);
+            buf.extend_from_slice(&bloom.bloom_data);
+        }
+
         buf
     }
 
@@ -690,13 +741,44 @@ impl BlockStatsCollector {
             }
             completed_blocks.push(BlockStats { columns });
         }
+
+        // Read SST-level bloom filters (appended after all per-block data).
+        let mut sst_blooms = Vec::new();
+        if data.len() >= 4 {
+            let sst_bloom_col_count = data.get_u32_le() as usize;
+            for _ in 0..sst_bloom_col_count {
+                if data.len() < 12 {
+                    return Err("truncated SST bloom entry".to_string());
+                }
+                let col_id = data.get_i64_le();
+                let bloom_len = data.get_u32_le() as usize;
+                let bloom_data = if bloom_len > 0 {
+                    if data.len() < bloom_len {
+                        return Err("truncated SST bloom bytes".to_string());
+                    }
+                    let b = data[..bloom_len].to_vec();
+                    data.advance(bloom_len);
+                    b
+                } else {
+                    Vec::new()
+                };
+                sst_blooms.push(SstColumnBloom { col_id, bloom_data });
+            }
+        }
+
         Ok(BlockStatsCollector {
             current_block: HashMap::new(),
             current_block_row_count: 0,
             current_block_non_null_counts: HashMap::new(),
             current_block_col_hashes: HashMap::new(),
             completed_blocks,
+            sst_col_hashes: HashMap::new(),
+            sst_blooms,
         })
+    }
+
+    pub fn sst_blooms(&self) -> &[SstColumnBloom] {
+        &self.sst_blooms
     }
 }
 
@@ -1115,7 +1197,7 @@ impl StatsFileBuilder {
         self.block_stats.finish_block();
     }
 
-    pub fn finish(&self) -> Vec<u8> {
+    pub fn finish(&mut self) -> Vec<u8> {
         let block_stats_data = self.block_stats.serialize();
         let samples_data = self.samples.serialize();
         let counters_data = self.counters.serialize();
@@ -1277,6 +1359,10 @@ impl StatsFile {
 
     pub fn deleted_fm_sketches(&self) -> &HashMap<(i64, i64), FmSketch> {
         self.deleted_fm_sketches.sketches()
+    }
+
+    pub fn sst_blooms(&self) -> &[SstColumnBloom] {
+        self.block_stats.sst_blooms()
     }
 }
 
@@ -1518,6 +1604,19 @@ fn bloom_check_absent(bloom_data: &[u8], hash: u64) -> bool {
     }
 }
 
+/// Find SST-level bloom data for a column.
+fn find_sst_bloom<'a>(sst_blooms: &'a [SstColumnBloom], col_id: i64) -> Option<&'a [u8]> {
+    for bloom in sst_blooms {
+        if bloom.col_id == col_id {
+            if bloom.bloom_data.is_empty() {
+                return None;
+            }
+            return Some(&bloom.bloom_data);
+        }
+    }
+    None
+}
+
 /// Pre-computed per-block filter results for row storage predicate pushdown.
 pub struct RowBlockFilter {
     block_results: Vec<FilterOpResult>,
@@ -1526,16 +1625,151 @@ pub struct RowBlockFilter {
 impl RowBlockFilter {
     /// Create a filter that evaluates the given filter operator against block stats.
     /// `columns` provides type info for decoding v2 datum bytes.
+    /// `sst_blooms` provides SST-level per-column bloom filters; if the SST-level
+    /// bloom indicates the entire SST can be skipped, all blocks are marked `None`.
     pub fn new(
         block_stats: &[BlockStats],
+        sst_blooms: &[SstColumnBloom],
         filter_op: &FilterOperator,
         columns: &[ColumnInfo],
     ) -> Self {
+        // Check SST-level bloom first for early short-circuit.
+        if !sst_blooms.is_empty() {
+            let sst_result = Self::eval_sst_bloom(sst_blooms, filter_op, columns);
+            if sst_result == FilterOpResult::None {
+                let block_results = (0..block_stats.len())
+                    .map(|_| FilterOpResult::None)
+                    .collect();
+                return RowBlockFilter { block_results };
+            }
+        }
+
         let block_results: Vec<FilterOpResult> = block_stats
             .iter()
             .map(|bs| Self::eval_filter(bs, filter_op, columns))
             .collect();
         RowBlockFilter { block_results }
+    }
+
+    /// Evaluate SST-level bloom filters against the filter tree.
+    /// Returns `None` if the entire SST can be skipped, `Unknown` otherwise.
+    /// Never returns `Some` — that's left to per-block evaluation.
+    fn eval_sst_bloom(
+        sst_blooms: &[SstColumnBloom],
+        filter_op: &FilterOperator,
+        columns: &[ColumnInfo],
+    ) -> FilterOpResult {
+        match filter_op.op {
+            FilterType::And => filter_op
+                .children
+                .iter()
+                .fold(FilterOpResult::Unknown, |acc, child| {
+                    // None & anything = None (short-circuit)
+                    if acc == FilterOpResult::None {
+                        return FilterOpResult::None;
+                    }
+                    let child_result = Self::eval_sst_bloom(sst_blooms, child, columns);
+                    if child_result == FilterOpResult::None {
+                        FilterOpResult::None
+                    } else {
+                        acc // stays Unknown
+                    }
+                }),
+            FilterType::Or => filter_op
+                .children
+                .iter()
+                .fold(FilterOpResult::None, |acc, child| {
+                    // Unknown | anything = Unknown
+                    if acc == FilterOpResult::Unknown {
+                        return FilterOpResult::Unknown;
+                    }
+                    let child_result = Self::eval_sst_bloom(sst_blooms, child, columns);
+                    if child_result == FilterOpResult::Unknown {
+                        FilterOpResult::Unknown
+                    } else {
+                        acc // stays None
+                    }
+                }),
+            FilterType::Not => {
+                // NOT(None) would mean "definitely has rows", but we can't
+                // assert that from a bloom — return Unknown.
+                // NOT(Unknown) = Unknown.
+                FilterOpResult::Unknown
+            }
+            FilterType::Equal => Self::eval_sst_bloom_equal(sst_blooms, filter_op, columns),
+            FilterType::In => Self::eval_sst_bloom_in(sst_blooms, filter_op, columns),
+            _ => FilterOpResult::Unknown,
+        }
+    }
+
+    /// SST-level bloom check for Equal: if bloom says value is absent → None.
+    fn eval_sst_bloom_equal(
+        sst_blooms: &[SstColumnBloom],
+        filter_op: &FilterOperator,
+        columns: &[ColumnInfo],
+    ) -> FilterOpResult {
+        let compare = match &filter_op.compare {
+            Some(c) => c,
+            None => return FilterOpResult::Unknown,
+        };
+        if compare.values.is_empty() {
+            return FilterOpResult::Unknown;
+        }
+        let col_info = match columns.iter().find(|c| c.get_column_id() == compare.col_id) {
+            Some(ci) => ci,
+            None => return FilterOpResult::Unknown,
+        };
+        let tp = col_info.tp();
+        let is_str = is_string_type(tp);
+        if !is_row_filter_support_type(tp) && !(is_str && is_binary_collation(col_info)) {
+            return FilterOpResult::Unknown;
+        }
+        let bloom_data = match find_sst_bloom(sst_blooms, compare.col_id) {
+            Some(bd) => bd,
+            None => return FilterOpResult::Unknown,
+        };
+        let h = bloom_query_hash(&compare.values[0], tp, is_str);
+        if bloom_check_absent(bloom_data, h) {
+            FilterOpResult::None
+        } else {
+            FilterOpResult::Unknown
+        }
+    }
+
+    /// SST-level bloom check for In: if ALL values are absent → None.
+    fn eval_sst_bloom_in(
+        sst_blooms: &[SstColumnBloom],
+        filter_op: &FilterOperator,
+        columns: &[ColumnInfo],
+    ) -> FilterOpResult {
+        let compare = match &filter_op.compare {
+            Some(c) => c,
+            None => return FilterOpResult::Unknown,
+        };
+        if compare.values.is_empty() {
+            return FilterOpResult::Unknown;
+        }
+        let col_info = match columns.iter().find(|c| c.get_column_id() == compare.col_id) {
+            Some(ci) => ci,
+            None => return FilterOpResult::Unknown,
+        };
+        let tp = col_info.tp();
+        let is_str = is_string_type(tp);
+        if !is_row_filter_support_type(tp) && !(is_str && is_binary_collation(col_info)) {
+            return FilterOpResult::Unknown;
+        }
+        let bloom_data = match find_sst_bloom(sst_blooms, compare.col_id) {
+            Some(bd) => bd,
+            None => return FilterOpResult::Unknown,
+        };
+        // If ANY value might be present, we can't skip.
+        for val in &compare.values {
+            let h = bloom_query_hash(val, tp, is_str);
+            if !bloom_check_absent(bloom_data, h) {
+                return FilterOpResult::Unknown;
+            }
+        }
+        FilterOpResult::None
     }
 
     /// Returns true if the block at `block_idx` should be skipped.
@@ -2009,7 +2243,7 @@ mod tests {
 
     #[test]
     fn test_empty_stats_file() {
-        let builder = StatsFileBuilder::new(100);
+        let mut builder = StatsFileBuilder::new(100);
         let data = builder.finish();
         let file = StatsFile::open(&data).unwrap();
         assert_eq!(file.samples().len(), 0);
@@ -2020,7 +2254,7 @@ mod tests {
 
     #[test]
     fn test_bad_magic() {
-        let builder = StatsFileBuilder::new(100);
+        let mut builder = StatsFileBuilder::new(100);
         let mut data = builder.finish();
         // Corrupt magic (last 4 bytes of footer).
         let len = data.len();
@@ -2030,7 +2264,7 @@ mod tests {
 
     #[test]
     fn test_bad_checksum() {
-        let builder = StatsFileBuilder::new(100);
+        let mut builder = StatsFileBuilder::new(100);
         let mut data = builder.finish();
         // Corrupt a data byte (before footer).
         if data.len() > FOOTER_SIZE + 1 {
@@ -2350,7 +2584,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(15)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // Equal 5: below range → should skip
@@ -2358,7 +2592,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(5)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Equal 25: above range → should skip
@@ -2366,7 +2600,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(25)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Equal 10: on min boundary → should NOT skip
@@ -2374,7 +2608,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(10)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
     }
 
@@ -2389,7 +2623,7 @@ mod tests {
             FilterType::Less,
             CompareOperator::new(1, vec![make_literal_signed(50)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Less (col < 150): need min < 150 → 100 < 150 is true → keep
@@ -2397,7 +2631,7 @@ mod tests {
             FilterType::Less,
             CompareOperator::new(1, vec![make_literal_signed(150)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // Greater (col > 250): need max > 250 → 200 > 250 is false → skip
@@ -2405,7 +2639,7 @@ mod tests {
             FilterType::Greater,
             CompareOperator::new(1, vec![make_literal_signed(250)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Greater (col > 150): need max > 150 → 200 > 150 is true → keep
@@ -2413,7 +2647,7 @@ mod tests {
             FilterType::Greater,
             CompareOperator::new(1, vec![make_literal_signed(150)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // LessEqual (col <= 100): need min <= 100 → true → keep
@@ -2421,7 +2655,7 @@ mod tests {
             FilterType::LessEqual,
             CompareOperator::new(1, vec![make_literal_signed(100)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // GreaterEqual (col >= 200): need max >= 200 → true → keep
@@ -2429,7 +2663,7 @@ mod tests {
             FilterType::GreaterEqual,
             CompareOperator::new(1, vec![make_literal_signed(200)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // GreaterEqual (col >= 201): need max >= 201 → 200 >= 201 is false → skip
@@ -2437,7 +2671,7 @@ mod tests {
             FilterType::GreaterEqual,
             CompareOperator::new(1, vec![make_literal_signed(201)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
     }
 
@@ -2457,7 +2691,7 @@ mod tests {
             CompareOperator::new(1, vec![make_literal_signed(15)]),
         );
         let and_filter = FilterOperator::new(FilterType::And, vec![child1, child2]);
-        let rbf = super::RowBlockFilter::new(&blocks, &and_filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &and_filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // AND(col1 > 25, col1 < 30) → first child fails → skip
@@ -2470,7 +2704,7 @@ mod tests {
             CompareOperator::new(1, vec![make_literal_signed(30)]),
         );
         let and_filter = FilterOperator::new(FilterType::And, vec![child1, child2]);
-        let rbf = super::RowBlockFilter::new(&blocks, &and_filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &and_filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // OR(col1 = 5, col1 = 15) → second child passes → keep
@@ -2483,7 +2717,7 @@ mod tests {
             CompareOperator::new(1, vec![make_literal_signed(15)]),
         );
         let or_filter = FilterOperator::new(FilterType::Or, vec![child1, child2]);
-        let rbf = super::RowBlockFilter::new(&blocks, &or_filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &or_filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // OR(col1 = 5, col1 = 25) → both fail → skip
@@ -2496,7 +2730,7 @@ mod tests {
             CompareOperator::new(1, vec![make_literal_signed(25)]),
         );
         let or_filter = FilterOperator::new(FilterType::Or, vec![child1, child2]);
-        let rbf = super::RowBlockFilter::new(&blocks, &or_filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &or_filter, &columns);
         assert!(rbf.should_skip_block(0));
     }
 
@@ -2511,7 +2745,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(2, vec![make_literal_signed(15)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         // col2 is not in block stats → all null → None → skip
         assert!(rbf.should_skip_block(0));
     }
@@ -2526,7 +2760,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(15)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
     }
 
@@ -2548,7 +2782,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_unsigned(150)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // Equal 50 → below range → skip
@@ -2556,7 +2790,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_unsigned(50)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
     }
 
@@ -2574,7 +2808,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(15)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
         assert!(rbf.should_skip_block(1));
 
@@ -2583,7 +2817,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(150)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
         assert!(!rbf.should_skip_block(1));
     }
@@ -2602,7 +2836,7 @@ mod tests {
                 vec![make_literal_signed(5), make_literal_signed(15)],
             ),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // IN(5, 8) → neither is in [10, 20] → skip
@@ -2613,7 +2847,7 @@ mod tests {
                 vec![make_literal_signed(5), make_literal_signed(8)],
             ),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
     }
 
@@ -2626,7 +2860,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(5)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         // Out of range block index → should NOT skip (safe fallback)
         assert!(!rbf.should_skip_block(999));
     }
@@ -2638,7 +2872,7 @@ mod tests {
         let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
 
         let filter = FilterOperator::default();
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
     }
 
@@ -2698,7 +2932,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(2.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // Equal 0.5: below range → skip
@@ -2706,7 +2940,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(0.5)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Equal 5.0: above range → skip
@@ -2714,7 +2948,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(5.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Less (col < 1.0): need min < 1.0 → 1.5 < 1.0 false → skip
@@ -2722,7 +2956,7 @@ mod tests {
             FilterType::Less,
             CompareOperator::new(1, vec![make_literal_f64(1.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Greater (col > 2.0): need max > 2.0 → 3.5 > 2.0 true → keep
@@ -2730,7 +2964,7 @@ mod tests {
             FilterType::Greater,
             CompareOperator::new(1, vec![make_literal_f64(2.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // Float type (4-byte block stats)
@@ -2747,7 +2981,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(2.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks_f32, &filter, &columns_f32);
+        let rbf = super::RowBlockFilter::new(&blocks_f32, &[], &filter, &columns_f32);
         assert!(!rbf.should_skip_block(0));
     }
 
@@ -2771,7 +3005,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(1.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks_wrong, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks_wrong, &[], &filter, &columns);
         // min(3.0) > max(-2.0) → validation fails → Unknown → don't skip
         assert!(!rbf.should_skip_block(0));
 
@@ -2780,7 +3014,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(1.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
     }
 
@@ -2806,7 +3040,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![b"cherry".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // Equal "aaa": below min → skip
@@ -2814,7 +3048,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![b"aaa".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Equal "zzz": above max → skip
@@ -2822,7 +3056,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![b"zzz".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Less (col < "aaa"): need min < "aaa" → "apple" < "aaa" false → skip
@@ -2830,7 +3064,7 @@ mod tests {
             FilterType::Less,
             CompareOperator::new(1, vec![b"aaa".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
         // Greater (col > "banana"): need max > "banana" → "mango" > "banana" true → keep
@@ -2838,7 +3072,7 @@ mod tests {
             FilterType::Greater,
             CompareOperator::new(1, vec![b"banana".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // Also works with Blob type + Binary collation
@@ -2853,7 +3087,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(2, vec![b"\x00\x80".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks_blob, &filter, &columns_blob);
+        let rbf = super::RowBlockFilter::new(&blocks_blob, &[], &filter, &columns_blob);
         assert!(!rbf.should_skip_block(0));
     }
 
@@ -2876,7 +3110,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![b"cherry".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
 
         // Below range with non-binary collation → still Unknown (no skip)
@@ -2884,7 +3118,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![b"aaa".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0)); // Unknown, not skip
     }
 
@@ -3478,7 +3712,7 @@ mod tests {
             FilterType::IsNull,
             CompareOperator::new(1, vec![]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0), "IS NULL on no-null col should skip");
 
         // IS NULL on col2 (has nulls) → Unknown (can't skip)
@@ -3486,7 +3720,7 @@ mod tests {
             FilterType::IsNull,
             CompareOperator::new(2, vec![]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0), "IS NULL on has-null col should not skip");
 
         // IS NULL on col3 (not in block = all null) → Some (keep)
@@ -3494,7 +3728,7 @@ mod tests {
             FilterType::IsNull,
             CompareOperator::new(3, vec![]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0), "IS NULL on all-null col should keep");
 
         // IS NOT NULL on col1 (no nulls) → Not(None) = Some (keep)
@@ -3503,7 +3737,7 @@ mod tests {
             CompareOperator::new(1, vec![]),
         );
         let filter = FilterOperator::new(FilterType::Not, vec![is_null]);
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0), "IS NOT NULL on no-null col should keep");
 
         // IS NOT NULL on col3 (all null) → Not(Some) = None (skip)
@@ -3512,7 +3746,7 @@ mod tests {
             CompareOperator::new(3, vec![]),
         );
         let filter = FilterOperator::new(FilterType::Not, vec![is_null]);
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0), "IS NOT NULL on all-null col should skip");
     }
 
@@ -3537,7 +3771,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(2, vec![make_literal_signed(15)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0), "Equal on all-null col should skip");
 
         // Less on col2 (all null) → None (skip)
@@ -3545,7 +3779,7 @@ mod tests {
             FilterType::Less,
             CompareOperator::new(2, vec![make_literal_signed(100)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0), "Less on all-null col should skip");
 
         // Greater on col2 (all null) → None (skip)
@@ -3553,7 +3787,7 @@ mod tests {
             FilterType::Greater,
             CompareOperator::new(2, vec![make_literal_signed(0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0), "Greater on all-null col should skip");
     }
 
@@ -3681,7 +3915,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(250)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(
             rbf.should_skip_block(0),
             "250 is within min/max but not in bloom → should skip"
@@ -3692,7 +3926,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(500)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(
             !rbf.should_skip_block(0),
             "500 is in bloom → should keep"
@@ -3703,7 +3937,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_signed(5)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0), "5 below min → should skip");
     }
 
@@ -3728,7 +3962,7 @@ mod tests {
                 vec![make_literal_signed(250), make_literal_signed(750)],
             ),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(
             rbf.should_skip_block(0),
             "IN(250, 750): neither in bloom → should skip"
@@ -3742,7 +3976,7 @@ mod tests {
                 vec![make_literal_signed(250), make_literal_signed(500)],
             ),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(
             !rbf.should_skip_block(0),
             "IN(250, 500): 500 in bloom → should keep"
@@ -3786,7 +4020,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![b"banana".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0), "banana in bloom → keep");
 
         // Equal "blueberry": within [apple, cherry] byte range but NOT in bloom → skip
@@ -3794,7 +4028,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![b"blueberry".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(
             rbf.should_skip_block(0),
             "blueberry not in bloom → skip"
@@ -3805,7 +4039,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![b"zzz".to_vec()]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0), "zzz above max → skip");
     }
 
@@ -3841,7 +4075,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(2.5)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0), "2.5 in bloom → keep");
 
         // Equal 2.0: within [1.5, 3.5] but NOT in bloom → skip
@@ -3849,7 +4083,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(2.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0), "2.0 not in bloom → skip");
 
         // Now test f64 (Double) column
@@ -3880,7 +4114,7 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(2.5)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks_d, &filter, &columns_d);
+        let rbf = super::RowBlockFilter::new(&blocks_d, &[], &filter, &columns_d);
         assert!(!rbf.should_skip_block(0), "Double 2.5 in bloom → keep");
 
         // Equal 2.0 (Double): not in bloom → skip
@@ -3888,8 +4122,264 @@ mod tests {
             FilterType::Equal,
             CompareOperator::new(1, vec![make_literal_f64(2.0)]),
         );
-        let rbf = super::RowBlockFilter::new(&blocks_d, &filter, &columns_d);
+        let rbf = super::RowBlockFilter::new(&blocks_d, &[], &filter, &columns_d);
         assert!(rbf.should_skip_block(0), "Double 2.0 not in bloom → skip");
+    }
+
+    // -----------------------------------------------------------------------
+    // SST-level bloom filter tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_sst_bloom_collection() {
+        // Feed entries across 2 blocks, verify SST-level bloom contains values
+        // from both blocks.
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // Block 1: col1=10, col1=20
+        collector.observe_entry(&key, &make_v2_row(vec![(1, 10)]));
+        collector.observe_entry(&key, &make_v2_row(vec![(1, 20)]));
+        collector.finish_block();
+
+        // Block 2: col1=500, col1=1000
+        collector.observe_entry(&key, &make_v2_row(vec![(1, 500)]));
+        collector.observe_entry(&key, &make_v2_row(vec![(1, 1000)]));
+        collector.finish_block();
+
+        // sst_col_hashes should have hashes from both blocks.
+        assert!(
+            collector.sst_col_hashes.contains_key(&1),
+            "sst_col_hashes should have col_id 1"
+        );
+        let hashes = &collector.sst_col_hashes[&1];
+        // Each value produces up to 3 hashes; 4 values → expect at least 4 hashes
+        assert!(
+            hashes.len() >= 4,
+            "expected at least 4 hashes, got {}",
+            hashes.len()
+        );
+    }
+
+    #[test]
+    fn test_sst_bloom_round_trip() {
+        // Serialize/deserialize, verify SST-level bloom data preserved.
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        collector.observe_entry(&key, &make_v2_row(vec![(1, 10)]));
+        collector.observe_entry(&key, &make_v2_row(vec![(1, 20)]));
+        collector.finish_block();
+
+        collector.observe_entry(&key, &make_v2_row(vec![(1, 500)]));
+        collector.observe_entry(&key, &make_v2_row(vec![(1, 1000)]));
+        collector.finish_block();
+
+        let data = collector.serialize();
+        let parsed = BlockStatsCollector::deserialize(&data).unwrap();
+        assert_eq!(parsed.block_count(), 2);
+        assert_eq!(parsed.sst_blooms().len(), 1, "should have 1 SST bloom (for col 1)");
+        assert_eq!(parsed.sst_blooms()[0].col_id, 1);
+        assert!(!parsed.sst_blooms()[0].bloom_data.is_empty());
+    }
+
+    #[test]
+    fn test_sst_bloom_skip_entire_sst() {
+        // SST with values {10, 500, 1000} across blocks.
+        // Query Equal(250) → SST bloom says absent → all blocks skipped.
+        let mut builder = StatsFileBuilder::new(100);
+        let key = make_record_key(1, 1);
+
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 10)]), 100, false);
+        builder.finish_block();
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 500)]), 200, false);
+        builder.finish_block();
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 1000)]), 300, false);
+        builder.finish_block();
+
+        let data = builder.finish();
+        let file = StatsFile::open(&data).unwrap();
+        let block_stats = file.block_stats();
+        let sst_blooms = file.sst_blooms();
+
+        assert_eq!(block_stats.len(), 3);
+        assert!(!sst_blooms.is_empty(), "should have SST blooms");
+
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(250)]),
+        );
+        let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "block 0 skipped via SST bloom");
+        assert!(rbf.should_skip_block(1), "block 1 skipped via SST bloom");
+        assert!(rbf.should_skip_block(2), "block 2 skipped via SST bloom");
+    }
+
+    #[test]
+    fn test_sst_bloom_no_skip_when_present() {
+        // Query Equal(500) → SST bloom says maybe-present → falls through to per-block.
+        let mut builder = StatsFileBuilder::new(100);
+        let key = make_record_key(1, 1);
+
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 10)]), 100, false);
+        builder.finish_block();
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 500)]), 200, false);
+        builder.finish_block();
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 1000)]), 300, false);
+        builder.finish_block();
+
+        let data = builder.finish();
+        let file = StatsFile::open(&data).unwrap();
+        let block_stats = file.block_stats();
+        let sst_blooms = file.sst_blooms();
+
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(500)]),
+        );
+        let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &filter, &columns);
+        // SST bloom says maybe-present → per-block evaluation:
+        // block 0: min=max=10, not 500 → skip
+        // block 1: min=max=500, is 500 → keep
+        // block 2: min=max=1000, not 500 → skip
+        assert!(rbf.should_skip_block(0), "block 0: 500 not in [10,10]");
+        assert!(!rbf.should_skip_block(1), "block 1: 500 in [500,500]");
+        assert!(rbf.should_skip_block(2), "block 2: 500 not in [1000,1000]");
+    }
+
+    #[test]
+    fn test_sst_bloom_and_combination() {
+        // AND(col1=absent, col2=present) → col1 SST bloom skips → entire SST skipped.
+        let mut builder = StatsFileBuilder::new(100);
+        let key = make_record_key(1, 1);
+
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 10), (2, 100)]), 100, false);
+        builder.finish_block();
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 20), (2, 200)]), 200, false);
+        builder.finish_block();
+
+        let data = builder.finish();
+        let file = StatsFile::open(&data).unwrap();
+        let block_stats = file.block_stats();
+        let sst_blooms = file.sst_blooms();
+
+        let columns = vec![
+            make_column_info(1, FieldTypeTp::LongLong, false),
+            make_column_info(2, FieldTypeTp::LongLong, false),
+        ];
+        // col1=999 is absent, col2=100 is present
+        let child1 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(999)]),
+        );
+        let child2 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(2, vec![make_literal_signed(100)]),
+        );
+        let and_filter = FilterOperator::new(FilterType::And, vec![child1, child2]);
+        let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &and_filter, &columns);
+        assert!(rbf.should_skip_block(0), "AND: col1 absent → skip all");
+        assert!(rbf.should_skip_block(1), "AND: col1 absent → skip all");
+    }
+
+    #[test]
+    fn test_sst_bloom_or_combination() {
+        // OR(col1=absent, col2=absent) → both absent → skip.
+        // OR(col1=absent, col2=present) → Unknown → no skip.
+        let mut builder = StatsFileBuilder::new(100);
+        let key = make_record_key(1, 1);
+
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 10), (2, 100)]), 100, false);
+        builder.finish_block();
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 20), (2, 200)]), 200, false);
+        builder.finish_block();
+
+        let data = builder.finish();
+        let file = StatsFile::open(&data).unwrap();
+        let block_stats = file.block_stats();
+        let sst_blooms = file.sst_blooms();
+
+        let columns = vec![
+            make_column_info(1, FieldTypeTp::LongLong, false),
+            make_column_info(2, FieldTypeTp::LongLong, false),
+        ];
+
+        // OR(col1=999, col2=888) → both absent → skip entire SST
+        let child1 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(999)]),
+        );
+        let child2 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(2, vec![make_literal_signed(888)]),
+        );
+        let or_filter = FilterOperator::new(FilterType::Or, vec![child1, child2]);
+        let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &or_filter, &columns);
+        assert!(rbf.should_skip_block(0), "OR: both absent → skip");
+        assert!(rbf.should_skip_block(1), "OR: both absent → skip");
+
+        // OR(col1=999, col2=100) → col2 maybe-present → Unknown → no SST skip
+        let child1 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(999)]),
+        );
+        let child2 = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(2, vec![make_literal_signed(100)]),
+        );
+        let or_filter = FilterOperator::new(FilterType::Or, vec![child1, child2]);
+        let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &or_filter, &columns);
+        // Block 0 has col2=100 → per-block keeps it
+        assert!(!rbf.should_skip_block(0), "OR: col2 present → no SST skip → per-block keeps block 0");
+    }
+
+    #[test]
+    fn test_sst_bloom_in_filter() {
+        // IN(250, 750) both absent → skip.
+        // IN(250, 500) with 500 present → no skip.
+        let mut builder = StatsFileBuilder::new(100);
+        let key = make_record_key(1, 1);
+
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 10)]), 100, false);
+        builder.finish_block();
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 500)]), 200, false);
+        builder.finish_block();
+        builder.observe_entry(&key, &make_v2_row(vec![(1, 1000)]), 300, false);
+        builder.finish_block();
+
+        let data = builder.finish();
+        let file = StatsFile::open(&data).unwrap();
+        let block_stats = file.block_stats();
+        let sst_blooms = file.sst_blooms();
+
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        // IN(250, 750): both absent from SST bloom → skip all
+        let filter = FilterOperator::new_compare(
+            FilterType::In,
+            CompareOperator::new(
+                1,
+                vec![make_literal_signed(250), make_literal_signed(750)],
+            ),
+        );
+        let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "IN(250,750): both absent → skip");
+        assert!(rbf.should_skip_block(1), "IN(250,750): both absent → skip");
+        assert!(rbf.should_skip_block(2), "IN(250,750): both absent → skip");
+
+        // IN(250, 500): 500 present → no SST skip → per-block evaluation
+        let filter = FilterOperator::new_compare(
+            FilterType::In,
+            CompareOperator::new(
+                1,
+                vec![make_literal_signed(250), make_literal_signed(500)],
+            ),
+        );
+        let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &filter, &columns);
+        // Per-block: block 1 has min=max=500 → IN(250,500) has 500 in range → keep
+        assert!(!rbf.should_skip_block(1), "IN(250,500): 500 in block 1 → keep");
     }
 
 }

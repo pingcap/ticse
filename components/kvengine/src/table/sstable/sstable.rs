@@ -155,8 +155,9 @@ impl SsTable {
         if let Some(stats) = self.stats_file() {
             let block_stats = stats.block_stats();
             if !block_stats.is_empty() {
+                let sst_blooms = stats.sst_blooms();
                 let filter = crate::table::stats_file::RowBlockFilter::new(
-                    block_stats, filter_op, columns,
+                    block_stats, sst_blooms, filter_op, columns,
                 );
                 it.set_block_filter(filter);
             }

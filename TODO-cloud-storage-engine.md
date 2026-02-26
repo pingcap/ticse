@@ -285,3 +285,14 @@ Track:
 - `kvengine_sst_without_stats_total` — SSTs missing stats (pre-upgrade or upload failure)
 
 Helps monitor rollout of stats files across the cluster.
+
+#### C4. Bloom filter observability
+
+**Files**: `components/kvengine/src/table/stats_file.rs`, `components/kvengine/src/table/sstable/iterator.rs`, metrics module
+
+Metrics and tooling for bloom filter effectiveness:
+- SST-level bloom skip rate (SSTs skipped / SSTs checked)
+- Block-level bloom skip rate (blocks skipped by bloom after passing min/max)
+- Bloom false positive rate (blocks kept by bloom that had no matching rows)
+- Memory consumption of bloom data per SST (sst_bloom_bytes, block_bloom_bytes)
+- CPU cost of bloom checks (bloom_check_duration_ns histogram)
