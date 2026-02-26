@@ -99,6 +99,38 @@ JOIN information_schema.tables t ON h.table_id = t.tidb_table_id
 WHERE t.table_name = 'test_analyze' AND h.is_index = 0
 GROUP BY h.hist_id ORDER BY h.hist_id;
 
+SELECT '--- topn frequency summary ---' AS '';
+SELECT n.hist_id, COUNT(*) AS n_values, SUM(n.count) AS total_freq,
+       ROUND(AVG(n.count)) AS avg_freq, MIN(n.count) AS min_freq, MAX(n.count) AS max_freq
+FROM mysql.stats_top_n n
+JOIN information_schema.tables t ON n.table_id = t.tidb_table_id
+WHERE t.table_name = 'test_analyze' AND n.is_index = 0
+GROUP BY n.hist_id ORDER BY n.hist_id;
+
+SELECT '--- histogram cumulative row counts ---' AS '';
+SELECT b.hist_id, COUNT(*) AS buckets, MAX(b.count) AS hist_total
+FROM mysql.stats_buckets b
+JOIN information_schema.tables t ON b.table_id = t.tidb_table_id
+WHERE t.table_name = 'test_analyze' AND b.is_index = 0
+GROUP BY b.hist_id ORDER BY b.hist_id;
+
+-- Save traditional results for comparison with SST metadata
+DROP TEMPORARY TABLE IF EXISTS trad_topn;
+CREATE TEMPORARY TABLE trad_topn (hist_id BIGINT, value BLOB, count BIGINT);
+INSERT INTO trad_topn
+SELECT n.hist_id, n.value, n.count
+FROM mysql.stats_top_n n
+JOIN information_schema.tables t ON n.table_id = t.tidb_table_id
+WHERE t.table_name = 'test_analyze' AND n.is_index = 0;
+
+DROP TEMPORARY TABLE IF EXISTS trad_hist;
+CREATE TEMPORARY TABLE trad_hist (hist_id BIGINT, bucket_id BIGINT, count BIGINT, repeats BIGINT, upper_bound BLOB);
+INSERT INTO trad_hist
+SELECT b.hist_id, b.bucket_id, b.count, b.repeats, b.upper_bound
+FROM mysql.stats_buckets b
+JOIN information_schema.tables t ON b.table_id = t.tidb_table_id
+WHERE t.table_name = 'test_analyze' AND b.is_index = 0;
+
 -- 5. SST Metadata ANALYZE
 SELECT '=== SST METADATA ANALYZE (tidb_analyze_use_sst_metadata=ON) ===' AS '';
 SET SESSION tidb_analyze_use_sst_metadata = 1;
@@ -137,6 +169,76 @@ JOIN mysql.stats_histograms h ON n.table_id = h.table_id AND n.hist_id = h.hist_
 JOIN information_schema.tables t ON h.table_id = t.tidb_table_id
 WHERE t.table_name = 'test_analyze' AND h.is_index = 0
 GROUP BY h.hist_id ORDER BY h.hist_id;
+
+SELECT '--- topn frequency summary ---' AS '';
+SELECT n.hist_id, COUNT(*) AS n_values, SUM(n.count) AS total_freq,
+       ROUND(AVG(n.count)) AS avg_freq, MIN(n.count) AS min_freq, MAX(n.count) AS max_freq
+FROM mysql.stats_top_n n
+JOIN information_schema.tables t ON n.table_id = t.tidb_table_id
+WHERE t.table_name = 'test_analyze' AND n.is_index = 0
+GROUP BY n.hist_id ORDER BY n.hist_id;
+
+SELECT '--- histogram cumulative row counts ---' AS '';
+SELECT b.hist_id, COUNT(*) AS buckets, MAX(b.count) AS hist_total
+FROM mysql.stats_buckets b
+JOIN information_schema.tables t ON b.table_id = t.tidb_table_id
+WHERE t.table_name = 'test_analyze' AND b.is_index = 0
+GROUP BY b.hist_id ORDER BY b.hist_id;
+
+-- 5a. Compare SST metadata TopN and histograms with traditional
+
+SELECT '--- topn value overlap with traditional ---' AS '';
+SELECT
+    t.hist_id,
+    COUNT(*) AS trad_values,
+    SUM(s.value IS NOT NULL) AS also_in_sst,
+    ROUND(SUM(s.value IS NOT NULL) / COUNT(*) * 100, 1) AS overlap_pct
+FROM trad_topn t
+LEFT JOIN (
+    SELECT n.hist_id, n.value, n.count
+    FROM mysql.stats_top_n n
+    JOIN information_schema.tables tb ON n.table_id = tb.tidb_table_id
+    WHERE tb.table_name = 'test_analyze' AND n.is_index = 0
+) s ON t.hist_id = s.hist_id AND t.value = s.value
+GROUP BY t.hist_id ORDER BY t.hist_id;
+
+SELECT '--- topn frequency accuracy for overlapping values ---' AS '';
+SELECT
+    t.hist_id,
+    COUNT(*) AS overlapping,
+    ROUND(AVG(ABS(CAST(t.count AS SIGNED) - CAST(s.count AS SIGNED)) / t.count * 100), 1) AS avg_freq_err_pct,
+    MAX(ABS(CAST(t.count AS SIGNED) - CAST(s.count AS SIGNED))) AS max_freq_diff
+FROM trad_topn t
+JOIN (
+    SELECT n.hist_id, n.value, n.count
+    FROM mysql.stats_top_n n
+    JOIN information_schema.tables tb ON n.table_id = tb.tidb_table_id
+    WHERE tb.table_name = 'test_analyze' AND n.is_index = 0
+) s ON t.hist_id = s.hist_id AND t.value = s.value
+GROUP BY t.hist_id ORDER BY t.hist_id;
+
+SELECT '--- histogram boundary comparison with traditional ---' AS '';
+SELECT
+    t.hist_id,
+    t.buckets AS trad_buckets,
+    s.buckets AS sst_buckets,
+    (t.first_ub = s.first_ub) AS first_bound_match,
+    (t.last_ub = s.last_ub) AS last_bound_match,
+    ABS(CAST(t.hist_total AS SIGNED) - CAST(s.hist_total AS SIGNED)) AS cumulative_diff
+FROM (
+    SELECT hist_id, COUNT(*) AS buckets, MAX(count) AS hist_total,
+           MIN(upper_bound) AS first_ub, MAX(upper_bound) AS last_ub
+    FROM trad_hist GROUP BY hist_id
+) t
+JOIN (
+    SELECT b.hist_id, COUNT(*) AS buckets, MAX(b.count) AS hist_total,
+           MIN(b.upper_bound) AS first_ub, MAX(b.upper_bound) AS last_ub
+    FROM mysql.stats_buckets b
+    JOIN information_schema.tables tb ON b.table_id = tb.tidb_table_id
+    WHERE tb.table_name = 'test_analyze' AND b.is_index = 0
+    GROUP BY b.hist_id
+) s ON t.hist_id = s.hist_id
+ORDER BY t.hist_id;
 
 -- 6. Expected (approximate):
 --    total rows:  1600000
@@ -187,10 +289,13 @@ WHERE t.table_name = 'test_analyze'
   AND h.is_index = 0
 ORDER BY h.hist_id;
 
-SELECT h.hist_id, COUNT(*) AS bucket_count
-FROM mysql.stats_buckets b
-JOIN mysql.stats_histograms h ON b.table_id = h.table_id AND b.hist_id = h.hist_id AND b.is_index = h.is_index
+SELECT '--- histogram/topn summary after DELETE ---' AS '';
+SELECT h.hist_id, COUNT(DISTINCT b.bucket_id) AS buckets, MAX(b.count) AS hist_total,
+       COUNT(DISTINCT n.value) AS topn_values, COALESCE(SUM(DISTINCT n.count), 0) AS topn_total
+FROM mysql.stats_histograms h
 JOIN information_schema.tables t ON h.table_id = t.tidb_table_id
+LEFT JOIN mysql.stats_buckets b ON b.table_id = h.table_id AND b.hist_id = h.hist_id AND b.is_index = h.is_index
+LEFT JOIN mysql.stats_top_n n ON n.table_id = h.table_id AND n.hist_id = h.hist_id AND n.is_index = h.is_index
 WHERE t.table_name = 'test_analyze' AND h.is_index = 0
 GROUP BY h.hist_id ORDER BY h.hist_id;
 
@@ -224,6 +329,16 @@ JOIN information_schema.tables t ON h.table_id = t.tidb_table_id
 WHERE t.table_name = 'test_analyze'
   AND h.is_index = 0
 ORDER BY h.hist_id;
+
+SELECT '--- histogram/topn summary after UPDATE ---' AS '';
+SELECT h.hist_id, COUNT(DISTINCT b.bucket_id) AS buckets, MAX(b.count) AS hist_total,
+       COUNT(DISTINCT n.value) AS topn_values, COALESCE(SUM(DISTINCT n.count), 0) AS topn_total
+FROM mysql.stats_histograms h
+JOIN information_schema.tables t ON h.table_id = t.tidb_table_id
+LEFT JOIN mysql.stats_buckets b ON b.table_id = h.table_id AND b.hist_id = h.hist_id AND b.is_index = h.is_index
+LEFT JOIN mysql.stats_top_n n ON n.table_id = h.table_id AND n.hist_id = h.hist_id AND n.is_index = h.is_index
+WHERE t.table_name = 'test_analyze' AND h.is_index = 0
+GROUP BY h.hist_id ORDER BY h.hist_id;
 
 -- 7c. INSERT new rows with a previously unseen value (a=9999)
 --     Expected: row_count increases, NDV(a) increases by 1
@@ -260,9 +375,12 @@ WHERE t.table_name = 'test_analyze'
   AND h.is_index = 0
 ORDER BY h.hist_id;
 
-SELECT h.hist_id, COUNT(*) AS bucket_count
-FROM mysql.stats_buckets b
-JOIN mysql.stats_histograms h ON b.table_id = h.table_id AND b.hist_id = h.hist_id AND b.is_index = h.is_index
+SELECT '--- histogram/topn summary after INSERT ---' AS '';
+SELECT h.hist_id, COUNT(DISTINCT b.bucket_id) AS buckets, MAX(b.count) AS hist_total,
+       COUNT(DISTINCT n.value) AS topn_values, COALESCE(SUM(DISTINCT n.count), 0) AS topn_total
+FROM mysql.stats_histograms h
 JOIN information_schema.tables t ON h.table_id = t.tidb_table_id
+LEFT JOIN mysql.stats_buckets b ON b.table_id = h.table_id AND b.hist_id = h.hist_id AND b.is_index = h.is_index
+LEFT JOIN mysql.stats_top_n n ON n.table_id = h.table_id AND n.hist_id = h.hist_id AND n.is_index = h.is_index
 WHERE t.table_name = 'test_analyze' AND h.is_index = 0
 GROUP BY h.hist_id ORDER BY h.hist_id;
