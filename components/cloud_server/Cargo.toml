@@ -34,6 +34,7 @@ cdc = { workspace = true }
 chrono = "0.4"
 clap = "2.32"
 cloud_encryption = { workspace = true }
+encryption_conf_change = { path = "../encryption_conf_change" }
 collections = { path = "../collections" }
 concurrency_manager = { path = "../concurrency_manager", default-features = false }
 crossbeam = "0.8"

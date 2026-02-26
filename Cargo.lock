@@ -1872,6 +1872,7 @@ dependencies = [
  "concurrency_manager",
  "crossbeam",
  "encryption",
+ "encryption_conf_change",
  "encryption_export",
  "engine_rocks",
  "engine_traits",
@@ -2899,10 +2900,12 @@ dependencies = [
  "cloud_encryption",
  "hyper",
  "kvproto",
+ "log",
  "pd_client",
  "security",
  "serde",
  "serde_json",
+ "tokio",
  "txn_types",
 ]
 
