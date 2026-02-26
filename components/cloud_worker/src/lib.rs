@@ -866,6 +866,13 @@ impl Default for Config {
             register: false,
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
+            // CacheFs is the only large resident memory consumer on cop worker.
+            // Default to 50% system memory since there is no disk I/O (no page
+            // cache needed), leaving the rest for runtime and safety margin.
+            // Note: moka cache can temporarily exceed this limit because
+            // evicted entries may still be referenced (held by Arc) until
+            // in-flight requests finish. The 50% headroom covers this
+            // overshoot plus tokio/gRPC runtime overhead.
             cop_cache_size: ReadableSize(SysQuota::memory_limit_in_bytes() / 2),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
