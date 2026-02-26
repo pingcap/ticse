@@ -14,11 +14,13 @@ fn test_set_block_returns_error_on_io_failure() {
     let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
     let key = b"key00";
     let value_buf = Value::encode_buf(0, &[0], 0, key);
-    builder.add(
-        InnerKey::from_inner_buf(key),
-        &Value::decode(&value_buf),
-        None,
-    );
+    builder
+        .add(
+            InnerKey::from_inner_buf(key),
+            &Value::decode(&value_buf),
+            None,
+        )
+        .unwrap();
     let mut buf = Vec::with_capacity(builder.estimated_size());
     builder.finish(0, &mut buf);
 
