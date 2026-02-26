@@ -99,7 +99,11 @@ impl<R: Read> WalIterator<R> {
     /// Iterates batches and handles tail corruption by truncating the file.
     /// Only truncates if corruption occurs in the last WAL file.
     /// Returns Err if corruption is in a non-last WAL file (unrecoverable).
-    pub(crate) fn iterate_batch_with_recovery<F>(&mut self, wal_dir: &Path, f: F) -> Result<()>
+    pub(crate) fn iterate_batch_with_corruption_truncation<F>(
+        &mut self,
+        wal_dir: &Path,
+        f: F,
+    ) -> Result<()>
     where
         F: FnMut(Bytes, u64),
     {

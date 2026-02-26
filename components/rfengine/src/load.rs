@@ -83,7 +83,7 @@ impl RfEngineCore {
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir(), epoch_id)?;
-        it.iterate_batch_with_recovery(self.wal_dir(), |data, _| {
+        it.iterate_batch_with_corruption_truncation(self.wal_dir(), |data, _| {
             sync_batch_idx += 1;
             let mut wb = if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
                 Some(WriteBatch::new())
