@@ -12,6 +12,8 @@
 ### Per-block column min/max (block stats)
 - `BlockStatsCollector` tracks per-column min/max per SST block during build
 - Supports all v2 row-encoded columns
+- Per-column `has_null` flag for IS NULL / IS NOT NULL pushdown (A3)
+- Per-column bloom filters (`BinaryFuse8`) for equality predicate pushdown (A4)
 
 ### Row storage predicate pushdown
 - `RowBlockFilter` evaluates `FilterOperator` trees against block-level min/max
@@ -151,16 +153,25 @@ Binary-collation string types (`VarChar`, `VarString`, `String`, `Blob`,
 `Gb18030Bin`). Non-binary collations return `Unknown` (safe fallback). ANALYZE
 path already worked for binary collations (FM sketches hash raw v2 bytes).
 
-#### A3. Column null tracking in block stats
+#### ~~A3. Column null tracking in block stats~~ ✓ Done
 
-**Files**: `table/stats_file.rs` (BlockStatsCollector)
+`BlockStatsCollector` tracks `has_null: bool` per column per block by comparing
+per-column non-null counts against the block row count. `RowBlockFilter::eval_is_null()`
+uses this to skip blocks with no nulls for `IS NULL` queries, and blocks that are
+all-null (column absent from block stats) for value comparisons. Serialized as a
+flags byte (bit 0 = has_null) in the block stats format.
 
-Currently block stats track min/max but not whether nulls are present. Adding a
-`has_null: bool` per column per block would enable:
+#### ~~A4. Per-block per-column bloom filters for equality pushdown~~ ✓ Done
 
-- `IS NULL` / `IS NOT NULL` predicate pushdown
-- Skipping blocks that have no nulls for `IS NULL` queries
-- Skipping blocks that are all-null for value comparisons
+`BlockStatsCollector` builds per-column `BinaryFuse8` bloom filters (~8 bits/element)
+for each block. At collection time, each v2-encoded column value produces up to 3
+farmhash hashes (signed, unsigned, raw-bytes interpretations) to handle type-agnostic
+matching. Bloom is skipped when min==max (single distinct value). At query time,
+`bloom_query_hash()` computes the matching hash for the literal's type (signed/unsigned
+int, float→f32, double, binary-collation string). Equal and In filter types check
+the bloom after min/max passes — if the bloom says all candidate values are absent,
+the block is skipped. With AND of 3 equality columns each independently skipping
+~70% of blocks, compound skip rate reaches ~97%.
 
 ---
 
