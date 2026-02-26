@@ -1576,6 +1576,27 @@ pub fn get_region_encryption_key<EK: KvEngine>(
             .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
             .unwrap()
         {
+            // Opportunistically populate the keyspace meta file_id cache since we already read the
+            // meta bytes from CF_RAFT here.
+            if let Ok((meta_keyspace_id, file_id)) =
+                parse_keyspace_encryption_meta_keyspace_and_file_id(&meta)
+            {
+                if meta_keyspace_id == keyspace_id {
+                    let mut cache = KEYSPACE_ENCRYPTION_META_FILE_ID_CACHE.lock();
+                    let prev = cache.get(&keyspace_id).copied().unwrap_or(0);
+                    if file_id > prev {
+                        cache.insert(keyspace_id, file_id);
+                    }
+                } else {
+                    warn!(
+                        "[CMEK] keyspace_id mismatch in persisted keyspace encryption meta";
+                        "region_id" => region_id,
+                        "keyspace_id" => keyspace_id,
+                        "meta_keyspace_id" => meta_keyspace_id,
+                        "file_id" => file_id,
+                    );
+                }
+            }
             return Some(
                 current_data_key_from_encryption_meta_bytes(encryption_key_manager, &meta).unwrap(),
             );
