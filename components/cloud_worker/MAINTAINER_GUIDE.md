@@ -440,7 +440,8 @@ and load-data task state reporting.
 - Use a per-task scheduler running in its own OS thread.
 - Keep the HTTP API small and use task IDs as the main handle.
 - Persist task state with checkpoints if enabled.
-- Delegate to load-data worker pods for large tasks.
+- Delegate large tasks to dedicated load-data worker pods.
+- Route small tasks to a shared load-data worker pool when worker scaler is enabled.
 
 ### Load data config derivation
 
@@ -455,7 +456,7 @@ and load-data task state reporting.
 ### Task lifecycle (conceptual)
 
 1. Client sends an init request with task id and timestamps.
-2. Worker decides if it should run locally or spawn a pod.
+2. Worker decides if it should run locally, use the shared pool, or spawn a pod.
 3. Client streams chunk data via PUT requests.
 4. Client triggers flush and build phases.
 5. Client polls task state for progress.
@@ -497,8 +498,8 @@ Rationale:
 ## Worker Scaler (Kubernetes)
 
 Worker scaler is responsible for provisioning dedicated
-load-data worker pods when tasks are large or when the local
-worker is saturated.
+load-data worker pods for large tasks and managing a shared
+pool for small tasks when enabled.
 
 It is implemented directly in the worker process
 and only used when `worker_scaler.run` is enabled.
@@ -510,6 +511,7 @@ and only used when `worker_scaler.run` is enabled.
 - `spawn_data_size` threshold.
 - `spawn_running_tasks` threshold.
 - Maximum allowed task size (`max_size`).
+ - Shared pool task concurrency and pool replica limits.
 
 ### Key responsibilities
 
@@ -517,6 +519,7 @@ and only used when `worker_scaler.run` is enabled.
 - Wait for the pod to become ready.
 - Track task progress for cleanup.
 - Delete StatefulSet, Service, and PVCs when tasks finish or expire.
+- Maintain a shared pool StatefulSet and scale it based on aggregated load.
 
 ### StatefulSet creation strategy
 
@@ -539,6 +542,16 @@ Why a StatefulSet:
 - It simplifies per-task volume management.
 - Each task has stable naming for pods and PVCs.
 - It avoids complex Deployment rollouts for ephemeral pods.
+
+Shared pool specifics:
+- The pool uses a dedicated StatefulSet and headless Service.
+- Tasks are routed to a specific shared pod to preserve per-task state.
+- The pool scales based on total running tasks and per-pod capacity.
+- `worker_scaler.shared_sts_config` can override shared-pool pod resources and placement.
+  If it is unset (or invalid), shared pool creation falls back to built-in shared defaults
+  (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`,
+  `storage-size-gb=64`, `worker-num=1`).
+- Shared StatefulSet uses `persistentVolumeClaimRetentionPolicy.whenScaled=Delete` to let Kubernetes delete PVCs for scaled-down replicas.
 
 ### Per-task volume layout
 

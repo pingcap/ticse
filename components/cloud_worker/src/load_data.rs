@@ -27,7 +27,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, error, info, sys::thread::StdThreadBuildWrapper};
+use tikv_util::{debug, error, info, sys::thread::StdThreadBuildWrapper, warn};
 
 use crate::{
     common::{get_param, make_response},
@@ -178,37 +178,91 @@ pub(crate) async fn handle_load_data(
                     }
                 }
 
-                let spawn_load_data_worker = manager.worker_scaler.is_some()
-                    && (data_size > manager.worker_scaler_conf.spawn_data_size.0
-                        || (manager.running_tasks.len()
-                            > manager.worker_scaler_conf.spawn_running_tasks
-                            && data_size != 0));
-                info!("current running tasks {}", manager.running_tasks.len());
-                if spawn_load_data_worker {
-                    let worker_scaler = manager.worker_scaler.as_ref().unwrap();
-                    let data_size_gb = data_size / 1024 / 1024 / 1024;
-                    let res = worker_scaler
-                        .create_worker(&task_id, data_size_gb as usize)
-                        .await;
-                    match res {
-                        Ok(()) => {
-                            let worker_addr = worker_scaler
-                                .get_worker_addr_by_task_id(&task_id)
-                                .await
-                                .unwrap();
-                            info!("{} get worker addr: {}", task_id, worker_addr);
-                            let resp = Response::builder()
-                                .header("Location", worker_addr)
-                                .status(StatusCode::FOUND)
-                                .body(Body::empty())
-                                .unwrap();
-                            return Ok(resp);
+                if let Some(worker_scaler) = &manager.worker_scaler {
+                    info!(
+                        "current running tasks {}, shared pool enabled {}",
+                        manager.running_tasks.len(),
+                        manager.worker_scaler_conf.shared_pool_enabled
+                    );
+                    if manager.worker_scaler_conf.shared_pool_enabled {
+                        if data_size > manager.worker_scaler_conf.spawn_data_size.0 {
+                            let data_size_gb = data_size / 1024 / 1024 / 1024;
+                            let res = worker_scaler
+                                .create_worker(&task_id, data_size_gb as usize)
+                                .await;
+                            match res {
+                                Ok(()) => {
+                                    let worker_addr = worker_scaler
+                                        .get_worker_addr_by_task_id(&task_id)
+                                        .await
+                                        .unwrap();
+                                    info!("{} get worker addr: {}", task_id, worker_addr);
+                                    let resp = Response::builder()
+                                        .header("Location", worker_addr)
+                                        .status(StatusCode::FOUND)
+                                        .body(Body::empty())
+                                        .unwrap();
+                                    return Ok(resp);
+                                }
+                                Err(err) => {
+                                    return Ok(make_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        format!("{:?}", err),
+                                    ));
+                                }
+                            }
                         }
-                        Err(err) => {
-                            return Ok(make_response(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("{:?}", err),
-                            ));
+
+                        match worker_scaler.assign_shared_worker(&task_id).await {
+                            Ok(worker_addr) => {
+                                info!("{} assigned to shared worker {}", task_id, worker_addr);
+                                let resp = Response::builder()
+                                    .header("Location", worker_addr)
+                                    .status(StatusCode::FOUND)
+                                    .body(Body::empty())
+                                    .unwrap();
+                                return Ok(resp);
+                            }
+                            Err(err) => {
+                                warn!("{} assign shared worker failed: {:?}", task_id, err);
+                                return Ok(make_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("{:?}", err),
+                                ));
+                            }
+                        }
+                    } else {
+                        let spawn_load_data_worker = data_size
+                            > manager.worker_scaler_conf.spawn_data_size.0
+                            || (manager.running_tasks.len()
+                                > manager.worker_scaler_conf.spawn_running_tasks
+                                && data_size != 0);
+                        if spawn_load_data_worker {
+                            let data_size_gb = data_size / 1024 / 1024 / 1024;
+                            let res = worker_scaler
+                                .create_worker(&task_id, data_size_gb as usize)
+                                .await;
+                            match res {
+                                Ok(()) => {
+                                    let worker_addr = worker_scaler
+                                        .get_worker_addr_by_task_id(&task_id)
+                                        .await
+                                        .unwrap();
+                                    info!("{} get worker addr: {}", task_id, worker_addr);
+                                    let resp = Response::builder()
+                                        .header("Location", worker_addr)
+                                        .status(StatusCode::FOUND)
+                                        .body(Body::empty())
+                                        .unwrap();
+                                    return Ok(resp);
+                                }
+                                Err(err) => {
+                                    return Ok(make_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        format!("{:?}", err),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }

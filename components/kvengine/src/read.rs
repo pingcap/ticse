@@ -2414,6 +2414,31 @@ impl Iterator {
     }
 
     #[maybe_async::both]
+    async fn maybe_resolve_blob_ref(&mut self) {
+        if self.skip_blob || self.blob_prefetcher.is_some() || !self.val.is_blob_ref() {
+            self.owned_blob = None;
+            return;
+        }
+        let blob_ref = self.val.get_blob_ref();
+        let blob_table = self
+            .data
+            .blob_tbl_map
+            .get(&blob_ref.fid)
+            .unwrap_or_else(|| {
+                panic!("blob table not found, blob_ref: {:?}", blob_ref);
+            });
+        let mut decryption_buf = vec![];
+        let blob = blob_table
+            .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .await
+            .unwrap_or_else(|e| {
+                panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
+            });
+        self.owned_blob = Some(blob);
+        self.val.fill_in_blob(self.owned_blob.as_ref().unwrap());
+    }
+
+    #[maybe_async::both]
     async fn parse_item(&mut self) {
         while self.inner.valid() {
             if self.is_inner_key_over_bound() {
