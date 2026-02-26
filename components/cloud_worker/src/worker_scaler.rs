@@ -736,44 +736,31 @@ impl WorkerScaler {
             return Ok(());
         }
 
-        for (_pod_name, pod_state) in pod_states.iter() {
-            let shared_pod = pod_state.read().await;
-            if shared_pod.is_running && shared_pod.idle_tasks > 0 {
-                info!(
-                    "skip scaling down shared pool because pod still has idle tasks";
-                    "idle_tasks" => shared_pod.idle_tasks,
-                );
-                return Ok(());
-            }
-        }
-
         let now_timestamp = chrono::Utc::now().timestamp();
-        let mut target = current_replicas;
-        let idle_expire = self.config.shared_idle_pod_expire_sec;
-        for ordinal in (desired..current_replicas).rev() {
-            let pod_name = format!("{}-{}", self.config.shared_pool_name, ordinal);
-            if let Some(pod_state) = self.shared_pods.get(&pod_name) {
-                let shared_pod = pod_state.value().clone();
-                drop(pod_state);
-                let shared_pod = shared_pod.read().await;
-                if !shared_pod.is_running {
-                    target = ordinal;
-                    continue;
-                }
-                if !shared_pod.is_healthy() {
-                    break;
-                }
-                let idle_duration = now_timestamp.saturating_sub(shared_pod.last_active_at);
-                if shared_pod.running_tasks == 0 && idle_duration >= idle_expire {
-                    target = ordinal;
-                    continue;
-                }
-                break;
-            } else {
-                target = ordinal;
-            }
+        let last_ordinal = current_replicas - 1;
+        if last_ordinal < desired {
+            return Ok(());
+        }
+        let last_pod_name = format!("{}-{}", self.config.shared_pool_name, last_ordinal);
+        let Some(pod_state) = self.shared_pods.get(&last_pod_name) else {
+            info!(
+                "skip scaling down shared pool because last pod state is missing";
+                "pod_name" => last_pod_name,
+            );
+            return Ok(());
+        };
+        let shared_pod = pod_state.value().clone();
+        drop(pod_state);
+        let shared_pod = shared_pod.read().await;
+        if !Self::can_scale_down_shared_pod(
+            &shared_pod,
+            now_timestamp,
+            self.config.shared_idle_pod_expire_sec,
+        ) {
+            return Ok(());
         }
 
+        let mut target = current_replicas.saturating_sub(1);
         if target < self.config.shared_min_replicas {
             target = self.config.shared_min_replicas;
         }
@@ -781,6 +768,24 @@ impl WorkerScaler {
             self.update_shared_replicas(shared_name, target).await?;
         }
         Ok(())
+    }
+
+    fn can_scale_down_shared_pod(
+        shared_pod: &SharedWorkerPod,
+        now_timestamp: i64,
+        idle_expire_sec: i64,
+    ) -> bool {
+        if shared_pod.running_tasks > 0 || shared_pod.idle_tasks > 0 {
+            return false;
+        }
+        if !shared_pod.is_running {
+            return true;
+        }
+        if !shared_pod.is_healthy() {
+            return false;
+        }
+        let idle_duration = now_timestamp.saturating_sub(shared_pod.last_active_at);
+        idle_duration >= idle_expire_sec
     }
 
     pub(crate) async fn create_worker(&self, task_id: &str, data_size_gb: usize) -> Result<()> {
@@ -2174,6 +2179,76 @@ mod tests {
         shared_pod.update_tasks(&[running, finished, canceled], now_ts);
         assert_eq!(shared_pod.running_tasks, 1);
         assert_eq!(shared_pod.idle_tasks, 2);
+    }
+
+    #[test]
+    fn test_can_scale_down_shared_pod() {
+        let now_ts = chrono::Utc::now().timestamp();
+        let idle_expire = 60;
+
+        let running_task_pod = SharedWorkerPod {
+            running_tasks: 1,
+            idle_tasks: 0,
+            is_running: true,
+            last_active_at: now_ts - 600,
+            ..Default::default()
+        };
+        assert!(!WorkerScaler::can_scale_down_shared_pod(
+            &running_task_pod,
+            now_ts,
+            idle_expire
+        ));
+
+        let idle_task_pod = SharedWorkerPod {
+            running_tasks: 0,
+            idle_tasks: 1,
+            is_running: true,
+            last_active_at: now_ts - 600,
+            ..Default::default()
+        };
+        assert!(!WorkerScaler::can_scale_down_shared_pod(
+            &idle_task_pod,
+            now_ts,
+            idle_expire
+        ));
+
+        let warming_pod = SharedWorkerPod {
+            running_tasks: 0,
+            idle_tasks: 0,
+            is_running: true,
+            last_active_at: now_ts,
+            ..Default::default()
+        };
+        assert!(!WorkerScaler::can_scale_down_shared_pod(
+            &warming_pod,
+            now_ts,
+            idle_expire
+        ));
+
+        let ready_to_scale_down_pod = SharedWorkerPod {
+            running_tasks: 0,
+            idle_tasks: 0,
+            is_running: true,
+            last_active_at: now_ts - 600,
+            ..Default::default()
+        };
+        assert!(WorkerScaler::can_scale_down_shared_pod(
+            &ready_to_scale_down_pod,
+            now_ts,
+            idle_expire
+        ));
+
+        let not_running_pod = SharedWorkerPod {
+            running_tasks: 0,
+            idle_tasks: 0,
+            is_running: false,
+            ..Default::default()
+        };
+        assert!(WorkerScaler::can_scale_down_shared_pod(
+            &not_running_pod,
+            now_ts,
+            idle_expire
+        ));
     }
 
     #[test]
