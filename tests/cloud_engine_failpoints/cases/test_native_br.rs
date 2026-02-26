@@ -191,6 +191,7 @@ fn test_backup_on_scaling_up() {
     );
     client.verify_data_with_ref_store();
 
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     // Perform restore to verify backup.
     for (bk_name, ref_store) in [
         (backup_name, origin_ref_store),
@@ -214,6 +215,7 @@ fn test_backup_on_scaling_up() {
             &runtime,
             None,
             reporter.clone(),
+            limiter.clone(),
         )
         .expect("restore");
         info!("restore keyspace result for backup {}: {:?}", bk_name, res);
@@ -291,6 +293,7 @@ fn test_restore_on_disk_full() {
     fail::cfg(low_space_fp, "return").unwrap();
 
     let restore_config = RestoreConfig::default_for_test();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     thread::scope(|s| {
         let pd_client = cluster.get_pd_client();
         let h = s.spawn(move || {
@@ -306,6 +309,7 @@ fn test_restore_on_disk_full() {
                 &runtime,
                 None,
                 reporter,
+                limiter,
             )
         });
 
@@ -864,6 +868,7 @@ fn test_backup_pessimistic_lock() {
         lower_memory: RestoreConfig::use_lower_memory(),
         ..Default::default()
     };
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
@@ -876,6 +881,7 @@ fn test_backup_pessimistic_lock() {
         &runtime,
         None,
         reporter.clone(),
+        limiter,
     )
     .expect("restore");
     info!(
@@ -1044,6 +1050,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
 
     // Perform restore.
     let restore_config = RestoreConfig::default_for_test();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
@@ -1056,6 +1063,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         &runtime,
         None,
         reporter.clone(),
+        limiter,
     )
     .expect("restore");
     info!("restore: {:?}", res);
@@ -1223,6 +1231,7 @@ fn test_check_backup_ts_with_async_commit() {
         ref_store0
     });
 
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     // Perform restore.
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
@@ -1236,6 +1245,7 @@ fn test_check_backup_ts_with_async_commit() {
         &runtime,
         None,
         reporter.clone(),
+        limiter,
     )
     .expect("restore");
     info!("restore: {:?}", res);
