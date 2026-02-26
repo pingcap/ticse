@@ -24,7 +24,7 @@ pub mod metrics;
 pub use self::metrics::{MEMORY_PROFILE_AUTO_DUMP_ACTION_COUNTER_VEC, MEMORY_USAGE_GAUGE_VEC};
 
 pub const MEMORY_USAGE_REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
-pub const HEAP_PROFILE_PPROF_FILE_EXT: &str = "heap.raw";
+pub const HEAP_PROFILE_PPROF_FILE_EXT: &str = "heap.pprof";
 pub const HEAP_PROFILE_SVG_FILE_EXT: &str = "heap.svg";
 pub const MEMORY_PROFILE_AUTO_DUMP_PATH: &str = "diagnostics/memory-profile";
 pub const AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER: &str = "cloud_server";
@@ -679,7 +679,7 @@ mod tests {
         );
         assert_eq!(with_slash, without_slash);
         assert!(with_slash.starts_with("abc/diagnostics/memory-profile/cloud_worker-"));
-        assert!(with_slash.ends_with(".heap.raw"));
+        assert!(with_slash.ends_with(".heap.pprof"));
 
         let no_prefix = build_heap_profile_object_key_with_ext(
             "",
@@ -699,7 +699,7 @@ mod tests {
         let pprof_path = &paths[0];
         let svg_path = &paths[1];
         assert!(pprof_path.starts_with("dfs-prefix/diagnostics/memory-profile/cloud_worker-"));
-        assert!(pprof_path.ends_with(".heap.raw"));
+        assert!(pprof_path.ends_with(".heap.pprof"));
         assert!(svg_path.starts_with("dfs-prefix/diagnostics/memory-profile/cloud_worker-"));
         assert!(svg_path.ends_with(".heap.svg"));
 

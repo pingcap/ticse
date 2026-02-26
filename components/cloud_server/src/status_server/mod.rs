@@ -369,7 +369,7 @@ impl StatusServer {
                 let file_name = if use_svg {
                     "profile.svg"
                 } else {
-                    "profile.raw"
+                    "profile.pprof"
                 };
                 let mut response = Response::builder()
                     .header("X-Content-Type-Options", "nosniff")
@@ -3698,7 +3698,7 @@ mod tests {
         );
         assert_eq!(
             resp.headers().get("Content-Disposition").unwrap(),
-            "attachment; filename=\"profile.raw\""
+            "attachment; filename=\"profile.pprof\""
         );
     }
 

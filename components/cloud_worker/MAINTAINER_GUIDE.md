@@ -159,7 +159,7 @@ Key categories and why they exist:
   - `memory_profile_auto_dump.usage_threshold` controls when heap profile
     auto-dump is triggered (default 80%).
   - Auto dump uploads two symbolized heap profile objects per dump:
-    pprof (`.heap.raw`) and flamegraph SVG (`.heap.svg`).
+    pprof (`.heap.pprof`) and flamegraph SVG (`.heap.svg`).
   - `memory_profile_auto_dump.rearm_usage_threshold` controls when auto-dump is
     re-armed after one trigger (default 60%).
   - `memory_profile_auto_dump.trigger_hold_duration` requires sustained high
@@ -1009,7 +1009,7 @@ The worker has several loops:
   - Triggers one heap profile dump per high-water period and uploads it to
     `diagnostics/memory-profile/` under DFS prefix, using a `cloud_worker-*`
     object name prefix.
-  - Uploads one symbolized heap pprof object with `.heap.raw` suffix.
+  - Uploads one symbolized heap pprof object with `.heap.pprof` suffix.
   - Uses hysteresis (`usage_threshold` and `rearm_usage_threshold`) and
     cooldown (`min_dump_interval`) to avoid repeated dumps due to usage
     fluctuation.
