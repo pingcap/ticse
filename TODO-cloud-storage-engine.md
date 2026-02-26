@@ -71,7 +71,7 @@
 - `handle_sst_metadata()` returns real `tipb::RowSample` entries for TiDB's
   `BuildHistAndTopN()` (histograms + TopN values)
 
-### Bug fixes from 2025-02-25 cluster test
+### Bug fixes from cluster testing
 
 - **B9. FM sketch multi-table isolation** ✓ Done — FM sketches keyed by
   `(table_id, col_id)` instead of just `col_id`, eliminating spurious null_count
@@ -94,6 +94,13 @@
   for cross-level overcounting where tombstones in L0 shadow live entries in L3.
   Stats file format gains a 6th section (deleted FM sketches), section index
   grows from 40 to 48 bytes.
+
+- **B16. Fresh TiDB DELETE records not detected as deletes** ✓ Done —
+  TiDB SQL DELETEs are written to WRITE_CF as PUTs with empty value (`meta=0`),
+  without kvengine's `BIT_DELETE` flag (which is only set later during
+  compaction). `observe_entry()` now checks `is_deleted || value_bytes.is_empty()`
+  to catch both forms. Safe because in WRITE_CF, empty value exclusively means
+  DELETE (real PUTs always have at least the v2 row header byte `0x80`).
 
 ---
 
@@ -211,6 +218,12 @@ serialization.
 
 Tombstones skipped in all collectors; separate deleted-handles FM sketch enables
 cross-level correction via `effective_ndv = handle_ndv - deleted_handle_ndv`.
+
+#### ~~B16. Fresh TiDB DELETE records not detected as deletes~~ ✓ Done
+
+`observe_entry()` extended to treat empty-value WRITE_CF entries as deletes
+(`is_deleted || value_bytes.is_empty()`), catching fresh TiDB DELETE commit
+records before compaction promotes them to `BIT_DELETE` tombstones.
 
 #### B7. Collation-aware FM sketch hashing
 
