@@ -105,7 +105,7 @@ impl CloudReader {
         start_ts: TimeStamp,
     ) -> Option<(TimeStamp, Write)> {
         let start_ts_u64 = start_ts.into_inner();
-        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts_u64);
+        let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts_u64);
 
         // Backward-compatible point-get for EXTRA_CF.
         //

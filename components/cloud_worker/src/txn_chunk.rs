@@ -13,7 +13,7 @@ use kvengine::{
     dfs::{self, Dfs},
     get_shard_property,
     table::{
-        ChecksumType, InnerKey, PessimisticAction, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2,
+        ChecksumType, InnerKey, PessimisticAction, TXN_FILE_FORMAT_V0, TXN_FILE_FORMAT_V1,
         txn_file::TxnChunkBuilder,
     },
 };
@@ -42,8 +42,8 @@ pub fn is_valid_txn_chunk_api_version(v: u32) -> bool {
 
 fn api_version_to_txn_file_foramt_version(v: u32) -> u16 {
     match v {
-        TXN_CHUNK_API_V0 => TXN_FILE_FORMAT_V1,
-        TXN_CHUNK_API_V1 => TXN_FILE_FORMAT_V2,
+        TXN_CHUNK_API_V0 => TXN_FILE_FORMAT_V0,
+        TXN_CHUNK_API_V1 => TXN_FILE_FORMAT_V1,
         _ => unreachable!(),
     }
 }
