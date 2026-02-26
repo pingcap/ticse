@@ -35,6 +35,9 @@ pub enum Error {
     #[error("Remote service unavailable error {0:?}")]
     RemoteServiceUnavailable(String),
 
+    #[error("CPU throttled: {0}")]
+    CpuThrottled(String),
+
     #[error("{0}")]
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
 
@@ -147,6 +150,7 @@ impl ErrorCodeExt for Error {
             Error::RemoteServiceUnavailable(_) => {
                 error_code::coprocessor::REMOTE_SERVICE_UNAVAILABLE
             }
+            Error::CpuThrottled(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
             Error::Other(_) => error_code::UNKNOWN,
         }
     }
