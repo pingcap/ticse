@@ -79,6 +79,20 @@ In lazy mode, the merge target shard may not be loaded (no CDC register, not pin
 
 This is correct but expensive.
 
+#### Where the tombstone comes from (important for correctness)
+
+The scan works because the merge source peer is marked tombstone during **preprocessing** of the
+target region’s `commit_merge`, before any kvengine apply:
+
+- Location: `components/rfstore/src/store/peer.rs`,
+  `PreprocessRef::preprocess_commit_merge`.
+- Behavior: it calls `write_peer_state(..., PeerState::Tombstone, ...)` for the **source** region
+  into the same rfengine write batch as the `commit_merge` preprocessing.
+
+This happens even when the merge target shard is unloaded, because merged_engine always runs rfstore
+preprocessing and persists the rfengine write batch regardless of whether kvengine apply is skipped
+(`components/merged_engine/src/lib.rs`, `MergedEngine::sync_region`).
+
 ### Other existing delegate/region removal paths (for completeness)
 
 The scan is *not* the only way delegates/regions are removed today. Other important paths that must
@@ -127,22 +141,41 @@ worker loop handles message -> remove delegate -> send region_not_found to TiCDC
 and currently calls `notify_region_change(..., Destroy)` during physical destruction:
 
 - Current destroy notification: `MergedEngine::destroy_regions`
-  (`components/merged_engine/src/lib.rs`, around the `notify_region_change(..., RegionChangeEvent::Destroy)`
-  call referenced by `components/merged_engine/src/lib.rs:2216` in the task statement).
+  (`components/merged_engine/src/lib.rs`, `MergedEngine::destroy_regions`).
 
 However, for lazy mode correctness, the desired signal is the **logical topology change**:
 when a `commit_merge` is accepted (preprocessed successfully), the source region is no longer valid
 for CDC subscriptions immediately, regardless of whether its physical destruction is delayed by
 dependents (`raft.has_dependents`).
 
-Design change:
+Design change (recommended):
 
-- In `MergedEngine::sync_region` (`components/merged_engine/src/lib.rs`), when:
-  - `preprocessed_ok == true`, and
-  - the admin request is `commit_merge`,
-  emit a `RegionChangeEvent::Destroy` for `commit_merge.source`.
-  - This source region meta is already rewritten to merged-store semantics by `update_entry`
-    (`merged_region_meta(...)`), so it is suitable for `CoprocessorHost` observers.
+- Today, merged_engine already records merge sources for later cleanup:
+  - Location: `components/merged_engine/src/lib.rs`, `MergedEngine::sync_region`.
+  - Behavior: after successful preprocessing of a `commit_merge` entry on the target region, it
+    inserts `commit_merge.source_region_id` into `ctx.destroyed_regions` for `destroy_regions` to
+    process later in the same `sync_merged` call.
+
+- Emit a `RegionChangeEvent::Destroy` for the **merge source region** on the same sync tick that
+  accepts the target’s `commit_merge`, *even if physical destruction is delayed*.
+- Do this in `MergedEngine::destroy_regions` (`components/merged_engine/src/lib.rs`) when draining
+  `ctx.destroyed_regions`, **before** the `raft.has_dependents(region_id)` early-continue:
+  - This ensures the signal is tied to the `commit_merge` preprocessing result (because
+    `ctx.destroyed_regions` is populated only when preprocessing succeeds) and does not depend on
+    kvengine apply.
+  - This also avoids emitting “destroy” signals on failed `sync_merged` attempts, matching today’s
+    scan behavior (the scan only runs after a successful `sync_merged`).
+  - Use region metadata from the source region’s preprocessor (`self.preprocessors.get(&region_id)`)
+    to avoid extra rfengine reads. If missing unexpectedly, fall back to loading region metadata
+    from rfengine (`rfstore::store::load_last_peer_state`) since this path is rare.
+
+Notes:
+
+- The source region meta observed by replication_worker must match merged-store semantics (single
+  peer, store_id = merged_store_id). This is already true for the source region stored in rfengine
+  because rfstore preprocessing (`preprocess_commit_merge`) persists the tombstone state using the
+  rewritten `commit_merge.source` produced by `update_entry` (`components/merged_engine/src/lib.rs`,
+  `update_entry` + `merged_region_meta`).
 
 Why this works:
 
@@ -176,10 +209,20 @@ Worker handling:
 - Add `CdcMsg::RegionDestroyed { region_id, region_version }` variant
   (`components/replication_worker/src/lib.rs`).
 - Handle it in `ReplicationWorker::handle_msg` (`components/replication_worker/src/worker.rs`):
-  - If a delegate exists: send `cdcpb::Error::region_not_found(region_id)` to all its requests and
-    remove it (use existing `remove_stale_delegate`).
-  - Additionally (lazy mode): fail and clear any pending registers / in-flight shard loads for that
-    region to avoid waiting for shard-load timeouts.
+  - First, fail any lazy-load pending registers for this region (if lazy mode is enabled):
+    - Drain `LazyLoadState::pending_registers[region_id]` and send `region_not_found` for each
+      pending request (`components/replication_worker/src/worker/lazy_load.rs`,
+      `take_pending_registers` + `send_region_not_found`).
+    - Cancel in-flight shard loads for this region by removing
+      `LazyLoadState::in_flight_shard_loads[region_id]`. Any late `CdcMsg::LoadRegionShard` results
+      become no-ops because `handle_load_region_shard` checks `in_flight_shard_loads` first.
+    - Rationale: `remove_region` today drops pending registers silently
+      (`LazyLoadState::remove_region`), which can otherwise leave TiCDC waiting until client-side
+      timeouts.
+  - Then, if a delegate exists, broadcast `region_not_found(region_id)` to all its active requests
+    and remove the delegate via `remove_stale_delegate`.
+  - If no delegate exists, still call `remove_region(region_id)` to clear bookkeeping and ensure
+    lazy-load state is consistent.
 
 The error choice (`region_not_found`) matches existing behavior in both:
 
@@ -190,9 +233,16 @@ The error choice (`region_not_found`) matches existing behavior in both:
 
 After destroy signals are in place:
 
-- Remove the call from `maybe_update_merged_engine`:
+- Remove the unconditional per-sync call from `maybe_update_merged_engine`:
   `self.cleanup_stale_delegates_after_sync();`
-- Remove or deprecate `cleanup_stale_delegates_after_sync` itself.
+- Prefer deleting `cleanup_stale_delegates_after_sync` entirely once the destroy-signal path is
+  validated.
+
+Optional (safety-only) fallback:
+
+- If a safety net is still desired, keep a **very low frequency** stale-delegate scan (e.g. on a
+  long timer) and add a counter for “fallback removed stale delegate” that is expected to stay at
+  zero. This preserves debuggability without reintroducing hot-path O(N delegates) work.
 
 This eliminates the O(N delegates) rfengine lookups on every successful sync.
 
@@ -241,8 +291,9 @@ before any further `send_resolved_ts()` calls. This preserves the invariant:
 ### Delayed physical destruction (dependents)
 
 `merged_engine` may delay physical destruction when `raft.has_dependents(source_region_id)` is true
-(`MergedEngine::destroy_regions`). The proposed design emits the destroy signal at commit-merge
-preprocess time, so the CDC delegate is removed promptly even if the storage cleanup is delayed.
+(`MergedEngine::destroy_regions`). The proposed design emits the destroy signal when the merge
+source is **logically destroyed** (scheduled for destruction after successful preprocessing),
+so the CDC delegate is removed promptly even if the storage cleanup is delayed.
 
 ### Idempotency
 
@@ -253,9 +304,9 @@ Multiple signals (e.g., both an `AppliedAdmin` path and a destroy signal path) a
 
 ## Impact on `MergedEngine::destroy_regions` notify
 
-Once the destroy signal is emitted at `commit_merge` preprocess time, the `notify_region_change`
-call in `MergedEngine::destroy_regions` (`components/merged_engine/src/lib.rs:2216`) becomes
-redundant and may be removed to avoid duplicate `Destroy` events.
+Once the destroy signal is emitted for all merge sources regardless of physical destroy timing,
+the existing `notify_region_change(..., Destroy)` at physical destruction time becomes redundant and
+may be removed to reduce duplicate `Destroy` events.
 
 Rationale:
 
@@ -291,12 +342,9 @@ Targeted test invocation:
 
 ## Rollout / Safety
 
-To reduce risk in production:
-
-- Phase 1: implement destroy-signal cleanup while keeping the scan but *disable* it by default (or
-  run it very infrequently) and add a metric/log when the scan finds a stale delegate that did not
-  receive a destroy signal.
-- Phase 2: remove the scan once confidence is established.
+To reduce risk in production, consider keeping the optional low-frequency fallback scan initially
+and adding an explicit metric/log when it removes a delegate (expected to be zero). Remove the
+fallback once confidence is established.
 
 Also update documentation:
 
