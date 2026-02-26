@@ -384,7 +384,6 @@ pub fn check_locks(
         let key = Key::from_raw(raw_key);
         let raw_key_len = raw_key.len();
         let val = lock_iter.val();
-        stats.lock.next += 1;
         stats.lock.flow_stats.read_keys += 1;
         stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
         stats.lock.processed_keys += 1;
@@ -845,7 +844,6 @@ impl CloudStoreScanner {
             let key = Key::from_raw(iter_key);
             let user_meta = UserMeta::from_slice(self.iter.user_meta());
             let val = self.iter.val();
-            self.stats.write.next += 1;
             self.stats.write.flow_stats.read_keys += 1;
             self.stats.write.flow_stats.read_bytes += key_len + val.len();
             self.stats.write.processed_keys += 1;
@@ -892,7 +890,13 @@ impl super::Scanner for CloudStoreScanner {
     }
 
     fn take_statistics(&mut self) -> Statistics {
-        std::mem::take(&mut self.stats)
+        let mut stats = std::mem::take(&mut self.stats);
+        let lock_stats = self.lock_iter.take_iter_stats();
+        let write_stats = self.iter.take_iter_stats();
+        stats.total_size += lock_stats.total_size + write_stats.total_size;
+        stats.lock.next = lock_stats.keys;
+        stats.write.next = write_stats.keys;
+        stats
     }
 
     fn reset_range(
