@@ -636,7 +636,7 @@ fn load_epoch_offset(
         epoch_id += 1;
     }
     let mut iter = WalIterator::new(wal_dir, epoch_id, epoch_rotate_len)?;
-    iter.iterate_batch_with_recovery(wal_dir, epoch_rotate_len, |_, _| {})?;
+    iter.iterate_batch_with_corruption_truncation(wal_dir, epoch_rotate_len, |_, _| {})?;
     Ok((epoch_id, iter.offset))
 }
 
