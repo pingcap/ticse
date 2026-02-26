@@ -766,6 +766,7 @@ impl Applier {
         } else {
             // prepare for delete pessimistic lock data.
             if txn_file_ref.user_meta.is_empty() {
+                let start = Instant::now_coarse();
                 let lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
                 if !lock.for_update_ts.is_zero() {
                     let snap = engine
@@ -789,7 +790,8 @@ impl Applier {
                     let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
                     let mut checker = CollectPessimisticLockChecker::default();
                     txn_file.iter_check_entries(snap.data_bound(), &mut checker);
-                    info!("apply prepare txn_file, collect pessimistic locks"; "count" => checker.locks.len());
+                    let dur = start.saturating_elapsed();
+                    info!("apply prepare txn_file, collect pessimistic locks"; "count" => checker.locks.len(), "dur" => ?dur);
                     for lock in checker.locks {
                         wb.delete(LOCK_CF, &lock, 0);
                     }

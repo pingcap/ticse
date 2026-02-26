@@ -434,7 +434,10 @@ mod tests {
             .block_on(dfs.read_file(chunk_id, opts))
             .unwrap();
         assert!(!chunk_data.is_empty());
-        assert_eq!(txn_chunk_format_version(&chunk_data), 2);
+        assert_eq!(
+            txn_chunk_format_version(&chunk_data),
+            kvengine::table::TXN_FILE_FORMAT_V1
+        );
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
             BlockCache::None,
