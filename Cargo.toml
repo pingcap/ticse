@@ -267,6 +267,7 @@ members = [
   "components/coprocessor_plugin_api",
   "components/encryption",
   "components/encryption/export",
+  "components/encryption_conf_change",
   "components/engine_rocks_helper",
   "components/error_code",
   "components/external_storage",
@@ -354,6 +355,7 @@ crc32c = "=0.6.8"
 crossbeam = "0.8"
 encryption = { path = "components/encryption" }
 encryption_export = { path = "components/encryption/export" }
+encryption_conf_change = { path = "components/encryption_conf_change" }
 engine_panic = { path = "components/engine_panic" }
 engine_rocks = { path = "components/engine_rocks" }
 engine_rocks_helper = { path = "components/engine_rocks_helper" }

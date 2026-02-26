@@ -2449,6 +2449,7 @@ dependencies = [
  "chrono",
  "clap 3.2.22",
  "cloud_encryption",
+ "encryption_conf_change",
  "engine_traits",
  "farmhash",
  "futures 0.3.28",
@@ -2886,6 +2887,21 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "encryption_conf_change"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "cloud_encryption",
+ "hyper",
+ "kvproto",
+ "pd_client",
+ "security",
+ "serde",
+ "serde_json",
+ "txn_types",
 ]
 
 [[package]]
