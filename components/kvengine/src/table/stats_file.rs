@@ -33,6 +33,11 @@ pub const SECTION_INDEX_SIZE: usize = 48; // 6 sections × 8 bytes each
 pub const FOOTER_SIZE: usize = 12;
 pub const FM_SKETCH_DEFAULT_MAX_SIZE: usize = 1024;
 
+/// Block stats version marker: first byte 0xFF signals a versioned format.
+const BLOCK_STATS_VERSION_MARKER: u8 = 0xFF;
+/// Block stats format version 0.
+const BLOCK_STATS_FORMAT_VERSION: u8 = 0x00;
+
 /// Sentinel column ID for the PK integer handle in FM sketches and column
 /// stats.  Real TiDB column IDs start at 1, so 0 is unused.
 pub const HANDLE_COL_ID_SENTINEL: i64 = 0;
@@ -364,6 +369,7 @@ pub struct ColumnMinMax {
     pub col_id: i64,
     pub min: Vec<u8>,
     pub max: Vec<u8>,
+    pub has_null: bool,
 }
 
 /// Stats for a single completed block.
@@ -445,6 +451,10 @@ fn cmp_v2_as_unsigned(a: &[u8], b: &[u8]) -> Ordering {
 pub struct BlockStatsCollector {
     /// Min/max accumulators for the current (in-progress) block, keyed by column_id.
     current_block: HashMap<i64, ColumnMinMax>,
+    /// Number of record-key rows observed in the current block.
+    current_block_row_count: u32,
+    /// Per-column count of non-null values in the current block.
+    current_block_non_null_counts: HashMap<i64, u32>,
     /// Completed blocks.
     completed_blocks: Vec<BlockStats>,
 }
@@ -453,6 +463,8 @@ impl BlockStatsCollector {
     pub fn new() -> Self {
         BlockStatsCollector {
             current_block: HashMap::new(),
+            current_block_row_count: 0,
+            current_block_non_null_counts: HashMap::new(),
             completed_blocks: Vec::new(),
         }
     }
@@ -461,7 +473,11 @@ impl BlockStatsCollector {
         if !is_record_key(key) {
             return;
         }
+        self.current_block_row_count += 1;
         let columns = extract_columns(value_bytes);
+        for &(col_id, _) in &columns {
+            *self.current_block_non_null_counts.entry(col_id).or_insert(0) += 1;
+        }
         for (col_id, col_bytes) in columns {
             let entry = self
                 .current_block
@@ -470,6 +486,7 @@ impl BlockStatsCollector {
                     col_id,
                     min: col_bytes.clone(),
                     max: col_bytes.clone(),
+                    ..Default::default()
                 });
             if cmp_v2_as_unsigned(&col_bytes, &entry.min) == Ordering::Less {
                 entry.min = col_bytes.clone();
@@ -481,9 +498,21 @@ impl BlockStatsCollector {
     }
 
     pub fn finish_block(&mut self) {
-        let mut columns: Vec<ColumnMinMax> = self.current_block.drain().map(|(_, v)| v).collect();
+        let row_count = self.current_block_row_count;
+        let non_null_counts = &self.current_block_non_null_counts;
+        let mut columns: Vec<ColumnMinMax> = self
+            .current_block
+            .drain()
+            .map(|(col_id, mut cmm)| {
+                let non_null = non_null_counts.get(&col_id).copied().unwrap_or(0);
+                cmm.has_null = non_null < row_count;
+                cmm
+            })
+            .collect();
         columns.sort_by_key(|c| c.col_id);
         self.completed_blocks.push(BlockStats { columns });
+        self.current_block_row_count = 0;
+        self.current_block_non_null_counts.clear();
     }
 
     pub fn block_count(&self) -> u32 {
@@ -496,21 +525,27 @@ impl BlockStatsCollector {
 
     /// Serialization format:
     /// ```text
+    /// [0xFF: u8] [version: u8]
     /// [block_count: u32]
     /// For each block:
     ///   [column_count: u32]
     ///   For each column:
     ///     [col_id: i64]
+    ///     [flags: u8]       // bit 0 = has_null
     ///     [min_len: u32] [min: bytes]
     ///     [max_len: u32] [max: bytes]
     /// ```
     pub fn serialize(&self) -> Vec<u8> {
         let mut buf = Vec::new();
+        buf.put_u8(BLOCK_STATS_VERSION_MARKER);
+        buf.put_u8(BLOCK_STATS_FORMAT_VERSION);
         buf.put_u32_le(self.completed_blocks.len() as u32);
         for block in &self.completed_blocks {
             buf.put_u32_le(block.columns.len() as u32);
             for col in &block.columns {
                 buf.put_i64_le(col.col_id);
+                let flags: u8 = if col.has_null { 1 } else { 0 };
+                buf.put_u8(flags);
                 buf.put_u32_le(col.min.len() as u32);
                 buf.extend_from_slice(&col.min);
                 buf.put_u32_le(col.max.len() as u32);
@@ -521,9 +556,21 @@ impl BlockStatsCollector {
     }
 
     pub fn deserialize(mut data: &[u8]) -> Result<Self, String> {
-        if data.len() < 4 {
+        if data.len() < 6 {
             return Err("block stats section too short".to_string());
         }
+        let marker = data.get_u8();
+        if marker != BLOCK_STATS_VERSION_MARKER {
+            return Err(format!(
+                "invalid block stats marker: expected 0xFF, got 0x{:02X}",
+                marker
+            ));
+        }
+        let version = data.get_u8();
+        if version != BLOCK_STATS_FORMAT_VERSION {
+            return Err(format!("unsupported block stats version {}", version));
+        }
+
         let block_count = data.get_u32_le() as usize;
         let mut completed_blocks = Vec::with_capacity(block_count);
         for _ in 0..block_count {
@@ -537,6 +584,12 @@ impl BlockStatsCollector {
                     return Err("truncated column min/max".to_string());
                 }
                 let col_id = data.get_i64_le();
+
+                if data.is_empty() {
+                    return Err("truncated flags byte".to_string());
+                }
+                let flags = data.get_u8();
+                let has_null = (flags & 1) != 0;
 
                 if data.len() < 4 {
                     return Err("truncated min_len".to_string());
@@ -558,12 +611,19 @@ impl BlockStatsCollector {
                 let max = data[..max_len].to_vec();
                 data.advance(max_len);
 
-                columns.push(ColumnMinMax { col_id, min, max });
+                columns.push(ColumnMinMax {
+                    col_id,
+                    min,
+                    max,
+                    has_null,
+                });
             }
             completed_blocks.push(BlockStats { columns });
         }
         Ok(BlockStatsCollector {
             current_block: HashMap::new(),
+            current_block_row_count: 0,
+            current_block_non_null_counts: HashMap::new(),
             completed_blocks,
         })
     }
@@ -1331,6 +1391,17 @@ fn find_col_min_max<'a>(block: &'a BlockStats, col_id: i64) -> Option<(&'a [u8],
     None
 }
 
+/// Look up `has_null` for a column in a block.
+/// Returns `None` if the column is not present (= all values are NULL in this block).
+fn find_col_has_null(block: &BlockStats, col_id: i64) -> Option<bool> {
+    for col in &block.columns {
+        if col.col_id == col_id {
+            return Some(col.has_null);
+        }
+    }
+    None // column not in block → all null
+}
+
 /// Pre-computed per-block filter results for row storage predicate pushdown.
 pub struct RowBlockFilter {
     block_results: Vec<FilterOpResult>,
@@ -1390,7 +1461,20 @@ impl RowBlockFilter {
             | FilterType::GreaterEqual
             | FilterType::In
             | FilterType::NotIn => Self::eval_comparison(block, filter_op, columns),
+            FilterType::IsNull => Self::eval_is_null(block, filter_op),
             _ => FilterOpResult::Unknown,
+        }
+    }
+
+    fn eval_is_null(block: &BlockStats, filter_op: &FilterOperator) -> FilterOpResult {
+        let compare = match &filter_op.compare {
+            Some(c) => c,
+            None => return FilterOpResult::Unknown,
+        };
+        match find_col_has_null(block, compare.col_id) {
+            None => FilterOpResult::Some,         // all null → IS NULL always true
+            Some(true) => FilterOpResult::Unknown, // mixed → can't determine
+            Some(false) => FilterOpResult::None,   // no nulls → IS NULL false → skip
         }
     }
 
@@ -1422,7 +1506,11 @@ impl RowBlockFilter {
         // Find the min/max for this column in this block.
         let (min, max) = match find_col_min_max(block, compare.col_id) {
             Some(mm) => mm,
-            None => return FilterOpResult::Unknown,
+            None => {
+                // Column not in block stats → all values are NULL.
+                // SQL comparisons with NULL return NULL/false → skip block.
+                return FilterOpResult::None;
+            }
         };
 
         // Sanity check: min/max were collected using unsigned decode (without
@@ -2018,6 +2106,7 @@ mod tests {
                 col_id,
                 min,
                 max,
+                ..Default::default()
             });
         }
         BlockStats { columns }
@@ -2268,7 +2357,8 @@ mod tests {
 
     #[test]
     fn test_row_block_filter_no_column() {
-        // Block has col1 stats, but filter queries col2 → Unknown (no skip)
+        // Block has col1 stats, but filter queries col2.
+        // col2 absent = all NULL → comparisons skip (NULL op X = NULL = false).
         let blocks = vec![make_block_stats_signed(&[(1, 10, 20)])];
         let columns = vec![make_column_info(2, FieldTypeTp::LongLong, false)];
 
@@ -2277,8 +2367,8 @@ mod tests {
             CompareOperator::new(2, vec![make_literal_signed(15)]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
-        // col2 is not in block stats → Unknown → don't skip
-        assert!(!rbf.should_skip_block(0));
+        // col2 is not in block stats → all null → None → skip
+        assert!(rbf.should_skip_block(0));
     }
 
     #[test]
@@ -2303,6 +2393,7 @@ mod tests {
                 col_id: 1,
                 min: encode_v2_unsigned(100),
                 max: encode_v2_unsigned(200),
+                ..Default::default()
             }],
         }];
         let columns = vec![make_column_info(1, FieldTypeTp::LongLong, true)];
@@ -2428,6 +2519,7 @@ mod tests {
                 col_id,
                 min: min_val.to_le_bytes().to_vec(),
                 max: max_val.to_le_bytes().to_vec(),
+                ..Default::default()
             })
             .collect();
         BlockStats { columns }
@@ -2444,6 +2536,7 @@ mod tests {
                 col_id,
                 min: min_val.to_vec(),
                 max: max_val.to_vec(),
+                ..Default::default()
             })
             .collect();
         BlockStats { columns }
@@ -2501,6 +2594,7 @@ mod tests {
                 col_id: 1,
                 min: (1.5f32).to_le_bytes().to_vec(),
                 max: (3.5f32).to_le_bytes().to_vec(),
+                ..Default::default()
             }],
         }];
         let columns_f32 = vec![make_column_info(1, FieldTypeTp::Float, false)];
@@ -3138,6 +3232,182 @@ mod tests {
             !builder.fm_sketches.sketches().is_empty(),
             "fm_sketches should have entries for the PUT"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Block stats has_null tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_block_stats_has_null() {
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // Row 1: col1=10, col2=20 (col3 absent = NULL)
+        let row1 = make_v2_row(vec![(1, 10), (2, 20)]);
+        collector.observe_entry(&key, &row1);
+
+        // Row 2: col1=30 (col2 absent = NULL, col3 absent = NULL)
+        let row2 = make_v2_row(vec![(1, 30)]);
+        collector.observe_entry(&key, &row2);
+
+        // Row 3: col1=50, col2=60 (col3 absent = NULL)
+        let row3 = make_v2_row(vec![(1, 50), (2, 60)]);
+        collector.observe_entry(&key, &row3);
+
+        collector.finish_block();
+        let blocks = collector.completed_blocks();
+        assert_eq!(blocks.len(), 1);
+
+        let block = &blocks[0];
+        // col1 appears in all 3 rows → has_null=false
+        let col1 = block.columns.iter().find(|c| c.col_id == 1).unwrap();
+        assert!(!col1.has_null, "col1 present in all rows, should not have null");
+
+        // col2 appears in 2 of 3 rows → has_null=true
+        let col2 = block.columns.iter().find(|c| c.col_id == 2).unwrap();
+        assert!(col2.has_null, "col2 missing in row2, should have null");
+
+        // col3 never appears → not in block stats at all
+        assert!(
+            block.columns.iter().find(|c| c.col_id == 3).is_none(),
+            "col3 never present, should not appear in block stats"
+        );
+    }
+
+    #[test]
+    fn test_block_stats_serialization_round_trip() {
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // Row 1: col1=10, col2=20
+        let row1 = make_v2_row(vec![(1, 10), (2, 20)]);
+        collector.observe_entry(&key, &row1);
+
+        // Row 2: col1=30 (col2 absent = NULL)
+        let row2 = make_v2_row(vec![(1, 30)]);
+        collector.observe_entry(&key, &row2);
+
+        collector.finish_block();
+
+        let data = collector.serialize();
+        let parsed = BlockStatsCollector::deserialize(&data).unwrap();
+        assert_eq!(parsed.block_count(), 1);
+
+        let block = &parsed.completed_blocks()[0];
+        let col1 = block.columns.iter().find(|c| c.col_id == 1).unwrap();
+        assert!(!col1.has_null, "col1 has_null should survive round-trip as false");
+
+        let col2 = block.columns.iter().find(|c| c.col_id == 2).unwrap();
+        assert!(col2.has_null, "col2 has_null should survive round-trip as true");
+    }
+
+    #[test]
+    fn test_row_block_filter_is_null() {
+        // Block with: col1 has no nulls, col2 has nulls.
+        let blocks = vec![BlockStats {
+            columns: vec![
+                ColumnMinMax {
+                    col_id: 1,
+                    min: encode_v2_signed(10),
+                    max: encode_v2_signed(20),
+                    has_null: false,
+                },
+                ColumnMinMax {
+                    col_id: 2,
+                    min: encode_v2_signed(100),
+                    max: encode_v2_signed(200),
+                    has_null: true,
+                },
+            ],
+        }];
+        let columns = vec![
+            make_column_info(1, FieldTypeTp::LongLong, false),
+            make_column_info(2, FieldTypeTp::LongLong, false),
+        ];
+
+        // IS NULL on col1 (no nulls) → None (skip)
+        let filter = FilterOperator::new_compare(
+            FilterType::IsNull,
+            CompareOperator::new(1, vec![]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "IS NULL on no-null col should skip");
+
+        // IS NULL on col2 (has nulls) → Unknown (can't skip)
+        let filter = FilterOperator::new_compare(
+            FilterType::IsNull,
+            CompareOperator::new(2, vec![]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0), "IS NULL on has-null col should not skip");
+
+        // IS NULL on col3 (not in block = all null) → Some (keep)
+        let filter = FilterOperator::new_compare(
+            FilterType::IsNull,
+            CompareOperator::new(3, vec![]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0), "IS NULL on all-null col should keep");
+
+        // IS NOT NULL on col1 (no nulls) → Not(None) = Some (keep)
+        let is_null = FilterOperator::new_compare(
+            FilterType::IsNull,
+            CompareOperator::new(1, vec![]),
+        );
+        let filter = FilterOperator::new(FilterType::Not, vec![is_null]);
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0), "IS NOT NULL on no-null col should keep");
+
+        // IS NOT NULL on col3 (all null) → Not(Some) = None (skip)
+        let is_null = FilterOperator::new_compare(
+            FilterType::IsNull,
+            CompareOperator::new(3, vec![]),
+        );
+        let filter = FilterOperator::new(FilterType::Not, vec![is_null]);
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "IS NOT NULL on all-null col should skip");
+    }
+
+    #[test]
+    fn test_row_block_filter_null_comparison_skip() {
+        // Block where col1 has data, but col2 is absent (all null).
+        let blocks = vec![BlockStats {
+            columns: vec![ColumnMinMax {
+                col_id: 1,
+                min: encode_v2_signed(10),
+                max: encode_v2_signed(20),
+                ..Default::default()
+            }],
+        }];
+        let columns = vec![
+            make_column_info(1, FieldTypeTp::LongLong, false),
+            make_column_info(2, FieldTypeTp::LongLong, false),
+        ];
+
+        // Equal on col2 (all null) → None (skip)
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(2, vec![make_literal_signed(15)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "Equal on all-null col should skip");
+
+        // Less on col2 (all null) → None (skip)
+        let filter = FilterOperator::new_compare(
+            FilterType::Less,
+            CompareOperator::new(2, vec![make_literal_signed(100)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "Less on all-null col should skip");
+
+        // Greater on col2 (all null) → None (skip)
+        let filter = FilterOperator::new_compare(
+            FilterType::Greater,
+            CompareOperator::new(2, vec![make_literal_signed(0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "Greater on all-null col should skip");
     }
 
 }
