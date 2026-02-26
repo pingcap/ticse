@@ -20,6 +20,7 @@ use bytes::{Buf, BufMut};
 use codec::number::NumberCodec;
 use collections::HashSet;
 use mur3::murmurhash3_x64_128;
+use xorf::{BinaryFuse8, Filter};
 use tidb_query_datatype::codec::{
     row::v2::{CODEC_VERSION, RowSlice},
     table::{self, ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_LEN},
@@ -370,6 +371,7 @@ pub struct ColumnMinMax {
     pub min: Vec<u8>,
     pub max: Vec<u8>,
     pub has_null: bool,
+    pub bloom_data: Vec<u8>,
 }
 
 /// Stats for a single completed block.
@@ -448,6 +450,32 @@ fn cmp_v2_as_unsigned(a: &[u8], b: &[u8]) -> Ordering {
     }
 }
 
+/// Compute up to 3 bloom filter hashes for a v2-encoded column value.
+///
+/// At collection time the column type is unknown, so we produce hashes for all
+/// possible interpretations (signed int, unsigned int, raw bytes). At query
+/// time only the matching hash is checked. Duplicates are elided.
+fn bloom_hashes_for_v2_value(col_bytes: &[u8]) -> Vec<u64> {
+    let mut hashes = Vec::new();
+    // Hash #1: signed interpretation (for signed int queries)
+    if let Some(sv) = decode_v2_signed(col_bytes) {
+        hashes.push(farmhash::fingerprint64(&(sv as u64).to_le_bytes()));
+    }
+    // Hash #2: unsigned interpretation (for unsigned int queries)
+    if let Some(uv) = decode_v2_unsigned(col_bytes) {
+        let h = farmhash::fingerprint64(&uv.to_le_bytes());
+        if !hashes.contains(&h) {
+            hashes.push(h);
+        }
+    }
+    // Hash #3: raw bytes (for float, double, string queries)
+    let raw_h = farmhash::fingerprint64(col_bytes);
+    if !hashes.contains(&raw_h) {
+        hashes.push(raw_h);
+    }
+    hashes
+}
+
 pub struct BlockStatsCollector {
     /// Min/max accumulators for the current (in-progress) block, keyed by column_id.
     current_block: HashMap<i64, ColumnMinMax>,
@@ -455,6 +483,8 @@ pub struct BlockStatsCollector {
     current_block_row_count: u32,
     /// Per-column count of non-null values in the current block.
     current_block_non_null_counts: HashMap<i64, u32>,
+    /// Per-column bloom filter hashes for the current block.
+    current_block_col_hashes: HashMap<i64, Vec<u64>>,
     /// Completed blocks.
     completed_blocks: Vec<BlockStats>,
 }
@@ -465,6 +495,7 @@ impl BlockStatsCollector {
             current_block: HashMap::new(),
             current_block_row_count: 0,
             current_block_non_null_counts: HashMap::new(),
+            current_block_col_hashes: HashMap::new(),
             completed_blocks: Vec::new(),
         }
     }
@@ -479,6 +510,13 @@ impl BlockStatsCollector {
             *self.current_block_non_null_counts.entry(col_id).or_insert(0) += 1;
         }
         for (col_id, col_bytes) in columns {
+            // Collect bloom hashes for this column value.
+            let hashes = bloom_hashes_for_v2_value(&col_bytes);
+            self.current_block_col_hashes
+                .entry(col_id)
+                .or_default()
+                .extend_from_slice(&hashes);
+
             let entry = self
                 .current_block
                 .entry(col_id)
@@ -500,12 +538,24 @@ impl BlockStatsCollector {
     pub fn finish_block(&mut self) {
         let row_count = self.current_block_row_count;
         let non_null_counts = &self.current_block_non_null_counts;
+        let col_hashes = &mut self.current_block_col_hashes;
         let mut columns: Vec<ColumnMinMax> = self
             .current_block
             .drain()
             .map(|(col_id, mut cmm)| {
                 let non_null = non_null_counts.get(&col_id).copied().unwrap_or(0);
                 cmm.has_null = non_null < row_count;
+                // Build bloom filter for this column in this block.
+                // Skip if min == max (single distinct value — min/max handles it).
+                if cmm.min != cmm.max {
+                    if let Some(hashes) = col_hashes.get_mut(&col_id) {
+                        hashes.sort_unstable();
+                        hashes.dedup();
+                        if let Ok(filter) = BinaryFuse8::try_from(hashes.as_slice()) {
+                            cmm.bloom_data = filter.to_vec();
+                        }
+                    }
+                }
                 cmm
             })
             .collect();
@@ -513,6 +563,7 @@ impl BlockStatsCollector {
         self.completed_blocks.push(BlockStats { columns });
         self.current_block_row_count = 0;
         self.current_block_non_null_counts.clear();
+        self.current_block_col_hashes.clear();
     }
 
     pub fn block_count(&self) -> u32 {
@@ -534,6 +585,7 @@ impl BlockStatsCollector {
     ///     [flags: u8]       // bit 0 = has_null
     ///     [min_len: u32] [min: bytes]
     ///     [max_len: u32] [max: bytes]
+    ///     [bloom_len: u32] [bloom: bytes]   // 0 = no bloom
     /// ```
     pub fn serialize(&self) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -550,6 +602,8 @@ impl BlockStatsCollector {
                 buf.extend_from_slice(&col.min);
                 buf.put_u32_le(col.max.len() as u32);
                 buf.extend_from_slice(&col.max);
+                buf.put_u32_le(col.bloom_data.len() as u32);
+                buf.extend_from_slice(&col.bloom_data);
             }
         }
         buf
@@ -611,11 +665,27 @@ impl BlockStatsCollector {
                 let max = data[..max_len].to_vec();
                 data.advance(max_len);
 
+                if data.len() < 4 {
+                    return Err("truncated bloom_len".to_string());
+                }
+                let bloom_len = data.get_u32_le() as usize;
+                let bloom_data = if bloom_len > 0 {
+                    if data.len() < bloom_len {
+                        return Err("truncated bloom bytes".to_string());
+                    }
+                    let b = data[..bloom_len].to_vec();
+                    data.advance(bloom_len);
+                    b
+                } else {
+                    Vec::new()
+                };
+
                 columns.push(ColumnMinMax {
                     col_id,
                     min,
                     max,
                     has_null,
+                    bloom_data,
                 });
             }
             completed_blocks.push(BlockStats { columns });
@@ -624,6 +694,7 @@ impl BlockStatsCollector {
             current_block: HashMap::new(),
             current_block_row_count: 0,
             current_block_non_null_counts: HashMap::new(),
+            current_block_col_hashes: HashMap::new(),
             completed_blocks,
         })
     }
@@ -1213,7 +1284,7 @@ impl StatsFile {
 // Row Block Filter — predicate pushdown for SST row storage
 // ---------------------------------------------------------------------------
 
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
@@ -1402,6 +1473,51 @@ fn find_col_has_null(block: &BlockStats, col_id: i64) -> Option<bool> {
     None // column not in block → all null
 }
 
+/// Find bloom_data for a column in a BlockStats.
+fn find_col_bloom<'a>(block: &'a BlockStats, col_id: i64) -> Option<&'a [u8]> {
+    for col in &block.columns {
+        if col.col_id == col_id {
+            if col.bloom_data.is_empty() {
+                return None;
+            }
+            return Some(&col.bloom_data);
+        }
+    }
+    None
+}
+
+/// Compute the bloom query hash for a filter literal, matching the
+/// collection-time hash for the given column type.
+fn bloom_query_hash(literal: &[u8], tp: FieldTypeTp, is_str: bool) -> u64 {
+    if is_str {
+        // Raw bytes → matches collection hash #3
+        farmhash::fingerprint64(literal)
+    } else if matches!(tp, FieldTypeTp::Float) {
+        // Convert f64 literal to f32 bytes → matches collection hash #3 (raw 4-byte v2)
+        if literal.len() >= 8 {
+            let f64_val = f64::from_le_bytes(literal[..8].try_into().unwrap());
+            farmhash::fingerprint64(&(f64_val as f32).to_le_bytes())
+        } else {
+            farmhash::fingerprint64(literal)
+        }
+    } else if matches!(tp, FieldTypeTp::Double) {
+        // f64 literal = raw 8-byte v2 → matches collection hash #3
+        farmhash::fingerprint64(literal)
+    } else {
+        // Integer/temporal: 8-byte LE literal → matches collection hash #1 or #2
+        farmhash::fingerprint64(literal)
+    }
+}
+
+/// Check whether a bloom filter indicates a value is NOT present.
+/// Returns true if the value is definitely absent (should skip).
+fn bloom_check_absent(bloom_data: &[u8], hash: u64) -> bool {
+    match BinaryFuse8::try_from_slice(bloom_data) {
+        Ok(filter) => !filter.contains(&hash),
+        Err(_) => false, // can't parse → don't skip
+    }
+}
+
 /// Pre-computed per-block filter results for row storage predicate pushdown.
 pub struct RowBlockFilter {
     block_results: Vec<FilterOpResult>,
@@ -1548,12 +1664,26 @@ impl RowBlockFilter {
                 let val = &compare.values[0];
                 let cmp_min = cmp_v2_with_literal(min, val, tp, is_unsigned);
                 let cmp_max = cmp_v2_with_literal(max, val, tp, is_unsigned);
-                match (cmp_min, cmp_max) {
+                let in_range = match (cmp_min, cmp_max) {
                     (Some(cm), Some(cx)) => {
                         // val >= min (i.e. min <= val) AND val <= max (i.e. max >= val)
                         cm <= Ordering::Equal && cx >= Ordering::Equal
                     }
                     _ => return FilterOpResult::Unknown,
+                };
+                if !in_range {
+                    false
+                } else if is_row_filter_support_type(tp) || (is_str && is_binary_collation(col_info))
+                {
+                    // Refine with bloom filter: if bloom says value is absent, skip.
+                    if let Some(bloom_data) = find_col_bloom(block, compare.col_id) {
+                        let h = bloom_query_hash(val, tp, is_str);
+                        !bloom_check_absent(bloom_data, h)
+                    } else {
+                        true
+                    }
+                } else {
+                    true
                 }
             }
             FilterType::NotEqual => {
@@ -1620,22 +1750,37 @@ impl RowBlockFilter {
                 }
             }
             FilterType::In => {
-                // Block has rows if any value in the list falls within [min, max].
-                let mut any_match = false;
+                // Collect values that pass min/max range check.
+                let mut in_range_vals = Vec::new();
                 for val in &compare.values {
                     let cmp_min = cmp_v2_with_literal(min, val, tp, is_unsigned);
                     let cmp_max = cmp_v2_with_literal(max, val, tp, is_unsigned);
                     match (cmp_min, cmp_max) {
                         (Some(cm), Some(cx)) => {
                             if cm <= Ordering::Equal && cx >= Ordering::Equal {
-                                any_match = true;
-                                break;
+                                in_range_vals.push(val);
                             }
                         }
                         _ => return FilterOpResult::Unknown,
                     }
                 }
-                any_match
+                if in_range_vals.is_empty() {
+                    false
+                } else if is_row_filter_support_type(tp)
+                    || (is_str && is_binary_collation(col_info))
+                {
+                    // Refine with bloom: if ALL in-range values are absent → skip.
+                    if let Some(bloom_data) = find_col_bloom(block, compare.col_id) {
+                        in_range_vals.iter().any(|val| {
+                            let h = bloom_query_hash(val, tp, is_str);
+                            !bloom_check_absent(bloom_data, h)
+                        })
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
             }
             FilterType::NotIn => {
                 // Can only prune if min == max and that value is in the list.
@@ -3312,12 +3457,14 @@ mod tests {
                     min: encode_v2_signed(10),
                     max: encode_v2_signed(20),
                     has_null: false,
+                    bloom_data: Vec::new(),
                 },
                 ColumnMinMax {
                     col_id: 2,
                     min: encode_v2_signed(100),
                     max: encode_v2_signed(200),
                     has_null: true,
+                    bloom_data: Vec::new(),
                 },
             ],
         }];
@@ -3408,6 +3555,341 @@ mod tests {
         );
         let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
         assert!(rbf.should_skip_block(0), "Greater on all-null col should skip");
+    }
+
+    // -----------------------------------------------------------------------
+    // Bloom filter tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_bloom_hashes_for_v2_value() {
+        // Signed positive value: i64 42 stored as 1-byte v2
+        let v2_bytes = encode_v2_signed(42);
+        let hashes = super::bloom_hashes_for_v2_value(&v2_bytes);
+        assert!(!hashes.is_empty(), "should produce at least one hash");
+
+        // The signed interpretation hash should match what a query would compute:
+        // query literal = (42i64 as u64).to_le_bytes() = 42u64.to_le_bytes()
+        let query_hash = farmhash::fingerprint64(&42u64.to_le_bytes());
+        assert!(
+            hashes.contains(&query_hash),
+            "signed interpretation hash should match 8-byte LE query literal"
+        );
+
+        // Unsigned interpretation for positive value should also match
+        let unsigned_query_hash = farmhash::fingerprint64(&42u64.to_le_bytes());
+        assert!(
+            hashes.contains(&unsigned_query_hash),
+            "unsigned interpretation should match for positive value"
+        );
+
+        // Negative value: signed interpretation differs from unsigned
+        let v2_neg = encode_v2_signed(-5);
+        let neg_hashes = super::bloom_hashes_for_v2_value(&v2_neg);
+        let signed_query = farmhash::fingerprint64(&(-5i64 as u64).to_le_bytes());
+        assert!(
+            neg_hashes.contains(&signed_query),
+            "negative value signed hash should match query"
+        );
+
+        // String (raw bytes) test
+        let str_bytes = b"hello";
+        let str_hashes = super::bloom_hashes_for_v2_value(str_bytes);
+        let raw_hash = farmhash::fingerprint64(str_bytes);
+        assert!(
+            str_hashes.contains(&raw_hash),
+            "raw bytes hash should be present for strings"
+        );
+    }
+
+    #[test]
+    fn test_block_stats_bloom_collection() {
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // Feed 3 distinct values for col1
+        let row1 = make_v2_row(vec![(1, 10), (2, 42)]);
+        collector.observe_entry(&key, &row1);
+        let row2 = make_v2_row(vec![(1, 500), (2, 42)]);
+        collector.observe_entry(&key, &row2);
+        let row3 = make_v2_row(vec![(1, 1000), (2, 42)]);
+        collector.observe_entry(&key, &row3);
+
+        collector.finish_block();
+        let blocks = collector.completed_blocks();
+        assert_eq!(blocks.len(), 1);
+
+        // col1 has 3 distinct values (min != max) → should have bloom_data
+        let col1 = blocks[0].columns.iter().find(|c| c.col_id == 1).unwrap();
+        assert!(
+            !col1.bloom_data.is_empty(),
+            "col1 with multiple distinct values should have bloom"
+        );
+
+        // col2 has only one distinct value (min == max == 42) → bloom_data should be empty
+        let col2 = blocks[0].columns.iter().find(|c| c.col_id == 2).unwrap();
+        assert!(
+            col2.bloom_data.is_empty(),
+            "col2 with single distinct value should have empty bloom"
+        );
+    }
+
+    #[test]
+    fn test_block_stats_bloom_round_trip() {
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+
+        // 3 distinct values
+        for val in &[10i64, 500, 1000] {
+            let row = make_v2_row(vec![(1, *val)]);
+            collector.observe_entry(&key, &row);
+        }
+        collector.finish_block();
+
+        let original_bloom = collector.completed_blocks()[0]
+            .columns[0]
+            .bloom_data
+            .clone();
+        assert!(!original_bloom.is_empty());
+
+        // Serialize → deserialize
+        let data = collector.serialize();
+        let parsed = BlockStatsCollector::deserialize(&data).unwrap();
+        let parsed_bloom = &parsed.completed_blocks()[0].columns[0].bloom_data;
+        assert_eq!(
+            &original_bloom, parsed_bloom,
+            "bloom_data should survive serialization round-trip"
+        );
+    }
+
+    #[test]
+    fn test_row_block_filter_bloom_skip() {
+        // Build a block with col1 values: {10, 500, 1000}
+        // min=10, max=1000, bloom contains hashes for {10, 500, 1000}
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+        for val in &[10i64, 500, 1000] {
+            let row = make_v2_row(vec![(1, *val)]);
+            collector.observe_entry(&key, &row);
+        }
+        collector.finish_block();
+        let blocks = collector.completed_blocks().to_vec();
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        // Equal(250): within [10, 1000] but NOT in bloom → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(250)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(
+            rbf.should_skip_block(0),
+            "250 is within min/max but not in bloom → should skip"
+        );
+
+        // Equal(500): within [10, 1000] AND in bloom → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(500)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(
+            !rbf.should_skip_block(0),
+            "500 is in bloom → should keep"
+        );
+
+        // Equal(5): below min → skip (min/max prunes, bloom not consulted)
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_signed(5)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "5 below min → should skip");
+    }
+
+    #[test]
+    fn test_row_block_filter_bloom_in() {
+        // Build a block with col1 values: {10, 500, 1000}
+        let mut collector = BlockStatsCollector::new();
+        let key = make_record_key(1, 1);
+        for val in &[10i64, 500, 1000] {
+            let row = make_v2_row(vec![(1, *val)]);
+            collector.observe_entry(&key, &row);
+        }
+        collector.finish_block();
+        let blocks = collector.completed_blocks().to_vec();
+        let columns = vec![make_column_info(1, FieldTypeTp::LongLong, false)];
+
+        // IN(250, 750): both within [10, 1000] but neither in bloom → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::In,
+            CompareOperator::new(
+                1,
+                vec![make_literal_signed(250), make_literal_signed(750)],
+            ),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(
+            rbf.should_skip_block(0),
+            "IN(250, 750): neither in bloom → should skip"
+        );
+
+        // IN(250, 500): 500 is in bloom → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::In,
+            CompareOperator::new(
+                1,
+                vec![make_literal_signed(250), make_literal_signed(500)],
+            ),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(
+            !rbf.should_skip_block(0),
+            "IN(250, 500): 500 in bloom → should keep"
+        );
+    }
+
+    #[test]
+    fn test_row_block_filter_bloom_string() {
+        use tidb_query_datatype::Collation;
+
+        // Build a block with binary-collation string column.
+        // We construct block stats manually with a bloom filter.
+        let values: Vec<&[u8]> = vec![b"apple", b"banana", b"cherry"];
+        let mut hashes = Vec::new();
+        for v in &values {
+            hashes.extend_from_slice(&super::bloom_hashes_for_v2_value(v));
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        let bloom_filter = BinaryFuse8::try_from(hashes.as_slice()).unwrap();
+        let bloom_data = bloom_filter.to_vec();
+
+        let blocks = vec![BlockStats {
+            columns: vec![ColumnMinMax {
+                col_id: 1,
+                min: b"apple".to_vec(),
+                max: b"cherry".to_vec(),
+                has_null: false,
+                bloom_data,
+            }],
+        }];
+        let columns = vec![make_column_info_with_collation(
+            1,
+            FieldTypeTp::VarChar,
+            false,
+            Collation::Utf8Mb4Bin as i32,
+        )];
+
+        // Equal "banana": in bloom → keep
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![b"banana".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0), "banana in bloom → keep");
+
+        // Equal "blueberry": within [apple, cherry] byte range but NOT in bloom → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![b"blueberry".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(
+            rbf.should_skip_block(0),
+            "blueberry not in bloom → skip"
+        );
+
+        // Equal "zzz": above max → skip (min/max prunes before bloom)
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![b"zzz".to_vec()]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "zzz above max → skip");
+    }
+
+    #[test]
+    fn test_row_block_filter_bloom_float() {
+        // Build a block with f32 (Float) column values: {1.5, 2.5, 3.5}
+        // v2 encoding for Float is 4-byte LE f32.
+        let f32_values: Vec<f32> = vec![1.5, 2.5, 3.5];
+        let mut hashes = Vec::new();
+        for &v in &f32_values {
+            let v2_bytes = v.to_le_bytes();
+            hashes.extend_from_slice(&super::bloom_hashes_for_v2_value(&v2_bytes));
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        let bloom_filter = BinaryFuse8::try_from(hashes.as_slice()).unwrap();
+        let bloom_data = bloom_filter.to_vec();
+
+        let blocks = vec![BlockStats {
+            columns: vec![ColumnMinMax {
+                col_id: 1,
+                min: (1.5f32).to_le_bytes().to_vec(),
+                max: (3.5f32).to_le_bytes().to_vec(),
+                has_null: false,
+                bloom_data,
+            }],
+        }];
+        let columns = vec![make_column_info(1, FieldTypeTp::Float, false)];
+
+        // Equal 2.5: query literal is f64, bloom_query_hash converts to f32 bytes
+        // → should match raw hash #3
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(2.5)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(!rbf.should_skip_block(0), "2.5 in bloom → keep");
+
+        // Equal 2.0: within [1.5, 3.5] but NOT in bloom → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(2.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks, &filter, &columns);
+        assert!(rbf.should_skip_block(0), "2.0 not in bloom → skip");
+
+        // Now test f64 (Double) column
+        let f64_values: Vec<f64> = vec![1.5, 2.5, 3.5];
+        let mut hashes_d = Vec::new();
+        for &v in &f64_values {
+            let v2_bytes = v.to_le_bytes();
+            hashes_d.extend_from_slice(&super::bloom_hashes_for_v2_value(&v2_bytes));
+        }
+        hashes_d.sort_unstable();
+        hashes_d.dedup();
+        let bloom_filter_d = BinaryFuse8::try_from(hashes_d.as_slice()).unwrap();
+        let bloom_data_d = bloom_filter_d.to_vec();
+
+        let blocks_d = vec![BlockStats {
+            columns: vec![ColumnMinMax {
+                col_id: 1,
+                min: (1.5f64).to_le_bytes().to_vec(),
+                max: (3.5f64).to_le_bytes().to_vec(),
+                has_null: false,
+                bloom_data: bloom_data_d,
+            }],
+        }];
+        let columns_d = vec![make_column_info(1, FieldTypeTp::Double, false)];
+
+        // Equal 2.5 (Double): raw 8-byte hash should match
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(2.5)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks_d, &filter, &columns_d);
+        assert!(!rbf.should_skip_block(0), "Double 2.5 in bloom → keep");
+
+        // Equal 2.0 (Double): not in bloom → skip
+        let filter = FilterOperator::new_compare(
+            FilterType::Equal,
+            CompareOperator::new(1, vec![make_literal_f64(2.0)]),
+        );
+        let rbf = super::RowBlockFilter::new(&blocks_d, &filter, &columns_d);
+        assert!(rbf.should_skip_block(0), "Double 2.0 not in bloom → skip");
     }
 
 }
