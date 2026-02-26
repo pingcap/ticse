@@ -12,6 +12,9 @@ dashmap = { workspace = true }
 fs2 = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
+cpu-time = { workspace = true }
+futures-timer = { workspace = true }
+futures-util = { workspace = true }
 kvengine = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
@@ -25,6 +28,8 @@ serde_derive = { workspace = true }
 serde_json = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
+pin-project = { workspace = true }
+security = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true }
