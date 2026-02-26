@@ -1615,7 +1615,7 @@ impl WorkerScaler {
             .min(self.config.shared_max_replicas)
     }
 
-    fn bind_shared_task_to_pod(
+    fn bind_shared_task_to_pod_inner(
         shared_task_map: &DashMap<String, String>,
         task_id: &str,
         selected_pod: String,
@@ -1628,6 +1628,58 @@ impl WorkerScaler {
                 (selected_pod, selected_running_tasks, true)
             }
         }
+    }
+
+    fn bind_shared_task_to_pod(
+        &self,
+        task_id: &str,
+        selected_pod: String,
+        selected_running_tasks: usize,
+    ) -> (String, usize, bool) {
+        Self::bind_shared_task_to_pod_inner(
+            &self.shared_task_map,
+            task_id,
+            selected_pod,
+            selected_running_tasks,
+        )
+    }
+
+    fn remove_shared_task_mapping_if_matches_inner(
+        shared_task_map: &DashMap<String, String>,
+        task_id: &str,
+        pod_name: &str,
+    ) {
+        if let Entry::Occupied(entry) = shared_task_map.entry(task_id.to_string()) {
+            if entry.get() == pod_name {
+                entry.remove();
+            }
+        }
+    }
+
+    fn remove_shared_task_mapping_if_matches(&self, task_id: &str, pod_name: &str) {
+        Self::remove_shared_task_mapping_if_matches_inner(&self.shared_task_map, task_id, pod_name);
+    }
+
+    fn is_shared_pod_out_of_replicas_inner(
+        pod_name: &str,
+        shared_pool_name: &str,
+        current_replicas: usize,
+    ) -> bool {
+        let Some(suffix) = pod_name.strip_prefix(&format!("{}-", shared_pool_name)) else {
+            return true;
+        };
+        let Ok(ordinal) = suffix.parse::<usize>() else {
+            return true;
+        };
+        ordinal >= current_replicas
+    }
+
+    fn is_shared_pod_out_of_replicas(&self, pod_name: &str, current_replicas: usize) -> bool {
+        Self::is_shared_pod_out_of_replicas_inner(
+            pod_name,
+            &self.config.shared_pool_name,
+            current_replicas,
+        )
     }
 
     async fn update_shared_replicas(&self, name: String, replicas: usize) -> kube::Result<()> {
@@ -1698,18 +1750,20 @@ impl WorkerScaler {
         // requests of the same task id on the same scaler instance return the
         // same shared worker address.
         let (assigned_pod, assigned_running_tasks, is_new_assignment) =
-            Self::bind_shared_task_to_pod(
-                &self.shared_task_map,
-                task_id,
-                selected_pod,
-                running_tasks,
-            );
+            self.bind_shared_task_to_pod(task_id, selected_pod, running_tasks);
         let now_timestamp = chrono::Utc::now().timestamp();
         if let Some(entry) = self.shared_pods.get(&assigned_pod) {
             let pod_state = entry.value().clone();
             drop(entry);
             let mut pod_state = pod_state.write().await;
             pod_state.mark_assigned(now_timestamp);
+        }
+        let current_replicas = self.shared_pool_current_replicas().await.unwrap_or(0);
+        if self.is_shared_pod_out_of_replicas(&assigned_pod, current_replicas) {
+            self.remove_shared_task_mapping_if_matches(task_id, &assigned_pod);
+            return Err(Error::CheckError(
+                "shared worker pod is scaled down, please retry".to_string(),
+            ));
         }
 
         let scale_up_threshold = self
@@ -2268,7 +2322,7 @@ mod tests {
         let shared_task_map = DashMap::new();
         let task_id = "task-first-writer";
 
-        let (pod, running_tasks, is_new) = WorkerScaler::bind_shared_task_to_pod(
+        let (pod, running_tasks, is_new) = WorkerScaler::bind_shared_task_to_pod_inner(
             &shared_task_map,
             task_id,
             "pod-a".to_string(),
@@ -2278,7 +2332,7 @@ mod tests {
         assert_eq!(running_tasks, 3);
         assert!(is_new);
 
-        let (pod, running_tasks, is_new) = WorkerScaler::bind_shared_task_to_pod(
+        let (pod, running_tasks, is_new) = WorkerScaler::bind_shared_task_to_pod_inner(
             &shared_task_map,
             task_id,
             "pod-b".to_string(),
@@ -2303,7 +2357,13 @@ mod tests {
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 let candidate = format!("pod-{}", i);
-                WorkerScaler::bind_shared_task_to_pod(&shared_task_map, task_id, candidate, i + 1).0
+                WorkerScaler::bind_shared_task_to_pod_inner(
+                    &shared_task_map,
+                    task_id,
+                    candidate,
+                    i + 1,
+                )
+                .0
             }));
         }
 
@@ -2316,6 +2376,35 @@ mod tests {
         for assigned in assigned_pods.iter() {
             assert_eq!(assigned, first_assigned);
         }
+    }
+
+    #[test]
+    fn test_is_shared_pod_out_of_replicas() {
+        assert!(!WorkerScaler::is_shared_pod_out_of_replicas_inner(
+            "ldw-shared-0",
+            "ldw-shared",
+            1
+        ));
+        assert!(!WorkerScaler::is_shared_pod_out_of_replicas_inner(
+            "ldw-shared-1",
+            "ldw-shared",
+            2
+        ));
+        assert!(WorkerScaler::is_shared_pod_out_of_replicas_inner(
+            "ldw-shared-2",
+            "ldw-shared",
+            2
+        ));
+        assert!(WorkerScaler::is_shared_pod_out_of_replicas_inner(
+            "ldw-shared-x",
+            "ldw-shared",
+            2
+        ));
+        assert!(WorkerScaler::is_shared_pod_out_of_replicas_inner(
+            "other-pool-0",
+            "ldw-shared",
+            2
+        ));
     }
 
     #[test]
