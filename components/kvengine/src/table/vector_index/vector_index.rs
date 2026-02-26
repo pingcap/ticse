@@ -1059,7 +1059,7 @@ impl VectorItemsReader {
                         inner_schema.clone(),
                         None,
                         encryption_key.clone(),
-                    );
+                    )?;
                     readers.push(Box::new(col_reader));
                 }
             }

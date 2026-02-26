@@ -46,7 +46,7 @@ use crate::{
     limiter::RegionLimiter,
     metrics::*,
     table::{
-        AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
+        AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey, IterStats,
         Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
         Value,
         blobtable::{
@@ -448,6 +448,8 @@ impl SnapAccessCore {
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
+            iter_stats: IterStats::default(),
+            is_blob_value_record: false,
             blob_prefetcher: None,
             owned_blob: None,
             encryption_key: self.encryption_key.clone(),
@@ -489,6 +491,8 @@ impl SnapAccessCore {
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
+            iter_stats: IterStats::default(),
+            is_blob_value_record: false,
             blob_prefetcher,
             owned_blob: None,
             encryption_key: self.encryption_key.clone(),
@@ -515,6 +519,8 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             inner: self.new_mem_table_iterator(cf, reversed),
+            iter_stats: IterStats::default(),
+            is_blob_value_record: false,
             blob_prefetcher: None,
             owned_blob: None,
             encryption_key: self.encryption_key.clone(),
@@ -540,6 +546,8 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             inner: self.new_delta_write_iterator(since_ts),
+            iter_stats: IterStats::default(),
+            is_blob_value_record: false,
             blob_prefetcher,
             owned_blob: None,
             encryption_key: self.encryption_key.clone(),
@@ -1239,6 +1247,8 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             inner: merge_iter,
+            iter_stats: IterStats::default(),
+            is_blob_value_record: false,
             blob_prefetcher: None,
             owned_blob: None,
             encryption_key: self.encryption_key.clone(),
@@ -1626,8 +1636,10 @@ impl SnapAccessCore {
         table_id: i64,
         columns: &[ColumnInfo],
         read_ts: u64,
-    ) -> Option<ColumnarMvccReader> {
-        let schema = self.new_schema_from_columns(table_id, columns)?;
+    ) -> Result<Option<ColumnarMvccReader>> {
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return Ok(None);
+        };
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for mem in &self.data.mem_tbls {
             let skl = mem.get_cf(WRITE_CF);
@@ -1639,7 +1651,7 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
+                )?;
                 readers.push(Box::new(row_reader));
             }
         }
@@ -1652,34 +1664,43 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
+                )?;
                 readers.push(Box::new(row_reader));
             }
         }
+        let mut row_reader_err: Option<table::Error> = None;
         self.data.for_each_level(|cf, lh| {
             if cf != WRITE_CF {
                 return false;
             }
             for tbl in lh.tables.iter() {
                 let iter = tbl.new_iterator(false, false);
-                let row_reader = ColumnarRowTableReader::new(
+                match ColumnarRowTableReader::new(
                     schema.clone(),
                     iter,
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
-                readers.push(Box::new(row_reader));
+                ) {
+                    Ok(row_reader) => readers.push(Box::new(row_reader)),
+                    Err(e) => {
+                        row_reader_err = Some(e);
+                        return true;
+                    }
+                }
             }
             false
         });
+        if let Some(e) = row_reader_err {
+            return Err(e.into());
+        }
 
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-        Some(ColumnarMvccReader::new(
+        Ok(Some(ColumnarMvccReader::new(
             Box::new(merge_reader),
             &schema,
             read_ts,
-        ))
+        )))
     }
 
     /// `new_columnar_mvcc_reader` will try to construct a reader in columnar
@@ -1713,7 +1734,7 @@ impl SnapAccessCore {
         } else {
             schema.clone()
         };
-        let mut readers = self.collect_column_row_readers(&schema_to_read);
+        let mut readers = self.collect_column_row_readers(&schema_to_read)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1733,7 +1754,7 @@ impl SnapAccessCore {
                         schema_to_read.clone(),
                         filter_op.clone(),
                         self.encryption_key.clone(),
-                    );
+                    )?;
                     readers.push(Box::new(col_reader));
                 }
             }
@@ -1755,7 +1776,7 @@ impl SnapAccessCore {
         Ok(Some(mvcc_reader))
     }
 
-    fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
+    fn collect_column_row_readers(&self, schema: &Schema) -> Result<Vec<Box<dyn ColumnarReader>>> {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
 
         for mem in &self.data.mem_tbls {
@@ -1768,7 +1789,7 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
+                )?;
                 readers.push(Box::new(row_reader));
             }
         }
@@ -1786,11 +1807,11 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
-                );
+                )?;
                 readers.push(Box::new(row_reader));
             }
         }
-        readers
+        Ok(readers)
     }
 
     /// Construct a FTS reader for fallback purpose: It will always fulfill the
@@ -1808,7 +1829,7 @@ impl SnapAccessCore {
         read_ts: u64,
     ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
         let schema_row = FtsBruteForceReader::build_inner_schema(&schema, query)?;
-        let mut r_row = self.collect_column_row_readers(&schema_row);
+        let mut r_row = self.collect_column_row_readers(&schema_row)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1828,7 +1849,7 @@ impl SnapAccessCore {
                         schema_row.clone(),
                         None,
                         self.encryption_key.clone(),
-                    );
+                    )?;
                     r_row.push(Box::new(col_reader));
                 }
             }
@@ -2029,7 +2050,7 @@ impl SnapAccessCore {
         // with the vector column. We wrap a distance projection transformation
         // over these column readers so that they finally produce the expected output.
         // For vector index reader, it produces the vector distance column directly.
-        let mut readers = self.collect_column_row_readers(&schema_with_vec);
+        let mut readers = self.collect_column_row_readers(&schema_with_vec)?;
         let mem_l0_readers_count = readers.len();
         if enable_distance_proj {
             readers = readers
@@ -2063,7 +2084,7 @@ impl SnapAccessCore {
                     schema_with_vec.clone(),
                     None,
                     self.encryption_key.clone(),
-                );
+                )?;
                 // The same as above, in distance projection, we wrap a distance projector over
                 // the reader who reads the vector column.
                 if enable_distance_proj {
@@ -2279,6 +2300,8 @@ pub struct Iterator {
     pub(crate) key: BytesMut,
     val: table::Value,
     pub(crate) inner: Box<dyn table::Iterator>,
+    is_blob_value_record: bool,
+    iter_stats: IterStats,
     blob_prefetcher: Option<BlobPrefetcher>,
     owned_blob: Option<Vec<u8>>,
     encryption_key: Option<EncryptionKey>,
@@ -2300,6 +2323,10 @@ impl Iterator {
         if !self.skip_blob && self.val.is_blob_ref() {
             if let Some(prefetcher) = &mut self.blob_prefetcher {
                 let blob_ref = self.val.get_blob_ref();
+                if !self.is_blob_value_record {
+                    self.is_blob_value_record = true;
+                    self.iter_stats.total_size += blob_ref.original_len as usize;
+                }
                 return prefetcher.get(&blob_ref).unwrap_or_else(|e| {
                     panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
                 });
@@ -2330,14 +2357,14 @@ impl Iterator {
 
         if self.all_versions
             && self.valid()
-            && next_version!(self.inner).await
+            && next_version!(self.inner, &mut self.iter_stats).await
             && !self.inner.value().is_deleted()
         {
             self.update_item();
             self.maybe_resolve_blob_ref().await;
             return;
         }
-        next!(self.inner).await;
+        next!(self.inner, &mut self.iter_stats).await;
         self.parse_item().await;
 
         ENGINE_SEEK_DURATION_STATIC
@@ -2346,9 +2373,44 @@ impl Iterator {
     }
 
     fn update_item(&mut self) {
+        self.is_blob_value_record = false;
         self.key.truncate(self.data.keyspace_prefix_len());
         self.key.extend_from_slice(self.inner.key().deref());
         self.val = self.inner.value();
+    }
+
+    fn record_inner_kv(&mut self) {
+        if self.inner.valid() {
+            self.iter_stats
+                .record_kv(self.inner.key().len(), self.inner.value().value_len());
+        }
+    }
+
+    #[maybe_async::both]
+    async fn maybe_resolve_blob_ref(&mut self) {
+        if self.skip_blob || self.blob_prefetcher.is_some() || !self.val.is_blob_ref() {
+            self.owned_blob = None;
+            return;
+        }
+        let blob_ref = self.val.get_blob_ref();
+        let blob_table = self
+            .data
+            .blob_tbl_map
+            .get(&blob_ref.fid)
+            .unwrap_or_else(|| {
+                panic!("blob table not found, blob_ref: {:?}", blob_ref);
+            });
+        let mut decryption_buf = vec![];
+        let blob = blob_table
+            .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .await
+            .unwrap_or_else(|e| {
+                panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
+            });
+        // record extra blob value length.
+        self.iter_stats.total_size += blob.len();
+        self.owned_blob = Some(blob);
+        self.val.fill_in_blob(self.owned_blob.as_ref().unwrap());
     }
 
     #[maybe_async::both]
@@ -2383,12 +2445,17 @@ impl Iterator {
                 break;
             }
             let val = self.inner.value();
-            if val.version > self.read_ts && !self.inner.seek_to_version(self.read_ts).await {
-                next!(self.inner).await;
+            if val.version > self.read_ts
+                && !self
+                    .inner
+                    .seek_to_version(self.read_ts, &mut self.iter_stats)
+                    .await
+            {
+                next!(self.inner, &mut self.iter_stats).await;
                 continue;
             }
             if self.inner.value().is_deleted() {
-                next!(self.inner).await;
+                next!(self.inner, &mut self.iter_stats).await;
                 continue;
             }
             self.update_item();
@@ -2411,6 +2478,7 @@ impl Iterator {
         } else {
             self.inner.seek(InnerKey::from_outer_key(key)).await;
         }
+        self.record_inner_kv();
         self.parse_item().await;
 
         ENGINE_SEEK_DURATION_STATIC
@@ -2427,16 +2495,19 @@ impl Iterator {
         let timer = Instant::now();
 
         self.inner.rewind().await;
+        self.record_inner_kv();
         if self.inner.valid() {
             if self.reversed {
                 if self.inner.key() >= self.data.inner_end() {
                     self.inner.seek(self.data.inner_end()).await;
+                    self.record_inner_kv();
                     if self.inner.key() == self.data.inner_end() {
-                        next!(self.inner).await;
+                        next!(self.inner, &mut self.iter_stats).await;
                     }
                 }
             } else if self.inner.key() < self.data.inner_start() {
-                self.inner.seek(self.data.inner_start()).await
+                self.inner.seek(self.data.inner_start()).await;
+                self.record_inner_kv();
             }
         }
         self.parse_item().await;
@@ -2476,17 +2547,19 @@ impl Iterator {
                     // continue to use the current key to iterate backward, avoid the seek.
                     if self.inner.key() > inner_upper_bound {
                         self.inner.seek(inner_upper_bound).await;
+                        self.record_inner_kv();
                         seeked = true;
                     }
                     // the upper bound is exclusive, so we need to skip the current key.
                     if self.inner.key() == inner_upper_bound {
-                        next!(self.inner).await;
+                        next!(self.inner, &mut self.iter_stats).await;
                     }
                 } else {
                     // If the new inner_lower_bound is greater than or equal to the current key,
                     // we can continue to use the current key to iterate forward, avoid the seek.
                     if self.inner.key() < inner_lower_bound {
                         self.inner.seek(inner_lower_bound).await;
+                        self.record_inner_kv();
                         seeked = true;
                     }
                 }
@@ -2495,11 +2568,13 @@ impl Iterator {
             // always seek if not reset monotonic range.
             if self.reversed {
                 self.inner.seek(inner_upper_bound).await;
+                self.record_inner_kv();
                 if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    next!(self.inner).await;
+                    next!(self.inner, &mut self.iter_stats).await;
                 }
             } else {
                 self.inner.seek(inner_lower_bound).await;
+                self.record_inner_kv();
             }
             seeked = true;
         }
@@ -2540,6 +2615,10 @@ impl Iterator {
         } else {
             self.inner.key() >= self.data.inner_end()
         }
+    }
+
+    pub fn take_iter_stats(&mut self) -> IterStats {
+        std::mem::take(&mut self.iter_stats)
     }
 }
 
