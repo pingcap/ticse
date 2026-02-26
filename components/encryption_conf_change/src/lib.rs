@@ -11,6 +11,7 @@ use std::{
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use hyper::{Body, Request, StatusCode, Uri};
+use kvproto::metapb::Store;
 use log::{error, info};
 use pd_client::{PdClient, RegionInfo};
 use security::{HttpClient, SecurityManager};
@@ -20,6 +21,7 @@ use txn_types::Key;
 
 pub const DEFAULT_SYNC_LATEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_START_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_PREFETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
@@ -783,7 +785,6 @@ impl EncryptionConfChangeManager {
                 vendor: Some(vendor.to_owned()),
                 region: region.clone(),
                 endpoint: endpoint.clone(),
-                ..Default::default()
             };
             let encryption_json = serde_json::to_string(&encryption_cfg).map_err(|e| {
                 EncryptionConfChangeError::failed(format!(
@@ -979,6 +980,27 @@ impl EncryptionConfChangeManager {
         let current_file_id = meta_state.current_file_id;
         let next_file_id = meta_state.next_file_id;
 
+        info!(
+            "[CMEK] encryption conf-change job prefetch start: keyspace_id={}, file_id={}",
+            keyspace_id, next_file_id
+        );
+        let prefetch_start = Instant::now();
+        self.prefetch_encryption_meta_on_all_stores(
+            pd_client.as_ref(),
+            security_mgr.as_ref(),
+            &http_client,
+            keyspace_id,
+            next_file_id,
+            &cancel_rx,
+        )
+        .await?;
+        info!(
+            "[CMEK] encryption conf-change job prefetch finished: keyspace_id={}, file_id={}, elapsed_ms={}",
+            keyspace_id,
+            next_file_id,
+            prefetch_start.elapsed().as_millis() as u64
+        );
+
         let mut summary = RolloutJobSummary::default();
         let mut first_failure: Option<(u64, String)> = None;
         let mut scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
@@ -1109,6 +1131,135 @@ impl EncryptionConfChangeManager {
 
         Ok(summary)
     }
+
+    async fn prefetch_encryption_meta_on_all_stores(
+        &self,
+        pd_client: &dyn PdClient,
+        security_mgr: &SecurityManager,
+        http_client: &HttpClient,
+        keyspace_id: u32,
+        file_id: u64,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<(), EncryptionConfChangeError> {
+        if file_id == 0 {
+            return Ok(());
+        }
+
+        let stores = pd_client.get_all_stores(true).map_err(|e| {
+            EncryptionConfChangeError::failed(format!("get_all_stores failed: {}", e))
+        })?;
+
+        for store in stores {
+            if *cancel_rx.borrow() {
+                return Err(EncryptionConfChangeError::Canceled);
+            }
+
+            let is_tiflash = is_tiflash_store(&store);
+            let store_id = store.get_id();
+            let store_status_addr = store.get_status_address();
+            if store_status_addr.is_empty() {
+                if is_tiflash {
+                    info!(
+                        "[CMEK] skip prefetch-kms on TiFlash store with empty status address: keyspace_id={}, file_id={}, store_id={}",
+                        keyspace_id, file_id, store_id
+                    );
+                    continue;
+                }
+                return Err(EncryptionConfChangeError::failed(format!(
+                    "store {} has empty status address",
+                    store_id
+                )));
+            }
+
+            let res = async {
+                let uri = build_uri(security_mgr, store_status_addr, "/encryption/prefetch-kms")?;
+                let req_body = EncryptionMetaPrefetchRequest {
+                    keyspace_id,
+                    file_id,
+                };
+                let body_bytes = serde_json::to_vec(&req_body).map_err(|e| {
+                    EncryptionConfChangeError::failed(format!(
+                        "failed to serialize prefetch request: {}",
+                        e
+                    ))
+                })?;
+                let req = Request::post(uri)
+                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_bytes))
+                    .map_err(|e| {
+                        EncryptionConfChangeError::failed(format!("failed to build request: {}", e))
+                    })?;
+
+                let resp = tokio::time::timeout(DEFAULT_PREFETCH_TIMEOUT, http_client.request(req))
+                    .await
+                    .map_err(|_| {
+                        EncryptionConfChangeError::failed(format!(
+                            "prefetch request timeout: store_id={}",
+                            store_id
+                        ))
+                    })?
+                    .map_err(|e| {
+                        EncryptionConfChangeError::failed(format!(
+                            "prefetch request failed: store_id={}, err={}",
+                            store_id, e
+                        ))
+                    })?;
+                let status = resp.status();
+                let body = hyper::body::to_bytes(resp.into_body()).await.map_err(|e| {
+                    EncryptionConfChangeError::failed(format!(
+                        "failed to read response body: store_id={}, err={}",
+                        store_id, e
+                    ))
+                })?;
+
+                if !status.is_success() {
+                    return Err(EncryptionConfChangeError::failed(format!(
+                        "encryption/prefetch-kms failed: store_id={}, status={}, body={}",
+                        store_id,
+                        status,
+                        String::from_utf8_lossy(&body)
+                    )));
+                }
+
+                let prefetch_resp: EncryptionMetaPrefetchResponse = serde_json::from_slice(&body)
+                    .map_err(|e| {
+                    EncryptionConfChangeError::failed(format!(
+                        "failed to parse prefetch response: {}, body={}",
+                        e,
+                        String::from_utf8_lossy(&body)
+                    ))
+                })?;
+                if prefetch_resp.file_id != file_id {
+                    return Err(EncryptionConfChangeError::failed(format!(
+                        "prefetch response file_id mismatch: store_id={}, got={}, expected={}",
+                        store_id, prefetch_resp.file_id, file_id
+                    )));
+                }
+                if !prefetch_resp.ready {
+                    return Err(EncryptionConfChangeError::failed(format!(
+                        "prefetch not ready: store_id={}, file_id={}",
+                        store_id, file_id
+                    )));
+                }
+
+                Ok::<_, EncryptionConfChangeError>(())
+            }
+            .await;
+
+            if let Err(e) = res {
+                if is_tiflash {
+                    info!(
+                        "[CMEK] prefetch-kms best-effort failed on TiFlash: keyspace_id={}, file_id={}, store_id={}, err={}",
+                        keyspace_id, file_id, store_id, e
+                    );
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+
+        Ok(())
+    }
 }
 
 fn validate_ids(
@@ -1180,6 +1331,13 @@ fn normalize_addr(addr: &str) -> String {
         .to_owned()
 }
 
+fn is_tiflash_store(store: &Store) -> bool {
+    store.get_labels().iter().any(|l| {
+        // including "tiflash" & "tiflash_compute"
+        l.key.to_lowercase() == "engine" && l.value.to_lowercase().starts_with("tiflash")
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptionMetaGenRequest {
     pub keyspace_id: u32,
@@ -1211,6 +1369,19 @@ pub struct EncryptionMetaGenResponse {
     pub data_key_id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_data_key_generated: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaPrefetchRequest {
+    pub keyspace_id: u32,
+    pub file_id: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaPrefetchResponse {
+    pub file_id: u64,
+    pub data_key_id: u32,
+    pub ready: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1395,5 +1566,34 @@ async fn wait_job_finished(
                 "job status channel closed unexpectedly".to_owned(),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_tiflash_store() {
+        let mut store = Store::default();
+        let mut label = kvproto::metapb::StoreLabel::default();
+        label.key = "engine".to_owned();
+        label.value = "tiflash".to_owned();
+        store.mut_labels().push(label);
+        assert!(is_tiflash_store(&store));
+
+        let mut store = Store::default();
+        let mut label = kvproto::metapb::StoreLabel::default();
+        label.key = "engine".to_owned();
+        label.value = "tiflash_compute".to_owned();
+        store.mut_labels().push(label);
+        assert!(is_tiflash_store(&store));
+
+        let mut store = Store::default();
+        let mut label = kvproto::metapb::StoreLabel::default();
+        label.key = "engine".to_owned();
+        label.value = "tikv".to_owned();
+        store.mut_labels().push(label);
+        assert!(!is_tiflash_store(&store));
     }
 }

@@ -412,10 +412,6 @@ impl MasterKeyConfig {
         defer!({
             if !is_legacy {
                 let elapsed = start.saturating_elapsed().as_secs_f64();
-                info!(
-                    "[CMEK] decrypt master key took {}s, cmek_id={}, vendor={}",
-                    elapsed, self.key_id, self.vendor
-                );
                 MASTER_KEY_OPS_DURATION.decrypt.observe(elapsed);
             }
         });
@@ -584,6 +580,12 @@ pub struct EncryptionKeyManager {
     // Tokio runtime for handling KMS operations (master key decryption).
     runtime: Arc<tokio::runtime::Runtime>,
 
+    // Global master key cache keyed by encrypted master key ciphertext.
+    //
+    // This allows warming up master keys without registering keyspace encryption
+    // metadata.
+    master_key_cache: Arc<MasterKeyCache>,
+
     // shard_id -> (keyspace_id, data_key_id)
     shard_to_current_key: DashMap<u64, EncryptionKeyRef>,
 
@@ -611,12 +613,28 @@ impl EncryptionKeyManager {
                 .unwrap(),
         );
 
+        let master_key_cache = Arc::new(MasterKeyCache::new(runtime.clone()));
+
         Self {
             runtime,
+            master_key_cache,
             shard_to_current_key: DashMap::new(),
             keyspace_to_encryption_entry: DashMap::new(),
             unencrypted_keyspaces: DashSet::new(),
         }
+    }
+
+    /// Decrypts (or returns cached) master key without registering keyspace
+    /// encryption metadata.
+    ///
+    /// Intended for control-plane warmups (e.g. rollout prefetch).
+    pub fn decrypt_master_key_only(
+        &self,
+        keyspace_id: u32,
+        master_key: &kvenginepb::MasterKey,
+    ) -> Result<Arc<MasterKey>> {
+        self.master_key_cache
+            .decrypt_master_key(keyspace_id, master_key)
     }
 
     /// Registers the given `EncryptionMeta` if it's newer than the cached
@@ -637,7 +655,7 @@ impl EncryptionKeyManager {
             .or_insert_with(|| {
                 Arc::new(KeyspaceEncryptionEntry::new(
                     &incoming,
-                    self.runtime.clone(),
+                    self.master_key_cache.clone(),
                 ))
             })
             .clone();
@@ -734,7 +752,12 @@ impl EncryptionKeyManager {
         let entry = self
             .keyspace_to_encryption_entry
             .entry(m.keyspace_id)
-            .or_insert_with(|| Arc::new(KeyspaceEncryptionEntry::new(m, self.runtime.clone())))
+            .or_insert_with(|| {
+                Arc::new(KeyspaceEncryptionEntry::new(
+                    m,
+                    self.master_key_cache.clone(),
+                ))
+            })
             .clone();
         entry.decrypt_master_key(m)
     }
@@ -775,26 +798,21 @@ impl EncryptionKeyManager {
 /// It handles the caching and lookup of encryption metadata, data keys,
 /// and master keys.
 struct KeyspaceEncryptionEntry {
-    // Tokio runtime for handling KMS operations (master key decryption).
-    runtime: Arc<tokio::runtime::Runtime>,
-
     // meta is read-often, updated on rotation
     meta: RwLock<Arc<EncryptionMeta>>,
 
     // data_key_id -> key (fast reads)
     data_key_cache: DashMap<u32, EncryptionKey>,
 
-    // ciphertext -> decrypted master key
-    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<Arc<MasterKey>>>>>,
+    master_key_cache: Arc<MasterKeyCache>,
 }
 
 impl KeyspaceEncryptionEntry {
-    pub fn new(encryption_meta: &EncryptionMeta, rt: Arc<tokio::runtime::Runtime>) -> Self {
+    pub fn new(encryption_meta: &EncryptionMeta, master_key_cache: Arc<MasterKeyCache>) -> Self {
         Self {
             meta: RwLock::new(Arc::new(encryption_meta.clone())),
             data_key_cache: DashMap::new(),
-            master_key_cache: DashMap::new(),
-            runtime: rt,
+            master_key_cache,
         }
     }
 
@@ -838,12 +856,38 @@ impl KeyspaceEncryptionEntry {
     /// Otherwise, it is decrypted via KMS and stored for future reuse.
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
         let master_key = m.master_key.clone().unwrap();
+        self.master_key_cache
+            .decrypt_master_key(m.keyspace_id, &master_key)
+    }
+}
+
+struct MasterKeyCache {
+    // Tokio runtime for handling KMS operations (master key decryption).
+    runtime: Arc<tokio::runtime::Runtime>,
+
+    // ciphertext -> decrypted master key
+    cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<Arc<MasterKey>>>>>,
+}
+
+impl MasterKeyCache {
+    fn new(runtime: Arc<tokio::runtime::Runtime>) -> Self {
+        Self {
+            runtime,
+            cache: DashMap::new(),
+        }
+    }
+
+    fn decrypt_master_key(
+        &self,
+        keyspace_id: u32,
+        master_key: &kvenginepb::MasterKey,
+    ) -> Result<Arc<MasterKey>> {
         let ciphertext = master_key.ciphertext.clone();
 
         // Insert a shared mutex-protected slot for this master key if it
         // doesn't exist. The mutex is for avoiding duplicate calls to KMS.
         let entry = self
-            .master_key_cache
+            .cache
             .entry(ciphertext)
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone();
@@ -858,18 +902,27 @@ impl KeyspaceEncryptionEntry {
             vendor: master_key.vendor.clone(),
             region: master_key.region.clone(),
             endpoint: master_key.endpoint.clone(),
-            cipher_text: base64::encode(master_key.ciphertext.clone()),
+            cipher_text: base64::encode(&master_key.ciphertext),
         };
+        let decrypt_start = Instant::now_coarse();
         let fut = master_key_config.decrypt(false /* is_legacy */);
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {
-            // Inside a Tokio runtime (e.g. in
-            // `TxnChunkHandler::acquire_keyspace_info`), calling
-            // `block_on` directly would stall the scheduler. Use
-            // `block_in_place` instead.
+            // Inside a Tokio runtime, calling `block_on` directly would stall the
+            // scheduler. Use `block_in_place` instead.
             tokio::task::block_in_place(|| self.runtime.block_on(fut))
         } else {
             self.runtime.block_on(fut)
         }?;
+        let elapsed = decrypt_start.saturating_elapsed();
+        info!(
+            "[CMEK] decrypted master key";
+            "keyspace_id" => keyspace_id,
+            "elapsed_us" => elapsed.as_micros() as u64,
+            "cmek_id" => master_key_config.key_id,
+            "vendor" => master_key_config.vendor,
+            "region" => master_key_config.region,
+            "endpoint" => master_key_config.endpoint,
+        );
         let arc_key = Arc::new(master_key);
         *guard = Some(arc_key.clone());
         Ok(arc_key)
@@ -1105,6 +1158,44 @@ mod tests {
             decrypted_master_key.export(),
             decrypted_master_key2.export()
         );
+    }
+
+    #[test]
+    fn test_prefetch_master_key_only_no_meta_pollution() {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let rt = new_test_runtime();
+        let (_master_key, master_key_ciphertext) =
+            rt.block_on(config.generate_new_master_key()).unwrap();
+
+        let keyspace_id = 42;
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        meta.mut_current().file_id = 123;
+        meta.mut_current().data_key_id = 7;
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor.clone();
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        meta.set_master_key(mk);
+
+        let mgr = EncryptionKeyManager::new();
+        mgr.mark_keyspace_as_unencrypted(keyspace_id);
+
+        let prefetched = mgr
+            .decrypt_master_key_only(keyspace_id, meta.get_master_key())
+            .expect("prefetch master key should succeed");
+
+        // Prefetch should not register keyspace meta nor flip unencrypted state.
+        assert!(mgr.unencrypted_keyspaces.contains(&keyspace_id));
+        assert!(mgr.keyspace_to_encryption_entry.get(&keyspace_id).is_none());
+
+        // If later the keyspace meta gets registered, it should reuse the cached
+        // master key.
+        let decrypted = mgr
+            .get_or_decrypt_master_key(&meta)
+            .expect("decrypt should succeed");
+        assert!(Arc::ptr_eq(&prefetched, &decrypted));
     }
 
     #[test]
