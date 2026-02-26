@@ -1401,6 +1401,8 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
     let discounted_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
     detail_v2.set_processed_versions_size(discounted_size as u64);
+    detail_v2.set_total_versions(storage_stats.write.total_op_count() as u64);
+    detail_v2.set_total_versions_size(storage_stats.total_size as u64);
 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);
