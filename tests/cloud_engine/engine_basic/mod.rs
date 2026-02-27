@@ -286,6 +286,48 @@ fn test_cloud_store_reverse_scan() {
 }
 
 #[test]
+fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    let mut client = cluster.new_client();
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key("x123".as_bytes()).unwrap();
+    client.split_keyspace(keyspace_id);
+    cluster.wait_pd_region_count(3);
+
+    client.put_kv(1..4, i_to_key, i_to_val);
+    client.del_kv(2..3, i_to_key);
+
+    let region_id = client.get_region_id("x123".as_bytes());
+    let engine = cluster.get_kvengine(node_id);
+    let snapshot = engine.get_snap_access(region_id).unwrap();
+    let mut scanner = CloudStoreScanner::new(
+        snapshot,
+        false,
+        true,
+        TsSet::Empty,
+        u64::MAX,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+
+    let mut keys = Vec::new();
+    while let Some((key, _)) = scanner.next().unwrap() {
+        keys.push(key.into_raw().unwrap());
+    }
+
+    assert_eq!(keys, vec![i_to_key(1), i_to_key(3)]);
+    let stats = scanner.take_statistics();
+    assert_eq!(stats.write.next, 3);
+    assert_eq!(stats.write.processed_keys, 2);
+    assert_eq!(stats.write.next_tombstone, 1);
+
+    cluster.stop();
+}
+
+#[test]
 fn test_snap_marshal() {
     init_log_for_test();
     let node_id = alloc_node_id();
