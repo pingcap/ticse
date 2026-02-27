@@ -592,10 +592,6 @@ async fn backup_pd_keyspace_meta(
     let old_revision = cluster_backup_meta.meta_revision;
     // Keyspace meta will not be deleted even keyspace is deleted
     // So incremental backup can be used.
-    let get_option = etcd_client::GetOptions::new()
-        .with_from_key()
-        .with_min_mod_revision(old_revision)
-        .with_limit(MAX_BATCH_GET_CNT);
     let mut min_revision = i64::MAX;
     let mut new_meta_cnt = 0;
     // Only backup raw key-value pairs in etcd.
@@ -608,6 +604,22 @@ async fn backup_pd_keyspace_meta(
         } else {
             path.as_bytes().to_owned()
         };
+        // Compute the exclusive upper bound for this prefix by incrementing the
+        // last non-0xFF byte — equivalent to Go's clientv3.GetPrefixRangeEnd().
+        // This constrains the etcd range scan to exactly the keys under this
+        // prefix instead of scanning the entire keyspace (range_end = \x00).
+        let mut prefix_end = prefix.clone();
+        for i in (0..prefix_end.len()).rev() {
+            if prefix_end[i] < 0xff {
+                prefix_end[i] += 1;
+                prefix_end.truncate(i + 1);
+                break;
+            }
+        }
+        let get_option = etcd_client::GetOptions::new()
+            .with_range(prefix_end)
+            .with_min_mod_revision(old_revision)
+            .with_limit(MAX_BATCH_GET_CNT);
         let mut seek_key = prefix.clone();
         loop {
             let resp = etcd_client.get(seek_key, Some(get_option.clone())).await?;
