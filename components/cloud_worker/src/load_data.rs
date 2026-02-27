@@ -28,6 +28,7 @@ use load_data::{
 };
 use pd_client::PdClient;
 use tikv_util::{debug, error, info, sys::thread::StdThreadBuildWrapper, warn};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     common::{get_param, make_response},
@@ -147,9 +148,11 @@ pub(crate) async fn handle_load_data(
                         .body(json.into())
                         .unwrap())
                 }
-            } else if manager.has_task(&task_id) {
-                Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
+                let _init_guard = manager.lock_task_init(&task_id).await;
+                if manager.has_task(&task_id) {
+                    return Ok(make_response(StatusCode::BAD_REQUEST, "task exists"));
+                }
                 let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
@@ -213,9 +216,13 @@ pub(crate) async fn handle_load_data(
                             }
                         }
 
-                        match worker_scaler.assign_shared_worker(&task_id).await {
+                        let data_size_gb = data_size / 1024 / 1024 / 1024;
+                        match worker_scaler
+                            .assign_worker_with_fallback(&task_id, data_size_gb as usize)
+                            .await
+                        {
                             Ok(worker_addr) => {
-                                info!("{} assigned to shared worker {}", task_id, worker_addr);
+                                info!("{} assigned worker {}", task_id, worker_addr);
                                 let resp = Response::builder()
                                     .header("Location", worker_addr)
                                     .status(StatusCode::FOUND)
@@ -224,41 +231,7 @@ pub(crate) async fn handle_load_data(
                                 return Ok(resp);
                             }
                             Err(err) => {
-                                warn!("{} assign shared worker failed: {:?}", task_id, err);
-                                if worker_scaler.is_shared_pool_reached_max_replicas().await {
-                                    warn!(
-                                        "{} shared pool reached max replicas, fallback to dedicated worker",
-                                        task_id
-                                    );
-                                    let data_size_gb = data_size / 1024 / 1024 / 1024;
-                                    match worker_scaler
-                                        .create_worker(&task_id, data_size_gb as usize)
-                                        .await
-                                    {
-                                        Ok(()) => {
-                                            let worker_addr = worker_scaler
-                                                .get_worker_addr_by_task_id(&task_id)
-                                                .await
-                                                .unwrap();
-                                            info!(
-                                                "{} fallback to dedicated worker {}",
-                                                task_id, worker_addr
-                                            );
-                                            let resp = Response::builder()
-                                                .header("Location", worker_addr)
-                                                .status(StatusCode::FOUND)
-                                                .body(Body::empty())
-                                                .unwrap();
-                                            return Ok(resp);
-                                        }
-                                        Err(fallback_err) => {
-                                            warn!(
-                                                "{} fallback to dedicated worker failed: {:?}",
-                                                task_id, fallback_err
-                                            );
-                                        }
-                                    }
-                                }
+                                warn!("{} assign worker failed: {:?}", task_id, err);
                                 return Ok(make_response(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     format!("{:?}", err),
@@ -375,6 +348,7 @@ pub(crate) async fn handle_load_data(
 
 pub(crate) struct LoadDataManager {
     running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
+    task_init_locks: DashMap<String, Arc<Mutex<()>>>,
     config: LoadDataConfig,
     ctx: LoadDataContext,
     worker_scaler: Option<WorkerScaler>,
@@ -401,11 +375,21 @@ impl LoadDataManager {
         };
         Self {
             running_tasks: Arc::new(DashMap::default()),
+            task_init_locks: DashMap::default(),
             config,
             ctx: context,
             worker_scaler,
             worker_scaler_conf,
         }
+    }
+
+    async fn lock_task_init(&self, task_id: &str) -> OwnedMutexGuard<()> {
+        let lock = self
+            .task_init_locks
+            .entry(task_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        lock.lock_owned().await
     }
 
     fn recover_task_by_checkpoint_file(&self, path: PathBuf) {
