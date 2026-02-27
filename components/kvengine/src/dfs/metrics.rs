@@ -1,8 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use prometheus::{
-    exponential_buckets, register_histogram_vec, register_int_counter_vec, HistogramVec,
-    IntCounterVec,
+    exponential_buckets, register_histogram_vec, register_int_counter_vec, register_int_gauge,
+    HistogramVec, IntCounterVec, IntGauge,
 };
 use prometheus_static_metric::{auto_flush_from, make_auto_flush_static_metric};
 
@@ -111,6 +111,11 @@ lazy_static! {
         "kv_engine_cachefs_req_count",
         "Count of kvengine cachefs requests hit/miss",
         &["type"]
+    )
+    .unwrap();
+    pub static ref KVENGINE_CACHEFS_USAGE_GAUGE: IntGauge = register_int_gauge!(
+        "kv_engine_cachefs_usage_bytes",
+        "Current memory usage of the CacheFs moka cache in bytes"
     )
     .unwrap();
 }
