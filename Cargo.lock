@@ -1936,6 +1936,7 @@ dependencies = [
  "sst_importer",
  "sysinfo 0.26.9",
  "tempfile",
+ "test_util",
  "thiserror 1.0.44",
  "tidb_query_common",
  "tikv",
