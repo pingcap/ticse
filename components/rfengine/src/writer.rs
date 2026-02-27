@@ -1039,9 +1039,14 @@ mod tests {
         assert_eq!(tikv_util::get_current_region(), largest_region);
     }
 
-    fn corrupt_wal_tail(wal_dir: &std::path::Path, epoch: u32, wal_name: &str) {
-        let filename = wal_file_name(wal_dir, epoch);
-        let mut it = WalIterator::new(wal_dir, epoch).unwrap();
+    fn corrupt_wal_tail(
+        wal_dir: &std::path::Path,
+        epoch: u32,
+        epoch_rotate_len: usize,
+        wal_name: &str,
+    ) {
+        let filename = wal_file_name(wal_dir, epoch, epoch_rotate_len);
+        let mut it = WalIterator::new(wal_dir, epoch, epoch_rotate_len).unwrap();
         it.iterate_batch(|_, _| {}).unwrap();
         let write_offset = it.offset - 4096 + BATCH_HEADER_SIZE as u64;
         info!(
@@ -1076,23 +1081,30 @@ mod tests {
             let writer = engine.writer.lock().unwrap();
             writer.get_epoch_id()
         };
-        let mut sync_it = WalIterator::new(&sync_wal_path, epoch).unwrap();
+        let mut sync_it = WalIterator::new(&sync_wal_path, epoch, cfg.epoch_rotate_len).unwrap();
         sync_it.iterate_batch(|_, _| {}).unwrap();
         let expected_sync_offset = sync_it.offset;
-        corrupt_wal_tail(&wal_secondary_path, epoch, "secondary");
+        corrupt_wal_tail(
+            &wal_secondary_path,
+            epoch,
+            cfg.epoch_rotate_len,
+            "secondary",
+        );
 
         // RfEngine should recover from the last corrupted secondary wal tail.
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
-        assert_eq!(engine.peers.len(), 10);
+        assert_eq!(engine.peers.peers.len(), 10);
         let recovered_epoch = {
             let writer = engine.writer.lock().unwrap();
             writer.get_epoch_id()
         };
         assert_eq!(recovered_epoch, epoch);
 
-        let mut sync_it = WalIterator::new(&sync_wal_path, recovered_epoch).unwrap();
+        let mut sync_it =
+            WalIterator::new(&sync_wal_path, recovered_epoch, cfg.epoch_rotate_len).unwrap();
         sync_it.iterate_batch(|_, _| {}).unwrap();
-        let mut secondary_it = WalIterator::new(&wal_secondary_path, recovered_epoch).unwrap();
+        let mut secondary_it =
+            WalIterator::new(&wal_secondary_path, recovered_epoch, cfg.epoch_rotate_len).unwrap();
         secondary_it.iterate_batch(|_, _| {}).unwrap();
         assert_eq!(sync_it.offset, expected_sync_offset);
         assert_eq!(secondary_it.offset, expected_sync_offset);
