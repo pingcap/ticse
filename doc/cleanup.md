@@ -150,24 +150,18 @@ dependents (`raft.has_dependents`).
 
 Design change (recommended):
 
-- Today, merged_engine already records merge sources for later cleanup:
-  - Location: `components/merged_engine/src/lib.rs`, `MergedEngine::sync_region`.
-  - Behavior: after successful preprocessing of a `commit_merge` entry on the target region, it
-    inserts `commit_merge.source_region_id` into `ctx.destroyed_regions` for `destroy_regions` to
-    process later in the same `sync_merged` call.
+- Location: `components/merged_engine/src/lib.rs`, `MergedEngine::sync_region`.
+- Behavior today: after successful preprocessing of a `commit_merge` entry on the target region, it
+  inserts `commit_merge.source_region_id` into `ctx.destroyed_regions` for later physical cleanup.
 
-- Emit a `RegionChangeEvent::Destroy` for the **merge source region** on the same sync tick that
-  accepts the target’s `commit_merge`, *even if physical destruction is delayed*.
-- Do this in `MergedEngine::destroy_regions` (`components/merged_engine/src/lib.rs`) when draining
-  `ctx.destroyed_regions`, **before** the `raft.has_dependents(region_id)` early-continue:
-  - This ensures the signal is tied to the `commit_merge` preprocessing result (because
-    `ctx.destroyed_regions` is populated only when preprocessing succeeds) and does not depend on
-    kvengine apply.
-  - This also avoids emitting “destroy” signals on failed `sync_merged` attempts, matching today’s
-    scan behavior (the scan only runs after a successful `sync_merged`).
-  - Use region metadata from the source region’s preprocessor (`self.preprocessors.get(&region_id)`)
-    to avoid extra rfengine reads. If missing unexpectedly, fall back to loading region metadata
-    from rfengine (`rfstore::store::load_last_peer_state`) since this path is rare.
+- Change: immediately after that insert, emit a `RegionChangeEvent::Destroy` for the **merge source
+  region** (using `commit_merge.get_source()` from the admin request).
+  - This signal represents the **logical topology change** (“source region is no longer valid for
+    subscriptions”) and must be emitted even when the merge target shard is unloaded.
+  - Rationale: `MergedEngine::destroy_regions` can be invoked again for the same region when
+    physical destruction is delayed by dependents (`delay_destroy_regions` + `remove_dependents`).
+    Emitting the destroy signal at the `commit_merge` insertion point avoids duplicate logical
+    destroy notifications in the delayed-destroy case.
 
 Notes:
 
@@ -227,7 +221,9 @@ Worker handling:
 The error choice (`region_not_found`) matches existing behavior in both:
 
 - `cleanup_stale_delegates_after_sync` (always sends `region_not_found`), and
-- `handle_applied_admin` merge-source cleanup (also sends `region_not_found`).
+- the existing lazy-merge integration test expectation for the merge source subscription
+  (`tests/cloud_engine/cdc/lazy_register.rs`,
+  `test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_delegate`).
 
 ### 3) Remove the per-sync full scan
 
@@ -250,12 +246,8 @@ This eliminates the O(N delegates) rfengine lookups on every successful sync.
 
 With the new destroy-signal-driven cleanup:
 
-- The merge-source cleanup currently in `handle_applied_admin` becomes redundant.
-  Options:
-  - **Preferred**: remove the `admin.has_commit_merge()` block that explicitly removes the merge
-    source delegate, and rely on the destroy signal for all modes.
-  - **Conservative**: keep it as a defense-in-depth fallback (idempotent; `remove_stale_delegate`
-    is a no-op if the delegate is already removed).
+- Remove the `admin.has_commit_merge()` block in `ReplicationWorker::handle_applied_admin` that
+  explicitly removes the merge source delegate, and rely on the destroy signal for all modes.
 
 Separately, avoid introducing multiple bespoke “remove region” helpers. Keep using:
 
@@ -297,25 +289,31 @@ so the CDC delegate is removed promptly even if the storage cleanup is delayed.
 
 ### Idempotency
 
-Multiple signals (e.g., both an `AppliedAdmin` path and a destroy signal path) are safe because:
+Duplicate destroy signals (e.g. if a physical-destroy notify is kept, or if observers see repeated
+events) are safe because:
 
 - `remove_stale_delegate` removes from `region_delegates` and no-ops on subsequent calls.
 - Pending lazy-load state cleanup can be written to be tolerant of repeated removal.
 
 ## Impact on `MergedEngine::destroy_regions` notify
 
-Once the destroy signal is emitted for all merge sources regardless of physical destroy timing,
-the existing `notify_region_change(..., Destroy)` at physical destruction time becomes redundant and
-may be removed to reduce duplicate `Destroy` events.
+Once the destroy signal is emitted immediately when `commit_merge` is accepted (in
+`MergedEngine::sync_region`), the existing `notify_region_change(..., Destroy)` at physical
+destruction time becomes redundant for merge sources and can cause duplicate destroy notifications,
+especially when physical destruction is delayed and retried.
 
 Rationale:
 
 - The logical topology change (“source region is gone”) is what observers should track.
 - Physical destruction can be delayed; notifying at physical destruction time is both later than
-  needed and can produce duplicate signals if an earlier destroy signal is introduced.
+  needed and can produce duplicate signals if an earlier logical destroy signal is introduced.
 
-If removal is considered risky, keep the destroy notify initially and rely on observer-side
-idempotency, then remove after bake time.
+Recommendation:
+
+- Remove the destroy notify in `MergedEngine::destroy_regions` and rely on the `commit_merge`-time
+  destroy signal for merge sources.
+- If the physical destroy notify is kept for other reasons, observer-side handling must be
+  idempotent (duplicate destroy events are expected).
 
 ## Testing Plan
 
