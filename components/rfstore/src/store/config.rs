@@ -270,7 +270,7 @@ impl Config {
         cfg.region_bucket_size = old_cop.region_bucket_size;
 
         let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota() as usize;
-        cfg.aux_worker_count = num_cpus / 8;
+        cfg.aux_worker_count = old.aux_worker_count.unwrap_or(num_cpus / 8);
         cfg.apply_pool_size = old.apply_batch_system.pool_size;
         cfg.apply_follower_pool_size = old.apply_batch_system.low_priority_pool_size;
 
