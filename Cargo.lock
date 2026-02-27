@@ -1935,6 +1935,7 @@ dependencies = [
  "sst_importer",
  "sysinfo 0.26.9",
  "tempfile",
+ "test_util",
  "thiserror",
  "tidb_query_common",
  "tikv",
