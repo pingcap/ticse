@@ -45,6 +45,28 @@ fn make_redirect_response(worker_addr: String) -> Response<Body> {
         .unwrap()
 }
 
+struct InitTaskLockGuard<'a> {
+    task_id: String,
+    lock: Arc<Mutex<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
+    lock_map: &'a DashMap<String, Arc<Mutex<()>>>,
+}
+
+impl Drop for InitTaskLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+        }
+        if let Entry::Occupied(entry) = self.lock_map.entry(self.task_id.clone()) {
+            let current_lock = entry.get();
+            // `2` means only current request + hashmap entry are holding the lock.
+            if Arc::ptr_eq(current_lock, &self.lock) && Arc::strong_count(current_lock) == 2 {
+                entry.remove();
+            }
+        }
+    }
+}
+
 /// Remote load data worker API:
 ///
 /// 1. init task: POST
@@ -339,13 +361,19 @@ impl LoadDataManager {
         }
     }
 
-    async fn lock_task_init(&self, task_id: &str) -> OwnedMutexGuard<()> {
+    async fn lock_task_init(&self, task_id: &str) -> InitTaskLockGuard<'_> {
         let lock = self
             .task_init_locks
             .entry(task_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
-        lock.lock_owned().await
+        let guard = lock.clone().lock_owned().await;
+        InitTaskLockGuard {
+            task_id: task_id.to_string(),
+            lock,
+            guard: Some(guard),
+            lock_map: &self.task_init_locks,
+        }
     }
 
     fn recover_task_by_checkpoint_file(&self, path: PathBuf) {

@@ -94,8 +94,8 @@ Scale-up:
 Scale-down:
 - If the desired replicas is smaller than the current replica count, the scaler evaluates pods from the
   highest ordinal downward.
-- A pod is eligible for scale-down when it is not running, or it has zero running tasks and has been idle
-  for at least `shared-idle-pod-expire-sec`.
+- A pod is eligible for scale-down only when it is running and healthy, and it has zero running tasks,
+  zero idle tasks, and has stayed idle for at least `shared-idle-pod-expire-sec`.
 - Shared StatefulSet sets `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`, so PVCs for scaled-down replicas are cleaned up by Kubernetes.
 - The pool is never scaled below `shared-min-replicas`. This is enforced at startup and on every scale
   decision to guarantee at least one shared pod is available.
