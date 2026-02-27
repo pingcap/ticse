@@ -12,7 +12,6 @@ use std::{
 
 use anyhow::Result;
 use clara_fts::IndexReader as ClaraIndexReader;
-use kvenginepb::fts as ftspb;
 use quick_cache::{Equivalent, Weighter, sync::Cache};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
@@ -22,8 +21,8 @@ use tikv_util::{
 use crate::table::{
     file::FileMmapGuard,
     fts::{
-        DedicatedFileFooter, EPackedFileLp, HBlockAccessor, IntPk, PackedFileDataBlockAccessor,
-        PackedFileFooter,
+        DedicatedMeta, EPackedFileLp, HBlockAccessor, IntPk, PackedFileDataBlockAccessor,
+        PackedMeta,
     },
 };
 
@@ -141,20 +140,6 @@ impl CacheKey {
 
 #[derive(Clone)]
 pub struct FtsCache(Option<Arc<FtsCacheCore>>);
-
-#[derive(Debug)]
-pub struct DedicatedMeta {
-    /// Dedicated-file metadata that is validated once and reused by `file_id`.
-    pub footer: DedicatedFileFooter,
-    pub props: Arc<ftspb::DedFilePropBlock>,
-}
-
-#[derive(Debug)]
-pub struct PackedMeta {
-    /// Packed-file metadata that is validated once and reused by `file_id`.
-    pub footer: PackedFileFooter,
-    pub props: Arc<ftspb::PackedFilePropBlock>,
-}
 
 /// Configuration for [`FtsCache`].
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]

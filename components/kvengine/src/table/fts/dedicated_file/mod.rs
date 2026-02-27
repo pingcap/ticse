@@ -18,7 +18,7 @@ use crate::{
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
         file::{File, FileMmapGuard, TtlCache},
-        fts::{CacheKeyRef, DedicatedMeta, FtsCache, FtsCacheValue},
+        fts::{CacheKeyRef, FtsCache, FtsCacheValue},
     },
 };
 
@@ -245,6 +245,13 @@ struct DedicatedFileCore<Pk> {
     // Tantivy index cache - Caches initialized tantivy Index.
     // tantivy_index_cache: OnceCell<tantivy::Index>,
     _marker: std::marker::PhantomData<Pk>,
+}
+
+#[derive(Debug)]
+pub struct DedicatedMeta {
+    /// Dedicated-file metadata that is validated once and reused by `file_id`.
+    footer: DedicatedFileFooter,
+    props: Arc<ftspb::DedFilePropBlock>,
 }
 
 // Static helper methods on DedicatedFile<()>

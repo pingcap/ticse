@@ -18,7 +18,7 @@ use crate::{
     table::{
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
         file::{File, FileMmapGuard, TtlCache},
-        fts::{CacheKeyRef, FtsCache, FtsCacheValue, PackedMeta, dedicated_file::BytesDirRO},
+        fts::{CacheKeyRef, FtsCache, FtsCacheValue, dedicated_file::BytesDirRO},
     },
 };
 
@@ -207,6 +207,13 @@ struct PackedFileCore {
     props: Arc<ftspb::PackedFilePropBlock>,
     footer: PackedFileFooter,
     data_block_checked: RwLock<Vec<bool>>,
+}
+
+#[derive(Debug)]
+pub struct PackedMeta {
+    /// Packed-file metadata that is validated once and reused by `file_id`.
+    footer: PackedFileFooter,
+    props: Arc<ftspb::PackedFilePropBlock>,
 }
 
 impl PackedFile {
