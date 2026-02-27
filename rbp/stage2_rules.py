@@ -19,7 +19,7 @@ Return STRICT JSON:
 }}
 """
 
-RULE_PROMPT = """You are a senior distributed storage engineer.
+RULE_PROMPT = """You are a senior distributed storage engineer analyzing a bugfix commit.
 
 Commit:
 {commit_json}
@@ -30,8 +30,22 @@ Return STRICT JSON:
   "violated_invariant": "...",
   "general_rule": "...",
   "bug_category": "...",
+  "context_signals": ["token_or_pattern that must be present for the bug to be possible"],
+  "guard_signals": ["token_or_pattern the fix added to prevent the bug"],
+  "applicable_modules": ["directory/module paths where this bug pattern is relevant"],
+  "not_applicable_to": ["test code", "metrics", "CLI", "..."],
   "confidence": 0.0-1.0
 }}
+
+Rules for context_signals and guard_signals:
+- context_signals: literal tokens (function names, method calls, types) that indicate
+  the RISKY operation exists. Code without these tokens cannot have this bug.
+- guard_signals: literal tokens that the fix ADDED or ENFORCED. Code that already
+  contains these tokens is likely already protected.
+- Both must be greppable strings that appear literally in Rust source code.
+- Maximum 5 tokens each.
+- applicable_modules: directory paths relative to repo root (e.g. "components/kvengine/src").
+  Derive from the files changed in the commit diff.
 """
 
 
@@ -103,6 +117,10 @@ def main():
                 "violated_invariant": rule_result.get("violated_invariant", ""),
                 "general_rule": rule_result.get("general_rule", ""),
                 "bug_category": rule_result.get("bug_category", ""),
+                "context_signals": rule_result.get("context_signals", []),
+                "guard_signals": rule_result.get("guard_signals", []),
+                "applicable_modules": rule_result.get("applicable_modules", []),
+                "not_applicable_to": rule_result.get("not_applicable_to", []),
                 "confidence": rule_result.get("confidence", 0),
                 "seed_diff": commit.get("diff", ""),
             }
