@@ -554,7 +554,7 @@ pub fn need_full_backup(err: &Error) -> bool {
 
 // Returns the exclusive upper bound for an etcd prefix range scan, matching
 // Go's clientv3.GetPrefixRangeEnd:
-// https://github.com/etcd-io/etcd/blob/client/v3.5.12/client/v3/op.go#L572
+// https://github.com/etcd-io/etcd/blob/e7b3bb6ccac840770f108ef9a0f013fa51b83256/client/v3/op.go#L368
 //
 // Increments the last non-0xFF byte and truncates the suffix. If every byte is
 // 0xFF (no valid successor exists), returns `[0x00]`, which etcd interprets as
