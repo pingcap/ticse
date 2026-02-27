@@ -358,7 +358,7 @@ fn build_heap_profile_object_key_with_ext(
     let file_name = format!(
         "{}-{}.{}",
         component,
-        now.format("%Y%m%d%H%M%S%3f"),
+        now.format("%Y-%m-%d_%H-%M-%S"),
         file_ext
     );
     let clean_prefix = dfs_prefix.trim_end_matches('/');
