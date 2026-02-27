@@ -37,6 +37,14 @@ use crate::{
 
 const LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 
+fn make_redirect_response(worker_addr: String) -> Response<Body> {
+    Response::builder()
+        .header("Location", worker_addr)
+        .status(StatusCode::FOUND)
+        .body(Body::empty())
+        .unwrap()
+}
+
 /// Remote load data worker API:
 ///
 /// 1. init task: POST
@@ -167,68 +175,49 @@ pub(crate) async fn handle_load_data(
                 }
                 info!("{} init task with data size {}", task_id, data_size);
 
-                if manager.worker_scaler.is_some() {
-                    let worker_scaler = manager.worker_scaler.as_ref().unwrap();
+                if let Some(worker_scaler) = &manager.worker_scaler {
                     let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
                     if let Some(addr) = worker_addr {
                         info!("{} get worker addr from cache: {}", task_id, addr);
-                        let resp = Response::builder()
-                            .header("Location", addr)
-                            .status(StatusCode::FOUND)
-                            .body(Body::empty())
-                            .unwrap();
-                        return Ok(resp);
+                        return Ok(make_redirect_response(addr));
                     }
-                }
-
-                if let Some(worker_scaler) = &manager.worker_scaler {
+                    let current_running_tasks = manager.running_tasks.len();
+                    let shared_pool_enabled = manager.worker_scaler_conf.shared_pool_enabled;
+                    let data_size_gb = (data_size / 1024 / 1024 / 1024) as usize;
                     info!(
                         "current running tasks {}, shared pool enabled {}",
-                        manager.running_tasks.len(),
-                        manager.worker_scaler_conf.shared_pool_enabled
+                        current_running_tasks, shared_pool_enabled
                     );
-                    if manager.worker_scaler_conf.shared_pool_enabled {
-                        if data_size > manager.worker_scaler_conf.spawn_data_size.0 {
-                            let data_size_gb = data_size / 1024 / 1024 / 1024;
-                            let res = worker_scaler
-                                .create_worker(&task_id, data_size_gb as usize)
-                                .await;
-                            match res {
-                                Ok(()) => {
-                                    let worker_addr = worker_scaler
-                                        .get_worker_addr_by_task_id(&task_id)
-                                        .await
-                                        .unwrap();
-                                    info!("{} get worker addr: {}", task_id, worker_addr);
-                                    let resp = Response::builder()
-                                        .header("Location", worker_addr)
-                                        .status(StatusCode::FOUND)
-                                        .body(Body::empty())
-                                        .unwrap();
-                                    return Ok(resp);
-                                }
-                                Err(err) => {
-                                    return Ok(make_response(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        format!("{:?}", err),
-                                    ));
-                                }
-                            }
-                        }
-
-                        let data_size_gb = data_size / 1024 / 1024 / 1024;
-                        match worker_scaler
-                            .assign_worker_with_fallback(&task_id, data_size_gb as usize)
-                            .await
-                        {
+                    let spawn_dedicated_worker = data_size
+                        > manager.worker_scaler_conf.spawn_data_size.0
+                        || (!shared_pool_enabled
+                            && current_running_tasks
+                                > manager.worker_scaler_conf.spawn_running_tasks
+                            && data_size != 0);
+                    let assign_result = if spawn_dedicated_worker {
+                        Some(
+                            worker_scaler
+                                .assign_dedicated_worker(&task_id, data_size_gb)
+                                .await,
+                        )
+                    } else if shared_pool_enabled {
+                        Some(
+                            worker_scaler
+                                .assign_worker_with_fallback(&task_id, data_size_gb)
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(assign_result) = assign_result {
+                        match assign_result {
                             Ok(worker_addr) => {
-                                info!("{} assigned worker {}", task_id, worker_addr);
-                                let resp = Response::builder()
-                                    .header("Location", worker_addr)
-                                    .status(StatusCode::FOUND)
-                                    .body(Body::empty())
-                                    .unwrap();
-                                return Ok(resp);
+                                if spawn_dedicated_worker {
+                                    info!("{} assigned dedicated worker {}", task_id, worker_addr);
+                                } else {
+                                    info!("{} assigned worker {}", task_id, worker_addr);
+                                }
+                                return Ok(make_redirect_response(worker_addr));
                             }
                             Err(err) => {
                                 warn!("{} assign worker failed: {:?}", task_id, err);
@@ -236,39 +225,6 @@ pub(crate) async fn handle_load_data(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     format!("{:?}", err),
                                 ));
-                            }
-                        }
-                    } else {
-                        let spawn_load_data_worker = data_size
-                            > manager.worker_scaler_conf.spawn_data_size.0
-                            || (manager.running_tasks.len()
-                                > manager.worker_scaler_conf.spawn_running_tasks
-                                && data_size != 0);
-                        if spawn_load_data_worker {
-                            let data_size_gb = data_size / 1024 / 1024 / 1024;
-                            let res = worker_scaler
-                                .create_worker(&task_id, data_size_gb as usize)
-                                .await;
-                            match res {
-                                Ok(()) => {
-                                    let worker_addr = worker_scaler
-                                        .get_worker_addr_by_task_id(&task_id)
-                                        .await
-                                        .unwrap();
-                                    info!("{} get worker addr: {}", task_id, worker_addr);
-                                    let resp = Response::builder()
-                                        .header("Location", worker_addr)
-                                        .status(StatusCode::FOUND)
-                                        .body(Body::empty())
-                                        .unwrap();
-                                    return Ok(resp);
-                                }
-                                Err(err) => {
-                                    return Ok(make_response(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        format!("{:?}", err),
-                                    ));
-                                }
                             }
                         }
                     }

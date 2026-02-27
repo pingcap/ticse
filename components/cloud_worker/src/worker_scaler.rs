@@ -1609,25 +1609,15 @@ impl WorkerScaler {
             {
                 return Some(addr);
             }
-            if let Err(err) = self.refresh_shared_pods().await {
-                warn!("refresh shared pool pods failed: {}", err);
-                return None;
-            }
-            let pod_name = self
-                .shared_task_map
-                .get(task_id)
-                .map(|x| x.value().clone())?;
-            if let Some(addr) = self
-                .get_shared_worker_addr_by_pod_name_if_ready(pod_name.as_str())
-                .await
-            {
-                return Some(addr);
-            }
             if start.saturating_elapsed() > timeout {
                 warn!("{} wait for shared load data worker timeout", task_id);
                 return None;
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
+            if let Err(err) = self.refresh_shared_pods().await {
+                warn!("refresh shared pool pods failed: {}", err);
+                return None;
+            }
         }
     }
 
@@ -1674,7 +1664,11 @@ impl WorkerScaler {
         Ok(())
     }
 
-    async fn assign_dedicated_worker(&self, task_id: &str, data_size_gb: usize) -> Result<String> {
+    pub(crate) async fn assign_dedicated_worker(
+        &self,
+        task_id: &str,
+        data_size_gb: usize,
+    ) -> Result<String> {
         self.create_worker(task_id, data_size_gb).await?;
         self.get_dedicated_worker_addr_by_task_id(task_id)
             .await
