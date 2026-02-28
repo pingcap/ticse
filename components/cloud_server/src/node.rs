@@ -8,6 +8,7 @@ use std::{
 
 use api_version::KvFormat;
 use concurrency_manager::ConcurrencyManager;
+use health_controller::HealthController;
 use kvproto::{metapb, raft_serverpb::RegionLocalState, replication_modepb::ReplicationStatus};
 use pd_client::{Error as PdError, FeatureGate, INVALID_ID, PdClient};
 use protobuf::Message;
@@ -176,6 +177,7 @@ impl Node {
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
+        health_controller: HealthController,
     ) -> Result<()> {
         let store_id = self.id();
         if let Some(first_region) = self.check_or_prepare_bootstrap_cluster(&engines, store_id)? {
@@ -208,6 +210,7 @@ impl Node {
             importer,
             concurrency_manager,
             resource_controller,
+            health_controller,
         )?;
 
         Ok(())
@@ -375,6 +378,7 @@ impl Node {
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
+        health_controller: HealthController,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
@@ -395,9 +399,11 @@ impl Node {
             trans_idle,
             pd_client,
             pd_worker,
+            self.bg_worker.clone(),
             store_meta,
             coprocessor_host,
             importer,
+            health_controller,
             concurrency_manager,
             resource_controller,
         )?;

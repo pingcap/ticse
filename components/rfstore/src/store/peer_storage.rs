@@ -551,6 +551,7 @@ impl PeerStorage {
             shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
+        validate_states(peer_id, &region, &raft_state, &apply_state)?;
         Ok(PeerStorage {
             engines,
             peer_id,
@@ -1367,4 +1368,22 @@ pub fn load_region_state(
         .merge_from_bytes(&region_state_val)
         .unwrap();
     Some(region_local_state)
+}
+
+fn validate_states(
+    peer_id: u64,
+    region: &metapb::Region,
+    raft_state: &RaftState,
+    apply_state: &RaftApplyState,
+) -> Result<()> {
+    let commit_index = raft_state.get_commit();
+    let applied_index = apply_state.get_applied_index();
+    if applied_index > commit_index {
+        info!("applied index is larger than recorded commit index";
+            "region_id" => region.get_id(),
+            "peer_id" => peer_id,
+            "apply" => applied_index,
+            "commit" => commit_index);
+    }
+    Ok(())
 }
