@@ -76,10 +76,12 @@ pub(crate) const TIKV_WORKERS_COUNT: usize = 5;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
+const PD_TSO_BIN_ENV_KEY: &str = "PD_TSO_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const PD_TSO_SVC_COUNT: usize = 2;
+const PD_TSO_RS_RATIO_ENV_KEY: &str = "PD_TSO_RS_RATIO";
 
 const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
 const TIDB_NEXT_GEN_BIN_ENV_KEY: &str = "TIDB_NEXT_GEN_BIN";
@@ -235,6 +237,10 @@ pub(crate) fn prepare_tidb_cluster(
     switches: &Switches,
 ) -> TidbCluster {
     let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
+    let pd_tso_bin = switches.use_pd_tso_rs.then(|| {
+        std::env::var(PD_TSO_BIN_ENV_KEY)
+            .expect("env PD_TSO_BIN is not set while PD_TSO_RS_RATIO is enabled")
+    });
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(PD_PORT_DEFAULT);
@@ -271,11 +277,13 @@ pub(crate) fn prepare_tidb_cluster(
     } else {
         PdServerMode::MicroServices {
             tso_count: PD_TSO_SVC_COUNT as u16,
+            use_pd_tso_rs: switches.use_pd_tso_rs,
         }
     };
     let tc = TidbCluster::new(
         pd_mode,
         PathBuf::from(pd_bin),
+        pd_tso_bin.map(PathBuf::from),
         pd_port_base,
         pd_scheduler_config,
         PathBuf::from(tidb_bin),
@@ -908,7 +916,7 @@ pub(crate) fn spawn_restart_tso_svc(
     let task = async move {
         let tso_svc_count = match tc.pd.mode() {
             PdServerMode::Normal => return,
-            PdServerMode::MicroServices { tso_count } => *tso_count,
+            PdServerMode::MicroServices { tso_count, .. } => *tso_count,
         };
         let start_time = Instant::now_coarse();
         while running.get() {
@@ -1094,6 +1102,7 @@ pub(crate) struct Switches {
     pub unique_ddl_switch_on: bool,
     pub global_use_txn_file: bool,
     pub restart_tso_svc: bool,
+    pub use_pd_tso_rs: bool,
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
     pub vector_common_handle: bool,
@@ -1132,6 +1141,8 @@ impl Switches {
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
+        let use_pd_tso_rs =
+            rng.gen_bool(env_param(PD_TSO_RS_RATIO_ENV_KEY, 0.5f64).clamp(0.0, 1.0));
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
@@ -1161,6 +1172,7 @@ impl Switches {
             unique_ddl_switch_on,
             global_use_txn_file,
             restart_tso_svc,
+            use_pd_tso_rs,
             async_commit_switch_on,
             ia_table_ratio,
             vector_common_handle: rng.gen_bool(0.8),

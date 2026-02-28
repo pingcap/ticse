@@ -119,6 +119,10 @@ while [[ $# -gt 0 ]]; do
 	--no-restart-tso-svc)
 		RUN_ARGS+=("--no-restart-tso-svc")
 		;;
+	--pd-tso-rs-ratio)
+		RUN_ARGS+=("--pd-tso-rs-ratio" "$$2")
+		shift
+		;;
 	--ia-table-ratio)
 		RUN_ARGS+=("--ia-table-ratio" "$2")
 		shift
