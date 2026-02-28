@@ -881,6 +881,9 @@ impl ReplicationWorker {
             .resolver
             .as_ref()
             .and_then(|resolver| resolver.resolved_ts());
+        if let (Some(safe_target_ts), Some(resolved_ts)) = (safe_target_ts, resolved_ts) {
+            debug_assert!(resolved_ts <= safe_target_ts);
+        }
         let seen_up_to_ts = safe_target_ts.or(resolved_ts);
         let can_initialize = seen_up_to_ts
             .is_some_and(|seen_up_to_ts| request.checkpoint_ts <= seen_up_to_ts.into_inner());
