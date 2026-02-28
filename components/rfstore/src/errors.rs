@@ -23,6 +23,10 @@ pub const MERGE_REGION_WITH_INCONSISTENT_STORAGE_CLASS: &str =
 // (`kvproto::Error` doesn't have suitable error type, so use fixed string)
 pub const INGEST_OVERLAP_ERROR_TAG: &str = "Ingest::Overlap";
 
+// Used in `kvproto::Error::message` to indicate that the compaction output is
+// overlapped with existed data. Clients will check error type by this string.
+pub const COMPACTION_OVERLAP_ERROR_TAG: &str = "Compaction::Overlap";
+
 /// Describes why a message is discarded.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum DiscardReason {
@@ -148,6 +152,13 @@ pub enum Error {
         ingest_file_id: u64,
     },
 
+    #[error("Compaction output file ({}) to region {} is overlapped with existed data ({})", .output_file_id, .region_id, .existed_file_id)]
+    CompactionOverlap {
+        region_id: u64,
+        existed_file_id: u64,
+        output_file_id: u64,
+    },
+
     #[error("Key errors {0:?}")]
     KeyErrors(Vec<kvproto::kvrpcpb::KeyError>),
 }
@@ -263,6 +274,16 @@ impl From<Error> for errorpb::Error {
                     INGEST_OVERLAP_ERROR_TAG, region_id, existed_file_id, ingest_file_id,
                 ));
             }
+            Error::CompactionOverlap {
+                region_id,
+                existed_file_id,
+                output_file_id,
+            } => {
+                errorpb.set_message(format!(
+                    "{}: region has overlap data, region {}, existed file {}, compaction output file {}",
+                    COMPACTION_OVERLAP_ERROR_TAG, region_id, existed_file_id, output_file_id,
+                ));
+            }
             Error::DeadlineExceeded => {
                 set_deadline_exceeded_busy_error(&mut errorpb);
             }
@@ -307,6 +328,7 @@ impl ErrorCodeExt for Error {
             Error::SstImporter(e) => e.error_code(),
             Error::TxnTypes(e) => e.error_code(),
             Error::IngestOverlap { .. } => error_code::raftstore::UNKNOWN,
+            Error::CompactionOverlap { .. } => error_code::raftstore::UNKNOWN,
             Error::KeyErrors(_) => error_code::raftstore::UNKNOWN,
         }
     }

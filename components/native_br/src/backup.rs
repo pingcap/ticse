@@ -552,6 +552,24 @@ pub fn need_full_backup(err: &Error) -> bool {
     matches!(err, Error::TopoChanged(_) | Error::MetaNotFound(_))
 }
 
+// Returns the exclusive upper bound for an etcd prefix range scan, matching
+// Go's clientv3.GetPrefixRangeEnd:
+// https://github.com/etcd-io/etcd/blob/e7b3bb6ccac840770f108ef9a0f013fa51b83256/client/v3/op.go#L368
+//
+// Increments the last non-0xFF byte and truncates the suffix. If every byte is
+// 0xFF (no valid successor exists), returns `[0x00]`, which etcd interprets as
+// "no upper bound" — consistent with the Go implementation.
+fn get_prefix_range_end(prefix: &[u8]) -> Vec<u8> {
+    for (i, &b) in prefix.iter().enumerate().rev() {
+        if b < 0xFF {
+            let mut end = prefix[..=i].to_vec();
+            end[i] += 1;
+            return end;
+        }
+    }
+    vec![0x00]
+}
+
 async fn connect_etcd(config: &BackupConfig) -> Result<etcd_client::Client> {
     let option = generate_etcd_connect_opt(&config.security).unwrap();
     etcd_client::Client::connect(&config.pd.endpoints, Some(option))
@@ -592,10 +610,6 @@ async fn backup_pd_keyspace_meta(
     let old_revision = cluster_backup_meta.meta_revision;
     // Keyspace meta will not be deleted even keyspace is deleted
     // So incremental backup can be used.
-    let get_option = etcd_client::GetOptions::new()
-        .with_from_key()
-        .with_min_mod_revision(old_revision)
-        .with_limit(MAX_BATCH_GET_CNT);
     let mut min_revision = i64::MAX;
     let mut new_meta_cnt = 0;
     // Only backup raw key-value pairs in etcd.
@@ -608,6 +622,10 @@ async fn backup_pd_keyspace_meta(
         } else {
             path.as_bytes().to_owned()
         };
+        let get_option = etcd_client::GetOptions::new()
+            .with_range(get_prefix_range_end(&prefix))
+            .with_min_mod_revision(old_revision)
+            .with_limit(MAX_BATCH_GET_CNT);
         let mut seek_key = prefix.clone();
         loop {
             let resp = etcd_client.get(seek_key, Some(get_option.clone())).await?;
@@ -770,6 +788,23 @@ mod tests {
     use test_pd_client::TestPdClient;
 
     use super::*;
+
+    #[test]
+    fn test_get_prefix_range_end() {
+        // Normal case: last byte incremented.
+        assert_eq!(get_prefix_range_end(b"foo"), b"fop");
+        // Trailing slash (typical etcd directory prefix).
+        assert_eq!(
+            get_prefix_range_end(b"/pd/123/keyspaces/"),
+            b"/pd/123/keyspaces0"
+        );
+        // Last byte is 0xFF: carry propagates to the previous byte.
+        assert_eq!(get_prefix_range_end(b"foo\xFF"), b"fop");
+        // Single 0xFF byte: no valid successor, returns [0x00] like Go.
+        assert_eq!(get_prefix_range_end(b"\xFF"), b"\x00");
+        // All 0xFF bytes: returns [0x00] like Go.
+        assert_eq!(get_prefix_range_end(b"\xFF\xFF\xFF"), b"\x00");
+    }
 
     #[test]
     fn test_merge_store_backup_meta() {

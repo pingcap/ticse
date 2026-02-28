@@ -279,7 +279,7 @@ async fn build_fts_dirs_for_table(
             schema.clone(),
             None, // no filter operation
             encryption_key.clone(),
-        );
+        )?;
         readers.push(Box::new(reader));
     }
 

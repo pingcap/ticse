@@ -1801,9 +1801,10 @@ impl Default for CoprReadPoolConfig {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug, OnlineConfig)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub struct ReadPoolConfig {
     #[online_config(submodule)]
     pub unified: UnifiedReadPoolConfig,
@@ -2119,7 +2120,7 @@ pub struct CdcConfig {
     #[online_config(skip)]
     pub enable: bool,
     pub min_ts_interval: ReadableDuration,
-    // TOOD: `hibernate_regions_compatible` is not verified currently, so
+    // TODO: `hibernate_regions_compatible` is not verified currently, so
     // we do not support change its value.
     #[online_config(skip)]
     pub hibernate_regions_compatible: bool,
@@ -2230,7 +2231,7 @@ impl CdcConfig {
             self.incremental_scan_ts_filter_ratio = default_cfg.incremental_scan_ts_filter_ratio;
         }
 
-        // TOOD: remove this force disable once we carefully test the CheckLeader API.
+        // TODO: remove this force disable once we carefully test the CheckLeader API.
         if self.hibernate_regions_compatible {
             warn!("feature 'hibernate_regions_compatible' is not available.");
             self.hibernate_regions_compatible = false;
@@ -2617,6 +2618,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub coprocessor: CopConfig,
 
+    // Deprecated for nextgen.
     #[online_config(submodule)]
     pub rocksdb: DbConfig,
 
@@ -2638,7 +2640,8 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub backup: BackupConfig,
 
-    #[online_config(submodule)]
+    // Deprecated for next-gen
+    #[online_config(skip)]
     // The term "log backup" and "backup stream" are identity.
     // The "log backup" should be the only product name exposed to the user.
     #[serde(rename = "log-backup")]
@@ -2647,15 +2650,20 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub pessimistic_txn: PessimisticTxnConfig,
 
+    // Deprecated for next-gen.
+    // NOTE: `enable_safe_point_v2` and `disable_safe_point_fallback_v1`
+    //       has already been deprecated in kvengine.
     #[online_config(submodule)]
     pub gc: GcConfig,
 
+    // TODO: load-based split is not supported in next-gen yet.
     #[online_config(submodule)]
     pub split: SplitConfig,
 
     #[online_config(submodule)]
     pub cdc: CdcConfig,
 
+    // TODO: resolved_ts is not supported in next-gen.
     #[online_config(submodule)]
     pub resolved_ts: ResolvedTsConfig,
 
@@ -4527,6 +4535,14 @@ mod tests {
         assert_eq!(cfg_controller.get_current(), cfg);
     }
 
+    struct DummyCfgMgr;
+
+    impl ConfigManager for DummyCfgMgr {
+        fn dispatch(&mut self, _change: ConfigChange) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_change_server_config() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
@@ -4538,6 +4554,7 @@ mod tests {
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                Box::new(DummyCfgMgr),
             )),
         );
 
