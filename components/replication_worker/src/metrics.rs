@@ -22,6 +22,15 @@ make_static_metric! {
             refresh_store_err,
         }
     }
+    pub struct RepShardLoadResultCounter: IntCounter {
+        "result" => {
+            ok,
+            error,
+            timeout,
+            canceled,
+            destroyed,
+        }
+    }
 }
 
 lazy_static! {
@@ -190,7 +199,8 @@ lazy_static! {
         exponential_buckets(0.01, 2.0, 20).unwrap() // 0.01s ~ 2.9h
     )
     .unwrap();
-    pub static ref REP_SHARD_LOAD_TOTAL: IntCounterVec = register_int_counter_vec!(
+    pub static ref REP_SHARD_LOAD_TOTAL: RepShardLoadResultCounter = register_static_int_counter_vec!(
+        RepShardLoadResultCounter,
         "tikv_cdc_rep_shard_load_total",
         "Total number of per-region shard load results",
         &["result"]

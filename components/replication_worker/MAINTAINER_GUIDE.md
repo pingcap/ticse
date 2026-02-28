@@ -58,6 +58,9 @@
       (`PinnedRegionObserver`) which schedules loads only for pinned regions.
     - `kv_get` / `kv_scan` schedule a best-effort pinned load when a meta read
       observes a missing shard.
+      - For `kv_scan`, the request range is first clamped to the target
+        region bounds from rfengine before applying the pinned policy. This
+        avoids broad/empty scan ranges misclassifying non-meta regions.
     - Failed pinned loads are not retried automatically; the next eligible
       trigger (a future `kv_get` / `kv_scan` or a region change) will schedule a
       new best-effort load attempt.
@@ -207,6 +210,8 @@
     TiCDC register retry churn during temporary meta lag windows.
   - Load concurrency, timeouts, and pending request counts are bounded by
     config to keep the system stable under client retries and DFS issues.
+  - `tikv_cdc_rep_shard_load_total{result=*}` distinguishes `ok`, `timeout`,
+    `error`, `canceled`, and `destroyed` outcomes for better operability.
 - Internally, lazy-only runtime state (pinned policy, enabled keyspaces, shard
   load semaphore, pending registers, and in-flight loads) is stored in a
   worker mode enum (`Eager` vs `Lazy`) so eager mode does not maintain lazy
@@ -486,6 +491,8 @@
   reply keys.
 - For `kv_scan`, an empty `end_key` means "scan to this region's end" (not
   "scan across regions").
+- `kv_scan` / `kv_scan_lock` clamp request ranges to shard bounds before
+  iterating storage so out-of-bound request keys cannot scan across shards.
 - **Consistency caveat:** these read RPCs query the local materialized state at
   the requested `version`. Callers must not assume the results are consistent
   with the CDC event stream unless they ensure the read ts is not ahead of the

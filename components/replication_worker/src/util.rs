@@ -404,6 +404,53 @@ pub(crate) fn ranges_intersect(a_start: &[u8], a_end: &[u8], b_start: &[u8], b_e
     a_start_lt_b_end && b_start_lt_a_end
 }
 
+/// Clamps request range `[req_start, req_end)` to bounds `[bound_start,
+/// bound_end)`.
+///
+/// Empty `req_end` and `bound_end` are normalized to `GLOBAL_SHARD_END_KEY`
+/// before clamping. This keeps range arithmetic explicit and aligned with
+/// kvengine's canonical global upper bound.
+pub(crate) fn clamp_range_to_bounds<'a>(
+    req_start: &'a [u8],
+    req_end: &'a [u8],
+    bound_start: &'a [u8],
+    bound_end: &'a [u8],
+) -> (&'a [u8], &'a [u8]) {
+    let req_end = if req_end.is_empty() {
+        GLOBAL_SHARD_END_KEY
+    } else {
+        req_end
+    };
+    let bound_end = if bound_end.is_empty() {
+        GLOBAL_SHARD_END_KEY
+    } else {
+        bound_end
+    };
+
+    if bound_end <= bound_start {
+        return (bound_start, bound_start);
+    }
+
+    let mut start = req_start;
+    if start < bound_start {
+        start = bound_start;
+    } else if start > bound_end {
+        start = bound_end;
+    }
+
+    let mut end = req_end;
+    if end < bound_start {
+        end = bound_start;
+    } else if end > bound_end {
+        end = bound_end;
+    }
+
+    if end < start {
+        end = start;
+    }
+    (start, end)
+}
+
 pub(crate) async fn new_keyspace_pd_client(
     pd_url: String,
     sec_conf: &SecurityConfig,
@@ -1008,5 +1055,24 @@ mod tests {
         assert!(ranges_intersect(b"b", b"", b"b", b"c"));
         assert!(ranges_intersect(b"b", b"", b"c", b"d"));
         assert!(!ranges_intersect(b"b", b"c", b"c", b""));
+    }
+
+    #[test]
+    fn test_clamp_range_to_bounds() {
+        let cases: Vec<(&[u8], &[u8], &[u8], &[u8], &[u8], &[u8])> = vec![
+            (b"", b"", b"m", b"n", b"m", b"n"),
+            (b"a", b"z", b"m", b"n", b"m", b"n"),
+            (b"a", b"c", b"m", b"n", b"m", b"m"),
+            (b"z", b"zz", b"m", b"n", b"n", b"n"),
+            (b"b", b"", b"a", b"", b"b", GLOBAL_SHARD_END_KEY),
+        ];
+
+        for (idx, (req_start, req_end, bound_start, bound_end, expected_start, expected_end)) in
+            cases.into_iter().enumerate()
+        {
+            let (start, end) = clamp_range_to_bounds(req_start, req_end, bound_start, bound_end);
+            assert_eq!(start, expected_start, "case {}", idx);
+            assert_eq!(end, expected_end, "case {}", idx);
+        }
     }
 }

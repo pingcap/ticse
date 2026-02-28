@@ -44,12 +44,13 @@ use kvproto::{
     raft_cmdpb::AdminRequest,
     tikvpb_grpc::Tikv,
 };
-use merged_engine::{KeyspaceShardMetas, LoadShardsMode, MergedEngineConfig};
+use merged_engine::{KeyspaceShardMetas, LoadShardsMode, MergedEngineConfig, PinnedShardPolicy};
 #[cfg(feature = "testexport")]
 pub use metrics::REP_SHARD_LOAD_TOTAL;
 use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
+use rfengine::RfEngine;
 pub use scheduler::*;
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
@@ -59,7 +60,8 @@ use tikv_client::{
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota, warn,
+    box_err, box_try, codec::bytes::decode_bytes, config::ReadableDuration, debug, error, info,
+    memory::MemoryQuota, warn,
 };
 use txn_types::{Lock, LockType, TimeStamp};
 pub use wal::WalConfig;
@@ -353,6 +355,7 @@ pub enum Deregister {
 #[derive(Clone)]
 struct ReplicationService {
     kv: kvengine::Engine,
+    raft: RfEngine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
     load_shards_mode: LoadShardsMode,
     memory_quota: Arc<MemoryQuota>,
@@ -369,9 +372,15 @@ enum PinnedShardCheck<'a> {
     },
 }
 
+struct BoundedScanRange {
+    outer_start_key: Bytes,
+    outer_end_key: Bytes,
+}
+
 impl ReplicationService {
     pub fn new(
         kv: kvengine::Engine,
+        raft: RfEngine,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
         load_shards_mode: LoadShardsMode,
         runtime: tokio::runtime::Handle,
@@ -403,6 +412,7 @@ impl ReplicationService {
         );
         Ok(Self {
             kv,
+            raft,
             scheduler,
             load_shards_mode,
             memory_quota: Arc::new(MemoryQuota::new(1024 * 1024 * 1024)),
@@ -422,6 +432,74 @@ impl ReplicationService {
         }
     }
 
+    fn decode_inner_encoded_key(encoded_key: &[u8]) -> Option<Vec<u8>> {
+        if encoded_key.is_empty() {
+            return Some(vec![]);
+        }
+        let mut encoded = encoded_key;
+        decode_bytes(&mut encoded, false).ok()
+    }
+
+    fn get_region_inner_bounds(&self, region_id: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let region_state = rfstore::store::load_last_peer_state(&self.raft, region_id)?;
+        if merged_engine::peer_is_skippable(&region_state) {
+            return None;
+        }
+        let region = region_state.get_region();
+        let (_, encoded_start_key, encoded_end_key) =
+            crate::util::trim_keyspace_prefix_for_encoded_range(
+                region.get_start_key(),
+                region.get_end_key(),
+            )
+            .ok()?;
+        let inner_start_key = Self::decode_inner_encoded_key(&encoded_start_key)?;
+        let inner_end_key = Self::decode_inner_encoded_key(&encoded_end_key)?;
+        Some((inner_start_key, inner_end_key))
+    }
+
+    fn should_pin_inner_range_for_region(
+        &self,
+        pinned_policy: &dyn PinnedShardPolicy,
+        region_id: u64,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> bool {
+        let Some((region_inner_start, region_inner_end)) = self.get_region_inner_bounds(region_id)
+        else {
+            return false;
+        };
+        let (bounded_start_key, bounded_end_key) = crate::util::clamp_range_to_bounds(
+            start_key,
+            end_key,
+            &region_inner_start,
+            &region_inner_end,
+        );
+        pinned_policy.should_pin_inner_range(bounded_start_key, bounded_end_key)
+    }
+
+    fn build_bounded_scan_range(
+        shard: &Shard,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> BoundedScanRange {
+        let shard_inner_start = shard.inner_start().to_vec();
+        let shard_inner_end = shard.inner_end().to_vec();
+        let (bounded_start_key, bounded_end_key) = crate::util::clamp_range_to_bounds(
+            start_key,
+            end_key,
+            &shard_inner_start,
+            &shard_inner_end,
+        );
+        let outer_start_key = Self::prepend_keyspace_prefix(shard, bounded_start_key)
+            .unwrap_or_else(|| shard.outer_start.clone());
+        let outer_end_key = Self::prepend_keyspace_prefix(shard, bounded_end_key)
+            .unwrap_or_else(|| shard.outer_end.clone());
+        BoundedScanRange {
+            outer_start_key,
+            outer_end_key,
+        }
+    }
+
     fn handle_lazy_load_shard_not_found(
         &self,
         region_id: u64,
@@ -435,7 +513,12 @@ impl ReplicationService {
             (
                 LoadShardsMode::Lazy { pinned_policy },
                 PinnedShardCheck::InnerRange { start_key, end_key },
-            ) => pinned_policy.should_pin_inner_range(start_key, end_key),
+            ) => self.should_pin_inner_range_for_region(
+                pinned_policy.as_ref(),
+                region_id,
+                start_key,
+                end_key,
+            ),
             (LoadShardsMode::EagerAll, _) => false,
         };
         if !should_ensure_pinned_shard {
@@ -535,10 +618,8 @@ impl ReplicationService {
         };
         let tag = shard.tag();
         let keyspace_id = shard.keyspace_id;
-        let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
-            .unwrap_or_else(|| shard.outer_start.clone());
-        let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
-            .unwrap_or_else(|| shard.outer_end.clone());
+        let scan_range =
+            Self::build_bounded_scan_range(&shard, req.get_start_key(), req.get_end_key());
         let max_version = req.max_version.into();
         let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
@@ -552,8 +633,8 @@ impl ReplicationService {
                     Self::scan_locks(
                         snap_access,
                         keyspace_prefix_len,
-                        outer_start_key,
-                        outer_end_key,
+                        scan_range.outer_start_key,
+                        scan_range.outer_end_key,
                         max_version,
                         limit,
                     )
@@ -803,10 +884,8 @@ impl Tikv for ReplicationService {
                 return;
             }
         };
-        let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
-            .unwrap_or_else(|| shard.outer_start.clone());
-        let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
-            .unwrap_or_else(|| shard.outer_end.clone());
+        let scan_range =
+            Self::build_bounded_scan_range(&shard, req.get_start_key(), req.get_end_key());
         let read_ts = Some(req.get_version());
         let snap_access = shard.new_snap_access();
         let task = async move {
@@ -815,7 +894,8 @@ impl Tikv for ReplicationService {
             let mut iter = snap_access
                 .new_iterator_async(WRITE_CF, false, false, read_ts, false)
                 .await;
-            iter.set_range_async(outer_start_key, outer_end_key).await;
+            iter.set_range_async(scan_range.outer_start_key, scan_range.outer_end_key)
+                .await;
             let mut kv_pairs = vec![];
             let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id).len();
             while iter.valid() {

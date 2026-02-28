@@ -20,6 +20,27 @@ use crate::{CdcMsg, PinnedLoadTrigger};
 const TIDB_META_INNER_START_KEY: [u8; 1] = [TIDB_META_KEY_PREFIX];
 const TIDB_META_INNER_END_KEY: [u8; 1] = [TIDB_META_KEY_PREFIX + 1];
 
+#[derive(Clone, Copy, Debug)]
+enum ShardLoadResult {
+    Ok,
+    Error,
+    Timeout,
+    Canceled,
+    Destroyed,
+}
+
+impl ShardLoadResult {
+    fn report_metric(self) {
+        match self {
+            ShardLoadResult::Ok => REP_SHARD_LOAD_TOTAL.ok.inc(),
+            ShardLoadResult::Error => REP_SHARD_LOAD_TOTAL.error.inc(),
+            ShardLoadResult::Timeout => REP_SHARD_LOAD_TOTAL.timeout.inc(),
+            ShardLoadResult::Canceled => REP_SHARD_LOAD_TOTAL.canceled.inc(),
+            ShardLoadResult::Destroyed => REP_SHARD_LOAD_TOTAL.destroyed.inc(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::worker) struct TidbMetaPinnedShardPolicy {}
 
@@ -323,10 +344,10 @@ enum RegionShardLoadFailure {
 }
 
 impl RegionShardLoadFailure {
-    fn label(&self) -> &'static str {
+    fn as_result(&self) -> ShardLoadResult {
         match self {
-            RegionShardLoadFailure::Timeout(_) => "timeout",
-            RegionShardLoadFailure::Error(_) => "error",
+            RegionShardLoadFailure::Timeout(_) => ShardLoadResult::Timeout,
+            RegionShardLoadFailure::Error(_) => ShardLoadResult::Error,
         }
     }
 
@@ -653,12 +674,12 @@ impl ReplicationWorker {
         pending
     }
 
-    fn record_shard_load_attempt_result(state: &InFlightShardLoadState, result: &'static str) {
+    fn record_shard_load_attempt_result(state: &InFlightShardLoadState, result: ShardLoadResult) {
         REP_SHARD_LOAD_DURATION.observe(state.started_at.saturating_elapsed().as_secs_f64());
-        REP_SHARD_LOAD_TOTAL.with_label_values(&[result]).inc();
+        result.report_metric();
     }
 
-    fn finish_in_flight_shard_load(&mut self, region_id: u64, result: &'static str) {
+    fn finish_in_flight_shard_load(&mut self, region_id: u64, result: ShardLoadResult) {
         let Some(state) = self
             .lazy_state_mut()
             .and_then(|lazy_state| lazy_state.in_flight_shard_loads.remove(&region_id))
@@ -688,7 +709,7 @@ impl ReplicationWorker {
         for p in pending {
             self.send_server_is_busy(p.conn_id, &p.request, reason.clone());
         }
-        self.finish_in_flight_shard_load(region_id, failure.label());
+        self.finish_in_flight_shard_load(region_id, failure.as_result());
     }
 
     pub(super) fn handle_region_destroyed_in_lazy_state(&mut self, region_id: u64) {
@@ -700,7 +721,7 @@ impl ReplicationWorker {
         for p in pending {
             self.send_region_not_found(p.conn_id, &p.request);
         }
-        self.finish_in_flight_shard_load(region_id, "error");
+        self.finish_in_flight_shard_load(region_id, ShardLoadResult::Destroyed);
     }
 
     pub(super) fn handle_load_region_shard(
@@ -718,13 +739,15 @@ impl ReplicationWorker {
             else {
                 return Ok(());
             };
-            if state.attempt_token != attempt_token {
+            let stale_attempt = state.attempt_token != attempt_token;
+            if stale_attempt {
                 // Stale async task result after cancellation or a new scheduling
                 // cycle (e.g. deregister/re-register).
                 //
                 // Only accept stale successes. Stale failures must not fail the
                 // newest pending requests.
                 if prepare_res.is_err() {
+                    ShardLoadResult::Canceled.report_metric();
                     return Ok(());
                 }
             }
@@ -740,16 +763,14 @@ impl ReplicationWorker {
                 for p in pending {
                     self.send_region_not_found(p.conn_id, &p.request);
                 }
-                self.finish_in_flight_shard_load(region_id, "error");
+                self.finish_in_flight_shard_load(region_id, ShardLoadResult::Destroyed);
                 return Ok(());
             };
 
             // Keep the shard-load pipeline alive when there are no pending CDC
             // registers only if the region is still pinned under the current policy.
             if !has_pending_registers && !region_info.should_pin {
-                if let Some(state) = self.lazy_state_mut() {
-                    state.in_flight_shard_loads.remove(&region_id);
-                }
+                self.finish_in_flight_shard_load(region_id, ShardLoadResult::Canceled);
                 return Ok(());
             }
 
@@ -783,7 +804,7 @@ impl ReplicationWorker {
                         }
                     };
                     let pending = self.take_pending_registers(region_id);
-                    self.finish_in_flight_shard_load(region_id, "ok");
+                    self.finish_in_flight_shard_load(region_id, ShardLoadResult::Ok);
                     for PendingRegister { conn_id, request } in pending {
                         if !self.conns.contains_key(&conn_id) {
                             continue;
@@ -803,6 +824,11 @@ impl ReplicationWorker {
                     Ok(())
                 }
                 Err(err) => {
+                    if stale_attempt {
+                        // A stale load-stage failure must not fail the latest pending requests.
+                        ShardLoadResult::Canceled.report_metric();
+                        return Ok(());
+                    }
                     let failure =
                         RegionShardLoadFailure::Error(format!("load shard failed: {}", err));
                     self.handle_region_shard_load_failure(region_id, failure);

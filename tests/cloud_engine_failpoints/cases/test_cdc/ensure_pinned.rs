@@ -243,7 +243,14 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     scan_lock_req.set_max_version(0);
     scan_lock_req.set_limit(1);
 
-    let shard_load_total = |result| REP_SHARD_LOAD_TOTAL.with_label_values(&[result]).get();
+    let shard_load_total = |result| match result {
+        "ok" => REP_SHARD_LOAD_TOTAL.ok.get(),
+        "error" => REP_SHARD_LOAD_TOTAL.error.get(),
+        "timeout" => REP_SHARD_LOAD_TOTAL.timeout.get(),
+        "canceled" => REP_SHARD_LOAD_TOTAL.canceled.get(),
+        "destroyed" => REP_SHARD_LOAD_TOTAL.destroyed.get(),
+        _ => unreachable!("unexpected shard load result label: {}", result),
+    };
     let baseline_error_loads = shard_load_total("error");
     let baseline_ok_loads = shard_load_total("ok");
 
@@ -374,6 +381,21 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     table_ctx
         .mut_region_epoch()
         .set_conf_ver(table_region.get_region_epoch().get_conf_ver());
+
+    let mut table_scan_req = ScanRequest::default();
+    table_scan_req.set_context(table_ctx.clone());
+    // Empty start/end means full-region scan in TiKV API.
+    table_scan_req.set_start_key(vec![]);
+    table_scan_req.set_end_key(vec![]);
+    table_scan_req.set_limit(1);
+    table_scan_req.set_version(committed_read_ts);
+    let table_scan_resp = tikv.kv_scan(&table_scan_req).unwrap();
+    assert!(
+        table_scan_resp.has_region_error()
+            && table_scan_resp.get_region_error().has_region_not_found(),
+        "expected region_not_found for unloaded non-meta shard scan, got: {:?}",
+        table_scan_resp
+    );
 
     let mut table_scan_lock_req = ScanLockRequest::default();
     table_scan_lock_req.set_context(table_ctx.clone());
