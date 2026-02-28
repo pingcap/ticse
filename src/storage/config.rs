@@ -72,6 +72,10 @@ pub struct Config {
     #[online_config(skip)]
     pub scheduler_pending_write_threshold: ReadableSize,
     #[online_config(skip)]
+    pub use_separated_scheduler_pool: bool,
+    #[online_config(skip)]
+    pub scheduler_use_tokio: bool,
+    #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
     #[online_config(skip)]
@@ -88,12 +92,16 @@ pub struct Config {
     pub enable_ttl: bool,
     #[online_config(skip)]
     pub background_error_recovery_window: ReadableDuration,
+    // Deprecated for nextgen.
     /// Interval to check TTL for all SSTs,
     pub ttl_check_poll_interval: ReadableDuration,
     #[online_config(skip)]
     pub txn_status_cache_capacity: usize,
+    // TODO: next-gen's flow-control parameters (for kvengine) does not
+    // support online config currently.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
+    // TODO: Do not support online config currently.
     #[online_config(submodule)]
     pub block_cache: BlockCacheConfig,
     #[online_config(submodule)]
@@ -114,6 +122,8 @@ impl Default for Config {
             scheduler_low_priority_worker_pool_size: None,
             scheduler_background_worker_pool_size: 1,
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
+            use_separated_scheduler_pool: false,
+            scheduler_use_tokio: true,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
@@ -217,6 +227,8 @@ impl Config {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct FlowControlConfig {
+    // do not support online config currently for next-gen.
+    #[online_config(skip)]
     pub enable: bool,
     #[online_config(skip)]
     pub soft_pending_compaction_bytes_limit: ReadableSize,
@@ -314,6 +326,8 @@ impl FlowControlConfig {
 pub struct BlockCacheConfig {
     #[online_config(skip)]
     pub shared: bool,
+    // the capacity for kvengine does not support OnlineConfig currently.
+    #[online_config(skip)]
     pub capacity: Option<ReadableSize>,
     #[online_config(skip)]
     pub num_shard_bits: i32,

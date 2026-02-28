@@ -96,8 +96,30 @@ impl CloudReader {
 
     pub fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
         let raw_key = key.to_raw().unwrap();
-        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts.into_inner());
-        let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
+        let start_ts_u64 = start_ts.into_inner();
+        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts_u64);
+
+        // Backward-compatible point-get for EXTRA_CF.
+        //
+        // EXTRA_CF encoding changed in PR #3484 (reverse-bits -> TiKV-style desc).
+        // To avoid missing historical records, try the alternative encoding when
+        // the primary lookup misses.
+        let mut item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
+        if item.user_meta_len() == 0 {
+            let candidates = [
+                kvengine::encode_extra_txn_status_key_revbits(&raw_key, start_ts_u64),
+                kvengine::encode_extra_txn_status_key_desc(&raw_key, start_ts_u64),
+            ];
+            for candidate in candidates {
+                if candidate.as_ref() == extra_key.as_ref() {
+                    continue;
+                }
+                item = self.snapshot.get(EXTRA_CF, candidate.as_ref(), 0);
+                if item.user_meta_len() != 0 {
+                    break;
+                }
+            }
+        }
         if item.user_meta_len() == 0 {
             return None;
         }

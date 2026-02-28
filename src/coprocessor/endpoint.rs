@@ -9,13 +9,13 @@ use std::{
     ops::Deref,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use ::tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackerToken, get_tls_tracker_token,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, TrackerToken, get_tls_tracker_token,
     set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
@@ -33,6 +33,7 @@ use kvproto::{
     kvrpcpb::{ScanDetailV2, TimeDetail, TimeDetailV2},
     metapb,
 };
+use online_config::ConfigManager;
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
@@ -61,6 +62,7 @@ use crate::{
     coprocessor::{
         Error,
         cache::CachedRequestHandler,
+        config_manager::CopConfigManager,
         interceptors::*,
         metrics::*,
         remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
@@ -117,7 +119,7 @@ pub struct Endpoint<E: Engine> {
 
     _phantom: PhantomData<E>,
 
-    max_resp_size: u64,
+    max_resp_size: Arc<AtomicU64>,
 
     quota_limiter: Arc<QuotaLimiter>,
 
@@ -203,8 +205,12 @@ impl<E: Engine> Endpoint<E> {
             resource_controller: None,
             read_limiter: None,
             status_addr,
-            max_resp_size: cfg.cop_max_resp_size.0,
+            max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
         }
+    }
+
+    pub fn config_manager(&self) -> Box<dyn ConfigManager> {
+        Box::new(CopConfigManager::new(self.max_resp_size.clone()))
     }
 
     pub fn set_remote_url(
@@ -771,7 +777,7 @@ impl<E: Engine> Endpoint<E> {
                 task_id,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
-        async move { res.await? }
+        TrackedFuture::new(async move { res.await? })
     }
 
     /// Parses and handles a unary request. Returns a future that will never
@@ -811,7 +817,7 @@ impl<E: Engine> Endpoint<E> {
                 .get_ranges()
                 .last()
                 .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()));
-            txn_debug!(
+            txn_debug!(tikv_util::logger::TraceCategory::ReqResp,
                 "Coprocessor request entry";
                 "start_ts" => req.start_ts,
                 "keyspace_id" => keyspace_id,
@@ -841,7 +847,12 @@ impl<E: Engine> Endpoint<E> {
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         let result_of_future = self
-            .parse_request_and_check_memory_locks(req, peer, false, self.max_resp_size)
+            .parse_request_and_check_memory_locks(
+                req,
+                peer,
+                false,
+                self.max_resp_size.load(Ordering::Relaxed),
+            )
             .map(|r| self.handle_unary_request(r));
         async move {
             let res = match result_of_future {
@@ -909,7 +920,7 @@ impl<E: Engine> Endpoint<E> {
                 cur_req,
                 peer.clone(),
                 false,
-                self.max_resp_size,
+                self.max_resp_size.load(Ordering::Relaxed),
             ) {
                 Ok(r) => {
                     let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
@@ -1390,6 +1401,8 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
     let discounted_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
     detail_v2.set_processed_versions_size(discounted_size as u64);
+    detail_v2.set_total_versions(storage_stats.write.total_op_count() as u64);
+    detail_v2.set_total_versions_size(storage_stats.total_size as u64);
 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);

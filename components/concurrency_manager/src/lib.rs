@@ -91,6 +91,26 @@ impl<T: PdClient> TsoProvider for T {
     }
 }
 
+// Wrapper that allows Arc<dyn PdClient> to be used as Arc<dyn TsoProvider>
+struct PdClientTsoProviderWrapper(Arc<dyn PdClient>);
+
+impl TsoProvider for PdClientTsoProviderWrapper {
+    fn get_tso(&self) -> PdFuture<TimeStamp> {
+        self.0.get_tso()
+    }
+}
+
+// Extension trait to convert Arc<dyn PdClient> to Arc<dyn TsoProvider>
+pub trait PdClientToTsoProvider {
+    fn as_tso_provider(self) -> Arc<dyn TsoProvider>;
+}
+
+impl PdClientToTsoProvider for Arc<dyn PdClient> {
+    fn as_tso_provider(self) -> Arc<dyn TsoProvider> {
+        Arc::new(PdClientTsoProviderWrapper(self))
+    }
+}
+
 // Pay attention that the async functions of ConcurrencyManager should not hold
 // the mutex.
 #[derive(Clone)]
@@ -122,25 +142,28 @@ pub struct ConcurrencyManager {
 }
 
 impl ConcurrencyManager {
-    pub fn new_opt(latest_ts: TimeStamp, need_check_backup_ts: bool) -> Self {
-        Self::new_with_config_and_backup(
+    pub fn new(latest_ts: TimeStamp) -> Self {
+        Self::new_with_config(
             latest_ts,
-            need_check_backup_ts,
             DEFAULT_LIMIT_VALID_DURATION,
             ActionOnInvalidMaxTs::Panic,
             None,
             Duration::ZERO,
+            false,
         )
     }
 
-    pub fn new(latest_ts: TimeStamp) -> Self {
-        Self::new_with_config_and_backup(
+    /// This is ONLY used in tests, please do not use it elsewhere.
+    /// To create a new concurrency manager, please use `new_with_config`
+    /// instead.
+    pub fn new_for_test(latest_ts: TimeStamp) -> Self {
+        Self::new_with_config(
             latest_ts,
-            false,
             DEFAULT_LIMIT_VALID_DURATION,
             ActionOnInvalidMaxTs::Panic,
             None,
-            Duration::ZERO,
+            DEFAULT_LIMIT_VALID_DURATION + Duration::from_secs(1),
+            false,
         )
     }
 
@@ -150,24 +173,7 @@ impl ConcurrencyManager {
         action_on_invalid_max_ts_update: ActionOnInvalidMaxTs,
         tso: Option<Arc<dyn TsoProvider>>,
         max_ts_drift_allowance: Duration,
-    ) -> Self {
-        Self::new_with_config_and_backup(
-            latest_ts,
-            false,
-            limit_valid_duration,
-            action_on_invalid_max_ts_update,
-            tso,
-            max_ts_drift_allowance,
-        )
-    }
-
-    pub fn new_with_config_and_backup(
-        latest_ts: TimeStamp,
         need_check_backup_ts: bool,
-        limit_valid_duration: Duration,
-        action_on_invalid_max_ts_update: ActionOnInvalidMaxTs,
-        tso: Option<Arc<dyn TsoProvider>>,
-        max_ts_drift_allowance: Duration,
     ) -> Self {
         let initial_limit = MaxTsLimit {
             limit: TimeStamp::new(0),
@@ -257,13 +263,7 @@ impl ConcurrencyManager {
             return Ok(());
         }
 
-        txn_debug!(
-            "ConcurrencyManager::update_max_ts entry";
-            "new_ts" => ?new_ts,
-            "old_max_ts" => ?self.max_ts(),
-            "source" => source.clone().into_error_source()
-        );
-
+        let error_source = source.clone().into_error_source();
         let limit = self.max_ts_limit.load();
 
         // check that new_ts is less than or equal to the limit
@@ -295,11 +295,21 @@ impl ConcurrencyManager {
             }
         }
 
-        MAX_TS_GAUGE.set(
-            self.max_ts
-                .fetch_max(new_ts.into_inner(), Ordering::SeqCst)
-                .max(new_ts.into_inner()) as i64,
-        );
+        let old_max_ts =
+            TimeStamp::new(self.max_ts.fetch_max(new_ts.into_inner(), Ordering::SeqCst));
+        MAX_TS_GAUGE.set(old_max_ts.into_inner().max(new_ts.into_inner()) as i64);
+
+        // Only log when max_ts is successfully updated to a larger value
+        if new_ts > old_max_ts {
+            txn_debug!(
+                tikv_util::logger::TraceCategory::ReqResp,
+                "ConcurrencyManager::update_max_ts successful";
+                "new_ts" => ?new_ts,
+                "old_max_ts" => ?old_max_ts,
+                "source" => error_source
+            );
+        }
+
         Ok(())
     }
 
@@ -531,6 +541,23 @@ impl ConcurrencyManager {
         self.old_backup_ts_set
             .wait_released(current_backup_ts, wait_timeout, ttl, retry_interval)
             .await
+    }
+
+    pub fn global_min_lock(&self) -> Option<(TimeStamp, Key)> {
+        let mut min_lock: Option<(TimeStamp, Key)> = None;
+        // TODO: The iteration looks not so efficient. It's better to be optimized.
+        self.lock_table.for_each_kv(|key, handle| {
+            if let Some(curr_ts) = handle.with_lock(|lock| lock.as_ref().map(|l| l.ts)) {
+                if min_lock
+                    .as_ref()
+                    .map(|(ts, _)| ts > &curr_ts)
+                    .unwrap_or(true)
+                {
+                    min_lock = Some((curr_ts, key.clone()));
+                }
+            }
+        });
+        min_lock
     }
 
     pub fn set_action_on_invalid_max_ts_update(&self, action: ActionOnInvalidMaxTs) {
@@ -879,7 +906,14 @@ mod tests {
 
     #[test]
     fn test_tracked_backup_ts() {
-        let cm = ConcurrencyManager::new_opt(10.into(), true);
+        let cm = ConcurrencyManager::new_with_config(
+            10.into(),
+            DEFAULT_LIMIT_VALID_DURATION,
+            ActionOnInvalidMaxTs::Panic,
+            None,
+            DEFAULT_LIMIT_VALID_DURATION + Duration::from_secs(1),
+            true,
+        );
         assert!(!cm.replace_backup_ts(1.into()));
         assert!(cm.replace_backup_ts(20.into()));
     }
@@ -976,6 +1010,7 @@ mod tests {
             ActionOnInvalidMaxTs::Error,
             Some(stub_pd),
             Duration::ZERO,
+            false,
         );
 
         // Initially limit should be 0
@@ -1026,6 +1061,7 @@ mod tests {
             ActionOnInvalidMaxTs::Error,
             Some(stub_pd),
             Duration::ZERO,
+            false,
         );
 
         // Set limit to 200
@@ -1116,6 +1152,7 @@ mod tests {
             ActionOnInvalidMaxTs::Panic,
             Some(stub_pd),
             Duration::ZERO,
+            false,
         );
 
         cm.set_max_ts_limit(TimeStamp::new(200));
@@ -1148,6 +1185,7 @@ mod tests {
             ActionOnInvalidMaxTs::Panic,
             Some(stub_pd.clone()),
             Duration::ZERO,
+            false,
         );
 
         cm.set_max_ts_limit(TimeStamp::new(200));
@@ -1170,6 +1208,7 @@ mod tests {
             ActionOnInvalidMaxTs::Panic,
             Some(stub_pd.clone()),
             Duration::ZERO,
+            false,
         );
         cm.set_max_ts_limit(200.into());
 

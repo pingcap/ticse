@@ -14,6 +14,7 @@ mod dfsgc;
 mod fts;
 mod http;
 mod mvcc;
+mod pack_backup;
 mod recovery;
 mod region;
 mod resolve_lock;
@@ -24,6 +25,7 @@ mod stats;
 mod test;
 mod txn_file;
 mod txn_log;
+mod unpack_backup;
 mod unsafe_recover;
 
 use std::{env, fs::OpenOptions, io, sync::LazyLock};
@@ -45,6 +47,7 @@ use crate::{
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
     mvcc::{MvccArgs, execute_mvcc},
+    pack_backup::{PackBackupArgs, execute_pack_backup},
     recovery::{RecoveryArgs, execute_recovery},
     resolve_lock::{ResolveLockArgs, execute_resolve_lock},
     restore::{RestoreCommand, execute_restore_command},
@@ -54,6 +57,7 @@ use crate::{
     test::{TestArgs, execute_test},
     txn_file::{ShowTxnChunkArgs, execute_show_txn_chunk},
     txn_log::{ShowTxnLogArgs, execute_show_txn_log},
+    unpack_backup::{UnpackBackupArgs, execute_unpack_backup},
     unsafe_recover::{UnsafeRecoverArgs, execute_unsafe_recover},
 };
 
@@ -76,6 +80,12 @@ fn main() {
         }
         Archive(archive_args) => {
             execute_archive(archive_args);
+        }
+        PackBackup(pack_backup_args) => {
+            execute_pack_backup(pack_backup_args);
+        }
+        UnpackBackup(unpack_backup_args) => {
+            execute_unpack_backup(unpack_backup_args);
         }
         Stats(stats_arg) => {
             execute_stats(stats_arg);
@@ -170,6 +180,10 @@ pub enum Commands {
     Restore(RestoreCommand),
     /// Archive old backups.
     Archive(ArchiveArgs),
+    /// Pack backup files into a compact representation.
+    PackBackup(PackBackupArgs),
+    /// Unpack backup files from another cluster to the current cluster.
+    UnpackBackup(UnpackBackupArgs),
     /// Stats s3 objects.
     Stats(StatsArgs),
     /// Resolve lock

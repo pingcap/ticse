@@ -73,6 +73,13 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BackupType {
+    Full,
+    Incremental,
+    Lightweight,
+}
+
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
 pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64>) -> String {
@@ -81,6 +88,9 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
     } else {
         name
     };
+    // If `name` is absolute path here, the result simply be `name`.
+    // Which is almost impossible to be expected.
+    let name = name.trim_matches('/');
     // Use `Path` to handle path separators.
     Path::new(&prefix)
         .join("backup")
@@ -90,6 +100,83 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
         .to_string()
 }
 
+/// Generate full path `<prefix>/packed_backup/<name>`.
+pub fn packed_backup_prefixed(prefix: &str, name: &str) -> String {
+    let rel_prefix = prefix.trim_matches('/');
+    let rel_name = name.trim_matches('/');
+    format!("{rel_prefix}/packed_backup/{rel_name}")
+}
+
+pub fn execute_incremental_backup(
+    config: BackupConfig,
+    name: String,
+    interval: Duration,
+) -> Result<()> {
+    if !name.is_empty() {
+        return Err(Error::BackupError(
+            "Don't support non-empty name for incremental backup.".to_string(),
+        ));
+    }
+
+    if interval.is_zero() {
+        return Err(Error::BackupError(
+            "Interval must be positive for incremental backup. Use full or lightweight instead to backup once.".to_string(),
+        ));
+    }
+
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
+    let start_time = StdInstant::now()
+        .checked_add(Duration::from_secs(gap))
+        .unwrap();
+    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
+    let pd_client = create_pd_client(&config.security, &config.pd);
+    let mut cluster_backup_meta = None;
+    while let Some(Ok(_)) = block_on(interval.next()) {
+        match backup_cluster(
+            config.clone(),
+            BackupType::Incremental,
+            name.clone(),
+            &pd_client,
+            cluster_backup_meta.clone(),
+        ) {
+            Ok((_, meta)) => {
+                cluster_backup_meta = Some(meta);
+            }
+            Err(e) => {
+                // For other errors, retry incremental backup later.
+                if need_full_backup(&e) {
+                    warn!("Incremental backup fails {:?}, fallback to full backup", e);
+                    // If incremental backup fails, restart full backup automatically.
+                    match backup_cluster(
+                        config.clone(),
+                        BackupType::Full,
+                        name.clone(),
+                        &pd_client,
+                        None,
+                    ) {
+                        Ok((_, meta)) => cluster_backup_meta = Some(meta),
+                        Err(e) => {
+                            return Err(Error::BackupError(format!(
+                                "Full backup still fail {:?}",
+                                e
+                            )));
+                        }
+                    }
+                } else {
+                    warn!("Incremental backup fails {:?}, retry later", e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn execute_full_backup(config: BackupConfig, name: String) -> Result<()> {
+    // TODO: Set safepoint before backup and delete it after backup.
+    let pd_client = create_pd_client(&config.security, &config.pd);
+    backup_cluster(config, BackupType::Full, name, &pd_client, None).map(|_| ())
+}
 // Backup once if interval is 0.
 pub fn execute_lightweight_backup(
     config: BackupConfig,
@@ -100,7 +187,7 @@ pub fn execute_lightweight_backup(
 
     // Once lightweight backup.
     if interval.is_zero() {
-        return backup_cluster(config, name, &pd_client, None).map(|_| ());
+        return backup_cluster(config, BackupType::Lightweight, name, &pd_client, None).map(|_| ());
     }
 
     // Cron lightweight backup.
@@ -114,6 +201,7 @@ pub fn execute_lightweight_backup(
     while let Some(Ok(_)) = block_on(interval.next()) {
         match backup_cluster(
             config.clone(),
+            BackupType::Lightweight,
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -163,12 +251,20 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
 // return backup file key(full path) and ClusterBackupMeta
 pub fn backup_cluster(
     config: BackupConfig,
+    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let backup_ts = get_backup_ts(pd_client)?;
-    let ret = backup_cluster_with_ts(config, name, pd_client, backup_ts, last_backup_meta)?;
+    let ret = backup_cluster_with_ts(
+        config,
+        backup_type,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+    )?;
     // Incremental backup keeps running in production env, so we only update service
     // safepoint when backup succeed. Therefore the first backup cannot be used as
     // we don't set safepoint before backup for logical simplicity.
@@ -178,11 +274,13 @@ pub fn backup_cluster(
 
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
+    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
+    let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
@@ -196,15 +294,22 @@ pub fn backup_cluster_with_ts(
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
     let mut cluster_backup_meta = ClusterBackupMeta::new();
-    let last_backup_meta = last_backup_meta.or_else(|| {
-        match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
-            Ok(latest) => Some(latest),
-            Err(err) => {
-                warn!("get latest backup meta failed"; "err" => ?err);
-                None
+    let last_backup_meta = if matches!(
+        backup_type,
+        BackupType::Incremental | BackupType::Lightweight
+    ) {
+        last_backup_meta.or_else(|| {
+            match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
+                Ok(latest) => Some(latest),
+                Err(err) => {
+                    warn!("get latest backup meta failed"; "err" => ?err);
+                    None
+                }
             }
-        }
-    });
+        })
+    } else {
+        None
+    };
     if let Some(mut last_backup_meta) = last_backup_meta {
         // Incremental backup of keyspace meta.
         cluster_backup_meta.set_meta_revision(last_backup_meta.meta_revision);
@@ -288,6 +393,7 @@ pub fn backup_cluster_with_ts(
         cluster_backup_meta.get_tolerated_err(),
         backup_key,
     );
+    info!("backup done"; "takes" => ?begin.saturating_elapsed(), "backup_type" => ?backup_type);
     Ok((backup_key, cluster_backup_meta))
 }
 
@@ -446,6 +552,24 @@ pub fn need_full_backup(err: &Error) -> bool {
     matches!(err, Error::TopoChanged(_) | Error::MetaNotFound(_))
 }
 
+// Returns the exclusive upper bound for an etcd prefix range scan, matching
+// Go's clientv3.GetPrefixRangeEnd:
+// https://github.com/etcd-io/etcd/blob/e7b3bb6ccac840770f108ef9a0f013fa51b83256/client/v3/op.go#L368
+//
+// Increments the last non-0xFF byte and truncates the suffix. If every byte is
+// 0xFF (no valid successor exists), returns `[0x00]`, which etcd interprets as
+// "no upper bound" — consistent with the Go implementation.
+fn get_prefix_range_end(prefix: &[u8]) -> Vec<u8> {
+    for (i, &b) in prefix.iter().enumerate().rev() {
+        if b < 0xFF {
+            let mut end = prefix[..=i].to_vec();
+            end[i] += 1;
+            return end;
+        }
+    }
+    vec![0x00]
+}
+
 async fn connect_etcd(config: &BackupConfig) -> Result<etcd_client::Client> {
     let option = generate_etcd_connect_opt(&config.security).unwrap();
     etcd_client::Client::connect(&config.pd.endpoints, Some(option))
@@ -486,10 +610,6 @@ async fn backup_pd_keyspace_meta(
     let old_revision = cluster_backup_meta.meta_revision;
     // Keyspace meta will not be deleted even keyspace is deleted
     // So incremental backup can be used.
-    let get_option = etcd_client::GetOptions::new()
-        .with_from_key()
-        .with_min_mod_revision(old_revision)
-        .with_limit(MAX_BATCH_GET_CNT);
     let mut min_revision = i64::MAX;
     let mut new_meta_cnt = 0;
     // Only backup raw key-value pairs in etcd.
@@ -502,6 +622,10 @@ async fn backup_pd_keyspace_meta(
         } else {
             path.as_bytes().to_owned()
         };
+        let get_option = etcd_client::GetOptions::new()
+            .with_range(get_prefix_range_end(&prefix))
+            .with_min_mod_revision(old_revision)
+            .with_limit(MAX_BATCH_GET_CNT);
         let mut seek_key = prefix.clone();
         loop {
             let resp = etcd_client.get(seek_key, Some(get_option.clone())).await?;
@@ -664,6 +788,23 @@ mod tests {
     use test_pd_client::TestPdClient;
 
     use super::*;
+
+    #[test]
+    fn test_get_prefix_range_end() {
+        // Normal case: last byte incremented.
+        assert_eq!(get_prefix_range_end(b"foo"), b"fop");
+        // Trailing slash (typical etcd directory prefix).
+        assert_eq!(
+            get_prefix_range_end(b"/pd/123/keyspaces/"),
+            b"/pd/123/keyspaces0"
+        );
+        // Last byte is 0xFF: carry propagates to the previous byte.
+        assert_eq!(get_prefix_range_end(b"foo\xFF"), b"fop");
+        // Single 0xFF byte: no valid successor, returns [0x00] like Go.
+        assert_eq!(get_prefix_range_end(b"\xFF"), b"\x00");
+        // All 0xFF bytes: returns [0x00] like Go.
+        assert_eq!(get_prefix_range_end(b"\xFF\xFF\xFF"), b"\x00");
+    }
 
     #[test]
     fn test_merge_store_backup_meta() {

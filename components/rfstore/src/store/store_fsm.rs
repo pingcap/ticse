@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use core::panic;
 use std::{
     collections::{HashMap, HashSet, btree_map::BTreeMap},
     ops::{
@@ -7,8 +8,11 @@ use std::{
         Deref, DerefMut,
     },
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        Arc, Mutex,
+        atomic::{
+            AtomicU64,
+            Ordering::{self, SeqCst},
+        },
     },
     thread::JoinHandle,
     time::Duration,
@@ -32,16 +36,16 @@ use raftstore::{
         split_observer::SplitObserver,
     },
     store::{
+        RegionReadProgressRegistry,
         local_metrics::RaftMetrics,
-        util,
-        util::{is_initial_msg, is_region_initialized},
+        util::{self, is_initial_msg, is_region_initialized},
     },
 };
 use resource_control::ResourceController;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
-    RingQueue, box_err,
+    GLOBAL_SERVER_READINESS, RingQueue, box_err,
     codec::bytes::encode_bytes,
     config::VersionTrack,
     debug, error, info,
@@ -57,11 +61,19 @@ use time::Timespec;
 use super::{Config, *};
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
-    store::{peer_worker::ApplyWorker, worker::ReadRunner},
+    store::{metrics::*, peer_worker::ApplyWorker, worker::ReadRunner},
 };
 
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
+// When the store is started, it will take some time for applying pending
+// snapshots and delayed raft logs. Before the store is ready, it will report
+// `is_busy` to PD, so PD will not schedule operators to the store.
+const STORE_CHECK_PENDING_APPLY_DURATION: Duration = Duration::from_secs(5 * 60);
+// The minimal percent of region finishing applying pending logs.
+// Only when the count of regions which finish applying logs exceed
+// the threshold, can the raftstore supply service.
+const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
@@ -112,7 +124,7 @@ impl RaftBatchSystem {
         trans_idle: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
-        mut store_meta: StoreMeta,
+        store_meta: Arc<Mutex<StoreMeta>>,
         mut coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
@@ -162,7 +174,7 @@ impl RaftBatchSystem {
             cfg,
             engines,
             store: meta,
-            readers: store_meta.readers.clone(),
+            readers: store_meta.lock().unwrap().readers.clone(),
             router: self.router.clone(),
             trans,
             trans_idle,
@@ -175,9 +187,17 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
+                busy_apply_peers: HashSet::default(),
+                completed_apply_peers_count: Some(0),
+            })),
         };
-        let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
-        let readers = store_meta.readers.pin();
+        let mut region_peers = {
+            let mut store_meta_guard = store_meta.lock().unwrap();
+            self.load_peers(&ctx, &mut store_meta_guard)?
+        };
+        let readers = store_meta.lock().unwrap().readers.clone();
+        let readers = readers.pin();
         for peer_fsm in &region_peers {
             let peer = peer_fsm.get_peer();
             readers.insert(peer_fsm.region_id(), ReadDelegate::from_peer(peer));
@@ -254,8 +274,12 @@ impl RaftBatchSystem {
                 format!("apply-follower-{}", i - apply_pool_size)
             };
             let props = tikv_util::thread_group::current_properties();
-            let mut aw =
-                ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver);
+            let mut aw = ApplyWorker::new(
+                ctx.engines.kv.clone(),
+                ctx.router.clone(),
+                apply_receiver,
+                Some(ctx.coprocessor_host.clone()),
+            );
             let handle = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn_wrapper(move || {
@@ -349,6 +373,9 @@ impl RaftBatchSystem {
                 peer.peer.pending_merge_state = Some(local_state.get_merge_state().to_owned());
             }
             store_meta.region_map.put(region.clone());
+            store_meta
+                .region_read_progress
+                .insert(region.id, peer.peer.read_progress.clone());
             ctx.coprocessor_host.on_region_changed(
                 region,
                 RegionChangeEvent::Create,
@@ -375,10 +402,31 @@ impl RaftBatchSystem {
     }
 }
 
+#[cfg(feature = "testexport")]
+impl RaftBatchSystem {
+    pub fn replace_peer_receiver(
+        &mut self,
+        f: impl FnOnce(Receiver<(u64, Box<PeerMsg>)>) -> Receiver<(u64, Box<PeerMsg>)>,
+    ) {
+        let peer_receiver = self.peer_receiver.take().unwrap();
+        self.peer_receiver = Some(f(peer_receiver));
+    }
+}
+
 pub struct StoreInfo {
     pub kv_engine: kvengine::Engine,
     pub rf_engine: rfengine::RfEngine,
     pub capacity: u64,
+}
+
+/// A trait that provide the meta information that can be accessed outside
+/// of raftstore.
+pub trait StoreRegionMeta: Send {
+    fn store_id(&self) -> u64;
+    fn reader(&self, region_id: u64) -> Option<ReadDelegate>;
+    fn region_read_progress(&self) -> &RegionReadProgressRegistry;
+    // fn search_region(&self, start_key: &[u8], end_key: &[u8], visitor: impl
+    // FnMut(&Region));
 }
 
 pub struct StoreMeta {
@@ -390,6 +438,9 @@ pub struct StoreMeta {
     pub cop_host: Option<CoprocessorHost>,
     /// region_id -> reader
     pub readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
+    // TODO: currently, the region_read_progress is not fully implemented.
+    /// region_id -> `RegionReadProgress`
+    pub region_read_progress: RegionReadProgressRegistry,
     /// `MsgRequestPreVote`, `MsgRequestVote` or `MsgAppend` messages from newly
     /// split Regions shouldn't be dropped if there is no such Region in
     /// this store now. So the messages are recorded temporarily and will be
@@ -406,6 +457,7 @@ impl StoreMeta {
             region_map: Default::default(),
             cop_host: None,
             readers: Arc::new(papaya::HashMap::new()),
+            region_read_progress: RegionReadProgressRegistry::new(),
             pending_msgs: RingQueue::with_capacity(vote_capacity),
             black_list: None,
         }
@@ -420,15 +472,41 @@ impl StoreMeta {
     ) {
         let region_id = region.get_id();
         self.region_map.put(region.clone());
-        peer.set_region(self.cop_host.as_ref().unwrap(), region, reason);
+        let mut reader = ReadDelegate::from_peer(peer).as_ref().clone_for_update();
+        peer.set_region(self.cop_host.as_ref().unwrap(), &mut reader, region, reason);
         let readers = self.readers.pin();
-        readers.insert(region_id, ReadDelegate::from_peer(peer));
+        readers.insert(region_id, Arc::new(reader));
     }
 
-    pub(crate) fn destroy_region(&mut self, region: &Region) {
+    pub(crate) fn destroy_region(&mut self, region: &Region, merged_target: Option<&Region>) {
         self.region_map.remove(region.id);
         let readers = self.readers.pin();
         readers.remove(&region.id);
+        // if the region is destroyed due to merge, we remove the region_read_progress
+        // via  StoreMsgHandler::on_commit_merge_result to ensure the read ts
+        // can be properly handle(even though it's not used currently).
+        if merged_target.is_none() {
+            self.region_read_progress.remove(&region.id);
+        }
+    }
+}
+
+impl StoreRegionMeta for StoreMeta {
+    #[inline]
+    fn store_id(&self) -> u64 {
+        self.store_id.unwrap()
+    }
+
+    #[inline]
+    fn region_read_progress(&self) -> &RegionReadProgressRegistry {
+        &self.region_read_progress
+    }
+
+    #[inline]
+    fn reader(&self, region_id: u64) -> Option<ReadDelegate> {
+        let readers = self.readers.pin();
+        // TODO: maybe we should return Arc<ReadDelegate> instead?
+        readers.get(&region_id).map(|r| (**r).clone())
     }
 }
 
@@ -612,6 +690,71 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
+}
+
+pub(crate) struct BusyApplyStatus {
+    /// Record peers are busy with applying logs
+    /// (applied_index <= last_idx - leader_transfer_max_log_lag).
+    /// `busy_apply_peers` and `completed_apply_peers_count` are used
+    /// to record the accurate count of busy apply peers and peers complete
+    /// applying logs
+    pub(crate) busy_apply_peers: HashSet<u64>,
+    /// Record the number of peers done for applying logs.
+    /// Without `completed_apply_peers_count`, it's hard to know whether all
+    /// peers are ready for applying logs.
+    /// If None, it means the store is start from empty, no need to check and
+    /// update it anymore.
+    pub(crate) completed_apply_peers_count: Option<u64>,
+}
+
+impl BusyApplyStatus {
+    #[inline]
+    pub(crate) fn insert_busy_peer(&mut self, peer_id: u64) {
+        self.busy_apply_peers.insert(peer_id);
+    }
+
+    #[inline]
+    pub(crate) fn remove_busy_peer(&mut self, peer_id: u64) {
+        self.busy_apply_peers.remove(&peer_id);
+    }
+
+    #[inline]
+    pub(crate) fn mark_peer_apply_completed(&mut self, peer_id: u64) {
+        self.remove_busy_peer(peer_id);
+        if let Some(count) = self.completed_apply_peers_count.as_mut() {
+            *count += 1;
+        }
+    }
+
+    /// Updates busy-apply counters when a peer is being destroyed.
+    ///
+    /// `is_apply_tracking_enabled` indicates whether the peer is still in
+    /// startup busy-on-apply tracking (`busy_on_apply.is_some()`).
+    #[inline]
+    pub(crate) fn on_peer_destroyed(&mut self, peer_id: u64, is_apply_tracking_enabled: bool) {
+        if is_apply_tracking_enabled {
+            self.mark_peer_apply_completed(peer_id);
+        } else {
+            self.remove_busy_peer(peer_id);
+        }
+    }
+
+    /// Rearms apply tracking for a peer that had already been counted as
+    /// completed.
+    ///
+    /// Returns true if store-level startup check is still enabled.
+    #[inline]
+    pub(crate) fn rearm_peer_apply_tracking(&mut self, peer_id: u64) -> bool {
+        self.remove_busy_peer(peer_id);
+        match self.completed_apply_peers_count.as_mut() {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 pub(crate) struct RaftContext {
@@ -638,7 +781,7 @@ pub(crate) enum WorkerType {
 pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
     pub(crate) peers: Vec<HashMap<u64, PeerStates>>,
-    pub(crate) store_meta: StoreMeta,
+    pub(crate) store_meta: Arc<Mutex<StoreMeta>>,
     pub(crate) idle_regions: HashSet<u64>,
     pub(crate) idle_sender: Option<Sender<(u64, Box<PeerMsg>)>>,
 }
@@ -646,7 +789,7 @@ pub(crate) struct StoreContext {
 pub(crate) const PEER_SEGMENTS: usize = 128;
 
 impl StoreContext {
-    pub(crate) fn new(raft_ctx: RaftContext, store_meta: StoreMeta) -> StoreContext {
+    pub(crate) fn new(raft_ctx: RaftContext, store_meta: Arc<Mutex<StoreMeta>>) -> StoreContext {
         StoreContext {
             raft_ctx,
             peers: vec![HashMap::new(); PEER_SEGMENTS],
@@ -869,9 +1012,13 @@ impl<'a> StoreMsgHandler<'a> {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_dependents_empty(region_id);
             }
-            StoreMsg::PrepareMerge { region_id, req } => {
+            StoreMsg::PrepareMerge {
+                region_id,
+                req,
+                callback,
+            } => {
                 tikv_util::set_current_region_thread_local(region_id);
-                self.on_prepare_merge_request(region_id, req);
+                self.on_prepare_merge_request(region_id, req, callback);
             }
             StoreMsg::CheckMerge(region_id) => {
                 tikv_util::set_current_region_thread_local(region_id);
@@ -879,6 +1026,10 @@ impl<'a> StoreMsgHandler<'a> {
             }
             StoreMsg::Stop => {
                 self.store.stopped = true;
+            }
+            #[cfg(any(test, feature = "testexport"))]
+            StoreMsg::PdStoreHeartbeatTick => {
+                self.on_pd_heartbeat_tick();
             }
         }
         apply_region
@@ -920,16 +1071,118 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
+    fn check_store_is_busy_on_apply(
+        &self,
+        start_ts_sec: u32,
+        region_count: u64,
+        busy_apply_peers_count: u64,
+        completed_apply_peers_count: Option<u64>,
+    ) -> bool {
+        STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC
+            .busy_apply_peers
+            .set(busy_apply_peers_count as i64);
+        STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC
+            .completed_apply_peers
+            .set(completed_apply_peers_count.unwrap_or_default() as i64);
+        // No need to check busy status if there are no regions.
+        if completed_apply_peers_count.is_none() || region_count == 0 {
+            return false;
+        }
+
+        let completed_apply_peers_count = completed_apply_peers_count.unwrap();
+        let during_starting_stage = {
+            (time::get_time().sec as u32).saturating_sub(start_ts_sec)
+                <= STORE_CHECK_PENDING_APPLY_DURATION.as_secs() as u32
+        };
+        // If the store is busy in handling applying logs when starting, it should not
+        // be treated as a normal store for balance. Only when the store is
+        // almost idle (no more pending regions on applying logs), it can be
+        // regarded as the candidate for balancing leaders.
+        if during_starting_stage {
+            let completed_target_count = (|| {
+                fail_point!("on_mock_store_completed_target_count", |_| 0);
+                std::cmp::max(
+                    1,
+                    STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT * region_count / 100,
+                )
+            })();
+            // If the number of regions on completing applying logs does not occupy the
+            // majority of regions, the store is regarded as busy.
+            if completed_apply_peers_count < completed_target_count {
+                debug!("check store is busy on apply";
+                    "region_count" => region_count,
+                    "completed_apply_peers_count" => completed_apply_peers_count,
+                    "completed_target_count" => completed_target_count);
+                true
+            } else {
+                let pending_target_count = std::cmp::min(
+                    self.ctx.cfg.min_pending_apply_region_count,
+                    region_count.saturating_sub(completed_target_count),
+                );
+                debug!("check store is busy on apply, has pending peers";
+                    "region_count" => region_count,
+                    "completed_apply_peers_count" => completed_apply_peers_count,
+                    "completed_target_count" => completed_target_count,
+                    "pending_target_count" => pending_target_count,
+                    "busy_apply_peers_count" => busy_apply_peers_count,
+                );
+                pending_target_count > 0 && busy_apply_peers_count >= pending_target_count
+            }
+        } else {
+            // Already started for a fairly long time.
+            false
+        }
+    }
+
     fn store_heartbeat_pd(&mut self) {
+        let start_time = self.store.start_time.unwrap().sec as u32;
+
         let mut stats = pdpb::StoreStats::default();
-
+        stats.set_start_time(start_time);
         stats.set_store_id(self.store.id);
-        stats.set_region_count(self.ctx.store_meta.region_map.len() as u32);
-
-        stats.set_start_time(self.store.start_time.unwrap().sec as u32);
+        stats.set_region_count(self.ctx.store_meta.lock().unwrap().region_map.len() as u32);
 
         stats.set_bytes_written(self.ctx.global.engine_total_bytes_written.swap(0, SeqCst));
         stats.set_keys_written(self.ctx.global.engine_total_keys_written.swap(0, SeqCst));
+
+        // TODO: set is_busy in stats.
+        let completed_apply_peers_count: Option<u64>;
+        let busy_apply_peers_count: u64;
+        {
+            let meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            completed_apply_peers_count = meta.completed_apply_peers_count;
+            busy_apply_peers_count = meta.busy_apply_peers.len() as u64;
+        }
+
+        let busy_on_apply = self.check_store_is_busy_on_apply(
+            start_time,
+            stats.get_region_count() as u64,
+            busy_apply_peers_count,
+            completed_apply_peers_count,
+        );
+
+        if !busy_on_apply {
+            // If the store already passes the check, it should clear the
+            // `completed_apply_peers_count` to skip the check next time.
+            if completed_apply_peers_count.is_some() {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.completed_apply_peers_count = None;
+                meta.busy_apply_peers.clear();
+            }
+
+            if GLOBAL_SERVER_READINESS
+                .raft_peers_caught_up
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                // Log when the server readiness condition changes.
+                info!("ServerReadiness: Raft pending peers have caught up applying logs");
+            }
+        }
+        stats.set_is_busy(busy_on_apply);
+        STORE_PROCESS_BUSY_GAUGE_VEC
+            .applystore_busy
+            .set(busy_on_apply as i64);
 
         let store_info = StoreInfo {
             kv_engine: self.ctx.global.engines.kv.clone(),
@@ -1004,7 +1257,7 @@ impl<'a> StoreMsgHandler<'a> {
             "unreachable_store_id" => store_id,
         );
         self.store.last_unreachable_report.insert(store_id, now);
-        for (id, region) in &self.ctx.store_meta.region_map.regions {
+        for (id, region) in &self.ctx.store_meta.lock().unwrap().region_map.regions {
             // Skip sending unreachable to idle peers because it is expensive to wake up
             // all the idle peers and not sending explicit unreachable doesn't break raft.
             if !self.ctx.idle_regions.contains(id)
@@ -1156,7 +1409,7 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_raft_message(&mut self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
-        if let Some(black_list) = self.ctx.store_meta.black_list.as_ref() {
+        if let Some(black_list) = self.ctx.store_meta.lock().unwrap().black_list.as_ref() {
             if black_list.is_region_blocked(region_id) {
                 debug!("region {} blocked by black list", region_id);
                 return;
@@ -1228,22 +1481,16 @@ impl<'a> StoreMsgHandler<'a> {
             }
         };
         if is_first_request {
+            let mut store_meta = self.ctx.store_meta.lock().unwrap();
             // To void losing messages, either put it to pending_msg or force send.
-            if !self
-                .ctx
-                .store_meta
-                .region_map
-                .regions
-                .contains_key(&region_id)
-            {
+            if !store_meta.region_map.regions.contains_key(&region_id) {
                 // Save one pending message for a peer is enough, remove
                 // the previous pending message of this peer
-                self.ctx
-                    .store_meta
+                store_meta
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == msg.get_to_peer());
 
-                self.ctx.store_meta.pending_msgs.push(msg);
+                store_meta.pending_msgs.push(msg);
             } else {
                 let peer_msg = PeerMsg::RaftMessage(msg);
                 self.ctx.global.router.send(region_id, peer_msg);
@@ -1304,7 +1551,15 @@ impl<'a> StoreMsgHandler<'a> {
         msg: &RaftMessage,
         _is_local_first: bool,
     ) -> Result<bool> {
-        if self.ctx.store_meta.region_map.get(region_id).is_some() {
+        if self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+            .is_some()
+        {
             return Ok(true);
         }
         let target = msg.get_to_peer();
@@ -1327,10 +1582,15 @@ impl<'a> StoreMsgHandler<'a> {
 
         // Following snapshot may overlap, should insert into region_ranges after
         // snapshot is applied.
-        self.ctx
-            .store_meta
-            .region_map
-            .put(peer.get_peer().region().to_owned());
+        {
+            let mut store_meta = self.ctx.store_meta.lock().unwrap();
+            store_meta
+                .region_map
+                .put(peer.get_peer().region().to_owned());
+            store_meta
+                .region_read_progress
+                .insert(region_id, peer.peer.read_progress.clone());
+        }
         self.register(peer);
         self.ctx.global.router.send(region_id, PeerMsg::Start);
         Ok(true)
@@ -1364,9 +1624,11 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
-        self.ctx
-            .store_meta
-            .set_region(derived, &mut peer_fsm.peer, RegionChangeReason::Split);
+        self.ctx.store_meta.lock().unwrap().set_region(
+            derived,
+            &mut peer_fsm.peer,
+            RegionChangeReason::Split,
+        );
 
         let is_leader = peer_fsm.peer.is_leader();
         self.ctx
@@ -1492,11 +1754,16 @@ impl<'a> StoreMsgHandler<'a> {
                 RegionChangeEvent::Create,
                 new_peer.peer.get_role(),
             );
-            self.ctx.store_meta.region_map.put(new_region.clone());
-            let read_delegate = ReadDelegate::from_peer(new_peer.get_peer());
-            let readers = self.ctx.store_meta.readers.pin();
-            readers.insert(new_region_id, read_delegate);
-            drop(readers);
+            {
+                let mut store_meta = self.ctx.store_meta.lock().unwrap();
+                store_meta.region_map.put(new_region.clone());
+                let read_delegate = ReadDelegate::from_peer(new_peer.get_peer());
+                let readers = store_meta.readers.pin();
+                readers.insert(new_region_id, read_delegate);
+                store_meta
+                    .region_read_progress
+                    .insert(new_region_id, new_peer.peer.read_progress.clone());
+            }
 
             new_peers.push(new_peer);
             self.ctx.global.router.send(new_region_id, PeerMsg::Start);
@@ -1508,6 +1775,8 @@ impl<'a> StoreMsgHandler<'a> {
                 if let Some(msg) = self
                     .ctx
                     .store_meta
+                    .lock()
+                    .unwrap()
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == &meta_peer)
                 {
@@ -1675,7 +1944,14 @@ impl<'a> StoreMsgHandler<'a> {
     ) {
         self.ctx
             .store_meta
+            .lock()
+            .unwrap()
             .set_region(region.clone(), &mut peer_fsm.peer, reason);
+        peer_fsm.peer.read_progress.update_leader_info(
+            peer_fsm.peer.leader_id(),
+            peer_fsm.peer.term(),
+            peer_fsm.peer.region(),
+        );
         for peer in region.take_peers().into_iter() {
             if peer_fsm.peer.peer_id() == peer.get_id() {
                 peer_fsm.peer.peer = peer.clone();
@@ -1719,7 +1995,11 @@ impl<'a> StoreMsgHandler<'a> {
         }
 
         // Destroy read delegates.
-        self.ctx.store_meta.destroy_region(peer_fsm.peer.region());
+        self.ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .destroy_region(peer_fsm.peer.region(), merged_target.as_ref());
 
         // Trigger region change observer
         self.ctx.global.coprocessor_host.on_region_changed(
@@ -1727,6 +2007,12 @@ impl<'a> StoreMsgHandler<'a> {
             RegionChangeEvent::Destroy,
             peer_fsm.peer.get_role(),
         );
+        // Clear the busy apply status for this peer.
+        {
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            let peer_id = peer_fsm.peer_id();
+            meta.on_peer_destroyed(peer_id, peer_fsm.peer.busy_on_apply.is_some());
+        }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
         let task = PdTask::DestroyPeer {
             region_id,
@@ -1760,8 +2046,12 @@ impl<'a> StoreMsgHandler<'a> {
         let peer = self.get_peer(region_id);
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let raft_ctx = &mut self.ctx.raft_ctx;
-        let store_meta = &mut self.ctx.store_meta;
-        peer_fsm.peer.handle_raft_ready(raft_ctx, Some(store_meta));
+        {
+            let mut store_meta = self.ctx.store_meta.lock().unwrap();
+            peer_fsm
+                .peer
+                .handle_raft_ready(raft_ctx, Some(&mut *store_meta));
+        }
         self.maybe_apply(region_id)
     }
 
@@ -1774,6 +2064,8 @@ impl<'a> StoreMsgHandler<'a> {
         let regions = self
             .ctx
             .store_meta
+            .lock()
+            .unwrap()
             .region_map
             .scan_regions(start, end, 0, false)
             .into_iter()
@@ -1787,7 +2079,14 @@ impl<'a> StoreMsgHandler<'a> {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     ) {
-        let region_opt = self.ctx.store_meta.region_map.get(region_id).cloned();
+        let region_opt = self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+            .cloned();
         callback(region_opt);
     }
 
@@ -1846,8 +2145,12 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::PrepareMerge { region } => {
                         self.on_prepare_merge_result(region);
                     }
-                    ExecResult::CommitMerge { region, source } => {
-                        self.on_commit_merge_result(region, source);
+                    ExecResult::CommitMerge {
+                        index,
+                        region,
+                        source,
+                    } => {
+                        self.on_commit_merge_result(index, region, source);
                     }
                     ExecResult::RollbackMerge { region, commit } => {
                         self.on_rollback_merge(region, commit);
@@ -1894,16 +2197,16 @@ impl<'a> StoreMsgHandler<'a> {
         self.on_destroy_peer(region_id, merged_target);
     }
 
-    fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest) {
+    fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest, cb: Callback) {
         let peer = match self.ctx.try_get_peer(region_id) {
             Some(peer) => peer,
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let raft_ctx = &mut self.ctx.raft_ctx;
-        let store_meta = &mut self.ctx.store_meta;
+        let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
-        handler.propose_raft_command(req, Callback::None, Some(store_meta));
+        handler.propose_raft_command(req, cb, Some(&mut *store_meta));
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {
@@ -1918,7 +2221,7 @@ impl<'a> StoreMsgHandler<'a> {
             .engines
             .kv
             .set_shard_active(region.id, is_leader);
-        self.ctx.store_meta.set_region(
+        self.ctx.store_meta.lock().unwrap().set_region(
             region,
             &mut peer_fsm.peer,
             RegionChangeReason::PrepareMerge,
@@ -1939,13 +2242,13 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-        let store_meta = &mut self.ctx.store_meta;
+        let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let ctx = &mut self.ctx.raft_ctx;
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, ctx);
-        handler.on_check_merge(store_meta);
+        handler.on_check_merge(&mut store_meta);
     }
 
-    fn on_commit_merge_result(&mut self, region: Region, source: Region) {
+    fn on_commit_merge_result(&mut self, merge_index: u64, region: Region, source: Region) {
         let peer = match self.ctx.try_get_peer(region.id) {
             Some(peer) => peer,
             None => return,
@@ -1957,11 +2260,47 @@ impl<'a> StoreMsgHandler<'a> {
             .engines
             .kv
             .set_shard_active(region.id, is_leader);
-        self.ctx.store_meta.set_region(
+        self.ctx.store_meta.lock().unwrap().set_region(
             region.clone(),
             &mut peer_fsm.peer,
             RegionChangeReason::CommitMerge,
         );
+
+        // After the region commit merged, the region's key range is extended and the
+        // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`
+
+        let source_read_progress = self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_read_progress
+            .remove(&source.get_id());
+        if let Some(source_read_progress) = source_read_progress {
+            peer_fsm.peer.read_progress.merge_safe_ts(
+                source_read_progress.safe_ts(),
+                merge_index,
+                self.ctx
+                    .store_meta
+                    .lock()
+                    .unwrap()
+                    .cop_host
+                    .as_ref()
+                    .unwrap(),
+            );
+        } else {
+            // NOTE: this can happen if the source peer is destoryed via `on_stale_merge`
+            // path because the source receive the stale raft message from other
+            // peer(already destory) with merget_target when the apply
+            // commit merge is slow on this store.
+
+            // TODO: This may lead to incorrect saft_ts if source region is destory before
+            // this function is called. We must fix this if we are going to use
+            // `saft_ts`.
+            warn!("source peer read_progres is missing at on_commit_merge_result, skip handle merge_safe_ts";
+                    "source_peer_id" => source.get_id(), "peer_id" => peer_fsm.peer_id());
+        }
+
         let tag = peer_fsm.peer.tag();
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx);
@@ -1997,7 +2336,7 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-        self.ctx.store_meta.set_region(
+        self.ctx.store_meta.lock().unwrap().set_region(
             region,
             &mut peer_fsm.peer,
             RegionChangeReason::RollbackMerge,
@@ -2017,7 +2356,14 @@ impl<'a> StoreMsgHandler<'a> {
         let region_id = cs.shard_id;
         let ver = cs.shard_ver;
 
-        let mut region = match self.ctx.store_meta.region_map.get(region_id) {
+        let mut region = match self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+        {
             Some(region) => region.clone(),
             None => return,
         };
@@ -2037,7 +2383,7 @@ impl<'a> StoreMsgHandler<'a> {
         );
 
         let is_leader = peer_fsm.peer.is_leader();
-        self.ctx.store_meta.set_region(
+        self.ctx.store_meta.lock().unwrap().set_region(
             region,
             &mut peer_fsm.peer,
             RegionChangeReason::RestoreShard,
@@ -2094,5 +2440,54 @@ mod tests {
                 expect.1,
             );
         }
+    }
+
+    #[test]
+    fn test_busy_apply_status_rearm_and_complete() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: Some(2),
+        };
+
+        status.mark_peer_apply_completed(1);
+        assert_eq!(status.completed_apply_peers_count, Some(3));
+        assert!(status.busy_apply_peers.is_empty());
+
+        assert!(status.rearm_peer_apply_tracking(1));
+        assert_eq!(status.completed_apply_peers_count, Some(2));
+        assert!(status.busy_apply_peers.is_empty());
+
+        status.mark_peer_apply_completed(1);
+        assert_eq!(status.completed_apply_peers_count, Some(3));
+    }
+
+    #[test]
+    fn test_busy_apply_status_destroyed_peer_counting() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: Some(0),
+        };
+
+        // Peer is still tracked, destroy should count it as completed exactly once.
+        status.on_peer_destroyed(1, true);
+        assert_eq!(status.completed_apply_peers_count, Some(1));
+        assert!(status.busy_apply_peers.is_empty());
+
+        // A repeated cleanup with tracking disabled must not double count.
+        status.on_peer_destroyed(1, false);
+        assert_eq!(status.completed_apply_peers_count, Some(1));
+        assert!(status.busy_apply_peers.is_empty());
+    }
+
+    #[test]
+    fn test_busy_apply_status_rearm_when_check_disabled() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: None,
+        };
+
+        assert!(!status.rearm_peer_apply_tracking(1));
+        assert!(status.busy_apply_peers.is_empty());
+        assert_eq!(status.completed_apply_peers_count, None);
     }
 }

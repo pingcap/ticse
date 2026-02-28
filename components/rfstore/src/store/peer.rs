@@ -13,6 +13,7 @@ use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashSet};
+use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
@@ -49,7 +50,7 @@ use raftstore::{
     coprocessor,
     coprocessor::{RegionChangeEvent, RegionChangeReason, RoleChange},
     store::{
-        TxnExt,
+        RegionReadProgress, TxnExt,
         local_metrics::*,
         metrics::*,
         util::{
@@ -78,6 +79,7 @@ const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
+const REGION_READ_PROGRESS_CAP: usize = 128;
 
 pub(crate) const SLOW_LOG_DURATION: Duration = Duration::from_millis(30);
 pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
@@ -93,6 +95,12 @@ pub(crate) enum StaleState {
 pub(crate) fn notify_stale_req(term: u64, cb: Callback, reason: &str) {
     info!("notify stale req reason: {}", reason);
     let resp = cmd_resp::err_resp(Error::StaleCommand, term);
+    cb.invoke_with_response(resp);
+}
+
+pub fn notify_stale_req_with_msg(term: u64, msg: String, cb: Callback) {
+    let mut resp = cmd_resp::err_resp(Error::StaleCommand, term);
+    resp.mut_header().mut_error().set_message(msg);
     cb.invoke_with_response(resp);
 }
 
@@ -529,9 +537,27 @@ pub(crate) struct Peer {
     /// Send to these peers to check whether itself is stale.
     pub check_stale_conf_ver: u64,
     pub check_stale_peers: Vec<metapb::Peer>,
+
+    /// Used for checking whether the peer is busy on apply.
+    /// * `None` => the peer has no pending logs for apply or already finishes
+    ///   applying.
+    /// * `Some(false)` => initial state, not be recorded.
+    /// * `Some(true)` => busy on apply, and already recorded.
+    pub busy_on_apply: Option<bool>,
+    /// The index of last commited idx in the leader. It's used to check whether
+    /// this peer has raft log gaps and whether should be marked busy on
+    /// apply.
+    pub last_leader_committed_idx: Option<u64>,
+    /// Last time when this follower sent read index to fetch leader committed
+    /// index for busy-on-apply checking.
+    pub last_fetch_leader_committed_idx_time: Option<Instant>,
+
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
     pub(crate) last_active_time: tikv_util::time::Instant,
+    // TODO: finished the implementation of read_progress
+    pub read_progress: Arc<RegionReadProgress>,
+    pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
 }
 
 impl Peer {
@@ -543,7 +569,8 @@ impl Peer {
         peer: metapb::Peer,
         read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<Peer> {
-        if peer.get_id() == raft::INVALID_ID {
+        let peer_id = peer.get_id();
+        if peer_id == raft::INVALID_ID {
             return Err(box_err!("invalid peer id"));
         }
         let ps = PeerStorage::new(
@@ -638,9 +665,19 @@ impl Peer {
             want_rollback_merge_peers: Default::default(),
             check_stale_conf_ver: 0,
             check_stale_peers: vec![],
+            busy_on_apply: Some(false),
+            last_leader_committed_idx: None,
+            last_fetch_leader_committed_idx_time: None,
             encryption_key,
             encryption_buf: vec![],
             last_active_time: tikv_util::time::Instant::now_coarse(),
+            read_progress: Arc::new(RegionReadProgress::new(
+                region,
+                applied_index,
+                REGION_READ_PROGRESS_CAP,
+                peer_id,
+            )),
+            txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::Noop)),
         };
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {
@@ -803,6 +840,7 @@ impl Peer {
     pub fn set_region(
         &mut self,
         host: &coprocessor::CoprocessorHost,
+        reader: &mut ReadDelegate,
         region: metapb::Region,
         reason: RegionChangeReason,
     ) {
@@ -817,10 +855,18 @@ impl Peer {
         ) {
             self.mut_store().preprocessed_region = None;
         }
-        self.mut_store().set_region(region);
+        self.mut_store().set_region(region.clone());
         self.keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()).unwrap_or_default();
+        self.mut_store().set_region(region.clone());
+        let progress = ReadProgress::region(region);
+        // Always update read delegate's region to avoid stale region info after a
+        // follower becoming a leader.
+        self.maybe_update_read_progress(reader, progress);
 
+        // Update leader info
+        self.read_progress
+            .update_leader_info(self.leader_id(), self.term(), self.region());
         if !self.pending_remove {
             host.on_region_changed(
                 self.region(),
@@ -1455,6 +1501,13 @@ impl Peer {
                     self.heartbeat_pd(ctx);
                 }
                 StateRole::Follower => {
+                    if self.busy_on_apply.is_none() {
+                        let mut status = ctx.global.busy_apply_status.lock().unwrap();
+                        if status.rearm_peer_apply_tracking(self.peer_id()) {
+                            self.busy_on_apply = Some(false);
+                        }
+                    }
+                    self.reset_last_leader_committed_idx_tracking();
                     self.leader_lease.expire();
                     PdRunner::set_storage_size_metric(
                         self.region().get_id(),
@@ -1474,6 +1527,7 @@ impl Peer {
             }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
+            self.on_leader_changed(ss.leader_id, self.term());
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
             ctx.global.coprocessor_host.on_role_change(
@@ -1490,6 +1544,10 @@ impl Peer {
                 .snapshot_not_ready_peers
                 .borrow_mut()
                 .clear();
+        } else if let Some(hs) = ready.hs() {
+            if hs.get_term() != self.get_store().raft_state.term {
+                self.on_leader_changed(self.leader_id(), hs.get_term());
+            }
         }
         self.lead_transferee = self.raft_group.raft.lead_transferee.unwrap_or_default();
         let duration = start.saturating_elapsed();
@@ -1500,6 +1558,19 @@ impl Peer {
                 duration,
             );
         }
+    }
+
+    fn on_leader_changed(&mut self, leader_id: u64, term: u64) {
+        debug!(
+            "update leader info";
+            "region_id" => self.region_id,
+            "leader_id" => leader_id,
+            "term" => term,
+            "peer_id" => self.peer_id(),
+        );
+
+        self.read_progress
+            .update_leader_info(leader_id, term, self.region());
     }
 
     pub fn insert_peer_cache(&mut self, peer: metapb::Peer) {
@@ -1906,7 +1977,10 @@ impl Peer {
         let mut preprocess_ref = PreprocessRef::from_peer(self);
         let mut preprocess_errors = PreprocessErrors::default();
         for entry in &committed_entries {
-            if let Some(err) = preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry)
+            if let PreprocessResult::Rejected {
+                report_err: Some(err),
+                ..
+            } = preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry)
             {
                 preprocess_errors.insert_error(entry.term, entry.index, err);
             }
@@ -1994,46 +2068,87 @@ impl PreprocessErrors {
     }
 }
 
+#[must_use]
+#[derive(Debug)]
+pub enum PreprocessResult {
+    Ok,
+    Rejected {
+        reason: RejectedReason,
+        /// An optional error that should be reported to the original proposal
+        /// callback.
+        ///
+        /// Note: this does NOT necessarily mean applying this entry should
+        /// fail. It is used to preserve existing
+        /// callback/error-reporting semantics for cases that are intentionally
+        /// handled in preprocessing (e.g. some engine-meta validations).
+        report_err: Option<Error>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectedReason {
+    Duplicated,
+    EpochNotMatch,
+    PreprocessError,
+}
+
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
     /// `preprocess_committed_entry` would process entries from applied index
     /// (of kvengine, during restore from snapshot or backup). So it should
     /// be able to properly handle entries before `ShardMeta.seq`.
     ///
-    /// Return whether there is error during preprocessing committed entry which
-    /// should be informed caller by callback.
+    /// Returns the preprocessing result for the committed entry.
+    ///
+    /// The primary use is to let callers distinguish "skipped/rejected" from a
+    /// normal successful preprocessing, without relying on indirect side
+    /// effects like `apply_msgs` length changes.
     pub fn preprocess_committed_entry(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
-    ) -> Option<Error> {
+    ) -> PreprocessResult {
         debug_assert!(entry.index > 0, "{} invalid entry: {:?}", self.tag(), entry);
-        let mut preprocess_err = None;
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
-            return None;
+            return PreprocessResult::Rejected {
+                reason: RejectedReason::Duplicated,
+                report_err: None,
+            };
         }
         *self.preprocessed_index = entry.index;
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
-                    if let Err(e) = self.preprocess_change_set(ctx, entry, custom_req) {
-                        preprocess_err = Some(e);
+                    if let Err(err) = self.preprocess_change_set(ctx, entry, custom_req) {
+                        return PreprocessResult::Rejected {
+                            reason: RejectedReason::PreprocessError,
+                            report_err: Some(err),
+                        };
                     }
                 } else if is_txn_file_ref(custom_req.get_data()) {
-                    if let Err(e) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
-                        preprocess_err = Some(e);
+                    if let Err(err) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
+                        return PreprocessResult::Rejected {
+                            reason: RejectedReason::PreprocessError,
+                            report_err: Some(err),
+                        };
                     }
                 }
             } else {
                 if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
                     warn!("{} preprocess pending admin failed {:?}", self.tag(), err);
-                    return None;
+                    return PreprocessResult::Rejected {
+                        reason: RejectedReason::EpochNotMatch,
+                        report_err: None,
+                    };
                 }
                 let admin = cmd.get_admin_request();
                 if admin.has_splits() {
-                    if let Err(e) = self.preprocess_pending_splits(ctx, entry, &cmd) {
-                        preprocess_err = Some(e);
+                    if let Err(err) = self.preprocess_pending_splits(ctx, entry, &cmd) {
+                        return PreprocessResult::Rejected {
+                            reason: RejectedReason::PreprocessError,
+                            report_err: Some(err),
+                        };
                     }
                 } else if admin.has_prepare_merge() {
                     self.preprocess_prepare_merge(ctx, entry, &cmd);
@@ -2046,7 +2161,7 @@ impl PreprocessRef<'_> {
         } else if entry.entry_type != eraftpb::EntryType::EntryNormal {
             self.preprocess_conf_change(ctx, entry);
         }
-        preprocess_err
+        PreprocessResult::Ok
     }
 
     pub(crate) fn preprocess_change_set(
@@ -2126,6 +2241,25 @@ impl PreprocessRef<'_> {
                 );
                 check_key_in_region(&encode_key(file.get_smallest()), self.region)?;
                 check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
+            }
+        } else if cs.has_compaction() || cs.has_major_compaction() {
+            // Check if compaction output overlaps with existing files
+            // Handles both non-major (L0/L1Plus) and major compaction
+            if let Some((existed_file_id, output_file_id)) =
+                shard_meta.check_overlap_for_compaction(&cs)
+            {
+                rejected = true;
+                warn!(
+                    "compaction output overlaps with existing file";
+                    "region" => tag,
+                    "existed_file_id" => existed_file_id,
+                    "output_file_id" => output_file_id,
+                );
+                err = Some(Error::CompactionOverlap {
+                    region_id,
+                    existed_file_id,
+                    output_file_id,
+                });
             }
         }
         if let Some(kv) = ctx.kv {
@@ -3025,6 +3159,19 @@ impl Peer {
         // TODO(x) update commit group
         meta.set_region(region, self, RegionChangeReason::RestoreSnapshot);
         true
+    }
+
+    fn maybe_update_read_progress(&self, reader: &mut ReadDelegate, progress: ReadProgress) {
+        if self.pending_remove {
+            return;
+        }
+        debug!(
+            "update read progress";
+            "tag" => self.tag(),
+            "peer_id" => self.peer.get_id(),
+            "progress" => ?progress,
+        );
+        reader.update(progress);
     }
 
     /// Propose a request.
@@ -3958,8 +4105,10 @@ impl Peer {
         let mut resp = ctx.execute(&req, &Arc::new(region), read_index, None);
         if let Some(snap) = resp.snapshot.as_mut() {
             snap.txn_ext = Some(self.txn_ext.clone());
+            snap.txn_extra_op = self.txn_extra_op.load();
             snap.bucket_meta = self.buckets.as_ref().map(|b| b.meta.clone());
         }
+        resp.txn_extra_op = self.txn_extra_op.load();
         cmd_resp::bind_term(&mut resp.response, self.term());
         resp
     }
@@ -4006,6 +4155,55 @@ impl Peer {
             self.check_stale_conf_ver = check_conf_ver;
             self.check_stale_peers = check_peers;
         }
+    }
+
+    pub fn update_last_leader_committed_idx(&mut self, committed_index: u64) {
+        if self.is_leader() {
+            // Ignore.
+            return;
+        }
+
+        let local_committed_index = self.get_store().commit_index();
+        if committed_index < local_committed_index {
+            debug!(
+                "stale committed index";
+                "region_id" => self.region().get_id(),
+                "peer_id" => self.peer_id(),
+                "last_committed_index" => committed_index,
+                "local_index" => local_committed_index,
+            );
+        } else {
+            self.last_leader_committed_idx = Some(committed_index);
+            self.last_fetch_leader_committed_idx_time = None;
+            debug!(
+                "update last committed index from leader";
+                "region_id" => self.region().get_id(),
+                "peer_id" => self.peer_id(),
+                "last_committed_index" => committed_index,
+                "local_index" => local_committed_index,
+            );
+        }
+    }
+
+    pub fn needs_update_last_leader_committed_idx(&self) -> bool {
+        self.busy_on_apply.is_some() && self.last_leader_committed_idx.is_none()
+    }
+
+    #[inline]
+    pub fn reset_last_leader_committed_idx_tracking(&mut self) {
+        self.last_leader_committed_idx = None;
+        self.last_fetch_leader_committed_idx_time = None;
+    }
+
+    #[inline]
+    pub fn can_fetch_last_leader_committed_idx(&self, retry_interval: Duration) -> bool {
+        self.last_fetch_leader_committed_idx_time
+            .is_none_or(|last_fetch| last_fetch.saturating_elapsed() >= retry_interval)
+    }
+
+    #[inline]
+    pub fn mark_fetch_last_leader_committed_idx(&mut self) {
+        self.last_fetch_leader_committed_idx_time = Some(Instant::now_coarse());
     }
 }
 
@@ -4097,6 +4295,7 @@ impl ReadExecutor for RaftContext {
                 return Ok(RegionSnapshot::from_snapshot(
                     snap,
                     self.global.engines.kv.get_value_cache(),
+                    None,
                 ));
             }
         }

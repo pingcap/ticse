@@ -95,7 +95,7 @@ impl ColumnarTableReader {
         schema: Schema,
         filter_op: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
-    ) -> ColumnarTableReader {
+    ) -> table::Result<ColumnarTableReader> {
         let table_meta = columnar_file.get_table(schema.table_id);
         debug_assert_eq!(table_meta.table_id, schema.table_id);
         let packs_filter = filter_op
@@ -110,7 +110,7 @@ impl ColumnarTableReader {
             encryption_key.clone(),
             encryption_ver,
             packs_filter.clone(),
-        );
+        )?;
         let version_reader = ColumnarColumnReader::new(
             file.clone(),
             table_meta.version_column.clone(),
@@ -118,7 +118,7 @@ impl ColumnarTableReader {
             encryption_key.clone(),
             encryption_ver,
             packs_filter.clone(),
-        );
+        )?;
         let columns_readers = schema
             .columns
             .iter()
@@ -150,14 +150,14 @@ impl ColumnarTableReader {
                     )
                 }
             })
-            .collect();
-        ColumnarTableReader {
+            .collect::<table::Result<Vec<_>>>()?;
+        Ok(ColumnarTableReader {
             table_meta,
             schema,
             handle_reader,
             version_reader,
             columns_readers,
-        }
+        })
     }
 
     pub fn get_file(&self) -> Arc<dyn File> {
@@ -335,11 +335,11 @@ impl ColumnarColumnReader {
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
         packs_filter: Option<Arc<FilterOpResults>>,
-    ) -> ColumnarColumnReader {
+    ) -> table::Result<ColumnarColumnReader> {
         let pack_loader = PackLoader::new(file, col_meta.clone(), encryption_key, encryption_ver);
         let pack_buffer = ColumnBuffer::new_from_col_info(&col_meta.col_info);
         let default_val = if is_default_val {
-            parse_default_val(&col_meta.col_info)
+            parse_default_val(&col_meta.col_info)?
         } else {
             None
         };
@@ -348,7 +348,7 @@ impl ColumnarColumnReader {
             pack_loader.file.id(),
             col_meta.col_info.get_column_id(),
         );
-        ColumnarColumnReader {
+        Ok(ColumnarColumnReader {
             pack_loader,
             col_meta,
             pack_buffer,
@@ -361,7 +361,7 @@ impl ColumnarColumnReader {
             decryption_buf: vec![],
             packs_filter,
             tag,
-        }
+        })
     }
 
     pub(crate) async fn set_row_idx(&mut self, row_idx: usize) -> crate::table::Result<()> {
@@ -1451,44 +1451,62 @@ impl ColumnarReader for ColumnarMergeReader {
     }
 }
 
-pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
+pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<Vec<u8>>> {
     let mut default_val = col_info.get_default_val();
     if default_val.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let default_len = default_val.len();
     let flag = default_val.get_u8();
+    let col_id = col_info.get_column_id();
+    let tp = col_info.get_tp();
+    let decode_err = |err: &dyn std::fmt::Display| {
+        table::Error::Other(format!(
+            "failed to decode default value (col_id={}, tp={}, flag={}, len={}): {}",
+            col_id, tp, flag, default_len, err
+        ))
+    };
     let val = match flag {
-        INT_FLAG | DURATION_FLAG => decode_i64(&mut default_val).unwrap().to_le_bytes().to_vec(),
-        UINT_FLAG => decode_u64(&mut default_val).unwrap().to_le_bytes().to_vec(),
-        BYTES_FLAG => decode_bytes(&mut default_val, false).unwrap(),
-        COMPACT_BYTES_FLAG => decode_compact_bytes(&mut default_val).unwrap(),
+        INT_FLAG | DURATION_FLAG => decode_i64(&mut default_val)
+            .map_err(|e| decode_err(&e))?
+            .to_le_bytes()
+            .to_vec(),
+        UINT_FLAG => decode_u64(&mut default_val)
+            .map_err(|e| decode_err(&e))?
+            .to_le_bytes()
+            .to_vec(),
+        BYTES_FLAG => decode_bytes(&mut default_val, false).map_err(|e| decode_err(&e))?,
+        COMPACT_BYTES_FLAG => decode_compact_bytes(&mut default_val).map_err(|e| decode_err(&e))?,
         NIL_FLAG => {
-            return None;
+            return Ok(None);
         }
-        FLOAT_FLAG => decode_f64(&mut default_val).unwrap().to_le_bytes().to_vec(),
+        FLOAT_FLAG => decode_f64(&mut default_val)
+            .map_err(|e| decode_err(&e))?
+            .to_le_bytes()
+            .to_vec(),
         JSON_FLAG => default_val.to_vec(),
         VAR_INT_FLAG => decode_var_i64(&mut default_val)
-            .unwrap()
+            .map_err(|e| decode_err(&e))?
             .to_le_bytes()
             .to_vec(),
         VAR_UINT_FLAG => decode_var_u64(&mut default_val)
-            .unwrap()
+            .map_err(|e| decode_err(&e))?
             .to_le_bytes()
             .to_vec(),
         DECIMAL_FLAG => {
-            warn!("unimplemented decimal default");
-            return None;
+            let decimal = default_val.read_decimal().map_err(|e| decode_err(&e))?;
+            decode_decimal_as_int(col_info, &decimal)
         }
         VECTOR_FLOAT32_FLAG => {
             warn!("unimplemented vector default");
-            return None;
+            return Ok(None);
         }
         f => {
             warn!("parse default val get unknown flag {}", f);
-            return None;
+            return Ok(None);
         }
     };
-    Some(val)
+    Ok(Some(val))
 }
 
 pub struct ColumnarRowTableReader {
@@ -1511,7 +1529,7 @@ impl ColumnarRowTableReader {
         blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
-    ) -> ColumnarRowTableReader {
+    ) -> table::Result<ColumnarRowTableReader> {
         let mut prefix = encode_row_key(schema.table_id, 0);
         prefix.truncate(PREFIX_LEN);
         let is_int_handle = get_fixed_size(&schema.handle_column) > 0;
@@ -1519,10 +1537,10 @@ impl ColumnarRowTableReader {
             .columns
             .iter()
             .map(|col| parse_default_val(col))
-            .collect();
+            .collect::<table::Result<Vec<_>>>()?;
         let max_col_id = schema.max_col_id as i32;
 
-        ColumnarRowTableReader {
+        Ok(ColumnarRowTableReader {
             schema,
             iter,
             blob_tbls,
@@ -1533,7 +1551,7 @@ impl ColumnarRowTableReader {
             max_col_id,
             encryption_key,
             decryption_buf: vec![],
-        }
+        })
     }
 
     fn decode_row_columns(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
@@ -2018,7 +2036,7 @@ impl ColumnarReader for ColumnarConcatReader {
                 self.schema.clone(),
                 self.filter_op.clone(),
                 self.encryption_key.clone(),
-            );
+            )?;
             reader.seek(handle).await?;
             self.reader = Some(reader);
             self.idx = i;
@@ -2042,7 +2060,7 @@ impl ColumnarReader for ColumnarConcatReader {
                         self.schema.clone(),
                         self.filter_op.clone(),
                         self.encryption_key.clone(),
-                    );
+                    )?;
                     reader.seek(&[]).await?;
                     self.reader = Some(reader);
                 }
@@ -2062,7 +2080,7 @@ impl ColumnarReader for ColumnarConcatReader {
                 self.schema.clone(),
                 self.filter_op.clone(),
                 self.encryption_key.clone(),
-            );
+            )?;
             let (idents, count) = reader.get_remote_segments()?;
             seg_idents.extend(idents);
             seg_count += count;
@@ -2111,7 +2129,10 @@ pub mod tests {
     use tidb_query_datatype::{
         Collation::Utf8Mb4GeneralCi,
         FieldTypeTp,
-        codec::row::v2::encoder_for_test::{Column, RowEncoder},
+        codec::{
+            mysql::DecimalEncoder,
+            row::v2::encoder_for_test::{Column, RowEncoder},
+        },
         expr::EvalContext,
     };
 
@@ -2391,7 +2412,8 @@ pub mod tests {
                 None,
                 false,
                 encryption_key.clone(),
-            );
+            )
+            .unwrap();
             let mut block = Block::new(schema);
             let mut opts = ColumnarTableBuildOptions::default();
             opts.pack_max_row_count = 8;
@@ -2466,7 +2488,8 @@ pub mod tests {
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
             let columnar_file =
                 ColumnarFile::open(file, None, columnar_meta_cache.clone()).unwrap();
-            let mut reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
+            let mut reader =
+                ColumnarTableReader::new(&columnar_file, schema.clone(), None, None).unwrap();
             block_on(reader.seek(&0u64.to_le_bytes())).unwrap();
             let mut block = Block::new(&schema);
             block_on(reader.read(&mut block, 100)).unwrap();
@@ -2490,7 +2513,8 @@ pub mod tests {
                 schema.clone(),
                 None,
                 encryption_key.clone(),
-            );
+            )
+            .unwrap();
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -2511,7 +2535,8 @@ pub mod tests {
             if !columnar_file.has_table(schema.table_id) {
                 continue;
             }
-            let reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
+            let reader =
+                ColumnarTableReader::new(&columnar_file, schema.clone(), None, None).unwrap();
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -2823,7 +2848,8 @@ pub mod tests {
             cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
 
             let iter = cf_tbl.get_cf(WRITE_CF).new_iterator(false);
-            let row_reader = ColumnarRowTableReader::new(schema.clone(), iter, None, false, None);
+            let row_reader =
+                ColumnarRowTableReader::new(schema.clone(), iter, None, false, None).unwrap();
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(row_reader), 2, &schema, 200);
             block_on(compact_reader.set_unbounded_handle_range()).unwrap();
@@ -2910,6 +2936,52 @@ pub mod tests {
     }
 
     #[test]
+    fn test_read_decimal_column_default_value() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let (file, ref_row) = build_table(1, &schema, 0, 100, 100);
+
+        let mut schema_buf_builder = SchemaBufBuilder::new(1);
+        let mut columns = schema.columns.clone();
+        let mut column_info = ColumnInfo::new();
+        column_info.set_tp(FieldTypeTp::NewDecimal as i32);
+        column_info.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        column_info.set_column_len(10);
+        column_info.set_decimal(2);
+        let decimal = "12345678.90".parse::<Decimal>().unwrap();
+        let expected = decode_decimal_as_int(&column_info, &decimal);
+        let mut default_val = vec![DECIMAL_FLAG];
+        let res = default_val.write_decimal(&decimal, 10, 2).unwrap();
+        assert!(res.is_ok(), "unexpected decimal encode result: {:?}", res);
+        column_info.set_default_val(default_val);
+        column_info.set_column_id(100);
+        columns.push(column_info);
+        schema_buf_builder.columns(
+            schema.handle_column.clone(),
+            schema.version_column.clone(),
+            columns,
+            schema.pk_col_ids.clone(),
+            100,
+            schema.vector_indexes.clone(),
+            schema.fulltext_indexes.clone(),
+        );
+        let new_schema = Schema::new(schema_buf_builder.build());
+
+        // Add a new decimal column with default value to read.
+        let mut mvcc_reader = new_mvcc_reader(&new_schema, &[file], 110, None);
+        block_on(mvcc_reader.set_unbounded_handle_range()).unwrap();
+        let mut block = Block::new(&new_schema);
+        block_on(mvcc_reader.read_block(&mut block, 500)).unwrap();
+        let merged_refs = merge_refs(vec![ref_row], 0, Some(110), None, None);
+        verify_with_ref_rows(&block, &merged_refs);
+        let column = block.get_column(100);
+        assert_eq!(column.length(), block.handles.length());
+        for i in 0..block.handles.length() {
+            assert_eq!(column.get_value(i).unwrap(), expected.as_slice());
+        }
+    }
+
+    #[test]
     fn test_filter_reader_drained() {
         init_log_for_test();
         let schema = new_schema(1, false);
@@ -2959,7 +3031,8 @@ pub mod tests {
         let schema = Schema::new(schema_buf_builder.build());
 
         let iter = Box::new(crate::table::EmptyIterator);
-        let row_tbl_reader = ColumnarRowTableReader::new(schema.clone(), iter, None, true, None);
+        let row_tbl_reader =
+            ColumnarRowTableReader::new(schema.clone(), iter, None, true, None).unwrap();
         let mut block = Block::new(&schema);
         block.handles.push_value(&1_i64.to_le_bytes());
 
@@ -3008,7 +3081,8 @@ pub mod tests {
         let schema = Schema::new(schema_buf_builder.build());
 
         let iter = Box::new(crate::table::EmptyIterator);
-        let row_tbl_reader = ColumnarRowTableReader::new(schema.clone(), iter, None, true, None);
+        let row_tbl_reader =
+            ColumnarRowTableReader::new(schema.clone(), iter, None, true, None).unwrap();
         let mut block = Block::new(&schema);
         block.handles.push_value(&1_i64.to_le_bytes());
 
@@ -3021,6 +3095,85 @@ pub mod tests {
         match err {
             table::Error::SchemaOutOfDate(info) => assert!(info.contains("null_in_not_null")),
             other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_build_columnar_skips_virtual_generated_columns() {
+        init_log_for_test();
+        let table_id = 1;
+        let file_id = 1;
+
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+
+        // Simulate TiDB virtual generated column behavior: it may be NOT NULL, while
+        // the storage layer returns NULL placeholders and lets TiDB compute the real
+        // values later.
+        let mut col_3 = new_column_info(3);
+        col_3.set_tp(FieldTypeTp::LongLong as i32);
+        col_3.set_flag((FieldTypeFlag::NOT_NULL | FieldTypeFlag::VIRTUAL_GENERATED).bits() as i32);
+
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2, col_3],
+            vec![],
+            // max_col_id
+            3,
+            vec![],
+            vec![],
+        );
+        let full_schema = Schema::new(schema_buf_builder.build());
+        let storage_schema: Schema = full_schema
+            .retain_columns(|col| !crate::table::columnar::is_virtual_generated_column(col))
+            .into();
+
+        let mut block = Block::new(&storage_schema);
+        for i in 0..10_i64 {
+            block.handles.push_value(&i.to_le_bytes());
+            block.versions.push_version(100, false);
+            block.columns[0].push_value(&i.to_le_bytes());
+            block.columns[1].push_value(format!("v{i}").as_bytes());
+        }
+
+        let mut file_builder = ColumnarFileBuilder::new(file_id, Some(100.into()), None);
+        let mut opts = ColumnarTableBuildOptions::default();
+        opts.pack_max_row_count = 8;
+        opts.pack_max_size = 256;
+        let mut table_builder =
+            ColumnarTableBuilder::new(storage_schema.clone(), opts, None, file_id, 0);
+        let mut offset = 0;
+        while offset < block.length() {
+            offset = table_builder.append_block(&block, offset);
+        }
+        file_builder.add_table(table_builder);
+        let (file_data, _) = file_builder.build();
+        let file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, file_data.into()));
+        let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+
+        // The virtual column (col_id=3) should not be materialized in the columnar
+        // file.
+        let table_meta = columnar_file.get_table(table_id);
+        assert!(!table_meta.columns.contains_key(&3));
+
+        // But it should still be readable as NULL placeholder via the missing-column
+        // path.
+        let mut reader =
+            ColumnarTableReader::new(&columnar_file, full_schema.clone(), None, None).unwrap();
+        block_on(reader.seek(&0_i64.to_le_bytes())).unwrap();
+        let mut out = Block::new(&full_schema);
+        let read = block_on(reader.read(&mut out, 20)).unwrap();
+        assert_eq!(read, 10);
+        let virtual_col = out.get_column(3);
+        assert!(virtual_col.is_nullable());
+        for i in 0..read {
+            assert!(virtual_col.get_value(i).is_none());
         }
     }
 }

@@ -8,7 +8,7 @@ use crate::store::TERM_KEY;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RaftApplyState {
-    pub(crate) applied_index: u64,
+    pub applied_index: u64,
     pub(crate) applied_index_term: u64,
 }
 
@@ -27,6 +27,14 @@ impl RaftApplyState {
             applied_index,
             applied_index_term,
         }
+    }
+
+    pub fn get_applied_index(&self) -> u64 {
+        self.applied_index
+    }
+
+    pub fn get_applied_index_term(&self) -> u64 {
+        self.applied_index_term
     }
 
     pub(crate) fn from_snapshot(snap: &kvenginepb::Snapshot) -> Self {
@@ -116,6 +124,14 @@ pub struct RaftTruncatedState {
 }
 
 impl RaftTruncatedState {
+    pub fn get_index(&self) -> u64 {
+        self.truncated_index
+    }
+
+    pub fn get_term(&self) -> u64 {
+        self.truncated_index_term
+    }
+
     pub(crate) fn marshal(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(16);
         buf.put_u64_le(self.truncated_index_term);

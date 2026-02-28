@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
 use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
@@ -14,7 +14,7 @@ use kvproto::{
 };
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
-use raftstore::store::util::KeysInfoFormatter;
+use raftstore::store::{fsm::ChangeObserver, util::KeysInfoFormatter};
 use tikv_util::time::Instant;
 
 use super::{Peer, PeerInbox, RaftApplyState};
@@ -167,6 +167,11 @@ pub(crate) enum ApplyMsg {
     },
     ResumeTxnFile(u64 /* commit index */),
     TriggerRefreshShardStates,
+    Change {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        cb: Callback,
+    },
 }
 
 impl ApplyMsg {
@@ -208,13 +213,16 @@ pub enum StoreMsg {
     PrepareMerge {
         region_id: u64,
         req: RaftCmdRequest,
+        callback: Callback,
     },
     CheckMerge(u64),
     Stop,
+    #[cfg(any(test, feature = "testexport"))]
+    PdStoreHeartbeatTick,
 }
 
 impl fmt::Debug for StoreMsg {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // dummy implementation for debug peer message.
         write!(f, "StoreMsg")
     }
@@ -493,7 +501,17 @@ impl fmt::Debug for Callback {
 /// messages to Raft groups to update some important internal status.
 #[derive(Debug)]
 pub enum SignificantMsg {
-    StoreUnreachable { store_id: u64 },
+    StoreUnreachable {
+        store_id: u64,
+    },
+    /// Capture changes of a region.
+    CaptureChange {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        callback: Callback,
+        can_apply: bool,
+    },
+    LeaderCallback(Callback),
 }
 
 /// Message that will be sent to a peer.
