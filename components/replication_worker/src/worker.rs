@@ -870,15 +870,21 @@ impl ReplicationWorker {
         }
 
         // Check if all transactions with `start_ts <= checkpoint_ts` have been
-        // committed.
-        let resolved_ts = delegate.resolver.as_ref().and_then(|x| x.resolved_ts());
-        let checkpoint_resolved = resolved_ts
-            .is_some_and(|resolved_ts| request.checkpoint_ts <= resolved_ts.into_inner());
+        // seen (committed or prewritten).
+        // When `safe_target_ts` is not available (region is not synced to committed),
+        // fall back to resolved_ts (committed).
+        let safe_target_ts = self
+            .merged_engine
+            .get_region_progress(region_id)
+            .and_then(|pr| pr.get_safe_target_ts())
+            .or_else(|| delegate.resolver.as_ref().and_then(|x| x.resolved_ts()));
+        let checkpoint_is_seen = safe_target_ts
+            .is_some_and(|safe_target_ts| request.checkpoint_ts <= safe_target_ts.into_inner());
 
         let (init_id, init_alive_opt) = match delegate.requests.add(
             &request,
             conn_id,
-            checkpoint_resolved,
+            checkpoint_is_seen,
         ) {
             Ok(init_id) => init_id,
             Err(current_state) => {
@@ -890,7 +896,7 @@ impl ReplicationWorker {
 
         // `init_alive_opt` is `Some` when state is `Initializing`.
         if let Some(init_alive) = init_alive_opt {
-            debug_assert!(checkpoint_resolved);
+            debug_assert!(checkpoint_is_seen);
             let mut register_handler = RegisterHandler::new(
                 conn_id,
                 &request,
@@ -906,7 +912,7 @@ impl ReplicationWorker {
                 .spawn(async move { register_handler.handle_register().await });
         } else {
             info!("{} cdc register: blocked", tag;
-                "req" => ?request, "conn" => ?conn_id, "resolved_ts" => ?resolved_ts);
+                "req" => ?request, "conn" => ?conn_id, "safe_target_ts" => ?safe_target_ts);
         }
         Ok(())
     }
@@ -1280,7 +1286,9 @@ impl ReplicationWorker {
                             .or_default()
                             .push(region_id);
                         req_info.resolved_ts = ts;
-                    } else if let Some(init_id) = req_info.state.can_resume_by_resolved_ts(ts) {
+                    } else if let Some(init_id) =
+                        req_info.state.can_resume_by_safe_target_ts(safe_target_ts)
+                    {
                         resume_reqs.push((*req_key, init_id));
                     }
                 }
