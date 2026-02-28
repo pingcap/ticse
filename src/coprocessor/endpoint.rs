@@ -209,6 +209,7 @@ impl<E: Engine> Endpoint<E> {
         remote_cop_url: String,
         remote_cop_min_blocks_size: usize,
         remote_cop_num_ranges: usize,
+        cop_min_process_duration: Duration,
     ) {
         let pool = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -223,6 +224,7 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_url,
             remote_cop_min_blocks_size,
             remote_cop_num_ranges,
+            cop_min_process_duration,
             self.security_mgr.clone(),
             pool.handle().clone(),
             self.status_addr.clone(),
@@ -360,7 +362,10 @@ impl<E: Engine> Endpoint<E> {
                 } else {
                     ReqTag::index
                 };
-
+                let lazy_remote_pattern = self
+                    .remote_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.extract(context.keyspace_id, &ranges, &dag));
                 req_ctx = ReqContext::new(
                     tag,
                     context,
@@ -371,6 +376,7 @@ impl<E: Engine> Endpoint<E> {
                     start_ts.into(),
                     cache_match_version,
                     self.perf_level,
+                    lazy_remote_pattern,
                 );
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
@@ -445,6 +451,7 @@ impl<E: Engine> Endpoint<E> {
                     start_ts.into(),
                     cache_match_version,
                     self.perf_level,
+                    None,
                 );
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorAnalyze;
@@ -496,6 +503,7 @@ impl<E: Engine> Endpoint<E> {
                     start_ts.into(),
                     cache_match_version,
                     self.perf_level,
+                    None,
                 );
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorChecksum;
@@ -576,6 +584,7 @@ impl<E: Engine> Endpoint<E> {
         semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
+        remote_ctx: Option<RemoteContext>,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         read_limiter: Option<ReadLimiter>,
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
@@ -960,7 +969,17 @@ impl<E: Engine> Endpoint<E> {
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
         let processed_size = storage_stats.processed_size;
+        let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
+        if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
+            if let Some(remote_ctx) = remote_ctx {
+                remote_ctx.report_lazy_remote_pattern(
+                    lazy_remote_pattern,
+                    processed_size,
+                    processed_time,
+                );
+            }
+        }
         let (exec_details, exec_details_v2) = tracker.get_exec_details();
         tracker.on_finish_all_items();
 
@@ -1041,6 +1060,7 @@ impl<E: Engine> Endpoint<E> {
         } else {
             (None, None)
         };
+        let remote_ctx = self.remote_ctx.clone();
         let res = self
             .read_pool
             .spawn_handle(
@@ -1048,6 +1068,7 @@ impl<E: Engine> Endpoint<E> {
                     self.semaphore.clone(),
                     tracker,
                     handler_builder,
+                    remote_ctx,
                     resource_publisher,
                     self.read_limiter.clone(),
                     keyspace_read_limiter,
@@ -1407,6 +1428,7 @@ impl<E: Engine> Endpoint<E> {
             req.start_ts.into(),
             None,
             self.perf_level,
+            None,
         );
         let check_mem_res =
             Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx, None);
@@ -1533,6 +1555,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<
                 start_ts.into(),
                 cache_match_version,
                 PerfLevel::Uninitialized,
+                None,
             );
             // FIXME: Fix the `Locked` error of async commit.
             req_ctx_inner.bypass_locks = TsSet::All;
@@ -1595,6 +1618,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<
                 start_ts.into(),
                 cache_match_version,
                 PerfLevel::Uninitialized,
+                None,
             );
             Box::new(
                 statistics::analyze::AnalyzeContext::<_, F>::new(
@@ -1638,6 +1662,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<
                 cache_match_version,
                 // FIXME: How do we set this?
                 PerfLevel::Uninitialized,
+                None,
             );
             with_tls_tracker(|tracker| {
                 tracker.req_info.request_type = RequestType::CoprocessorChecksum;
@@ -2301,6 +2326,7 @@ mod tests {
             TimeStamp::max(),
             None,
             PerfLevel::EnableCount,
+            None,
         );
         block_on(copr.handle_unary_request(outdated_req_ctx, handler_builder)).unwrap_err();
     }
