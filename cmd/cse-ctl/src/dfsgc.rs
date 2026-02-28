@@ -532,8 +532,8 @@ impl GcWorker {
                 .await;
             stat.lock().await.removed += 1;
             info!(
-                "{}.{} ({}) is removed (not in valid_files, size={})",
-                s3_obj.file_id, s3_obj.ftype, &s3_obj.key, s3_obj.size
+                "{}.{} ({}) is removed",
+                s3_obj.file_id, s3_obj.ftype, &s3_obj.key
             );
         } else if let Some(gc_lifetime) = self.gc_lifetime {
             let duration = *start_time - s3_obj.last_modified;
@@ -544,13 +544,12 @@ impl GcWorker {
                     return Err(Error::DfsError(err));
                 } else {
                     info!(
-                        "{}.{} ({}) is permanently removed, removed at {} ({:.2} min), size={}",
+                        "{}.{} ({}) is permanently removed, removed at {} ({:.2} min)",
                         s3_obj.file_id,
                         s3_obj.ftype,
                         &s3_obj.key,
                         s3_obj.last_modified,
-                        duration.num_seconds() as f64 / 60.0,
-                        s3_obj.size
+                        duration.num_seconds() as f64 / 60.0
                     );
                     stat.lock().await.permanently_removed += 1;
                 }
