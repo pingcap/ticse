@@ -60,7 +60,7 @@ impl PinnedShardPolicy for TidbMetaPinnedShardPolicy {
         } else {
             Self::trim_keyspace(snapshot.get_outer_end())
         };
-        merged_engine::util::ranges_intersect(
+        crate::util::ranges_intersect(
             start,
             end,
             &TIDB_META_INNER_START_KEY,
@@ -74,7 +74,7 @@ impl PinnedShardPolicy for TidbMetaPinnedShardPolicy {
         let (start_enc, end_enc) = Self::tidb_meta_key_range_encoded(keyspace_id);
         // Region keys are memcomparable-encoded, so direct encoded-range
         // intersection preserves correctness without decoding bytes.
-        merged_engine::util::ranges_intersect(
+        crate::util::ranges_intersect(
             region.get_start_key(),
             region.get_end_key(),
             &start_enc,
@@ -87,7 +87,7 @@ impl PinnedShardPolicy for TidbMetaPinnedShardPolicy {
     }
 
     fn should_pin_inner_range(&self, start_key: &[u8], end_key: &[u8]) -> bool {
-        merged_engine::util::ranges_intersect(
+        crate::util::ranges_intersect(
             start_key,
             end_key,
             &TIDB_META_INNER_START_KEY,

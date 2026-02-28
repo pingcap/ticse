@@ -247,7 +247,6 @@ impl Engine {
             return Ok(());
         };
 
-        const MAX_ERR_LOG: usize = 10;
         let start_time = Instant::now_coarse();
         info!("load_shards: start load parents");
         let mut parents = HashMap::new();
@@ -281,14 +280,12 @@ impl Engine {
 
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
-        let concurrency = std::cmp::max(1, std::cmp::min(concurrency, metas.len()));
         let load_shards_time = Instant::now_coarse();
         info!("load_shards: start"; "shards" => metas.len(), "concurrency" => concurrency);
         let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
         for _ in 0..concurrency {
             token_tx.send(true).unwrap();
         }
-        let (err_tx, err_rx) = tikv_util::mpsc::bounded(MAX_ERR_LOG);
         for meta in metas.values() {
             tikv_util::set_current_region(meta.id);
             let meta = meta.clone();
@@ -303,45 +300,20 @@ impl Engine {
                     .unwrap()
             });
             let load_table_filter = load_table_filter.clone();
-            let err_tx = err_tx.clone();
             spawn_anonymous_thread_with!(move || {
                 tikv_util::set_current_region(meta.id);
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let shard = engine.load_and_ingest_shard(
-                        &meta,
-                        load_table_filter,
-                        recoverer.meta_pack_reader(),
-                    )?;
-                    if let Some(parent) = parent_shard {
-                        shard.add_parent_data(parent)
-                    }
-                    recoverer.recover(&engine, &shard, &meta, false)?;
-                    Result::<()>::Ok(())
-                }));
-                let res = match res {
-                    Ok(res) => res,
-                    Err(panic) => Err(Error::Other(box_err!(
-                        "{} load_shards task panicked: {}",
-                        meta.tag(),
-                        panic_payload_to_string(panic)
-                    ))),
-                };
-                if let Err(err) = res {
-                    let _ = err_tx.try_send((meta.tag(), err));
+                let shard = engine
+                    .load_and_ingest_shard(&meta, load_table_filter, recoverer.meta_pack_reader())
+                    .unwrap();
+                if let Some(parent) = parent_shard {
+                    shard.add_parent_data(parent)
                 }
-                let _ = token_tx.send(true);
+                recoverer.recover(&engine, &shard, &meta, false).unwrap();
+                token_tx.send(true).unwrap();
             });
         }
         for _ in 0..concurrency {
             token_rx.recv().unwrap();
-        }
-
-        let mut first_err: Option<Error> = None;
-        while let Ok((tag, err)) = err_rx.try_recv() {
-            error!("{} load_shards failed: {:?}", tag, err);
-            if first_err.is_none() {
-                first_err = Some(err);
-            }
         }
 
         let end_time = Instant::now_coarse();
@@ -357,9 +329,6 @@ impl Engine {
             "takes" => ?total_dur,
             "load_parents" => ?load_parents_dur,
         );
-        if let Some(err) = first_err {
-            return Err(err);
-        }
         Ok(())
     }
 
@@ -401,17 +370,7 @@ impl Engine {
                 Ok(())
             };
             spawn_anonymous_thread_with!(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tikv_util::init_task_local_sync(task)
-                }));
-                let res = match res {
-                    Ok(res) => res,
-                    Err(panic) => Err(Error::Other(box_err!(
-                        "prepare_shards task panicked: {}",
-                        panic_payload_to_string(panic)
-                    ))),
-                };
-                let _ = result_tx.send(res);
+                let _ = result_tx.send(tikv_util::init_task_local_sync(task));
             });
             if msg_count < concurrency {
                 msg_count += 1;
@@ -1564,16 +1523,6 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
         IaCtx::Enabled(ia_mgr, Arc::new(meta_paths))
     } else {
         IaCtx::Disabled
-    }
-}
-
-fn panic_payload_to_string(panic: Box<dyn std::any::Any + Send + 'static>) -> String {
-    if let Some(s) = panic.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = panic.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_string()
     }
 }
 

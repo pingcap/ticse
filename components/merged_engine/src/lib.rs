@@ -5,7 +5,7 @@
 mod error;
 mod manifest;
 mod preprocessor;
-pub mod util;
+mod util;
 
 use std::{
     cmp,
