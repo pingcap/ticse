@@ -2385,7 +2385,7 @@ impl ReplicationWorker {
             self.remove_region(region_id);
         }
     }
-    
+
     fn remove_stale_delegate(&mut self, tag: ShardTag, region_id: u64, error: cdcpb::Error) {
         if let Some(mut delegate) = self.region_delegates.remove(&region_id) {
             debug!("{} remove_stale_delegate: send error to requests", tag;
