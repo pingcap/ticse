@@ -866,7 +866,14 @@ impl Default for Config {
             register: false,
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
-            cop_cache_size: ReadableSize::gb(1),
+            // CacheFs is the only large resident memory consumer on cop worker.
+            // Default to 50% system memory since there is no disk I/O (no page
+            // cache needed), leaving the rest for runtime and safety margin.
+            // Note: moka cache can temporarily exceed this limit because
+            // evicted entries may still be referenced (held by Arc) until
+            // in-flight requests finish. The 50% headroom covers this
+            // overshoot plus tokio/gRPC runtime overhead.
+            cop_cache_size: ReadableSize(SysQuota::memory_limit_in_bytes() / 2),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
@@ -973,5 +980,19 @@ mod tests {
 
         // Reset for other tests.
         log_wrappers::set_redact_info_log(false);
+    }
+
+    #[test]
+    fn test_cop_cache_size_default() {
+        let cfg = Config::default();
+        let total_mem = SysQuota::memory_limit_in_bytes();
+        assert_eq!(cfg.cop_cache_size, ReadableSize(total_mem / 2));
+    }
+
+    #[test]
+    fn test_cop_cache_size_override() {
+        let toml = r#"cop-cache-size = "1GiB""#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.cop_cache_size, ReadableSize::gb(1));
     }
 }

@@ -1,7 +1,10 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod encryption_meta;
+#[cfg(test)]
+mod encryption_meta_gen_tests;
 mod encryption_meta_sync;
+mod metrics;
 mod profile;
 
 use std::{
@@ -106,8 +109,6 @@ use crate::{
     tikv_util::codec::number::NumberEncoder,
 };
 
-mod metrics;
-
 static TIMER_CANCELED: &str = "tokio timer canceled";
 
 #[cfg(feature = "failpoints")]
@@ -116,6 +117,31 @@ static MISSING_NAME: &[u8] = b"Missing param name";
 static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
+// NOTE: We must set a non-empty session_id_context when mTLS is enabled.
+//
+// OpenSSL requires this to safely support TLS session resumption on the server
+// when client certificate verification is enabled (SSL_VERIFY_PEER /
+// FAIL_IF_NO_PEER_CERT). Otherwise session resumption may fail with:
+//
+//     "session id context uninitialized"
+//
+// or the server may reject resumed handshakes with an internal TLS error.
+//
+// The session_id_context acts as a *namespace for resumable sessions*. It
+// prevents a session created under one TLS authentication policy from being
+// resumed under another policy (e.g. different listener, different client CA
+// set, different verification mode).
+//
+// Because TiKV never shares TLS sessions across different TiKV instances and
+// never shares TLS sessions between the gRPC and HTTP listeners, it's
+// sufficient to use a static string that is non-empty and different from gRPC
+// listener's session_id_context which is "grpc".
+//
+// Strategy:
+//   * One constant value.
+//   * Independent of hostname / pod / store id
+//   * Short (OpenSSL requires <= 32 bytes)
+const STATUS_SERVER_TLS_SESSION_ID_CONTEXT: &[u8] = b"tikv-status-server";
 
 const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Default thread pool size for DFS::s3.
@@ -2667,6 +2693,7 @@ impl StatusServer {
             acceptor.set_ca_file(&self.security_config.ca_path)?;
             acceptor.set_certificate_chain_file(&self.security_config.cert_path)?;
             acceptor.set_private_key_file(&self.security_config.key_path, SslFiletype::PEM)?;
+            acceptor.set_session_id_context(STATUS_SERVER_TLS_SESSION_ID_CONTEXT)?;
             if !self.security_config.cert_allowed_cn.is_empty() {
                 acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
             }
@@ -3020,4 +3047,211 @@ fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTa
 }
 
 #[cfg(test)]
-mod encryption_meta_gen_tests;
+mod tests {
+    use std::{
+        future::Future,
+        io::{Read, Write},
+        net::TcpStream,
+        path::PathBuf,
+        pin::Pin,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+    };
+
+    use cloud_encryption::MasterKey;
+    use concurrency_manager::ConcurrencyManager;
+    use file_system::IoRateLimiter;
+    use kvengine::limiter::StoreLimiter;
+    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+    use rfengine::RfEngineConfig;
+    use rfstore::{
+        store::{
+            initial_region, prepare_bootstrap_cluster, Engines, MetaChangeListener, RecoverHandler,
+            StoreMsg,
+        },
+        RaftRouter,
+    };
+    use security::{SecurityConfig, SecurityManager};
+    use tikv::config::ConfigController;
+
+    use super::*;
+
+    fn cert_path(name: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../test_util/data")
+            .join(name)
+            .display()
+            .to_string()
+    }
+
+    fn test_security_cfg(allowed_cn: Vec<String>) -> SecurityConfig {
+        SecurityConfig {
+            ca_path: cert_path("ca.pem"),
+            cert_path: cert_path("server.pem"),
+            key_path: cert_path("key.pem"),
+            override_ssl_target: String::new(),
+            cert_allowed_cn: allowed_cn.into_iter().collect(),
+            redact_info_log: Some(true),
+            encryption: Default::default(),
+            master_key: Default::default(),
+        }
+    }
+
+    struct TestPdClient;
+    impl PdClient for TestPdClient {}
+    impl security::GetSecurityManager for TestPdClient {}
+
+    struct TestIdAllocator(AtomicU64);
+
+    impl TestIdAllocator {
+        fn new(initial: u64) -> Self {
+            Self(AtomicU64::new(initial))
+        }
+    }
+
+    impl kvengine::IdAllocator for TestIdAllocator {
+        fn alloc_id(&self, count: usize) -> kvengine::Result<Vec<u64>> {
+            let last = self.0.fetch_add(count as u64, Ordering::Relaxed);
+            Ok(((last + 1)..=(last + count as u64)).collect())
+        }
+
+        fn alloc_id_async<'life0, 'async_trait>(
+            &'life0 self,
+            count: usize,
+        ) -> Pin<Box<dyn Future<Output = kvengine::Result<Vec<u64>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.alloc_id(count) })
+        }
+    }
+
+    fn open_test_engines() -> (Engines, tempfile::TempDir) {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+
+        let mut cfg = RfEngineConfig::default();
+        cfg.wal_sync_dir = data_dir.join("wal").display().to_string();
+        let rfengine = rfengine::RfEngine::open(
+            data_dir.join("rfengine").as_path(),
+            &cfg,
+            Some(data_dir),
+            None,
+        )
+        .unwrap();
+
+        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let store_limiter = Arc::new(StoreLimiter::dummy());
+        let (sender, _) = tikv_util::mpsc::unbounded::<StoreMsg>();
+        let meta_change_listener = Box::new(MetaChangeListener {
+            sender: sender.clone(),
+        });
+
+        let dfs = Arc::new(kvengine::dfs::InMemFs::new());
+        let recoverer = RecoverHandler::new(rfengine.clone());
+        let mut meta_iter = recoverer.clone();
+        let id_allocator = Arc::new(TestIdAllocator::new(100));
+
+        let kv_cfg = kvengine::config::Config::default();
+        let mut kv_opts = kvengine::Options::default();
+        kv_opts.local_dir = data_dir.to_path_buf();
+
+        let kvengine = kvengine::Engine::open(
+            dfs,
+            Arc::new(kv_opts),
+            kv_cfg,
+            &mut meta_iter,
+            recoverer,
+            id_allocator,
+            meta_change_listener,
+            rate_limiter,
+            store_limiter,
+            MasterKey::new(&[1u8; 32]),
+            Arc::new(SecurityManager::default()),
+        )
+        .unwrap();
+
+        let engines = Engines::new(kvengine, rfengine, tikv_util::mpsc::unbounded(), None);
+        let region = initial_region(1, 1, 1);
+        prepare_bootstrap_cluster(&engines, &region, 1).unwrap();
+
+        (engines, temp_dir)
+    }
+
+    #[test]
+    fn test_cloud_status_service_tls_resumption() {
+        test_util::init_log_for_test();
+
+        let security_config = Arc::new(test_security_cfg(vec!["tikv-server".to_string()]));
+        let (engines, _engine_tmp_dir) = open_test_engines();
+        let (peer_sender, _) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+
+        let mut status_server = StatusServer::new(
+            1,
+            ConfigController::default(),
+            security_config,
+            router,
+            engines.kv.clone(),
+            engines.raft.clone(),
+            ConcurrencyManager::new_for_test(1.into()),
+            Arc::new(TestPdClient),
+        )
+        .unwrap();
+        status_server.start("127.0.0.1:0".to_owned()).unwrap();
+
+        let mut ssl = SslConnector::builder(SslMethod::tls()).unwrap();
+        ssl.set_certificate_file(&cert_path("server.pem"), SslFiletype::PEM)
+            .unwrap();
+        ssl.set_private_key_file(&cert_path("key.pem"), SslFiletype::PEM)
+            .unwrap();
+        ssl.set_verify(SslVerifyMode::NONE);
+        let ssl = ssl.build();
+
+        let status_addr = status_server.listening_addr();
+        let addr = status_addr.to_string();
+        let domain = status_addr.ip().to_string();
+        let request = format!("GET /status HTTP/1.0\r\nHost: {}\r\n\r\n", addr);
+
+        let mut first_conn = ssl
+            .connect(domain.as_str(), TcpStream::connect(addr.as_str()).unwrap())
+            .unwrap();
+        first_conn.write_all(request.as_bytes()).unwrap();
+        let mut first_resp = String::new();
+        first_conn.read_to_string(&mut first_resp).unwrap();
+        assert!(
+            first_resp.starts_with("HTTP/1.0 200"),
+            "unexpected first response: {}",
+            first_resp
+        );
+        let first_session = first_conn.ssl().session().unwrap().to_owned();
+
+        let mut second_connect = ssl.configure().unwrap();
+        unsafe {
+            // SAFETY: `first_session` was created from a previous handshake using
+            // the same `SslConnector` context.
+            second_connect.set_session(&first_session).unwrap();
+        }
+        let mut second_conn = second_connect
+            .connect(domain.as_str(), TcpStream::connect(addr.as_str()).unwrap())
+            .unwrap();
+        assert!(
+            second_conn.ssl().session_reused(),
+            "expected second handshake to reuse previous TLS session"
+        );
+        second_conn.write_all(request.as_bytes()).unwrap();
+        let mut second_resp = String::new();
+        second_conn.read_to_string(&mut second_resp).unwrap();
+        assert!(
+            second_resp.starts_with("HTTP/1.0 200"),
+            "unexpected second response: {}",
+            second_resp
+        );
+
+        status_server.stop();
+    }
+}
