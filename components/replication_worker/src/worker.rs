@@ -870,21 +870,25 @@ impl ReplicationWorker {
         }
 
         // Check if all transactions with `start_ts <= checkpoint_ts` have been
-        // seen (committed or prewritten).
-        // When `safe_target_ts` is not available (region is not synced to committed),
-        // fall back to resolved_ts (committed).
+        // seen (committed or prewritten). Prefer merged_engine `safe_target_ts`.
+        // When it is unavailable (region is not synced), fall back to resolver
+        // `resolved_ts`.
         let safe_target_ts = self
             .merged_engine
             .get_region_progress(region_id)
-            .and_then(|pr| pr.get_safe_target_ts())
-            .or_else(|| delegate.resolver.as_ref().and_then(|x| x.resolved_ts()));
-        let checkpoint_is_seen = safe_target_ts
-            .is_some_and(|safe_target_ts| request.checkpoint_ts <= safe_target_ts.into_inner());
+            .and_then(|progress| progress.get_safe_target_ts());
+        let resolved_ts = delegate
+            .resolver
+            .as_ref()
+            .and_then(|resolver| resolver.resolved_ts());
+        let seen_up_to_ts = safe_target_ts.or(resolved_ts);
+        let can_initialize = seen_up_to_ts
+            .is_some_and(|seen_up_to_ts| request.checkpoint_ts <= seen_up_to_ts.into_inner());
 
         let (init_id, init_alive_opt) = match delegate.requests.add(
             &request,
             conn_id,
-            checkpoint_is_seen,
+            can_initialize,
         ) {
             Ok(init_id) => init_id,
             Err(current_state) => {
@@ -896,7 +900,7 @@ impl ReplicationWorker {
 
         // `init_alive_opt` is `Some` when state is `Initializing`.
         if let Some(init_alive) = init_alive_opt {
-            debug_assert!(checkpoint_is_seen);
+            debug_assert!(can_initialize);
             let mut register_handler = RegisterHandler::new(
                 conn_id,
                 &request,
@@ -912,7 +916,10 @@ impl ReplicationWorker {
                 .spawn(async move { register_handler.handle_register().await });
         } else {
             info!("{} cdc register: blocked", tag;
-                "req" => ?request, "conn" => ?conn_id, "safe_target_ts" => ?safe_target_ts);
+                "req" => ?request,
+                "conn" => ?conn_id,
+                "safe_target_ts" => ?safe_target_ts,
+                "resolved_ts" => ?resolved_ts);
         }
         Ok(())
     }
