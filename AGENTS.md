@@ -27,6 +27,7 @@
   It is critical to learn design decisions and invariants of each component before you plan or start changes to ensure you are on the right track.
 - Update the MAINTAINER_GUIDE.md after your changes if necessary.
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
+- Do not run multiple `cargo` commands concurrently; they contend on package cache locks and will block with `Blocking waiting for file lock on package cache`.
 - Always ensure format and lint is ok (`make format` and `make clippy`) before you finish your work.
 - **NEVER** use git to discard or revert any changes not made by you - they are proposely changed by user and you should live with that.
 
