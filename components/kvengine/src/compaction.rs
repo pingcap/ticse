@@ -6605,20 +6605,6 @@ async fn update_vector_index(
                 .await?;
         vector_index_files.push(vec_idx_file);
     }
-    // TODO: remove this after servers upgraded.
-    // Read env `ALLOW_EMPTY_VECTOR_INDEX` to decide whether to allow empty vector
-    // index files. value "true", allow; other values or unset, deny.
-    let allow_empty_vector_index =
-        std::env::var("ALLOW_EMPTY_VECTOR_INDEX").unwrap_or_default() == "true";
-    if !allow_empty_vector_index && vector_index_files.is_empty() {
-        info!(
-            "update vector index denied due to no files created {:?}",
-            ret
-        );
-        return Err(CompactionNotRetryable(
-            "no vector index files created".to_string(),
-        ));
-    }
     ret.set_added(vector_index_files.into());
     info!("update vector index result {:?}", ret);
     Ok(ret)
