@@ -300,6 +300,10 @@ impl ReplicationWorker {
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
+        merged_engine.register_region_change_observer(
+            100,
+            BoxRegionChangeObserver::new(lazy_load::DestroyedRegionObserver::new(tx.clone())),
+        );
 
         let shard_load_state = match &load_shards_mode {
             LoadShardsMode::Lazy { pinned_policy } => {
@@ -669,6 +673,13 @@ impl ReplicationWorker {
             } => {
                 tikv_util::set_current_region(region_id);
                 self.handle_applied_admin(region_id, region_version, admin);
+            }
+            CdcMsg::RegionDestroyed {
+                region_id,
+                region_version,
+            } => {
+                tikv_util::set_current_region(region_id);
+                self.handle_region_destroyed(region_id, region_version);
             }
             CdcMsg::EnsurePinnedShardLoaded { region_id, trigger } => {
                 tikv_util::set_current_region(region_id);
@@ -1491,7 +1502,6 @@ impl ReplicationWorker {
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;
                 }
-                self.cleanup_stale_delegates_after_sync();
                 Ok(())
             }
             Err(err) => {
@@ -1500,33 +1510,6 @@ impl ReplicationWorker {
                 self.pending_wals_batch = Some(pending);
                 Err(err.into())
             }
-        }
-    }
-
-    fn cleanup_stale_delegates_after_sync(&mut self) {
-        if self.region_delegates.is_empty() {
-            return;
-        }
-
-        let raft = self.merged_engine.get_raft();
-        let merged_store_id = self.merged_store_id();
-        let mut stale_region_ids = Vec::new();
-        for &region_id in self.region_delegates.keys() {
-            if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
-                stale_region_ids.push(region_id);
-                continue;
-            }
-            match rfstore::store::load_last_peer_state(&raft, region_id) {
-                Some(region_state) if !merged_engine::peer_is_skippable(&region_state) => {}
-                _ => stale_region_ids.push(region_id),
-            }
-        }
-
-        for region_id in stale_region_ids {
-            let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
-            let mut error = cdcpb::Error::new();
-            error.mut_region_not_found().set_region_id(region_id);
-            self.remove_stale_delegate(tag, region_id, error);
         }
     }
 
@@ -2375,15 +2358,6 @@ impl ReplicationWorker {
             info!("{} handle_applied_admin: region is merged", tag);
         }
 
-        if admin.has_commit_merge() {
-            let source_region = admin.get_commit_merge().get_source();
-            info!("{} handle_applied_admin: remove source region of merge", tag; "source" => ?source_region);
-
-            let mut error = cdcpb::Error::new();
-            error.mut_region_not_found().set_region_id(source_region.id);
-            self.remove_stale_delegate(tag, source_region.id, error);
-        }
-
         let mut error = cdcpb::Error::new();
         if let Some(rep_region) = rep_region_opt {
             error
@@ -2397,6 +2371,21 @@ impl ReplicationWorker {
         self.remove_stale_delegate(tag, region_id, error);
     }
 
+    fn handle_region_destroyed(&mut self, region_id: u64, region_version: u64) {
+        let tag = self.get_region_tag(region_id, region_version);
+        info!("{} handle_region_destroyed", tag);
+
+        self.handle_region_destroyed_in_lazy_state(region_id);
+
+        let mut error = cdcpb::Error::new();
+        error.mut_region_not_found().set_region_id(region_id);
+        if self.region_delegates.contains_key(&region_id) {
+            self.remove_stale_delegate(tag, region_id, error);
+        } else {
+            self.remove_region(region_id);
+        }
+    }
+    
     fn remove_stale_delegate(&mut self, tag: ShardTag, region_id: u64, error: cdcpb::Error) {
         if let Some(mut delegate) = self.region_delegates.remove(&region_id) {
             debug!("{} remove_stale_delegate: send error to requests", tag;

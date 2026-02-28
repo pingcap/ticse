@@ -215,9 +215,10 @@
   shards per keyspace and schedules the same two-stage shard load so `kv_get`
   / `kv_scan` can serve TiDB schema/meta reads even when most table shards
   remain lazy.
-- After each `sync_merged`, the worker also performs a cheap delegate liveness
-  check (rfengine tombstone/uninitialized) so merged/destroyed regions are
-  promptly removed even if their merge target shard is not loaded.
+- Merge-source delegate cleanup is event-driven: merged_engine emits a
+  `RegionChangeEvent::Destroy` when `commit_merge` is accepted, and the worker
+  handles `CdcMsg::RegionDestroyed` to fail pending lazy registers and remove
+  stale delegates with `region_not_found`.
 
 ### Resuming blocked registrations
 - When resolved-ts advances past a blocked request's checkpoint_ts, the worker
@@ -316,8 +317,10 @@
 
 ### Merge handling and delegate cleanup
 - `commit_merge` implies the source region is gone.
-- The worker sends a `region_not_found` error to all requests of the source
-  region and removes the delegate.
+- Source cleanup is driven by merged_engine destroy signals
+  (`CdcMsg::RegionDestroyed`), not by `AppliedAdmin`.
+- On `RegionDestroyed`, the worker sends `region_not_found` to source region
+  requests and removes the source delegate (and lazy pending-register state).
 - For the target region, an `epoch_not_match` error is sent to force TiCDC to
   re-register with the new epoch.
 

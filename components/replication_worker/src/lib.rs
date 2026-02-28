@@ -311,6 +311,11 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
+    /// Region is logically destroyed by a topology change in merged_engine.
+    RegionDestroyed {
+        region_id: u64,
+        region_version: u64,
+    },
     EnsurePinnedShardLoaded {
         region_id: u64,
         trigger: PinnedLoadTrigger,

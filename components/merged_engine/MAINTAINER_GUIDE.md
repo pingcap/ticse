@@ -114,6 +114,10 @@
 - Commit-merge source shard destruction is scheduled only when preprocessing
   emits `ApplyMsg::PrepareCommitMerge` for the current entry. If preprocessing
   skips the admin request (e.g. epoch mismatch), no destruction is scheduled.
+- When `commit_merge` is accepted, merged_engine emits
+  `RegionChangeEvent::Destroy` for the source region immediately as a logical
+  topology change. Physical shard destruction may still be delayed by
+  dependents.
 
 ### Applying entries to kvengine
 - The preprocessor builds a `PreprocessContext` and generates apply messages.
@@ -223,8 +227,9 @@
 - `load_region_shard` loads a single region shard into kvengine using the
   latest shard meta persisted in merged rfengine (used by lazy shard loading).
 - `register_region_change_observer` allows replication_worker to observe merged
-  region create/update/destroy events via `CoprocessorHost` (used to maintain
-  pinned shards without periodic full scans).
+  region create/update/destroy events via `CoprocessorHost`; destroy for merge
+  sources is emitted at commit-merge acceptance (logical destroy), not delayed
+  physical cleanup.
 - `get_*` helpers expose store progress, synced target ts, and keyspace regions.
 
 ## Maintenance tips

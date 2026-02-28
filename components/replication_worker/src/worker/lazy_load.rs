@@ -97,6 +97,48 @@ impl PinnedShardPolicy for TidbMetaPinnedShardPolicy {
 }
 
 #[derive(Clone)]
+pub(in crate::worker) struct DestroyedRegionObserver {
+    sender: Sender<CdcMsg>,
+}
+
+impl DestroyedRegionObserver {
+    pub(in crate::worker) fn new(sender: Sender<CdcMsg>) -> Self {
+        Self { sender }
+    }
+}
+
+impl Coprocessor for DestroyedRegionObserver {}
+
+impl RegionChangeObserver for DestroyedRegionObserver {
+    fn on_region_changed(
+        &self,
+        context: &mut ObserverContext<'_>,
+        event: RegionChangeEvent,
+        _role: StateRole,
+    ) {
+        if !matches!(event, RegionChangeEvent::Destroy) {
+            return;
+        }
+
+        let region = context.region();
+        let region_id = region.get_id();
+        let region_version = region.get_region_epoch().get_version();
+        if let Err(err) = self.sender.send(CdcMsg::RegionDestroyed {
+            region_id,
+            region_version,
+        }) {
+            // Should happen only on stop.
+            error!(
+                "DestroyedRegionObserver: send region destroyed failed";
+                "region" => region_id,
+                "region_version" => region_version,
+                "err" => ?err,
+            );
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::worker) struct PinnedRegionObserver {
     sender: Sender<CdcMsg>,
     enabled_keyspaces: Arc<DashSet<u32>>,
@@ -649,6 +691,18 @@ impl ReplicationWorker {
         self.finish_in_flight_shard_load(region_id, failure.label());
     }
 
+    pub(super) fn handle_region_destroyed_in_lazy_state(&mut self, region_id: u64) {
+        if self.lazy_state().is_none() {
+            return;
+        }
+
+        let pending = self.take_pending_registers(region_id);
+        for p in pending {
+            self.send_region_not_found(p.conn_id, &p.request);
+        }
+        self.finish_in_flight_shard_load(region_id, "error");
+    }
+
     pub(super) fn handle_load_region_shard(
         &mut self,
         region_id: u64,
@@ -861,7 +915,35 @@ impl ReplicationWorker {
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::mpsc;
+
     use super::*;
+
+    #[test]
+    fn test_destroyed_region_observer_enqueues_msg() {
+        let (tx, rx) = mpsc::unbounded();
+        let observer = DestroyedRegionObserver::new(tx);
+
+        let mut region = metapb::Region::default();
+        region.set_id(42);
+        region.mut_region_epoch().set_version(7);
+        let mut ctx = ObserverContext::new(&region);
+
+        observer.on_region_changed(&mut ctx, RegionChangeEvent::Create, StateRole::Leader);
+        assert!(rx.try_recv().is_err());
+
+        observer.on_region_changed(&mut ctx, RegionChangeEvent::Destroy, StateRole::Leader);
+        match rx.try_recv().expect("region destroyed message") {
+            CdcMsg::RegionDestroyed {
+                region_id,
+                region_version,
+            } => {
+                assert_eq!(region_id, 42);
+                assert_eq!(region_version, 7);
+            }
+            _ => panic!("unexpected message"),
+        }
+    }
 
     #[test]
     fn test_tidb_meta_key_range_raw_default_keyspace() {

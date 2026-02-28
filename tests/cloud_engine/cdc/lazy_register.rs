@@ -253,7 +253,7 @@ fn test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_del
 
     // Merge the source region into the target region on upstream. The merge target
     // shard is not registered (and thus stays unloaded), so replication_worker
-    // must rely on the post-sync delegate liveness check to send
+    // must rely on merged_engine topology-change destroy signals to send
     // region_not_found for the source subscription.
     assert!(
         client.try_merge_and_wait(&source_key, &target_key, 30),

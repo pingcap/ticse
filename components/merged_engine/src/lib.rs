@@ -1910,6 +1910,13 @@ impl MergedEngine {
                         let commit_merge = admin_req.get_commit_merge();
                         let source_region_id = commit_merge.get_source().get_id();
                         ctx.destroyed_regions.insert(source_region_id, keyspace_id);
+                        // Emit logical topology change when commit-merge is accepted.
+                        // Physical destroy may be delayed by dependents and retried later.
+                        Self::notify_region_change(
+                            &self.cop_host,
+                            commit_merge.get_source(),
+                            RegionChangeEvent::Destroy,
+                        );
                         self.pending_merge_states.remove(&source_region_id);
                     }
                 }
@@ -2212,14 +2219,7 @@ impl MergedEngine {
                 TRUNCATE_ALL_INDEX,
             );
             self.remove_shard(region_id);
-            if let Some(preprocessor) = self.preprocessors.get(&region_id) {
-                Self::notify_region_change(
-                    &self.cop_host,
-                    preprocessor.region(),
-                    RegionChangeEvent::Destroy,
-                );
-                self.preprocessors.remove(&region_id);
-            }
+            self.preprocessors.remove(&region_id);
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             progress.persist_progress.truncate_all();
