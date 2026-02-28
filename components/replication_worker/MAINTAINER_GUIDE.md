@@ -170,6 +170,9 @@
 - When merged_engine `safe_target_ts` advances past a blocked request's
   `checkpoint_ts`, the worker resumes initialization using
   `CdcMsg::ResumeRegister`.
+- Resume is evaluated in `send_resolved_ts`, so it is delayed if the region is
+  not synced/present in merged_engine or if lock scanning has not completed
+  (resolver is still `Pending`).
 - Resume uses the same snapshot version as the delegate to avoid mixing epochs.
 - The apply observer is flushed again before resume to avoid duplicate events.
 - If the connection is already closed, the resume is safely ignored.
