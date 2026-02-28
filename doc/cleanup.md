@@ -43,7 +43,7 @@ There is an existing integration test that demonstrates this scenario:
 
 ### Goals
 
-- Remove the per-sync full delegate scan (or reduce it to a rare safety mechanism).
+- Remove the per-sync full delegate scan.
 - Preserve correctness: merged / destroyed regions must promptly stop emitting resolved-ts and must
   send TiCDC an error that triggers re-registration (`region_not_found` for the merge source).
 - Keep the design simple and event-driven by reusing existing topology-change signal plumbing.
@@ -148,7 +148,7 @@ when a `commit_merge` is accepted (preprocessed successfully), the source region
 for CDC subscriptions immediately, regardless of whether its physical destruction is delayed by
 dependents (`raft.has_dependents`).
 
-Design change (recommended):
+Design change:
 
 - Location: `components/merged_engine/src/lib.rs`, `MergedEngine::sync_region`.
 - Behavior today: after successful preprocessing of a `commit_merge` entry on the target region, it
@@ -184,8 +184,7 @@ enqueues a worker message.
 
 Implementation sketch:
 
-- New observer type (location suggestion): `components/replication_worker/src/worker/topology.rs`
-  (or keep near `lazy_load.rs` if preferred), implementing:
+- New observer type (location suggestion): (keep near `lazy_load.rs`), implementing:
   - `raftstore::coprocessor::Coprocessor`
   - `raftstore::coprocessor::RegionChangeObserver`
 - Register it in `ReplicationWorker::new` via
@@ -210,6 +209,7 @@ Worker handling:
     - Cancel in-flight shard loads for this region by removing
       `LazyLoadState::in_flight_shard_loads[region_id]`. Any late `CdcMsg::LoadRegionShard` results
       become no-ops because `handle_load_region_shard` checks `in_flight_shard_loads` first.
+    - Try to reuse `ReplicationWorker::handle_region_shard_load_failure`. Handle for both failure and merged.
     - Rationale: `remove_region` today drops pending registers silently
       (`LazyLoadState::remove_region`), which can otherwise leave TiCDC waiting until client-side
       timeouts.
@@ -231,14 +231,8 @@ After destroy signals are in place:
 
 - Remove the unconditional per-sync call from `maybe_update_merged_engine`:
   `self.cleanup_stale_delegates_after_sync();`
-- Prefer deleting `cleanup_stale_delegates_after_sync` entirely once the destroy-signal path is
+- Deleting `cleanup_stale_delegates_after_sync` entirely once the destroy-signal path is
   validated.
-
-Optional (safety-only) fallback:
-
-- If a safety net is still desired, keep a **very low frequency** stale-delegate scan (e.g. on a
-  long timer) and add a counter for “fallback removed stale delegate” that is expected to stay at
-  zero. This preserves debuggability without reintroducing hot-path O(N delegates) work.
 
 This eliminates the O(N delegates) rfengine lookups on every successful sync.
 
@@ -308,12 +302,10 @@ Rationale:
 - Physical destruction can be delayed; notifying at physical destruction time is both later than
   needed and can produce duplicate signals if an earlier logical destroy signal is introduced.
 
-Recommendation:
+Action:
 
 - Remove the destroy notify in `MergedEngine::destroy_regions` and rely on the `commit_merge`-time
   destroy signal for merge sources.
-- If the physical destroy notify is kept for other reasons, observer-side handling must be
-  idempotent (duplicate destroy events are expected).
 
 ## Testing Plan
 
@@ -339,10 +331,6 @@ Targeted test invocation:
 - `cargo test --package tests --test cloud_engine --features testexport test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_delegate`
 
 ## Rollout / Safety
-
-To reduce risk in production, consider keeping the optional low-frequency fallback scan initially
-and adding an explicit metric/log when it removes a delegate (expected to be zero). Remove the
-fallback once confidence is established.
 
 Also update documentation:
 
