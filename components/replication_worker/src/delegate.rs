@@ -308,7 +308,7 @@ impl RegionRequests {
         &mut self,
         request: &cdcpb::ChangeDataRequest,
         conn_id: ConnId,
-        checkpoint_is_seen: bool,
+        can_initialize: bool,
     ) -> StdResult<(InitId, Option<InitAlive>), String /* current_state */> {
         let request_id: RequestId = request.get_request_id().into();
         let request_key = RequestKey::new(conn_id, request_id);
@@ -319,7 +319,7 @@ impl RegionRequests {
 
         let (start_key, end_key) = build_request_range(request);
 
-        let state = if checkpoint_is_seen {
+        let state = if can_initialize {
             RequestState::new_initializing()
         } else {
             RequestState::new_blocked(request.clone())

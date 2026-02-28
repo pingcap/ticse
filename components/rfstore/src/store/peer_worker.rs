@@ -5,10 +5,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fmt::Debug,
     mem,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -221,7 +218,7 @@ pub(crate) struct RaftWorker {
     // The cpu usage percent for sum of raft worker thread and aux threads.
     // It is updated by background threads and checked in raft thread to update active aux
     // worker count.
-    cpu_util: Arc<AtomicUsize>,
+    cpu_util: CpuUtilRef,
     active_aux_count: usize,
     idle_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -235,7 +232,7 @@ impl RaftWorker {
         router: RaftRouter,
         io_sender: Sender<Option<IoTask>>,
         store_fsm: StoreFsm,
-        cpu_util: Arc<AtomicUsize>,
+        cpu_util: CpuUtilRef,
     ) -> (Self, Vec<Receiver<Option<ApplyBatch>>>) {
         let all_apply_pool_size = ctx.cfg.apply_batch_system.pool_size
             + ctx.cfg.apply_batch_system.low_priority_pool_size;
@@ -289,7 +286,7 @@ impl RaftWorker {
             self.sent_aux_task.push(false);
             let props = tikv_util::thread_group::current_properties();
             let aux_handle = std::thread::Builder::new()
-                .name(format!("raft-aux-worker-{}", i + 1))
+                .name(format!("{}-{}", self.cpu_util.thread_prefix(), i + 1))
                 .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
                     aux_worker.run()
@@ -303,7 +300,7 @@ impl RaftWorker {
             RaftIdleWorker::new(idle_ctx, idle_receiver, self.apply_senders.clone());
         let props = tikv_util::thread_group::current_properties();
         let idle_handle = std::thread::Builder::new()
-            .name("raftstore_idle".to_string())
+            .name(format!("{}-idle", self.cpu_util.thread_prefix()))
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
                 idle_worker.run()
@@ -620,7 +617,7 @@ impl RaftWorker {
         if cfg.aux_worker_count == 0 {
             return;
         }
-        let cpu_usage = self.cpu_util.load(Relaxed);
+        let cpu_usage = self.cpu_util.get_cpu_util();
         let origin_active_aux_count = self.active_aux_count;
         if cpu_usage < cfg.main_worker_max_util {
             self.active_aux_count = 0;
