@@ -300,7 +300,7 @@ impl RaftWorker {
             RaftIdleWorker::new(idle_ctx, idle_receiver, self.apply_senders.clone());
         let props = tikv_util::thread_group::current_properties();
         let idle_handle = std::thread::Builder::new()
-            .name("raftstore_idle".to_string())
+            .name(format!("{}-idle", self.cpu_util.thread_prefix()))
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
                 idle_worker.run()
