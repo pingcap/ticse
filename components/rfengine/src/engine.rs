@@ -73,6 +73,18 @@ impl Deref for RfEngine {
 }
 
 impl RfEngine {
+    #[inline]
+    pub fn db_dir(&self) -> Option<&Path> {
+        Some(&self.core.dir)
+    }
+
+    #[inline]
+    pub fn wal_dir(&self) -> Option<&Path> {
+        Some(self.core.wal_dir())
+    }
+}
+
+impl RfEngine {
     // NOTE: Pass `Some(dfs)` for usage of TiKV servers ONLY. Otherwise, it would
     // corrupt the WAL chunks in DFS.
     pub fn open(
