@@ -34,8 +34,13 @@ use crate::{
 pub const PD_CLIENT_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 
 const TXN_CHUNK_WRITER_CONCURRENCY: u64 = 4;
+const KEEP_TMP_ON_ERROR_ENV_KEY: &str = "KEEP_TMP_ON_ERROR";
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
+
+fn keep_tmp_on_error() -> bool {
+    std::env::var(KEEP_TMP_ON_ERROR_ENV_KEY).is_ok_and(|v| v == "1")
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum PdServerMode {
@@ -88,7 +93,7 @@ impl PdServers {
         &self.mode
     }
 
-    pub fn start(&self, count: u16) {
+    pub async fn start(&self, count: u16) {
         for idx in 0..count {
             self.start_single(idx, count);
         }
@@ -98,7 +103,11 @@ impl PdServers {
             use_pd_tso_rs,
         } = self.mode
         {
-            let cluster_id = use_pd_tso_rs.then(|| self.get_cluster_id());
+            let cluster_id = if use_pd_tso_rs {
+                Some(self.get_cluster_id().await)
+            } else {
+                None
+            };
             for idx in 0..tso_count {
                 if let Some(cluster_id) = cluster_id {
                     self.start_single_tso_service_pd_rs(idx, cluster_id);
@@ -198,6 +207,8 @@ impl PdServers {
             )
             .env("PD_TSO_LISTEN_ADDR", listen_addr)
             .env("PD_TSO_ADVERTISE_LISTEN_ADDR", advertise_listen_addr)
+            // Random tests run pd-tso-rs in local, non-TLS mode.
+            .env("PD_TSO_ADMIN_REQUIRE_MTLS", "0")
             .stdout(log_out)
             .stderr(log_err);
         info!("start pd-rs tso"; "cmd" => ?cmd);
@@ -210,8 +221,9 @@ impl PdServers {
         );
     }
 
-    fn get_cluster_id(&self) -> u64 {
-        self.get_client()
+    async fn get_cluster_id(&self) -> u64 {
+        self.get_client_async()
+            .await
             .get_cluster_id()
             .unwrap_or_else(|e| panic!("failed to get PD cluster id: {:?}", e))
     }
@@ -348,7 +360,7 @@ impl PdServers {
         info!("tso-svc stopped"; "idx" => idx);
         tokio::time::sleep(stop_dur).await;
         if self.use_pd_tso_rs() {
-            self.start_single_tso_service_pd_rs(idx, self.get_cluster_id());
+            self.start_single_tso_service_pd_rs(idx, self.get_cluster_id().await);
         } else {
             self.start_single_tso_service(idx);
         }
@@ -672,13 +684,15 @@ impl TidbCluster {
         }
 
         let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
+        let keep_tmp_on_error = keep_tmp_on_error();
         let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
+        let data_path = base_path.path().to_owned();
 
         let pd = PdServers::new(
             pd_mode,
             pd_bin,
             pd_tso_bin,
-            base_path.path().to_owned(),
+            data_path.clone(),
             pd_port_base,
             pre_alloc_keyspaces,
             pd_schedule_config,
@@ -686,18 +700,19 @@ impl TidbCluster {
         );
         let tidb = TidbServers::new(
             tidb_bin,
-            base_path.path().to_owned(),
+            data_path.clone(),
             tidb_port_base,
             tidb_status_port_base,
             security_mgr.clone(),
             next_gen,
         );
-        let tiflash = tiflash_bin.map(|tiflash_bin| {
-            TiFlashServers::new(tiflash_bin, base_path.path().to_owned(), security_mgr)
-        });
+        let tiflash = tiflash_bin
+            .map(|tiflash_bin| TiFlashServers::new(tiflash_bin, data_path.clone(), security_mgr));
 
         let inner = TidbClusterCore {
-            data_path: base_path,
+            data_path,
+            temp_data_path: Some(base_path),
+            keep_tmp_on_error,
             pd,
             tidb,
             tiflash,
@@ -729,16 +744,31 @@ pub struct StartTidbOptions {
 }
 
 pub struct TidbClusterCore {
-    data_path: TempDir,
+    data_path: PathBuf,
+    temp_data_path: Option<TempDir>,
+    keep_tmp_on_error: bool,
 
     pub pd: PdServers,
     pub tidb: TidbServers,
     pub tiflash: Option<TiFlashServers>,
 }
 
+impl Drop for TidbClusterCore {
+    fn drop(&mut self) {
+        // Keep temp data only when the test is unwinding with panic.
+        if !self.keep_tmp_on_error || !std::thread::panicking() {
+            return;
+        }
+        if let Some(temp_data_path) = self.temp_data_path.take() {
+            let path = temp_data_path.into_path();
+            info!("keep TidbCluster temp path on panic"; "path" => path.display().to_string());
+        }
+    }
+}
+
 impl TidbClusterCore {
     pub async fn start_pd(&self, count: u16, timeout: Duration) {
-        self.pd.start(count);
+        self.pd.start(count).await;
         // tikv-servers should be started after PD is healthy. Otherwise it will panic.
         self.pd.must_healthy(timeout).await;
     }
@@ -822,7 +852,7 @@ impl TidbClusterCore {
     }
 
     pub fn data_path(&self) -> &Path {
-        self.data_path.path()
+        &self.data_path
     }
 }
 

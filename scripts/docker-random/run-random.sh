@@ -171,6 +171,7 @@ while [ $# -gt 0 ]; do
 done
 
 export MEMORY_PROFILE
+export KEEP_TMP_ON_ERROR
 
 export USE_TIFLASH
 export GLOBAL_TXN_FILE
