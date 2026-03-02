@@ -378,6 +378,9 @@ pub struct CpuTokenBucket {
     last_interval_id: AtomicU64,
     /// Creation instant for window ID calculation
     start_instant: Instant,
+    /// Accumulated debt from over-consumption (actual CPU > allocated tokens).
+    /// Deducted from the next refill to ensure accurate CPU accounting.
+    debt_us: AtomicU64,
 }
 
 impl CpuTokenBucket {
@@ -407,6 +410,7 @@ impl CpuTokenBucket {
             interval_allocation_limit: AtomicU64::new(interval_allocation_limit),
             last_interval_id: AtomicU64::new(0),
             start_instant: Instant::now(),
+            debt_us: AtomicU64::new(0),
         }
     }
 
@@ -467,6 +471,24 @@ impl CpuTokenBucket {
         }
     }
 
+    /// Record debt from over-consumption (actual CPU > allocated tokens).
+    /// The debt will be deducted from subsequent refills.
+    pub fn add_debt(&self, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        // Skip debt tracking for unlimited quota
+        if self.base_refill_rate_us.load(Ordering::Relaxed) == u64::MAX {
+            return;
+        }
+        self.debt_us.fetch_add(amount, Ordering::AcqRel);
+    }
+
+    /// Get current accumulated debt
+    pub fn debt(&self) -> u64 {
+        self.debt_us.load(Ordering::Acquire)
+    }
+
     /// Refill tokens based on elapsed time
     pub fn refill(&self) {
         if !self.enabled.load(Ordering::Relaxed) {
@@ -515,7 +537,31 @@ impl CpuTokenBucket {
         }
 
         let intervals = elapsed_ms / interval_ms;
-        let tokens_to_add = refill_rate.saturating_mul(intervals);
+        let raw_tokens_to_add = refill_rate.saturating_mul(intervals);
+
+        // Deduct accumulated debt from this refill before adding tokens.
+        // If debt exceeds the refill amount, the remaining debt carries over.
+        let debt_deducted = loop {
+            let current_debt = self.debt_us.load(Ordering::Acquire);
+            if current_debt == 0 {
+                break 0u64;
+            }
+            let to_deduct = current_debt.min(raw_tokens_to_add);
+            if self
+                .debt_us
+                .compare_exchange(
+                    current_debt,
+                    current_debt - to_deduct,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                break to_deduct;
+            }
+        };
+
+        let tokens_to_add = raw_tokens_to_add.saturating_sub(debt_deducted);
 
         loop {
             let current = self.available_tokens.load(Ordering::Acquire);
@@ -1214,24 +1260,33 @@ impl Drop for CpuTokenHandle {
             }
         }
 
-        // Return unused tokens based on allocation mode
+        // Return unused tokens or record debt based on allocation mode
         if is_burst {
             // Burst mode: only allocated from global bucket
             if actual < global_allocated {
                 let global_unused = global_allocated - actual;
                 self.global_bucket.release(global_unused);
+            } else if actual > global_allocated {
+                let overage = actual - global_allocated;
+                self.global_bucket.add_debt(overage);
             }
         } else {
-            // Normal mode: return unused to global if tracked
+            // Normal mode: return unused to global if tracked, or record debt
             if actual < global_allocated {
                 let global_unused = global_allocated - actual;
                 self.global_bucket.release(global_unused);
+            } else if actual > global_allocated {
+                let overage = actual - global_allocated;
+                self.global_bucket.add_debt(overage);
             }
-            // Return unused to keyspace
+            // Return unused to keyspace, or record debt
             if let Some(ref bucket) = self.keyspace_bucket {
                 if actual < keyspace_allocated {
                     let keyspace_unused = keyspace_allocated - actual;
                     bucket.release(keyspace_unused);
+                } else if actual > keyspace_allocated {
+                    let overage = actual - keyspace_allocated;
+                    bucket.add_debt(overage);
                 }
             }
         }
@@ -3209,5 +3264,167 @@ mod tests {
             manager.keyspace_quotas.get(&3).map(|v| *v.value()),
             Some(15_000 / refill_interval_ms.max(1))
         );
+    }
+
+    #[test]
+    fn test_token_bucket_debt_deducted_on_refill() {
+        let bucket = CpuTokenBucket::new(10000, 5000, Duration::from_millis(100), 0);
+
+        // Consume all tokens
+        assert!(bucket.try_allocate(10000));
+        assert_eq!(bucket.available(), 0);
+
+        // Record 3000us of debt
+        bucket.add_debt(3000);
+        assert_eq!(bucket.debt(), 3000);
+
+        // Fast-forward the refill timer
+        {
+            let mut last = bucket.last_refill.write().unwrap();
+            *last = Instant::now() - Duration::from_millis(150);
+        }
+
+        // Refill should add 5000 - 3000 = 2000 tokens
+        bucket.refill();
+        assert_eq!(bucket.available(), 2000);
+        assert_eq!(bucket.debt(), 0);
+    }
+
+    #[test]
+    fn test_token_bucket_debt_carries_over() {
+        let bucket = CpuTokenBucket::new(10000, 2000, Duration::from_millis(100), 0);
+
+        assert!(bucket.try_allocate(10000));
+
+        // Record more debt than one refill can cover
+        bucket.add_debt(5000);
+
+        // First refill: 2000 refill - 2000 debt = 0 added, 3000 debt remains
+        {
+            let mut last = bucket.last_refill.write().unwrap();
+            *last = Instant::now() - Duration::from_millis(150);
+        }
+        bucket.refill();
+        assert_eq!(bucket.available(), 0);
+        assert_eq!(bucket.debt(), 3000);
+
+        // Second refill: 2000 refill - 2000 debt = 0 added, 1000 debt remains
+        {
+            let mut last = bucket.last_refill.write().unwrap();
+            *last = Instant::now() - Duration::from_millis(150);
+        }
+        bucket.refill();
+        assert_eq!(bucket.available(), 0);
+        assert_eq!(bucket.debt(), 1000);
+
+        // Third refill: 2000 refill - 1000 debt = 1000 added, 0 debt
+        {
+            let mut last = bucket.last_refill.write().unwrap();
+            *last = Instant::now() - Duration::from_millis(150);
+        }
+        bucket.refill();
+        assert_eq!(bucket.available(), 1000);
+        assert_eq!(bucket.debt(), 0);
+    }
+
+    #[test]
+    fn test_token_handle_drop_records_debt_on_overage() {
+        let global_bucket = Arc::new(CpuTokenBucket::new(
+            10000,
+            10000,
+            Duration::from_millis(100),
+            0,
+        ));
+        let keyspace_bucket = Arc::new(CpuTokenBucket::new(
+            5000,
+            5000,
+            Duration::from_millis(100),
+            0,
+        ));
+
+        // Allocate 3000 from both buckets
+        assert!(global_bucket.try_allocate(3000));
+        assert!(keyspace_bucket.try_allocate(3000));
+
+        {
+            let _handle = CpuTokenHandle {
+                keyspace_id: 1,
+                allocated_us: AtomicU64::new(3000),
+                keyspace_allocated_us: AtomicU64::new(3000),
+                global_allocated_us: AtomicU64::new(3000),
+                actual_used_us: AtomicU64::new(5000), // Over-consumed by 2000
+                global_bucket: global_bucket.clone(),
+                keyspace_bucket: Some(keyspace_bucket.clone()),
+                keyspace_inflight_allocated_us: None,
+                is_burst: AtomicBool::new(false),
+                request_deadline: Instant::now() + Duration::from_secs(5),
+                skip_throttle: false,
+                keyspace_burst_allowed: true,
+                cpu_usage_monitor: None,
+                config: None,
+                adaptive_estimator: None,
+                burst_usage_token: None,
+                burst_usage_tracker: None,
+                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            };
+        } // Handle dropped here
+
+        // No tokens released (actual > allocated), debt = 2000 recorded
+        assert_eq!(global_bucket.available(), 7000); // unchanged
+        assert_eq!(keyspace_bucket.available(), 2000); // unchanged
+        assert_eq!(global_bucket.debt(), 2000);
+        assert_eq!(keyspace_bucket.debt(), 2000);
+    }
+
+    #[test]
+    fn test_debt_no_double_count_with_catchup() {
+        // Simulates: catch-up allocate_more succeeds, so Drop should NOT record
+        // debt.
+        let global_bucket = Arc::new(CpuTokenBucket::new(
+            10000,
+            10000,
+            Duration::from_millis(100),
+            0,
+        ));
+        let keyspace_bucket = Arc::new(CpuTokenBucket::new(
+            5000,
+            5000,
+            Duration::from_millis(100),
+            0,
+        ));
+
+        assert!(global_bucket.try_allocate(3000));
+        assert!(keyspace_bucket.try_allocate(3000));
+
+        {
+            let _handle = CpuTokenHandle {
+                keyspace_id: 1,
+                // Simulates catch-up having already increased allocated to match
+                // actual
+                allocated_us: AtomicU64::new(5000),
+                keyspace_allocated_us: AtomicU64::new(5000),
+                global_allocated_us: AtomicU64::new(5000),
+                actual_used_us: AtomicU64::new(5000), // actual == allocated
+                global_bucket: global_bucket.clone(),
+                keyspace_bucket: Some(keyspace_bucket.clone()),
+                keyspace_inflight_allocated_us: None,
+                is_burst: AtomicBool::new(false),
+                request_deadline: Instant::now() + Duration::from_secs(5),
+                skip_throttle: false,
+                keyspace_burst_allowed: true,
+                cpu_usage_monitor: None,
+                config: None,
+                adaptive_estimator: None,
+                burst_usage_token: None,
+                burst_usage_tracker: None,
+                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            };
+        }
+
+        // No debt should be recorded (actual == allocated)
+        assert_eq!(global_bucket.debt(), 0);
+        assert_eq!(keyspace_bucket.debt(), 0);
     }
 }
