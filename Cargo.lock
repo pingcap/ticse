@@ -1894,6 +1894,7 @@ dependencies = [
  "futures-timer",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "hyper",
  "hyper-rustls",
@@ -4069,6 +4070,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7249a3129cbc1ffccd74857f81464a323a152173cdb134e0fd81bc803b29facf"
 dependencies = [
  "hashbrown 0.11.2",
+]
+
+[[package]]
+name = "health_controller"
+version = "0.1.0"
+dependencies = [
+ "collections",
+ "grpcio-health",
+ "kvproto",
+ "lazy_static",
+ "ordered-float 2.10.0",
+ "parking_lot 0.12.0",
+ "prometheus",
+ "prometheus-static-metric",
+ "slog",
+ "slog-global",
+ "strum 0.27.2",
+ "strum_macros 0.27.2",
+ "tikv_util",
 ]
 
 [[package]]
@@ -7891,6 +7911,7 @@ dependencies = [
  "futures 0.3.28",
  "futures-util",
  "grpcio",
+ "health_controller",
  "keys",
  "kvengine",
  "kvenginepb",
@@ -7909,6 +7930,7 @@ dependencies = [
  "raftstore",
  "rand 0.8.5",
  "resource_control",
+ "resource_metering",
  "rfengine",
  "rstest",
  "schema",
@@ -9739,6 +9761,7 @@ dependencies = [
  "futures 0.3.28",
  "glob",
  "grpcio",
+ "health_controller",
  "hex 0.4.3",
  "hyper",
  "kvengine",
@@ -9982,6 +10005,7 @@ dependencies = [
  "futures 0.3.28",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper",
@@ -10325,6 +10349,7 @@ dependencies = [
  "getset",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper",
