@@ -238,8 +238,7 @@ struct DedicatedFileCore<Pk> {
 
     iblock: TtlCache<ftspb::DedFileIBlock>,
     pk_filter: TtlCache<BinaryFuse8>,
-    props: Arc<ftspb::DedFilePropBlock>,
-    footer: DedicatedFileFooter,
+    meta: Arc<DedicatedMeta>,
     hblock_checked: RwLock<Vec<bool>>, // AtomicBool would be better
 
     // Tantivy index cache - Caches initialized tantivy Index.
@@ -247,11 +246,11 @@ struct DedicatedFileCore<Pk> {
     _marker: std::marker::PhantomData<Pk>,
 }
 
+/// Dedicated-file metadata(footer and props) that is validated once
 #[derive(Debug)]
 pub struct DedicatedMeta {
-    /// Dedicated-file metadata that is validated once and reused by `file_id`.
     footer: DedicatedFileFooter,
-    props: Arc<ftspb::DedFilePropBlock>,
+    props: ftspb::DedFilePropBlock,
 }
 
 // Static helper methods on DedicatedFile<()>
@@ -265,26 +264,25 @@ impl DedicatedFile<()> {
         Ok(footer)
     }
 
-    /// Load the footer and props from cache if cache is enabled.
-    fn load_footer_and_props_with_cache(
+    /// Load validated metadata from cache if cache is enabled.
+    fn load_meta_with_cache(
         file: &dyn File,
         cache: Option<&FtsCache>,
-    ) -> Result<(DedicatedFileFooter, Arc<ftspb::DedFilePropBlock>)> {
+    ) -> Result<Arc<DedicatedMeta>> {
         if let Some(cache) = cache {
             let meta_key = CacheKeyRef::DedicatedMeta { file_id: file.id() };
-            let meta = cache.get_with::<DedicatedMeta>(meta_key, || {
+            cache.get_with::<DedicatedMeta>(meta_key, || {
                 let footer = Self::load_footer(file)?;
                 let props = Self::load_props(file, &footer)?;
                 Ok(FtsCacheValue::new(Arc::new(DedicatedMeta {
                     footer,
-                    props: Arc::new(props),
+                    props,
                 })))
-            })?;
-            Ok((meta.footer, meta.props.clone()))
+            })
         } else {
             let footer = Self::load_footer(file)?;
-            let props = Arc::new(Self::load_props(file, &footer)?);
-            Ok((footer, props))
+            let props = Self::load_props(file, &footer)?;
+            Ok(Arc::new(DedicatedMeta { footer, props }))
         }
     }
 
@@ -600,7 +598,7 @@ impl<Pk: PkType> Debug for DedicatedFile<Pk> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DedicatedFile")
             .field("file_id", &self.0.file.id())
-            .field("props", &self.0.props)
+            .field("props", &self.0.meta.props)
             .finish()
     }
 }
@@ -626,10 +624,8 @@ impl BoundedDataSet for EDedicatedFile {
 
 impl EDedicatedFile {
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<Self> {
-        let (footer, props) =
-            DedicatedFile::load_footer_and_props_with_cache(file.as_ref(), Some(&cache))?;
-
-        let is_int_handle = props.get_is_int_handle();
+        let meta = DedicatedFile::load_meta_with_cache(file.as_ref(), Some(&cache))?;
+        let is_int_handle = meta.props.get_is_int_handle();
 
         if is_int_handle {
             Ok(EDedicatedFile::Int(DedicatedFile(Arc::new(
@@ -639,8 +635,7 @@ impl EDedicatedFile {
 
                     iblock: TtlCache::default(),
                     pk_filter: TtlCache::default(),
-                    props,
-                    footer,
+                    meta,
                     hblock_checked: RwLock::new(vec![]),
 
                     _marker: std::marker::PhantomData,
@@ -654,8 +649,7 @@ impl EDedicatedFile {
 
                     iblock: TtlCache::default(),
                     pk_filter: TtlCache::default(),
-                    props,
-                    footer,
+                    meta,
                     hblock_checked: RwLock::new(vec![]),
 
                     _marker: std::marker::PhantomData,
@@ -754,8 +748,8 @@ impl<Pk: PkType> DedicatedFile<Pk> {
     pub fn build_info(&self) -> FtsDedFileInfo {
         DedicatedFile::info(
             self.id(),
-            self.0.footer.metadata_offset() as u32,
-            (*self.0.props).clone(),
+            self.0.meta.footer.metadata_offset() as u32,
+            self.0.meta.props.clone(),
         )
     }
 
@@ -783,7 +777,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .iblock
-            .get(|| DedicatedFile::load_iblock(self.0.file.as_ref(), &self.0.footer))
+            .get(|| DedicatedFile::load_iblock(self.0.file.as_ref(), &self.0.meta.footer))
     }
 
     /// Get or load primary key filter.
@@ -792,19 +786,19 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .pk_filter
-            .get(|| DedicatedFile::load_pk_filter(self.0.file.as_ref(), &self.0.footer))
+            .get(|| DedicatedFile::load_pk_filter(self.0.file.as_ref(), &self.0.meta.footer))
     }
 
     /// Get footer.
     #[inline]
     pub fn footer(&self) -> &DedicatedFileFooter {
-        &self.0.footer
+        &self.0.meta.footer
     }
 
     /// Get property block.
     #[inline]
     pub fn props(&self) -> &ftspb::DedFilePropBlock {
-        self.0.props.as_ref()
+        &self.0.meta.props
     }
 
     /// Build a Tantivy reader backed by this dedicated file.
@@ -921,7 +915,7 @@ impl<Pk: PkType> DedicatedFile<Pk> {
         };
 
         if need_checksum {
-            let checksum_type = self.0.footer.checksum_type;
+            let checksum_type = self.0.meta.footer.checksum_type;
             block_accessor.verify_checksum(checksum_type)?;
 
             // Mark this handle block as verified
