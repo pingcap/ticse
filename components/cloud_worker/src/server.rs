@@ -42,7 +42,7 @@ use replication_worker::ReplicationScheduler;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::coprocessor::{
-    remote_dispatcher::decode_remote_cop_request, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
+    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, remote_dispatcher::decode_remote_cop_request,
 };
 use tikv_util::{
     deadline::Deadline,

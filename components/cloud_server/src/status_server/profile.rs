@@ -8,9 +8,9 @@ use std::{
 };
 
 use futures::{
+    Future, FutureExt,
     future::BoxFuture,
     task::{Context, Poll},
-    Future, FutureExt,
 };
 use lazy_static::lazy_static;
 use pprof::protos::Message;
@@ -239,7 +239,7 @@ mod tests {
     fn test_profile_guard_concurrency() {
         use std::{thread, time::Duration};
 
-        use futures::{channel::oneshot, TryFutureExt};
+        use futures::{TryFutureExt, channel::oneshot};
 
         let _test_guard = TEST_PROFILE_MUTEX.lock().unwrap();
         let rt = runtime::Builder::new_multi_thread()
