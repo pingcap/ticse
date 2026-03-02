@@ -504,6 +504,9 @@ Rationale:
 
 - After applying a change set, files whose `last_index <= truncated_idx`
   are removed.
+- When a newly compacted rlog file starts at index `i`, older rlog files whose
+  `first_index >= i` are pruned (they are fully in the overwritten tail) and
+  deleted after the MANIFEST update is persisted.
 - GC is logged with file sizes to a dedicated histogram.
 
 Invariant:

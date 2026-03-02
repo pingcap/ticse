@@ -116,6 +116,12 @@ impl From<&rfenginepb::RaftLogFile> for PeerFile {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PrunedRlogFile {
+    peer_id: u64,
+    file: PeerFile,
+}
+
 impl Manifest {
     pub(crate) fn open(dir: &Path, engine_id: Arc<AtomicU64>) -> crate::Result<Self> {
         let file_path = manifest_path(dir);
@@ -142,6 +148,7 @@ impl Manifest {
     fn init(&mut self) -> crate::Result<()> {
         let file_data_vec = fs::read(&self.file_path)?;
         let mut file_data = file_data_vec.as_slice();
+        let mut pruned_files = Vec::new();
         while file_data.len() > 8 {
             let checksum = file_data.get_u32_le();
             let length = file_data.get_u32_le() as usize;
@@ -157,16 +164,17 @@ impl Manifest {
             self.offset += length as u64 + 8;
             let mut change_set = rfenginepb::ChangeSet::new();
             change_set.merge_from_bytes(change_set_data).unwrap();
-            self.apply_change_set(&change_set)?;
+            pruned_files.extend(self.apply_change_set(&change_set)?);
             file_data = &file_data[length..];
         }
         self.truncate_files();
+        self.delete_pruned_rlog_files(&pruned_files);
         info!("init manifest epoch {}", self.epoch_id);
         Ok(())
     }
 
     pub(crate) fn handle_compaction(&mut self, cs: rfenginepb::ChangeSet) -> crate::Result<()> {
-        self.apply_change_set(&cs)?;
+        let pruned_files = self.apply_change_set(&cs)?;
         let engine_id = self.get_engine_id();
         if self.epoch_id - self.first_epoch > REWRITE_DIFF {
             info!("{}: rewrite manifest epoch: {}", engine_id, self.epoch_id);
@@ -177,6 +185,9 @@ impl Manifest {
             self.persist_change_set(cs)?;
         }
         self.truncate_files();
+        // Delete files only after the updated manifest has been persisted to
+        // disk, to avoid losing rlogs if persistence fails/crashes.
+        self.delete_pruned_rlog_files(&pruned_files);
         Ok(())
     }
 
@@ -185,15 +196,20 @@ impl Manifest {
         Ok(())
     }
 
-    fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
+    fn apply_change_set(
+        &mut self,
+        cs: &rfenginepb::ChangeSet,
+    ) -> crate::Result<Vec<PrunedRlogFile>> {
         assert!(cs.epoch_id > self.epoch_id);
         self.epoch_id = cs.epoch_id;
         self.delayed_epoches = cs.delayed_epoches;
         if self.first_epoch == 0 {
             self.first_epoch = cs.epoch_id;
         }
+        let mut pruned_files = Vec::new();
         for peer_meta_pb in cs.get_peers() {
-            let peer_meta = self.peers.entry(peer_meta_pb.peer_id).or_insert_with(|| {
+            let peer_id = peer_meta_pb.peer_id;
+            let peer_meta = self.peers.entry(peer_id).or_insert_with(|| {
                 PeerMetaFiles::new(peer_meta_pb.region_id, peer_meta_pb.keyspace_id)
             });
             if peer_meta.truncated_idx < peer_meta_pb.truncated_index {
@@ -213,10 +229,100 @@ impl Manifest {
                 peer_meta.keyspace_id = peer_meta.get_keyspace_id().unwrap_or_default();
             }
             for file in peer_meta_pb.get_files() {
-                peer_meta.files.push_back(file.into());
+                let incoming: PeerFile = file.into();
+                // Manifest file lists follow the same overwrite semantics as
+                // `RaftLogs::append`: appending entries starting at index `i`
+                // truncates (overwrites) all existing entries with index >=
+                // `i`.
+                //
+                // Therefore, any existing rlog file whose `first_index >= i` is fully within
+                // the overwritten tail and can be dropped to avoid retaining stale history.
+                //
+                // NOTE: We intentionally do not implement the "gap clears all previous entries"
+                // rule here. Gaps are still handled at read time by `range_to_rlog_mapping` and
+                // `rlog_by_entry_index`.
+                while peer_meta
+                    .files
+                    .back()
+                    .is_some_and(|f| f.first_index >= incoming.first_index)
+                {
+                    let pruned = peer_meta.files.pop_back().unwrap();
+                    // If the incoming file has the same (first, last) range as the pruned file,
+                    // it refers to the same path on disk and may have been overwritten in-place.
+                    // Do not delete it.
+                    if pruned.first_index != incoming.first_index
+                        || pruned.last_index != incoming.last_index
+                    {
+                        pruned_files.push(PrunedRlogFile {
+                            peer_id,
+                            file: pruned,
+                        });
+                    }
+                }
+                peer_meta.files.push_back(incoming);
             }
         }
-        Ok(())
+        Ok(pruned_files)
+    }
+
+    fn delete_pruned_rlog_files(&self, pruned_files: &[PrunedRlogFile]) {
+        if pruned_files.is_empty() {
+            return;
+        }
+        let dir = self.file_path.parent().unwrap();
+        let engine_id = self.get_engine_id();
+
+        fn is_live_rlog_file(files: &VecDeque<PeerFile>, target: &PeerFile) -> bool {
+            debug_assert!(
+                files
+                    .iter()
+                    .zip(files.iter().skip(1))
+                    .all(|(a, b)| a.first_index < b.first_index),
+                "peer rlog files must be strictly increasing by first_index"
+            );
+
+            match files.binary_search_by_key(&target.first_index, |f| f.first_index) {
+                Ok(i) => files[i].last_index == target.last_index,
+                Err(_) => false,
+            }
+        }
+
+        // Pruning is performed while applying a ChangeSet and can remove file entries
+        // that may later be re-added (e.g. when a rewound log range is written
+        // again, potentially even within the same ChangeSet due to file
+        // splitting). Only delete files that are no longer referenced by the
+        // final manifest state.
+        for PrunedRlogFile { peer_id, file } in pruned_files {
+            let region_id = match self.peers.get(peer_id) {
+                Some(peer_meta) => {
+                    if is_live_rlog_file(&peer_meta.files, file) {
+                        continue;
+                    }
+                    peer_meta.region_id
+                }
+                None => 0,
+            };
+
+            let filename = raft_log_file_name(dir, *peer_id, file.first_index, file.last_index);
+            if !filename.exists() {
+                continue;
+            }
+
+            let file_size = fs::metadata(filename.as_path()).map_or(0, |m| m.len());
+            if let Err(err) = fs::remove_file(filename.as_path()) {
+                error!(
+                    "{}:{} failed to remove pruned rlog file {:?}, {:?}",
+                    engine_id, region_id, filename, err
+                );
+                RFENGINE_RLOG_GC_SIZE
+                    .with_label_values(&["error"])
+                    .observe(file_size as f64);
+            } else {
+                RFENGINE_RLOG_GC_SIZE
+                    .with_label_values(&["success"])
+                    .observe(file_size as f64);
+            }
+        }
     }
 
     fn rewrite(&mut self) -> crate::Result<()> {
@@ -440,7 +546,16 @@ pub(crate) fn rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
     use super::*;
+
     #[test]
     fn test_next_snapshot_epoch() {
         assert_eq!(Manifest::next_snapshot_epoch(0), 0);
@@ -525,5 +640,181 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_apply_change_set_pruning_behaviors() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let engine_id = Arc::new(AtomicU64::new(123));
+        let mut manifest = Manifest::open(tmp_dir.path(), engine_id).unwrap();
+
+        // Scenario 1: append with smaller `first_index` prunes overwritten tail.
+        let peer_id = 10;
+        let region_id = 20;
+        let mut cs1 = rfenginepb::ChangeSet::default();
+        cs1.epoch_id = 1;
+        let mut peer_meta = rfenginepb::PeerMeta::default();
+        peer_meta.peer_id = peer_id;
+        peer_meta.region_id = region_id;
+
+        let mut file1 = rfenginepb::RaftLogFile::default();
+        file1.first_index = 100;
+        file1.last_index = 110;
+        peer_meta.mut_files().push(file1);
+        let mut file2 = rfenginepb::RaftLogFile::default();
+        file2.first_index = 200;
+        file2.last_index = 210;
+        peer_meta.mut_files().push(file2);
+        cs1.mut_peers().push(peer_meta);
+
+        let pruned = manifest.apply_change_set(&cs1).unwrap();
+        assert!(pruned.is_empty());
+        assert_eq!(manifest.epoch_id, 1);
+
+        let files = &manifest.peers.get(&peer_id).unwrap().files;
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].first_index, 100);
+        assert_eq!(files[0].last_index, 110);
+        assert_eq!(files[1].first_index, 200);
+        assert_eq!(files[1].last_index, 210);
+
+        let mut cs2 = rfenginepb::ChangeSet::default();
+        cs2.epoch_id = 2;
+        let mut peer_meta = rfenginepb::PeerMeta::default();
+        peer_meta.peer_id = peer_id;
+        peer_meta.region_id = region_id;
+        let mut file3 = rfenginepb::RaftLogFile::default();
+        file3.first_index = 150;
+        file3.last_index = 160;
+        peer_meta.mut_files().push(file3);
+        cs2.mut_peers().push(peer_meta);
+
+        let pruned = manifest.apply_change_set(&cs2).unwrap();
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].peer_id, peer_id);
+        assert_eq!(pruned[0].file.first_index, 200);
+        assert_eq!(pruned[0].file.last_index, 210);
+
+        let files = &manifest.peers.get(&peer_id).unwrap().files;
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].first_index, 100);
+        assert_eq!(files[0].last_index, 110);
+        assert_eq!(files[1].first_index, 150);
+        assert_eq!(files[1].last_index, 160);
+
+        // Scenario 2: re-appending the same range should not schedule deletion.
+        let same_range_peer_id = 11;
+        let same_range_region_id = 21;
+        let mut cs3 = rfenginepb::ChangeSet::default();
+        cs3.epoch_id = 3;
+        let mut peer_meta = rfenginepb::PeerMeta::default();
+        peer_meta.peer_id = same_range_peer_id;
+        peer_meta.region_id = same_range_region_id;
+        let mut file = rfenginepb::RaftLogFile::default();
+        file.first_index = 100;
+        file.last_index = 110;
+        peer_meta.mut_files().push(file);
+        cs3.mut_peers().push(peer_meta);
+        manifest.apply_change_set(&cs3).unwrap();
+
+        let mut cs4 = rfenginepb::ChangeSet::default();
+        cs4.epoch_id = 4;
+        let mut peer_meta = rfenginepb::PeerMeta::default();
+        peer_meta.peer_id = same_range_peer_id;
+        peer_meta.region_id = same_range_region_id;
+        let mut file = rfenginepb::RaftLogFile::default();
+        file.first_index = 100;
+        file.last_index = 110;
+        file.epoch_id = 4;
+        peer_meta.mut_files().push(file);
+        cs4.mut_peers().push(peer_meta);
+
+        let pruned = manifest.apply_change_set(&cs4).unwrap();
+        assert!(pruned.is_empty());
+        let files = &manifest.peers.get(&same_range_peer_id).unwrap().files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].first_index, 100);
+        assert_eq!(files[0].last_index, 110);
+    }
+
+    #[test]
+    fn test_handle_compaction_pruned_file_gc_behaviors() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let engine_id = Arc::new(AtomicU64::new(123));
+        let mut manifest = Manifest::open(tmp_dir.path(), engine_id.clone()).unwrap();
+        engine_id.store(123, Ordering::SeqCst);
+
+        // Scenario 1: pruned file is physically deleted.
+        let gc_peer_id = 10;
+        let gc_region_id = 20;
+        let old_path = raft_log_file_name(tmp_dir.path(), gc_peer_id, 200, 210);
+        let new_path = raft_log_file_name(tmp_dir.path(), gc_peer_id, 100, 110);
+        fs::write(&old_path, b"old").unwrap();
+        fs::write(&new_path, b"new").unwrap();
+
+        let mut cs1 = rfenginepb::ChangeSet::default();
+        cs1.epoch_id = 1;
+        let mut peer_meta = rfenginepb::PeerMeta::default();
+        peer_meta.peer_id = gc_peer_id;
+        peer_meta.region_id = gc_region_id;
+        let mut old_file = rfenginepb::RaftLogFile::default();
+        old_file.first_index = 200;
+        old_file.last_index = 210;
+        peer_meta.mut_files().push(old_file);
+        cs1.mut_peers().push(peer_meta);
+        manifest.handle_compaction(cs1).unwrap();
+        assert!(old_path.exists());
+
+        let mut cs2 = rfenginepb::ChangeSet::default();
+        cs2.epoch_id = 2;
+        let mut peer_meta = rfenginepb::PeerMeta::default();
+        peer_meta.peer_id = gc_peer_id;
+        peer_meta.region_id = gc_region_id;
+        let mut new_file = rfenginepb::RaftLogFile::default();
+        new_file.first_index = 100;
+        new_file.last_index = 110;
+        peer_meta.mut_files().push(new_file);
+        cs2.mut_peers().push(peer_meta);
+        manifest.handle_compaction(cs2).unwrap();
+
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+
+        // Scenario 2: pruned then re-added file in the same ChangeSet is not deleted.
+        let readd_peer_id = 11;
+        let readd_region_id = 21;
+        let path = raft_log_file_name(tmp_dir.path(), readd_peer_id, 100, 110);
+        fs::write(&path, b"data").unwrap();
+
+        let mut cs3 = rfenginepb::ChangeSet::default();
+        cs3.epoch_id = 3;
+        let mut peer_meta = rfenginepb::PeerMeta::default();
+        peer_meta.peer_id = readd_peer_id;
+        peer_meta.region_id = readd_region_id;
+        let mut file = rfenginepb::RaftLogFile::default();
+        file.first_index = 100;
+        file.last_index = 110;
+        peer_meta.mut_files().push(file);
+        cs3.mut_peers().push(peer_meta);
+        manifest.handle_compaction(cs3).unwrap();
+        assert!(path.exists());
+
+        let mut cs4 = rfenginepb::ChangeSet::default();
+        cs4.epoch_id = 4;
+        let mut peer_meta = rfenginepb::PeerMeta::default();
+        peer_meta.peer_id = readd_peer_id;
+        peer_meta.region_id = readd_region_id;
+        let mut file = rfenginepb::RaftLogFile::default();
+        file.first_index = 90;
+        file.last_index = 99;
+        peer_meta.mut_files().push(file);
+        let mut file = rfenginepb::RaftLogFile::default();
+        file.first_index = 100;
+        file.last_index = 110;
+        peer_meta.mut_files().push(file);
+        cs4.mut_peers().push(peer_meta);
+        manifest.handle_compaction(cs4).unwrap();
+
+        assert!(path.exists());
     }
 }
