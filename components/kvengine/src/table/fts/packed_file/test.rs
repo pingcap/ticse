@@ -3,10 +3,7 @@
 use std::{
     convert::TryFrom,
     io::Cursor,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use aligned_vec::{AVec, ConstAlign};
