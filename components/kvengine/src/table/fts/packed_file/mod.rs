@@ -218,7 +218,7 @@ pub struct PackedMeta {
 impl PackedFile {
     /// Create a new PackedFile from a file handle.
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<PackedFile> {
-        let meta = PackedFile::load_meta_with_cache(file.as_ref(), Some(&cache))?;
+        let meta = PackedFile::load_meta_with_cache(file.as_ref(), &cache)?;
         Ok(Self(Arc::new(PackedFileCore {
             file,
             cache,
@@ -273,20 +273,15 @@ impl PackedFile {
         Ok(footer)
     }
 
-    /// Load validated metadata from cache if cache is enabled.
-    fn load_meta_with_cache(file: &dyn File, cache: Option<&FtsCache>) -> Result<Arc<PackedMeta>> {
-        if let Some(cache) = cache {
-            let meta_key = CacheKeyRef::PackedMeta { file_id: file.id() };
-            cache.get_with::<PackedMeta>(meta_key, || {
-                let footer = Self::load_footer(file)?;
-                let props = Self::load_props(file, &footer)?;
-                Ok(FtsCacheValue::new(Arc::new(PackedMeta { footer, props })))
-            })
-        } else {
+    /// Load validated metadata through cache. If cache is disabled, `FtsCache`
+    /// falls back to direct initialization.
+    fn load_meta_with_cache(file: &dyn File, cache: &FtsCache) -> Result<Arc<PackedMeta>> {
+        let meta_key = CacheKeyRef::PackedMeta { file_id: file.id() };
+        cache.get_with::<PackedMeta>(meta_key, || {
             let footer = Self::load_footer(file)?;
             let props = Self::load_props(file, &footer)?;
-            Ok(Arc::new(PackedMeta { footer, props }))
-        }
+            Ok(FtsCacheValue::new(Arc::new(PackedMeta { footer, props })))
+        })
     }
 
     /// Load the properties block from the packed file.

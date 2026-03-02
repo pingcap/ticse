@@ -264,26 +264,18 @@ impl DedicatedFile<()> {
         Ok(footer)
     }
 
-    /// Load validated metadata from cache if cache is enabled.
-    fn load_meta_with_cache(
-        file: &dyn File,
-        cache: Option<&FtsCache>,
-    ) -> Result<Arc<DedicatedMeta>> {
-        if let Some(cache) = cache {
-            let meta_key = CacheKeyRef::DedicatedMeta { file_id: file.id() };
-            cache.get_with::<DedicatedMeta>(meta_key, || {
-                let footer = Self::load_footer(file)?;
-                let props = Self::load_props(file, &footer)?;
-                Ok(FtsCacheValue::new(Arc::new(DedicatedMeta {
-                    footer,
-                    props,
-                })))
-            })
-        } else {
+    /// Load validated metadata through cache. If cache is disabled, `FtsCache`
+    /// falls back to direct initialization.
+    fn load_meta_with_cache(file: &dyn File, cache: &FtsCache) -> Result<Arc<DedicatedMeta>> {
+        let meta_key = CacheKeyRef::DedicatedMeta { file_id: file.id() };
+        cache.get_with::<DedicatedMeta>(meta_key, || {
             let footer = Self::load_footer(file)?;
             let props = Self::load_props(file, &footer)?;
-            Ok(Arc::new(DedicatedMeta { footer, props }))
-        }
+            Ok(FtsCacheValue::new(Arc::new(DedicatedMeta {
+                footer,
+                props,
+            })))
+        })
     }
 
     /// Load the properties block from the dedicated file.
@@ -624,7 +616,7 @@ impl BoundedDataSet for EDedicatedFile {
 
 impl EDedicatedFile {
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<Self> {
-        let meta = DedicatedFile::load_meta_with_cache(file.as_ref(), Some(&cache))?;
+        let meta = DedicatedFile::load_meta_with_cache(file.as_ref(), &cache)?;
         let is_int_handle = meta.props.get_is_int_handle();
 
         if is_int_handle {

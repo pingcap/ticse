@@ -1,18 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    any::Any,
-    io::Cursor,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
 use clara_fts::index_for_test;
 use kvenginepb::fts::FullTextIndexDef;
-use schema::schema::StorageClass;
 use tidb_query_datatype::{
     FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -47,96 +39,6 @@ use crate::{
         sstable::{BlockCache, L0Builder, L0Table},
     },
 };
-
-#[derive(Clone)]
-pub struct CountingFile {
-    inner: Arc<dyn File>,
-    meta_reads: Arc<AtomicUsize>,
-    footer_reads: Arc<AtomicUsize>,
-}
-
-impl CountingFile {
-    pub fn new(inner: Arc<dyn File>) -> Self {
-        Self {
-            inner,
-            meta_reads: Arc::new(AtomicUsize::new(0)),
-            footer_reads: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    pub fn meta_reads(&self) -> usize {
-        self.meta_reads.load(Ordering::Relaxed)
-    }
-
-    pub fn footer_reads(&self) -> usize {
-        self.footer_reads.load(Ordering::Relaxed)
-    }
-}
-
-#[async_trait::async_trait]
-impl File for CountingFile {
-    fn id(&self) -> u64 {
-        self.inner.id()
-    }
-
-    fn size(&self) -> u64 {
-        self.inner.size()
-    }
-
-    fn read(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
-        self.inner.read(off, length)
-    }
-
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::table::Result<()> {
-        self.inner.read_at(buf, offset)
-    }
-
-    fn read_table_meta(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
-        self.meta_reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.read_table_meta(off, length)
-    }
-
-    fn read_footer(&self, footer_length: usize) -> crate::table::Result<Bytes> {
-        self.footer_reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.read_footer(footer_length)
-    }
-
-    async fn read_async(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
-        self.inner.read_async(off, length).await
-    }
-
-    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> crate::table::Result<()> {
-        self.inner.read_at_async(buf, offset).await
-    }
-
-    fn mmap(&self) -> crate::table::Result<crate::table::file::MmapData> {
-        self.inner.mmap()
-    }
-
-    fn mmap2(&self) -> crate::table::Result<Bytes> {
-        self.inner.mmap2()
-    }
-
-    async fn mmap_range(
-        &self,
-        offset: u64,
-        length: usize,
-    ) -> crate::table::Result<(Bytes, crate::table::file::FileMmapGuard)> {
-        self.inner.mmap_range(offset, length).await
-    }
-
-    fn storage_class(&self) -> StorageClass {
-        self.inner.storage_class()
-    }
-
-    fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-        self
-    }
-
-    fn mem_size(&self) -> u64 {
-        self.inner.mem_size()
-    }
-}
 
 /// Helper utility to build a table [`Schema`] for tests.
 ///

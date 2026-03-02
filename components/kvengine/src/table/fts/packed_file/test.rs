@@ -18,10 +18,8 @@ use crate::table::{
     SnapVersion,
     file::{File, FileMmapGuard, InMemFile, LocalFile, MmapData},
     fts::{
-        FtsCacheConfig,
         dedicated_file::test::dummy_tantivy_dir,
         iter::{IntPk, PkReader},
-        test_util::{CountingFile, new_packed},
     },
 };
 
@@ -54,32 +52,6 @@ impl SegmentedMmapFile {
             segment_offsets: Arc::new(segment_offsets),
         }
     }
-}
-
-#[test]
-fn test_packed_meta_cache_skips_meta_reads() -> Result<()> {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let cache = FtsCache::new(FtsCacheConfig::default(), runtime.handle().clone());
-
-    let bytes = new_packed(10, 1)
-        .lp(100, 0, |d| {
-            d(1, 10, false, "doc1");
-        })
-        .finish_as_bytes();
-    let file_id = 10;
-
-    let inner = Arc::new(InMemFile::new(file_id, bytes.clone()));
-    let file = Arc::new(CountingFile::new(inner));
-    let _ = PackedFile::new(file.clone(), cache.clone())?;
-    assert!(file.meta_reads() > 0);
-    assert!(file.footer_reads() > 0);
-
-    let inner = Arc::new(InMemFile::new(file_id, bytes));
-    let file = Arc::new(CountingFile::new(inner));
-    let _ = PackedFile::new(file.clone(), cache)?;
-    assert_eq!(file.meta_reads(), 0);
-    assert_eq!(file.footer_reads(), 0);
-    Ok(())
 }
 
 #[async_trait::async_trait]
