@@ -495,8 +495,9 @@ impl RfEngineCore {
                     (Some(TRUNCATE_ALL_INDEX), Some(_)) => 0,
                     // truncated_index is initialized with 0, but the minimum raft
                     // truncated index should be `RAFT_INIT_LOG_INDEX`.
-                    // `RAFT_INIT_LOG_INDEX`,
-                    (Some(t), Some(l)) => l - t.max(RAFT_INIT_LOG_INDEX),
+                    // For uninitialized peers during startup, `last_index` can be
+                    // `1`. Refer to `PeerStorage::new` & `PeerStorage::init_truncated_state`.
+                    (Some(t), Some(l)) => l.saturating_sub(t.max(RAFT_INIT_LOG_INDEX)),
                     // last_index is 0 means there is no raft logs,
                     _ => 0,
                 };
