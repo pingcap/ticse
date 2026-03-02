@@ -345,11 +345,11 @@ impl StatusServer {
                 Ok(file) => file,
                 Err(e) => return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, e)),
             };
-            let path = file.path();
+            let path = file.path().to_string_lossy().into_owned();
             if use_jeprof {
-                jeprof_heap_profile(path.to_str().unwrap())
+                jeprof_heap_profile(&path)
             } else {
-                read_file(path.to_str().unwrap())
+                read_file(&path)
             }
         };
 

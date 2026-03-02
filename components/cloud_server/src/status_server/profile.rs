@@ -88,19 +88,22 @@ pub async fn start_one_cpu_profile<F>(
 where
     F: Future<Output = Result<(), String>> + Send + 'static,
 {
-    if CPU_PROFILE_ACTIVE.lock().unwrap().is_some() {
-        return Err("Already in CPU Profiling".to_owned());
-    }
-
     let on_start = || {
         let mut activate = CPU_PROFILE_ACTIVE.lock().unwrap();
-        assert!(activate.is_none());
+        if activate.is_some() {
+            return Err("Already in CPU Profiling".to_owned());
+        }
         *activate = Some(());
+        drop(activate);
+
         let guard = pprof::ProfilerGuardBuilder::default()
             .frequency(frequency)
             .blocklist(&["libc", "libgcc", "pthread", "vdso"])
             .build()
-            .map_err(|e| format!("pprof::ProfilerGuardBuilder::build fail: {}", e))?;
+            .map_err(|e| {
+                *CPU_PROFILE_ACTIVE.lock().unwrap() = None;
+                format!("pprof::ProfilerGuardBuilder::build fail: {}", e)
+            })?;
         Ok(guard)
     };
 
@@ -182,12 +185,14 @@ pub fn jeprof_heap_profile(path: &str) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn jeprof fail: {}", e))?;
-    jeprof
+    let mut stdin = jeprof
         .stdin
         .take()
-        .unwrap()
+        .ok_or_else(|| "jeprof stdin is unavailable".to_owned())?;
+    stdin
         .write_all(include_bytes!("jeprof.in"))
-        .unwrap();
+        .map_err(|e| format!("write jeprof script fail: {}", e))?;
+    drop(stdin);
     let output = jeprof
         .wait_with_output()
         .map_err(|e| format!("jeprof: {}", e))?;

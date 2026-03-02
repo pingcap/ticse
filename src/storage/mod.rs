@@ -2300,15 +2300,19 @@ pub mod test_util {
 
     pub fn latest_feature_gate() -> FeatureGate {
         let feature_gate = FeatureGate::default();
-        feature_gate
-            .set_version(crate::tikv_build_version())
-            .unwrap_or_else(|e| {
-                panic!(
-                    "failed to set feature gate version to {}: {}",
-                    crate::tikv_build_version(),
-                    e
-                )
-            });
+        let build_version = crate::tikv_build_version();
+        if feature_gate.set_version(build_version).is_err() {
+            feature_gate
+                .set_version(env!("CARGO_PKG_VERSION"))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "failed to set feature gate version to {} and fallback {}: {}",
+                        build_version,
+                        env!("CARGO_PKG_VERSION"),
+                        e
+                    )
+                });
+        }
         feature_gate
     }
 
