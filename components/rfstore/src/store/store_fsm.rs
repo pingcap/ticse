@@ -383,7 +383,9 @@ impl RaftBatchSystem {
         let mut workers = self.workers.take().unwrap();
         // Wait all workers finish.
         workers.gc_worker.stop();
-        workers.pd_worker.stop();
+        if !workers.pd_worker.stop_and_join(Duration::from_secs(10)) {
+            warn!("timeout waiting for pd_worker to stop");
+        }
         workers.schema_worker.stop();
         workers.read_worker.stop();
         fail_point!("after_shutdown_apply");

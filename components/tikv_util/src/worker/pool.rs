@@ -13,10 +13,13 @@ use std::{
 };
 
 use futures::{
-    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    channel::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+        oneshot::Canceled,
+    },
     compat::{Future01CompatExt, Stream01CompatExt},
     executor::block_on,
-    future::{self, FutureExt},
+    future::{self, BoxFuture, FutureExt},
     stream::StreamExt,
 };
 use prometheus::{IntCounter, IntGauge};
@@ -196,6 +199,7 @@ pub struct LazyWorker<T: Display + Send + 'static> {
     scheduler: Scheduler<T>,
     worker: Worker,
     receiver: Option<UnboundedReceiver<Msg<T>>>,
+    runner_handle: Option<BoxFuture<'static, Result<(), Canceled>>>,
     metrics_pending_task_count: IntGauge,
     metrics_handled_task_count: IntCounter,
 }
@@ -228,7 +232,7 @@ impl<T: Display + Send + 'static> LazyWorker<T> {
         runner: R,
     ) -> bool {
         if let Some(receiver) = self.receiver.take() {
-            self.worker.start_with_timer_impl(
+            self.runner_handle = self.worker.start_with_timer_impl(
                 runner,
                 self.scheduler.sender.clone(),
                 receiver,
@@ -246,6 +250,27 @@ impl<T: Display + Send + 'static> LazyWorker<T> {
 
     pub fn stop(&mut self) {
         self.scheduler.stop();
+    }
+
+    pub fn stop_and_join(&mut self, timeout: Duration) -> bool {
+        self.stop();
+        let Some(handle) = self.runner_handle.take() else {
+            return true;
+        };
+        if timeout.is_zero() {
+            return block_on(handle).is_ok();
+        }
+
+        let deadline = Instant::now() + timeout;
+        let delay = GLOBAL_TIMER_HANDLE.delay(deadline).compat();
+        let ret = future::select(handle, delay);
+        match block_on(ret) {
+            future::Either::Left((res, _)) => res.is_ok(),
+            future::Either::Right((_timeout, handle)) => {
+                self.runner_handle = Some(handle);
+                false
+            }
+        }
     }
 
     pub fn stop_worker(mut self) {
@@ -406,7 +431,7 @@ impl Worker {
         let name = name.into();
         let metrics_pending_task_count = WORKER_PENDING_TASK_VEC.with_label_values(&[&name]);
         let metrics_handled_task_count = WORKER_HANDLED_TASK_VEC.with_label_values(&[&name]);
-        self.start_with_timer_impl(
+        let _ = self.start_with_timer_impl(
             runner,
             tx.clone(),
             rx,
@@ -498,6 +523,7 @@ impl Worker {
                 self.pending_capacity,
                 metrics_pending_task_count.clone(),
             ),
+            runner_handle: None,
             metrics_pending_task_count,
             metrics_handled_task_count,
         }
@@ -534,31 +560,35 @@ impl Worker {
         mut receiver: UnboundedReceiver<Msg<R::Task>>,
         metrics_pending_task_count: IntGauge,
         metrics_handled_task_count: IntCounter,
-    ) where
+    ) -> Option<BoxFuture<'static, Result<(), Canceled>>>
+    where
         R: RunnableWithTimer + 'static,
     {
         let counter = self.counter.clone();
         let timeout = runner.get_interval();
         let tx = if !timeout.is_zero() { Some(tx) } else { None };
         Self::delay_notify(tx.clone(), timeout);
-        let _ = self.pool.spawn(async move {
-            let mut handle = RunnableWrapper { inner: runner };
-            while let Some(msg) = receiver.next().await {
-                match msg {
-                    Msg::Task(task) => {
-                        handle.inner.run(task);
-                        counter.fetch_sub(1, Ordering::SeqCst);
-                        metrics_pending_task_count.dec();
-                        metrics_handled_task_count.inc();
-                    }
-                    Msg::Timeout => {
-                        handle.inner.on_timeout();
-                        let timeout = handle.inner.get_interval();
-                        Self::delay_notify(tx.clone(), timeout);
+        self.pool
+            .spawn_handle(async move {
+                let mut handle = RunnableWrapper { inner: runner };
+                while let Some(msg) = receiver.next().await {
+                    match msg {
+                        Msg::Task(task) => {
+                            handle.inner.run(task);
+                            counter.fetch_sub(1, Ordering::SeqCst);
+                            metrics_pending_task_count.dec();
+                            metrics_handled_task_count.inc();
+                        }
+                        Msg::Timeout => {
+                            handle.inner.on_timeout();
+                            let timeout = handle.inner.get_interval();
+                            Self::delay_notify(tx.clone(), timeout);
+                        }
                     }
                 }
-            }
-        });
+            })
+            .ok()
+            .map(|h| h.boxed())
     }
 }
 
@@ -637,5 +667,76 @@ mod tests {
         // The worker need some time to trigger shutdown.
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(12, count.load(atomic::Ordering::SeqCst));
+    }
+
+    struct ShutdownRunner {
+        shutdown_count: Arc<AtomicU64>,
+        tasks: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl Runnable for ShutdownRunner {
+        type Task = u64;
+
+        fn run(&mut self, task: u64) {
+            self.tasks.lock().unwrap().push(task);
+        }
+
+        fn shutdown(&mut self) {
+            self.shutdown_count.fetch_add(1, atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_lazy_worker_stop_and_join() {
+        let mut worker = LazyWorker::new("test_lazy_worker_stop_and_join");
+        let scheduler = worker.scheduler();
+        let shutdown_count = Arc::new(AtomicU64::new(0));
+        let tasks = Arc::new(Mutex::new(vec![]));
+        assert!(worker.start(ShutdownRunner {
+            shutdown_count: shutdown_count.clone(),
+            tasks: tasks.clone(),
+        }));
+
+        scheduler.schedule(1).unwrap();
+        scheduler.schedule(2).unwrap();
+
+        assert!(worker.stop_and_join(Duration::from_secs(1)));
+
+        assert_eq!(&*tasks.lock().unwrap(), &[1, 2]);
+        assert_eq!(1, shutdown_count.load(atomic::Ordering::SeqCst));
+    }
+
+    struct SleepRunner {
+        shutdown_count: Arc<AtomicU64>,
+        sleep_duration: Duration,
+    }
+
+    impl Runnable for SleepRunner {
+        type Task = u64;
+
+        fn run(&mut self, _: u64) {
+            std::thread::sleep(self.sleep_duration);
+        }
+
+        fn shutdown(&mut self) {
+            self.shutdown_count.fetch_add(1, atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_lazy_worker_stop_and_join_timeout() {
+        let mut worker = LazyWorker::new("test_lazy_worker_stop_and_join_timeout");
+        let scheduler = worker.scheduler();
+        let shutdown_count = Arc::new(AtomicU64::new(0));
+        assert!(worker.start(SleepRunner {
+            shutdown_count: shutdown_count.clone(),
+            sleep_duration: Duration::from_millis(200),
+        }));
+
+        scheduler.schedule(0).unwrap();
+
+        assert!(!worker.stop_and_join(Duration::from_millis(1)));
+        assert!(worker.stop_and_join(Duration::from_secs(1)));
+        assert_eq!(1, shutdown_count.load(atomic::Ordering::SeqCst));
     }
 }
