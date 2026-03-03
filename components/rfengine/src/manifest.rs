@@ -105,6 +105,17 @@ impl PeerFile {
     }
 }
 
+impl From<PeerFile> for rfenginepb::RaftLogFile {
+    fn from(file: PeerFile) -> Self {
+        let mut raft_log_file = rfenginepb::RaftLogFile::default();
+        raft_log_file.first_index = file.first_index;
+        raft_log_file.last_index = file.last_index;
+        raft_log_file.last_term = file.last_term;
+        raft_log_file.epoch_id = file.epoch_id;
+        raft_log_file
+    }
+}
+
 impl From<&rfenginepb::RaftLogFile> for PeerFile {
     fn from(file: &rfenginepb::RaftLogFile) -> Self {
         Self {
@@ -234,12 +245,24 @@ impl Manifest {
         Ok(())
     }
 
-    pub(crate) fn to_change_set(&self, exclude_tombstone: bool) -> rfenginepb::ChangeSet {
+    /// Convert the in-memory manifest state to a protobuf `ChangeSet`.
+    ///
+    /// When `for_snapshot` is true, the returned `ChangeSet` is intended for
+    /// snapshot generation / restore and is **not** a byte-for-byte dump of the
+    /// persisted manifest:
+    /// - Tombstone peers (`truncated_idx == TRUNCATE_ALL_INDEX`) are excluded.
+    /// - Fully overwritten/invalid rlog files are pruned using the same
+    ///   overwrite/gap semantics as reads (`range_to_rlog_mapping`).
+    ///
+    /// This snapshot-specific pruning avoids backing up historical rlog files
+    /// that are no longer effective and prevents key collisions in snapshot
+    /// helpers (e.g. rlog cache keyed by `(peer_id, first_index)`).
+    pub(crate) fn to_change_set(&self, for_snapshot: bool) -> rfenginepb::ChangeSet {
         let mut cs = rfenginepb::ChangeSet::default();
         cs.epoch_id = self.epoch_id;
         cs.delayed_epoches = self.delayed_epoches;
         for (&peer_id, peer_meta) in &self.peers {
-            if exclude_tombstone && peer_meta.truncated_idx == TRUNCATE_ALL_INDEX {
+            if for_snapshot && peer_meta.truncated_idx == TRUNCATE_ALL_INDEX {
                 continue;
             }
             let mut meta_pb = rfenginepb::PeerMeta::new();
@@ -253,13 +276,14 @@ impl Manifest {
                 state.set_value(val.to_vec());
                 meta_pb.mut_states().push(state);
             }
-            for file in &peer_meta.files {
-                let mut raft_log_file = rfenginepb::RaftLogFile::default();
-                raft_log_file.set_first_index(file.first_index);
-                raft_log_file.set_last_index(file.last_index);
-                raft_log_file.set_last_term(file.last_term);
-                raft_log_file.set_epoch_id(file.epoch_id);
-                meta_pb.mut_files().push(raft_log_file);
+            if for_snapshot {
+                for (_, file) in range_to_rlog_mapping(&peer_meta.files) {
+                    meta_pb.mut_files().push(file.into());
+                }
+            } else {
+                for &file in &peer_meta.files {
+                    meta_pb.mut_files().push(file.into());
+                }
             }
             cs.mut_peers().push(meta_pb);
         }
@@ -440,7 +464,10 @@ pub(crate) fn rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, atomic::AtomicU64};
+
     use super::*;
+
     #[test]
     fn test_next_snapshot_epoch() {
         assert_eq!(Manifest::next_snapshot_epoch(0), 0);
@@ -451,6 +478,55 @@ mod tests {
         assert_eq!(Manifest::next_snapshot_epoch(8), 8);
         assert_eq!(Manifest::next_snapshot_epoch(9), 16);
         assert_eq!(Manifest::next_snapshot_epoch(u32::MAX), 0xffff_fff8);
+    }
+
+    #[test]
+    fn test_to_change_set_for_snapshot_prunes_overwritten_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = manifest_path(dir.path());
+        let file = File::create(&file_path).unwrap();
+        let mut manifest = Manifest {
+            epoch_id: 5,
+            delayed_epoches: 0,
+            file_path,
+            file,
+            peers: HashMap::new(),
+            offset: 0,
+            engine_id: Arc::new(AtomicU64::new(1)),
+            first_epoch: 5,
+        };
+
+        let peer_id_alive = 1;
+        let mut peer_alive = PeerMetaFiles::new(10, 20);
+        peer_alive.files = VecDeque::from(vec![
+            // Fully overwritten by the next file due to same first_index.
+            PeerFile::new(1, 78, 78, 0),
+            PeerFile::new(2, 78, 79, 0),
+        ]);
+        manifest.peers.insert(peer_id_alive, peer_alive);
+
+        let peer_id_tombstone = 2;
+        let mut peer_tombstone = PeerMetaFiles::new(11, 20);
+        peer_tombstone.truncated_idx = TRUNCATE_ALL_INDEX;
+        peer_tombstone.files = VecDeque::from(vec![PeerFile::new(1, 1, 1, 0)]);
+        manifest.peers.insert(peer_id_tombstone, peer_tombstone);
+
+        let cs_raw = manifest.to_change_set(false);
+        assert_eq!(cs_raw.get_peers().len(), 2);
+        let alive_raw = cs_raw
+            .get_peers()
+            .iter()
+            .find(|p| p.get_peer_id() == peer_id_alive)
+            .unwrap();
+        assert_eq!(alive_raw.get_files().len(), 2);
+
+        let cs_snapshot = manifest.to_change_set(true);
+        assert_eq!(cs_snapshot.get_peers().len(), 1);
+        let alive_snapshot = cs_snapshot.get_peers().first().unwrap();
+        assert_eq!(alive_snapshot.get_peer_id(), peer_id_alive);
+        assert_eq!(alive_snapshot.get_files().len(), 1);
+        assert_eq!(alive_snapshot.get_files()[0].first_index, 78);
+        assert_eq!(alive_snapshot.get_files()[0].last_index, 79);
     }
 
     #[test]

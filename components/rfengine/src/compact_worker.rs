@@ -552,7 +552,9 @@ impl CompactWorker {
         backup_meta.set_store_id(engine_id);
         backup_meta.set_epoch(epoch_id);
 
-        let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
+        // Generate a snapshot manifest (tombstone peers and overwritten rlogs are
+        // pruned).
+        let manifest = self.manifest.to_change_set(true);
         let rlog_obj_res = self.backup_raft_log_files(&manifest, &mut backup_meta);
         if rlog_obj_res.is_err() {
             let rlog_obj_err = rlog_obj_res.unwrap_err();
