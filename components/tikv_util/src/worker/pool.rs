@@ -6,7 +6,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     future::Future,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -199,7 +199,7 @@ pub struct LazyWorker<T: Display + Send + 'static> {
     scheduler: Scheduler<T>,
     worker: Worker,
     receiver: Option<UnboundedReceiver<Msg<T>>>,
-    runner_handle: Option<BoxFuture<'static, Result<(), Canceled>>>,
+    runner_handle: Mutex<Option<BoxFuture<'static, Result<(), Canceled>>>>,
     metrics_pending_task_count: IntGauge,
     metrics_handled_task_count: IntCounter,
 }
@@ -232,13 +232,14 @@ impl<T: Display + Send + 'static> LazyWorker<T> {
         runner: R,
     ) -> bool {
         if let Some(receiver) = self.receiver.take() {
-            self.runner_handle = self.worker.start_with_timer_impl(
+            let handle = self.worker.start_with_timer_impl(
                 runner,
                 self.scheduler.sender.clone(),
                 receiver,
                 self.metrics_pending_task_count.clone(),
                 self.metrics_handled_task_count.clone(),
             );
+            *self.runner_handle.lock().unwrap() = handle;
             return true;
         }
         false
@@ -268,7 +269,7 @@ impl<T: Display + Send + 'static> LazyWorker<T> {
     pub fn stop_and_join(&mut self, timeout: Duration) -> bool {
         use future::Either::{Left, Right};
         self.stop();
-        let Some(handle) = self.runner_handle.take() else {
+        let Some(handle) = self.runner_handle.lock().unwrap().take() else {
             return true;
         };
         let wait = if timeout.is_zero() {
@@ -282,7 +283,7 @@ impl<T: Display + Send + 'static> LazyWorker<T> {
         match block_on(ret) {
             Left((res, _)) => res.is_ok(),
             Right((_wait_result, handle)) => {
-                self.runner_handle = Some(handle);
+                *self.runner_handle.lock().unwrap() = Some(handle);
                 false
             }
         }
@@ -538,7 +539,7 @@ impl Worker {
                 self.pending_capacity,
                 metrics_pending_task_count.clone(),
             ),
-            runner_handle: None,
+            runner_handle: Mutex::new(None),
             metrics_pending_task_count,
             metrics_handled_task_count,
         }
