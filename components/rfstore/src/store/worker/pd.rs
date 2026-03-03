@@ -750,7 +750,14 @@ where
             drop(self.timer.take());
             drop(self.read_stats_sender.take());
             drop(self.cpu_stats_sender.take());
-            if let Err(e) = h.join() {
+            if std::thread::current().id() == h.thread().id() {
+                // TODO: Make PD worker shutdown ordering guarantee that
+                // `StatsMonitor::stop` runs before dropping the PD worker pool, so this
+                // self-detach path only serves as a safety net.
+                warn!(
+                    "stats collector stop called from its own thread, detach without join";
+                );
+            } else if let Err(e) = h.join() {
                 error!("join stats collector failed"; "err" => ?e);
             }
         }
