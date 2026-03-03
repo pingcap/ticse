@@ -94,9 +94,31 @@ use crate::{
 /// execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 
+const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
+static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
+
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
+
+#[inline]
+fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
+    let mut last = LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.load(Ordering::Relaxed);
+    loop {
+        if now_secs.saturating_sub(last) < ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS {
+            return false;
+        }
+        match LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.compare_exchange_weak(
+            last,
+            now_secs,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => last = current,
+        }
+    }
+}
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -918,13 +940,16 @@ impl<E: Engine> Endpoint<E> {
             if cpu_elapsed_us > handle.allocated() {
                 let additional_us = cpu_elapsed_us - handle.allocated();
                 if !handle.allocate_more(additional_us) {
-                    tikv_util::warn!(
-                        "[CPU throttle] Failed to allocate additional CPU tokens after execution";
-                        "keyspace_id" => tracker.req_ctx.context.keyspace_id,
-                        "allocated_us" => handle.allocated(),
-                        "actual_us" => cpu_elapsed_us,
-                        "additional_needed_us" => additional_us,
-                    );
+                    let now_secs = Instant::now_coarse().second().max(0) as u64;
+                    if should_log_additional_cpu_token_warn(now_secs) {
+                        tikv_util::warn!(
+                            "[CPU throttle] Failed to allocate additional CPU tokens after execution";
+                            "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+                            "allocated_us" => handle.allocated(),
+                            "actual_us" => cpu_elapsed_us,
+                            "additional_needed_us" => additional_us,
+                        );
+                    }
                 }
             }
         }
