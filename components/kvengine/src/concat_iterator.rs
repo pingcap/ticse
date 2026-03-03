@@ -7,8 +7,9 @@ use tipb::ColumnInfo;
 use crate::{
     LevelHandler, next, next_async, next_version, next_version_async,
     table::{
-        InnerKey, Iterator, Value, search,
+        InnerKey, Iterator, Value,
         columnar::filter::FilterOperator,
+        search,
         sstable::{SsTable, TableIterator},
     },
 };

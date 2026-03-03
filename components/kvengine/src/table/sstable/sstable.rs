@@ -128,7 +128,8 @@ impl SsTable {
         })
     }
 
-    /// Set the companion stats file. Must be called before the SsTable is cloned/shared.
+    /// Set the companion stats file. Must be called before the SsTable is
+    /// cloned/shared.
     pub fn set_stats_file(&mut self, sf: Arc<StatsFile>) {
         Arc::get_mut(&mut self.core)
             .expect("set_stats_file called after SsTable was shared")
@@ -157,7 +158,10 @@ impl SsTable {
             if !block_stats.is_empty() {
                 let sst_blooms = stats.sst_blooms();
                 let filter = crate::table::stats_file::RowBlockFilter::new(
-                    block_stats, sst_blooms, filter_op, columns,
+                    block_stats,
+                    sst_blooms,
+                    filter_op,
+                    columns,
                 );
                 it.set_block_filter(filter);
             }

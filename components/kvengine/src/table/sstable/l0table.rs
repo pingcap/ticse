@@ -112,8 +112,8 @@ impl L0Table {
     }
 
     pub fn set_stats_file(&mut self, sf: Arc<StatsFile>) {
-        let core = Arc::get_mut(&mut self.core)
-            .expect("set_stats_file called after L0Table was shared");
+        let core =
+            Arc::get_mut(&mut self.core).expect("set_stats_file called after L0Table was shared");
         if let Some(ref mut sst) = core.cfs[crate::WRITE_CF] {
             sst.set_stats_file(sf);
         }

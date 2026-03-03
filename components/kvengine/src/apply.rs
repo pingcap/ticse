@@ -201,7 +201,8 @@ impl ChangeSet {
         }
     }
 
-    /// Set the companion stats file for an L0 table that has already been loaded.
+    /// Set the companion stats file for an L0 table that has already been
+    /// loaded.
     pub fn set_l0_stats_file(&mut self, id: u64, stats_file: Arc<StatsFile>) {
         if let Some(tbl) = self.l0_tables.get_mut(&id) {
             tbl.set_stats_file(stats_file);

@@ -1547,7 +1547,7 @@ impl ShardMeta {
                 FileType::VectorIndex => {} // already handled in vector_indexes.
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
-                FileType::Stats => {} // companion file, not loaded independently.
+                FileType::Stats => {}       // companion file, not loaded independently.
             }
         }
         cs.set_snapshot(snap);

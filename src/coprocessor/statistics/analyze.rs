@@ -339,11 +339,12 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
     /// - v2 row columns: decode via V1CompatibleEncoder::write_v2_as_datum
     /// - absent/null columns: NIL_FLAG
     ///
-    /// Convert a sample key + its resolved v2 row value into a `tipb::RowSample`.
+    /// Convert a sample key + its resolved v2 row value into a
+    /// `tipb::RowSample`.
     ///
-    /// `value_bytes` is the current row value obtained via point-read at ANALYZE
-    /// time (not stored in the stats file). Returns None for non-record keys,
-    /// non-v2 rows, or empty values (deleted rows).
+    /// `value_bytes` is the current row value obtained via point-read at
+    /// ANALYZE time (not stored in the stats file). Returns None for
+    /// non-record keys, non-v2 rows, or empty values (deleted rows).
     fn sample_to_row_sample(
         key: &[u8],
         value_bytes: &[u8],
@@ -353,8 +354,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         // (`_i`) and other non-row data must be skipped — RowSlice::from_bytes()
         // panics (assert_eq!) if the first byte is not the v2 codec version.
         let is_record = key.len() >= table::PREFIX_LEN
-            && key.get(table::PREFIX_LEN - 2..table::PREFIX_LEN)
-                == Some(table::RECORD_PREFIX_SEP);
+            && key.get(table::PREFIX_LEN - 2..table::PREFIX_LEN) == Some(table::RECORD_PREFIX_SEP);
         if !is_record {
             return None;
         }
@@ -430,7 +430,10 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         // Handle FM sketch NDV naturally deduplicates across overlapping levels.
         let handle_ndv = merged
             .fm_sketches
-            .get(&(target_table_id, kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL))
+            .get(&(
+                target_table_id,
+                kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL,
+            ))
             .map(|s| s.ndv())
             .unwrap_or(0);
 
@@ -439,7 +442,10 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         // (e.g. tombstone in L0, live entry still counted in L3's stats).
         let deleted_handle_ndv = merged
             .deleted_fm_sketches
-            .get(&(target_table_id, kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL))
+            .get(&(
+                target_table_id,
+                kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL,
+            ))
             .map(|s| s.ndv())
             .unwrap_or(0);
 
@@ -454,17 +460,28 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         for (&tid, &count) in &merged.table_counters {
             info!(
                 "handle_sst_metadata: table_counter: table_id={}, row_count={} {}",
-                tid, count,
-                if tid == target_table_id { "<-- target" } else { "" },
+                tid,
+                count,
+                if tid == target_table_id {
+                    "<-- target"
+                } else {
+                    ""
+                },
             );
         }
         info!(
             "handle_sst_metadata: target_table_id={}, summed_row_count={}, \
              handle_ndv={}, deleted_handle_ndv={}, table_row_count={}, dedup_ratio={:.4}, \
              sst_count={}, ssts_with_stats={}, memtable_count={}",
-            target_table_id, summed_row_count,
-            handle_ndv, deleted_handle_ndv, table_row_count, dedup_ratio,
-            merged.sst_count, merged.ssts_with_stats, merged.memtable_count,
+            target_table_id,
+            summed_row_count,
+            handle_ndv,
+            deleted_handle_ndv,
+            table_row_count,
+            dedup_ratio,
+            merged.sst_count,
+            merged.ssts_with_stats,
+            merged.memtable_count,
         );
 
         // Build per-column FM sketches in columns_info order.

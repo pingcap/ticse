@@ -20,11 +20,11 @@ use bytes::{Buf, BufMut};
 use codec::number::NumberCodec;
 use collections::HashSet;
 use mur3::murmurhash3_x64_128;
-use xorf::{BinaryFuse8, Filter};
 use tidb_query_datatype::codec::{
     row::v2::{CODEC_VERSION, RowSlice},
     table::{self, ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_LEN},
 };
+use xorf::{BinaryFuse8, Filter};
 
 use crate::table::{ChecksumType, NO_COMPRESSION};
 
@@ -190,7 +190,8 @@ impl SampleCollector {
 
     pub fn serialize(&self) -> Vec<u8> {
         // Format: [count: u32] [sample_denominator: u64]
-        //         repeated: [key_len: u32] [key: bytes] [random_value: u64] [commit_ts: u64]
+        //         repeated: [key_len: u32] [key: bytes] [random_value: u64] [commit_ts:
+        // u64]
         let mut buf = Vec::new();
         buf.put_u32_le(self.samples.len() as u32);
         buf.put_u64_le(self.sample_denominator);
@@ -270,7 +271,8 @@ impl CounterCollector {
     }
 
     pub fn observe_entry(&mut self, key: &[u8]) {
-        // Key must start with TABLE_PREFIX "t" and have at least TABLE_PREFIX_LEN + ID_LEN + SEP_LEN bytes.
+        // Key must start with TABLE_PREFIX "t" and have at least TABLE_PREFIX_LEN +
+        // ID_LEN + SEP_LEN bytes.
         if key.len() < PREFIX_LEN {
             return;
         }
@@ -283,10 +285,7 @@ impl CounterCollector {
         let sep = &key[TABLE_PREFIX_LEN + ID_LEN..PREFIX_LEN];
         if sep == table::RECORD_PREFIX_SEP {
             // Table record key.
-            self.table_counters
-                .entry(table_id)
-                .or_default()
-                .row_count += 1;
+            self.table_counters.entry(table_id).or_default().row_count += 1;
         } else if sep == table::INDEX_PREFIX_SEP {
             // Index key — extract index_id.
             if key.len() >= PREFIX_LEN + ID_LEN {
@@ -484,7 +483,8 @@ pub struct SstColumnBloom {
 }
 
 pub struct BlockStatsCollector {
-    /// Min/max accumulators for the current (in-progress) block, keyed by column_id.
+    /// Min/max accumulators for the current (in-progress) block, keyed by
+    /// column_id.
     current_block: HashMap<i64, ColumnMinMax>,
     /// Number of record-key rows observed in the current block.
     current_block_row_count: u32,
@@ -520,7 +520,10 @@ impl BlockStatsCollector {
         self.current_block_row_count += 1;
         let columns = extract_columns(value_bytes);
         for &(col_id, _) in &columns {
-            *self.current_block_non_null_counts.entry(col_id).or_insert(0) += 1;
+            *self
+                .current_block_non_null_counts
+                .entry(col_id)
+                .or_insert(0) += 1;
         }
         for (col_id, col_bytes) in columns {
             // Collect bloom hashes for this column value.
@@ -856,7 +859,8 @@ impl FmSketch {
     }
 
     pub fn serialize(&self) -> Vec<u8> {
-        // Format: [mask: u64] [max_size: u32] [hash_count: u32] repeated: [hash_value: u64]
+        // Format: [mask: u64] [max_size: u32] [hash_count: u32] repeated: [hash_value:
+        // u64]
         let mut buf = Vec::new();
         buf.put_u64_le(self.mask);
         buf.put_u32_le(self.max_size as u32);
@@ -1081,7 +1085,9 @@ impl ColumnStatsCollector {
 
     pub fn deserialize(data: &[u8]) -> Result<Self, String> {
         if data.is_empty() {
-            return Ok(ColumnStatsCollector { stats: HashMap::new() });
+            return Ok(ColumnStatsCollector {
+                stats: HashMap::new(),
+            });
         }
         // Detect format: V1 starts with 0xFF marker, V0 starts with column_count u32.
         if data[0] == COLUMN_STATS_VERSION_MARKER {
@@ -1107,11 +1113,14 @@ impl ColumnStatsCollector {
             let total_size = data.get_u64_le();
             // V0 files don't have table_id or non_null_count. Use table_id=0
             // as a sentinel meaning "unknown table".
-            stats.insert((0_i64, col_id), ColumnStats {
-                null_count,
-                non_null_count: 0,
-                total_size,
-            });
+            stats.insert(
+                (0_i64, col_id),
+                ColumnStats {
+                    null_count,
+                    non_null_count: 0,
+                    total_size,
+                },
+            );
         }
         Ok(ColumnStatsCollector { stats })
     }
@@ -1138,11 +1147,14 @@ impl ColumnStatsCollector {
             let non_null_count = data.get_u64_le();
             let null_count = data.get_u64_le();
             let total_size = data.get_u64_le();
-            stats.insert((table_id, col_id), ColumnStats {
-                null_count,
-                non_null_count,
-                total_size,
-            });
+            stats.insert(
+                (table_id, col_id),
+                ColumnStats {
+                    null_count,
+                    non_null_count,
+                    total_size,
+                },
+            );
         }
         Ok(ColumnStatsCollector { stats })
     }
@@ -1448,8 +1460,7 @@ fn is_row_filter_support_type(tp: FieldTypeTp) -> bool {
 
 fn is_unsigned_col(col_info: &ColumnInfo) -> bool {
     use tidb_query_datatype::FieldTypeFlag;
-    FieldTypeFlag::from_bits_truncate(col_info.get_flag() as u32)
-        .contains(FieldTypeFlag::UNSIGNED)
+    FieldTypeFlag::from_bits_truncate(col_info.get_flag() as u32).contains(FieldTypeFlag::UNSIGNED)
 }
 
 /// Returns true if the column uses a binary-compatible collation where
@@ -1549,7 +1560,8 @@ fn find_col_min_max<'a>(block: &'a BlockStats, col_id: i64) -> Option<(&'a [u8],
 }
 
 /// Look up `has_null` for a column in a block.
-/// Returns `None` if the column is not present (= all values are NULL in this block).
+/// Returns `None` if the column is not present (= all values are NULL in this
+/// block).
 fn find_col_has_null(block: &BlockStats, col_id: i64) -> Option<bool> {
     for col in &block.columns {
         if col.col_id == col_id {
@@ -1623,10 +1635,11 @@ pub struct RowBlockFilter {
 }
 
 impl RowBlockFilter {
-    /// Create a filter that evaluates the given filter operator against block stats.
-    /// `columns` provides type info for decoding v2 datum bytes.
-    /// `sst_blooms` provides SST-level per-column bloom filters; if the SST-level
-    /// bloom indicates the entire SST can be skipped, all blocks are marked `None`.
+    /// Create a filter that evaluates the given filter operator against block
+    /// stats. `columns` provides type info for decoding v2 datum bytes.
+    /// `sst_blooms` provides SST-level per-column bloom filters; if the
+    /// SST-level bloom indicates the entire SST can be skipped, all blocks
+    /// are marked `None`.
     pub fn new(
         block_stats: &[BlockStats],
         sst_blooms: &[SstColumnBloom],
@@ -1660,21 +1673,23 @@ impl RowBlockFilter {
         columns: &[ColumnInfo],
     ) -> FilterOpResult {
         match filter_op.op {
-            FilterType::And => filter_op
-                .children
-                .iter()
-                .fold(FilterOpResult::Unknown, |acc, child| {
-                    // None & anything = None (short-circuit)
-                    if acc == FilterOpResult::None {
-                        return FilterOpResult::None;
-                    }
-                    let child_result = Self::eval_sst_bloom(sst_blooms, child, columns);
-                    if child_result == FilterOpResult::None {
-                        FilterOpResult::None
-                    } else {
-                        acc // stays Unknown
-                    }
-                }),
+            FilterType::And => {
+                filter_op
+                    .children
+                    .iter()
+                    .fold(FilterOpResult::Unknown, |acc, child| {
+                        // None & anything = None (short-circuit)
+                        if acc == FilterOpResult::None {
+                            return FilterOpResult::None;
+                        }
+                        let child_result = Self::eval_sst_bloom(sst_blooms, child, columns);
+                        if child_result == FilterOpResult::None {
+                            FilterOpResult::None
+                        } else {
+                            acc // stays Unknown
+                        }
+                    })
+            }
             FilterType::Or => filter_op
                 .children
                 .iter()
@@ -1822,7 +1837,7 @@ impl RowBlockFilter {
             None => return FilterOpResult::Unknown,
         };
         match find_col_has_null(block, compare.col_id) {
-            None => FilterOpResult::Some,         // all null → IS NULL always true
+            None => FilterOpResult::Some,          // all null → IS NULL always true
             Some(true) => FilterOpResult::Unknown, // mixed → can't determine
             Some(false) => FilterOpResult::None,   // no nulls → IS NULL false → skip
         }
@@ -1907,7 +1922,8 @@ impl RowBlockFilter {
                 };
                 if !in_range {
                     false
-                } else if is_row_filter_support_type(tp) || (is_str && is_binary_collation(col_info))
+                } else if is_row_filter_support_type(tp)
+                    || (is_str && is_binary_collation(col_info))
                 {
                     // Refine with bloom filter: if bloom says value is absent, skip.
                     if let Some(bloom_data) = find_col_bloom(block, compare.col_id) {
@@ -2047,11 +2063,13 @@ impl RowBlockFilter {
 
 #[cfg(test)]
 mod tests {
-    use tidb_query_datatype::codec::{
-        row::v2::encoder_for_test::{Column, RowEncoder},
-        table as table_codec,
+    use tidb_query_datatype::{
+        codec::{
+            row::v2::encoder_for_test::{Column, RowEncoder},
+            table as table_codec,
+        },
+        expr::EvalContext,
     };
-    use tidb_query_datatype::expr::EvalContext;
 
     use super::*;
 
@@ -2275,7 +2293,10 @@ mod tests {
 
     /// Helper: encode a v2 row with the given integer columns.
     fn make_v2_row(cols: Vec<(i64, i64)>) -> Vec<u8> {
-        let columns: Vec<Column> = cols.into_iter().map(|(id, val)| Column::new(id, val)).collect();
+        let columns: Vec<Column> = cols
+            .into_iter()
+            .map(|(id, val)| Column::new(id, val))
+            .collect();
         let mut buf = vec![];
         buf.write_row(&mut EvalContext::default(), columns).unwrap();
         buf
@@ -2531,10 +2552,7 @@ mod tests {
         assert_eq!(super::decode_v2_signed(&[42]), Some(42));
         assert_eq!(super::decode_v2_signed(&[0xFE]), Some(-2));
         // 2-byte
-        assert_eq!(
-            super::decode_v2_signed(&300i16.to_le_bytes()),
-            Some(300)
-        );
+        assert_eq!(super::decode_v2_signed(&300i16.to_le_bytes()), Some(300));
         assert_eq!(
             super::decode_v2_signed(&(-300i16).to_le_bytes()),
             Some(-300)
@@ -2831,10 +2849,7 @@ mod tests {
         // IN(5, 15) → 15 is in [10, 20] → keep
         let filter = FilterOperator::new_compare(
             FilterType::In,
-            CompareOperator::new(
-                1,
-                vec![make_literal_signed(5), make_literal_signed(15)],
-            ),
+            CompareOperator::new(1, vec![make_literal_signed(5), make_literal_signed(15)]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(!rbf.should_skip_block(0));
@@ -2842,10 +2857,7 @@ mod tests {
         // IN(5, 8) → neither is in [10, 20] → skip
         let filter = FilterOperator::new_compare(
             FilterType::In,
-            CompareOperator::new(
-                1,
-                vec![make_literal_signed(5), make_literal_signed(8)],
-            ),
+            CompareOperator::new(1, vec![make_literal_signed(5), make_literal_signed(8)]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
@@ -2989,7 +3001,8 @@ mod tests {
     fn test_row_block_filter_float_mixed_sign() {
         // Block stats were collected with unsigned byte ordering, so for floats
         // with mixed signs the decoded min > max → should return Unknown (no skip).
-        // Negative floats have a different bit pattern that unsigned ordering gets wrong.
+        // Negative floats have a different bit pattern that unsigned ordering gets
+        // wrong.
         let blocks = vec![make_block_stats_float(&[(1, -2.0, 3.0)])];
         let columns = vec![make_column_info(1, FieldTypeTp::Double, false)];
 
@@ -3067,7 +3080,8 @@ mod tests {
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(rbf.should_skip_block(0));
 
-        // Greater (col > "banana"): need max > "banana" → "mango" > "banana" true → keep
+        // Greater (col > "banana"): need max > "banana" → "mango" > "banana" true →
+        // keep
         let filter = FilterOperator::new_compare(
             FilterType::Greater,
             CompareOperator::new(1, vec![b"banana".to_vec()]),
@@ -3221,18 +3235,10 @@ mod tests {
         assert!(sketches.contains_key(&(1, 2)));
         // Col 1 has 500 distinct values.
         let ndv1 = sketches[&(1, 1)].ndv();
-        assert!(
-            ndv1 > 350 && ndv1 < 650,
-            "col1 ndv {} not near 500",
-            ndv1
-        );
+        assert!(ndv1 > 350 && ndv1 < 650, "col1 ndv {} not near 500", ndv1);
         // Col 2 has 10 distinct values.
         let ndv2 = sketches[&(1, 2)].ndv();
-        assert!(
-            ndv2 >= 8 && ndv2 <= 15,
-            "col2 ndv {} not near 10",
-            ndv2
-        );
+        assert!(ndv2 >= 8 && ndv2 <= 15, "col2 ndv {} not near 10", ndv2);
     }
 
     #[test]
@@ -3345,19 +3351,10 @@ mod tests {
         assert!(sketches.contains_key(&(1, 1)));
         assert!(sketches.contains_key(&(1, 3)));
         let ndv1 = sketches[&(1, 1)].ndv();
-        assert!(
-            ndv1 > 140 && ndv1 < 260,
-            "col1 ndv {} not near 200",
-            ndv1
-        );
+        assert!(ndv1 > 140 && ndv1 < 260, "col1 ndv {} not near 200", ndv1);
         let ndv3 = sketches[&(1, 3)].ndv();
-        assert!(
-            ndv3 >= 4 && ndv3 <= 8,
-            "col3 ndv {} not near 5",
-            ndv3
-        );
+        assert!(ndv3 >= 4 && ndv3 <= 8, "col3 ndv {} not near 5", ndv3);
     }
-
 
     #[test]
     fn test_fm_sketch_into_tipb_proto() {
@@ -3378,7 +3375,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Helper: encode a v2 row with some columns set to null.
-    /// `non_nulls` are (col_id, value) pairs, `null_col_ids` are columns set to NULL.
+    /// `non_nulls` are (col_id, value) pairs, `null_col_ids` are columns set to
+    /// NULL.
     fn make_v2_row_with_nulls(non_nulls: Vec<(i64, i64)>, null_col_ids: Vec<i64>) -> Vec<u8> {
         let mut columns: Vec<Column> = non_nulls
             .into_iter()
@@ -3516,10 +3514,16 @@ mod tests {
         let k1 = (1_i64, 1_i64);
         let k2 = (1_i64, 2_i64);
         assert_eq!(stats[&k1].null_count, collector.stats()[&k1].null_count);
-        assert_eq!(stats[&k1].non_null_count, collector.stats()[&k1].non_null_count);
+        assert_eq!(
+            stats[&k1].non_null_count,
+            collector.stats()[&k1].non_null_count
+        );
         assert_eq!(stats[&k1].total_size, collector.stats()[&k1].total_size);
         assert_eq!(stats[&k2].null_count, collector.stats()[&k2].null_count);
-        assert_eq!(stats[&k2].non_null_count, collector.stats()[&k2].non_null_count);
+        assert_eq!(
+            stats[&k2].non_null_count,
+            collector.stats()[&k2].non_null_count
+        );
         assert_eq!(stats[&k2].total_size, collector.stats()[&k2].total_size);
     }
 
@@ -3641,7 +3645,10 @@ mod tests {
         let block = &blocks[0];
         // col1 appears in all 3 rows → has_null=false
         let col1 = block.columns.iter().find(|c| c.col_id == 1).unwrap();
-        assert!(!col1.has_null, "col1 present in all rows, should not have null");
+        assert!(
+            !col1.has_null,
+            "col1 present in all rows, should not have null"
+        );
 
         // col2 appears in 2 of 3 rows → has_null=true
         let col2 = block.columns.iter().find(|c| c.col_id == 2).unwrap();
@@ -3675,10 +3682,16 @@ mod tests {
 
         let block = &parsed.completed_blocks()[0];
         let col1 = block.columns.iter().find(|c| c.col_id == 1).unwrap();
-        assert!(!col1.has_null, "col1 has_null should survive round-trip as false");
+        assert!(
+            !col1.has_null,
+            "col1 has_null should survive round-trip as false"
+        );
 
         let col2 = block.columns.iter().find(|c| c.col_id == 2).unwrap();
-        assert!(col2.has_null, "col2 has_null should survive round-trip as true");
+        assert!(
+            col2.has_null,
+            "col2 has_null should survive round-trip as true"
+        );
     }
 
     #[test]
@@ -3708,46 +3721,51 @@ mod tests {
         ];
 
         // IS NULL on col1 (no nulls) → None (skip)
-        let filter = FilterOperator::new_compare(
-            FilterType::IsNull,
-            CompareOperator::new(1, vec![]),
-        );
+        let filter =
+            FilterOperator::new_compare(FilterType::IsNull, CompareOperator::new(1, vec![]));
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(rbf.should_skip_block(0), "IS NULL on no-null col should skip");
+        assert!(
+            rbf.should_skip_block(0),
+            "IS NULL on no-null col should skip"
+        );
 
         // IS NULL on col2 (has nulls) → Unknown (can't skip)
-        let filter = FilterOperator::new_compare(
-            FilterType::IsNull,
-            CompareOperator::new(2, vec![]),
-        );
+        let filter =
+            FilterOperator::new_compare(FilterType::IsNull, CompareOperator::new(2, vec![]));
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(!rbf.should_skip_block(0), "IS NULL on has-null col should not skip");
+        assert!(
+            !rbf.should_skip_block(0),
+            "IS NULL on has-null col should not skip"
+        );
 
         // IS NULL on col3 (not in block = all null) → Some (keep)
-        let filter = FilterOperator::new_compare(
-            FilterType::IsNull,
-            CompareOperator::new(3, vec![]),
-        );
+        let filter =
+            FilterOperator::new_compare(FilterType::IsNull, CompareOperator::new(3, vec![]));
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(!rbf.should_skip_block(0), "IS NULL on all-null col should keep");
+        assert!(
+            !rbf.should_skip_block(0),
+            "IS NULL on all-null col should keep"
+        );
 
         // IS NOT NULL on col1 (no nulls) → Not(None) = Some (keep)
-        let is_null = FilterOperator::new_compare(
-            FilterType::IsNull,
-            CompareOperator::new(1, vec![]),
-        );
+        let is_null =
+            FilterOperator::new_compare(FilterType::IsNull, CompareOperator::new(1, vec![]));
         let filter = FilterOperator::new(FilterType::Not, vec![is_null]);
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(!rbf.should_skip_block(0), "IS NOT NULL on no-null col should keep");
+        assert!(
+            !rbf.should_skip_block(0),
+            "IS NOT NULL on no-null col should keep"
+        );
 
         // IS NOT NULL on col3 (all null) → Not(Some) = None (skip)
-        let is_null = FilterOperator::new_compare(
-            FilterType::IsNull,
-            CompareOperator::new(3, vec![]),
-        );
+        let is_null =
+            FilterOperator::new_compare(FilterType::IsNull, CompareOperator::new(3, vec![]));
         let filter = FilterOperator::new(FilterType::Not, vec![is_null]);
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(rbf.should_skip_block(0), "IS NOT NULL on all-null col should skip");
+        assert!(
+            rbf.should_skip_block(0),
+            "IS NOT NULL on all-null col should skip"
+        );
     }
 
     #[test]
@@ -3772,7 +3790,10 @@ mod tests {
             CompareOperator::new(2, vec![make_literal_signed(15)]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(rbf.should_skip_block(0), "Equal on all-null col should skip");
+        assert!(
+            rbf.should_skip_block(0),
+            "Equal on all-null col should skip"
+        );
 
         // Less on col2 (all null) → None (skip)
         let filter = FilterOperator::new_compare(
@@ -3788,7 +3809,10 @@ mod tests {
             CompareOperator::new(2, vec![make_literal_signed(0)]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(rbf.should_skip_block(0), "Greater on all-null col should skip");
+        assert!(
+            rbf.should_skip_block(0),
+            "Greater on all-null col should skip"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3860,7 +3884,8 @@ mod tests {
             "col1 with multiple distinct values should have bloom"
         );
 
-        // col2 has only one distinct value (min == max == 42) → bloom_data should be empty
+        // col2 has only one distinct value (min == max == 42) → bloom_data should be
+        // empty
         let col2 = blocks[0].columns.iter().find(|c| c.col_id == 2).unwrap();
         assert!(
             col2.bloom_data.is_empty(),
@@ -3880,8 +3905,7 @@ mod tests {
         }
         collector.finish_block();
 
-        let original_bloom = collector.completed_blocks()[0]
-            .columns[0]
+        let original_bloom = collector.completed_blocks()[0].columns[0]
             .bloom_data
             .clone();
         assert!(!original_bloom.is_empty());
@@ -3927,10 +3951,7 @@ mod tests {
             CompareOperator::new(1, vec![make_literal_signed(500)]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(
-            !rbf.should_skip_block(0),
-            "500 is in bloom → should keep"
-        );
+        assert!(!rbf.should_skip_block(0), "500 is in bloom → should keep");
 
         // Equal(5): below min → skip (min/max prunes, bloom not consulted)
         let filter = FilterOperator::new_compare(
@@ -3957,10 +3978,7 @@ mod tests {
         // IN(250, 750): both within [10, 1000] but neither in bloom → skip
         let filter = FilterOperator::new_compare(
             FilterType::In,
-            CompareOperator::new(
-                1,
-                vec![make_literal_signed(250), make_literal_signed(750)],
-            ),
+            CompareOperator::new(1, vec![make_literal_signed(250), make_literal_signed(750)]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(
@@ -3971,10 +3989,7 @@ mod tests {
         // IN(250, 500): 500 is in bloom → keep
         let filter = FilterOperator::new_compare(
             FilterType::In,
-            CompareOperator::new(
-                1,
-                vec![make_literal_signed(250), make_literal_signed(500)],
-            ),
+            CompareOperator::new(1, vec![make_literal_signed(250), make_literal_signed(500)]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
         assert!(
@@ -4029,10 +4044,7 @@ mod tests {
             CompareOperator::new(1, vec![b"blueberry".to_vec()]),
         );
         let rbf = super::RowBlockFilter::new(&blocks, &[], &filter, &columns);
-        assert!(
-            rbf.should_skip_block(0),
-            "blueberry not in bloom → skip"
-        );
+        assert!(rbf.should_skip_block(0), "blueberry not in bloom → skip");
 
         // Equal "zzz": above max → skip (min/max prunes before bloom)
         let filter = FilterOperator::new_compare(
@@ -4178,7 +4190,11 @@ mod tests {
         let data = collector.serialize();
         let parsed = BlockStatsCollector::deserialize(&data).unwrap();
         assert_eq!(parsed.block_count(), 2);
-        assert_eq!(parsed.sst_blooms().len(), 1, "should have 1 SST bloom (for col 1)");
+        assert_eq!(
+            parsed.sst_blooms().len(),
+            1,
+            "should have 1 SST bloom (for col 1)"
+        );
         assert_eq!(parsed.sst_blooms()[0].col_id, 1);
         assert!(!parsed.sst_blooms()[0].bloom_data.is_empty());
     }
@@ -4332,7 +4348,10 @@ mod tests {
         let or_filter = FilterOperator::new(FilterType::Or, vec![child1, child2]);
         let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &or_filter, &columns);
         // Block 0 has col2=100 → per-block keeps it
-        assert!(!rbf.should_skip_block(0), "OR: col2 present → no SST skip → per-block keeps block 0");
+        assert!(
+            !rbf.should_skip_block(0),
+            "OR: col2 present → no SST skip → per-block keeps block 0"
+        );
     }
 
     #[test]
@@ -4359,10 +4378,7 @@ mod tests {
         // IN(250, 750): both absent from SST bloom → skip all
         let filter = FilterOperator::new_compare(
             FilterType::In,
-            CompareOperator::new(
-                1,
-                vec![make_literal_signed(250), make_literal_signed(750)],
-            ),
+            CompareOperator::new(1, vec![make_literal_signed(250), make_literal_signed(750)]),
         );
         let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &filter, &columns);
         assert!(rbf.should_skip_block(0), "IN(250,750): both absent → skip");
@@ -4372,14 +4388,13 @@ mod tests {
         // IN(250, 500): 500 present → no SST skip → per-block evaluation
         let filter = FilterOperator::new_compare(
             FilterType::In,
-            CompareOperator::new(
-                1,
-                vec![make_literal_signed(250), make_literal_signed(500)],
-            ),
+            CompareOperator::new(1, vec![make_literal_signed(250), make_literal_signed(500)]),
         );
         let rbf = super::RowBlockFilter::new(block_stats, sst_blooms, &filter, &columns);
         // Per-block: block 1 has min=max=500 → IN(250,500) has 500 in range → keep
-        assert!(!rbf.should_skip_block(1), "IN(250,500): 500 in block 1 → keep");
+        assert!(
+            !rbf.should_skip_block(1),
+            "IN(250,500): 500 in block 1 → keep"
+        );
     }
-
 }

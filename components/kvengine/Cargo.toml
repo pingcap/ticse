@@ -71,8 +71,8 @@ libc = "0.2"
 log_wrappers = { path = "../log_wrappers" }
 lz4 = "1.24"
 maybe-async = { workspace = true }
-mur3 = "0.1"
 memmap2 = "0.9"
+mur3 = "0.1"
 nix = "0.24"
 num_cpus = "1"
 papaya = "0.2"

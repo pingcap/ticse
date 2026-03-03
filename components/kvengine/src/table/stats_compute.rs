@@ -8,8 +8,7 @@
 //! iterate with `TableIterator`, and compute all stats. The same function works
 //! for both new SSTs and future retroactive stats on pre-upgrade SSTs.
 
-use std::ops::Deref;
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
@@ -31,7 +30,8 @@ use crate::{
 const TARGET_SAMPLES_PER_SHARD: u64 = 110_000;
 
 /// Compute the Bernoulli sample denominator from the shard's estimated entry
-/// count. For shards smaller than the target, denominator=1 (sample everything).
+/// count. For shards smaller than the target, denominator=1 (sample
+/// everything).
 fn sample_denominator_for_shard(estimated_shard_entries: u64) -> u64 {
     if estimated_shard_entries > TARGET_SAMPLES_PER_SHARD {
         estimated_shard_entries / TARGET_SAMPLES_PER_SHARD
@@ -160,10 +160,7 @@ pub fn compute_stats_for_l0(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::{
-        stats_file::StatsFile,
-        sstable::test_util::*,
-    };
+    use crate::table::{sstable::test_util::*, stats_file::StatsFile};
 
     #[test]
     fn test_compute_stats_for_sst() {
@@ -187,7 +184,11 @@ mod tests {
             let value_buf = crate::table::Value::encode_buf(0, &[0], 0, v.as_bytes());
             let value = &mut crate::table::Value::decode(value_buf.as_slice());
             builder
-                .add(crate::table::InnerKey::from_inner_buf(k.as_bytes()), value, None)
+                .add(
+                    crate::table::InnerKey::from_inner_buf(k.as_bytes()),
+                    value,
+                    None,
+                )
                 .unwrap();
         }
         let mut buf = Vec::with_capacity(builder.estimated_size());

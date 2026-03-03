@@ -353,7 +353,8 @@ pub struct MergedStats {
     pub ssts_with_stats: u32,
     /// Number of memtables examined.
     pub memtable_count: u32,
-    /// FM sketches tracking deleted handles, for cross-level tombstone correction.
+    /// FM sketches tracking deleted handles, for cross-level tombstone
+    /// correction.
     pub deleted_fm_sketches: HashMap<(i64, i64), crate::table::stats_file::FmSketch>,
 }
 
@@ -400,15 +401,13 @@ impl SnapAccess {
             let skl = mem_tbl.get_cf(WRITE_CF);
             // Use shard-level entry estimate so the sampling rate is consistent
             // with flush/compaction-time stats files.
-            let stats_data = stats_compute::compute_stats_for_memtable(skl, estimated_shard_entries);
+            let stats_data =
+                stats_compute::compute_stats_for_memtable(skl, estimated_shard_entries);
             if let Ok(sf) = StatsFile::open(&stats_data) {
                 Self::merge_one_stats_file(&mut merged, &sf);
             }
             merged.memtable_count += 1;
-            info!(
-                "merge_sst_stats: memtable[{}/{}]",
-                i, mem_tbl_count,
-            );
+            info!("merge_sst_stats: memtable[{}/{}]", i, mem_tbl_count,);
         }
 
         // Merge L0 stats.
@@ -421,7 +420,8 @@ impl SnapAccess {
                     Self::merge_one_stats_file(&mut merged, sf);
                 } else {
                     // On-demand backfill with shard-level sampling rate.
-                    let stats_data = stats_compute::compute_stats_for_table(sst, estimated_shard_entries);
+                    let stats_data =
+                        stats_compute::compute_stats_for_table(sst, estimated_shard_entries);
                     if let Ok(sf) = StatsFile::open(&stats_data) {
                         Self::merge_one_stats_file(&mut merged, &sf);
                     }
@@ -429,7 +429,10 @@ impl SnapAccess {
                 }
                 info!(
                     "merge_sst_stats: L0[{}/{}] id={}, has_stats={}",
-                    i, l0_count, sst.id(), has_stats,
+                    i,
+                    l0_count,
+                    sst.id(),
+                    has_stats,
                 );
             }
         }
@@ -445,7 +448,8 @@ impl SnapAccess {
                     Self::merge_one_stats_file(&mut merged, sf);
                 } else {
                     // On-demand backfill with shard-level sampling rate.
-                    let stats_data = stats_compute::compute_stats_for_table(sst, estimated_shard_entries);
+                    let stats_data =
+                        stats_compute::compute_stats_for_table(sst, estimated_shard_entries);
                     if let Ok(sf) = StatsFile::open(&stats_data) {
                         Self::merge_one_stats_file(&mut merged, &sf);
                     }
@@ -453,7 +457,11 @@ impl SnapAccess {
                 }
                 info!(
                     "merge_sst_stats: L{}[{}/{}] id={}, has_stats={}",
-                    level_idx + 1, i, level_count, sst.id(), has_stats,
+                    level_idx + 1,
+                    i,
+                    level_count,
+                    sst.id(),
+                    has_stats,
                 );
             }
         }
@@ -465,8 +473,7 @@ impl SnapAccess {
                 let fs = fs.clone();
                 let tag = self.tag;
                 runtime.spawn(async move {
-                    let opts = dfs::Options::default()
-                        .with_shard(tag.id_ver.id, tag.id_ver.ver);
+                    let opts = dfs::Options::default().with_shard(tag.id_ver.id, tag.id_ver.ver);
                     for (id, data) in backfill {
                         let stats_opts = opts.clone().with_type(dfs::FileType::Stats);
                         if let Err(e) = fs.create(id, data.into(), stats_opts).await {
@@ -646,9 +653,9 @@ impl SnapAccessCore {
         }
     }
 
-    /// Like `new_iterator_skip_blob` but with predicate pushdown for row storage.
-    /// When `scan_ctx` has filter conditions, Ln SST block-level stats are used to
-    /// skip blocks that cannot contain matching rows.
+    /// Like `new_iterator_skip_blob` but with predicate pushdown for row
+    /// storage. When `scan_ctx` has filter conditions, Ln SST block-level
+    /// stats are used to skip blocks that cannot contain matching rows.
     pub fn new_iterator_skip_blob_with_filter(
         &self,
         cf: usize,
@@ -1008,8 +1015,8 @@ impl SnapAccessCore {
         self.check_sync(cf);
         let filter_op = scan_ctx.to_filter_operator();
         let columns = {
-            let is_partition_scan = scan_ctx.table_scan_executor().get_tp()
-                == tipb::ExecType::TypePartitionTableScan;
+            let is_partition_scan =
+                scan_ctx.table_scan_executor().get_tp() == tipb::ExecType::TypePartitionTableScan;
             if is_partition_scan {
                 scan_ctx
                     .table_scan_executor()
@@ -1045,12 +1052,8 @@ impl SnapAccessCore {
         // L0 tables: use filtered iterators when stats are available.
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                iters.push(tbl.new_iterator_with_filter(
-                    reversed,
-                    fill_cache,
-                    &filter_op,
-                    &columns,
-                ));
+                iters
+                    .push(tbl.new_iterator_with_filter(reversed, fill_cache, &filter_op, &columns));
             }
         }
         // Ln levels: use filtered iterators.
@@ -1061,12 +1064,8 @@ impl SnapAccessCore {
             }
             if lh.tables.len() == 1 {
                 iters.push(
-                    lh.tables[0].new_iterator_with_filter(
-                        reversed,
-                        fill_cache,
-                        &filter_op,
-                        &columns,
-                    ),
+                    lh.tables[0]
+                        .new_iterator_with_filter(reversed, fill_cache, &filter_op, &columns),
                 );
                 continue;
             }
