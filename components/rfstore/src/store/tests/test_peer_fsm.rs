@@ -547,6 +547,95 @@ fn test_serialize_encryption_meta_proposals() {
 }
 
 #[test]
+fn test_reject_merge_when_pending_encryption_meta_change() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+
+    // Propose an encryption meta change to create a pending window.
+    let req1 = build_encryption_meta_change_request(&fsm);
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.propose_raft_command(req1, TraceContext::default(), Callback::None, None);
+    assert!(fsm.peer.pending_encryption_meta_change.is_some());
+
+    // Reject PrepareMerge while encryption meta change is pending.
+    {
+        let mut source_region = fsm.peer.region().clone();
+        source_region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00000"));
+        source_region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k00001"));
+        fsm.peer.mut_store().set_region(source_region.clone());
+
+        let mut target_region = metapb::Region::default();
+        target_region.set_id(2);
+        target_region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00001"));
+        target_region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k00002"));
+        target_region.set_region_epoch(source_region.get_region_epoch().clone());
+        target_region.set_peers(source_region.get_peers().to_vec().into());
+
+        let mut store_meta = StoreMeta::new(0);
+        store_meta.cop_host = Some(CoprocessorHost::default());
+        store_meta.region_map.put(target_region.clone());
+
+        let mut prep = PrepareMergeRequest::default();
+        prep.set_target(target_region);
+
+        let mut admin_req = AdminRequest::default();
+        admin_req.set_cmd_type(AdminCmdType::PrepareMerge);
+        admin_req.set_prepare_merge(prep);
+
+        let mut req = RaftCmdRequest::default();
+        req.set_admin_request(admin_req);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let err_str = handler
+            .check_merge_proposal(&req, Some(&mut store_meta))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_str.contains("pending encryption meta change"),
+            "unexpected error: {:?}",
+            err_str
+        );
+    }
+
+    // CommitMerge doesn't re-check `kvengine.check_merge`. It's safe to allow it
+    // even if the *target* is ahead, and the merge tick will retry on failure
+    // anyway.
+    //
+    // What we must prevent is starting a merge (`PrepareMerge`) based on stale
+    // kvengine meta while an encryption meta change is still pending on the
+    // source.
+    {
+        let mut target_region = fsm.peer.region().clone();
+        target_region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00001"));
+        target_region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k00002"));
+        fsm.peer.mut_store().set_region(target_region.clone());
+
+        let mut source_region = metapb::Region::default();
+        source_region.set_id(3);
+        source_region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00000"));
+        source_region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k00001"));
+        source_region.set_region_epoch(target_region.get_region_epoch().clone());
+        source_region.set_peers(target_region.get_peers().to_vec().into());
+
+        let mut cm = CommitMergeRequest::default();
+        cm.set_source(source_region);
+
+        let mut admin_req = AdminRequest::default();
+        admin_req.set_cmd_type(AdminCmdType::CommitMerge);
+        admin_req.set_commit_merge(cm);
+
+        let mut req = RaftCmdRequest::default();
+        req.set_admin_request(admin_req);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.check_merge_proposal(&req, None).unwrap();
+    }
+}
+
+#[test]
 fn test_validate_split_region() {
     test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
