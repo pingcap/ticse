@@ -191,6 +191,12 @@ impl BlockIterator {
     fn prev(&mut self) {
         self.set_idx(self.idx - 1);
     }
+
+    fn is_eof(&self) -> bool {
+        self.err
+            .as_ref()
+            .is_some_and(|e| matches!(e, table::Error::Eof))
+    }
 }
 
 #[derive(PartialEq, Debug)]
@@ -525,6 +531,13 @@ impl TableIterator {
         }
         self.old_bi
             .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
+        if self.old_bi.is_eof() {
+            // Old-version block can be malformed (for example, decompressed as an empty
+            // compatibility block). Treat it as "no older version for current key" so the
+            // caller can continue iterating next keys.
+            self.iter_state = IterState::OldVersioDone;
+            return None;
+        }
         assert!(self.old_bi.err.is_none());
         assert!(self.bi.old_ver == self.old_bi.ver);
         self.iter_state = IterState::OldVersion;
@@ -601,7 +614,7 @@ impl table::Iterator for TableIterator {
             self.old_b_pos,
             self.err
         );
-        true
+        self.iter_state == IterState::OldVersion
     }
 
     fn is_next_version_sync(&self) -> bool {

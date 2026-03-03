@@ -791,6 +791,11 @@ impl BlockBuilder {
     fn compress_lz4(&mut self) {
         unsafe {
             self.buf.put_u32_le(self.compression_buf.len() as u32);
+            fail::fail_point!("sst_builder_lz4_empty_payload", |_| {
+                // Simulate a malformed LZ4 block with only the 4-byte
+                // decompressed-size header and an empty
+                // compressed payload.
+            });
             let buf_len = self.buf.len();
             let compress_bound = lz4::liblz4::LZ4_compressBound(self.compression_buf.len() as i32);
             self.buf.reserve(compress_bound as usize);

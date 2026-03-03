@@ -1403,7 +1403,7 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::Iterator as StdIterator;
+    use std::{iter::Iterator as StdIterator, sync::Arc};
 
     use bytes::BytesMut;
     use futures::executor::block_on;
@@ -1412,6 +1412,122 @@ mod tests {
 
     use super::{test_util::*, *};
     use crate::{Iterator, next, next_async};
+
+    const TEST_MALFORMED_BLOCK_SST_ID: u64 = 464648043573543025;
+    const FP_LZ4_EMPTY_PAYLOAD: &str = "sst_builder_lz4_empty_payload";
+
+    fn create_sst_with_middle_malformed_old_block() -> SsTable {
+        let mut builder = Builder::new(
+            TEST_MALFORMED_BLOCK_SST_ID,
+            1,
+            LZ4_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        for (key, version, value) in [
+            ("k0001", 3, "v1"),
+            ("k0001", 2, "v1_old"),
+            ("k0002", 3, "v2"),
+            ("k0002", 2, "v2_old"),
+            ("k0003", 3, "v3"),
+            ("k0003", 2, "v3_old"),
+        ] {
+            let val_buf = Value::encode_buf(0, &[0], version, value.as_bytes());
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &Value::decode(val_buf.as_slice()),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let mut sst_buf = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut sst_buf);
+        let sst_file = Arc::new(file::InMemFile::new(
+            TEST_MALFORMED_BLOCK_SST_ID,
+            sst_buf.into(),
+        ));
+        SsTable::new(sst_file, new_test_cache(), None).unwrap()
+    }
+
+    #[test]
+    fn test_read_normal_data_and_old_data_before_malformed_old_block() {
+        if !fail::has_failpoints() {
+            return;
+        }
+        let _scenario = fail::FailScenario::setup();
+        fail::cfg(FP_LZ4_EMPTY_PAYLOAD, "3*off->1*return->off").unwrap();
+
+        let t = create_sst_with_middle_malformed_old_block();
+
+        let old_idx = t.load_old_index();
+        assert_eq!(old_idx.num_blocks(), 3);
+        assert_eq!(old_idx.clone_block_key(0).as_ref().deref(), b"k0001");
+        assert_eq!(old_idx.clone_block_key(1).as_ref().deref(), b"k0002");
+        assert_eq!(old_idx.clone_block_key(2).as_ref().deref(), b"k0003");
+
+        let mut block_buf = vec![];
+        let mut decryption_buf = vec![];
+        let old_block0 = t
+            .load_old_block(&old_idx, 0, &mut block_buf, &mut decryption_buf, true)
+            .unwrap();
+        let old_block1 = t
+            .load_old_block(&old_idx, 1, &mut block_buf, &mut decryption_buf, true)
+            .unwrap();
+        let old_block2 = t
+            .load_old_block(&old_idx, 2, &mut block_buf, &mut decryption_buf, true)
+            .unwrap();
+        assert_ne!(old_block0.as_ref(), &EMPTY_BLOCK_V1_BYTES);
+        assert_eq!(old_block1.as_ref(), &EMPTY_BLOCK_V1_BYTES);
+        assert_ne!(old_block2.as_ref(), &EMPTY_BLOCK_V1_BYTES);
+
+        let mut it = t.new_iterator(false, true);
+        it.rewind();
+        let mut latest = vec![];
+        while it.valid() {
+            latest.push((it.key().deref().to_vec(), it.value().version));
+            next!(it);
+        }
+        assert_eq!(
+            latest,
+            vec![
+                (b"k0001".to_vec(), 3),
+                (b"k0002".to_vec(), 3),
+                (b"k0003".to_vec(), 3),
+            ]
+        );
+
+        let mut all_versions = vec![];
+        it.rewind();
+        while it.valid() {
+            let value = it.value();
+            all_versions.push((
+                it.key().deref().to_vec(),
+                value.get_value().to_vec(),
+                value.version,
+            ));
+            it.next_all_version();
+        }
+        assert_eq!(
+            all_versions,
+            vec![
+                (b"k0001".to_vec(), b"v1".to_vec(), 3),
+                (b"k0001".to_vec(), b"v1_old".to_vec(), 2),
+                (b"k0002".to_vec(), b"v2".to_vec(), 3),
+                (b"k0003".to_vec(), b"v3".to_vec(), 3),
+                (b"k0003".to_vec(), b"v3_old".to_vec(), 2),
+            ]
+        );
+
+        it.seek(InnerKey::from_inner_buf(b"k0001"));
+        assert!(it.valid());
+        assert_eq!(it.value().version, 3);
+        let has_old = next_version!(it);
+        assert!(has_old);
+        assert_eq!(it.value().version, 2);
+    }
 
     #[maybe_async::test]
     async fn test_table_iterator() {

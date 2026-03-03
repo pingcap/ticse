@@ -10,6 +10,7 @@ publish = false
 default = ["is_sync", "is_async"]
 protobuf-codec = ["protobuf/bytes"]
 testexport = []
+failpoints = ["fail/failpoints"]
 is_sync = ["maybe-async/is_sync"]
 is_async = ["maybe-async/is_async"]
 debug-trace-ia-segments = []
