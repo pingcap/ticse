@@ -262,3 +262,66 @@ pub mod test_util {
         Query::new(info).unwrap()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::Query;
+
+    const INDEX_ID: i64 = 42;
+    const TEXT_COL_ID: i64 = 100;
+
+    fn build_fts_info_with_tokenizer(query: &str, tokenizer: &str) -> tipb::FtsQueryInfo {
+        let mut info = tipb::FtsQueryInfo::new();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        info.set_query_text(query.to_owned());
+        info.set_query_tokenizer(tokenizer.to_owned());
+        info.set_index_id(INDEX_ID);
+
+        let mut col = tipb::ColumnInfo::new();
+        col.set_column_id(TEXT_COL_ID);
+        col.set_tp(253); // FieldTypeTp::VarString
+        info.mut_columns().push(col);
+        info
+    }
+
+    fn build_query_with_tokenizer(query: &str, tokenizer: &str) -> Query {
+        Query::new(build_fts_info_with_tokenizer(query, tokenizer)).unwrap()
+    }
+
+    #[test]
+    fn test_stop_word_tokenizer() {
+        // STANDARD_V1
+        let query = build_query_with_tokenizer("machine and learning or ai", "STANDARD_V1");
+        let tokens = query.query_tokens();
+
+        assert_eq!(tokens.len(), 3);
+        assert!(tokens.contains_key("machine"));
+        assert!(tokens.contains_key("learning"));
+        assert!(tokens.contains_key("ai"));
+        assert!(!tokens.contains_key("and"));
+        assert!(!tokens.contains_key("or"));
+
+        // MULTILINGUAL_V1
+        let query = build_query_with_tokenizer("machine and learning or ai", "MULTILINGUAL_V1");
+        let tokens = query.query_tokens();
+
+        assert_eq!(tokens.len(), 3);
+        assert!(tokens.contains_key("machine"));
+        assert!(tokens.contains_key("learning"));
+        assert!(tokens.contains_key("ai"));
+        assert!(!tokens.contains_key("and"));
+        assert!(!tokens.contains_key("or"));
+    }
+
+    #[test]
+    fn test_stop_word_tokenizer_all_filter() {
+        let query = build_query_with_tokenizer("a the and then there to by", "STANDARD_V1");
+        let tokens = query.query_tokens();
+
+        assert!(tokens.is_empty());
+
+        let query = build_query_with_tokenizer("a the and then there to by", "MULTILINGUAL_V1");
+        let tokens = query.query_tokens();
+        assert!(tokens.is_empty());
+    }
+}
