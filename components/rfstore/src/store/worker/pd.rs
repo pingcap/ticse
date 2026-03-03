@@ -754,9 +754,7 @@ where
                 // TODO: Make PD worker shutdown ordering guarantee that
                 // `StatsMonitor::stop` runs before dropping the PD worker pool, so this
                 // self-detach path only serves as a safety net.
-                warn!(
-                    "stats collector stop called from its own thread, detach without join";
-                );
+                warn!("stats collector stop called from its own thread, detach without join");
             } else if let Err(e) = h.join() {
                 error!("join stats collector failed"; "err" => ?e);
             }
