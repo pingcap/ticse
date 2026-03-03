@@ -236,9 +236,34 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         .find(|peer| peer.get_store_id() == target_store_id)
         .cloned()
         .unwrap();
+    let target_peer_id = target_peer.get_id();
     cluster
         .get_pd_client()
         .must_transfer_leader(region.id, target_peer);
+
+    // Ensure raft logs are already offloaded on the leader before restarting the
+    // lagging peer. Otherwise the catch-up can be served from memory and won't
+    // trigger async fetch.
+    let target_node_id = node_store_ids
+        .iter()
+        .find_map(|&(node_id, store_id)| (store_id == target_store_id).then_some(node_id))
+        .unwrap();
+    must_wait(
+        || {
+            cluster
+                .get_rfengine(target_node_id)
+                .get_peer_stats(target_peer_id)
+                .num_logs_offloaded
+                > 0
+        },
+        30,
+        || {
+            format!(
+                "wait for leader offload timeout, leader_node_id={}, leader_peer_id={}",
+                target_node_id, target_peer_id
+            )
+        },
+    );
 
     let (sender, receiver) = mpsc::channel();
     let sender = Mutex::new(sender);
@@ -247,8 +272,13 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         let _ = sender.send(true);
     })
     .unwrap();
+    tikv_util::defer!(fail::remove("on_async_fetch_return"));
     cluster.start_node(stopped_node_id, |_, _| {});
-    assert!(receiver.recv_timeout(Duration::from_secs(10)).unwrap());
+    assert!(
+        receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("wait for on_async_fetch_return timeout")
+    );
     fail::remove("on_async_fetch_return");
 
     client.put_kv(1000..1100, i_to_key, |i| format!("v{i}").into_bytes());
