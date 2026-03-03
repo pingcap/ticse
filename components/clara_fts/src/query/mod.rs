@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow};
 use tantivy::{
     Term,
     query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
-    tokenizer::{BoxTokenStream, Language, StopWordFilter, TextAnalyzer, Tokenizer},
+    tokenizer::TextAnalyzer,
 };
 
 mod bm25;
@@ -59,36 +59,17 @@ struct QueryCore {
     prepared_bm25: OnceLock<PreparedBm25Stats>,
 }
 
-/// stop_word_query_tokenizer enable the stop_word of tokenizer
-fn stop_word_query_tokenizer(tokenizer: TextAnalyzer) -> TextAnalyzer {
-    #[derive(Clone)]
-    struct AnalyzerAdapter {
-        analyzer: TextAnalyzer,
-    }
-
-    impl Tokenizer for AnalyzerAdapter {
-        type TokenStream<'a> = BoxTokenStream<'a>;
-
-        fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
-            self.analyzer.token_stream(text)
-        }
-    }
-
-    TextAnalyzer::builder(AnalyzerAdapter {
-        analyzer: tokenizer,
-    })
-    // Configure stop_word for English query terms to remove unnecessary token matches.
-    .filter(StopWordFilter::new(Language::English).expect("english stop words should be available"))
-    .build()
-}
-
 impl Query {
     pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
+        let tokenizer_name = info.get_query_tokenizer();
         let tokenizer = crate::TOKENIZERS
-            .get(info.get_query_tokenizer())
-            .ok_or_else(|| anyhow!("unsupported tokenizer {}", info.get_query_tokenizer()))?;
-        // Add stop_word to the word segmentation strategy for query terms
-        let mut query_parser_tokenizer = stop_word_query_tokenizer(tokenizer.clone());
+            .get(tokenizer_name)
+            .ok_or_else(|| anyhow!("unsupported tokenizer {}", tokenizer_name))?;
+        // Query parsing uses prebuilt stop-word tokenizers; brute-force document
+        // tokenization keeps the original tokenizer behavior.
+        let mut query_parser_tokenizer = crate::QUERY_TOKENIZERS
+            .get(tokenizer_name)
+            .ok_or_else(|| anyhow!("unsupported tokenizer {}", tokenizer_name))?;
 
         let mut subqueries = Vec::new();
         let mut query_tokens = HashMap::new();

@@ -345,6 +345,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_all_stop_words_query_matches_nothing_in_index_and_brute() -> Result<()> {
+        let docs = [
+            "Being too popular can be such a hassle",
+            "Who knew the people would adore me so much?",
+            "Why cry, when you can laugh instead?",
+        ];
+        let query_obj = make_unscored_query(&PlainFtsQueryInfo {
+            query: "a the and then there to by".to_string(),
+            tokenizer: "STANDARD_V1".to_string(),
+            ..Default::default()
+        });
+
+        let idx = crate::index_for_test(&docs)?.finalize()?;
+        let index_reader = crate::IndexReader::from_tantivy_index(idx)?;
+
+        let mut indexed_results = Vec::new();
+        index_reader.search(&query_obj, &mut indexed_results)?;
+        assert!(indexed_results.is_empty());
+
+        let mut brute = BruteScoredSearcher::new(&query_obj)?;
+        for doc in docs {
+            brute.add_document(doc);
+        }
+        let mut brute_results = Vec::new();
+        brute.search(&mut brute_results)?;
+        assert!(brute_results.is_empty());
+        Ok(())
+    }
+
     const SCORE_SAMPLE_DOCS: &[&str] = &[
         // 0
         "machine learning machine learning machine learning",

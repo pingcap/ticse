@@ -415,6 +415,16 @@ mod tests {
         )?;
         assert!(results.is_empty());
 
+        // A query consisting entirely of conjunctions should not yield any results.
+        reader.search(
+            &make_unscored_query(&PlainFtsQueryInfo {
+                query: "a the and then there to by".to_string(),
+                ..Default::default()
+            }),
+            &mut results,
+        )?;
+        assert!(results.is_empty());
+
         reader.search(
             &make_unscored_query(&PlainFtsQueryInfo {
                 query: "foobar".to_string(),
