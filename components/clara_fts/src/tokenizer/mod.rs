@@ -23,19 +23,39 @@ use tantivy::tokenizer::{
     BoxTokenStream, Language, StopWordFilter, TextAnalyzer, Tokenizer, TokenizerManager,
 };
 
+type TokenizerFactory = fn() -> TextAnalyzer;
+
+#[derive(Clone, Copy)]
+struct TokenizerRegistration {
+    name: &'static str,
+    factory: TokenizerFactory,
+}
+
+const TOKENIZER_REGISTRATIONS: &[TokenizerRegistration] = &[
+    TokenizerRegistration {
+        name: "STANDARD_V1",
+        factory: standard_v1,
+    },
+    TokenizerRegistration {
+        name: "MULTILINGUAL_V1",
+        factory: multilingual_v1,
+    },
+];
+
 lazy_static! {
     /// Shared for both indexed search and on-demand search.
     pub static ref TOKENIZERS: TokenizerManager = all_tokenizers();
     /// Query parser tokenizers with English stop-word filtering applied.
     pub static ref QUERY_TOKENIZERS: TokenizerManager = all_query_tokenizers();
-    static ref QUERY_STOP_WORD_FILTER: StopWordFilter = StopWordFilter::new(Language::English)
+    static ref QUERY_STOP_WORD_FILTER_ENGLISH: StopWordFilter = StopWordFilter::new(Language::English)
         .expect("english stop words should be available");
 }
 
 fn all_tokenizers() -> TokenizerManager {
     let manager = TokenizerManager::new();
-    manager.register("STANDARD_V1", standard_v1());
-    manager.register("MULTILINGUAL_V1", multilingual_v1());
+    for registration in TOKENIZER_REGISTRATIONS {
+        manager.register(registration.name, (registration.factory)());
+    }
     manager
 }
 
@@ -56,14 +76,18 @@ fn with_query_stop_words(tokenizer: TextAnalyzer) -> TextAnalyzer {
     TextAnalyzer::builder(AnalyzerAdapter {
         analyzer: tokenizer,
     })
-    .filter(QUERY_STOP_WORD_FILTER.clone())
+    .filter(QUERY_STOP_WORD_FILTER_ENGLISH.clone())
     .build()
 }
 
 fn all_query_tokenizers() -> TokenizerManager {
     let manager = TokenizerManager::new();
-    manager.register("STANDARD_V1", with_query_stop_words(standard_v1()));
-    manager.register("MULTILINGUAL_V1", with_query_stop_words(multilingual_v1()));
+    for registration in TOKENIZER_REGISTRATIONS {
+        manager.register(
+            registration.name,
+            with_query_stop_words((registration.factory)()),
+        );
+    }
     manager
 }
 
@@ -73,7 +97,11 @@ pub fn supports_tokenizer(tokenizer_name: &str) -> bool {
 
 #[cfg(test)]
 pub mod tests {
+    use std::collections::HashSet;
+
     use tantivy::tokenizer::TokenStream;
+
+    use super::{QUERY_TOKENIZERS, TOKENIZER_REGISTRATIONS, TOKENIZERS};
 
     /// A helper function to debug tokenize API in tests. It turns "世界你好"
     /// into "世界/你好".
@@ -89,6 +117,32 @@ pub mod tests {
                 tokens.push(token.text.clone());
             });
             tokens.join("/")
+        }
+    }
+
+    #[test]
+    fn test_query_tokenizers_registry_parity() {
+        let names: HashSet<&str> = TOKENIZER_REGISTRATIONS
+            .iter()
+            .map(|registration| registration.name)
+            .collect();
+        assert_eq!(
+            names.len(),
+            TOKENIZER_REGISTRATIONS.len(),
+            "tokenizer registrations should not contain duplicate names"
+        );
+
+        for registration in TOKENIZER_REGISTRATIONS {
+            assert!(
+                TOKENIZERS.get(registration.name).is_some(),
+                "missing tokenizer '{}' in TOKENIZERS",
+                registration.name
+            );
+            assert!(
+                QUERY_TOKENIZERS.get(registration.name).is_some(),
+                "missing tokenizer '{}' in QUERY_TOKENIZERS",
+                registration.name
+            );
         }
     }
 }

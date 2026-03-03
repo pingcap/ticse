@@ -676,9 +676,9 @@ fn test_fts_create_l0() {
     );
 
     let l0_file = data.fts_levels.l0()[0].clone();
-    let mut hits = search_packed(&l0_file, table_id, index_id, "the");
+    let mut hits = search_packed(&l0_file, table_id, index_id, "people");
     hits.sort_unstable();
-    assert_eq!(hits, vec![0, 2], "unexpected doc hits for 'the'");
+    assert_eq!(hits, vec![0], "unexpected doc hits for 'people'");
 
     let none_hits = search_packed(&l0_file, table_id, index_id, "nonexistent");
     assert!(none_hits.is_empty(), "unexpected hits for missing term");

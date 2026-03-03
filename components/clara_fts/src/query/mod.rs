@@ -29,7 +29,7 @@ struct QueryCore {
     /// The tokenizer used to tokenize document text in brute-force search.
     /// It intentionally keeps the same behavior as indexed document
     /// tokenization.
-    query_tokenizer: TextAnalyzer,
+    brute_doc_tokenizer: TextAnalyzer,
 
     /// For BruteScoredSearcher:
     /// Pre-tokenized query terms with their indices (deduplicated order of
@@ -62,7 +62,7 @@ struct QueryCore {
 impl Query {
     pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
         let tokenizer_name = info.get_query_tokenizer();
-        let tokenizer = crate::TOKENIZERS
+        let brute_doc_tokenizer = crate::TOKENIZERS
             .get(tokenizer_name)
             .ok_or_else(|| anyhow!("unsupported tokenizer {}", tokenizer_name))?;
         // Query parsing uses prebuilt stop-word tokenizers; brute-force document
@@ -119,7 +119,7 @@ impl Query {
         Ok(Query(Arc::new(QueryCore {
             info,
             tantivy_query: Box::new(BooleanQuery::new(subqueries)),
-            query_tokenizer: tokenizer,
+            brute_doc_tokenizer,
             query_tokens,
             query_terms_by_token_idx,
             token_occurs,
@@ -127,9 +127,10 @@ impl Query {
         })))
     }
 
+    /// Returns the tokenizer used for brute-force document tokenization.
     #[inline]
-    pub fn tokenizer(&self) -> &TextAnalyzer {
-        &self.0.query_tokenizer
+    pub fn brute_doc_tokenizer(&self) -> &TextAnalyzer {
+        &self.0.brute_doc_tokenizer
     }
 
     #[inline]
@@ -335,14 +336,14 @@ mod tests {
     #[test]
     fn test_stop_word_filter_is_query_only() {
         let query = build_query_with_tokenizer("machine and learning or ai", "STANDARD_V1");
-        let mut tokenizer = query.tokenizer().clone();
+        let mut tokenizer = query.brute_doc_tokenizer().clone();
         assert_eq!(
             tokenizer.debug_tokenize("The quick brown fox"),
             "the/quick/brown/fox"
         );
 
         let query = build_query_with_tokenizer("machine and learning or ai", "MULTILINGUAL_V1");
-        let mut tokenizer = query.tokenizer().clone();
+        let mut tokenizer = query.brute_doc_tokenizer().clone();
         assert_eq!(
             tokenizer.debug_tokenize("The quick brown fox"),
             "the/quick/brown/fox"

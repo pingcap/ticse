@@ -23,8 +23,7 @@ use tantivy::tokenizer::TextAnalyzer;
 /// This searcher use the same BM25 algorithm as Tantivy, aims to produce
 /// exactly the same score for the same query and source text.
 pub struct BruteScoredSearcher {
-    /// Used for both source text and query text.
-    /// TODO: Support using different tokenizers for source text and query text.
+    /// Used for source text.
     text_tokenizer: TextAnalyzer,
 
     /// Whether the caller needs scores (true) or only matching doc ids (false).
@@ -60,7 +59,7 @@ impl BruteScoredSearcher {
     /// or reinterpret query strings differently for brute-force search.
     pub fn new(query: &crate::Query) -> Result<Self> {
         Ok(Self {
-            text_tokenizer: query.tokenizer().clone(),
+            text_tokenizer: query.brute_doc_tokenizer().clone(),
             need_score: query.info().get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore,
             query: query.clone(),
             per_row_n_tokens: Vec::new(),
@@ -347,23 +346,52 @@ mod tests {
 
     #[test]
     fn test_all_stop_words_query_matches_nothing_in_index_and_brute() -> Result<()> {
+        for tokenizer in ["STANDARD_V1", "MULTILINGUAL_V1"] {
+            assert_all_stop_words_query_matches_nothing_in_index_and_brute(tokenizer, false)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_all_stop_words_scored_query_matches_nothing_in_index_and_brute() -> Result<()> {
+        for tokenizer in ["STANDARD_V1", "MULTILINGUAL_V1"] {
+            assert_all_stop_words_query_matches_nothing_in_index_and_brute(tokenizer, true)?;
+        }
+        Ok(())
+    }
+
+    fn assert_all_stop_words_query_matches_nothing_in_index_and_brute(
+        tokenizer: &str,
+        with_score: bool,
+    ) -> Result<()> {
         let docs = [
             "Being too popular can be such a hassle",
             "Who knew the people would adore me so much?",
             "Why cry, when you can laugh instead?",
         ];
-        let query_obj = make_unscored_query(&PlainFtsQueryInfo {
+        let plain_info = PlainFtsQueryInfo {
             query: "a the and then there to by".to_string(),
-            tokenizer: "STANDARD_V1".to_string(),
+            tokenizer: tokenizer.to_string(),
             ..Default::default()
-        });
+        };
+        let query_obj = if with_score {
+            make_scored_query(&plain_info)
+        } else {
+            make_unscored_query(&plain_info)
+        };
 
-        let idx = crate::index_for_test(&docs)?.finalize()?;
-        let index_reader = crate::IndexReader::from_tantivy_index(idx)?;
+        let mut w = crate::TantivyIndexWriter::new_in_memory(tokenizer)?;
+        for doc in docs {
+            w.add_document(doc)?;
+        }
+        let index_reader = crate::IndexReader::from_tantivy_index(w.finalize()?)?;
 
         let mut indexed_results = Vec::new();
         index_reader.search(&query_obj, &mut indexed_results)?;
-        assert!(indexed_results.is_empty());
+        assert!(
+            indexed_results.is_empty(),
+            "expected no index matches for tokenizer={tokenizer}, with_score={with_score}"
+        );
 
         let mut brute = BruteScoredSearcher::new(&query_obj)?;
         for doc in docs {
@@ -371,7 +399,10 @@ mod tests {
         }
         let mut brute_results = Vec::new();
         brute.search(&mut brute_results)?;
-        assert!(brute_results.is_empty());
+        assert!(
+            brute_results.is_empty(),
+            "expected no brute-force matches for tokenizer={tokenizer}, with_score={with_score}"
+        );
         Ok(())
     }
 
