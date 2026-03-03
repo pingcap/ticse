@@ -14,7 +14,7 @@ use grpcio_health::HealthService;
 use kvproto::{
     kvrpcpb::ApiVersion, metapb, raft_serverpb::StoreIdent, replication_modepb::ReplicationStatus,
 };
-use pd_client::{Error as PdError, FeatureGate, PdClient, INVALID_ID};
+use pd_client::{Error as PdError, PdClient, INVALID_ID};
 use raftstore::{
     coprocessor::dispatcher::CoprocessorHost,
     router::{LocalReadRouter, RaftStoreRouter},
@@ -66,7 +66,6 @@ pub fn create_raft_storage<
     reporter: R,
     resource_tag_factory: ResourceTagFactory,
     quota_limiter: Arc<QuotaLimiter>,
-    feature_gate: FeatureGate,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
 ) -> Result<Storage<RaftKv<EK, S>, LM, F>>
 where
@@ -85,7 +84,6 @@ where
         reporter,
         resource_tag_factory,
         quota_limiter,
-        feature_gate,
         causal_ts_provider,
     )?;
     Ok(store)

@@ -8,6 +8,8 @@ mod pd;
 mod read;
 pub mod schema;
 
+#[cfg(test)]
+pub use self::pd::build_encryption_meta;
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},
