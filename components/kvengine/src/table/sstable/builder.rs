@@ -11,8 +11,8 @@ use xorf::BinaryFuse8;
 
 use super::super::table::Value;
 use crate::table::{
-    BIT_HAS_OLD_VERSION, ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result,
-    SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION, blobtable::BlobRef,
+    BIT_HAS_OLD_VERSION, ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION,
+    OwnedInnerKey, Result, SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION, blobtable::BlobRef,
 };
 
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
@@ -223,7 +223,6 @@ impl Builder {
         x.old_builder.compression_tp = compression_tp;
         x.old_builder.compression_lvl = compression_lvl;
         x.encryption_key = encryption_key;
-        x.old_block_uncompressed_size_limit = DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT;
         x
     }
 
@@ -272,19 +271,17 @@ impl Builder {
         let key = inner_key.deref();
         match self.block_builder.last_key_order(key) {
             Some(Ordering::Equal) => {
-                let predicted_uncompressed_size = self
-                    .old_builder
-                    .estimated_uncompressed_block_size_after_add(key, val, blob_ref);
-                if predicted_uncompressed_size > self.old_block_uncompressed_size_limit {
-                    return Err(Error::OldVersionBlockTooLarge {
-                        size: predicted_uncompressed_size,
-                        limit: self.old_block_uncompressed_size_limit,
-                        key: key.to_vec(),
-                    });
-                }
                 self.block_builder
                     .set_last_entry_old_ver_if_zero(val.version);
                 self.old_builder.add_entry(key, *val, blob_ref);
+                let uncompressed_size = self.old_builder.uncompressed_block_size();
+                if uncompressed_size > self.old_block_uncompressed_size_limit {
+                    return Err(Error::OldVersionBlockTooLarge {
+                        size: uncompressed_size,
+                        limit: self.old_block_uncompressed_size_limit,
+                        key: OwnedInnerKey::from(inner_key),
+                    });
+                }
                 if let Some(blob_ref) = blob_ref {
                     self.total_blob_size += blob_ref.len as u64;
                 } else if val.is_blob_ref() {
@@ -735,17 +732,7 @@ impl BlockBuilder {
         self.block.common_prefix_len = self.get_block_common_prefix_len();
     }
 
-    fn estimated_entry_size(key: &[u8], val: &Value, blob_ref: Option<BlobRef>) -> usize {
-        let encoded_size = if blob_ref.is_some() {
-            val.encoded_size_with_blob_ref()
-        } else {
-            val.encoded_size()
-        };
-        // key_suffix length in bytes
-        2 + key.len() + encoded_size
-    }
-
-    fn estimated_uncompressed_block_size_with(
+    fn uncompressed_block_size_with(
         num_entries: usize,
         kv_size: usize,
         common_prefix_len: usize,
@@ -764,25 +751,15 @@ impl BlockBuilder {
             + (kv_size - num_entries * common_prefix_len)
     }
 
-    fn estimated_uncompressed_block_size_after_add(
-        &self,
-        key: &[u8],
-        val: &Value,
-        blob_ref: Option<BlobRef>,
-    ) -> usize {
-        let entry_size = Self::estimated_entry_size(key, val, blob_ref);
+    fn uncompressed_block_size(&self) -> usize {
         let num_entries = self.block.tmp_keys.length();
-        let new_num_entries = num_entries + 1;
-        let new_kv_size = self.block.kv_size + entry_size;
-        let new_common_prefix_len = if num_entries == 0 {
-            key.len()
-        } else {
-            key_diff_idx(self.block.tmp_keys.get_entry(0), key)
-        };
-        Self::estimated_uncompressed_block_size_with(
-            new_num_entries,
-            new_kv_size,
-            new_common_prefix_len,
+        if num_entries == 0 {
+            return 0;
+        }
+        Self::uncompressed_block_size_with(
+            num_entries,
+            self.block.kv_size,
+            self.block.common_prefix_len,
         )
     }
 
@@ -794,11 +771,14 @@ impl BlockBuilder {
         self.block.kv_size - self.block.tmp_keys.length() * self.block.common_prefix_len
     }
 
+    // Note: on error, the buffer content is unspecified/invalid.
+    // Callers must reset (or drop) the builder before reusing it.
     pub fn finish_block(&mut self, sst_fid: u64, checksum_tp: ChecksumType) -> Result<()> {
-        let block_begin_off = self.buf.len();
+        self.block_keys.append(self.block.tmp_keys.get_entry(0));
+        self.block_addrs
+            .push(BlockAddress::new(sst_fid, self.buf.len() as u32));
         self.buf.put_u32_le(0); // checksum place holder.
-        let content_begin_off = self.buf.len();
-
+        let begin_off = self.buf.len();
         let common_prefix_len = self.get_block_common_prefix_len();
         let buf = if self.compression_tp == NO_COMPRESSION {
             &mut self.buf
@@ -822,28 +802,15 @@ impl BlockBuilder {
         for i in 0..num_entries {
             self.block.build_entry(buf, i, common_prefix_len);
         }
-
-        let res = match self.compression_tp {
-            NO_COMPRESSION => Ok(()),
-            LZ4_COMPRESSION => self.compress_lz4(),
-            ZSTD_COMPRESSION => {
-                self.compress_zstd();
-                Ok(())
-            }
+        match self.compression_tp {
+            NO_COMPRESSION => (),
+            LZ4_COMPRESSION => self.compress_lz4()?,
+            ZSTD_COMPRESSION => self.compress_zstd(),
             _ => panic!("unexpected compression type {}", self.compression_tp),
-        };
-        if let Err(err) = res {
-            self.buf.truncate(block_begin_off);
-            return Err(err);
         }
-
-        let checksum = checksum_tp.checksum(&self.buf[content_begin_off..]);
+        let checksum = checksum_tp.checksum(&self.buf[begin_off..]);
         let slice = self.buf.as_mut_slice();
-        LittleEndian::write_u32(&mut slice[(content_begin_off - 4)..], checksum);
-
-        self.block_keys.append(self.block.tmp_keys.get_entry(0));
-        self.block_addrs
-            .push(BlockAddress::new(sst_fid, block_begin_off as u32));
+        LittleEndian::write_u32(&mut slice[(begin_off - 4)..], checksum);
         self.block.reset();
         Ok(())
     }
@@ -907,6 +874,8 @@ impl BlockBuilder {
     }
 
     fn compress_lz4(&mut self) -> Result<()> {
+        // Note: on error, the buffer content is unspecified/invalid.
+        // Callers must reset (or drop) the builder before reusing it.
         let src_len = self.compression_buf.len();
         let src_len_i32 = i32::try_from(src_len).map_err(|_| Error::Lz4CompressBoundFailed {
             input_size: src_len,
@@ -919,7 +888,6 @@ impl BlockBuilder {
         }
 
         unsafe {
-            let buf_len_before = self.buf.len();
             self.buf.put_u32_le(src_len as u32);
             let buf_len = self.buf.len();
             self.buf.reserve(compress_bound as usize);
@@ -932,7 +900,6 @@ impl BlockBuilder {
                 compress_bound,
             );
             if size <= 0 {
-                self.buf.truncate(buf_len_before);
                 return Err(Error::Lz4CompressionFailed {
                     input_size: src_len,
                 });
@@ -1586,6 +1553,29 @@ mod tests {
 
     #[test]
     fn test_old_block_uncompressed_size_limit_exceeded() {
+        let key = InnerKey::from_inner_buf(b"key");
+        let v3 = create_test_value(3, b"value");
+        let v2 = create_test_value(2, b"value");
+        let v1 = create_test_value(1, b"value");
+
+        // Probe the exact uncompressed old-block sizes for 1 and 2 old entries.
+        let mut probe = Builder::new(
+            123,                  // sst_fid
+            4096,                 // block_size
+            LZ4_COMPRESSION,      // compression_tp
+            3,                    // compression_lvl
+            ChecksumType::Crc32c, // checksum_type
+            None,                 // encryption_key
+        );
+
+        probe.set_old_block_uncompressed_size_limit(usize::MAX);
+        probe.add(key, &v3, None).unwrap();
+        probe.add(key, &v2, None).unwrap();
+        let size_for_one_old = probe.old_builder.uncompressed_block_size();
+        probe.add(key, &v1, None).unwrap();
+        let size_for_two_old = probe.old_builder.uncompressed_block_size();
+        assert!(size_for_two_old > size_for_one_old);
+
         let mut builder = Builder::new(
             123,                  // sst_fid
             4096,                 // block_size
@@ -1594,32 +1584,25 @@ mod tests {
             ChecksumType::Crc32c, // checksum_type
             None,                 // encryption_key
         );
-        let key = InnerKey::from_inner_buf(b"key");
-        let v3 = create_test_value(3, b"value");
-        let v2 = create_test_value(2, b"value");
-        let v1 = create_test_value(1, b"value");
 
         // Latest version goes to the data block builder.
         builder.add(key, &v3, None).unwrap();
 
         // Old versions are appended into the old-version block builder.
-        let limit_for_one_old = builder
-            .old_builder
-            .estimated_uncompressed_block_size_after_add(key.deref(), &v2, None);
-        builder.set_old_block_uncompressed_size_limit(limit_for_one_old);
+        builder.set_old_block_uncompressed_size_limit(size_for_one_old);
         builder.add(key, &v2, None).unwrap();
 
-        let predicted_for_two_old = builder
-            .old_builder
-            .estimated_uncompressed_block_size_after_add(key.deref(), &v1, None);
-        builder.set_old_block_uncompressed_size_limit(predicted_for_two_old - 1);
-
+        builder.set_old_block_uncompressed_size_limit(size_for_two_old - 1);
         let err = builder.add(key, &v1, None).unwrap_err();
         match err {
-            Error::OldVersionBlockTooLarge { size, limit, key } => {
-                assert_eq!(size, predicted_for_two_old);
-                assert_eq!(limit, predicted_for_two_old - 1);
-                assert_eq!(key, b"key".to_vec());
+            Error::OldVersionBlockTooLarge {
+                size,
+                limit,
+                key: reported_key,
+            } => {
+                assert_eq!(size, size_for_two_old);
+                assert_eq!(limit, size_for_two_old - 1);
+                assert_eq!(reported_key.to_vec(), b"key".to_vec());
             }
             other => panic!("unexpected error: {:?}", other),
         }

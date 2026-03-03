@@ -637,7 +637,7 @@ pub enum Error {
     OldVersionBlockTooLarge {
         size: usize,
         limit: usize,
-        key: Vec<u8>,
+        key: OwnedInnerKey,
     },
     #[error("lz4 compress bound failed for input {input_size} bytes")]
     Lz4CompressBoundFailed { input_size: usize },
