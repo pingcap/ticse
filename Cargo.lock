@@ -1508,7 +1508,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
@@ -1894,6 +1894,7 @@ dependencies = [
  "futures-timer",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "hyper",
  "hyper-rustls",
@@ -2099,7 +2100,7 @@ dependencies = [
  "lazy_static",
  "mockall",
  "online_config",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "rand 0.8.5",
@@ -2700,7 +2701,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "lock_api",
  "once_cell",
- "parking_lot_core 0.9.10",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -2714,7 +2715,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "lock_api",
  "once_cell",
- "parking_lot_core 0.9.10",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -3442,7 +3443,7 @@ dependencies = [
  "maligned",
  "online_config",
  "openssl",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "prometheus",
  "prometheus-static-metric",
  "rand 0.8.5",
@@ -4074,6 +4075,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "health_controller"
+version = "0.1.0"
+dependencies = [
+ "collections",
+ "grpcio-health",
+ "kvproto",
+ "lazy_static",
+ "ordered-float 2.10.0",
+ "parking_lot 0.12.5",
+ "prometheus",
+ "prometheus-static-metric",
+ "slog",
+ "slog-global",
+ "strum 0.27.2",
+ "strum_macros 0.27.2",
+ "tikv_util",
+]
+
+[[package]]
 name = "heck"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4324,7 +4344,7 @@ dependencies = [
  "once_cell",
  "openssl",
  "openssl-sys",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "tokio",
  "tokio-openssl",
  "tower-layer",
@@ -4817,7 +4837,7 @@ dependencies = [
  "json-patch",
  "k8s-openapi",
  "kube-client",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pin-project",
  "serde",
  "serde_json",
@@ -4891,7 +4911,7 @@ dependencies = [
  "nix 0.24.3",
  "num_cpus",
  "papaya",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "prometheus",
  "prometheus-static-metric",
  "proptest",
@@ -5357,11 +5377,10 @@ dependencies = [
 
 [[package]]
 name = "lock_api"
-version = "0.4.12"
+version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07af8b9cdd281b7915f413fa73f29ebd5d55d0d3f0155584dade1ff18cea1b17"
+checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
- "autocfg",
  "scopeguard",
 ]
 
@@ -5824,7 +5843,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "proptest",
@@ -6396,12 +6415,12 @@ dependencies = [
 
 [[package]]
 name = "parking_lot"
-version = "0.12.0"
+version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87f5ec2493a61ac0506c0f4199f99070cbe83857b0337006a30f3e6719b8ef58"
+checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
  "lock_api",
- "parking_lot_core 0.9.10",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -6420,15 +6439,15 @@ dependencies = [
 
 [[package]]
 name = "parking_lot_core"
-version = "0.9.10"
+version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e401f977ab385c9e4e3ab30627d6f26d00e2c73eef317493c4ec6d468726cf8"
+checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if 1.0.0",
  "libc 0.2.174",
  "redox_syscall 0.5.7",
  "smallvec",
- "windows-targets 0.52.6",
+ "windows-link",
 ]
 
 [[package]]
@@ -6772,7 +6791,7 @@ dependencies = [
  "log",
  "nix 0.26.4",
  "once_cell",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "protobuf",
  "protobuf-codegen-pure",
  "smallvec",
@@ -7195,7 +7214,7 @@ dependencies = [
  "ahash 0.8.11",
  "equivalent",
  "hashbrown 0.15.4",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -7271,7 +7290,7 @@ dependencies = [
  "ordered-float 2.10.0",
  "panic_hook",
  "papaya",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
@@ -7631,7 +7650,7 @@ dependencies = [
  "merged_engine",
  "native_br",
  "nix 0.24.3",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
@@ -7893,6 +7912,7 @@ dependencies = [
  "futures 0.3.28",
  "futures-util",
  "grpcio",
+ "health_controller",
  "keys",
  "kvengine",
  "kvenginepb",
@@ -7911,6 +7931,7 @@ dependencies = [
  "raftstore",
  "rand 0.8.5",
  "resource_control",
+ "resource_metering",
  "rfengine",
  "rstest",
  "schema",
@@ -8760,7 +8781,7 @@ dependencies = [
  "futures-util",
  "log",
  "once_cell",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "scc",
  "serial_test_derive",
 ]
@@ -9741,6 +9762,7 @@ dependencies = [
  "futures 0.3.28",
  "glob",
  "grpcio",
+ "health_controller",
  "hex 0.4.3",
  "hyper",
  "kvengine",
@@ -9751,7 +9773,7 @@ dependencies = [
  "log_wrappers",
  "native_br",
  "nix 0.24.3",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "protobuf",
  "quick-xml 0.23.1",
@@ -9984,6 +10006,7 @@ dependencies = [
  "futures 0.3.28",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper",
@@ -10327,6 +10350,7 @@ dependencies = [
  "getset",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper",
@@ -10360,7 +10384,7 @@ dependencies = [
  "overload_protector",
  "panic_hook",
  "papaya",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "paste",
  "pd_client",
  "pin-project",
@@ -10743,7 +10767,7 @@ dependencies = [
  "memchr",
  "mio 0.8.5",
  "num_cpus",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -11180,7 +11204,7 @@ dependencies = [
  "crossbeam-utils 0.8.21",
  "kvproto",
  "lazy_static",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pin-project",
  "prometheus",
  "slab",
@@ -12061,7 +12085,7 @@ dependencies = [
  "fail 0.5.0",
  "lazy_static",
  "num_cpus",
- "parking_lot_core 0.9.10",
+ "parking_lot_core 0.9.12",
  "prometheus",
  "rand 0.8.5",
 ]

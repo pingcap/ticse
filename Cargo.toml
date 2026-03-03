@@ -86,6 +86,7 @@ fxhash = "0.2.1"
 getset = "0.1"
 grpcio = { workspace = true }
 grpcio-health = { workspace = true }
+health_controller = { workspace = true }
 hex = "0.4"
 http = "0"
 hyper = { version = "0.14", features = ["full"] }
@@ -343,6 +344,7 @@ external_storage_export = { path = "components/external_storage/export" }
 file_system = { path = "components/file_system" }
 resource_control = { path = "components/resource_control" }
 gcp = { path = "components/cloud/gcp" }
+health_controller = { path = "components/health_controller" }
 into_other = { path = "components/into_other" }
 keys = { path = "components/keys" }
 kvengine = { path = "components/kvengine" }

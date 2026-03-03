@@ -37,6 +37,7 @@ use file_system::{
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
+use health_controller::HealthController;
 use kvengine::{
     IoContext,
     dfs::Dfs,
@@ -808,6 +809,7 @@ impl TikvServer {
             Box::new(resource_control_cfg_manager),
         );
 
+        let health_controller = HealthController::new();
         let storage_read_pool_handle = unified_read_pool.handle();
 
         // Build scheduler pool based on configuration
@@ -950,6 +952,7 @@ impl TikvServer {
             debug_thread_pool,
             check_leader_scheduler,
             scheduler_runtime,
+            health_controller.clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create server: {}", e));
         cfg_controller.register(
@@ -1002,6 +1005,7 @@ impl TikvServer {
             importer.clone(),
             self.concurrency_manager.clone(),
             self.resource_controller.clone(),
+            health_controller,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 

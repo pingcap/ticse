@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use batch_system::Config as BatchSystemConfig;
 use fail::fail_point;
@@ -996,10 +996,19 @@ impl Config {
         Ok(())
     }
 
-    pub fn optimize_for(&mut self, rf_wal_dir: &str, rfdb_dir: &str, kvdb_dir: &str) {
+    pub fn optimize_for(
+        &mut self,
+        rf_wal_dir: &str,
+        rfdb_dir: &str,
+        kvdb_dirs: &[impl AsRef<Path>],
+    ) {
         // Optimize the inspector configurations.
-        let kvengine_independent_with_rfengine = path_in_diff_mount_point(rf_wal_dir, kvdb_dir)
-            && path_in_diff_mount_point(rfdb_dir, kvdb_dir);
+        let kvengine_independent_with_rfengine = kvdb_dirs.iter().any(|dir| {
+            dir.as_ref().to_str().is_none_or(|kvdb_dir| {
+                path_in_diff_mount_point(rf_wal_dir, kvdb_dir)
+                    && path_in_diff_mount_point(rfdb_dir, kvdb_dir)
+            })
+        });
         self.tune_inspector_configs(kvengine_independent_with_rfengine);
     }
 
@@ -1092,7 +1101,7 @@ mod tests {
     fn test_config_optimization() {
         let mut cfg = Config::new();
 
-        cfg.optimize_for("./", "./", "./");
+        cfg.optimize_for("./", "./", &["./"]);
         assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::ZERO);
 
         cfg.inspect_kvdb_interval = ReadableDuration::secs(10);
