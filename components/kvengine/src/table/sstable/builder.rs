@@ -163,6 +163,8 @@ pub struct Builder {
     snap_version: SnapVersion,
     is_lock_cf: bool,
     max_lock_ts: u64,
+
+    dropped_old_entries: usize,
 }
 
 impl Builder {
@@ -225,12 +227,17 @@ impl Builder {
         val: &Value,
         blob_ref: Option<BlobRef>,
     ) -> Result<()> {
+        const OLD_BLOCK_SIZE_LIMIT: usize = 1536 * 1024 * 1024; // 1.5GB
         let key = inner_key.deref();
         match self.block_builder.last_key_order(key) {
             Some(Ordering::Equal) => {
                 self.block_builder
                     .set_last_entry_old_ver_if_zero(val.version);
-                self.old_builder.add_entry(key, *val, blob_ref);
+                if !self.old_builder.need_finish_block(OLD_BLOCK_SIZE_LIMIT) {
+                    self.old_builder.add_entry(key, *val, blob_ref);
+                } else {
+                    self.dropped_old_entries += 1;
+                }
                 if let Some(blob_ref) = blob_ref {
                     self.total_blob_size += blob_ref.len as u64;
                 } else if val.is_blob_ref() {
@@ -377,6 +384,10 @@ impl Builder {
             MAGIC_NUMBER
         };
         footer.marshal(data_buf);
+
+        if self.dropped_old_entries > 0 {
+            warn!("build sst drop old entries: {}", self.dropped_old_entries; "fid" => self.sst_fid);
+        }
 
         BuildResult {
             id: self.sst_fid,
