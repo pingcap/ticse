@@ -252,21 +252,36 @@ impl<T: Display + Send + 'static> LazyWorker<T> {
         self.scheduler.stop();
     }
 
+    /// Stops this worker and waits for its runner to exit.
+    ///
+    /// `timeout` controls the waiting behavior:
+    /// - `Duration::ZERO`: do not wait and return immediately.
+    /// - non-zero duration: wait up to `timeout`.
+    ///
+    /// Returns `true` only when the runner exits successfully.
+    ///
+    /// # Warning
+    ///
+    /// This method blocks the current thread with `block_on`. Calling it from
+    /// the same `LazyWorker` pool thread can deadlock, especially when the
+    /// pool has only one thread.
     pub fn stop_and_join(&mut self, timeout: Duration) -> bool {
+        use future::Either::{Left, Right};
         self.stop();
         let Some(handle) = self.runner_handle.take() else {
             return true;
         };
-        if timeout.is_zero() {
-            return block_on(handle).is_ok();
-        }
-
-        let deadline = Instant::now() + timeout;
-        let delay = GLOBAL_TIMER_HANDLE.delay(deadline).compat();
-        let ret = future::select(handle, delay);
+        let wait = if timeout.is_zero() {
+            Left(future::ready(()))
+        } else {
+            let deadline = Instant::now() + timeout;
+            let delay = GLOBAL_TIMER_HANDLE.delay(deadline).compat().map(|_| ());
+            Right(delay)
+        };
+        let ret = future::select(handle, wait);
         match block_on(ret) {
-            future::Either::Left((res, _)) => res.is_ok(),
-            future::Either::Right((_timeout, handle)) => {
+            Left((res, _)) => res.is_ok(),
+            Right((_wait_result, handle)) => {
                 self.runner_handle = Some(handle);
                 false
             }
@@ -736,6 +751,25 @@ mod tests {
         scheduler.schedule(0).unwrap();
 
         assert!(!worker.stop_and_join(Duration::from_millis(1)));
+        assert!(worker.stop_and_join(Duration::from_secs(1)));
+        assert_eq!(1, shutdown_count.load(atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_lazy_worker_stop_and_join_no_wait() {
+        let mut worker = LazyWorker::new("test_lazy_worker_stop_and_join_no_wait");
+        let scheduler = worker.scheduler();
+        let shutdown_count = Arc::new(AtomicU64::new(0));
+        assert!(worker.start(SleepRunner {
+            shutdown_count: shutdown_count.clone(),
+            sleep_duration: Duration::from_millis(200),
+        }));
+
+        scheduler.schedule(0).unwrap();
+
+        assert!(!worker.stop_and_join(Duration::ZERO));
+        assert_eq!(0, shutdown_count.load(atomic::Ordering::SeqCst));
+
         assert!(worker.stop_and_join(Duration::from_secs(1)));
         assert_eq!(1, shutdown_count.load(atomic::Ordering::SeqCst));
     }

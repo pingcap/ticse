@@ -384,7 +384,10 @@ impl RaftBatchSystem {
         // Wait all workers finish.
         workers.gc_worker.stop();
         if !workers.pd_worker.stop_and_join(Duration::from_secs(10)) {
-            warn!("timeout waiting for pd_worker to stop");
+            let pending_pd_tasks = workers.pd_worker.scheduler().pending_tasks();
+            warn!("timeout waiting for pd_worker to stop, continue shutdown with pd_worker still running";
+                "pending_pd_tasks" => pending_pd_tasks,
+            );
         }
         workers.schema_worker.stop();
         workers.read_worker.stop();
