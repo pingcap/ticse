@@ -33,6 +33,7 @@ pub const TABLE_FORMAT_V1: u16 = 1;
 pub const MAGIC_NUMBER: u32 = 2940551257;
 pub const MAGIC_NUMBER_SPLIT_L0: u32 = 2940551258;
 pub const BLOCK_ADDR_SIZE: usize = mem::size_of::<BlockAddress>();
+const OLD_BLOCK_SIZE_LIMIT: usize = 1536 * 1024 * 1024; // 1.5GB
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct TableBuilderOptions {
@@ -165,6 +166,7 @@ pub struct Builder {
     max_lock_ts: u64,
 
     dropped_old_entries: usize,
+    old_block_size_limit: usize,
 }
 
 impl Builder {
@@ -186,6 +188,7 @@ impl Builder {
         x.old_builder.compression_tp = compression_tp;
         x.old_builder.compression_lvl = compression_lvl;
         x.encryption_key = encryption_key;
+        x.old_block_size_limit = OLD_BLOCK_SIZE_LIMIT;
         x
     }
 
@@ -209,6 +212,7 @@ impl Builder {
         self.tombs = 0;
         self.total_blob_size = 0;
         self.old_entries = 0;
+        self.dropped_old_entries = 0;
         self.kv_size = 0;
     }
 
@@ -227,23 +231,25 @@ impl Builder {
         val: &Value,
         blob_ref: Option<BlobRef>,
     ) -> Result<()> {
-        const OLD_BLOCK_SIZE_LIMIT: usize = 1536 * 1024 * 1024; // 1.5GB
         let key = inner_key.deref();
         match self.block_builder.last_key_order(key) {
             Some(Ordering::Equal) => {
                 self.block_builder
                     .set_last_entry_old_ver_if_zero(val.version);
-                if !self.old_builder.need_finish_block(OLD_BLOCK_SIZE_LIMIT) {
+                if !self
+                    .old_builder
+                    .need_finish_block(self.old_block_size_limit)
+                {
                     self.old_builder.add_entry(key, *val, blob_ref);
+                    if let Some(blob_ref) = blob_ref {
+                        self.total_blob_size += blob_ref.len as u64;
+                    } else if val.is_blob_ref() {
+                        self.total_blob_size += val.get_blob_ref().len as u64;
+                    }
+                    self.old_entries += 1;
                 } else {
                     self.dropped_old_entries += 1;
                 }
-                if let Some(blob_ref) = blob_ref {
-                    self.total_blob_size += blob_ref.len as u64;
-                } else if val.is_blob_ref() {
-                    self.total_blob_size += val.get_blob_ref().len as u64;
-                }
-                self.old_entries += 1;
             }
             Some(Ordering::Greater) => {
                 return Err(Error::OutOfOrder(
@@ -892,8 +898,17 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::table::BIT_BLOB_REF;
+    use crate::{
+        Iterator,
+        table::{
+            BIT_BLOB_REF,
+            file::InMemFile,
+            sstable::{BlockCache, BlockCacheType, SsTable},
+        },
+    };
 
     #[test]
     fn test_entry_slice() {
@@ -1353,6 +1368,7 @@ mod tests {
         builder.old_entries = 5;
         builder.tombs = 3;
         builder.kv_size = 1000;
+        builder.dropped_old_entries = 2;
 
         // Reset the builder
         builder.reset(456);
@@ -1364,6 +1380,7 @@ mod tests {
         assert_eq!(builder.old_entries, 0);
         assert_eq!(builder.tombs, 0);
         assert_eq!(builder.kv_size, 0);
+        assert_eq!(builder.dropped_old_entries, 0);
     }
 
     #[test]
@@ -1515,6 +1532,100 @@ mod tests {
 
         // Should have successfully added entry with blob reference
         assert!(!builder.block_builder.block.tmp_keys.buf.is_empty());
+    }
+
+    #[test]
+    fn test_builder_drop_old_entries_when_old_block_exceeds_limit() {
+        let mut builder = create_test_builder();
+        builder.old_block_size_limit = 1024;
+
+        let key = b"key0001";
+        let value_payload = vec![b'v'; 64];
+        let mut version = 300;
+        const DUPLICATE_ENTRIES: usize = 100;
+        let old_val = create_test_value(version - 1, value_payload.as_slice());
+        let old_entry_block_size = 2 + old_val.encoded_size();
+
+        builder
+            .add(
+                InnerKey::from_inner_buf(key),
+                &create_test_value(version, b"latest"),
+                None,
+            )
+            .unwrap();
+
+        for _ in 0..DUPLICATE_ENTRIES {
+            version -= 1;
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key),
+                    &create_test_value(version, value_payload.as_slice()),
+                    None,
+                )
+                .unwrap();
+        }
+        let expected_old_entries = ((builder.old_block_size_limit / old_entry_block_size) + 1)
+            .min(DUPLICATE_ENTRIES) as u32;
+        let expected_dropped_old_entries = DUPLICATE_ENTRIES as u32 - expected_old_entries;
+
+        assert!(expected_old_entries > 0);
+        assert!(expected_dropped_old_entries > 0);
+        assert_eq!(builder.old_entries, expected_old_entries);
+        assert_eq!(
+            builder.dropped_old_entries as u32,
+            expected_dropped_old_entries
+        );
+        assert_eq!(builder.total_blob_size, 0);
+
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key0002"),
+                &create_test_value(200, b"normal_2"),
+                None,
+            )
+            .unwrap();
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key0003"),
+                &create_test_value(200, b"normal_3"),
+                None,
+            )
+            .unwrap();
+
+        let mut sst_buf = Vec::with_capacity(builder.estimated_size());
+        builder.finish(0, &mut sst_buf);
+
+        let sst = SsTable::new(
+            Arc::new(InMemFile::new(777, sst_buf.into())),
+            BlockCache::new(BlockCacheType::Quick, 1024, 16),
+            None,
+        )
+        .unwrap();
+
+        let mut iter = sst.new_iterator(false, true);
+        iter.rewind();
+        let mut keys = Vec::new();
+        while iter.valid() {
+            keys.push(iter.key().deref().to_vec());
+            iter.next();
+        }
+        assert_eq!(
+            keys,
+            vec![
+                b"key0001".to_vec(),
+                b"key0002".to_vec(),
+                b"key0003".to_vec()
+            ]
+        );
+
+        iter.seek(InnerKey::from_inner_buf(key));
+        assert!(iter.valid());
+        assert_eq!(iter.key().deref(), key);
+        let mut visible_versions = 1usize;
+        while iter.next_version() {
+            visible_versions += 1;
+        }
+        assert_eq!(visible_versions as u32, builder.old_entries + 1);
     }
 
     // Test for Builder's add method with encrypted data
