@@ -135,6 +135,10 @@ pub struct Config {
     /// The panic tables threshold of the keyspace to auto blacklist.
     pub keyspace_auto_blacklist_threshold: u64,
 
+    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
+    /// memory limit for file loading based on system memory.
+    pub dfs_load_memory_ratio: f64,
+
     /// Open-file cache TTL (seconds).
     /// Controls how long an idle opened file (FD) is kept in the
     /// kvengine file cache to avoid reopen overhead; once a file is idle
@@ -188,6 +192,8 @@ impl Default for Config {
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
             dfs_load_concurrency_per_request: 16,
+            // Default memory ratio: 25% of system memory.
+            dfs_load_memory_ratio: 0.25,
             fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
             value_cache_capacity: 0.into(),
             value_cache_double_check: false,

@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use test_cloud_server::ServerCluster;
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+use health_controller::types::{InspectFactor, LatencyInspector};
+use rfstore::store::StoreMsg;
+use test_cloud_server::{ServerCluster, alloc_node_id};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -53,4 +56,51 @@ fn i_to_key(i: usize) -> Vec<u8> {
     let mut key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace as u32);
     key.extend_from_slice(format!("key_{:05}", i).as_bytes());
     key
+}
+
+#[test]
+fn test_latency_inspect() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, config| {
+        config.raft_store.store_io_pool_size = 2;
+        config.raft_store.inspect_kvdb_interval = ReadableDuration::millis(500);
+    });
+    cluster.wait_region_replicated(&[], 1);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(10);
+    // Inspect different disk_factors.
+    for factor in [
+        InspectFactor::RaftDisk,
+        InspectFactor::KvDisk,
+        InspectFactor::Network,
+    ] {
+        let cloned_tx = tx.clone();
+        let inspector = LatencyInspector::new(
+            1,
+            Box::new(move |_, duration| {
+                let dur = duration.sum(true);
+                cloned_tx.send(dur).unwrap();
+            }),
+        );
+        let msg = StoreMsg::LatencyInspect {
+            factor,
+            send_time: Instant::now(),
+            inspector,
+        };
+        match factor {
+            InspectFactor::RaftDisk => {
+                cluster.send_store_msg(node_id, msg);
+                rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            }
+            InspectFactor::KvDisk | InspectFactor::Network => {
+                // Since kvengine and rfengine use the same mount path in test
+                // env, it should timeout. And as for InspectFactor::Network, it should not be
+                // handled by StoreFsm.
+                cluster.send_store_msg(node_id, msg);
+                rx.recv_timeout(std::time::Duration::from_secs(1))
+                    .unwrap_err();
+            }
+        }
+    }
+    cluster.stop();
 }

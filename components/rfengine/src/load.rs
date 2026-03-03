@@ -2,8 +2,6 @@
 
 use std::{
     collections::VecDeque,
-    fs,
-    os::unix::fs::FileExt,
     path::Path,
     sync::{Arc, atomic::Ordering},
 };
@@ -21,17 +19,18 @@ impl RfEngineCore {
         &mut self,
         manifest: &Manifest,
     ) -> Result<Option<(u32, u64)> /* async_epoch_offset */> {
+        let timer = tikv_util::time::Instant::now_coarse();
         let first_wal_epoch = manifest.epoch_id + 1;
         let sync_epoch =
             Self::get_last_wal_epoch(self.wal_dir(), first_wal_epoch, self.epoch_rotate_len);
         self.current_epoch_id.store(sync_epoch, Ordering::SeqCst);
-        let offload_epoch = calc_offload_epoch(
-            self.in_mem_rlog_epoch_count,
-            &self.current_epoch_id,
-            &self.compacted_epoch,
-        );
+        // NOTE: peer rlog files are no longer eagerly loaded into memory during
+        // startup. Raft log fetch reads offloaded files on demand.
         for (&peer_id, peer_meta) in &manifest.peers {
-            debug!("load peer {}: {:?}", peer_id, peer_meta.files);
+            debug!(
+                "load peer {}, truncated_idx: {}, files: {:?}",
+                peer_id, peer_meta.truncated_idx, peer_meta.files
+            );
             let guard = self.peers.peers.guard();
             let peer_ref = self.get_or_init_peer_data(
                 peer_id,
@@ -41,17 +40,6 @@ impl RfEngineCore {
             );
             let mut peer_data = peer_ref.write().unwrap();
             peer_data.meta.merge(peer_meta, false);
-            drop(peer_data);
-            drop(guard);
-            for file in rlog_files_to_load(&peer_meta.files, offload_epoch) {
-                self.load_raft_log_file(
-                    peer_id,
-                    peer_meta.region_id,
-                    peer_meta.keyspace_id,
-                    file.first_index,
-                    file.last_index,
-                )?;
-            }
         }
         let async_epoch = if self.is_async_wal_enabled() {
             Some(Self::get_last_wal_epoch(
@@ -84,6 +72,7 @@ impl RfEngineCore {
                 async_wal_offset = Some(async_offset);
             }
         }
+        info!("rfengine loads peers and wal finished"; "duration" => ?timer.saturating_elapsed(), "peers" => manifest.peers.len());
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(sync_epoch, sync_wal_offset)?;
         Ok(async_epoch.zip(async_wal_offset))
@@ -129,63 +118,39 @@ impl RfEngineCore {
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir(), epoch_id, self.epoch_rotate_len)?;
-        let sync_res = it.iterate_batch(|data, _| {
-            sync_batch_idx += 1;
-            let mut wb =
-                if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt && send_write {
+        it.iterate_batch_with_corruption_truncation(
+            self.wal_dir(),
+            self.epoch_rotate_len,
+            |data, _| {
+                sync_batch_idx += 1;
+                let mut wb = if self.is_async_wal_enabled()
+                    && sync_batch_idx > async_batch_cnt
+                    && send_write
+                {
                     Some(WriteBatch::new())
                 } else {
                     None
                 };
-            iterate_peer_batch(data, |peer_batch| {
-                let guard = self.peers.peers.guard();
-                let peer_ref = self.get_or_init_peer_data(
-                    peer_batch.peer_id,
-                    peer_batch.meta.region_id,
-                    peer_batch.keyspace_id,
-                    &guard,
-                );
-                let mut peer_data = peer_ref.write().unwrap();
-                let _ = peer_data.apply(&peer_batch);
-                if let Some(wb) = &mut wb {
-                    wb.peers.insert(peer_batch.peer_id, peer_batch);
+                iterate_peer_batch(data, |peer_batch| {
+                    let guard = self.peers.peers.guard();
+                    let peer_ref = self.get_or_init_peer_data(
+                        peer_batch.peer_id,
+                        peer_batch.meta.region_id,
+                        peer_batch.keyspace_id,
+                        &guard,
+                    );
+                    let mut peer_data = peer_ref.write().unwrap();
+                    let _ = peer_data.apply(&peer_batch);
+                    if let Some(wb) = &mut wb {
+                        wb.peers.insert(peer_batch.peer_id, peer_batch);
+                    }
+                });
+                if let Some(wb) = wb {
+                    let wb_vec = Arc::new(wb.into_vector());
+                    self.try_send_task(ServiceTask::Write { wb: wb_vec });
                 }
-            });
-            if let Some(wb) = wb {
-                let wb_vec = Arc::new(wb.into_vector());
-                self.try_send_task(ServiceTask::Write { wb: wb_vec });
-            }
-        });
-        match sync_res {
-            Ok(_) => {}
-            Err(Error::Corruption {
-                msg, offset, data, ..
-            }) => {
-                if !is_last_wal(self.wal_dir(), epoch_id, self.epoch_rotate_len) {
-                    return Err(Error::Corruption {
-                        msg,
-                        offset,
-                        epoch_id,
-                        data,
-                    });
-                }
-
-                warn!(
-                    "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
-                    epoch_id, offset, msg, offset,
-                );
-                // If the write batch data corrupted and it's in the last wal file,
-                // we reset the aligned wal header to EOF.
-                let file = fs::File::options().write(true).open(wal_file_name(
-                    self.wal_dir(),
-                    epoch_id,
-                    self.epoch_rotate_len,
-                ))?;
-                file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
-                file.sync_all()?;
-            }
-            Err(e) => return Err(e),
-        }
+            },
+        )?;
 
         info!(
             "load wal done, it.offset {}, async_offset {}",
@@ -225,6 +190,7 @@ impl RfEngineCore {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn load_raft_log_file(
         &mut self,
         peer_id: u64,
@@ -267,6 +233,7 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) ->
 /// compatibility, files without an epoch should also be loaded, unless they
 /// appear before a file that is definitively offloadable (i.e., with `epoch_id
 /// > 0 && epoch_id <= offload_epoch`).
+#[allow(dead_code)]
 pub(crate) fn rlog_files_to_load(
     rlog_files: &VecDeque<PeerFile>,
     offload_epoch: u32,
@@ -305,7 +272,12 @@ pub(crate) fn rlog_files_to_load(
 #[cfg(test)]
 mod tests {
 
-    use std::{fs::OpenOptions, sync::atomic::Ordering, time::Duration};
+    use std::{
+        fs::{self, OpenOptions},
+        os::unix::fs::FileExt,
+        sync::atomic::Ordering,
+        time::Duration,
+    };
 
     use bytes::Buf;
 

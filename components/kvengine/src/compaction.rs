@@ -2143,6 +2143,10 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
+        // Failpoint: pause after input files are determined but before compaction
+        // execution. This allows ingest to complete before compaction starts,
+        // creating a race condition for testing.
+        fail_point!("major_compaction_after_input_determined");
         Some(self.comp_client.compact(req).await)
     }
 
@@ -4311,7 +4315,7 @@ async fn compact_destroy_range_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             compact_reader.set_unbounded_handle_range().await?;
@@ -4562,7 +4566,7 @@ async fn compact_truncate_ts_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             let mut truncate_ts_reader =
                 ColumnarTruncateTsReader::new(Box::new(reader), schema, truncate_ts);
             truncate_ts_reader.set_unbounded_handle_range().await?;
@@ -4837,7 +4841,7 @@ async fn compact_trim_over_bound_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             if schema.is_common_handle() {
@@ -5612,7 +5616,7 @@ async fn transform_for_columnar(
                 blob_tbls.clone(),
                 true,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             columnar_readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
@@ -5797,7 +5801,7 @@ async fn columnar_major_compact_for_clear_tables(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level as u32, schema, ctx.req.safe_ts);
             compact_reader.set_unbounded_handle_range().await?;
@@ -6006,7 +6010,7 @@ async fn convert_row_file_to_columnar_file(
                     None,
                     true,
                     ctx.encryption_key.clone(),
-                );
+                )?;
                 columnar_readers.push(Box::new(reader));
             }
         }
@@ -6146,7 +6150,7 @@ async fn compact_columnar_l0_files(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             readers.push(Box::new(reader));
         }
         if readers.is_empty() {
@@ -6305,7 +6309,7 @@ async fn compact_columnar_l1_files(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             readers.push(Box::new(reader));
         }
         let concat_reader =
@@ -6427,7 +6431,7 @@ async fn compact_all_columnar_files(
                             schema.clone(),
                             None,
                             ctx.encryption_key.clone(),
-                        );
+                        )?;
                         readers.push(Box::new(reader));
                     }
                 }
@@ -6548,7 +6552,7 @@ async fn update_vector_index(
             vector_col_schema.clone(),
             None,
             ctx.encryption_key.clone(),
-        );
+        )?;
         readers.push(Box::new(reader));
     }
     if readers.is_empty() {

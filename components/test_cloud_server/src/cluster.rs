@@ -19,6 +19,7 @@ use dashmap::DashMap;
 use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
+use health_controller::space_usage::reset_update_storage_stats_interval;
 use hyper::{Body, Request, http};
 use kvengine::{
     LOCK_CF, ShardStats, WRITE_CF, dfs,
@@ -44,7 +45,7 @@ use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
 use rfstore::{
     RaftStoreRouter,
-    store::{Callback, CustomBuilder, cmd_resp::message_error},
+    store::{Callback, CustomBuilder, StoreMsg, cmd_resp::message_error},
 };
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
@@ -489,6 +490,11 @@ impl ServerCluster {
             }
         }
         None
+    }
+
+    pub fn send_store_msg(&self, node_id: u16, msg: StoreMsg) {
+        let server = self.servers.get(&node_id).unwrap();
+        server.get_raft_router().send_store_msg(msg);
     }
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
@@ -1512,6 +1518,9 @@ pub fn new_test_config(
         .flow_control
         .validate()
         .expect("storage.flow-control is invalid"); // To fill optional arguments.
+    // Reset the interval of updating space usages to compatible to store heartbeat
+    // interval.
+    reset_update_storage_stats_interval(config.raft_store.pd_store_heartbeat_tick_interval.0);
     config
 }
 

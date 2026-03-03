@@ -349,6 +349,15 @@ impl RegionProgress {
         self.synced_index >= self.commit_index
     }
 
+    /// Returns the region seen watermark for register gating.
+    ///
+    /// The returned timestamp means merged_engine has observed WAL up to this
+    /// target for this region. It is only valid after `is_synced()` becomes
+    /// true; otherwise `None` is returned.
+    pub fn get_safe_target_ts(&self) -> Option<TimeStamp> {
+        self.is_synced().then_some(self.safe_target_ts)
+    }
+
     pub fn data_persisted_log_index(&self) -> u64 {
         self.persist_progress.persisted_idx()
     }

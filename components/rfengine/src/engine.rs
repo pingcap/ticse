@@ -73,6 +73,18 @@ impl Deref for RfEngine {
 }
 
 impl RfEngine {
+    #[inline]
+    pub fn db_dir(&self) -> Option<&Path> {
+        Some(&self.core.dir)
+    }
+
+    #[inline]
+    pub fn wal_dir(&self) -> Option<&Path> {
+        Some(self.core.wal_dir())
+    }
+}
+
+impl RfEngine {
     // NOTE: Pass `Some(dfs)` for usage of TiKV servers ONLY. Otherwise, it would
     // corrupt the WAL chunks in DFS.
     pub fn open(
@@ -466,14 +478,32 @@ impl RfEngineCore {
         let mut total_mem_size = 0;
         let mut total_mem_entries = 0;
         let mut total_offloaded_entries = 0;
+        let mut total_num_logs = 0;
         let peers = self.peers.peers.pin();
         let mut peers_stats = peers
             .iter()
-            .map(|(_, data)| {
+            .map(|(peer_id, data)| {
                 let peer_stats = data.read().unwrap().get_stats();
                 total_mem_size += peer_stats.size;
                 total_mem_entries += peer_stats.num_logs;
                 total_offloaded_entries += peer_stats.num_logs_offloaded;
+                // peer_stats.num_logs is the log number in memory, so we use
+                // first_index and last_index to calculate the real log count.
+                let truncated_index = self.get_truncated_index(*peer_id);
+                let last_index = self.get_last_index(*peer_id);
+                let num_logs = match (truncated_index, last_index) {
+                    (Some(TRUNCATE_ALL_INDEX), Some(_)) => 0,
+                    // `truncated_index` can be 0 (default/uninitialized), but
+                    // the effective minimum truncated index is
+                    // `RAFT_INIT_LOG_INDEX`. During startup/recovery a peer may
+                    // temporarily have `last_index < RAFT_INIT_LOG_INDEX`; use
+                    // `saturating_sub` to avoid underflow and treat it as 0
+                    // logs.
+                    (Some(t), Some(l)) => l.saturating_sub(t.max(RAFT_INIT_LOG_INDEX)),
+                    // last_index is 0 means there is no raft logs,
+                    _ => 0,
+                };
+                total_num_logs += num_logs;
                 peer_stats
             })
             .collect::<Vec<PeerStats>>();
@@ -508,6 +538,7 @@ impl RfEngineCore {
             num_files,
             pending_compaction_wals,
             top_10_size_peers: peers_stats,
+            total_num_logs,
         }
     }
 
@@ -1136,6 +1167,7 @@ pub struct EngineStats {
     pub disk_size: u64,
     pub pending_compaction_wals: u8,
     pub top_10_size_peers: Vec<PeerStats>,
+    pub total_num_logs: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -1231,11 +1263,15 @@ mod tests {
         for idx in 1..=1050_u64 {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
-                if peer_id == 1 && (idx > 100 && idx < 900) {
-                    continue;
-                }
                 let region_id = peer_id + 1;
                 let keyspace_id = 1;
+                if peer_id == 1 {
+                    if idx > 100 && idx < 900 {
+                        continue;
+                    } else if idx == 900 {
+                        wb.truncate_raft_log(peer_id, region_id, keyspace_id, 899);
+                    }
+                }
                 wb.append_raft_log(peer_id, region_id, keyspace_id, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
                 wb.set_state(peer_id, region_id, keyspace_id, key.chunk(), val.chunk());
@@ -1291,11 +1327,13 @@ mod tests {
                 let old_data = old_entries_map.get(peer_id).unwrap();
                 assert_eq!(
                     old_data.raft_logs.first_index(),
-                    new_data.raft_logs.first_index()
+                    engine.get_truncated_index(*peer_id).unwrap() + 1,
+                    "peer: {}",
+                    *peer_id,
                 );
                 assert_eq!(
                     old_data.raft_logs.last_index(),
-                    new_data.raft_logs.last_index()
+                    engine.get_last_index(*peer_id).unwrap(),
                 );
                 for i in new_data.raft_logs.first_index()..=new_data.raft_logs.last_index() {
                     let entry = new_data.raft_logs.get(i).unwrap();

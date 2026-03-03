@@ -166,7 +166,10 @@
 
 ### Register state machine (per region, per request)
 - States: `Blocked`, `Initializing`, `Initialized`.
-- New requests are `Blocked` if `checkpoint_ts` is ahead of current resolved-ts.
+- New requests are `Blocked` if `checkpoint_ts` is ahead of the register gate
+  timestamp.
+- The register gate timestamp prefers merged_engine `safe_target_ts`; if it is
+  unavailable (region not synced), it falls back to resolver `resolved_ts`.
 - `Initializing` buffers events until the initial scan finishes.
 - `Initialized` sends events directly to the sink.
 - Each initialization is tagged by `InitId` so stale tasks can be ignored.
@@ -204,8 +207,12 @@
   promptly removed even if their merge target shard is not loaded.
 
 ### Resuming blocked registrations
-- When resolved-ts advances past a blocked request's checkpoint_ts, the worker
-  resumes initialization using `CdcMsg::ResumeRegister`.
+- When merged_engine `safe_target_ts` advances past a blocked request's
+  `checkpoint_ts`, the worker resumes initialization using
+  `CdcMsg::ResumeRegister`.
+- Resume is evaluated in `send_resolved_ts`, so it is delayed if the region is
+  not synced/present in merged_engine or if lock scanning has not completed
+  (resolver is still `Pending`).
 - Resume uses the same snapshot version as the delegate to avoid mixing epochs.
 - The apply observer is flushed again before resume to avoid duplicate events.
 - If the connection is already closed, the resume is safely ignored.
@@ -257,9 +264,10 @@
 - The resolver must have completed lock scanning.
 
 ### send_resolved_ts flow
-- For each region delegate, the resolver advances using `last_update_ts`.
+- For each region delegate, the resolver advances using
+  `min(last_update_ts, safe_target_ts)`.
 - Resolved-ts is recorded in the request state, and only advanced forward.
-- Blocked requests are resumed once their `checkpoint_ts` is <= resolved-ts.
+- Blocked requests are resumed once their `checkpoint_ts` is <= `safe_target_ts`.
 - Resolved-ts events are grouped by `(ts, request)` so multiple regions can be
   sent in one message.
 - This grouping is a throughput optimization and preserves per-request ordering.

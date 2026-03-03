@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use batch_system::Config as BatchSystemConfig;
 use fail::fail_point;
@@ -43,11 +43,14 @@ pub struct Config {
     // They may be ignored or have no effect in next-gen implementations.
     // =====================================================================
     // Interval to compact unnecessary raft log.
+    #[online_config(skip)]
     pub raft_log_compact_sync_interval: ReadableDuration,
     // A threshold to gc stale raft log, must >= 1.
+    #[online_config(skip)]
     pub raft_log_gc_threshold: u64,
     // Deprecated in next-gen.
     // When entry count exceed this value, gc will be forced trigger.
+    #[online_config(skip)]
     pub raft_log_gc_count_limit: Option<u64>,
     // Old Raft logs could be reserved if `raft_log_gc_threshold` is not reached.
     // GC them after ticks `raft_log_reserve_max_ticks` times.
@@ -55,8 +58,10 @@ pub struct Config {
     #[online_config(hidden)]
     pub raft_log_reserve_max_ticks: usize,
     // Old logs in Raft engine needs to be purged periodically.
+    #[online_config(skip)]
     pub raft_engine_purge_interval: ReadableDuration,
     // When a peer is not responding for this time, leader will not keep entry cache for it.
+    #[online_config(skip)]
     pub raft_entry_cache_life_time: ReadableDuration,
     // Deprecated! The configuration has no effect.
     // They are preserved for compatibility check.
@@ -67,14 +72,19 @@ pub struct Config {
     pub raft_reject_transfer_leader_duration: ReadableDuration,
     /// When size change of region exceed the diff since last check, it
     /// will be checked again whether it should be split.
+    #[online_config(skip)]
     pub region_split_check_diff: Option<ReadableSize>,
     /// Interval (ms) to check whether start compaction for a region.
+    #[online_config(skip)]
     pub region_compact_check_interval: ReadableDuration,
     /// Number of regions for each time checking.
+    #[online_config(skip)]
     pub region_compact_check_step: u64,
     /// Minimum number of tombstones to trigger manual compaction.
+    #[online_config(skip)]
     pub region_compact_min_tombstones: u64,
     /// Minimum percentage of tombstones to trigger manual compaction.
+    #[online_config(skip)]
     /// Should between 1 and 100.
     #[online_config(hidden)]
     pub region_compact_tombstones_percent: u64,
@@ -245,16 +255,16 @@ pub struct Config {
     pub check_peers_availability_interval: ReadableDuration,
 
     // Deprecated.
+    #[online_config(skip)]
     /// Maximum size of every local read task batch.
-    #[online_config(hidden)]
     pub local_read_batch_size: u64,
     // Deprecated.
     #[online_config(hidden)]
     pub cmd_batch: bool,
-    // Deprecated.
+    // Deprecated. This config is not used anymore.
     /// Capacity of the internal channel for raftstore batch processing.
     /// Larger values allow more concurrent requests but increase memory usage.
-    #[online_config(hidden)]
+    #[online_config(skip)]
     pub channel_capacity: usize,
 
     // =====================================================================
@@ -979,10 +989,19 @@ impl Config {
         Ok(())
     }
 
-    pub fn optimize_for(&mut self, rf_wal_dir: &str, rfdb_dir: &str, kvdb_dir: &str) {
+    pub fn optimize_for(
+        &mut self,
+        rf_wal_dir: &str,
+        rfdb_dir: &str,
+        kvdb_dirs: &[impl AsRef<Path>],
+    ) {
         // Optimize the inspector configurations.
-        let kvengine_independent_with_rfengine = path_in_diff_mount_point(rf_wal_dir, kvdb_dir)
-            && path_in_diff_mount_point(rfdb_dir, kvdb_dir);
+        let kvengine_independent_with_rfengine = kvdb_dirs.iter().any(|dir| {
+            dir.as_ref().to_str().is_none_or(|kvdb_dir| {
+                path_in_diff_mount_point(rf_wal_dir, kvdb_dir)
+                    && path_in_diff_mount_point(rfdb_dir, kvdb_dir)
+            })
+        });
         self.tune_inspector_configs(kvengine_independent_with_rfengine);
     }
 
@@ -1075,7 +1094,7 @@ mod tests {
     fn test_config_optimization() {
         let mut cfg = Config::new();
 
-        cfg.optimize_for("./", "./", "./");
+        cfg.optimize_for("./", "./", &["./"]);
         assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::ZERO);
 
         cfg.inspect_kvdb_interval = ReadableDuration::secs(10);
