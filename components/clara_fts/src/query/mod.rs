@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow};
 use tantivy::{
     Term,
     query::{BooleanQuery, Occur, Query as TantivyQuery, TermQuery},
-    tokenizer::TextAnalyzer,
+    tokenizer::{BoxTokenStream, Language, StopWordFilter, TextAnalyzer, Tokenizer},
 };
 
 mod bm25;
@@ -26,8 +26,9 @@ struct QueryCore {
     tantivy_query: Box<dyn TantivyQuery + 'static>,
 
     /// For BruteScoredSearcher:
-    /// The tokenizer used to tokenize the query text. Currently it is also used
-    /// to tokenize the document text.
+    /// The tokenizer used to tokenize document text in brute-force search.
+    /// It intentionally keeps the same behavior as indexed document
+    /// tokenization.
     query_tokenizer: TextAnalyzer,
 
     /// For BruteScoredSearcher:
@@ -58,11 +59,36 @@ struct QueryCore {
     prepared_bm25: OnceLock<PreparedBm25Stats>,
 }
 
+/// stop_word_query_tokenizer enable the stop_word of tokenizer
+fn stop_word_query_tokenizer(tokenizer: TextAnalyzer) -> TextAnalyzer {
+    #[derive(Clone)]
+    struct AnalyzerAdapter {
+        analyzer: TextAnalyzer,
+    }
+
+    impl Tokenizer for AnalyzerAdapter {
+        type TokenStream<'a> = BoxTokenStream<'a>;
+
+        fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+            self.analyzer.token_stream(text)
+        }
+    }
+
+    TextAnalyzer::builder(AnalyzerAdapter {
+        analyzer: tokenizer,
+    })
+    // Configure stop_word for English query terms to remove unnecessary token matches.
+    .filter(StopWordFilter::new(Language::English).expect("english stop words should be available"))
+    .build()
+}
+
 impl Query {
     pub fn new(info: tipb::FtsQueryInfo) -> Result<Self> {
-        let mut tokenizer = crate::TOKENIZERS
+        let tokenizer = crate::TOKENIZERS
             .get(info.get_query_tokenizer())
             .ok_or_else(|| anyhow!("unsupported tokenizer {}", info.get_query_tokenizer()))?;
+        // Add stop_word to the word segmentation strategy for query terms
+        let mut query_parser_tokenizer = stop_word_query_tokenizer(tokenizer.clone());
 
         let mut subqueries = Vec::new();
         let mut query_tokens = HashMap::new();
@@ -70,7 +96,7 @@ impl Query {
         let mut token_occurs = Vec::new();
         let mut token_idx = 0usize;
         {
-            let mut token_stream = tokenizer.token_stream(info.get_query_text());
+            let mut token_stream = query_parser_tokenizer.token_stream(info.get_query_text());
             while token_stream.advance() {
                 let token = token_stream.token_mut();
                 let text = std::mem::take(&mut token.text);
@@ -265,7 +291,7 @@ pub mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use crate::Query;
+    use crate::{Query, tokenizer::tests::DebugTokenize};
 
     const INDEX_ID: i64 = 42;
     const TEXT_COL_ID: i64 = 100;
@@ -323,5 +349,22 @@ mod tests {
         let query = build_query_with_tokenizer("a the and then there to by", "MULTILINGUAL_V1");
         let tokens = query.query_tokens();
         assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn test_stop_word_filter_is_query_only() {
+        let query = build_query_with_tokenizer("machine and learning or ai", "STANDARD_V1");
+        let mut tokenizer = query.tokenizer().clone();
+        assert_eq!(
+            tokenizer.debug_tokenize("The quick brown fox"),
+            "the/quick/brown/fox"
+        );
+
+        let query = build_query_with_tokenizer("machine and learning or ai", "MULTILINGUAL_V1");
+        let mut tokenizer = query.tokenizer().clone();
+        assert_eq!(
+            tokenizer.debug_tokenize("The quick brown fox"),
+            "the/quick/brown/fox"
+        );
     }
 }

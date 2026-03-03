@@ -14,16 +14,10 @@
 
 use std::sync::Arc;
 
-use tantivy::tokenizer::{Language, StopWordFilter, TextAnalyzer};
+use tantivy::tokenizer::TextAnalyzer;
 
 pub fn multilingual_v1() -> TextAnalyzer {
-    TextAnalyzer::builder(MultiLingualTokenizer::new())
-        // Configure stop_word for English query terms to remove unnecessary token matches.
-        .filter(
-            StopWordFilter::new(Language::English)
-                .expect("english stop words should be available"),
-        )
-        .build()
+    MultiLingualTokenizer::new().into()
 }
 
 #[derive(Clone)]

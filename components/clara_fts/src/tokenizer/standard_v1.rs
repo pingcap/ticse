@@ -18,11 +18,6 @@ pub fn standard_v1() -> TextAnalyzer {
     // The same as Tantivy's DEFAULT tokenizer
     TextAnalyzer::builder(SimpleTokenizer::default())
         .filter(RemoveLongFilter::limit(40))
-        // Configure stop_word for English query terms to remove unnecessary token matches.
-        .filter(
-            StopWordFilter::new(Language::English)
-                        .expect("english stop words should be available"),
-        )
         .filter(LowerCaser)
         .build()
 }
