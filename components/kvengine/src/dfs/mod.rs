@@ -50,6 +50,7 @@ use crate::{
         fts::{DedicatedFileFooter, PackedFileFooter},
         schema_file::SchemaFileFooter,
         sstable::{L0Table, SsTable},
+        stats_file::StatsFileFooter,
     },
 };
 
@@ -237,6 +238,9 @@ pub trait Dfs: Any + Sync + Send {
             FileType::FtsDedicatedFile => {
                 format!("{}/fts/{:02x}/{:016x}.ftsded", prefix, idx, file_id)
             }
+            FileType::Stats => {
+                format!("{}/stats/{:02x}/{:016x}.stats", prefix, idx, file_id)
+            }
         }
     }
 }
@@ -367,6 +371,7 @@ pub enum FileType {
     VectorIndex = 5,
     FtsPackedFile = 6,
     FtsDedicatedFile = 7,
+    Stats = 8,
 }
 
 impl FileType {
@@ -380,6 +385,7 @@ impl FileType {
             5 => Some(FileType::VectorIndex),
             6 => Some(FileType::FtsPackedFile),
             7 => Some(FileType::FtsDedicatedFile),
+            8 => Some(FileType::Stats),
             _ => None,
         }
     }
@@ -394,6 +400,7 @@ impl FileType {
             FileType::VectorIndex => "vec",
             FileType::FtsPackedFile => "ftspack",
             FileType::FtsDedicatedFile => "ftsded",
+            FileType::Stats => "stats",
         }
     }
 
@@ -407,6 +414,7 @@ impl FileType {
             FileType::VectorIndex => unimplemented!(), // TODO
             FileType::FtsPackedFile => PackedFileFooter::footer_size(),
             FileType::FtsDedicatedFile => DedicatedFileFooter::footer_size(),
+            FileType::Stats => StatsFileFooter::footer_size(),
         }
     }
 }
@@ -427,6 +435,9 @@ pub fn get_file_type_from_key(key: &str) -> &'static str {
         FileType::Schema,
         FileType::Columnar,
         FileType::VectorIndex,
+        FileType::FtsPackedFile,
+        FileType::FtsDedicatedFile,
+        FileType::Stats,
     ] {
         let suffix = file_type.suffix();
         if key.ends_with(&format!(".{}", suffix)) {
@@ -449,6 +460,7 @@ impl TryFrom<&str> for FileType {
             "vec" => FileType::VectorIndex,
             "ftspack" => FileType::FtsPackedFile,
             "ftsded" => FileType::FtsDedicatedFile,
+            "stats" => FileType::Stats,
             _ => {
                 return Err(format!("invalid suffix: {value}"));
             }
@@ -502,6 +514,12 @@ impl LocalFs {
     pub fn ftspack_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.ftspack", file_id))
     }
+    pub fn stats_filename(&self, file_id: u64) -> PathBuf {
+        PathBuf::from(format!("{:016x}.stats", file_id))
+    }
+    pub fn local_stats_file_path(&self, file_id: u64) -> PathBuf {
+        self.dir.join(self.stats_filename(file_id))
+    }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
             .tmp_file_id
@@ -527,6 +545,7 @@ impl LocalFs {
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
             FileType::FtsPackedFile => self.local_ftspack_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_ftsdedicated_file_path(file_id),
+            FileType::Stats => self.local_stats_file_path(file_id),
         }
     }
 }

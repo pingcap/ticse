@@ -1547,6 +1547,7 @@ impl ShardMeta {
                 FileType::VectorIndex => {} // already handled in vector_indexes.
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
+                FileType::Stats => {}       // companion file, not loaded independently.
             }
         }
         cs.set_snapshot(snap);
@@ -2006,6 +2007,9 @@ pub struct FileMeta {
 
     // Available ONLY for Columnar.
     pub snap_version: Option<SnapVersion>,
+
+    // Whether this file has a companion .stats file.
+    pub has_stats: bool,
 }
 
 impl FileMeta {
@@ -2028,6 +2032,7 @@ impl FileMeta {
             l0_size,
             table_meta_off,
             snap_version,
+            has_stats: false,
         }
     }
 
@@ -2084,7 +2089,7 @@ impl FileMeta {
     }
 
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {
-        Self::new(
+        let mut meta = Self::new(
             -1,
             0,
             FileType::Sst,
@@ -2093,11 +2098,13 @@ impl FileMeta {
             table.size,
             0,
             None,
-        )
+        );
+        meta.has_stats = table.has_stats;
+        meta
     }
 
     pub fn from_table(table: &kvenginepb::TableCreate) -> Self {
-        Self::new(
+        let mut meta = Self::new(
             table.cf,
             table.level,
             FileType::Sst,
@@ -2106,7 +2113,9 @@ impl FileMeta {
             0,
             table.meta_offset,
             None,
-        )
+        );
+        meta.has_stats = table.has_stats;
+        meta
     }
 
     pub fn from_columnar_table(table: &kvenginepb::ColumnarCreate) -> Self {

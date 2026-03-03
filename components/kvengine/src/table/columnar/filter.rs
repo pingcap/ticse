@@ -424,19 +424,19 @@ fn decode_literal_value(expr: &tipb::Expr) -> Option<Vec<u8>> {
 
 #[derive(Debug, Default, Clone)]
 pub struct FilterOperator {
-    op: FilterType,
-    children: Vec<FilterOperator>,
-    compare: Option<CompareOperator>,
+    pub(crate) op: FilterType,
+    pub(crate) children: Vec<FilterOperator>,
+    pub(crate) compare: Option<CompareOperator>,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct CompareOperator {
-    col_id: i64,
-    values: Vec<Vec<u8>>,
+    pub(crate) col_id: i64,
+    pub(crate) values: Vec<Vec<u8>>,
 }
 
 impl CompareOperator {
-    fn new(col_id: i64, values: Vec<Vec<u8>>) -> Self {
+    pub(crate) fn new(col_id: i64, values: Vec<Vec<u8>>) -> Self {
         CompareOperator { col_id, values }
     }
 }
@@ -713,6 +713,10 @@ impl TableScanCtx {
             table_scan,
             filter_conditions,
         }
+    }
+
+    pub fn table_scan_executor(&self) -> &tipb::Executor {
+        &self.table_scan
     }
 
     pub fn is_empty_filter(&self) -> bool {

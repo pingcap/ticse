@@ -415,6 +415,9 @@ impl S3FsCore {
             FileType::FtsDedicatedFile => {
                 format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
             }
+            FileType::Stats => {
+                format!("stats/{:02x}/{:016x}.stats", idx, file_id)
+            }
         }
     }
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
@@ -443,6 +446,9 @@ impl S3FsCore {
             }
             FileType::FtsDedicatedFile => {
                 format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
+            }
+            FileType::Stats => {
+                format!("{}/stats/{:02x}/{:016x}.stats", self.prefix, idx, file_id)
             }
         }
     }

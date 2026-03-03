@@ -26,6 +26,7 @@ use tidb_query_datatype::{
             DURATION_FLAG, Datum, DatumDecoder, INT_FLAG, NIL_FLAG, UINT_FLAG, encode_value,
             split_datum,
         },
+        row::v2::{RowSlice, V1CompatibleEncoder},
         table,
     },
     def::Collation,
@@ -319,10 +320,288 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 res
             }
 
+            AnalyzeType::TypeSstMetadata => {
+                let col_req = self.req.take_col_req();
+                let storage = self.storage.take().unwrap();
+                AnalyzeContext::<_, F>::handle_sst_metadata(col_req, storage)
+            }
+
             AnalyzeType::TypeSampleIndex => Err(Error::Other(
                 "Analyze of this kind not implemented".to_string(),
             )),
         }
+    }
+
+    /// Convert a stats-file SampleEntry into a tipb::RowSample.
+    ///
+    /// For each column in `columns_info`, produces a datum-encoded bytes value:
+    /// - pk_handle columns: extract integer handle from the record key
+    /// - v2 row columns: decode via V1CompatibleEncoder::write_v2_as_datum
+    /// - absent/null columns: NIL_FLAG
+    ///
+    /// Convert a sample key + its resolved v2 row value into a
+    /// `tipb::RowSample`.
+    ///
+    /// `value_bytes` is the current row value obtained via point-read at
+    /// ANALYZE time (not stored in the stats file). Returns None for
+    /// non-record keys, non-v2 rows, or empty values (deleted rows).
+    fn sample_to_row_sample(
+        key: &[u8],
+        value_bytes: &[u8],
+        columns_info: &[ColumnInfo],
+    ) -> Option<tipb::RowSample> {
+        // Only record-key entries (`_r`) carry v2 row values.  Index entries
+        // (`_i`) and other non-row data must be skipped — RowSlice::from_bytes()
+        // panics (assert_eq!) if the first byte is not the v2 codec version.
+        let is_record = key.len() >= table::PREFIX_LEN
+            && key.get(table::PREFIX_LEN - 2..table::PREFIX_LEN) == Some(table::RECORD_PREFIX_SEP);
+        if !is_record {
+            return None;
+        }
+        if value_bytes.is_empty() || value_bytes[0] != 128 {
+            return None;
+        }
+        let row = RowSlice::from_bytes(value_bytes).ok()?;
+        let mut datum_cols: Vec<Vec<u8>> = Vec::with_capacity(columns_info.len());
+        for col_info in columns_info {
+            if col_info.get_pk_handle() {
+                // Extract integer handle from record key: key[PREFIX_LEN..]
+                if key.len() >= table::PREFIX_LEN + 8 {
+                    // The handle bytes in the record key are already in
+                    // comparable (memcomparable) format — copy them directly
+                    // as datum encoding expects.
+                    let mut buf = Vec::with_capacity(9);
+                    buf.push(INT_FLAG);
+                    buf.extend_from_slice(&key[table::PREFIX_LEN..table::PREFIX_LEN + 8]);
+                    datum_cols.push(buf);
+                } else {
+                    datum_cols.push(vec![NIL_FLAG]);
+                }
+            } else {
+                let col_id = col_info.get_column_id();
+                match row.get(col_id) {
+                    Ok(Some(bytes)) => {
+                        let mut buf = Vec::new();
+                        if buf.write_v2_as_datum(bytes, col_info).is_ok() {
+                            datum_cols.push(buf);
+                        } else {
+                            datum_cols.push(vec![NIL_FLAG]);
+                        }
+                    }
+                    _ => {
+                        datum_cols.push(vec![NIL_FLAG]);
+                    }
+                }
+            }
+        }
+        let mut pb_sample = tipb::RowSample::default();
+        pb_sample.set_row(datum_cols.into());
+        pb_sample.set_weight(1);
+        Some(pb_sample)
+    }
+
+    fn handle_sst_metadata(
+        col_req: AnalyzeColumnsReq,
+        storage: TikvStorage<CloudStore<S>>,
+    ) -> Result<Vec<u8>> {
+        let snap = storage
+            .get_kvengine_snap()
+            .ok_or_else(|| Error::Other("No kvengine snapshot available".into()))?;
+        let mut merged = snap.merge_sst_stats();
+
+        let columns_info = col_req.get_columns_info();
+        let column_groups = col_req.get_column_groups();
+        let col_count = columns_info.len() + column_groups.len();
+
+        // Identify the target table: the largest table in the shard by row count.
+        // ANALYZE is dispatched per-region, so the target table dominates.
+        let target_table_id = merged
+            .table_counters
+            .iter()
+            .max_by_key(|(_, &count)| count)
+            .map(|(&tid, _)| tid)
+            .unwrap_or(0);
+        let summed_row_count = merged
+            .table_counters
+            .get(&target_table_id)
+            .copied()
+            .unwrap_or(0);
+
+        // Handle FM sketch NDV naturally deduplicates across overlapping levels.
+        let handle_ndv = merged
+            .fm_sketches
+            .get(&(
+                target_table_id,
+                kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL,
+            ))
+            .map(|s| s.ndv())
+            .unwrap_or(0);
+
+        // Deleted-handles FM sketch: tracks which handles had tombstones.
+        // Subtracting deleted NDV corrects for cross-level overcounting
+        // (e.g. tombstone in L0, live entry still counted in L3's stats).
+        let deleted_handle_ndv = merged
+            .deleted_fm_sketches
+            .get(&(
+                target_table_id,
+                kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL,
+            ))
+            .map(|s| s.ndv())
+            .unwrap_or(0);
+
+        let (mut table_row_count, dedup_ratio) = if handle_ndv > 0 && summed_row_count > 0 {
+            let effective_ndv = handle_ndv.saturating_sub(deleted_handle_ndv).max(1);
+            let ratio = (effective_ndv as f64 / summed_row_count as f64).min(1.0);
+            (effective_ndv, ratio)
+        } else {
+            (summed_row_count, 1.0)
+        };
+
+        for (&tid, &count) in &merged.table_counters {
+            info!(
+                "handle_sst_metadata: table_counter: table_id={}, row_count={} {}",
+                tid,
+                count,
+                if tid == target_table_id {
+                    "<-- target"
+                } else {
+                    ""
+                },
+            );
+        }
+        info!(
+            "handle_sst_metadata: target_table_id={}, summed_row_count={}, \
+             handle_ndv={}, deleted_handle_ndv={}, table_row_count={}, dedup_ratio={:.4}, \
+             sst_count={}, ssts_with_stats={}, memtable_count={}",
+            target_table_id,
+            summed_row_count,
+            handle_ndv,
+            deleted_handle_ndv,
+            table_row_count,
+            dedup_ratio,
+            merged.sst_count,
+            merged.ssts_with_stats,
+            merged.memtable_count,
+        );
+
+        // Build per-column FM sketches in columns_info order.
+        let mut fm_protos = Vec::with_capacity(col_count);
+        for col_info in columns_info {
+            let lookup_id = if col_info.get_pk_handle() {
+                kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL
+            } else {
+                col_info.get_column_id()
+            };
+            if let Some(sketch) = merged.fm_sketches.remove(&(target_table_id, lookup_id)) {
+                fm_protos.push(sketch.into_tipb_proto());
+            } else {
+                fm_protos.push(tipb::FmSketch::default());
+            }
+        }
+        // Single-column groups: reuse the corresponding column sketch.
+        for group in column_groups {
+            let offsets = group.get_column_offsets();
+            if offsets.len() == 1 && (offsets[0] as usize) < columns_info.len() {
+                fm_protos.push(fm_protos[offsets[0] as usize].clone());
+            } else {
+                fm_protos.push(tipb::FmSketch::default());
+            }
+        }
+
+        // Build per-column null_counts and total_size in columns_info order.
+        // Column stats are keyed by (table_id, col_id); filter for the target
+        // table. Null count is derived: table_row_count − non_null_count,
+        // because TiDB's v2 row encoder omits NULL-default columns entirely.
+        let mut null_counts = Vec::with_capacity(col_count);
+        let mut total_sizes = Vec::with_capacity(col_count);
+        for col_info in columns_info {
+            let lookup_id = if col_info.get_pk_handle() {
+                kvengine::table::stats_file::HANDLE_COL_ID_SENTINEL
+            } else {
+                col_info.get_column_id()
+            };
+            if let Some(cs) = merged.column_stats.get(&(target_table_id, lookup_id)) {
+                let corrected_non_null = (cs.non_null_count as f64 * dedup_ratio) as u64;
+                let null_count = table_row_count.saturating_sub(corrected_non_null);
+                null_counts.push(null_count as i64);
+                let corrected_total_size = (cs.total_size as f64 * dedup_ratio) as u64;
+                total_sizes.push(corrected_total_size as i64);
+            } else {
+                null_counts.push(0);
+                total_sizes.push(0);
+            }
+        }
+        // Single-column groups: copy from the corresponding column (mirrors the
+        // full-scan path in collect_column_stats). Multi-column groups get 0.
+        for group in column_groups {
+            let offsets = group.get_column_offsets();
+            if offsets.len() == 1 && (offsets[0] as usize) < columns_info.len() {
+                let col_idx = offsets[0] as usize;
+                null_counts.push(null_counts[col_idx]);
+                total_sizes.push(total_sizes[col_idx]);
+            } else {
+                null_counts.push(0);
+                total_sizes.push(0);
+            }
+        }
+
+        // Point-read each sample key to resolve current row values.
+        // Samples are key-only (collected at flush/compaction time); we do
+        // a snapshot point-read here to get the fresh v2 row bytes.
+        let mut samples: Vec<tipb::RowSample> = Vec::new();
+        let mut sample_resolved = 0u64;
+        let mut sample_skipped = 0u64;
+        for entry in &merged.samples {
+            // Only include samples belonging to the target table.
+            if entry.key.len() >= table::TABLE_PREFIX_KEY_LEN {
+                let sample_tid = codec::number::NumberCodec::decode_i64(
+                    &entry.key[table::TABLE_PREFIX_LEN..table::TABLE_PREFIX_KEY_LEN],
+                );
+                if sample_tid != target_table_id {
+                    sample_skipped += 1;
+                    continue;
+                }
+            }
+            let item = snap.get(kvengine::WRITE_CF, &entry.key, u64::MAX);
+            if let Some(row_sample) =
+                Self::sample_to_row_sample(&entry.key, item.get_value(), columns_info)
+            {
+                samples.push(row_sample);
+                sample_resolved += 1;
+            } else {
+                sample_skipped += 1;
+            }
+        }
+        info!(
+            "handle_sst_metadata: samples: total={}, resolved={}, skipped={}",
+            merged.samples.len(),
+            sample_resolved,
+            sample_skipped,
+        );
+
+        // Defensive: ensure table_row_count >= sample count so that TiDB's
+        // sampleFactor (count / len(samples)) never drops below 1.0, which
+        // would cause NaN in the TopN pruning hypergeometric formula.
+        let sample_count = samples.len() as u64;
+        if sample_count > table_row_count && sample_count > 0 {
+            info!(
+                "handle_sst_metadata: clamping table_row_count from {} to {} (sample_count)",
+                table_row_count, sample_count,
+            );
+            table_row_count = sample_count;
+        }
+
+        let mut collector = tipb::RowSampleCollector::default();
+        collector.set_count(table_row_count as i64);
+        collector.set_fm_sketch(fm_protos.into());
+        collector.set_null_counts(null_counts);
+        collector.set_total_size(total_sizes);
+        collector.set_samples(samples.into());
+
+        let mut resp = tipb::AnalyzeColumnsResp::default();
+        resp.set_row_collector(collector);
+        let res_data = box_try!(resp.write_to_bytes());
+        Ok(res_data)
     }
 }
 

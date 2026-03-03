@@ -444,7 +444,9 @@ impl<E: Engine> Endpoint<E> {
                 req_tag = match analyze.get_tp() {
                     AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => ReqTag::analyze_index,
                     AnalyzeType::TypeColumn | AnalyzeType::TypeMixed => ReqTag::analyze_table,
-                    AnalyzeType::TypeFullSampling => ReqTag::analyze_full_sampling,
+                    AnalyzeType::TypeFullSampling | AnalyzeType::TypeSstMetadata => {
+                        ReqTag::analyze_full_sampling
+                    }
                     AnalyzeType::TypeSampleIndex => unimplemented!(),
                 };
                 req_ctx = ReqContext::new(

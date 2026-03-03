@@ -65,6 +65,8 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
+        stats_compute,
+        stats_file::StatsFile,
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
@@ -331,6 +333,195 @@ impl SnapAccess {
     }
 }
 
+/// Pre-merged statistics from companion stats files across SSTs.
+#[derive(Default)]
+pub struct MergedStats {
+    /// Per-column merged FM sketches, keyed by (table_id, column_id).
+    pub fm_sketches: HashMap<(i64, i64), crate::table::stats_file::FmSketch>,
+    /// Per-table row counts from CounterCollector.
+    pub table_counters: HashMap<i64, u64>,
+    /// Per-column stats keyed by (table_id, col_id).
+    pub column_stats: HashMap<(i64, i64), crate::table::stats_file::ColumnStats>,
+    /// Bernoulli-sampled entries collected from all SSTs' stats files.
+    pub samples: Vec<crate::table::stats_file::SampleEntry>,
+    /// The sample denominator used during stats collection (e.g. 100 = 1%).
+    pub sample_denominator: u64,
+    /// Number of SSTs examined.
+    pub sst_count: u32,
+    /// Number of SSTs that had companion stats files.
+    pub ssts_with_stats: u32,
+    /// Number of memtables examined.
+    pub memtable_count: u32,
+    /// FM sketches tracking deleted handles, for cross-level tombstone
+    /// correction.
+    pub deleted_fm_sketches: HashMap<(i64, i64), crate::table::stats_file::FmSketch>,
+}
+
+impl SnapAccess {
+    /// Merge companion stats files from all L0 and Ln SSTs in WRITE_CF.
+    /// When an SST lacks a companion stats file, stats are computed on-the-fly
+    /// and the result is uploaded to DFS in the background so future loads pick
+    /// it up automatically.
+    pub fn merge_sst_stats(&self) -> MergedStats {
+        let mut merged = MergedStats::default();
+        let mut backfill: Vec<(u64, Vec<u8>)> = Vec::new();
+
+        // Estimate total entries in shard from WRITE_CF SSTs. This is passed to
+        // on-demand backfill so that sample_denominator_for_shard() picks a
+        // reasonable sampling rate instead of denominator=1 (sample everything).
+        let estimated_shard_entries: u64 = {
+            let mut total = 0u64;
+            for l0 in self.data.l0_tbls.iter() {
+                if let Some(sst) = l0.get_cf(WRITE_CF) {
+                    total += sst.entries as u64;
+                }
+            }
+            let wf = self.data.get_cf(WRITE_CF);
+            for lh in wf.levels.iter() {
+                for sst in lh.tables.iter() {
+                    total += sst.entries as u64;
+                }
+            }
+            total
+        };
+
+        let shard_start = &self.data.outer_start;
+        let shard_end = &self.data.outer_end;
+        info!(
+            "merge_sst_stats: shard_id={}, shard_start_len={}, shard_end_len={}",
+            self.tag.id_ver.id,
+            shard_start.len(),
+            shard_end.len(),
+        );
+
+        // Merge memtable stats.
+        let mem_tbl_count = self.data.mem_tbls.len();
+        for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
+            let skl = mem_tbl.get_cf(WRITE_CF);
+            // Use shard-level entry estimate so the sampling rate is consistent
+            // with flush/compaction-time stats files.
+            let stats_data =
+                stats_compute::compute_stats_for_memtable(skl, estimated_shard_entries);
+            if let Ok(sf) = StatsFile::open(&stats_data) {
+                Self::merge_one_stats_file(&mut merged, &sf);
+            }
+            merged.memtable_count += 1;
+            info!("merge_sst_stats: memtable[{}/{}]", i, mem_tbl_count,);
+        }
+
+        // Merge L0 stats.
+        let l0_count = self.data.l0_tbls.len();
+        for (i, l0) in self.data.l0_tbls.iter().enumerate() {
+            if let Some(sst) = l0.get_cf(WRITE_CF) {
+                merged.sst_count += 1;
+                let has_stats = sst.stats_file().is_some();
+                if let Some(sf) = sst.stats_file() {
+                    Self::merge_one_stats_file(&mut merged, sf);
+                } else {
+                    // On-demand backfill with shard-level sampling rate.
+                    let stats_data =
+                        stats_compute::compute_stats_for_table(sst, estimated_shard_entries);
+                    if let Ok(sf) = StatsFile::open(&stats_data) {
+                        Self::merge_one_stats_file(&mut merged, &sf);
+                    }
+                    backfill.push((sst.id(), stats_data));
+                }
+                info!(
+                    "merge_sst_stats: L0[{}/{}] id={}, has_stats={}",
+                    i,
+                    l0_count,
+                    sst.id(),
+                    has_stats,
+                );
+            }
+        }
+
+        // Merge Ln stats.
+        let write_cf = self.data.get_cf(WRITE_CF);
+        for (level_idx, level_handler) in write_cf.levels.iter().enumerate() {
+            let level_count = level_handler.tables.len();
+            for (i, sst) in level_handler.tables.iter().enumerate() {
+                merged.sst_count += 1;
+                let has_stats = sst.stats_file().is_some();
+                if let Some(sf) = sst.stats_file() {
+                    Self::merge_one_stats_file(&mut merged, sf);
+                } else {
+                    // On-demand backfill with shard-level sampling rate.
+                    let stats_data =
+                        stats_compute::compute_stats_for_table(sst, estimated_shard_entries);
+                    if let Ok(sf) = StatsFile::open(&stats_data) {
+                        Self::merge_one_stats_file(&mut merged, &sf);
+                    }
+                    backfill.push((sst.id(), stats_data));
+                }
+                info!(
+                    "merge_sst_stats: L{}[{}/{}] id={}, has_stats={}",
+                    level_idx + 1,
+                    i,
+                    level_count,
+                    sst.id(),
+                    has_stats,
+                );
+            }
+        }
+
+        // Fire-and-forget: upload computed stats files to DFS.
+        if !backfill.is_empty() {
+            if let Some(ref fs) = self.dfs {
+                let runtime = fs.get_runtime().handle().clone();
+                let fs = fs.clone();
+                let tag = self.tag;
+                runtime.spawn(async move {
+                    let opts = dfs::Options::default().with_shard(tag.id_ver.id, tag.id_ver.ver);
+                    for (id, data) in backfill {
+                        let stats_opts = opts.clone().with_type(dfs::FileType::Stats);
+                        if let Err(e) = fs.create(id, data.into(), stats_opts).await {
+                            warn!("backfill stats upload failed for {}: {:?}", id, e);
+                        }
+                    }
+                });
+            }
+        }
+
+        merged
+    }
+
+    fn merge_one_stats_file(merged: &mut MergedStats, sf: &StatsFile) {
+        merged.ssts_with_stats += 1;
+        for (&key, sketch) in sf.fm_sketches() {
+            merged
+                .fm_sketches
+                .entry(key)
+                .and_modify(|existing| existing.merge(sketch))
+                .or_insert_with(|| sketch.clone());
+        }
+        for (table_id, counter) in &sf.counters().table_counters {
+            info!(
+                "merge_one_stats_file: table_id={}, row_count={}",
+                table_id, counter.row_count,
+            );
+            *merged.table_counters.entry(*table_id).or_default() += counter.row_count;
+        }
+        for (&key, cs) in sf.column_stats() {
+            let entry = merged.column_stats.entry(key).or_default();
+            entry.non_null_count += cs.non_null_count;
+            entry.null_count += cs.null_count;
+            entry.total_size += cs.total_size;
+        }
+        for (&key, sketch) in sf.deleted_fm_sketches() {
+            merged
+                .deleted_fm_sketches
+                .entry(key)
+                .and_modify(|existing| existing.merge(sketch))
+                .or_insert_with(|| sketch.clone());
+        }
+        merged.samples.extend_from_slice(sf.samples());
+        if merged.sample_denominator == 0 {
+            merged.sample_denominator = sf.sample_denominator();
+        }
+    }
+}
+
 #[cfg(any(test, feature = "testexport"))]
 impl SnapAccess {
     pub fn display(&self) -> pb::ChangeSet {
@@ -381,6 +572,7 @@ pub struct SnapAccessCore {
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
+    pub(crate) dfs: Option<Arc<dyn dfs::Dfs>>,
 }
 
 impl SnapAccessCore {
@@ -404,6 +596,7 @@ impl SnapAccessCore {
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
+            dfs: None,
         }
     }
 
@@ -456,6 +649,52 @@ impl SnapAccessCore {
             skip_blob: true,
             data,
             range: None,
+        }
+    }
+
+    /// Like `new_iterator_skip_blob` but with predicate pushdown for row
+    /// storage. When `scan_ctx` has filter conditions, Ln SST block-level
+    /// stats are used to skip blocks that cannot contain matching rows.
+    pub fn new_iterator_skip_blob_with_filter(
+        &self,
+        cf: usize,
+        reversed: bool,
+        all_versions: bool,
+        read_ts: Option<u64>,
+        fill_cache: bool,
+        scan_ctx: Option<&TableScanCtx>,
+    ) -> Iterator {
+        let read_ts = if let Some(ts) = read_ts {
+            ts
+        } else if CF_MANAGED[cf] && self.managed_ts != 0 {
+            self.managed_ts
+        } else {
+            u64::MAX
+        };
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.keyspace_prefix());
+        let inner = match scan_ctx {
+            Some(ctx) if !ctx.is_empty_filter() => {
+                self.new_table_iterator_with_filter(cf, reversed, fill_cache, None, ctx)
+            }
+            _ => self.new_table_iterator(cf, reversed, fill_cache, None),
+        };
+        Iterator {
+            all_versions,
+            reversed,
+            read_ts,
+            key,
+            val: table::Value::new(),
+            inner,
+            blob_prefetcher: None,
+            owned_blob: None,
+            encryption_key: self.encryption_key.clone(),
+            skip_blob: true,
+            data,
+            range: None,
+            next_time: ENGINE_SEEK_DURATION.next.local(),
+            seek_time: ENGINE_SEEK_DURATION.seek.local(),
         }
     }
 
@@ -755,6 +994,82 @@ impl SnapAccessCore {
                 lh.clone(),
                 reversed,
                 fill_cache,
+            )));
+        }
+        table::new_merge_iterator(iters, reversed)
+    }
+
+    fn new_table_iterator_with_filter(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        skip_txn_file_with_start_ts: Option<u64>,
+        scan_ctx: &TableScanCtx,
+    ) -> Box<dyn table::Iterator> {
+        self.check_sync(cf);
+        let filter_op = scan_ctx.to_filter_operator();
+        let columns = {
+            let is_partition_scan =
+                scan_ctx.table_scan_executor().get_tp() == tipb::ExecType::TypePartitionTableScan;
+            if is_partition_scan {
+                scan_ctx
+                    .table_scan_executor()
+                    .get_partition_table_scan()
+                    .get_columns()
+                    .to_vec()
+            } else {
+                scan_ctx
+                    .table_scan_executor()
+                    .get_tbl_scan()
+                    .get_columns()
+                    .to_vec()
+            }
+        };
+
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
+            for txn_file in &self.data.lock_txn_files {
+                if skip_txn_file_with_start_ts
+                    .is_some_and(|start_ts| txn_file.start_ts() == start_ts)
+                {
+                    continue;
+                }
+                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reversed);
+                let skip_op_iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
+                iters.push(Box::new(skip_op_iter))
+            }
+        }
+        // MemTables: no stats available, use regular iterators.
+        for mem_tbl in &self.data.mem_tbls {
+            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
+        }
+        // L0 tables: use filtered iterators when stats are available.
+        for l0 in &self.data.l0_tbls {
+            if let Some(tbl) = &l0.get_cf(cf) {
+                iters
+                    .push(tbl.new_iterator_with_filter(reversed, fill_cache, &filter_op, &columns));
+            }
+        }
+        // Ln levels: use filtered iterators.
+        let scf = self.data.get_cf(cf);
+        for lh in scf.levels.as_slice() {
+            if lh.tables.is_empty() {
+                continue;
+            }
+            if lh.tables.len() == 1 {
+                iters.push(
+                    lh.tables[0]
+                        .new_iterator_with_filter(reversed, fill_cache, &filter_op, &columns),
+                );
+                continue;
+            }
+            iters.push(Box::new(ConcatIterator::new_with_filter(
+                lh.clone(),
+                reversed,
+                fill_cache,
+                filter_op.clone(),
+                columns.clone(),
             )));
         }
         table::new_merge_iterator(iters, reversed)

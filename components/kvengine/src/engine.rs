@@ -645,7 +645,13 @@ impl EngineCore {
     }
 
     pub fn get_snap_access(&self, id: u64) -> Option<SnapAccess> {
-        self.get_shard(id).map(|shard| shard.new_snap_access())
+        self.get_shard(id).map(|shard| {
+            let mut core = SnapAccessCore::new(&shard);
+            core.dfs = Some(self.fs.clone());
+            SnapAccess {
+                core: Arc::new(core),
+            }
+        })
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
@@ -1419,6 +1425,10 @@ pub fn new_fts_packed_filename(file_id: u64) -> PathBuf {
 
 pub fn new_fts_dedicated_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}.ftsded", file_id))
+}
+
+pub fn new_stats_filename(file_id: u64) -> PathBuf {
+    PathBuf::from(format!("{:016x}.stats", file_id))
 }
 
 const FREE_MEM_RECV_TIMEOUT: Duration = Duration::from_secs(5);

@@ -400,6 +400,10 @@ pub struct CompactionRequest {
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
+
+    /// Estimated total entries in the shard, used for adaptive sample rate.
+    #[serde(default)]
+    pub estimated_shard_entries: u64,
 }
 
 impl CompactionRequest {
@@ -1077,14 +1081,16 @@ impl Engine {
             .unwrap_or_default()
             .to_vec();
         let inner_key_off = shard.get_data().inner_key_off;
-        self.new_compact_request(
+        let mut req = self.new_compact_request(
             shard.engine_id,
             shard.id,
             shard.ver,
             shard.range.clone(),
             inner_key_off,
             exported_encryption_key,
-        )
+        );
+        req.estimated_shard_entries = shard.get_estimated_entries();
+        req
     }
 
     pub(crate) fn new_compact_request_with_meta(&self, meta: &ShardMeta) -> CompactionRequest {
@@ -1125,6 +1131,7 @@ impl Engine {
             safe_ts: self.get_keyspace_gc_safepoint_v2(range.keyspace_id),
             exported_encryption_key,
             input_size: 0,
+            estimated_shard_entries: 0,
         }
     }
 
@@ -3541,6 +3548,7 @@ fn load_table_files_from_local(
             FileType::Blob => new_blob_filename(id),
             FileType::FtsPackedFile => new_fts_packed_filename(id),
             FileType::FtsDedicatedFile => new_fts_dedicated_filename(id),
+            FileType::Stats => new_stats_filename(id),
         };
         let local_dir = get_local_dir(local_dirs, id);
         let file_path = local_dir.join(file_name);
@@ -4928,10 +4936,12 @@ fn persist_sst(
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
+    encryption_key: Option<EncryptionKey>,
+    estimated_shard_entries: u64,
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
     let res = builder.finish(0, &mut buf);
-    let tbl_create = new_table_create_pb(
+    let mut tbl_create = new_table_create_pb(
         id,
         target_lvl,
         cf as i32,
@@ -4939,16 +4949,41 @@ fn persist_sst(
         res.biggest,
         res.meta_offset,
     );
+    let sst_bytes = Bytes::from(buf);
+
+    // Compute stats as post-processing (WRITE_CF only).
+    let stats_data = if cf == WRITE_CF {
+        Some(table::stats_compute::compute_stats_for_sst(
+            sst_bytes.clone(),
+            id,
+            encryption_key,
+            estimated_shard_entries,
+        ))
+    } else {
+        None
+    };
 
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
+        let sst_result = fs_clone.create(id, sst_bytes, opts.clone()).await;
+        if let Err(e) = sst_result {
+            let _ = tx
+                .send(Err(e))
+                .await
+                .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
+            return;
+        }
+
+        if let Some(stats) = stats_data {
+            let stats_opts = opts.with_type(FileType::Stats);
+            match fs_clone.create(id, stats.into(), stats_opts).await {
+                Ok(_) => tbl_create.has_stats = true,
+                Err(e) => warn!("{} stats file upload failed: {:?}", id, e),
+            }
+        }
+
         let _ = tx
-            .send(
-                fs_clone
-                    .create(id, buf.into(), opts)
-                    .await
-                    .map(|_| FilePersistResult::TableCreate(tbl_create)),
-            )
+            .send(Ok(FilePersistResult::TableCreate(tbl_create)))
             .await
             .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
     });
@@ -5098,6 +5133,8 @@ async fn compact_for_cf(
                         tx.clone(),
                         fs.clone(),
                         opts,
+                        ctx.encryption_key.clone(),
+                        ctx.req.estimated_shard_entries,
                     );
                     cur_sst_id = id_allocator.alloc_id().await;
                     sst_builder.reset(cur_sst_id);
@@ -5254,6 +5291,8 @@ async fn compact_for_cf(
             tx.clone(),
             fs.clone(),
             opts,
+            ctx.encryption_key.clone(),
+            ctx.req.estimated_shard_entries,
         );
     }
     if let Some((_, bt_builder)) = &mut blob_table_builder {

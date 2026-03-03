@@ -143,6 +143,7 @@ message L0Create {
   bytes smallest = 2;
   bytes biggest = 3;
   uint32 size = 4;
+  bool has_stats = 5;
 }
 
 message BlobCreate {
@@ -160,6 +161,7 @@ message TableCreate {
   bytes smallest = 4;
   bytes biggest = 5;
   uint32 meta_offset = 7;
+  bool has_stats = 8;
 }
 
 message TableDelete {

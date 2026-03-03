@@ -12,7 +12,7 @@ use crate::{
     NUM_CFS, WRITE_CF, max_ts_by_cf,
     table::{
         BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, NO_COMPRESSION, SnapVersion,
-        Value, blobtable::BlobRef, file::File, table::Result,
+        Value, blobtable::BlobRef, file::File, stats_file::StatsFile, table::Result,
     },
     util::new_l0_create_pb,
 };
@@ -109,6 +109,14 @@ impl L0Table {
 
     pub const fn footer_size() -> usize {
         L0_FOOTER_SIZE
+    }
+
+    pub fn set_stats_file(&mut self, sf: Arc<StatsFile>) {
+        let core =
+            Arc::get_mut(&mut self.core).expect("set_stats_file called after L0Table was shared");
+        if let Some(ref mut sst) = core.cfs[crate::WRITE_CF] {
+            sst.set_stats_file(sf);
+        }
     }
 }
 
@@ -441,6 +449,10 @@ impl L0Builder {
             total_blob_size += builder.get_total_blob_size();
         }
         total_blob_size
+    }
+
+    pub fn completed_block_count(&self, cf: usize) -> usize {
+        self.builders[cf].completed_block_count()
     }
 
     pub fn is_empty(&self) -> bool {
