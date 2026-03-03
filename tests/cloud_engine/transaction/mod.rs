@@ -7,6 +7,7 @@ mod commit;
 mod extra_cf_compat;
 pub mod helper;
 mod ia;
+mod in_memory_pessimistic_lock;
 mod old_value;
 mod optimistic_2pc;
 mod pessimistic;

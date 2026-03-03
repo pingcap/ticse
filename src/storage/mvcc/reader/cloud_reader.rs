@@ -1,11 +1,56 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF};
+use kvproto::errorpb::{self, EpochNotMatch, StaleCommand};
+use raftstore::store::TxnExt;
 use tikv_util::Either;
 use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
 
-use crate::storage::mvcc::{Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS};
+use crate::storage::{
+    kv::Error as KvError,
+    mvcc::{Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS},
+};
+
+// Context for scanning in-memory pessimistic locks.
+#[derive(Clone)]
+pub struct InMemoryLockContext {
+    pub txn_ext: Arc<TxnExt>,
+    pub term: u64,
+    pub version: u64,
+}
+
+impl InMemoryLockContext {
+    fn check_term_version_status(
+        &self,
+        locks: &raftstore::store::PeerPessimisticLocks,
+    ) -> Result<()> {
+        if self.term != 0 && locks.term != self.term {
+            let mut err = errorpb::Error::default();
+            err.set_stale_command(StaleCommand::default());
+            return Err(KvError::from(err).into());
+        }
+        if self.version != 0 && locks.version != self.version {
+            let mut err = errorpb::Error::default();
+            err.set_epoch_not_match(EpochNotMatch::default());
+            return Err(KvError::from(err).into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LockSourceProbe {
+    pub source: &'static str,
+    pub source_file_id: Option<u64>,
+    pub mem_table_checked: u8,
+    pub l0_checked: u8,
+    pub ln_checked: u8,
+    pub has_visible_lock: bool,
+    pub lock: Option<Lock>,
+}
 
 pub struct CloudReader {
     pub(crate) snapshot: kvengine::SnapAccess,
@@ -43,6 +88,47 @@ impl CloudReader {
             });
         }
         None
+    }
+
+    fn classify_lock_source(
+        path: &kvengine::read::AccessPath,
+        parsed_lock: Option<&Lock>,
+    ) -> (&'static str, Option<u64>) {
+        if path.ln > 0 {
+            ("sst_ln", None)
+        } else if path.l0 > 0 {
+            ("sst_l0", None)
+        } else if path.mem_table > 0 {
+            ("memtable", None)
+        } else if parsed_lock.map(|lock| lock.is_txn_file).unwrap_or(false) {
+            ("txn_file", None)
+        } else {
+            ("unknown", None)
+        }
+    }
+
+    pub(crate) fn probe_lock_source(&self, key: &Key) -> Result<LockSourceProbe> {
+        let raw_key = key.to_raw()?;
+        let item = self.snapshot.get(LOCK_CF, &raw_key, 0);
+        let has_visible_lock = !item.is_deleted() && item.value_len() > 0;
+        let parsed_lock = if has_visible_lock {
+            match txn_types::parse_lock(item.get_value())? {
+                Either::Left(lock) => Some(lock),
+                Either::Right(_) => None,
+            }
+        } else {
+            None
+        };
+        let (source, source_file_id) = Self::classify_lock_source(&item.path, parsed_lock.as_ref());
+        Ok(LockSourceProbe {
+            source,
+            source_file_id,
+            mem_table_checked: item.path.mem_table,
+            l0_checked: item.path.l0,
+            ln_checked: item.path.ln,
+            has_visible_lock,
+            lock: parsed_lock,
+        })
     }
 
     /// Note: This method is also used by resolving locks during restoring
@@ -390,24 +476,11 @@ impl CloudReader {
         Ok(OldValue::None)
     }
 
-    /// Scan locks that satisfies `filter(lock)` returns true, from the given
-    /// start key `start`. At most `limit` locks will be returned. If
-    /// `limit` is set to `0`, it means unlimited.
-    ///
-    /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
-    /// there MAY be remaining locks that can be scanned.
-    pub fn scan_locks<F>(
+    fn create_lock_iter_on_range(
         &mut self,
         start: Option<&Key>,
         end: Option<&Key>,
-        filter: F,
-        limit: usize,
-    ) -> Result<(Vec<(Key, LockOrSharedLocks)>, bool)>
-    where
-        F: Fn(&Lock) -> bool,
-    {
-        let mut locks = vec![];
-        let mut lock_count = 0usize;
+    ) -> Result<kvengine::read::Iterator> {
         let mut lock_iter =
             self.snapshot
                 .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
@@ -424,9 +497,50 @@ impl CloudReader {
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
         }
+        Ok(lock_iter)
+    }
+
+    fn lock_or_shared_locks_len(lock_or_shared_locks: &LockOrSharedLocks) -> usize {
+        match lock_or_shared_locks {
+            Either::Left(_) => 1,
+            Either::Right(shared_locks) => shared_locks.len(),
+        }
+    }
+
+    fn truncate_lock_or_shared_locks(lock_or_shared_locks: &mut LockOrSharedLocks, limit: usize) {
+        if let Either::Right(shared_locks) = lock_or_shared_locks {
+            shared_locks.truncate_to(limit);
+        }
+    }
+
+    /// Scan locks that satisfies `filter(lock)` returns true, from the given
+    /// start key `start`. At most `limit` locks will be returned. If
+    /// `limit` is set to `0`, it means unlimited.
+    ///
+    /// Note: This only scans locks persisted in storage (LOCK_CF), not
+    /// in-memory pessimistic locks. Use `SnapshotReader::scan_locks` for
+    /// scanning both.
+    ///
+    /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
+    /// there MAY be remaining locks that can be scanned.
+    pub fn scan_locks_from_storage<F>(
+        &mut self,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> Result<(Vec<(Key, LockOrSharedLocks)>, bool)>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let mut locks = vec![];
+        let mut lock_count = 0usize;
+        let mut lock_iter = self.create_lock_iter_on_range(start, end)?;
         let mut is_remain = false;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
+            self.statistics.lock.flow_stats.read_keys += 1;
+            self.statistics.lock.flow_stats.read_bytes += key.len();
             if let Some(end) = end {
                 if key >= *end {
                     is_remain = false;
@@ -434,8 +548,6 @@ impl CloudReader {
                 }
             }
             let val = lock_iter.val();
-            self.statistics.lock.next += 1;
-            self.statistics.lock.flow_stats.read_keys += 1;
             self.statistics.lock.flow_stats.read_bytes += val.len();
             let mut lock_or_shared_locks = txn_types::parse_lock(val)?;
             match &mut lock_or_shared_locks {
@@ -469,10 +581,118 @@ impl CloudReader {
                 break;
             }
             lock_iter.next();
+            self.statistics.lock.next += 1;
         }
         self.statistics.lock.processed_keys += lock_count;
         self.statistics.total_size += lock_iter.take_iter_stats().total_size;
         Ok((locks, is_remain))
+    }
+
+    /// Scans locks from both storage and optionally in-memory pessimistic
+    /// locks.
+    pub fn scan_locks<F>(
+        &mut self,
+        in_memory_lock_ctx: Option<InMemoryLockContext>,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> Result<(Vec<(Key, LockOrSharedLocks)>, bool)>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let (memory_locks, memory_has_remain) = match in_memory_lock_ctx {
+            Some(ctx) => {
+                let locks = ctx.txn_ext.pessimistic_locks.read();
+                ctx.check_term_version_status(&locks)?;
+
+                // Pass filter directly to scan_locks to avoid scanning unnecessary locks.
+                // The filter is adapted to work with PessimisticLock by converting to Lock.
+                locks.scan_locks(start, end, |_key, lock| filter(&lock.to_lock()), limit)
+            }
+            None => (Vec::new(), false),
+        };
+
+        if memory_locks.is_empty() {
+            return self.scan_locks_from_storage(start, end, filter, limit);
+        }
+
+        let (storage_locks, storage_has_remain) =
+            self.scan_locks_from_storage(start, end, &filter, limit)?;
+
+        let capacity = if limit == 0 {
+            memory_locks.len().saturating_add(storage_locks.len())
+        } else {
+            limit.min(memory_locks.len().saturating_add(storage_locks.len()))
+        };
+        let mut locks = Vec::with_capacity(capacity);
+        let mut lock_count = 0usize;
+        let mut memory_iter = memory_locks
+            .into_iter()
+            .map(|(key, lock)| (key, Either::Left(lock)))
+            .peekable();
+        let mut storage_iter = storage_locks.into_iter().peekable();
+        let mut memory_pair = memory_iter.next();
+        let mut storage_pair = storage_iter.next();
+
+        let has_remain = loop {
+            let mut next_pair = match (memory_pair.as_ref(), storage_pair.as_ref()) {
+                (Some((memory_key, _)), Some((storage_key, _))) => {
+                    if storage_key <= memory_key {
+                        let next_key = storage_pair.take().unwrap();
+                        storage_pair = storage_iter.next();
+                        next_key
+                    } else {
+                        let next_key = memory_pair.take().unwrap();
+                        memory_pair = memory_iter.next();
+                        next_key
+                    }
+                }
+                (Some(_), None) => {
+                    let next_key = memory_pair.take().unwrap();
+                    memory_pair = memory_iter.next();
+                    next_key
+                }
+                (None, Some(_)) => {
+                    let next_key = storage_pair.take().unwrap();
+                    storage_pair = storage_iter.next();
+                    next_key
+                }
+                (None, None) => break memory_has_remain || storage_has_remain,
+            };
+            // The same key could exist in both memory and storage when there is ongoing
+            // leader transfer, split or merge on this region. In this case, duplicated
+            // keys should be ignored.
+            if locks.last().is_some_and(|(key, _)| key == &next_pair.0) {
+                continue;
+            }
+
+            let next_count = Self::lock_or_shared_locks_len(&next_pair.1);
+            if next_count == 0 {
+                continue;
+            }
+            if limit > 0 {
+                let remaining = limit.saturating_sub(lock_count);
+                if remaining == 0 {
+                    break true;
+                }
+                if next_count > remaining {
+                    Self::truncate_lock_or_shared_locks(&mut next_pair.1, remaining);
+                    locks.push(next_pair);
+                    break true;
+                }
+            }
+
+            lock_count += next_count;
+            locks.push(next_pair);
+            if limit > 0 && lock_count >= limit {
+                break memory_pair.is_some()
+                    || storage_pair.is_some()
+                    || memory_has_remain
+                    || storage_has_remain;
+            }
+        };
+        Ok((locks, has_remain))
     }
 
     /// Returns an arbitrary write that is newer than `ts`, or None if no such
