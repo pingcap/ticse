@@ -521,7 +521,7 @@ impl TableIterator {
         if (self.old_bi.b.is_empty() || old_b_pos != self.old_b_pos)
             && !self.set_old_block(old_b_pos).await
         {
-            return self.old_bi.err.clone();
+            return self.err.clone();
         }
         self.old_bi
             .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
@@ -592,7 +592,15 @@ impl table::Iterator for TableIterator {
             return true;
         }
         self.err = self.seek_old_block().await;
-        assert!(self.err.is_none());
+        assert!(
+            self.err.is_none(),
+            "seek_old_block failed: file={}, path={:?}, key={}, old_b_pos={}, err={:?}",
+            self.t.id(),
+            self.t.file().path(),
+            LogValue::key(self.key_buf.chunk()),
+            self.old_b_pos,
+            self.err
+        );
         true
     }
 
