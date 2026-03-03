@@ -111,6 +111,14 @@ pub trait Iterator: Send {
 
     fn valid(&self) -> bool;
 
+    /// Returns the iterator error if any.
+    ///
+    /// `None` means either no error or the iterator implementation does not
+    /// expose detailed error states.
+    fn error(&self) -> Option<&Error> {
+        None
+    }
+
     #[maybe_async]
     async fn seek_to_version(&mut self, version: u64) -> bool {
         if version >= self.value().version {
@@ -127,7 +135,12 @@ pub trait Iterator: Send {
     #[maybe_async]
     async fn next_all_version(&mut self) {
         if !next_version!(self).await {
-            next!(self).await
+            // If `next_version` failed due a real iterator error, keep the error
+            // state so upper layers can handle it. Only advance to the next key
+            // when there is no error (or EOF).
+            if self.error().is_none_or(|err| matches!(err, Error::Eof)) {
+                next!(self).await
+            }
         }
     }
 

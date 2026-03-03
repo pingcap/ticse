@@ -5,7 +5,7 @@ use std::{fmt, iter::Iterator as _};
 use crate::{
     LevelHandler, next, next_async, next_version, next_version_async,
     table::{
-        InnerKey, Iterator, Value, search,
+        Error, InnerKey, Iterator, Value, search,
         sstable::{SsTable, TableIterator},
     },
 };
@@ -98,6 +98,13 @@ impl Iterator for ConcatIterator {
             if iter.valid() {
                 return;
             }
+            if iter
+                .error()
+                .as_ref()
+                .is_some_and(|err| !matches!(err, Error::Eof))
+            {
+                return;
+            }
         }
         loop {
             if !self.reversed {
@@ -110,6 +117,13 @@ impl Iterator for ConcatIterator {
                 Some(iter) => {
                     iter.rewind().await;
                     if iter.valid() {
+                        return;
+                    }
+                    if iter
+                        .error()
+                        .as_ref()
+                        .is_some_and(|err| !matches!(err, Error::Eof))
+                    {
                         return;
                     }
                 }
@@ -185,6 +199,10 @@ impl Iterator for ConcatIterator {
             Some(x) => x.valid(),
             None => false,
         }
+    }
+
+    fn error(&self) -> Option<&Error> {
+        self.iter.as_ref().and_then(|iter| iter.error().as_ref())
     }
 
     #[cfg(debug_assertions)]

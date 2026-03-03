@@ -1380,6 +1380,24 @@ mod tests {
     use super::{test_util::*, *};
     use crate::{Iterator, next, next_async};
 
+    #[test]
+    fn test_validate_checksum_mismatch_reports_error() {
+        let mut footer = Footer::default();
+        footer.checksum_type = ChecksumType::Crc32c.value();
+
+        let content = b"checksum-data";
+        let mut data = Vec::with_capacity(4 + content.len());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(content);
+
+        let mut checksum = ChecksumType::Crc32c.checksum(content);
+        checksum ^= 1;
+        data[..4].copy_from_slice(&checksum.to_le_bytes());
+
+        let err = validate_checksum(42, &data, &footer).unwrap_err();
+        assert!(matches!(err, table::Error::InvalidChecksum(_)));
+    }
+
     #[maybe_async::test]
     async fn test_table_iterator() {
         for n in 99..=101 {

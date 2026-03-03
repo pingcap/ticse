@@ -44,6 +44,14 @@ impl<'a> MergeIteratorChild<'a> {
             self.ver = self.iter.value().version;
         }
     }
+
+    fn error(&self) -> Option<&Error> {
+        self.iter.error()
+    }
+
+    fn has_non_eof_error(&self) -> bool {
+        self.error().is_some_and(|err| !matches!(err, Error::Eof))
+    }
 }
 
 impl Iterator for MergeIterator<'_> {
@@ -124,6 +132,10 @@ impl Iterator for MergeIterator<'_> {
         self.smaller.valid
     }
 
+    fn error(&self) -> Option<&Error> {
+        self.smaller.error().or_else(|| self.bigger.error())
+    }
+
     #[cfg(debug_assertions)]
     fn rewind_and_dump(&mut self) -> Vec<(String, Vec<crate::table::DumpKv>)> {
         let mut kvs = vec![];
@@ -153,6 +165,13 @@ impl<'a> MergeIterator<'a> {
     }
 
     fn fix(&mut self) {
+        if self.smaller.has_non_eof_error() {
+            return;
+        }
+        if self.bigger.has_non_eof_error() {
+            self.swap();
+            return;
+        }
         if !self.bigger.valid {
             return;
         }

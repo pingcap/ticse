@@ -5071,6 +5071,7 @@ async fn compact_for_cf(
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
     iter.seek(start);
+    check_compaction_iter_error(ctx, cf, iter.as_ref())?;
     while iter.valid() && iter.key() < end {
         let mut val = iter.value();
         let key = iter.key();
@@ -5078,6 +5079,7 @@ async fn compact_for_cf(
         if key.deref() == last_key {
             if skip_same_key {
                 iter.next_all_version();
+                check_compaction_iter_error(ctx, cf, iter.as_ref())?;
                 continue;
             }
         } else {
@@ -5129,6 +5131,7 @@ async fn compact_for_cf(
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
                     iter.next_all_version();
+                    check_compaction_iter_error(ctx, cf, iter.as_ref())?;
                     continue;
                 }
             } else {
@@ -5144,10 +5147,12 @@ async fn compact_for_cf(
                             )?;
                         }
                         iter.next_all_version();
+                        check_compaction_iter_error(ctx, cf, iter.as_ref())?;
                         continue;
                     }
                     if cf == EXTRA_CF && um.start_ts < safe_ts {
                         iter.next_all_version();
+                        check_compaction_iter_error(ctx, cf, iter.as_ref())?;
                         continue;
                     }
                 }
@@ -5239,7 +5244,9 @@ async fn compact_for_cf(
             sst_builder.add(key, &val, None)?;
         }
         iter.next_all_version();
+        check_compaction_iter_error(ctx, cf, iter.as_ref())?;
     }
+    check_compaction_iter_error(ctx, cf, iter.as_ref())?;
     if !sst_builder.is_empty() {
         cnt += 1;
         persist_sst(
@@ -5282,6 +5289,32 @@ async fn compact_for_cf(
         return Err(errors.pop().unwrap().into());
     }
     Ok((sst_creates, blob_table_creates))
+}
+
+fn check_compaction_iter_error(
+    ctx: &CompactionCtx,
+    cf: usize,
+    iter: &dyn table::Iterator,
+) -> Result<()> {
+    let Some(err) = iter.error() else {
+        return Ok(());
+    };
+    if matches!(err, table::Error::Eof) {
+        return Ok(());
+    }
+    let req = &ctx.req;
+    error!(
+        "compaction iterator failed";
+        "engine_id" => req.engine_id,
+        "shard_id" => req.shard_id,
+        "shard_ver" => req.shard_ver,
+        "cf" => cf,
+        "err" => ?err,
+    );
+    Err(CompactionNotRetryable(format!(
+        "compaction iterator failed at cf {}: {:?}",
+        cf, err
+    )))
 }
 
 async fn l0_compact(

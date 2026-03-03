@@ -393,11 +393,16 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
+- Non-EOF iterator failures must be exposed via `Iterator::error()` and kept
+  visible to upper layers; callers must not blindly advance to next key after a
+  failed `next_version()`.
 
 Why:
 
 - Explicit version iteration avoids accidentally skipping MVCC data;
 - Iterators are reused across row, columnar, and vector pipelines.
+- Compaction should fail and skip the current request on iterator corruption
+  instead of crashing the process.
 
 ### 9.3 Async vs Sync Iterators
 

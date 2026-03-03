@@ -14,6 +14,7 @@ use kvengine::{
     IoContext,
     dfs::{DFSConfig, FileType},
     table::{
+        Error as TableError, Iterator as KvTableIterator,
         blobtable::{blobtable::BlobTable, builder::BlobFooter},
         file::{File, InMemFile},
         sstable::{BlockCache, Footer, L0Footer, L0Table, SsTable},
@@ -36,6 +37,10 @@ pub struct ShowSstArgs {
     /// DFS.
     #[clap(long)]
     pub local: Option<PathBuf>,
+    /// If enabled, iterate all versions to validate all data blocks and old
+    /// data blocks in the SST.
+    #[clap(long)]
+    pub full_check: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -108,20 +113,83 @@ pub fn execute_show_sst(args: ShowSstArgs) {
                 .unwrap()
                 .unwrap();
             print_l0_table(&l0);
+            if args.full_check {
+                full_check_l0_table(&l0);
+            }
         }
         SstType::Blob => {
             let blob = BlobTable::new(file).unwrap();
             print_blob_table(&blob);
+            if args.full_check {
+                panic!("full check is not supported for blob table");
+            }
         }
         SstType::L1Plus => {
             let ln = SsTable::new(file, BlockCache::None, None).unwrap();
             println!("[SST {}, level 1+]", ln.id());
             print_sstable(&ln, 2);
+            if args.full_check {
+                let (keys, versions) = full_check_sstable(&ln);
+                println!(
+                    "[SST {}, full-check] OK, keys {}, versions {}",
+                    ln.id(),
+                    keys,
+                    versions
+                );
+            }
         }
         SstType::Unknown => {
             eprintln!("Not a valid SST file");
         }
     }
+}
+
+fn full_check_l0_table(l0: &L0Table) {
+    println!("[SST {}, full-check]", l0.id());
+    let mut total_keys = 0;
+    let mut total_versions = 0;
+    for cf in 0..kvengine::NUM_CFS {
+        if let Some(tbl) = l0.get_cf(cf) {
+            let (keys, versions) = full_check_sstable(tbl);
+            total_keys += keys;
+            total_versions += versions;
+            println!(
+                "  [CF {}] OK, keys {}, versions {}, entries {}, old_entries {}",
+                cf, keys, versions, tbl.entries, tbl.old_entries
+            );
+        }
+    }
+    println!(
+        "[SST {}, full-check] OK, total keys {}, total versions {}",
+        l0.id(),
+        total_keys,
+        total_versions
+    );
+}
+
+fn full_check_sstable(tbl: &SsTable) -> (u64, u64) {
+    let mut it = tbl.new_iterator(false, false);
+    it.rewind();
+
+    let mut key_count = 0;
+    let mut version_count = 0;
+    while it.valid() {
+        key_count += 1;
+        version_count += 1;
+        while it.next_version() {
+            version_count += 1;
+            assert!(it.valid());
+        }
+        it.next();
+    }
+
+    if let Some(err) = it.error() {
+        if !matches!(err, TableError::Eof) {
+            panic!("sst {} full check failed: {:?}", tbl.id(), err);
+        }
+    }
+
+    (key_count, version_count)
 }
 
 pub(crate) fn print_l0_table(l0: &L0Table) {

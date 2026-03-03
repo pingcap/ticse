@@ -4,7 +4,9 @@ use std::{fmt, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
+use fail::fail_point;
 use log_wrappers::Value as LogValue;
+use slog_global::error;
 
 use super::SsTable;
 use crate::table::{
@@ -525,8 +527,17 @@ impl TableIterator {
         }
         self.old_bi
             .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
-        assert!(self.old_bi.err.is_none());
-        assert!(self.bi.old_ver == self.old_bi.ver);
+        if self.old_bi.err.is_some() {
+            return self.old_bi.err.clone();
+        }
+        if self.bi.old_ver != self.old_bi.ver {
+            return Some(table::Error::Other(format!(
+                "old version mismatch in table {}, expect {}, got {}",
+                self.t.id(),
+                self.bi.old_ver,
+                self.old_bi.ver
+            )));
+        }
         self.iter_state = IterState::OldVersion;
         None
     }
@@ -563,6 +574,14 @@ impl table::Iterator for TableIterator {
 
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
+        fail_point!("kvengine_sstable_iterator_inject_checksum_error", |_| {
+            self.err = Some(table::Error::InvalidChecksum(
+                "injected checksum error by failpoint".to_owned(),
+            ));
+            self.iter_state = IterState::OldVersioDone;
+            false
+        });
+
         if self.bi.old_ver == 0 {
             return false;
         }
@@ -592,15 +611,18 @@ impl table::Iterator for TableIterator {
             return true;
         }
         self.err = self.seek_old_block().await;
-        assert!(
-            self.err.is_none(),
-            "seek_old_block failed: file={}, path={:?}, key={}, old_b_pos={}, err={:?}",
-            self.t.id(),
-            self.t.file().path(),
-            LogValue::key(self.key_buf.chunk()),
-            self.old_b_pos,
-            self.err
-        );
+        if let Some(err) = &self.err {
+            error!(
+                "sst iterator next_version failed";
+                "file_id" => self.t.id(),
+                "file_path" => ?self.t.file().path(),
+                "key" => LogValue::key(self.key_buf.chunk()),
+                "old_b_pos" => self.old_b_pos,
+                "err" => ?err,
+            );
+            self.iter_state = IterState::OldVersioDone;
+            return false;
+        }
         true
     }
 
@@ -649,6 +671,10 @@ impl table::Iterator for TableIterator {
 
     fn valid(&self) -> bool {
         self.err.is_none()
+    }
+
+    fn error(&self) -> Option<&table::Error> {
+        self.err.as_ref()
     }
 
     #[cfg(debug_assertions)]
