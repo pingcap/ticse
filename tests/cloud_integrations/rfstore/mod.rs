@@ -2,6 +2,7 @@
 
 mod test_busy_apply_peers;
 mod test_conf_change;
+mod test_in_memory_pessimistic_lock;
 mod test_joint_consensus;
 mod test_lease_read;
 mod test_merge;

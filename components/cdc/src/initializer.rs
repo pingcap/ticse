@@ -248,7 +248,8 @@ impl Initializer {
             // should be the whole region span instead of subscribed span,
             // because those locks will be shared between multiple Downstreams.
             let mut reader = CloudReader::new(snap.get_kvengine_snap().unwrap().clone(), false);
-            let (key_locks, has_remain) = reader.scan_locks(None, None, |_| true, 0)?;
+            let (key_locks, has_remain) =
+                reader.scan_locks_from_storage(None, None, |_| true, 0)?;
             assert!(!has_remain);
             let mut locks = BTreeMap::<Key, MiniLock>::new();
             for (key, lock) in key_locks {
