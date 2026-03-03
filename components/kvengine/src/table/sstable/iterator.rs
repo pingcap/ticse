@@ -688,7 +688,10 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::table::{ChecksumType, sstable::builder::BlockBuilder};
+    use crate::table::{
+        ChecksumType,
+        sstable::{builder::BlockBuilder, sstable::EMPTY_BLOCK_V1_BYTES},
+    };
 
     // Helper function to create block data for testing using BlockBuilder
     // The generated block data does not include the checksum field.
@@ -708,6 +711,10 @@ mod tests {
         builder.finish_block(sst_fid, checksum_type);
         let block_data = builder.get_buf()[4..].to_vec(); // Skip the first 4 bytes of the buffer, which is the checksum
         Bytes::from(block_data)
+    }
+
+    fn create_empty_block_data() -> Bytes {
+        Bytes::from_static(&EMPTY_BLOCK_V1_BYTES)
     }
 
     #[test]
@@ -809,5 +816,16 @@ mod tests {
 
         iterator.seek_to_last();
         assert_eq!(iterator.idx, 2); // Should point to the last entry
+    }
+
+    #[test]
+    fn test_block_iterator_set_empty_block() {
+        let mut iterator = BlockIterator::default();
+        let block_data = create_empty_block_data();
+        iterator.set_block(block_data);
+
+        assert_eq!(iterator.num_entries, 0);
+        iterator.seek_to_first();
+        assert!(matches!(iterator.err, Some(table::Error::Eof)));
     }
 }

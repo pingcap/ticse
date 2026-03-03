@@ -34,6 +34,22 @@ use crate::{
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
 const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const SMALL_VALUE_SIZE: u64 = 96;
+// A "real empty block" that can be parsed by `BlockIterator` with `num_entries
+// = 0`.
+//
+// Layout (little-endian):
+// - u32: BLOCK_FORMAT_V1
+// - u32: num_entries = 0
+// - u16: common_prefix_len = 0
+pub(crate) const EMPTY_BLOCK_V1_BYTES: [u8; 10] = {
+    let mut buf = [0u8; 10];
+    let fmt = BLOCK_FORMAT_V1.to_le_bytes();
+    buf[0] = fmt[0];
+    buf[1] = fmt[1];
+    buf[2] = fmt[2];
+    buf[3] = fmt[3];
+    buf
+};
 
 /// The SSTable format:
 /// +-------------------+
@@ -630,9 +646,26 @@ impl SsTableCore {
         let content = &buf[4..];
         match compression_type {
             LZ4_COMPRESSION => {
-                let block = lz4::block::decompress(content, None)
-                    .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
-                Ok(Bytes::from(block))
+                match lz4::block::decompress(content, None)
+                    .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")
+                {
+                    Ok(block) => Ok(Bytes::from(block)),
+                    Err(err) if (content.len() == 4 && self.id() == 464648043573543025) => {
+                        // LZ4 block has only a 4-byte decompressed-size header and no payload.
+                        // Treat it as an empty block with 0 entries.
+                        warn!(
+                            "ignore empty block decompress error: file={}, path={:?}, addr={:?}, length={}, content={:?}, err={:?}",
+                            self.id(),
+                            self.file().path(),
+                            addr,
+                            length,
+                            content,
+                            err,
+                        );
+                        Ok(Bytes::from_static(&EMPTY_BLOCK_V1_BYTES))
+                    }
+                    Err(err) => Err(err),
+                }
             }
             ZSTD_COMPRESSION => {
                 let capacity = unsafe {
