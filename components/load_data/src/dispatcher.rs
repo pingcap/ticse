@@ -371,6 +371,7 @@ impl Dispatcher {
                 snapshot.get_properties(),
                 self.ctx.encryption_key_manager.clone(),
                 &self.ctx.master_key,
+                Some(keyspace_id),
             );
         }
         Ok(())

@@ -1341,6 +1341,7 @@ impl BackupCluster {
                 &self.get_sorted_shard(0).meta.get_properties_pb(),
                 kv_engine.get_encryption_key_manager(),
                 &kv_engine.get_master_key(),
+                Some(self.get_sorted_shard(0).meta.range.keyspace_id),
             );
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
@@ -2709,10 +2710,13 @@ impl BackupCluster {
 
                 let meta = self.raw_metas.get(&shard_id).unwrap();
                 let snap = meta.get_snapshot();
+                let keyspace_id =
+                    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
                 let encryption_key = encryption_key_from_shard_properties(
                     snap.get_properties(),
                     encryption_manager.clone(),
                     &master_key,
+                    Some(keyspace_id),
                 );
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =

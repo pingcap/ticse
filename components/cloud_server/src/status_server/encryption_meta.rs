@@ -92,6 +92,7 @@ impl DeriveError {
 pub fn parse_and_validate_meta(
     existing_meta_bytes: Option<bytes::Bytes>,
     keyspace_id: u32,
+    allow_keyspace_id_mismatch: bool,
 ) -> Result<Option<kvenginepb::EncryptionMeta>, DeriveError> {
     let Some(bytes) = existing_meta_bytes else {
         return Ok(None);
@@ -101,7 +102,7 @@ pub fn parse_and_validate_meta(
     meta.merge_from_bytes(&bytes)
         .map_err(|e| DeriveError::Internal(format!("failed to parse encryption meta: {}", e)))?;
 
-    if meta.keyspace_id != keyspace_id {
+    if meta.keyspace_id != keyspace_id && !allow_keyspace_id_mismatch {
         return Err(DeriveError::BadRequest(format!(
             "keyspace_id mismatch: request={}, meta={}",
             keyspace_id, meta.keyspace_id
@@ -113,12 +114,17 @@ pub fn parse_and_validate_meta(
 
 pub async fn derive_rotate_data_key(
     existing_meta: Option<kvenginepb::EncryptionMeta>,
+    keyspace_id: u32,
     max_data_key_age: Option<u64>,
     encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
     pd_client: &Arc<dyn PdClient>,
 ) -> Result<DeriveResult, DeriveError> {
     let mut meta = existing_meta
         .ok_or_else(|| DeriveError::NotFound("encryption meta not found in shard".into()))?;
+    // For restore compatibility, allow the first existing meta to carry a
+    // mismatched keyspace_id, but ensure any newly generated meta matches the
+    // target keyspace.
+    meta.keyspace_id = keyspace_id;
 
     // Check max_data_key_age: skip rotation if current key is not old enough
     if let Some(max_age) = max_data_key_age {

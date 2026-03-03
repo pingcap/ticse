@@ -22,7 +22,7 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{defer, info, time::Instant};
+use tikv_util::{defer, info, time::Instant, warn};
 use zeroize::Zeroize;
 
 use crate::metrics::*;
@@ -67,6 +67,16 @@ pub enum EncryptionKeyError {
 
     #[error("Encryption info unknown for keyspace {0}")]
     EncryptionInfoUnknownForKeyspace(u32),
+
+    #[error(
+        "Encryption meta keyspace_id mismatch: expected {expected}, got {got} (incoming_file_id={incoming_file_id}, cached_file_id={cached_file_id})"
+    )]
+    EncryptionMetaKeyspaceIdMismatch {
+        expected: u32,
+        got: u32,
+        incoming_file_id: u64,
+        cached_file_id: u64,
+    },
 
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
@@ -571,11 +581,17 @@ struct EncryptionKeyRef {
 /// This is typically used on the write path to ensure the correct data key is
 /// used for encryption. Internally registers the `EncryptionMeta` if needed and
 /// returns the active data key associated with it.
+///
+/// If `keyspace_id` is provided, it is treated as the source of truth when
+/// registering the meta. This is needed for restore scenarios where the
+/// serialized meta is reused across clusters and may still carry the source
+/// cluster's `keyspace_id`.
 pub fn current_data_key_from_encryption_meta_bytes(
     m: Arc<EncryptionKeyManager>,
     encryption_meta_bytes: &[u8],
+    keyspace_id: Option<u32>,
 ) -> Result<EncryptionKey> {
-    let key = m.register_encryption_meta_if_needed(encryption_meta_bytes);
+    let key = m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id);
     key.map(|k| k.with_key_manager(m))
 }
 
@@ -624,18 +640,60 @@ impl EncryptionKeyManager {
     fn register_encryption_meta_if_needed(
         &self,
         encryption_meta_bytes: &[u8],
+        keyspace_id: Option<u32>,
     ) -> Result<EncryptionKey> {
         let mut incoming = kvenginepb::EncryptionMeta::default();
         incoming.merge_from_bytes(encryption_meta_bytes).unwrap();
 
-        self.unencrypted_keyspaces
-            .remove(&incoming.get_keyspace_id());
+        let keyspace_id = keyspace_id.unwrap_or_else(|| incoming.get_keyspace_id());
+        self.register_encryption_meta_with_keyspace(incoming, keyspace_id)
+    }
+
+    fn register_encryption_meta_with_keyspace(
+        &self,
+        incoming: kvenginepb::EncryptionMeta,
+        expected_keyspace_id: u32,
+    ) -> Result<EncryptionKey> {
+        let incoming_keyspace_id = incoming.get_keyspace_id();
+        if incoming_keyspace_id != expected_keyspace_id {
+            let incoming_file_id = incoming.get_current().get_file_id();
+            if let Some(existing_entry) =
+                self.keyspace_to_encryption_entry.get(&expected_keyspace_id)
+            {
+                let (cached_file_id, cached_data_key_id) = {
+                    let meta = existing_entry.meta.read().unwrap();
+                    (
+                        meta.get_current().get_file_id(),
+                        meta.get_current().get_data_key_id(),
+                    )
+                };
+                if incoming_file_id > cached_file_id {
+                    return Err(EncryptionKeyError::EncryptionMetaKeyspaceIdMismatch {
+                        expected: expected_keyspace_id,
+                        got: incoming_keyspace_id,
+                        incoming_file_id,
+                        cached_file_id,
+                    });
+                }
+                // Old mismatched meta (e.g. other regions after a cluster restore),
+                // ignore it and reuse the cached keyspace meta.
+                return existing_entry.get_data_key(cached_data_key_id);
+            } else {
+                warn!(
+                    "[CMEK] allow encryption meta keyspace_id mismatch, treat keyspace_id {} -> {}",
+                    incoming_keyspace_id, expected_keyspace_id
+                );
+            }
+        }
+
+        self.unencrypted_keyspaces.remove(&expected_keyspace_id);
 
         let entry = self
             .keyspace_to_encryption_entry
-            .entry(incoming.keyspace_id)
+            .entry(expected_keyspace_id)
             .or_insert_with(|| {
                 Arc::new(KeyspaceEncryptionEntry::new(
+                    expected_keyspace_id,
                     &incoming,
                     self.runtime.clone(),
                 ))
@@ -734,7 +792,13 @@ impl EncryptionKeyManager {
         let entry = self
             .keyspace_to_encryption_entry
             .entry(m.keyspace_id)
-            .or_insert_with(|| Arc::new(KeyspaceEncryptionEntry::new(m, self.runtime.clone())))
+            .or_insert_with(|| {
+                Arc::new(KeyspaceEncryptionEntry::new(
+                    m.keyspace_id,
+                    m,
+                    self.runtime.clone(),
+                ))
+            })
             .clone();
         entry.decrypt_master_key(m)
     }
@@ -775,6 +839,11 @@ impl EncryptionKeyManager {
 /// It handles the caching and lookup of encryption metadata, data keys,
 /// and master keys.
 struct KeyspaceEncryptionEntry {
+    // The keyspace this entry is registered for. It can differ from the
+    // keyspace_id inside the cached `EncryptionMeta` in restore scenarios where
+    // the serialized meta is reused across clusters.
+    keyspace_id: u32,
+
     // Tokio runtime for handling KMS operations (master key decryption).
     runtime: Arc<tokio::runtime::Runtime>,
 
@@ -789,8 +858,13 @@ struct KeyspaceEncryptionEntry {
 }
 
 impl KeyspaceEncryptionEntry {
-    pub fn new(encryption_meta: &EncryptionMeta, rt: Arc<tokio::runtime::Runtime>) -> Self {
+    pub fn new(
+        keyspace_id: u32,
+        encryption_meta: &EncryptionMeta,
+        rt: Arc<tokio::runtime::Runtime>,
+    ) -> Self {
         Self {
+            keyspace_id,
             meta: RwLock::new(Arc::new(encryption_meta.clone())),
             data_key_cache: DashMap::new(),
             master_key_cache: DashMap::new(),
@@ -820,13 +894,13 @@ impl KeyspaceEncryptionEntry {
         let data_key = m
             .data_keys
             .get(&data_key_id)
-            .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, m.keyspace_id))?;
+            .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, self.keyspace_id))?;
 
         let master_key = self.decrypt_master_key(&m)?;
         master_key
             .decrypt_encryption_key(&data_key.ciphertext)
             .map(|key| {
-                let key = key.with_keyspace_id(m.keyspace_id);
+                let key = key.with_keyspace_id(self.keyspace_id);
                 self.data_key_cache.insert(data_key_id, key.clone());
                 key
             })
@@ -985,9 +1059,12 @@ mod tests {
         }
 
         let mgr = Arc::new(EncryptionKeyManager::new());
-        let k =
-            current_data_key_from_encryption_meta_bytes(mgr.clone(), &m.write_to_bytes().unwrap())
-                .expect("failed to get current key");
+        let k = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &m.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("failed to get current key");
         assert_eq!(k.core.plain_text, data_key2.core.plain_text);
 
         // Test fetching data key by keyspace.
@@ -1044,6 +1121,92 @@ mod tests {
             mgr.current_key_by_shard(5),
             Err(EncryptionKeyError::NoDataKeyForShard(_))
         ));
+    }
+
+    #[test]
+    fn test_encryption_meta_keyspace_id_mismatch_allowed_once() {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let rt = new_test_runtime();
+        let (master_key, master_key_ciphertext) =
+            rt.block_on(config.generate_new_master_key()).unwrap();
+
+        let source_keyspace_id = 7;
+        let target_keyspace_id = 9;
+
+        let data_key = master_key.generate_encryption_key();
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(source_keyspace_id);
+        meta.mut_current().set_file_id(42);
+        meta.mut_current().set_data_key_id(data_key.get_key_id());
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor.clone();
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        meta.set_master_key(mk);
+
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(data_key.get_key_id(), dk);
+
+        let mgr = Arc::new(EncryptionKeyManager::new());
+
+        // Restore scenario: meta carries source keyspace_id, but shard belongs to
+        // target keyspace.
+        let key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &meta.write_to_bytes().unwrap(),
+            Some(target_keyspace_id),
+        )
+        .unwrap();
+        assert_eq!(key.keyspace_id, Some(target_keyspace_id));
+
+        // Calling with the same mismatched meta again should be OK.
+        let key_again = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &meta.write_to_bytes().unwrap(),
+            Some(target_keyspace_id),
+        )
+        .unwrap();
+        assert_eq!(key_again.core.plain_text, key.core.plain_text);
+
+        // Ensure the key is registered under the shard keyspace.
+        let kk = mgr
+            .current_key_by_keyspace(target_keyspace_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kk.core.plain_text, key.core.plain_text);
+
+        assert!(matches!(
+            mgr.current_key_by_keyspace(source_keyspace_id),
+            Err(EncryptionKeyError::EncryptionInfoUnknownForKeyspace(_))
+        ));
+
+        // A newer mismatched meta for this keyspace should be rejected.
+        let mut newer_mismatched = meta.clone();
+        newer_mismatched.mut_current().set_file_id(43);
+        let err = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &newer_mismatched.write_to_bytes().unwrap(),
+            Some(target_keyspace_id),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EncryptionKeyError::EncryptionMetaKeyspaceIdMismatch { .. }
+        ));
+
+        // But the same newer meta with the correct keyspace_id should succeed.
+        let mut newer_matched = newer_mismatched;
+        newer_matched.set_keyspace_id(target_keyspace_id);
+        let key2 = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &newer_matched.write_to_bytes().unwrap(),
+            Some(target_keyspace_id),
+        )
+        .unwrap();
+        assert_eq!(key2.keyspace_id, Some(target_keyspace_id));
     }
 
     #[test]

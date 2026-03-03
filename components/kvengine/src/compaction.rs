@@ -243,6 +243,7 @@ impl CompactionClient {
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
+                    Some(req.keyspace_id()),
                 )
                 .unwrap(),
             )
@@ -2448,6 +2449,7 @@ pub async fn handle_remote_compaction(
             current_data_key_from_encryption_meta_bytes(
                 encryption_key_manager,
                 &comp_req.exported_encryption_meta,
+                Some(comp_req.keyspace_id()),
             )
             .unwrap(),
         )

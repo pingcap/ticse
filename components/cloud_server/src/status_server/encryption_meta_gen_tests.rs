@@ -65,6 +65,7 @@ fn test_rotate_data_key_meta_missing_does_not_allocate_tso() {
 
     let err = match block_on(encryption_meta::derive_rotate_data_key(
         None,
+        1,
         None,
         &encryption_key_manager,
         &pd_client_dyn,
@@ -84,14 +85,18 @@ fn test_rotate_data_key_keyspace_mismatch_does_not_allocate_tso() {
     let mut meta = kvenginepb::EncryptionMeta::default();
     meta.keyspace_id = 1;
 
-    // keyspace_id validation now happens in parse_and_validate_meta
-    let err = match parse_and_validate_meta(Some(meta_bytes(&meta)), 2) {
-        Ok(_) => panic!("expected bad_request error"),
-        Err(err) => err,
-    };
+    // keyspace_id validation now happens in parse_and_validate_meta.
+    // - Strict mode: mismatch is rejected.
+    // - Restore-compatible mode: mismatch is allowed.
+    let err = parse_and_validate_meta(Some(meta_bytes(&meta)), 2, false).unwrap_err();
 
     assert_eq!(err.status_code(), hyper::StatusCode::BAD_REQUEST);
     assert_eq!(pd_client.calls(), 0);
+
+    let parsed = parse_and_validate_meta(Some(meta_bytes(&meta)), 2, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.keyspace_id, 1);
 }
 
 #[test]
@@ -109,6 +114,7 @@ fn test_rotate_data_key_skip_does_not_allocate_tso() {
 
     let res = match block_on(encryption_meta::derive_rotate_data_key(
         Some(meta),
+        1,
         Some(u64::MAX),
         &encryption_key_manager,
         &pd_client_dyn,
@@ -152,6 +158,7 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
 
     let res = match block_on(encryption_meta::derive_rotate_data_key(
         Some(base_meta),
+        keyspace_id,
         Some(0),
         &encryption_key_manager,
         &pd_client_dyn,
@@ -178,6 +185,50 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
             let history_epoch = meta.get_history().first().unwrap();
             assert_eq!(history_epoch.get_file_id(), old_file_id);
             assert_eq!(history_epoch.get_data_key_id(), old_epoch.get_data_key_id());
+        }
+        DeriveResult::Skipped { .. } => panic!("expected rotation to happen"),
+    }
+
+    assert_eq!(pd_client.calls(), 1);
+}
+
+#[test]
+fn test_rotate_data_key_rewrites_keyspace_id_on_mismatch() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(1000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let source_keyspace_id = 3;
+    let target_keyspace_id = 17;
+
+    let base_file_id = 100;
+    let base_meta = block_on(rfstore::store::worker::build_encryption_meta(
+        source_keyspace_id,
+        base_file_id,
+        &sample_encryption_cfg("random"),
+        encryption_key_manager.get_runtime().as_ref(),
+    ))
+    .unwrap();
+
+    let res = block_on(encryption_meta::derive_rotate_data_key(
+        Some(base_meta),
+        target_keyspace_id,
+        Some(0),
+        &encryption_key_manager,
+        &pd_client_dyn,
+    ))
+    .unwrap();
+
+    match res {
+        DeriveResult::NewMeta {
+            meta,
+            file_id,
+            new_data_key_generated,
+            ..
+        } => {
+            assert_eq!(new_data_key_generated, Some(true));
+            assert_eq!(file_id, 1000);
+            assert_eq!(meta.keyspace_id, target_keyspace_id);
         }
         DeriveResult::Skipped { .. } => panic!("expected rotation to happen"),
     }

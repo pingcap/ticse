@@ -59,6 +59,7 @@ pub(crate) async fn load_encryption_key_for_keyspace(
         snapshot.get_properties(),
         encryption_key_manager.clone(),
         legacy_master_key,
+        Some(keyspace_id),
     );
     match encryption_key.as_ref() {
         None => {
