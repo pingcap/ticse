@@ -797,10 +797,18 @@ impl ReplicationWorker {
                     let shard = match self.merged_engine.get_kv().get_shard(region_id) {
                         Some(shard) => shard,
                         None => {
-                            return Err(Error::OtherError(box_err!(
-                                "load_region_shard succeeded but shard is missing: {}",
-                                region_id
-                            )));
+                            if stale_attempt {
+                                // A stale load-stage failure must not fail the latest
+                                // pending requests.
+                                ShardLoadResult::Canceled.report_metric();
+                            } else {
+                                let failure = RegionShardLoadFailure::Error(format!(
+                                    "load_region_shard succeeded but shard is missing: {}",
+                                    region_id
+                                ));
+                                self.handle_region_shard_load_failure(region_id, failure);
+                            }
+                            return Ok(());
                         }
                     };
                     let pending = self.take_pending_registers(region_id);

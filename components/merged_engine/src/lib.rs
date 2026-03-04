@@ -1503,6 +1503,10 @@ impl MergedEngine {
     /// Registers a `RegionChangeObserver` to receive merged-region
     /// create/update/destroy notifications.
     ///
+    /// `RegionChangeEvent::Destroy` is emitted for merge-source logical
+    /// destroy when commit-merge is accepted. It is not emitted for every
+    /// physical region cleanup path.
+    ///
     /// This is primarily used by replication_worker to keep pinned shards
     /// up-to-date without periodically scanning all persisted shard metas.
     pub fn register_region_change_observer(
