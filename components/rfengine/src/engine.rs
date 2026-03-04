@@ -493,10 +493,13 @@ impl RfEngineCore {
                 let last_index = self.get_last_index(*peer_id);
                 let num_logs = match (truncated_index, last_index) {
                     (Some(TRUNCATE_ALL_INDEX), Some(_)) => 0,
-                    // truncated_index is initialized with 0, but the minimum raft
-                    // truncated index should be `RAFT_INIT_LOG_INDEX`.
-                    // `RAFT_INIT_LOG_INDEX`,
-                    (Some(t), Some(l)) => l - t.max(RAFT_INIT_LOG_INDEX),
+                    // `truncated_index` can be 0 (default/uninitialized), but
+                    // the effective minimum truncated index is
+                    // `RAFT_INIT_LOG_INDEX`. During startup/recovery a peer may
+                    // temporarily have `last_index < RAFT_INIT_LOG_INDEX`; use
+                    // `saturating_sub` to avoid underflow and treat it as 0
+                    // logs.
+                    (Some(t), Some(l)) => l.saturating_sub(t.max(RAFT_INIT_LOG_INDEX)),
                     // last_index is 0 means there is no raft logs,
                     _ => 0,
                 };
