@@ -4,7 +4,10 @@
 import argparse
 import json
 
-from common import run_model, parse_json_loose
+from common import (
+    run_model, parse_json_loose,
+    load_history, build_latest_history_map, parse_status_list, should_skip_by_history,
+)
 
 FILTER_PROMPT = """You are a senior engineer maintaining a storage engine.
 
@@ -38,12 +41,16 @@ Return STRICT JSON:
 }}
 
 Rules for context_signals and guard_signals:
-- context_signals: literal tokens (function names, method calls, types) that indicate
+- context_signals: BARE identifier names (no dots, parens, or punctuation) that indicate
   the RISKY operation exists. Code without these tokens cannot have this bug.
-- guard_signals: literal tokens that the fix ADDED or ENFORCED. Code that already
+  GOOD: ["read_at", "write_at", "remove_file"]
+  BAD: [".read_at(", "fs::remove_file", "std::os::unix::fs"]
+- guard_signals: BARE identifier names that the fix ADDED or ENFORCED. Code that already
   contains these tokens is likely already protected.
-- Both must be greppable strings that appear literally in Rust source code.
-- Maximum 5 tokens each.
+  GOOD: ["read_exact_at", "ErrorKind"]
+  BAD: ["ErrorKind::NotFound", ".read_exact_at("]
+- Use only 1-3 of the MOST SELECTIVE tokens for each. Prefer rare function/type names
+  over common words like "if", "delete", "check".
 - applicable_modules: directory paths relative to repo root (e.g. "components/kvengine/src").
   Derive from the files changed in the commit diff.
 """
@@ -60,6 +67,12 @@ def main():
                         help="Skip first N commits (0-based, default: 0)")
     parser.add_argument("--limit", type=int, default=0,
                         help="Max commits to process (0 = all remaining, default: 0)")
+    parser.add_argument("--history", default="history.jsonl",
+                        help="History JSONL for skipping processed commits (default: history.jsonl)")
+    parser.add_argument("--skip-statuses", default="no_bug,false_positive,bug_found",
+                        help="Comma-separated history statuses to skip")
+    parser.add_argument("--force-rerun", action="store_true",
+                        help="Ignore history and process commits anyway")
     args = parser.parse_args()
 
     # Load all lines, then slice by offset/limit.
@@ -77,14 +90,28 @@ def main():
 
     print(f"[INFO] Processing commits {start}..{end - 1} of {total} (batch size: {len(batch)})")
 
+    skip_statuses = parse_status_list(args.skip_statuses)
+    latest_history = {}
+    if not args.force_rerun:
+        latest_history = build_latest_history_map(load_history(args.history))
+
     processed = 0
     filtered = 0
+    skipped_history = 0
     with open(args.out, "a", encoding="utf-8") as fout:
         for i, line in enumerate(batch):
             commit = json.loads(line)
             subject = commit.get("subject", "")[:70]
             global_idx = start + i
             print(f"  [{global_idx}/{total}] {subject}...", end="", flush=True)
+
+            commit_id = commit.get("commit_id", "")
+            if not args.force_rerun and commit_id:
+                should_skip, rec = should_skip_by_history(commit_id, latest_history, skip_statuses)
+                if should_skip:
+                    skipped_history += 1
+                    print(f" skip by history(status={rec.get('status', '?')})")
+                    continue
 
             # Step 1: Filter
             filter_prompt = FILTER_PROMPT.format(commit_json=json.dumps(commit))
@@ -129,7 +156,10 @@ def main():
             processed += 1
             print(" OK")
 
-    print(f"[DONE] Stage 2 => {processed} rules extracted, {filtered} filtered out => {args.out}")
+    print(
+        f"[DONE] Stage 2 => {processed} rules extracted, {filtered} filtered out, "
+        f"{skipped_history} skipped by history => {args.out}"
+    )
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import subprocess
 from common import (
     run_model, parse_json_loose, load_rules, list_rules, resolve_rule,
     print_rule_summary, rule_short_id,
+    load_history, build_latest_history_map, parse_status_list, should_skip_by_history,
 )
 
 SOURCE_EXTS = {".rs"}
@@ -40,6 +41,13 @@ NON_PROD_PATH_PATTERNS = [
     "/cmd/", "examples/",
 ]
 
+# Overly broad signals frequently cause false positives in inverted recall.
+GENERIC_SIGNAL_TOKENS = {
+    "metadata", "rename", "remove", "remove_file", "error", "errors",
+    "result", "ok", "err", "none", "some", "path", "file",
+    "read", "write", "open", "close", "create", "delete", "update",
+}
+
 
 def should_include(file_path):
     """Filter: only keep source files, skip vendor/docs/build artifacts."""
@@ -67,7 +75,17 @@ def run_rg(keyword, repo, paths=None):
     if proc.returncode not in [0, 1]:
         return []
     results = proc.stdout.strip().split("\n")
-    return [r for r in results if r and should_include(r.split(":")[0])]
+    filtered = []
+    for r in results:
+        if not r:
+            continue
+        file_path = r.split(":")[0]
+        if not should_include(file_path):
+            continue
+        if is_non_prod_path(file_path):
+            continue
+        filtered.append(r)
+    return filtered
 
 
 def extract_snippet(file_path, line_number, context=20):
@@ -136,42 +154,92 @@ def files_containing(keyword, repo, paths=None):
             if f.strip() and should_include(f.strip())}
 
 
-def inverted_recall(rule, repo, paths=None):
+def is_selective_signal(signal):
+    """Heuristic filter for low-information signals."""
+    s = signal.strip()
+    if len(s) < 3:
+        return False
+    return s.lower() not in GENERIC_SIGNAL_TOKENS
+
+
+def select_signal_hits(signals, repo, paths, max_signal_files, max_signals, label):
+    """Select high-signal tokens by file selectivity."""
+    ranked = []
+    dropped = []
+    for sig in signals:
+        if not is_selective_signal(sig):
+            dropped.append(f"{sig}(generic)")
+            continue
+        files = files_containing(sig, repo, paths)
+        hit_count = len(files)
+        if hit_count == 0:
+            dropped.append(f"{sig}(0)")
+            continue
+        if hit_count > max_signal_files:
+            dropped.append(f"{sig}({hit_count}>max)")
+            continue
+        ranked.append((sig, files))
+
+    ranked.sort(key=lambda x: (len(x[1]), x[0]))
+    selected = ranked[:max_signals]
+
+    print(
+        f"  {label} selectivity: "
+        f"selected={[sig for sig, _ in selected]} "
+        f"dropped={dropped[:6]}{'...' if len(dropped) > 6 else ''}"
+    )
+    return selected
+
+
+def inverted_recall(
+    rule, repo, paths=None, max_signal_files=200, max_context_signals=3,
+    max_guard_signals=3, min_context_hits=1,
+):
     """Find files that have context_signals but lack guard_signals.
 
-    Returns list of candidate file paths.
+    Strategy: files matching ANY context signal, minus files matching ANY guard signal.
+    Files are ranked by how many context signals they match (more = higher priority).
+    Returns (candidate_file_paths, selected_context_signals), or (None, []) to signal fallback.
     """
     context_signals = rule.get("context_signals", [])
     guard_signals = rule.get("guard_signals", [])
 
     if not context_signals:
-        return None  # Caller should fall back to keyword recall.
+        return None, []  # Caller should fall back to keyword recall.
 
-    # Find files containing ALL context signals.
-    file_sets = []
-    for sig in context_signals:
-        file_sets.append(files_containing(sig, repo, paths))
+    selected_context = select_signal_hits(
+        context_signals, repo, paths, max_signal_files, max_context_signals, "Context signals",
+    )
+    selected_guard = select_signal_hits(
+        guard_signals, repo, paths, max_signal_files, max_guard_signals, "Guard signals",
+    )
 
-    if not file_sets:
-        return []
+    # Count how many context signals each file matches.
+    file_hits = {}
+    for _, files in selected_context:
+        for f in files:
+            file_hits[f] = file_hits.get(f, 0) + 1
 
-    # Intersection: files must have all context signals.
-    candidates = file_sets[0]
-    for fs in file_sets[1:]:
-        candidates = candidates & fs
+    if not file_hits:
+        return [], [sig for sig, _ in selected_context]
 
-    if not candidates:
-        return []
+    if min_context_hits > 1:
+        file_hits = {f: n for f, n in file_hits.items() if n >= min_context_hits}
+        if not file_hits:
+            return [], [sig for sig, _ in selected_context]
 
-    # Remove files that already have guard signals.
-    for guard in guard_signals:
-        guarded = files_containing(guard, repo, paths)
-        candidates = candidates - guarded
+    # Remove files that already have ANY guard signal.
+    for _, files in selected_guard:
+        for f in files:
+            file_hits.pop(f, None)
 
     # Remove non-production files.
-    candidates = {f for f in candidates if not is_non_prod_path(f)}
+    file_hits = {f: n for f, n in file_hits.items() if not is_non_prod_path(f)}
 
-    return sorted(candidates)
+    # Sort by hit count descending, then by path.
+    return sorted(file_hits.keys(), key=lambda f: (-file_hits[f], f)), [
+        sig for sig, _ in selected_context
+    ]
 
 
 def deduplicate_candidates(candidates):
@@ -318,7 +386,10 @@ def resolve_search_paths(rule, repo, cli_paths):
     return None  # Whole repo.
 
 
-def process_one_rule(rule, idx, repo, model, max_per_keyword, out_dir, paths=None):
+def process_one_rule(
+    rule, idx, repo, model, max_per_keyword, out_dir, paths=None,
+    max_signal_files=200, max_context_signals=3, max_guard_signals=3, min_context_hits=1,
+):
     """Process a single rule: inverted recall with keyword fallback."""
     sid = rule_short_id(rule)
     rule_id = rule.get("commit_id", f"rule_{idx}")
@@ -340,12 +411,20 @@ def process_one_rule(rule, idx, repo, model, max_per_keyword, out_dir, paths=Non
         print(f"  Context signals: {context_signals}")
         print(f"  Guard signals: {guard_signals}")
 
-        inv_files = inverted_recall(rule, repo, search_paths)
+        inv_files, selected_context_signals = inverted_recall(
+            rule,
+            repo,
+            search_paths,
+            max_signal_files=max_signal_files,
+            max_context_signals=max_context_signals,
+            max_guard_signals=max_guard_signals,
+            min_context_hits=min_context_hits,
+        )
         if inv_files is not None and len(inv_files) > 0:
             print(f"  Inverted recall: {len(inv_files)} files (have context, lack guard)")
             for fp in inv_files:
                 raw_candidates.extend(
-                    file_to_candidates(fp, rule_id, context_signals)
+                    file_to_candidates(fp, rule_id, selected_context_signals or context_signals)
                 )
         else:
             print(f"  Inverted recall: 0 files, falling back to keyword recall")
@@ -388,6 +467,20 @@ def main():
                         help="Output directory for candidate files (default: .)")
     parser.add_argument("--model", choices=["claude", "codex"], required=True)
     parser.add_argument("--max-per-keyword", type=int, default=30)
+    parser.add_argument("--max-signal-files", type=int, default=200,
+                        help="Drop context/guard signals matching more than N files")
+    parser.add_argument("--max-context-signals", type=int, default=3,
+                        help="Use at most N most-selective context signals")
+    parser.add_argument("--max-guard-signals", type=int, default=3,
+                        help="Use at most N most-selective guard signals")
+    parser.add_argument("--min-context-hits", type=int, default=1,
+                        help="Require file to match at least N selected context signals")
+    parser.add_argument("--history", default="history.jsonl",
+                        help="History JSONL for skipping processed commits (default: history.jsonl)")
+    parser.add_argument("--skip-statuses", default="no_bug,false_positive,bug_found",
+                        help="Comma-separated history statuses to skip")
+    parser.add_argument("--force-rerun", action="store_true",
+                        help="Ignore history and process rules anyway")
     parser.add_argument("--paths", default=None,
                         help="Limit search to paths (comma-separated, e.g. 'components/kvengine')")
     args = parser.parse_args()
@@ -406,11 +499,27 @@ def main():
     if paths:
         print(f"[INFO] Search limited to: {paths}")
 
+    skip_statuses = parse_status_list(args.skip_statuses)
+    latest_history = {}
+    if not args.force_rerun:
+        latest_history = build_latest_history_map(load_history(args.history))
+
     # Single rule mode.
     if args.rule:
         idx, rule = resolve_rule(rules, args.rule)
+        commit_id = rule.get("commit_id", "")
+        if not args.force_rerun and commit_id:
+            should_skip, rec = should_skip_by_history(commit_id, latest_history, skip_statuses)
+            if should_skip:
+                print(
+                    f"[SKIP] rule #{idx} ({rule_short_id(rule)}) skipped by history: "
+                    f"status={rec.get('status', '?')}"
+                )
+                return
         written = process_one_rule(
             rule, idx, repo, args.model, args.max_per_keyword, args.out_dir, paths,
+            args.max_signal_files, args.max_context_signals, args.max_guard_signals,
+            args.min_context_hits,
         )
         print(f"[DONE] Stage 3 => {written} candidates")
         return
@@ -429,13 +538,29 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
 
     total_written = 0
+    skipped_history = 0
     for idx, rule in batch:
+        commit_id = rule.get("commit_id", "")
+        if not args.force_rerun and commit_id:
+            should_skip, rec = should_skip_by_history(commit_id, latest_history, skip_statuses)
+            if should_skip:
+                skipped_history += 1
+                print(
+                    f"  [SKIP] rule #{idx} ({rule_short_id(rule)}) by history: "
+                    f"status={rec.get('status', '?')}"
+                )
+                continue
         written = process_one_rule(
             rule, idx, repo, args.model, args.max_per_keyword, args.out_dir, paths,
+            args.max_signal_files, args.max_context_signals, args.max_guard_signals,
+            args.min_context_hits,
         )
         total_written += written
 
-    print(f"[DONE] Stage 3 => {len(batch)} rules, {total_written} total candidates")
+    print(
+        f"[DONE] Stage 3 => {len(batch) - skipped_history} rules processed, "
+        f"{skipped_history} skipped by history, {total_written} total candidates"
+    )
 
 
 if __name__ == "__main__":

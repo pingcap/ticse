@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import time
+from datetime import datetime, timezone
 
 
 class PromptTooLongError(Exception):
@@ -149,6 +150,60 @@ def rule_short_id(rule: dict) -> str:
     """Get short identifier for output file naming."""
     cid = rule.get("commit_id", "")
     return cid[:8] if cid else "unknown"
+
+
+def load_history(history_path: str) -> list:
+    """Load history records from JSONL file."""
+    records = []
+    try:
+        with open(history_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    # Keep history robust even if one line is malformed.
+                    continue
+    except FileNotFoundError:
+        return []
+    return records
+
+
+def build_latest_history_map(records: list) -> dict:
+    """Build latest record map by commit_id from history records."""
+    latest = {}
+    for r in records:
+        cid = r.get("commit_id")
+        if cid:
+            latest[cid] = r
+    return latest
+
+
+def parse_status_list(raw: str) -> set:
+    return {s.strip() for s in raw.split(",") if s.strip()}
+
+
+def should_skip_by_history(
+    commit_id: str,
+    latest_by_commit: dict,
+    skip_statuses: set,
+) -> tuple:
+    """Return (should_skip, latest_record_or_none)."""
+    rec = latest_by_commit.get(commit_id)
+    if not rec:
+        return False, None
+    status = rec.get("status", "")
+    return status in skip_statuses, rec
+
+
+def append_history(history_path: str, record: dict):
+    """Append one JSON record into history JSONL."""
+    record = dict(record)
+    record.setdefault("updated_at", datetime.now(timezone.utc).isoformat())
+    with open(history_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def add_rule_args(parser):
