@@ -102,4 +102,5 @@ encryption_export = { workspace = true }
 engine_panic = { workspace = true }
 engine_rocks = { workspace = true }
 panic_hook = { workspace = true }
+security = { workspace = true }
 test_sst_importer = { workspace = true }
