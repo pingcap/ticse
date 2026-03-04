@@ -187,12 +187,14 @@ impl ReadSubscriberData {
             }
             Usages::Keyspace { usages } => {
                 self.usages = usages.clone();
-                info!(
-                    "read subscriber on_usages Keyspace {:?} {:?} cpu_severity {:?}",
-                    usages.resource_type,
-                    usages.total(),
-                    self.cpu_severity
-                );
+                if self.config.debug {
+                    info!(
+                        "read subscriber on_usages Keyspace {:?} {:?} cpu_severity {:?}",
+                        usages.resource_type,
+                        usages.total(),
+                        self.cpu_severity
+                    );
+                }
 
                 // Update CPU throttle manager with keyspace CPU ratios
                 if let Some(ref manager) = self.cpu_throttle_manager {
@@ -264,7 +266,7 @@ impl ReadSubscriberData {
                     let keyspace_label = keyspace_label(*keyspace_id);
                     ACTIVE_KEYSPACE_READ_BYTES
                         .with_label_values(&[keyspace_label.as_ref()])
-                        .inc_by(*bytes);
+                        .set(*bytes as i64);
                     active_bytes += *bytes;
                     active_pos += 1;
                     if active_bytes > active_quota_read_bytes {

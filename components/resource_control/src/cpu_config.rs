@@ -154,7 +154,7 @@ impl CpuThrottleConfig {
         if millicores == 0 {
             return u64::MAX; // No limit
         }
-        (millicores * refill_interval_ms * 1000) / 1000
+        millicores.saturating_mul(refill_interval_ms)
     }
 
     /// Parse keyspace CPU quotas from string format
