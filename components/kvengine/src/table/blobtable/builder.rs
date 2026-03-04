@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::BlobRef;
 use crate::table::{
-    ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Value, ZSTD_COMPRESSION,
-    sstable::{PROP_KEY_ENCRYPTION_VER, key_diff_idx},
+    ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, Value, ZSTD_COMPRESSION,
+    sstable::{
+        PROP_KEY_ENCRYPTION_VER, key_diff_idx, zstd_compress_bound_checked, zstd_compress_checked,
+    },
 };
 
 pub type ValueLength = u32; // Max value length is 4GB
@@ -228,12 +230,16 @@ impl BlobTableBuilder {
         self.table_meta_off = 0;
     }
 
+    /// Adds a blob record and returns its [`BlobRef`].
+    ///
+    /// Note: on error, the buffer content is unspecified/invalid.
+    /// Callers must reset (or drop) the builder before reusing it.
     pub fn add_blob(
         &mut self,
         inner_key: InnerKey<'_>,
         blob: &[u8],
         already_compressed: Option<ValueLength>,
-    ) -> BlobRef {
+    ) -> Result<BlobRef> {
         let key = inner_key.deref();
         assert!(blob.len() <= ValueLength::MAX as usize);
         assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::MAX as usize);
@@ -267,13 +273,12 @@ impl BlobTableBuilder {
                 NO_COMPRESSION => blob,
                 LZ4_COMPRESSION => {
                     self.compressed_buf.clear();
-                    let _ = Self::compress_lz4(blob, &mut self.compressed_buf);
+                    Self::compress_lz4(blob, &mut self.compressed_buf);
                     &self.compressed_buf
                 }
                 ZSTD_COMPRESSION => {
                     self.compressed_buf.clear();
-                    let _ =
-                        Self::compress_zstd(blob, self.compression_lvl, &mut self.compressed_buf);
+                    Self::compress_zstd(blob, self.compression_lvl, &mut self.compressed_buf)?;
                     &self.compressed_buf
                 }
                 _ => panic!("unexpected compression type {}", self.compression_tp),
@@ -293,15 +298,16 @@ impl BlobTableBuilder {
             &mut slice[begin_off + BLOB_ENTRY_LENGTH_OFFSET..],
             data_len as ValueLength,
         ); // put compressed length at the reserved place.
-        BlobRef::new(
+        Ok(BlobRef::new(
             self.fid,
             begin_off as BlobOffset,
             data_len as u32,
             original_len,
-        )
+        ))
     }
 
-    pub fn add(&mut self, key: InnerKey<'_>, value: &Value) -> BlobRef {
+    /// Convenience wrapper for adding `value.get_value()` as a blob record.
+    pub fn add(&mut self, key: InnerKey<'_>, value: &Value) -> Result<BlobRef> {
         self.add_blob(key, value.get_value(), None)
     }
 
@@ -327,23 +333,25 @@ impl BlobTableBuilder {
         uncompressed: &[u8],
         compression_lvl: i32,
         compressed_buf: &mut Vec<u8>,
-    ) -> usize {
-        unsafe {
-            let uncompressed_len = uncompressed.len();
-            let compress_bound = zstd_sys::ZSTD_compressBound(uncompressed_len);
-            let original_len = compressed_buf.len();
-            compressed_buf.resize(original_len + compress_bound, 0);
-            let dst = &mut compressed_buf[original_len..];
-            let size = zstd_sys::ZSTD_compress(
+    ) -> Result<()> {
+        // Note: on error, `compressed_buf` content is unspecified/invalid.
+        // Callers should treat it as scratch and overwrite it before reuse.
+        let uncompressed_len = uncompressed.len();
+        let compress_bound = zstd_compress_bound_checked(uncompressed_len)?;
+        let original_len = compressed_buf.len();
+        compressed_buf.resize(original_len + compress_bound, 0);
+        let dst = &mut compressed_buf[original_len..];
+        let size = unsafe {
+            zstd_compress_checked(
                 dst.as_mut_ptr() as *mut libc::c_void,
                 compress_bound,
                 uncompressed.as_ptr() as *const libc::c_void,
                 uncompressed_len,
                 compression_lvl as libc::c_int,
-            );
-            compressed_buf.set_len(original_len + size);
-            size
-        }
+            )?
+        };
+        compressed_buf.truncate(original_len + size);
+        Ok(())
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
@@ -513,7 +521,9 @@ mod tests {
             let value_data = format!("value_data_for_key_{}_index_{}", key, i);
             let encoded = Value::encode_buf(0, &[0], 0, value_data.as_bytes());
             let value = Value::decode(encoded.as_slice());
-            builder.add(InnerKey::from_inner_buf(key.as_bytes()), &value);
+            builder
+                .add(InnerKey::from_inner_buf(key.as_bytes()), &value)
+                .unwrap();
         }
 
         let table_data = builder.finish();
@@ -615,8 +625,8 @@ mod tests {
         let small_key = InnerKey::from_inner_buf(b"aaa_key");
         let big_key = InnerKey::from_inner_buf(b"zzz_key");
 
-        builder.add(big_key, &value);
-        builder.add(small_key, &value);
+        builder.add(big_key, &value).unwrap();
+        builder.add(small_key, &value).unwrap();
 
         // Test getters
         assert_eq!(

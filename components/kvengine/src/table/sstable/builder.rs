@@ -936,7 +936,7 @@ impl BlockBuilder {
     }
 }
 
-fn zstd_compress_bound_checked(src_len: usize) -> Result<usize> {
+pub(crate) fn zstd_compress_bound_checked(src_len: usize) -> Result<usize> {
     let compress_bound = unsafe { zstd_sys::ZSTD_compressBound(src_len) };
     if unsafe { zstd_sys::ZSTD_isError(compress_bound) } != 0u32 {
         let err_name_ptr = unsafe { zstd_sys::ZSTD_getErrorName(compress_bound) };
@@ -951,7 +951,7 @@ fn zstd_compress_bound_checked(src_len: usize) -> Result<usize> {
     Ok(compress_bound)
 }
 
-unsafe fn zstd_compress_checked(
+pub(crate) unsafe fn zstd_compress_checked(
     dst: *mut libc::c_void,
     dst_capacity: usize,
     src: *const libc::c_void,
