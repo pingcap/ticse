@@ -115,6 +115,22 @@ def load_cache(cache_path: Path) -> dict[str, dict]:
     return cache
 
 
+def load_jsonl_list(path: Path) -> list[dict]:
+    items: list[dict] = []
+    if not path.exists():
+        return items
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            items.append(obj)
+    return items
+
+
 def load_meta_cache(cache_path: Path, watermark: str) -> tuple[dict[str, dict], bool, str]:
     if not cache_path.exists():
         return {}, False, ""
@@ -283,7 +299,7 @@ def llm_clean_text(
         text = text[:MAX_TEXT_CHARS] + "\n[TRUNCATED]"
 
     prompt = (
-        "You are CODEX. Filter the following PR/issue text.\n"
+        "You are a storage engine development expert. Filter the following PR/issue text.\n"
         "Remove noise: conflict logs, stack traces, CI/build logs, test logs, monitoring/metrics-only text, repeated quoted text, trivial acknowledgements (e.g., LGTM/Approved/Thanks/+1/OK).\n"
         "Keep only bug-relevant info: problem, impact, repro, root cause, fix, tests, constraints.\n"
         "Output plain text only (no markdown), or 'EMPTY' if nothing relevant.\n\n"
@@ -320,7 +336,7 @@ def llm_clean_diff(
         diff_text = diff_text[:MAX_DIFF_CHARS] + "\n[TRUNCATED]"
 
     prompt = (
-        "You are CODEX. Filter the following PR diff.\n"
+        "You are a storage engine development expert. Filter the following PR diff.\n"
         "Keep only hunks that are likely related to correctness/reliability fixes (data loss, wrong answer, unavailability).\n"
         "Remove: test-only changes, refactors without behavior change, formatting, comments/logging/metrics/monitoring-only, renames.\n"
         "Output the remaining diff hunks only (still in diff format), or 'EMPTY' if nothing relevant.\n\n"
@@ -751,12 +767,11 @@ def main() -> None:
     decision_cache = out_dir / "phase1_codex_filter.jsonl"
     clean_cache = out_dir / "phase1_codex_clean.jsonl"
     meta_cache = out_dir / "phase1_pr_meta.jsonl"
-    out_path = out_dir / "phase1_fix_issue_pr.md"
+    out_path = out_dir / "phase1_report.md"
     output_jsonl = out_dir / "phase1_pr_details.jsonl"
 
     if args.render_only:
-        all_output = load_cache(output_jsonl)
-        items = sorted(all_output.values(), key=lambda x: x.get("number", 0))
+        items = load_jsonl_list(output_jsonl)
         summary = {
             "generated": time.strftime("%Y-%m-%d"),
             "total_commits": 0,
@@ -782,26 +797,31 @@ def main() -> None:
     pr_limit = args.test
     scanned_commits = 0
 
-    pr_numbers: set[int] = set()
+    pr_numbers: list[int] = []
+    pr_numbers_set: set[int] = set()
     pr_seed: dict[int, str] = {}
     for c in candidates:
         scanned_commits += 1
         pr_num = pr_number_from_subject(c.subject)
         if pr_num:
-            pr_numbers.add(pr_num)
-            pr_seed.setdefault(pr_num, c.subject)
+            if pr_num not in pr_numbers_set:
+                pr_numbers_set.add(pr_num)
+                pr_numbers.append(pr_num)
+                pr_seed.setdefault(pr_num, c.subject)
         else:
             prs = gh_prs_for_commit(c.sha)
             if prs:
-                pr_numbers.add(prs[0])
-                pr_seed.setdefault(prs[0], c.subject)
+                pr_num = prs[0]
+                if pr_num not in pr_numbers_set:
+                    pr_numbers_set.add(pr_num)
+                    pr_numbers.append(pr_num)
+                    pr_seed.setdefault(pr_num, c.subject)
         if scanned_commits % LOG_EVERY_COMMITS == 0:
             log(f"scanned commits: {scanned_commits}/{len(commits)} prs_found={len(pr_numbers)}")
         if pr_limit and len(pr_numbers) >= pr_limit:
             break
 
-    pr_numbers = sorted(pr_numbers)
-    log(f"prs discovered: {len(pr_numbers)}")
+    log(f"prs discovered: {len(pr_numbers)} (recent-first)")
     use_pr_body = not args.no_decision_pr_body
     log(f"decision mode: {'pr_body' if use_pr_body else 'commit_subjects'}")
 
@@ -915,9 +935,10 @@ def main() -> None:
                 log(f"error PR #{pr_num} ({done_count}/{len(todo_prs)}): {e}")
 
     all_output = load_cache(output_jsonl)
+    kept_index = {n: i for i, n in enumerate(kept_prs)}
     items = sorted(
         [v for v in all_output.values() if v.get("number") in set(kept_prs)],
-        key=lambda x: x.get("number", 0),
+        key=lambda x: kept_index.get(x.get("number"), 1_000_000),
     )
     summary = {
         "generated": time.strftime("%Y-%m-%d"),
@@ -928,6 +949,23 @@ def main() -> None:
     }
     out_path.write_text(build_markdown(items, summary))
     log(f"wrote {out_path}")
+
+    # Reorder output jsonl to match recent-first PR order for easier inspection.
+    if pr_numbers and all_output:
+        order_index = {n: i for i, n in enumerate(pr_numbers)}
+        all_items = list(all_output.values())
+
+        def _order_key(item: dict) -> tuple[int, int]:
+            num = item.get("number", 0)
+            idx = order_index.get(num)
+            if idx is None:
+                return (1, -num)
+            return (0, idx)
+
+        all_items.sort(key=_order_key)
+        output_jsonl.write_text(
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in all_items) + "\n"
+        )
 
 
 if __name__ == "__main__":
