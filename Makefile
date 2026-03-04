@@ -492,6 +492,7 @@ UNIT_TEST_PACKAGES := \
 	native_br load_data cloud_encryption \
 	cloud_server pd_client api_version \
 	concurrency_manager cdc \
+	trace_event \
 	merged_engine replication_worker
 UNIT_TEST_PACKAGES_STR := $(foreach p,$(UNIT_TEST_PACKAGES),-p $(p))
 
