@@ -201,7 +201,7 @@ impl Engine {
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
-            available_space_bytes: AtomicU64::new(0),
+            available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
         };
