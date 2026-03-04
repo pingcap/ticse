@@ -542,14 +542,6 @@ impl RfEngineCore {
         }
     }
 
-    pub fn get_dfs_stats(&self) -> EngineDfsStats {
-        let dfs = self.dfs_statistics.measure();
-        EngineDfsStats {
-            requests: dfs.request_count,
-            uploaded_bytes: dfs.uploaded_bytes,
-        }
-    }
-
     pub fn dfs_stats(&self) -> &Arc<DfsMeter> {
         &self.dfs_statistics
     }

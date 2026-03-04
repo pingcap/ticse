@@ -442,7 +442,7 @@ impl<L: LockManager> SchedulerInner<L> {
         let (running_write_bytes, _) =
             self.dec_running_write_bytes(tctx.keyspace_id, tctx.write_bytes);
         SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes as i64);
-        SCHED_CONTEXT_GAUGE.inc();
+        SCHED_CONTEXT_GAUGE.dec();
 
         tctx
     }
