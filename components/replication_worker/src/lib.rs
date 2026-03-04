@@ -63,8 +63,7 @@ use tikv_client::{
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    box_err, box_try, codec::bytes::decode_bytes, config::ReadableDuration, debug, error, info,
-    memory::MemoryQuota, warn,
+    box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota, warn,
 };
 use txn_types::{Lock, LockType, TimeStamp};
 pub use wal::WalConfig;
@@ -436,31 +435,11 @@ impl ReplicationService {
     }
 
     fn get_region_inner_bounds(&self, region_id: u64) -> Option<(OwnedInnerKey, OwnedInnerKey)> {
-        fn decode_inner_encoded_key(encoded_key: &[u8]) -> Option<Vec<u8>> {
-            if encoded_key.is_empty() {
-                return Some(vec![]);
-            }
-            let mut encoded = encoded_key;
-            decode_bytes(&mut encoded, false).ok()
-        }
-
         let region_state = rfstore::store::load_last_peer_state(&self.raft, region_id)?;
         if merged_engine::peer_is_skippable(&region_state) {
             return None;
         }
-        let region = region_state.get_region();
-        let (_, encoded_start_key, encoded_end_key) =
-            crate::util::trim_keyspace_prefix_for_encoded_range(
-                region.get_start_key(),
-                region.get_end_key(),
-            )
-            .ok()?;
-        let inner_start_key = decode_inner_encoded_key(&encoded_start_key)?;
-        let inner_end_key = decode_inner_encoded_key(&encoded_end_key)?;
-        Some((
-            OwnedInnerKey::new(inner_start_key.into()),
-            OwnedInnerKey::new_end_key(inner_end_key.into()),
-        ))
+        crate::util::get_inner_bounds_from_region(region_state.get_region())
     }
 
     fn should_pin_inner_range_for_region(

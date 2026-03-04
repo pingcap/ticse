@@ -10,8 +10,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use http::{Request, StatusCode, Uri};
 use hyper::Body;
-use kvengine::{GLOBAL_SHARD_END_KEY, dfs::ReservableWriter};
-use kvproto::cdcpb::ChangeDataRequest;
+use kvengine::{GLOBAL_SHARD_END_KEY, dfs::ReservableWriter, table::OwnedInnerKey};
+use kvproto::{cdcpb::ChangeDataRequest, metapb::Region};
 use log_wrappers::Value as LogValue;
 use pd_client::RpcClient;
 use security::{HttpClient, SecurityConfig, SecurityManager};
@@ -388,6 +388,46 @@ pub(crate) fn build_request_range_for_keyspace(
     let mut prepended_end_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     prepended_end_key.extend_from_slice(&end_key);
     (prepended_start_key, prepended_end_key)
+}
+
+pub(crate) fn get_inner_bounds_from_region(
+    region: &Region,
+) -> Option<(OwnedInnerKey, OwnedInnerKey)> {
+    fn decode_outer_encoded_key(encoded_key: &[u8]) -> Option<Vec<u8>> {
+        if encoded_key.is_empty() {
+            return Some(vec![]);
+        }
+        let mut encoded = encoded_key;
+        decode_bytes(&mut encoded, false).ok()
+    }
+
+    fn get_outer_keyspace_id(outer_key: &[u8]) -> u32 {
+        ApiV2::get_u32_keyspace_id_by_key(outer_key).unwrap_or(DEFAULT_KEYSPACE_ID)
+    }
+
+    fn get_outer_end_keyspace_id(outer_end_key: &[u8]) -> Option<u32> {
+        let keyspace_id = get_outer_keyspace_id(outer_end_key);
+        if outer_end_key.len() == KEYSPACE_PREFIX_LEN
+            && ApiV2::is_txn_key(outer_end_key)
+            && keyspace_id != DEFAULT_KEYSPACE_ID
+        {
+            keyspace_id.checked_sub(1)
+        } else {
+            Some(keyspace_id)
+        }
+    }
+
+    let outer_start_key = decode_outer_encoded_key(region.get_start_key())?;
+    let outer_end_key = decode_outer_encoded_key(region.get_end_key())?;
+    let start_keyspace_id = get_outer_keyspace_id(&outer_start_key);
+    let end_keyspace_id = get_outer_end_keyspace_id(&outer_end_key)?;
+    if start_keyspace_id != end_keyspace_id {
+        return None;
+    }
+    Some((
+        OwnedInnerKey::new(outer_start_key.into()),
+        OwnedInnerKey::new_end_key(outer_end_key.into()),
+    ))
 }
 
 /// Returns whether the two half-open ranges `[a_start, a_end)` and
@@ -1037,6 +1077,92 @@ mod tests {
                 }
                 (Ok(got), _expected) => panic!("case {}: unexpected Ok({:?})", case.name, got),
                 (Err(err), _expected) => panic!("case {}: unexpected Err({:?})", case.name, err),
+            }
+        }
+    }
+
+    #[test]
+    fn test_get_inner_bounds_from_region_cases() {
+        enum Expected {
+            Some {
+                start_inner: Vec<u8>,
+                end_inner: Vec<u8>,
+            },
+            None,
+        }
+
+        struct Case {
+            name: &'static str,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            expected: Expected,
+        }
+
+        let non_default_keyspace_id = 13;
+        let cases = vec![
+            Case {
+                name: "default_keyspace",
+                start_key: encode_bytes(b"a"),
+                end_key: encode_bytes(b"z"),
+                expected: Expected::Some {
+                    start_inner: b"a".to_vec(),
+                    end_inner: b"z".to_vec(),
+                },
+            },
+            Case {
+                name: "non_default_keyspace",
+                start_key: encode_keyspace_key(non_default_keyspace_id, b"a"),
+                end_key: encode_keyspace_key(non_default_keyspace_id, b"z"),
+                expected: Expected::Some {
+                    start_inner: b"a".to_vec(),
+                    end_inner: b"z".to_vec(),
+                },
+            },
+            Case {
+                name: "non_default_keyspace_end_boundary",
+                start_key: encode_keyspace_key(non_default_keyspace_id, b"a"),
+                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(non_default_keyspace_id)),
+                expected: Expected::Some {
+                    start_inner: b"a".to_vec(),
+                    end_inner: GLOBAL_SHARD_END_KEY.to_vec(),
+                },
+            },
+            Case {
+                name: "keyspace_mismatch",
+                start_key: encode_keyspace_key(20, b"a"),
+                end_key: encode_keyspace_key(21, b"z"),
+                expected: Expected::None,
+            },
+            Case {
+                name: "invalid_encoded_start_key",
+                start_key: vec![0x1],
+                end_key: encode_bytes(b"z"),
+                expected: Expected::None,
+            },
+        ];
+
+        for case in cases {
+            let mut region = Region::default();
+            region.set_start_key(case.start_key);
+            region.set_end_key(case.end_key);
+            let got = get_inner_bounds_from_region(&region);
+
+            match (got, case.expected) {
+                (
+                    Some((start, end)),
+                    Expected::Some {
+                        start_inner,
+                        end_inner,
+                    },
+                ) => {
+                    assert_eq!(start.to_vec(), start_inner, "case {}", case.name);
+                    assert_eq!(end.to_vec(), end_inner, "case {}", case.name);
+                }
+                (None, Expected::None) => {}
+                (Some(got), Expected::None) => {
+                    panic!("case {}: unexpected Some({:?})", case.name, got)
+                }
+                (None, Expected::Some { .. }) => panic!("case {}: unexpected None", case.name),
             }
         }
     }
