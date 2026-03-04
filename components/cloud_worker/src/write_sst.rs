@@ -210,7 +210,15 @@ pub async fn handle_write_sst(
         }
         let mut builder = builder.unwrap();
         let mut buf = vec![];
-        let res = builder.finish(0, &mut buf);
+        let res = match builder.finish(0, &mut buf) {
+            Ok(res) => res,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to finish sst file: {}", e),
+                ));
+            }
+        };
         let data: Bytes = buf.into();
         let sst_meta = SstMeta {
             id: file_id,
