@@ -159,6 +159,7 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     grpc_thread_load: Arc<ThreadLoadPool>,
     read_pool: Option<ReadPool>,
     debug_thread_pool: Arc<Runtime>,
+    scheduler_runtime: Option<Runtime>,
     health_controller: HealthController,
     timer: Handle,
 }
@@ -177,6 +178,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         read_pool: ReadPool,
         debug_thread_pool: Arc<Runtime>,
         check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
+        scheduler_runtime: Option<Runtime>,
         health_controller: HealthController,
     ) -> Result<Self> {
         // A helper thread (or pool) for transport layer.
@@ -270,6 +272,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             grpc_thread_load,
             read_pool: Some(read_pool),
             debug_thread_pool,
+            scheduler_runtime,
             health_controller,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
@@ -390,6 +393,9 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         }
         if let Some(read_pool) = self.read_pool.take() {
             read_pool.shutdown();
+        }
+        if let Some(runtime) = self.scheduler_runtime.take() {
+            runtime.shutdown_background();
         }
         self.health_controller.set_is_serving(false);
         Ok(())
