@@ -673,6 +673,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     process_wall_time_ns: process_wall_time.as_nanos() as u64,
                 };
                 txn_debug!(
+                    trace_event::types::Category::ReqResp,
                     "Storage::get result";
                     "key" => %key,
                     "start_ts" => ?start_ts,
