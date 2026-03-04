@@ -1196,6 +1196,209 @@
 # [security.encryption.previous-master-key]
 # type = "plaintext"
 
+[resource-control]
+## Enable or disable resource control feature.
+# enabled = false
+
+## Enable or disable dry-run mode for testing without actually throttling.
+# dry-run = false
+
+## Enable or disable debug logging.
+## Hot update supported.
+# debug = false
+
+## Time window size for resource statistics collection.
+# window-size = "1m"
+
+## Interval for collecting resource statistics.
+# stats-interval = "1s"
+
+## Limiter timeout when waiting for tokens.
+# limiter-timeout = "2s"
+
+## Interval for recording limiter statistics.
+# limiter-stats-interval = "1s"
+
+## Smoothing factor for read limiter adjustments (0.0 - 1.0).
+# smoothing-factor = 0.9
+
+## Ratio of active keyspace quota to total quota.
+# active-quota-ratio = 0.8
+
+## Minimum quota ratio for throttled keyspaces.
+# min-quota-ratio = 0.01
+
+## Severity-stressed factor for read limiting.
+# severity-stressed-factor = 1.0
+
+## Severity-critical factor for read limiting.
+# severity-critical-factor = 1.0
+
+## Severity-exhausted factor for read limiting.
+# severity-exhausted-factor = 1.0
+
+## CPU usage threshold for stressed severity.
+# severity-threshold-stressed = 0.7
+
+## CPU usage threshold for critical severity.
+# severity-threshold-critical = 0.85
+
+## CPU usage threshold for exhausted severity.
+# severity-threshold-exhausted = 0.95
+
+## Keyspace IDs to whitelist for resource control.
+# whitelist-keyspace-ids = "[]"
+
+## Keyspace IDs to ignore for resource control.
+# ignore-keyspace-ids = "[]"
+
+## Maximum CPU ratio for read operations.
+# max-read-cpu-ratio = 0.6
+
+## Factor for maximum read bytes per core per second.
+# max-read-bytes-factor = 1.0
+
+## Maximum read bytes per core per second.
+# max-read-bytes-per-core-per-second = "64MB"
+
+## Maximum wait time for read limiter.
+# max-read-wait-time = "2s"
+
+## Enable or disable transfer leader throttling.
+# transfer-leader-enabled = false
+
+## Maximum transfer leader operations per second.
+# max-transfer-leader-per-second = 64
+
+## ============ CPU Throttling Configuration ============
+
+[resource-control.cpu-throttle]
+## Enable or disable CPU throttling feature (requires enabled = true).
+# enabled = false
+
+## Global CPU quota in millicores (1000 millicores = 1 CPU core).
+## 0 means no global limit.
+## Optional: when not set, it is derived from cpu cores and max-read-cpu-ratio.
+# global-cpu-millicores = 0
+
+## Per-keyspace CPU quotas in format "keyspace_id:millicores,..."
+## Example: "1:1000,2:2000,3:500"
+## Suggested for testing only. In production, prefer PD RU-based allocation.
+## Hot update supported.
+# keyspace-cpu-quotas = ""
+
+## Enable periodic fetching of keyspace service_limit from PD.
+# enable-pd-service-limit = true
+
+## PD service_limit fetch interval.
+# pd-service-limit-fetch-interval = "30s"
+
+## PD service_limit request timeout.
+# pd-service-limit-request-timeout = "5s"
+
+## TTL for handling keyspace 404 responses before removing quota.
+# pd-service-limit-ttl = "10m"
+
+## Consecutive 404 threshold before removing keyspace quota.
+# pd-service-limit-consecutive-404 = 3
+
+## Update threshold for service_limit changes (0.0 - 1.0).
+# pd-service-limit-update-threshold = 0.01
+
+## Whether PD values override config quotas when enabled.
+# pd-override-config = true
+
+## Enforce global CPU limit for keyspace allocations.
+## When false (default), keyspace quotas are enforced and global bucket is tracking-only.
+## When true, allocations must succeed in both keyspace and global buckets.
+## Hot update supported.
+# enforce-global-limit = false
+
+## Estimated CPU time per request in microseconds.
+## Used as initial token allocation for each request.
+# estimated-cpu-per-request-us = 1000
+
+## Keyspace-specific estimated CPU time per request in microseconds.
+## When adaptive estimation is enabled, these values are used as initial estimates.
+## Format: "keyspace_id:cpu_us,..."
+## Example: "2:1500,3:5000"
+## Suggested for testing only.
+# keyspace-estimated-cpu-per-request-us = ""
+
+## Enable adaptive adjustment for keyspace estimated CPU per request.
+## When enabled, estimates are updated from observed CPU usage once per stats-interval.
+## Recommended to enable.
+# enable-adaptive-estimated-cpu-per-request-us = true
+
+## Token refill interval in milliseconds.
+# refill-interval = "100ms"
+
+## Enable dynamic refill rate adjustment based on CPU watermarks.
+## Hot update supported.
+# enable-dynamic-adjustment = false
+
+## High watermark threshold for CPU usage (0.0 - 1.0).
+## When CPU usage exceeds this, refill rate will be reduced.
+## Hot update supported.
+# high-watermark = 0.8
+
+## Low watermark threshold for CPU usage (0.0 - 1.0).
+## When CPU usage falls below this, refill rate will be restored.
+## Hot update supported.
+# low-watermark = 0.5
+
+## Enable fair allocation mechanism.
+## When enabled and global CPU exceeds fair-allocation-threshold,
+## remaining CPU is allocated proportionally based on keyspace quotas.
+## Hot update supported.
+# enable-fair-allocation = false
+
+## Fair allocation threshold (0.0 - 1.0).
+## Fair allocation kicks in when global CPU usage exceeds this.
+## Hot update supported.
+# fair-allocation-threshold = 0.7
+
+## Enable burst capability.
+## When enabled, keyspaces can exceed their quota if global CPU has spare capacity.
+## Hot update supported.
+# enable-burst = false
+
+## Burst threshold (0.0 - 1.0).
+## Burst is allowed when global CPU usage is below this threshold.
+# Burst allocations from the global bucket are capped to this fraction per refill interval.
+## Hot update supported.
+# burst-threshold = 0.9
+
+## Keyspace-specific burst enable flags in format "keyspace_id:true/false,..."
+## Example: "1:true,2:false"
+## Hot update supported.
+# keyspace-burst-enabled = ""
+
+## ============ Runtime CPU Token Management ============
+
+## Enable runtime CPU token management.
+## When enabled, tokens will be dynamically allocated during request execution
+## to prevent requests from exceeding their CPU budget.
+# enable-runtime-token-management = true
+
+## Runtime check interval in microseconds.
+## How often to check CPU consumption and allocate additional tokens.
+## Default: 1000 microseconds (1 milliseconds)
+# runtime-check-interval-us = 1000
+
+## Additional allocation threshold (0.0 - 1.0).
+## Allocate more tokens when used CPU exceeds this fraction of allocated tokens.
+## Example: if 0.5, allocate more when using 50% of current allocation.
+## Default: 0.5
+# additional-allocation-threshold = 0.5
+
+## Additional CPU tokens to allocate per allocation in microseconds.
+## Must satisfy: per-allocation-us >= runtime-check-interval-us * 2
+## This constraint ensures tokens are allocated faster than they can be consumed,
+## preventing requests from exceeding their token budget between checks.
+## Default: 2000 microseconds (2 milliseconds)
+# per-allocation-us = 2000
+
 [import]
 ## Number of threads to handle RPC requests.
 # num-threads = 8
@@ -1256,7 +1459,7 @@
 ## Enable in-memory pessimistic lock, only effect when processing perssimistic transactions.
 ## Enabling this will improve performance, but slightly increase the transaction failure rate.
 ## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
-# in-memory = true
+# in-memory = false
 
 [gc]
 ## The number of keys to GC in one batch.

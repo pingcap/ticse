@@ -1,0 +1,389 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use tikv_util::{info, sys::SysQuota, warn};
+
+use crate::{
+    metrics::{keyspace_label, CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE},
+    usage::{KeyspaceInstantUsages, Usages},
+    Config, CpuThrottleConfig, ReadLimiter, ResourceEvent, Severity, SeverityThreshold,
+    ACTIVE_KEYSPACE_READ_BYTES,
+};
+
+#[async_trait::async_trait]
+pub trait ResourceSubscriber: Send + Sync {
+    fn on_event(&mut self, event: &ResourceEvent);
+}
+
+pub struct ReadSubscriberData {
+    pub(crate) config: Config,
+    pub(crate) max_cpu_time: f64,
+    pub(crate) max_read_bytes: u64,
+    pub(crate) severity_threshold: SeverityThreshold,
+    pub(crate) cpu_severity: Severity,
+    pub(crate) global_cpu_ratio: f64,
+    pub(crate) usages: KeyspaceInstantUsages,
+    pub(crate) read_limiter: ReadLimiter,
+    pub(crate) cpu_throttle_manager: Option<Arc<crate::CpuThrottleManager>>,
+}
+
+impl ReadSubscriberData {
+    pub fn new(read_limiter: ReadLimiter, config: Config) -> Self {
+        let mut subscriber = ReadSubscriberData {
+            config: config.clone(),
+            max_cpu_time: Default::default(),
+            max_read_bytes: Default::default(),
+            severity_threshold: Default::default(),
+            cpu_severity: Default::default(),
+            global_cpu_ratio: 0.0,
+            usages: Default::default(),
+            read_limiter,
+            cpu_throttle_manager: None,
+        };
+        subscriber.update_config(&config);
+        subscriber
+    }
+
+    pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
+        self.cpu_throttle_manager = Some(manager);
+    }
+
+    pub fn update_config(&mut self, new_config: &Config) {
+        let window_secs = new_config.window_size.as_secs_f64();
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        self.max_cpu_time = cpu_cores * new_config.max_read_cpu_ratio * window_secs;
+        self.max_read_bytes = (new_config.max_read_bytes_per_core_per_second.0 as f64
+            * cpu_cores
+            * window_secs) as u64;
+        let severity_threshold = SeverityThreshold {
+            stressed: new_config.severity_threshold_stressed,
+            critical: new_config.severity_threshold_critical,
+            exhausted: new_config.severity_threshold_exhausted,
+        };
+        self.severity_threshold = severity_threshold;
+        if self.config.enabled != new_config.enabled {
+            self.read_limiter.update_enabled(new_config.enabled);
+        }
+        if self.config.limiter_timeout != new_config.limiter_timeout {
+            self.read_limiter
+                .update_timeout(new_config.limiter_timeout.0);
+        }
+        if self.config.limiter_stats_interval != new_config.limiter_stats_interval {
+            self.read_limiter
+                .update_stats_interval(new_config.limiter_stats_interval.0);
+        }
+        if self.config.max_read_wait_time != new_config.max_read_wait_time {
+            self.read_limiter
+                .update_max_wait_time(new_config.max_read_wait_time.0);
+        }
+        if let Some(ref manager) = self.cpu_throttle_manager {
+            let old_cpu = &self.config.cpu_throttle;
+            let new_cpu = &new_config.cpu_throttle;
+
+            if self.config.debug != new_config.debug {
+                manager.update_debug(new_config.debug);
+            }
+
+            if old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas {
+                let refill_interval_ms = manager.refill_interval_ms();
+                let quotas = CpuThrottleConfig::parse_keyspace_quotas(
+                    &new_cpu.keyspace_cpu_quotas,
+                    refill_interval_ms,
+                );
+                manager.update_config_keyspace_quotas(quotas);
+            }
+
+            if old_cpu.enable_dynamic_adjustment != new_cpu.enable_dynamic_adjustment
+                || old_cpu.high_watermark != new_cpu.high_watermark
+                || old_cpu.low_watermark != new_cpu.low_watermark
+            {
+                manager.update_dynamic_adjustment(
+                    new_cpu.enable_dynamic_adjustment,
+                    new_cpu.high_watermark,
+                    new_cpu.low_watermark,
+                );
+            }
+
+            if old_cpu.enable_fair_allocation != new_cpu.enable_fair_allocation
+                || old_cpu.fair_allocation_threshold != new_cpu.fair_allocation_threshold
+            {
+                manager.update_fair_allocation(
+                    new_cpu.enable_fair_allocation,
+                    new_cpu.fair_allocation_threshold,
+                );
+            }
+
+            if old_cpu.enforce_global_limit != new_cpu.enforce_global_limit {
+                manager.update_enforce_global_limit(new_cpu.enforce_global_limit);
+            }
+
+            if old_cpu.enable_burst != new_cpu.enable_burst
+                || old_cpu.burst_threshold != new_cpu.burst_threshold
+                || old_cpu.keyspace_burst_enabled != new_cpu.keyspace_burst_enabled
+            {
+                let keyspace_burst_enabled = CpuThrottleConfig::parse_keyspace_burst_enabled(
+                    &new_cpu.keyspace_burst_enabled,
+                );
+                manager.update_burst_settings(
+                    new_cpu.enable_burst,
+                    new_cpu.burst_threshold,
+                    keyspace_burst_enabled,
+                );
+            }
+
+            if old_cpu.refill_interval != new_cpu.refill_interval {
+                warn!(
+                    "[CPU throttle] refill-interval change requires restart to take effect";
+                    "old" => ?old_cpu.refill_interval,
+                    "new" => ?new_cpu.refill_interval,
+                );
+            }
+        }
+        self.config = new_config.clone()
+    }
+
+    pub fn on_usages(&mut self, usages: &Usages) {
+        match usages {
+            Usages::Global { usages } => {
+                let cpu_time = usages.cpu_time();
+
+                let read_pool_cpu_ratio = cpu_time / self.max_cpu_time;
+
+                // Warn if CPU ratio exceeds 1.0 (CPU time exceeded max expected)
+                if read_pool_cpu_ratio > 1.0 {
+                    tikv_util::warn!(
+                        "Global CPU ratio exceeded 1.0";
+                        "cpu_time" => cpu_time,
+                        "max_cpu_time" => self.max_cpu_time,
+                        "ratio" => read_pool_cpu_ratio,
+                        "resource_type" => ?usages.resource_type,
+                    );
+                }
+
+                // Save the global CPU ratio for later use in Keyspace events
+                self.global_cpu_ratio = read_pool_cpu_ratio;
+                self.cpu_severity =
+                    Severity::get_severity(read_pool_cpu_ratio, self.severity_threshold);
+                info!(
+                    "read subscriber on_usages Global {:?} {:?} cpu_time {} max_cpu_time {} read_pool_cpu_ratio {} cpu_severity {:?}",
+                    usages.resource_type,
+                    usages.total(),
+                    cpu_time,
+                    self.max_cpu_time,
+                    read_pool_cpu_ratio,
+                    self.cpu_severity,
+                );
+
+                // Update CPU usage gauge metric
+                CPU_USAGE_MONITOR_GLOBAL.set(read_pool_cpu_ratio);
+
+                // Update CPU throttle manager with global CPU ratio
+                if let Some(ref manager) = self.cpu_throttle_manager {
+                    // Only update global ratio, preserve existing keyspace ratios
+                    // The keyspace ratios will be updated when we receive Keyspace usages
+                    manager.update_global_ratio(read_pool_cpu_ratio);
+                    manager.adjust_refill_rates();
+                }
+            }
+            Usages::Keyspace { usages } => {
+                self.usages = usages.clone();
+                info!(
+                    "read subscriber on_usages Keyspace {:?} {:?} cpu_severity {:?}",
+                    usages.resource_type,
+                    usages.total(),
+                    self.cpu_severity
+                );
+
+                // Update CPU throttle manager with keyspace CPU ratios
+                if let Some(ref manager) = self.cpu_throttle_manager {
+                    let mut keyspace_ratios = std::collections::HashMap::new();
+
+                    // Calculate CPU ratio for each keyspace
+                    // Note: usages already contains CPU time data
+                    for (keyspace_id, keyspace_usage) in &usages.usages {
+                        let keyspace_cpu_time = keyspace_usage.cpu_time();
+                        let keyspace_cpu_ratio = if self.max_cpu_time > 0.0 {
+                            keyspace_cpu_time / self.max_cpu_time
+                        } else {
+                            0.0
+                        };
+
+                        // Warn if keyspace CPU ratio exceeds 1.0
+                        if keyspace_cpu_ratio > 1.0 {
+                            tikv_util::warn!(
+                                "Keyspace CPU ratio exceeded 1.0";
+                                "keyspace_id" => keyspace_id,
+                                "cpu_time" => keyspace_cpu_time,
+                                "max_cpu_time" => self.max_cpu_time,
+                                "ratio" => keyspace_cpu_ratio,
+                            );
+                        }
+
+                        keyspace_ratios.insert(*keyspace_id, keyspace_cpu_ratio);
+
+                        // Update CPU usage gauge metric for this keyspace
+                        let keyspace_label = keyspace_label(*keyspace_id);
+                        CPU_USAGE_MONITOR_KEYSPACE
+                            .with_label_values(&[keyspace_label.as_ref()])
+                            .set(keyspace_cpu_ratio);
+                    }
+
+                    // Use the actual global CPU ratio we saved from Global event
+                    // instead of using severity thresholds as a proxy
+                    manager.update_usage(self.global_cpu_ratio, keyspace_ratios);
+                    manager.adjust_refill_rates();
+                }
+
+                // Skip qps/bytes limiter if disabled
+                if !self.config.enable_qps_bytes_limiter {
+                    return;
+                }
+
+                if !self.cpu_severity.is_abnormal() || self.usages.total() == 0 {
+                    return;
+                }
+
+                let bytes_usage = usages.bytes();
+                let heavy_usage = bytes_usage / 100;
+                let mut keyspace_usages = usages
+                    .usages
+                    .iter()
+                    .map(|(keyspace_id, usages)| (*keyspace_id, usages.bytes(), usages.qps()))
+                    .clone()
+                    .collect::<Vec<(u32, u64, usize)>>();
+                keyspace_usages.retain(|(_, bytes, _)| *bytes > heavy_usage);
+                keyspace_usages.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+                let max_read_bytes = self.max_read_bytes.max(bytes_usage) as f64;
+                let active_quota_read_bytes =
+                    (max_read_bytes * self.config.active_quota_ratio) as u64;
+                let min_read_bytes_quota = (max_read_bytes * self.config.min_quota_ratio) as u64;
+                let mut active_bytes = 0u64;
+                let mut active_pos = 0usize;
+                for (keyspace_id, bytes, _) in keyspace_usages.iter() {
+                    let keyspace_label = keyspace_label(*keyspace_id);
+                    ACTIVE_KEYSPACE_READ_BYTES
+                        .with_label_values(&[keyspace_label.as_ref()])
+                        .inc_by(*bytes);
+                    active_bytes += *bytes;
+                    active_pos += 1;
+                    if active_bytes > active_quota_read_bytes {
+                        break;
+                    }
+                }
+                info!(
+                    "read subscriber active read quota, active_bytes:{} active_pos:{}",
+                    active_bytes, active_pos
+                );
+                let now = Instant::now();
+                let factor = match self.cpu_severity {
+                    Severity::Normal => {
+                        return;
+                    }
+                    Severity::Stressed => {
+                        let factor = 1.1 * self.config.severity_stressed_factor;
+                        if keyspace_usages.is_empty() {
+                            return;
+                        }
+                        let (keyspace_id, _, qps) = keyspace_usages[0];
+                        self.read_limiter.update_limit(
+                            keyspace_id,
+                            Some(qps as f64 * factor),
+                            Some(f64::INFINITY),
+                            now,
+                        );
+                        info!(
+                            "read subscriber active read quota, keyspace_id: {}, qps: {}",
+                            keyspace_id, qps
+                        );
+                        return;
+                    }
+                    Severity::Critical => 0.9 * self.config.severity_critical_factor,
+                    Severity::Exhausted => 0.5 * self.config.severity_exhausted_factor,
+                };
+
+                // Guard against divide by zero: if no active keyspaces, return early
+                if active_pos == 0 {
+                    info!(
+                        "read subscriber: no active keyspaces found for quota distribution";
+                        "cpu_severity" => ?self.cpu_severity,
+                    );
+                    return;
+                }
+
+                let keyspace_read_bytes_quota = active_bytes / active_pos as u64;
+                let window_secs = self.config.window_size.as_secs_f64();
+                for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {
+                    if idx > active_pos {
+                        break;
+                    }
+                    let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
+                        + keyspace_read_bytes_quota as f64 * (1.0 - self.config.smoothing_factor))
+                        / window_secs;
+                    let qps = *qps as f64 * factor;
+                    target_bytes =
+                        target_bytes.max(min_read_bytes_quota as f64 / window_secs) * factor;
+                    info!(
+                        "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}",
+                        keyspace_id, qps, target_bytes
+                    );
+                    self.read_limiter.update_limit(
+                        *keyspace_id,
+                        Some(qps),
+                        Some(target_bytes),
+                        now,
+                    );
+                }
+            }
+        };
+    }
+}
+
+#[derive(Clone)]
+pub struct ReadSubscriber {
+    pub(crate) data: Arc<Mutex<ReadSubscriberData>>,
+}
+
+impl ReadSubscriber {
+    pub fn new(read_limiter: ReadLimiter, config: Config) -> Self {
+        let mut subscriber = ReadSubscriber {
+            data: Arc::new(Mutex::new(ReadSubscriberData::new(
+                read_limiter,
+                config.clone(),
+            ))),
+        };
+        subscriber.update_config(&config);
+        subscriber
+    }
+
+    pub fn update_config(&mut self, config: &Config) {
+        let mut data = self.data.lock().unwrap();
+        data.update_config(config);
+    }
+
+    pub fn on_usages(&mut self, usages: &Usages) {
+        let mut data = self.data.lock().unwrap();
+        data.on_usages(usages);
+    }
+
+    pub fn set_cpu_throttle_manager(&mut self, manager: Arc<crate::CpuThrottleManager>) {
+        let mut data = self.data.lock().unwrap();
+        data.set_cpu_throttle_manager(manager);
+    }
+}
+
+#[async_trait::async_trait]
+impl ResourceSubscriber for ReadSubscriber {
+    fn on_event(&mut self, event: &ResourceEvent) {
+        match event {
+            ResourceEvent::DispatchUsages(usages) => {
+                self.on_usages(usages);
+            }
+            ResourceEvent::UpdateConfig(config) => self.update_config(config),
+            _ => {}
+        }
+    }
+}

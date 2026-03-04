@@ -275,6 +275,9 @@ impl CacheFs {
             // In case the CacheFS exceeds its capacity, we explicitly sync it when new
             // entry is added.
             self.cache.sync();
+            // Report after sync so pending evictions are applied and weighted_size is
+            // accurate.
+            KVENGINE_CACHEFS_USAGE_GAUGE.set(self.cache.weighted_size() as i64);
             KVENGINE_CACHEFS_REQ_COUNTER_VEC
                 .with_label_values(&["miss"])
                 .inc();

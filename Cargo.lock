@@ -1919,6 +1919,7 @@ dependencies = [
  "recovery",
  "regex",
  "resolved_ts",
+ "resource_control",
  "resource_metering",
  "rev_lines",
  "rfengine",
@@ -1936,6 +1937,7 @@ dependencies = [
  "sst_importer",
  "sysinfo 0.26.9",
  "tempfile",
+ "test_util",
  "thiserror 1.0.44",
  "tidb_query_common",
  "tikv",
@@ -3302,6 +3304,7 @@ dependencies = [
  "collections",
  "crc32fast",
  "crossbeam-utils 0.8.8",
+ "fail 0.5.0",
  "fs2",
  "lazy_static",
  "libc 0.2.172",
@@ -7347,6 +7350,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "resource_control"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "bytes",
+ "cpu-time",
+ "dashmap 4.0.2",
+ "fs2",
+ "futures-timer",
+ "futures-util",
+ "http 0.2.9",
+ "hyper",
+ "kvengine",
+ "kvproto",
+ "lazy_static",
+ "online_config",
+ "pd_client",
+ "pin-project",
+ "prometheus",
+ "prometheus-static-metric",
+ "rand 0.8.5",
+ "security",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "test_util",
+ "tikv-client",
+ "tikv_util",
+ "tokio",
+]
+
+[[package]]
 name = "resource_metering"
 version = "0.0.1"
 dependencies = [
@@ -7475,6 +7513,7 @@ dependencies = [
  "log_wrappers",
  "memory_trace_macros",
  "online_config",
+ "parking_lot 0.12.5",
  "pd_client",
  "pin-project",
  "prometheus",
@@ -8001,9 +8040,9 @@ dependencies = [
 
 [[package]]
 name = "scopeguard"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d29ab0c6d3fc0ee92fe66e2d99f700eab17a8d57d1c1d3b748380fb20baa78cd"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scratch"
@@ -9307,6 +9346,7 @@ dependencies = [
  "pd_client",
  "protobuf 2.8.0",
  "quick-xml 0.23.1",
+ "raftstore",
  "rand 0.8.5",
  "regex",
  "reqwest",
@@ -9604,6 +9644,7 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-perf-events",
  "crossbeam",
+ "cse-ctl",
  "dashmap 4.0.2",
  "encryption",
  "engine_rocks",
@@ -9652,6 +9693,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "rocksdb",
  "rstest",
  "schema",
  "security",
@@ -10019,6 +10061,7 @@ dependencies = [
  "recovery",
  "regex",
  "reqwest",
+ "resource_control",
  "resource_metering",
  "rev_lines",
  "rfengine",

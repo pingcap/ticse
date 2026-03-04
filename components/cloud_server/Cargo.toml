@@ -98,6 +98,7 @@ rand = "0.8"
 recovery = { workspace = true }
 regex = "1.5"
 resolved_ts = { path = "../resolved_ts", default-features = false }
+resource_control = { path = "../resource_control", default-features = false }
 resource_metering = { path = "../resource_metering" }
 rev_lines = "0.2.1"
 rfengine = { path = "../rfengine", default-features = false }
@@ -140,3 +141,6 @@ yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+
+[dev-dependencies]
+test_util = { workspace = true }

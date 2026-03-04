@@ -188,7 +188,7 @@ endif
 # Declaring a rule as PHONY could improve correctness
 # But probably instead just improves performance by a little bit
 .PHONY: audit clippy format pre-format pre-clippy pre-audit unset-override pre-test print-build-info
-.PHONY: all build clean dev check-udeps doc error-code fuzz run test
+.PHONY: all build stress-test clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
 .PHONY: build_dist_release dist_release dist_unportable_release
@@ -502,7 +502,7 @@ test-cloud-engine: pre-test
 		-p native_br -p load_data -p cloud_encryption \
 		-p cloud_server -p pd_client -p api_version \
 		-p concurrency_manager -p cdc \
-		-p trace_event
+		-p trace_event -p txn_types \
 		--tests
 
 test-cloud-engine-integration: pre-test
@@ -513,3 +513,7 @@ test-cloud-engine-integration: pre-test
 test-cloud-engine-integration-with-nextest:
 	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints --test cloud_integrations -j 2
 
+# Build stress test with failpoints enabled.
+# Run with: ./scripts/stress-test [args]
+stress-test:
+	FAIL_POINT=1 cargo test -p tests --test stress --features "failpoints,testexport" --no-run
