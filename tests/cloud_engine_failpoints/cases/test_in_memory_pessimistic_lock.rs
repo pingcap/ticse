@@ -1102,3 +1102,159 @@ fn test_in_memory_pessimistic_lock_mark_deleted_and_removes_after_apply() {
 
     cluster.stop();
 }
+
+#[test]
+fn test_in_memory_pessimistic_lock_remains_deleted_when_raft_propose_fails() {
+    test_util::init_log_for_test();
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let prewrite_key = i_to_key(3);
+    let rollback_key = i_to_key(4);
+    cluster.wait_region_replicated(&prewrite_key, 1);
+    cluster.wait_region_replicated(&rollback_key, 1);
+
+    {
+        let region_id = client.get_region_id(&prewrite_key);
+        let txn_ext = cluster.get_txn_ext(region_id).unwrap();
+
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let lock_key = Key::from_raw(&prewrite_key);
+        txn_ext
+            .pessimistic_locks
+            .write()
+            .insert(vec![(
+                lock_key.clone(),
+                PessimisticLock {
+                    primary: prewrite_key.clone().into_boxed_slice(),
+                    start_ts,
+                    ttl: 1000,
+                    for_update_ts,
+                    min_commit_ts: for_update_ts,
+                    last_change_ts: start_ts.prev(),
+                    versions_to_last_change: 1,
+                },
+            )])
+            .unwrap();
+
+        let ctx = client
+            .new_rpc_ctx(region_id, &prewrite_key)
+            .unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+        let mut mutation = kvrpcpb::Mutation::default();
+        mutation.set_op(Op::Put);
+        mutation.set_key(prewrite_key.clone());
+        mutation.set_value(i_to_val(1));
+        let mut req = kvrpcpb::PrewriteRequest::default();
+        req.set_context(ctx);
+        req.set_mutations(vec![mutation].into());
+        req.set_pessimistic_actions(vec![
+            kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck,
+        ]);
+        req.set_start_version(start_ts.into_inner());
+        req.set_for_update_ts(for_update_ts.into_inner());
+        req.set_primary_lock(prewrite_key.clone());
+        req.set_lock_ttl(20000);
+
+        fail::cfg("raft_propose", "return()").unwrap();
+        defer!(fail::remove("raft_propose"));
+        let resp = kv_client
+            .kv_prewrite_opt(
+                &req,
+                grpcio::CallOption::default().timeout(Duration::from_millis(1500)),
+            )
+            .unwrap();
+        assert!(
+            resp.get_region_error().has_not_leader()
+                || resp.get_region_error().has_stale_command()
+                || resp.get_region_error().has_epoch_not_match(),
+            "{:?}",
+            resp
+        );
+        assert!(resp.get_errors().is_empty(), "{:?}", resp);
+        // Currently, if a prewrite or rollback fails after marking the in-memory pessimistic lock
+        // deleted and before committing (thus will never apply to storage), the in-memory
+        // pessimistic lock will be left with the deleted mark. It's not an normal state, but
+        // can be tolerated.
+        assert_eq!(
+            txn_ext
+                .pessimistic_locks
+                .read()
+                .get(&lock_key)
+                .map(|(_, deleted)| *deleted),
+            Some(true)
+        );
+    }
+
+    {
+        let region_id = client.get_region_id(&rollback_key);
+        let txn_ext = cluster.get_txn_ext(region_id).unwrap();
+
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let lock_key = Key::from_raw(&rollback_key);
+        txn_ext
+            .pessimistic_locks
+            .write()
+            .insert(vec![(
+                lock_key.clone(),
+                PessimisticLock {
+                    primary: rollback_key.clone().into_boxed_slice(),
+                    start_ts,
+                    ttl: 1000,
+                    for_update_ts,
+                    min_commit_ts: for_update_ts,
+                    last_change_ts: start_ts.prev(),
+                    versions_to_last_change: 1,
+                },
+            )])
+            .unwrap();
+
+        let ctx = client
+            .new_rpc_ctx(region_id, &rollback_key)
+            .unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+        let mut req = kvrpcpb::BatchRollbackRequest::default();
+        req.set_context(ctx);
+        req.set_start_version(start_ts.into_inner());
+        req.set_keys(vec![rollback_key.clone()].into_iter().collect());
+
+        fail::cfg("raft_propose", "return()").unwrap();
+        defer!(fail::remove("raft_propose"));
+        let resp = kv_client
+            .kv_batch_rollback_opt(
+                &req,
+                grpcio::CallOption::default().timeout(Duration::from_millis(1500)),
+            )
+            .unwrap();
+        assert!(
+            resp.get_region_error().has_not_leader()
+                || resp.get_region_error().has_stale_command()
+                || resp.get_region_error().has_epoch_not_match(),
+            "{:?}",
+            resp
+        );
+        assert!(!resp.has_error(), "{:?}", resp);
+        assert_eq!(
+            txn_ext
+                .pessimistic_locks
+                .read()
+                .get(&lock_key)
+                .map(|(_, deleted)| *deleted),
+            Some(true)
+        );
+    }
+
+    cluster.stop();
+}
