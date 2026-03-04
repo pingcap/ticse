@@ -252,7 +252,7 @@ impl Manifest {
     /// persisted manifest:
     /// - Tombstone peers (`truncated_idx == TRUNCATE_ALL_INDEX`) are excluded.
     /// - Fully overwritten/invalid rlog files are pruned using the same
-    ///   overwrite/gap semantics as reads (`range_to_rlog_mapping`).
+    ///   overwrite/gap semantics as reads (`prune_ineffective_peer_files`).
     ///
     /// This snapshot-specific pruning avoids backing up historical rlog files
     /// that are no longer effective and prevents key collisions in snapshot
@@ -277,7 +277,7 @@ impl Manifest {
                 meta_pb.mut_states().push(state);
             }
             if for_snapshot {
-                for (_, file) in range_to_rlog_mapping(&peer_meta.files) {
+                for file in prune_ineffective_peer_files(&peer_meta.files) {
                     meta_pb.mut_files().push(file.into());
                 }
             } else {
@@ -436,6 +436,45 @@ pub(crate) fn range_to_rlog_mapping(files: &VecDeque<PeerFile>) -> Vec<(EntryRan
     stack
 }
 
+/// Prunes rlog files that are no longer effective due to overwrite/gap
+/// semantics.
+///
+/// This is a lightweight variant of `range_to_rlog_mapping` used by snapshot
+/// generation. It returns the remaining files in order (oldest to newest) and
+/// drops:
+/// - Files invalidated by a log gap.
+/// - Files fully overwritten by newer ones.
+fn prune_ineffective_peer_files(files: &VecDeque<PeerFile>) -> Vec<PeerFile> {
+    let mut stack: Vec<PeerFile> = Vec::new();
+    for file in files {
+        if let Some(last) = stack.last() {
+            let next_index = last.last_index + 1;
+            let incoming_index = file.first_index;
+            match incoming_index.cmp(&next_index) {
+                CmpOrdering::Greater => {
+                    // A gap is detected. Drop all previous files because none of
+                    // them can be used to construct a continuous log anymore.
+                    stack.clear();
+                }
+                CmpOrdering::Less => {
+                    // Overlap: prune files that are fully overwritten by the
+                    // incoming file (i.e. those whose start index is >= the
+                    // incoming start index).
+                    while stack
+                        .last()
+                        .is_some_and(|prev| prev.first_index >= incoming_index)
+                    {
+                        stack.pop();
+                    }
+                }
+                CmpOrdering::Equal => {}
+            }
+        }
+        stack.push(*file);
+    }
+    stack
+}
+
 /// Returns the `PeerFile` that contains the Raft entry at index `idx`.
 ///
 /// Traverses from newest to oldest, respecting semantics that newer rlog files
@@ -527,6 +566,57 @@ mod tests {
         assert_eq!(alive_snapshot.get_files().len(), 1);
         assert_eq!(alive_snapshot.get_files()[0].first_index, 78);
         assert_eq!(alive_snapshot.get_files()[0].last_index, 79);
+    }
+
+    #[test]
+    fn test_prune_ineffective_peer_files() {
+        let prune = |files: Vec<PeerFile>| prune_ineffective_peer_files(&VecDeque::from(files));
+
+        // Fully overwritten by the next file due to the same first_index.
+        assert_eq!(
+            prune(vec![
+                PeerFile::new(1, 78, 78, 0),
+                PeerFile::new(2, 78, 79, 0)
+            ]),
+            vec![PeerFile::new(2, 78, 79, 0)]
+        );
+
+        // Overlap keeps the non-overwritten prefix of the old file.
+        assert_eq!(
+            prune(vec![
+                PeerFile::new(1, 10, 20, 0),
+                PeerFile::new(2, 15, 18, 0)
+            ]),
+            vec![PeerFile::new(1, 10, 20, 0), PeerFile::new(2, 15, 18, 0)]
+        );
+
+        // Overlap starting earlier drops fully overwritten newer files but keeps
+        // the old prefix.
+        assert_eq!(
+            prune(vec![
+                PeerFile::new(1, 1, 5, 0),
+                PeerFile::new(2, 6, 10, 0),
+                PeerFile::new(3, 3, 7, 0),
+            ]),
+            vec![PeerFile::new(1, 1, 5, 0), PeerFile::new(3, 3, 7, 0)]
+        );
+
+        // Gaps invalidate all previous files.
+        assert_eq!(
+            prune(vec![PeerFile::new(1, 1, 5, 0), PeerFile::new(2, 7, 8, 0)]),
+            vec![PeerFile::new(2, 7, 8, 0)]
+        );
+
+        // Gap is checked against the effective log end (after truncation by a
+        // later overlap), not against older file tails.
+        assert_eq!(
+            prune(vec![
+                PeerFile::new(1, 10, 20, 0),
+                PeerFile::new(2, 15, 16, 0),
+                PeerFile::new(3, 18, 19, 0),
+            ]),
+            vec![PeerFile::new(3, 18, 19, 0)]
+        );
     }
 
     #[test]

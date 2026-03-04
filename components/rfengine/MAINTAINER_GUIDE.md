@@ -464,7 +464,7 @@ RLOG file
 - Small rlog files can be cached in memory for snapshot assembly.
 - Cache capacity and size threshold are configurable.
 - Cached content is always overwritten to avoid stale data.
-- Snapshot assembly prunes fully overwritten rlog files before reading to avoid cache key collisions and unnecessary IO.
+- Snapshot assembly prunes ineffective rlog files (overwritten or invalidated by gaps) before reading to avoid cache key collisions and unnecessary IO.
 
 Rationale:
 
@@ -630,7 +630,7 @@ When a sync writer rotates:
 
 The snapshot is prepared by the compaction worker:
 
-- It uses a snapshot view of the MANIFEST to enumerate peers (tombstones excluded; rlog files are pruned using the same overwrite/gap semantics as reads).
+- It uses a snapshot view of the MANIFEST to enumerate peers (tombstones excluded; rlog files are pruned to keep only the effective ones under the same overwrite/gap semantics as reads).
 - It aggregates rlog files by keyspace into one rlog object.
 - It appends a `StoreRaftLogBackupMeta` footer describing the object layout.
 - The rlog object is capped at ~4.5 GiB to stay below S3 object limits.
