@@ -64,7 +64,7 @@ use crate::{
             INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
             INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
         },
-        msg::Callback,
+        msg::{Callback, InMemoryPessimisticLocksDropResult},
         notify_req_region_removed,
         peer::{Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
@@ -331,6 +331,9 @@ impl<'a> PeerMsgHandler<'a> {
                 shard_ver,
                 callback,
             } => self.on_check_leader(shard_ver, callback),
+            CasualMessage::DropInMemoryPessimisticLocks { callback } => {
+                self.on_drop_in_memory_pessimistic_locks(callback)
+            }
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
         }
@@ -2002,6 +2005,21 @@ impl<'a> PeerMsgHandler<'a> {
                 .push(self.region().clone());
         }
         callback.invoke_with_response(resp);
+    }
+
+    fn on_drop_in_memory_pessimistic_locks(
+        &mut self,
+        callback: Box<dyn FnOnce(InMemoryPessimisticLocksDropResult) + Send>,
+    ) {
+        let mut pessimistic_locks = self.fsm.peer.txn_ext.pessimistic_locks.write();
+        let result = InMemoryPessimisticLocksDropResult {
+            region_id: self.region_id(),
+            peer_id: self.fsm.peer_id(),
+            cleared_locks: pessimistic_locks.len(),
+        };
+        // Keep API orthogonal: only clear the map, do not change status/term/version.
+        pessimistic_locks.clear();
+        callback(result);
     }
 
     fn on_clear_columnar(&mut self) {

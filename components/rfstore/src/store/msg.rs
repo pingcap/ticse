@@ -699,6 +699,13 @@ pub enum SignificantMsg {
     LeaderCallback(Callback),
 }
 
+#[derive(Debug, Clone)]
+pub struct InMemoryPessimisticLocksDropResult {
+    pub region_id: u64,
+    pub peer_id: u64,
+    pub cleared_locks: usize,
+}
+
 /// Message that will be sent to a peer.
 ///
 /// These messages are not significant and can be dropped occasionally.
@@ -743,6 +750,9 @@ pub enum CasualMessage {
     CheckLeader {
         shard_ver: u64,
         callback: Callback,
+    },
+    DropInMemoryPessimisticLocks {
+        callback: Box<dyn FnOnce(InMemoryPessimisticLocksDropResult) + Send>,
     },
     ClearColumnar,
     TriggerRefreshShardStates,
@@ -789,6 +799,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::CheckLeader { shard_ver, .. } => {
                 write!(fmt, "check leader with version {}", shard_ver)
+            }
+            CasualMessage::DropInMemoryPessimisticLocks { .. } => {
+                write!(fmt, "drop in-memory pessimistic locks")
             }
             CasualMessage::ClearColumnar => {
                 write!(fmt, "clear columnar",)
