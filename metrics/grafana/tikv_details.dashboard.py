@@ -6934,9 +6934,9 @@ def LocalFileGC() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "rfstore_local_file_error_total",
-                            by_labels=["error"],
+                            by_labels=["type"],
                         ),
-                        legend_format="{{error}}",
+                        legend_format="{{type}}",
                         additional_groupby=True,
                     ),
                 ],
