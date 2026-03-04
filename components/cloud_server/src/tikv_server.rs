@@ -1831,6 +1831,7 @@ impl TikvServer {
                 "keyspace_count" => keyspace_count,
             );
         }
+
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,

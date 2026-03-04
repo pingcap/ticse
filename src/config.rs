@@ -17,7 +17,6 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use causal_ts::Config as CausalTsConfig;
 use engine_rocks::{
     RaftDbLogger, RocksCfOptions, RocksDbOptions, RocksTitanDbOptions, RocksdbLogger,
     config::{self as rocks_config, BlobRunMode, CompressionType, LogLevel as RocksLogLevel},
