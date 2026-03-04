@@ -11,8 +11,8 @@ use xorf::BinaryFuse8;
 
 use super::super::table::Value;
 use crate::table::{
-    BIT_HAS_OLD_VERSION, ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION,
-    OwnedInnerKey, Result, SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION, blobtable::BlobRef,
+    BIT_HAS_OLD_VERSION, ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result,
+    SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION, blobtable::BlobRef,
 };
 
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
@@ -38,7 +38,8 @@ pub const BLOCK_ADDR_SIZE: usize = mem::size_of::<BlockAddress>();
 /// Old versions of the same key are appended into the same old block and the
 /// block is only rotated when the key changes. Under workloads where one key
 /// has a very large version history, the uncompressed old block can grow very
-/// large and exceed LZ4's supported input size, causing block corruption (see https://github.com/tidbcloud/cloud-storage-engine/issues/4615).
+/// large and exceed LZ4's supported input size, causing block corruption.
+/// See https://github.com/tidbcloud/cloud-storage-engine/issues/4615.
 pub const DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT: usize = 1536 * 1024 * 1024; // 1.5 GiB
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -226,10 +227,6 @@ impl Builder {
         x
     }
 
-    pub fn set_old_block_uncompressed_size_limit(&mut self, limit: usize) {
-        self.old_block_uncompressed_size_limit = limit;
-    }
-
     pub fn set_snap_version(&mut self, snap_version: SnapVersion) {
         self.snap_version = snap_version;
     }
@@ -279,7 +276,6 @@ impl Builder {
                     return Err(Error::OldVersionBlockTooLarge {
                         size: uncompressed_size,
                         limit: self.old_block_uncompressed_size_limit,
-                        key: OwnedInnerKey::from(inner_key),
                     });
                 }
                 if let Some(blob_ref) = blob_ref {
@@ -508,6 +504,14 @@ impl Builder {
 
     pub fn get_total_blob_size(&self) -> u64 {
         self.total_blob_size
+    }
+}
+
+// For test purpose.
+#[cfg(test)]
+impl Builder {
+    fn set_old_block_uncompressed_size_limit(&mut self, limit: usize) {
+        self.old_block_uncompressed_size_limit = limit;
     }
 }
 
@@ -1598,11 +1602,9 @@ mod tests {
             Error::OldVersionBlockTooLarge {
                 size,
                 limit,
-                key: reported_key,
             } => {
                 assert_eq!(size, size_for_two_old);
                 assert_eq!(limit, size_for_two_old - 1);
-                assert_eq!(reported_key.to_vec(), b"key".to_vec());
             }
             other => panic!("unexpected error: {:?}", other),
         }
