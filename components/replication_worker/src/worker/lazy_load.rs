@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use api_version::api_v2::{KEYSPACE_PREFIX_LEN, TIDB_META_KEY_PREFIX};
 use dashmap::DashSet;
+use kvengine::table::InnerKey;
 use merged_engine::PinnedShardPolicy;
 use raft::StateRole;
 use raftstore::coprocessor::{
@@ -103,14 +104,14 @@ impl PinnedShardPolicy for TidbMetaPinnedShardPolicy {
         )
     }
 
-    fn should_pin_inner_key(&self, key: &[u8]) -> bool {
+    fn should_pin_inner_key(&self, key: InnerKey<'_>) -> bool {
         key.first().is_some_and(|b| *b == TIDB_META_KEY_PREFIX)
     }
 
-    fn should_pin_inner_range(&self, start_key: &[u8], end_key: &[u8]) -> bool {
+    fn should_pin_inner_range(&self, start_key: InnerKey<'_>, end_key: InnerKey<'_>) -> bool {
         crate::util::ranges_intersect(
-            start_key,
-            end_key,
+            &start_key,
+            &end_key,
             &TIDB_META_INNER_START_KEY,
             &TIDB_META_INNER_END_KEY,
         )
@@ -1041,18 +1042,30 @@ mod tests {
     #[test]
     fn test_should_pin_inner_key() {
         let policy = TidbMetaPinnedShardPolicy::default();
-        assert!(policy.should_pin_inner_key(b"m"));
-        assert!(policy.should_pin_inner_key(b"meta"));
-        assert!(!policy.should_pin_inner_key(b"a"));
-        assert!(!policy.should_pin_inner_key(b""));
+        assert!(policy.should_pin_inner_key(InnerKey::from_inner_buf(b"m")));
+        assert!(policy.should_pin_inner_key(InnerKey::from_inner_buf(b"meta")));
+        assert!(!policy.should_pin_inner_key(InnerKey::from_inner_buf(b"a")));
+        assert!(!policy.should_pin_inner_key(InnerKey::from_inner_buf(b"")));
     }
 
     #[test]
     fn test_should_pin_inner_range() {
         let policy = TidbMetaPinnedShardPolicy::default();
-        assert!(policy.should_pin_inner_range(b"a", b"z"));
-        assert!(policy.should_pin_inner_range(b"m", b"n"));
-        assert!(!policy.should_pin_inner_range(b"a", b"m"));
-        assert!(!policy.should_pin_inner_range(b"n", b"z"));
+        assert!(policy.should_pin_inner_range(
+            InnerKey::from_inner_buf(b"a"),
+            InnerKey::from_inner_buf(b"z")
+        ));
+        assert!(policy.should_pin_inner_range(
+            InnerKey::from_inner_buf(b"m"),
+            InnerKey::from_inner_buf(b"n")
+        ));
+        assert!(!policy.should_pin_inner_range(
+            InnerKey::from_inner_buf(b"a"),
+            InnerKey::from_inner_buf(b"m")
+        ));
+        assert!(!policy.should_pin_inner_range(
+            InnerKey::from_inner_buf(b"n"),
+            InnerKey::from_inner_buf(b"z")
+        ));
     }
 }

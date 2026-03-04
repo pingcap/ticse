@@ -30,7 +30,10 @@ use kvengine::{
     dfs::Dfs,
     ia::util::IaConfig,
     limiter::StoreLimiter,
-    table::tiny_meta::{CompactKeeper, MetaPackConfig, MetaPacker},
+    table::{
+        InnerKey,
+        tiny_meta::{CompactKeeper, MetaPackConfig, MetaPacker},
+    },
 };
 use kvenginepb::ChangeSet;
 use kvproto::{
@@ -149,14 +152,14 @@ pub trait PinnedShardPolicy: Send + Sync {
     /// Returns whether an inner key should be treated as pinned.
     ///
     /// `key` is an inner key (without keyspace prefix).
-    fn should_pin_inner_key(&self, key: &[u8]) -> bool;
+    fn should_pin_inner_key(&self, key: InnerKey<'_>) -> bool;
 
     /// Returns whether an inner key range should be treated as pinned.
     ///
     /// `start_key` / `end_key` are inner keys (without keyspace prefixes).
     ///
     /// An empty end key represents an infinite upper bound.
-    fn should_pin_inner_range(&self, start_key: &[u8], end_key: &[u8]) -> bool;
+    fn should_pin_inner_range(&self, start_key: InnerKey<'_>, end_key: InnerKey<'_>) -> bool;
 }
 
 #[derive(Clone)]

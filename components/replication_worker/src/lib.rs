@@ -30,7 +30,10 @@ pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
-use kvengine::{LOCK_CF, Shard, ShardTag, SnapAccess, WRITE_CF, table::SnapVersion};
+use kvengine::{
+    LOCK_CF, Shard, ShardTag, SnapAccess, WRITE_CF,
+    table::{InnerKey, OwnedInnerKey, SnapVersion},
+};
 use kvproto::{
     cdcpb,
     cdcpb::{ChangeDataEvent, ChangeDataRequest},
@@ -365,10 +368,10 @@ struct ReplicationService {
 }
 
 enum PinnedShardCheck<'a> {
-    InnerKey(&'a [u8]),
+    InnerKey(InnerKey<'a>),
     InnerRange {
-        start_key: &'a [u8],
-        end_key: &'a [u8],
+        start_key: InnerKey<'a>,
+        end_key: InnerKey<'a>,
     },
 }
 
@@ -432,15 +435,15 @@ impl ReplicationService {
         }
     }
 
-    fn decode_inner_encoded_key(encoded_key: &[u8]) -> Option<Vec<u8>> {
-        if encoded_key.is_empty() {
-            return Some(vec![]);
+    fn get_region_inner_bounds(&self, region_id: u64) -> Option<(OwnedInnerKey, OwnedInnerKey)> {
+        fn decode_inner_encoded_key(encoded_key: &[u8]) -> Option<Vec<u8>> {
+            if encoded_key.is_empty() {
+                return Some(vec![]);
+            }
+            let mut encoded = encoded_key;
+            decode_bytes(&mut encoded, false).ok()
         }
-        let mut encoded = encoded_key;
-        decode_bytes(&mut encoded, false).ok()
-    }
 
-    fn get_region_inner_bounds(&self, region_id: u64) -> Option<(Vec<u8>, Vec<u8>)> {
         let region_state = rfstore::store::load_last_peer_state(&self.raft, region_id)?;
         if merged_engine::peer_is_skippable(&region_state) {
             return None;
@@ -452,29 +455,37 @@ impl ReplicationService {
                 region.get_end_key(),
             )
             .ok()?;
-        let inner_start_key = Self::decode_inner_encoded_key(&encoded_start_key)?;
-        let inner_end_key = Self::decode_inner_encoded_key(&encoded_end_key)?;
-        Some((inner_start_key, inner_end_key))
+        let inner_start_key = decode_inner_encoded_key(&encoded_start_key)?;
+        let inner_end_key = decode_inner_encoded_key(&encoded_end_key)?;
+        Some((
+            OwnedInnerKey::new(inner_start_key.into()),
+            OwnedInnerKey::new_end_key(inner_end_key.into()),
+        ))
     }
 
     fn should_pin_inner_range_for_region(
         &self,
         pinned_policy: &dyn PinnedShardPolicy,
         region_id: u64,
-        start_key: &[u8],
-        end_key: &[u8],
+        start_key: InnerKey<'_>,
+        end_key: InnerKey<'_>,
     ) -> bool {
         let Some((region_inner_start, region_inner_end)) = self.get_region_inner_bounds(region_id)
         else {
             return false;
         };
+        let region_inner_start = region_inner_start.as_ref();
+        let region_inner_end = region_inner_end.as_ref();
         let (bounded_start_key, bounded_end_key) = crate::util::clamp_range_to_bounds(
-            start_key,
-            end_key,
+            &start_key,
+            &end_key,
             &region_inner_start,
             &region_inner_end,
         );
-        pinned_policy.should_pin_inner_range(bounded_start_key, bounded_end_key)
+        pinned_policy.should_pin_inner_range(
+            InnerKey::from_inner_buf(bounded_start_key),
+            InnerKey::from_inner_buf(bounded_end_key),
+        )
     }
 
     fn build_bounded_scan_range(
@@ -482,8 +493,8 @@ impl ReplicationService {
         start_key: &[u8],
         end_key: &[u8],
     ) -> BoundedScanRange {
-        let shard_inner_start = shard.inner_start().to_vec();
-        let shard_inner_end = shard.inner_end().to_vec();
+        let shard_inner_start = shard.inner_start();
+        let shard_inner_end = shard.inner_end();
         let (bounded_start_key, bounded_end_key) = crate::util::clamp_range_to_bounds(
             start_key,
             end_key,
@@ -870,8 +881,8 @@ impl Tikv for ReplicationService {
             rpc_ctx,
             PinnedLoadTrigger::KvScan,
             PinnedShardCheck::InnerRange {
-                start_key: req.get_start_key(),
-                end_key: req.get_end_key(),
+                start_key: InnerKey::from_inner_buf(req.get_start_key()),
+                end_key: InnerKey::from_inner_buf(req.get_end_key()),
             },
         ) {
             Ok(shard) => shard,
@@ -947,7 +958,7 @@ impl Tikv for ReplicationService {
         let shard = match self.get_shard_with_lazy_load(
             rpc_ctx,
             PinnedLoadTrigger::KvGet,
-            PinnedShardCheck::InnerKey(req.get_key()),
+            PinnedShardCheck::InnerKey(InnerKey::from_inner_buf(req.get_key())),
         ) {
             Ok(shard) => shard,
             Err(region_err) => {
