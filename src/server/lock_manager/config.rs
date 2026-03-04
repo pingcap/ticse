@@ -66,7 +66,7 @@ impl Default for Config {
             wait_for_lock_timeout: ReadableDuration::millis(1000),
             wake_up_delay_duration: ReadableDuration::millis(20),
             pipelined: true,
-            in_memory: true,
+            in_memory: false,
             in_memory_peer_size_limit: ReadableSize::kb(512),
             in_memory_instance_size_limit: ReadableSize::mb(100),
         }

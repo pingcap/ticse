@@ -817,7 +817,7 @@ fn test_serde_custom_tikv_config() {
         wait_for_lock_timeout: ReadableDuration::millis(10),
         wake_up_delay_duration: ReadableDuration::millis(100),
         pipelined: false,
-        in_memory: false,
+        in_memory: true,
         in_memory_peer_size_limit: ReadableSize::kb(512),
         in_memory_instance_size_limit: ReadableSize::mb(100),
     };

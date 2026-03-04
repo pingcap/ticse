@@ -1459,7 +1459,7 @@
 ## Enable in-memory pessimistic lock, only effect when processing perssimistic transactions.
 ## Enabling this will improve performance, but slightly increase the transaction failure rate.
 ## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
-# in-memory = true
+# in-memory = false
 
 [gc]
 ## The number of keys to GC in one batch.
