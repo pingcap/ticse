@@ -1,8 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
 use cloud_encryption::EncryptionKey;
+use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
 use kvenginepb::TxnFileRef;
 use kvproto::{
@@ -14,12 +15,13 @@ use kvproto::{
 };
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
-use raftstore::store::{fsm::ChangeObserver, util::KeysInfoFormatter};
+use raftstore::store::fsm::ChangeObserver;
 use tikv_util::time::Instant;
 
 use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
+    util::KeysInfoFormatter,
 };
 
 #[derive(Debug)]
@@ -216,7 +218,15 @@ pub enum StoreMsg {
         callback: Callback,
     },
     CheckMerge(u64),
+    /// Inspect the latency of rfstore.
+    LatencyInspect {
+        factor: InspectFactor,
+        send_time: Instant,
+        inspector: LatencyInspector,
+    },
     Stop,
+    #[cfg(any(test, feature = "testexport"))]
+    PdStoreHeartbeatTick,
 }
 
 impl fmt::Debug for StoreMsg {
@@ -240,6 +250,14 @@ pub(crate) struct IoTask {
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+}
+
+pub(crate) enum IoWorkerTask {
+    IoTask(IoTask),
+    UpdateConfig {
+        max_batch_size: Option<usize>,
+        min_write_duration: Option<Duration>,
+    },
 }
 
 #[derive(Debug)]

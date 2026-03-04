@@ -16,7 +16,9 @@ pub mod status_server;
 pub use self::{
     config::{Config, DEFAULT_CLUSTER_ID, DEFAULT_LISTENING_ADDR, ServerConfigManager},
     errors::{Error, Result},
-    metrics::{CONFIG_ROCKSDB_GAUGE, CPU_CORES_QUOTA_GAUGE, MEM_TRACE_SUM_GAUGE},
+    metrics::{
+        CONFIG_ROCKSDB_GAUGE, CPU_CORES_QUOTA_GAUGE, MEM_TRACE_SUM_GAUGE, MEMORY_LIMIT_GAUGE,
+    },
     proxy::{Proxy, build_forward_option, get_target_address},
     raftkv::RaftKv,
     resolve::StoreAddrResolver,

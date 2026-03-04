@@ -73,7 +73,7 @@ use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::{RaftRouter, errors::*};
+use crate::{RaftRouter, errors::*, store::metrics::STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
@@ -457,6 +457,29 @@ pub(crate) struct Peer {
 
     pub(crate) pending_apply_results: Vec<MsgApplyResult>,
 
+    // =====================================================================
+    // Configurations for "early-apply" feature.
+    // =====================================================================
+    pub max_apply_unpersisted_log_limit: u64,
+    /// A flag used to track whether `max_apply_unpersisted_log_limit` is set
+    /// to the Peer in raft-rs. We need this flag to handle the metrics
+    /// `RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE` correctly because raft-rs can
+    /// reset `max_apply_unpersisted_log_limit` to 0 when it demotes from
+    /// leader.
+    enable_apply_unpersisted_log_state: bool,
+    /// The minimum raft index after which apply unpersisted raft log can be
+    /// enabled. We force disable apply unpersisted raft log in following 2
+    /// situation:
+    /// 1) Raft term changes. In this case, the min index is set to the current
+    ///    last index. This is to let apply unpersisted log only happen within
+    ///    the same term so it's easier to if any applied but not persisted logs
+    ///    has changed in which case we should just panic to avoid data
+    ///    inconsistency.
+    /// 2) Propose PrepareMerge. In this case, the min index is set to that raft
+    ///    log's index. This is to make online unsafe recovery easier when
+    ///    region state is PrepareMerge.
+    pub min_safe_index_for_unpersisted_apply: u64,
+
     /// Index of last scheduled committed raft log.
     pub(crate) last_applying_idx: u64,
     /// The index of the latest urgent proposal index.
@@ -537,6 +560,21 @@ pub(crate) struct Peer {
     /// Send to these peers to check whether itself is stale.
     pub check_stale_conf_ver: u64,
     pub check_stale_peers: Vec<metapb::Peer>,
+
+    /// Used for checking whether the peer is busy on apply.
+    /// * `None` => the peer has no pending logs for apply or already finishes
+    ///   applying.
+    /// * `Some(false)` => initial state, not be recorded.
+    /// * `Some(true)` => busy on apply, and already recorded.
+    pub busy_on_apply: Option<bool>,
+    /// The index of last commited idx in the leader. It's used to check whether
+    /// this peer has raft log gaps and whether should be marked busy on
+    /// apply.
+    pub last_leader_committed_idx: Option<u64>,
+    /// Last time when this follower sent read index to fetch leader committed
+    /// index for busy-on-apply checking.
+    pub last_fetch_leader_committed_idx_time: Option<Instant>,
+
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
     pub(crate) last_active_time: tikv_util::time::Instant,
@@ -568,21 +606,21 @@ impl Peer {
         let first = ps.first_index();
         let truncated = ps.truncated_index();
         let truncated_term = ps.truncated_term();
-        let last = ps.last_index();
+        let last_index = ps.last_index();
         let last_term = ps.last_term();
-        let commit = ps.commit_index();
+        let committed_index = ps.commit_index();
 
         let applied_index = ps.applied_index();
         info!(
-            "{} new peer storage first:{} truncated:{} trunc_term:{} last:{}, last_term:{}, applied: {}, commit: {}",
+            "{} new peer storage first:{} truncated:{} trunc_term:{} last_index:{}, last_term:{}, applied_index: {}, committed_index: {}",
             ps.tag(),
             first,
             truncated,
             truncated_term,
-            last,
+            last_index,
             last_term,
             applied_index,
-            commit,
+            committed_index,
         );
 
         let raft_cfg = raft::Config {
@@ -598,6 +636,9 @@ impl Peer {
             skip_bcast_commit: true,
             pre_vote: cfg.prevote,
             max_committed_size_per_ready: MAX_COMMITTED_SIZE_PER_READY,
+            // always disable applying unpersisted log at initialization,
+            // will enable it after applying to the current last_index.
+            max_apply_unpersisted_log_limit: 0,
             ..Default::default()
         };
 
@@ -625,6 +666,9 @@ impl Peer {
             delay_destroy_merged_target: None,
             reported_leader_id: 0,
             leader_missing_time: Some(Instant::now()),
+            max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
+            enable_apply_unpersisted_log_state: false,
+            min_safe_index_for_unpersisted_apply: last_index,
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
@@ -650,6 +694,9 @@ impl Peer {
             want_rollback_merge_peers: Default::default(),
             check_stale_conf_ver: 0,
             check_stale_peers: vec![],
+            busy_on_apply: Some(false),
+            last_leader_committed_idx: None,
+            last_fetch_leader_committed_idx_time: None,
             encryption_key,
             encryption_buf: vec![],
             last_active_time: tikv_util::time::Instant::now_coarse(),
@@ -1483,6 +1530,13 @@ impl Peer {
                     self.heartbeat_pd(ctx);
                 }
                 StateRole::Follower => {
+                    if self.busy_on_apply.is_none() {
+                        let mut status = ctx.global.busy_apply_status.lock().unwrap();
+                        if status.rearm_peer_apply_tracking(self.peer_id()) {
+                            self.busy_on_apply = Some(false);
+                        }
+                    }
+                    self.reset_last_leader_committed_idx_tracking();
                     self.leader_lease.expire();
                     PdRunner::set_storage_size_metric(
                         self.region().get_id(),
@@ -1546,6 +1600,9 @@ impl Peer {
 
         self.read_progress
             .update_leader_info(leader_id, term, self.region());
+        // TODO: Set last_index as the min_index may not be correct on follower,
+        // need to further consider a better solution.
+        self.disable_apply_unpersisted_log(self.raft_group.raft.raft_log.last_index());
     }
 
     pub fn insert_peer_cache(&mut self, peer: metapb::Peer) {
@@ -2868,6 +2925,7 @@ impl Peer {
                     Arc::new(new_reader)
                 });
             }
+            self.maybe_update_apply_unpersisted_log_state(applied_index);
         }
     }
 
@@ -3232,6 +3290,9 @@ impl Peer {
                         .post_propose(cmd_type, idx, self.term());
                 }
                 self.push_proposal(ctx, p);
+                if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
+                    self.disable_apply_unpersisted_log(idx);
+                }
                 true
             }
         }
@@ -4129,6 +4190,100 @@ impl Peer {
         if self.check_stale_conf_ver < check_conf_ver {
             self.check_stale_conf_ver = check_conf_ver;
             self.check_stale_peers = check_peers;
+        }
+    }
+
+    pub fn update_last_leader_committed_idx(&mut self, committed_index: u64) {
+        if self.is_leader() {
+            // Ignore.
+            return;
+        }
+
+        let local_committed_index = self.get_store().commit_index();
+        if committed_index < local_committed_index {
+            debug!(
+                "stale committed index";
+                "region_id" => self.region().get_id(),
+                "peer_id" => self.peer_id(),
+                "last_committed_index" => committed_index,
+                "local_index" => local_committed_index,
+            );
+        } else {
+            self.last_leader_committed_idx = Some(committed_index);
+            self.last_fetch_leader_committed_idx_time = None;
+            debug!(
+                "update last committed index from leader";
+                "region_id" => self.region().get_id(),
+                "peer_id" => self.peer_id(),
+                "last_committed_index" => committed_index,
+                "local_index" => local_committed_index,
+            );
+        }
+    }
+
+    pub fn needs_update_last_leader_committed_idx(&self) -> bool {
+        self.busy_on_apply.is_some() && self.last_leader_committed_idx.is_none()
+    }
+
+    #[inline]
+    pub fn reset_last_leader_committed_idx_tracking(&mut self) {
+        self.last_leader_committed_idx = None;
+        self.last_fetch_leader_committed_idx_time = None;
+    }
+
+    #[inline]
+    pub fn can_fetch_last_leader_committed_idx(&self, retry_interval: Duration) -> bool {
+        self.last_fetch_leader_committed_idx_time
+            .is_none_or(|last_fetch| last_fetch.saturating_elapsed() >= retry_interval)
+    }
+
+    #[inline]
+    pub fn mark_fetch_last_leader_committed_idx(&mut self) {
+        self.last_fetch_leader_committed_idx_time = Some(Instant::now_coarse());
+    }
+
+    #[inline]
+    pub fn maybe_update_apply_unpersisted_log_state(&mut self, applied_index: u64) {
+        if self.min_safe_index_for_unpersisted_apply > 0
+            && self.min_safe_index_for_unpersisted_apply <= applied_index
+        {
+            if self.max_apply_unpersisted_log_limit > 0
+                && self
+                    .raft_group
+                    .raft
+                    .raft_log
+                    .max_apply_unpersisted_log_limit
+                    == 0
+            {
+                STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.inc();
+                self.enable_apply_unpersisted_log_state = true;
+            }
+            self.raft_group
+                .raft
+                .set_max_apply_unpersisted_log_limit(self.max_apply_unpersisted_log_limit);
+            self.min_safe_index_for_unpersisted_apply = 0;
+        }
+    }
+
+    #[inline]
+    pub fn disable_apply_unpersisted_log(&mut self, min_enable_index: u64) {
+        self.min_safe_index_for_unpersisted_apply =
+            std::cmp::max(self.min_safe_index_for_unpersisted_apply, min_enable_index);
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .max_apply_unpersisted_log_limit
+            > 0
+        {
+            self.raft_group.raft.set_max_apply_unpersisted_log_limit(0);
+        }
+        // NOTE: `max_apply_unpersisted_log_limit` can be reset in raft-rs when leader
+        // demote to follower, in this case, we should still decrease the
+        // metrics counter.
+        if self.enable_apply_unpersisted_log_state {
+            self.enable_apply_unpersisted_log_state = false;
+            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.dec();
         }
     }
 }

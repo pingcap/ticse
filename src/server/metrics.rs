@@ -65,6 +65,7 @@ make_auto_flush_static_metric! {
         read_index,
         check_leader,
         batch_commands,
+        get_health_feedback,
     }
 
     pub label_enum GcCommandKind {
@@ -457,6 +458,11 @@ lazy_static! {
         "tikv_snapshot_limit_transport_bytes",
         "Total snapshot limit transport used",
         &["type"],
+    )
+    .unwrap();
+    pub static ref MEMORY_LIMIT_GAUGE: Gauge = register_gauge!(
+        "tikv_server_memory_quota_bytes",
+        "Total memory bytes quota for TiKV server"
     )
     .unwrap();
 }

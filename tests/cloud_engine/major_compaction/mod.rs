@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use api_version::ApiV2;
+use bytes::BufMut;
 use kvengine::{CF_LEVELS, ShardStats, WRITE_CF};
 use kvproto::{
     pdpb::CheckPolicy,
@@ -12,7 +13,7 @@ use pd_client::PdClient;
 use rfstore::store::CustomBuilder;
 use test_cloud_server::ServerCluster;
 use test_pd_client::PdClientExt;
-use tikv_util::time::Instant;
+use tikv_util::{codec::number::NumberEncoder, time::Instant};
 
 use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val, request_major_compact_on_store};
 
@@ -89,6 +90,64 @@ fn test_major_compaction() {
         Duration::from_secs(6)
     ));
     assert!(!major_compacted(&cluster, &nodes, ks1_r2.get_id()));
+
+    cluster.stop();
+}
+
+#[test]
+fn test_major_compaction_with_table_id() {
+    let (mut cluster, nodes) = prepare_cluster();
+    let mut client = cluster.new_client();
+    let pd_client = cluster.get_pd_client();
+
+    // Prepare 1 keyspace with 2 regions split by table id boundary.
+    let region0 = pd_client.get_all_regions().first().unwrap().clone();
+    let keyspace_id = 1;
+    let table_id_1 = 1;
+    let table_id_2 = 2;
+    let keys = vec![
+        ApiV2::get_txn_keyspace_prefix(keyspace_id),
+        table_prefix_key(keyspace_id, table_id_2),
+        ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+    ];
+    let split_keys = keys
+        .into_iter()
+        .map(|k| txn_types::Key::from_raw(&k).into_encoded())
+        .collect::<Vec<_>>();
+    pd_client.must_split_region(region0, CheckPolicy::Usekey, split_keys.clone());
+    cluster.wait_pd_region_min_count(split_keys.len() + 1);
+
+    // Write keys for table_id_1. Its region starts from keyspace prefix (not the
+    // table prefix), which should still be selected by the status-server
+    // /major-compact?table_id=... endpoint.
+    client.put_kv(
+        0..1000,
+        i_to_key_with_keyspace_and_table_id(keyspace_id, table_id_1),
+        i_to_val,
+    );
+
+    let table_1_region = pd_client.get_region(&split_keys[0]).unwrap();
+    let table_2_region = pd_client.get_region(&split_keys[1]).unwrap();
+
+    flush_memtable(&cluster, &nodes, table_1_region.get_id());
+
+    let stores = pd_client.get_all_stores(true).unwrap();
+    let runtime = new_tokio_runtime();
+    for store in &stores {
+        let query = format!(
+            "major_compact=true&keyspace_id={}&table_id={}",
+            keyspace_id, table_id_1
+        );
+        runtime.block_on(request_major_compact_on_store(store, query.as_str(), false));
+    }
+
+    assert!(wait_for_major_compaction(
+        &cluster,
+        &nodes,
+        table_1_region.get_id(),
+        Duration::from_secs(6)
+    ));
+    assert!(!major_compacted(&cluster, &nodes, table_2_region.get_id()));
 
     cluster.stop();
 }
@@ -200,4 +259,22 @@ fn new_tokio_runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+fn table_prefix_key(keyspace_id: u32, table_id: i64) -> Vec<u8> {
+    let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    key.put_u8(b't');
+    key.encode_i64(table_id).unwrap();
+    key
+}
+
+fn i_to_key_with_keyspace_and_table_id(
+    keyspace_id: u32,
+    table_id: i64,
+) -> impl Fn(usize) -> Vec<u8> {
+    move |i: usize| -> Vec<u8> {
+        let mut key = table_prefix_key(keyspace_id, table_id);
+        key.extend(format!("r{:08}", i).into_bytes());
+        key
+    }
 }

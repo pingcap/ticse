@@ -165,8 +165,12 @@ pub struct Config {
     pub grpc_connection_idle_time: ReadableDuration,
     // When the coprocessor response reached this value, we update paging_size to return early.
     pub cop_max_resp_size: ReadableSize,
+    // Deprecated for nextgen.
+    #[online_config(skip)]
     /// How many snapshots can be sent concurrently.
     pub concurrent_send_snap_limit: usize,
+    // Deprecated for nextgen.
+    #[online_config(skip)]
     /// How many snapshots can be recv concurrently.
     pub concurrent_recv_snap_limit: usize,
     #[online_config(skip)]
@@ -183,7 +187,9 @@ pub struct Config {
     pub end_point_request_max_handle_duration: ReadableDuration,
     #[online_config(skip)]
     pub end_point_max_concurrency: usize,
+    // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
+    // Deprecated for next-gen
     pub snap_max_total_size: ReadableSize,
     #[online_config(skip)]
     pub stats_concurrency: usize,
@@ -227,6 +233,12 @@ pub struct Config {
 
     #[online_config(skip)]
     pub push_metrics_interval: ReadableDuration,
+
+    #[doc(hidden)]
+    #[online_config(skip)]
+    /// Minimum interval to send health feedback information in each
+    /// `BatchCommands` gRPC stream. 0 to disable sending health feedback.
+    pub health_feedback_interval: ReadableDuration,
 
     // Server labels to specify some attributes about this server.
     #[online_config(skip)]
@@ -314,6 +326,7 @@ impl Default for Config {
             simplify_metrics: false,
             push_metrics_addr: "".to_owned(),
             push_metrics_interval: ReadableDuration::secs(30),
+            health_feedback_interval: ReadableDuration::secs(1),
         }
     }
 }
@@ -459,6 +472,8 @@ impl Config {
 pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
+    // for handling `cop_max_resp_size`
+    copr_config_manager: Box<dyn ConfigManager>,
 }
 
 unsafe impl Send for ServerConfigManager {}
@@ -468,10 +483,12 @@ impl ServerConfigManager {
     pub fn new(
         config: Arc<VersionTrack<Config>>,
         grpc_mem_quota: ResourceQuota,
+        copr_config_manager: Box<dyn ConfigManager>,
     ) -> ServerConfigManager {
         ServerConfigManager {
             config,
             grpc_mem_quota,
+            copr_config_manager,
         }
     }
 }
@@ -489,6 +506,9 @@ impl ConfigManager for ServerConfigManager {
                     .clone()
                     .resize_memory(mem_quota.0 as usize);
             }
+
+            // Dispatch coprocessor config.
+            self.copr_config_manager.dispatch(c.clone())?;
         }
         info!("server configuration changed"; "change" => ?c);
         Ok(())

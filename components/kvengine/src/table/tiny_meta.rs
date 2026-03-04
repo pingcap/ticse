@@ -1567,7 +1567,7 @@ mod tests {
         }
 
         let mut buf = Vec::with_capacity(builder.estimated_size());
-        let res = builder.finish(0, &mut buf);
+        let res = builder.finish(0, &mut buf).unwrap();
         let file_data = Bytes::from(buf);
         (
             file_data,
