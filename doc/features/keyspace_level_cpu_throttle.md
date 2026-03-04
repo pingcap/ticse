@@ -28,7 +28,7 @@ For TiDB Cloud Essential, there is a resource control and isolation [solution](h
 - When the water level remains high, all cop requests of the detected top keyspace will be offloaded to remote execution.
     
 
-However, this resource control machanism remains coarse-grained and cannot completely isolate the impacts among multiple keyspaces.
+However, this resource control mechanism remains coarse-grained and cannot completely isolate the impacts among multiple keyspaces.
 
   
 
@@ -406,7 +406,11 @@ impl KeyspaceCpuThrottler {
 }
 ```
 
-  
+> **Note:** The Rust code above is *illustrative pseudocode* for the keyspace-level
+> CPU throttling design. It is not a verbatim representation of the current
+> implementation or exact API names (for example, the real types are
+> `CpuThrottleConfig`/`CpuThrottleSettings`). Refer to the source code for the
+> authoritative definitions. 
 
 ### Runtime token management and per-future CPU accounting
 

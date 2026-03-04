@@ -121,6 +121,10 @@ impl ReadLimiter {
         self.cpu_throttle_manager.read().unwrap().clone()
     }
 
+    pub fn is_cpu_throttle_enabled(&self) -> bool {
+        self.cpu_throttle_manager.read().unwrap().is_some()
+    }
+
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);
