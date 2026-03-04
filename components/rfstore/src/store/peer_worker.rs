@@ -1135,7 +1135,7 @@ impl ApplyObserver for ApplyLogger {
         write_cf.iterate(|entry, buf| {
             let entry_key = entry.key(buf);
             let user_meta = kvengine::UserMeta::from_slice(entry.user_meta(buf));
-            debug!("{} add_row", tag;
+            info!("{} add_row", tag;
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "start_ts" => user_meta.start_ts,
@@ -1148,7 +1148,7 @@ impl ApplyObserver for ApplyLogger {
             let entry_key = entry.key(buf);
 
             if entry.value(buf).is_empty() {
-                info!("{} add_lock (untrack)", tag;
+                debug!("{} add_lock (untrack)", tag;
                     "key" => LogValue::key(entry_key),
                     "version" => entry.version,
                     "log_index" => log_index,
@@ -1157,7 +1157,7 @@ impl ApplyObserver for ApplyLogger {
             }
 
             let lock = Lock::parse(entry.value(buf)).unwrap();
-            info!("{} add_lock", tag;
+            debug!("{} add_lock", tag;
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "lock.ts" => lock.ts,
@@ -1184,7 +1184,7 @@ impl ApplyObserver for ApplyLogger {
             || admin.has_rollback_merge()
         {
             let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
-            debug!("{} on apply admin {:?}", tag, admin; "log_index" => log_index);
+            info!("{} on apply admin {:?}", tag, admin; "log_index" => log_index);
         }
     }
 

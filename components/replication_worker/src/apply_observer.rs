@@ -250,7 +250,7 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        trace!("{} add_row", self.tag();
+        debug!("{} add_row", self.tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "start_ts" => user_meta.start_ts,
@@ -268,7 +268,7 @@ impl EventBuilder {
         if entry.value(buf).is_empty() {
             self.tracked_locks.push((entry_key.to_vec(), 0));
 
-            debug!("{} add_lock (untrack)", self.tag();
+            trace!("{} add_lock (untrack)", self.tag();
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "log_index" => self.index,
@@ -291,7 +291,7 @@ impl EventBuilder {
         self.tracked_locks
             .push((entry_key.to_vec(), lock.ts.into_inner()));
 
-        debug!("{} add_lock", self.tag();
+        trace!("{} add_lock", self.tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "lock.ts" => lock.ts,
@@ -316,7 +316,7 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        trace!("{} add_txn_file_row", self.tag();
+        debug!("{} add_txn_file_row", self.tag();
             "key" => LogValue::key(key),
             "commit_ts" => value.version,
             "start_ts" => start_ts,
@@ -329,7 +329,7 @@ impl EventBuilder {
         self.tracked_locks
             .push((key.to_vec(), lock_ts.into_inner()));
 
-        debug!("{} track_txn_file_lock", self.tag();
+        trace!("{} track_txn_file_lock", self.tag();
             "key" => LogValue::key(key),
             "lock_ts" => lock_ts,
             "log_index" => self.index,
@@ -340,7 +340,7 @@ impl EventBuilder {
     fn untrack_txn_file_lock(&mut self, key: &[u8], start_ts: u64) {
         self.tracked_locks.push((key.to_vec(), 0));
 
-        debug!("{} untrack_txn_file_lock", self.tag();
+        trace!("{} untrack_txn_file_lock", self.tag();
             "key" => LogValue::key(key),
             "start_ts" => start_ts,
             "log_index" => self.index,

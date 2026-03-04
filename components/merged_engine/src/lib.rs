@@ -1344,14 +1344,14 @@ impl MergedEngine {
                 if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
                     let origin_commit = raft_state.get_commit();
                     if progress.update_commit_index(origin_commit) {
-                        debug!(
+                        trace!(
                             "{} update_wal: advance commit index {}",
                             tag, progress.commit_index; "origin" => %origin_tag);
                     }
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
-                        debug!("{} update_wal: insert log index {}", tag, log_op.index; "origin" => %origin_tag);
+                        trace!("{} update_wal: insert log index {}", tag, log_op.index; "origin" => %origin_tag);
                         progress.upsert_entry(tag, log_op.index, log_op.term, || log_op.clone().into());
                     }
                 });
