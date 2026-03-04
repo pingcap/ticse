@@ -310,9 +310,12 @@ impl BlobTableBuilder {
     }
 
     fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> Result<()> {
-        // Note: on error, `compressed_buf` content is unspecified/invalid.
-        // Callers should treat it as scratch and overwrite it before reuse.
-        lz4_compress_append(uncompressed, compressed_buf)
+        let origin_len = compressed_buf.len();
+        if let Err(e) = lz4_compress_append(uncompressed, compressed_buf) {
+            compressed_buf.truncate(origin_len);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn compress_zstd(
@@ -320,9 +323,12 @@ impl BlobTableBuilder {
         compression_lvl: i32,
         compressed_buf: &mut Vec<u8>,
     ) -> Result<()> {
-        // Note: on error, `compressed_buf` content is unspecified/invalid.
-        // Callers should treat it as scratch and overwrite it before reuse.
-        zstd_compress_append(uncompressed, compression_lvl, compressed_buf)
+        let origin_len = compressed_buf.len();
+        if let Err(e) = zstd_compress_append(uncompressed, compression_lvl, compressed_buf) {
+            compressed_buf.truncate(origin_len);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {

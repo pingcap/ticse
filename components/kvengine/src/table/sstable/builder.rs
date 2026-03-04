@@ -878,8 +878,6 @@ impl BlockBuilder {
     }
 
     fn compress_lz4(&mut self) -> Result<()> {
-        // Note: on error, the buffer content is unspecified/invalid.
-        // Callers must reset (or drop) the builder before reusing it.
         let src_len = self.compression_buf.len();
         let origin_len = self.buf.len();
         self.buf.put_u32_le(src_len as u32);
@@ -891,9 +889,14 @@ impl BlockBuilder {
     }
 
     fn compress_zstd(&mut self) -> Result<()> {
-        // Note: on error, the buffer content is unspecified/invalid.
-        // Callers must reset (or drop) the builder before reusing it.
-        zstd_compress_append(&self.compression_buf, self.compression_lvl, &mut self.buf)
+        let origin_len = self.buf.len();
+        if let Err(e) =
+            zstd_compress_append(&self.compression_buf, self.compression_lvl, &mut self.buf)
+        {
+            self.buf.truncate(origin_len);
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -911,15 +914,16 @@ pub(crate) fn lz4_compress_bound_checked(src_len: usize) -> Result<i32> {
 }
 
 pub(crate) unsafe fn lz4_compress_checked(
-    dst: *mut libc::c_char,
-    dst_capacity: i32,
     src: *const libc::c_char,
     src_len: i32,
-    input_size: usize,
+    dst: *mut libc::c_char,
+    dst_capacity: i32,
 ) -> Result<usize> {
     let size = lz4::liblz4::LZ4_compress_default(src, dst, src_len, dst_capacity);
     if size <= 0 {
-        return Err(Error::Lz4CompressionFailed { input_size });
+        return Err(Error::Lz4CompressionFailed {
+            input_size: src_len as usize,
+        });
     }
     Ok(size as usize)
 }
@@ -936,11 +940,10 @@ pub(crate) fn lz4_compress_append(src: &[u8], dst: &mut Vec<u8>) -> Result<()> {
         dst.reserve(compress_bound as usize);
         let dst_ptr = dst.as_mut_ptr().add(dst_off) as *mut libc::c_char;
         let size = lz4_compress_checked(
-            dst_ptr,
-            compress_bound,
             src.as_ptr() as *const libc::c_char,
             src_len_i32,
-            src_len,
+            dst_ptr,
+            compress_bound,
         )?;
         dst.set_len(dst_off + size);
     }
@@ -963,10 +966,10 @@ pub(crate) fn zstd_compress_bound_checked(src_len: usize) -> Result<usize> {
 }
 
 pub(crate) unsafe fn zstd_compress_checked(
-    dst: *mut libc::c_void,
-    dst_capacity: usize,
     src: *const libc::c_void,
     src_len: usize,
+    dst: *mut libc::c_void,
+    dst_capacity: usize,
     compression_lvl: libc::c_int,
 ) -> Result<usize> {
     let size = zstd_sys::ZSTD_compress(dst, dst_capacity, src, src_len, compression_lvl);
@@ -995,10 +998,10 @@ pub(crate) fn zstd_compress_append(
         dst.reserve(compress_bound);
         let dst_ptr = dst.as_mut_ptr().add(dst_off) as *mut libc::c_void;
         let size = zstd_compress_checked(
-            dst_ptr,
-            compress_bound,
             src.as_ptr() as *const libc::c_void,
             src_len,
+            dst_ptr,
+            compress_bound,
             compression_lvl as libc::c_int,
         )?;
         dst.set_len(dst_off + size);
@@ -1419,10 +1422,10 @@ mod tests {
         let mut dst = Vec::<u8>::with_capacity(1);
         let err = unsafe {
             zstd_compress_checked(
-                dst.as_mut_ptr() as *mut libc::c_void,
-                dst.capacity(),
                 src.as_ptr() as *const libc::c_void,
                 src.len(),
+                dst.as_mut_ptr() as *mut libc::c_void,
+                dst.capacity(),
                 3,
             )
             .unwrap_err()
@@ -1471,11 +1474,10 @@ mod tests {
         let mut dst = Vec::<u8>::with_capacity(1);
         let err = unsafe {
             lz4_compress_checked(
-                dst.as_mut_ptr() as *mut libc::c_char,
-                dst.capacity() as i32,
                 src.as_ptr() as *const libc::c_char,
                 src.len() as i32,
-                src.len(),
+                dst.as_mut_ptr() as *mut libc::c_char,
+                dst.capacity() as i32,
             )
             .unwrap_err()
         };
