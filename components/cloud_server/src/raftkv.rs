@@ -581,46 +581,40 @@ impl Engine for RaftKv {
         cmd.set_requests(vec![req].into());
         let tracker = get_tls_tracker_token();
         if res.is_ok() {
-            res = self
-                .router
-                .read(
-                    ctx.read_id,
-                    cmd,
-                    StoreCallback::read(Box::new(move |resp| {
-                        let res = on_read_result(resp).map_err(Error::into);
-                        if res.is_ok() {
-                            let elapse = begin_instant.saturating_elapsed_secs();
-                            GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
-                                if tracker.metrics.read_index_propose_wait_nanos > 0 {
+            self.reader.read(
+                ctx.read_id,
+                cmd,
+                StoreCallback::read(Box::new(move |resp| {
+                    let res = on_read_result(resp).map_err(Error::into);
+                    if res.is_ok() {
+                        let elapse = begin_instant.saturating_elapsed_secs();
+                        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+                            if tracker.metrics.read_index_propose_wait_nanos > 0 {
+                                ASYNC_REQUESTS_DURATIONS_VEC
+                                    .snapshot_read_index_propose_wait
+                                    .observe(
+                                        tracker.metrics.read_index_propose_wait_nanos as f64
+                                            / 1_000_000_000.0,
+                                    );
+                                // snapshot may be handled by lease read in raftstore
+                                if tracker.metrics.read_index_confirm_wait_nanos > 0 {
                                     ASYNC_REQUESTS_DURATIONS_VEC
-                                        .snapshot_read_index_propose_wait
+                                        .snapshot_read_index_confirm
                                         .observe(
-                                            tracker.metrics.read_index_propose_wait_nanos as f64
+                                            tracker.metrics.read_index_confirm_wait_nanos as f64
                                                 / 1_000_000_000.0,
                                         );
-                                    // snapshot may be handled by lease read in raftstore
-                                    if tracker.metrics.read_index_confirm_wait_nanos > 0 {
-                                        ASYNC_REQUESTS_DURATIONS_VEC
-                                            .snapshot_read_index_confirm
-                                            .observe(
-                                                tracker.metrics.read_index_confirm_wait_nanos
-                                                    as f64
-                                                    / 1_000_000_000.0,
-                                            );
-                                    }
-                                } else if tracker.metrics.local_read {
-                                    ASYNC_REQUESTS_DURATIONS_VEC
-                                        .snapshot_local_read
-                                        .observe(elapse);
                                 }
-                            });
-                            ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
-                            ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
-                        }
-                        cb(res);
-                    })),
-                )
-                .map_err(kv::Error::from);
+                            } else if tracker.metrics.local_read {
+                                ASYNC_REQUESTS_DURATIONS_VEC.snapshot_local_read.observe(elapse);
+                            }
+                        });
+                        ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
+                        ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
+                    }
+                    cb(res);
+                })),
+            );
         }
         async move {
             let res = match res {

@@ -49,7 +49,6 @@ use raftstore::{
     store::{
         RegionReadProgressRegistry,
         local_metrics::{RaftMetrics, TimeTracker},
-        metrics::RaftEventDurationType,
         util::{self, is_initial_msg, is_region_initialized},
     },
 };

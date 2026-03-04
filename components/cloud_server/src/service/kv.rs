@@ -1763,10 +1763,9 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             label,
             begin,
             source,
-            sent,
         } = measure;
         let elapsed = now.saturating_duration_since(begin);
-        let wait = now.saturating_duration_since(sent);
+        let wait = elapsed;
         GRPC_MSG_HISTOGRAM_STATIC
             .get(label)
             .observe(elapsed.as_secs_f64());

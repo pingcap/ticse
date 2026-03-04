@@ -43,7 +43,6 @@ use tikv_util::{
     debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
-    time::duration_to_sec,
     trace, warn,
     worker::Scheduler,
 };

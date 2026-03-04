@@ -20,9 +20,7 @@ use raftstore::store::{
     local_metrics::{RaftMetrics, TimeTracker},
 };
 use smallvec::{SmallVec, smallvec};
-use strum::{EnumCount, EnumVariantNames};
 use tikv_util::time::Instant;
-use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 
 use super::{Peer, PeerInbox, RaftApplyState};
