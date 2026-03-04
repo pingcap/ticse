@@ -279,7 +279,7 @@ impl EventBuilder {
         if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
             // Note: other lock types is not tracked, but will still be untracked.
             // The resolver can handle this case.
-            debug!("{} add_lock (skip)", self.tag();
+            trace!("{} add_lock (skip)", self.tag();
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "lock.ts" => lock.ts,
