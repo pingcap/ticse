@@ -745,7 +745,9 @@ impl ShardMeta {
         let ingest_tables = ingest_files.get_table_creates();
         for ingest_file in ingest_tables {
             for (existed_file_id, existed_file) in self.files.iter().filter(|(_, file)| {
-                file.get_cf() == WRITE_CF as i32 && file.get_level() == ingest_file.get_level()
+                file.get_cf() == WRITE_CF as i32
+                    && file.get_level() == ingest_file.get_level()
+                    && file.is_sst_file()
             }) {
                 if existed_file
                     .data_bound()
@@ -2864,6 +2866,18 @@ mod tests {
             let overlap = meta.check_overlap_for_load_data(&ingest_files);
             assert_eq!(overlap, expected, "case {}", idx);
         }
+
+        // Columnar file may share same cf/level metadata fields in `files`, but it
+        // should not participate in SST load-data overlap checks.
+        let mut meta = ShardMeta::default();
+        let mut col = kvenginepb::ColumnarCreate::new();
+        col.set_id(100);
+        col.set_level(WRITE_CF_BOTTOM_LEVEL);
+        let (smallest, biggest) = make_smallest_biggest(&(1, 1));
+        col.set_smallest(smallest);
+        col.set_biggest(biggest);
+        meta.add_file(100, FileMeta::from_columnar_table(&col));
+        assert_eq!(meta.check_overlap_for_load_data(&ingest_files), None);
     }
 
     #[test]
