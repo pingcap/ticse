@@ -248,8 +248,11 @@ pub struct LazyLoadConfig {
     /// and the load+recover stage (ingest + raft-log recovery into kvengine).
     pub load_shard_concurrency_limit: usize,
 
-    /// Timeout for a single region shard load attempt (prepare + load +
-    /// recover).
+    /// Timeout budget for a single region shard load attempt's acquire+prepare
+    /// stages.
+    ///
+    /// Note: the subsequent synchronous `load_region_shard` call is executed on
+    /// the replication worker loop and is not bounded by this timeout.
     pub shard_load_timeout: ReadableDuration,
 
     /// Maximum number of pending CDC register requests per region while waiting
@@ -442,7 +445,7 @@ impl ReplicationWorker {
         conn_id: ConnId,
         request: ChangeDataRequest,
     ) -> bool {
-        let tag = self.get_region_tag(region_id, request.get_region_epoch().version);
+        let tag = self.get_region_tag(region_id, request.get_region_epoch().get_version());
         let per_region_limit = self.config.lazy_load.pending_registers_per_region_limit;
         let total_limit = self.config.lazy_load.pending_registers_total_limit;
         let Some(lazy_state) = self.lazy_state_mut() else {
@@ -551,10 +554,9 @@ impl ReplicationWorker {
 
         let runtime = self.runtime.handle().clone();
         let tx = self.tx.clone();
+        let scheduler = self.scheduler();
         let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
         let kv = self.merged_engine.get_kv();
-        let raft = self.merged_engine.get_raft();
-        let merged_store_id = self.merged_store_id();
         tokio::spawn(tikv_util::init_task_local(async move {
             let elapsed = started_at.saturating_elapsed();
             let Some(remaining) = timeout.checked_sub(elapsed) else {
@@ -611,31 +613,26 @@ impl ReplicationWorker {
 
             let prepare_task = runtime.spawn_blocking(move || {
                 tikv_util::init_task_local_sync(|| {
-                    let Some(meta) = rfstore::store::peer_storage::load_engine_meta(
-                        &raft,
-                        merged_store_id,
-                        region_id,
-                    ) else {
-                        // Meta is not ready yet (e.g. a newly inserted split child has not
-                        // been preprocessed by `sync_merged`).
-                        //
-                        // Tradeoff: fail this attempt early and rely on TiCDC register retry
-                        // (`server_is_busy`) instead of waiting here for internal readiness.
-                        // This keeps the pipeline simple, but can increase client retry churn
-                        // when meta lag is sustained.
-                        return Err(Error::MergedEngineError(
-                            merged_engine::Error::ShardMetaNotReady(region_id),
-                        ));
-                    };
                     let mut metas = HashMap::default();
-                    metas.insert(meta.id, meta);
-                    kv.prepare_shards(&metas).map_err(|e| {
-                        Error::OtherError(box_err!(
-                            "prepare shard meta failed, region {}: {:?}",
-                            region_id,
-                            e
-                        ))
-                    })?;
+                    for _ in 0..2 {
+                        // Fetch latest shard meta through the main loop so this per-region
+                        // path follows the same consistency model as keyspace-meta loading.
+                        let meta =
+                            Self::load_region_shard_meta_via_scheduler(region_id, &scheduler)?;
+                        let mut latest = StdHashMap::with_capacity(1);
+                        latest.insert(meta.id, meta);
+                        Self::retain_and_diff_shard_metas(&mut metas, latest);
+                        if metas.is_empty() {
+                            continue;
+                        }
+                        kv.prepare_shards(&metas).map_err(|e| {
+                            Error::OtherError(box_err!(
+                                "prepare shard meta failed, region {}: {:?}",
+                                region_id,
+                                e
+                            ))
+                        })?;
+                    }
                     Ok(())
                 })
             });
@@ -678,6 +675,13 @@ impl ReplicationWorker {
     fn record_shard_load_attempt_result(state: &InFlightShardLoadState, result: ShardLoadResult) {
         REP_SHARD_LOAD_DURATION.observe(state.started_at.saturating_elapsed().as_secs_f64());
         result.report_metric();
+    }
+
+    fn record_stale_shard_load_attempt() {
+        // The stale attempt has been superseded by a newer in-flight attempt.
+        // Keep only the result counter to avoid attributing duration to the new
+        // attempt.
+        ShardLoadResult::Canceled.report_metric();
     }
 
     fn finish_in_flight_shard_load(&mut self, region_id: u64, result: ShardLoadResult) {
@@ -742,15 +746,16 @@ impl ReplicationWorker {
             };
             let stale_attempt = state.attempt_token != attempt_token;
             if stale_attempt {
-                // Stale async task result after cancellation or a new scheduling
-                // cycle (e.g. deregister/re-register).
-                //
-                // Only accept stale successes. Stale failures must not fail the
-                // newest pending requests.
-                if prepare_res.is_err() {
-                    ShardLoadResult::Canceled.report_metric();
-                    return Ok(());
+                // Stale async task result after cancellation or a new scheduling cycle
+                // (e.g. deregister/re-register). Keep this attempt isolated from the current
+                // in-flight state.
+                if prepare_res.is_ok() {
+                    // Best-effort optimization: stale success may still materialize shard data,
+                    // so the current attempt can observe "already loaded".
+                    let _ = self.merged_engine.load_region_shard(region_id);
                 }
+                Self::record_stale_shard_load_attempt();
+                return Ok(());
             }
 
             let has_pending_registers = self
@@ -793,57 +798,46 @@ impl ReplicationWorker {
                 return Ok(());
             }
 
-            match self.merged_engine.load_region_shard(region_id) {
-                Ok(()) => {
-                    let shard = match self.merged_engine.get_kv().get_shard(region_id) {
+            let shard = match self.merged_engine.get_kv().get_shard(region_id) {
+                Some(shard) => shard,
+                None => match self.merged_engine.load_region_shard(region_id) {
+                    Ok(()) => match self.merged_engine.get_kv().get_shard(region_id) {
                         Some(shard) => shard,
                         None => {
-                            if stale_attempt {
-                                // A stale load-stage failure must not fail the latest
-                                // pending requests.
-                                ShardLoadResult::Canceled.report_metric();
-                            } else {
-                                let failure = RegionShardLoadFailure::Error(format!(
-                                    "load_region_shard succeeded but shard is missing: {}",
-                                    region_id
-                                ));
-                                self.handle_region_shard_load_failure(region_id, failure);
-                            }
+                            let failure = RegionShardLoadFailure::Error(format!(
+                                "load_region_shard succeeded but shard is missing: {}",
+                                region_id
+                            ));
+                            self.handle_region_shard_load_failure(region_id, failure);
                             return Ok(());
                         }
-                    };
-                    let pending = self.take_pending_registers(region_id);
-                    self.finish_in_flight_shard_load(region_id, ShardLoadResult::Ok);
-                    for PendingRegister { conn_id, request } in pending {
-                        if !self.conns.contains_key(&conn_id) {
-                            continue;
-                        }
-                        // Note: Multiple SpawnScanLocks messages can be queued, but typically only
-                        // one real scan runs.
-                        let request_id = request.request_id;
-                        info!("{} lazy_load: resume register", shard.tag();
-                            "conn" => ?conn_id, "request" => request_id);
-                        if let Err(err) =
-                            self.handle_register_with_shard(request, conn_id, shard.clone())
-                        {
-                            error!("{} lazy_load: resume register failed", shard.tag();
-                                "conn" => ?conn_id, "request" => request_id, "err" => ?err);
-                        }
-                    }
-                    Ok(())
-                }
-                Err(err) => {
-                    if stale_attempt {
-                        // A stale load-stage failure must not fail the latest pending requests.
-                        ShardLoadResult::Canceled.report_metric();
+                    },
+                    Err(err) => {
+                        let failure =
+                            RegionShardLoadFailure::Error(format!("load shard failed: {}", err));
+                        self.handle_region_shard_load_failure(region_id, failure);
                         return Ok(());
                     }
-                    let failure =
-                        RegionShardLoadFailure::Error(format!("load shard failed: {}", err));
-                    self.handle_region_shard_load_failure(region_id, failure);
-                    Ok(())
+                },
+            };
+
+            let pending = self.take_pending_registers(region_id);
+            self.finish_in_flight_shard_load(region_id, ShardLoadResult::Ok);
+            for PendingRegister { conn_id, request } in pending {
+                if !self.conns.contains_key(&conn_id) {
+                    continue;
+                }
+                // Note: Multiple SpawnScanLocks messages can be queued, but typically only
+                // one real scan runs.
+                let request_id = request.request_id;
+                info!("{} lazy_load: resume register", shard.tag();
+                    "conn" => ?conn_id, "request" => request_id);
+                if let Err(err) = self.handle_register_with_shard(request, conn_id, shard.clone()) {
+                    error!("{} lazy_load: resume register failed", shard.tag();
+                        "conn" => ?conn_id, "request" => request_id, "err" => ?err);
                 }
             }
+            Ok(())
         })();
         // Keep the concurrency permit and compaction pause guard alive until the load
         // attempt finishes (including resuming pending registers).

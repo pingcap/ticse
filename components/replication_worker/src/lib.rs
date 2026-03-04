@@ -31,7 +31,7 @@ use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
 use kvengine::{
-    LOCK_CF, Shard, ShardTag, SnapAccess, WRITE_CF,
+    LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF,
     table::{InnerKey, OwnedInnerKey, SnapVersion},
 };
 use kvproto::{
@@ -260,6 +260,10 @@ pub enum CdcMsg {
     LoadKeyspaceShardMetas {
         keyspace_id: u32,
         cb: Box<dyn FnOnce(Result<KeyspaceShardMetas>) + Send>,
+    },
+    LoadRegionShardMeta {
+        region_id: u64,
+        cb: Box<dyn FnOnce(Result<ShardMeta>) + Send>,
     },
     LoadRegionShard {
         region_id: u64,

@@ -563,6 +563,10 @@ impl ReplicationWorker {
                 let res = self.handle_load_keyspace_shard_metas(keyspace_id);
                 cb(res);
             }
+            CdcMsg::LoadRegionShardMeta { region_id, cb } => {
+                let res = self.handle_load_region_shard_meta(region_id);
+                cb(res);
+            }
             CdcMsg::LoadRegionShard {
                 region_id,
                 attempt_token,
@@ -2067,6 +2071,19 @@ impl ReplicationWorker {
             .map_err(|e| -> Error { box_err!("load keyspace metas failed: {:?}", e) })
     }
 
+    fn load_region_shard_meta_via_scheduler(
+        region_id: u64,
+        scheduler: &ReplicationScheduler,
+    ) -> Result<ShardMeta> {
+        let (cb, fut) = tikv_util::mpsc::paired_callback();
+        scheduler.schedule(CdcMsg::LoadRegionShardMeta { region_id, cb });
+        fut.recv()
+            .map_err(|_| -> Error { box_err!("load region {} shard meta canceled", region_id) })?
+            .map_err(|e| -> Error {
+                box_err!("load region {} shard meta failed: {:?}", region_id, e)
+            })
+    }
+
     fn retain_and_diff_shard_metas(
         metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
         latest: StdHashMap<u64 /* region_id */, ShardMeta>,
@@ -2179,6 +2196,26 @@ impl ReplicationWorker {
         self.merged_engine
             .load_keyspace_shard_metas_for_load_mode(keyspace_id)
             .map_err(Into::into)
+    }
+
+    fn handle_load_region_shard_meta(&mut self, region_id: u64) -> Result<ShardMeta> {
+        let raft = self.merged_engine.get_raft();
+        let merged_store_id = self.merged_store_id();
+        let Some(meta) =
+            rfstore::store::peer_storage::load_engine_meta(&raft, merged_store_id, region_id)
+        else {
+            return Err(Error::MergedEngineError(
+                merged_engine::Error::ShardMetaNotReady(region_id),
+            ));
+        };
+        if meta.id != region_id {
+            return Err(Error::OtherError(box_err!(
+                "load region shard meta: meta id mismatch, expect {}, got {}",
+                region_id,
+                meta.id
+            )));
+        }
+        Ok(meta)
     }
 
     // Use force with caution: it should only be used after confirming TiCDC has

@@ -406,6 +406,10 @@ pub(crate) fn get_inner_bounds_from_region(
     }
 
     fn get_outer_end_keyspace_id(outer_end_key: &[u8]) -> Option<u32> {
+        if outer_end_key.is_empty() {
+            // Empty end key do not belong to any keyspace.
+            return None;
+        }
         let keyspace_id = get_outer_keyspace_id(outer_end_key);
         if outer_end_key.len() == KEYSPACE_PREFIX_LEN
             && ApiV2::is_txn_key(outer_end_key)
@@ -1110,6 +1114,21 @@ mod tests {
                 },
             },
             Case {
+                name: "default_keyspace_end_boundary",
+                start_key: encode_bytes(b"a"),
+                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(DEFAULT_KEYSPACE_ID)),
+                expected: Expected::Some {
+                    start_inner: b"a".to_vec(),
+                    end_inner: GLOBAL_SHARD_END_KEY.to_vec(),
+                },
+            },
+            Case {
+                name: "default_keyspace_unbounded_end",
+                start_key: encode_bytes(b"a"),
+                end_key: vec![],
+                expected: Expected::None,
+            },
+            Case {
                 name: "non_default_keyspace",
                 start_key: encode_keyspace_key(non_default_keyspace_id, b"a"),
                 end_key: encode_keyspace_key(non_default_keyspace_id, b"z"),
@@ -1126,6 +1145,12 @@ mod tests {
                     start_inner: b"a".to_vec(),
                     end_inner: GLOBAL_SHARD_END_KEY.to_vec(),
                 },
+            },
+            Case {
+                name: "non_default_keyspace_unbounded_end",
+                start_key: encode_keyspace_key(non_default_keyspace_id, b"a"),
+                end_key: vec![],
+                expected: Expected::None,
             },
             Case {
                 name: "keyspace_mismatch",

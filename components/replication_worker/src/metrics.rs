@@ -196,7 +196,7 @@ lazy_static! {
     pub static ref REP_SHARD_LOAD_DURATION: Histogram = register_histogram!(
         "tikv_cdc_rep_shard_load_duration_seconds",
         "Bucketed histogram of per-region shard load duration (prepare + load + recover)",
-        exponential_buckets(0.01, 2.0, 20).unwrap() // 0.01s ~ 2.9h
+        exponential_buckets(0.01, 2.0, 20).unwrap() // 0.01s ~ 1.46h
     )
     .unwrap();
     pub static ref REP_SHARD_LOAD_TOTAL: RepShardLoadResultCounter = register_static_int_counter_vec!(
