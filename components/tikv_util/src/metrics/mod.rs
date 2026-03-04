@@ -20,7 +20,7 @@ pub use self::process_linux::monitor_process;
 #[cfg(target_os = "linux")]
 mod psi_linux;
 #[cfg(target_os = "linux")]
-pub use self::psi_linux::{monitor_system_psi, PSI_PATH};
+pub use self::psi_linux::{PSI_PATH, monitor_system_psi};
 
 #[cfg(not(target_os = "linux"))]
 mod threads_dummy;

@@ -55,9 +55,9 @@ fn has_cgroup_v2_pressure() -> bool {
 }
 
 use prometheus::{
-    self,
+    self, GaugeVec, Opts,
     core::{Collector, Desc},
-    proto, GaugeVec, Opts,
+    proto,
 };
 
 pub fn monitor_system_psi<S: Into<String>>(namespace: S) -> Result<()> {
