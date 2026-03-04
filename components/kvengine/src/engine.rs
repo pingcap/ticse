@@ -201,7 +201,7 @@ impl Engine {
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
-            available_space_bytes: AtomicU64::new(0),
+            available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
         };
@@ -919,7 +919,7 @@ impl EngineCore {
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
-                    let res = builder.finish(0, &mut buf);
+                    let res = builder.finish(0, &mut buf)?;
                     let level = meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),

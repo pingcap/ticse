@@ -745,7 +745,9 @@ impl ShardMeta {
         let ingest_tables = ingest_files.get_table_creates();
         for ingest_file in ingest_tables {
             for (existed_file_id, existed_file) in self.files.iter().filter(|(_, file)| {
-                file.get_cf() == WRITE_CF as i32 && file.get_level() == ingest_file.get_level()
+                file.get_cf() == WRITE_CF as i32
+                    && file.get_level() == ingest_file.get_level()
+                    && file.is_sst_file()
             }) {
                 if existed_file
                     .data_bound()
@@ -780,6 +782,7 @@ impl ShardMeta {
                     !files_to_delete.contains(id)
                         && file.get_cf() == output_file.get_cf()
                         && file.get_level() == output_file.get_level()
+                        && file.is_sst_file()
                 }) {
                     if existed_file
                         .data_bound()
@@ -2863,6 +2866,18 @@ mod tests {
             let overlap = meta.check_overlap_for_load_data(&ingest_files);
             assert_eq!(overlap, expected, "case {}", idx);
         }
+
+        // Columnar file may share same cf/level metadata fields in `files`, but it
+        // should not participate in SST load-data overlap checks.
+        let mut meta = ShardMeta::default();
+        let mut col = kvenginepb::ColumnarCreate::new();
+        col.set_id(100);
+        col.set_level(WRITE_CF_BOTTOM_LEVEL);
+        let (smallest, biggest) = make_smallest_biggest(&(1, 1));
+        col.set_smallest(smallest);
+        col.set_biggest(biggest);
+        meta.add_file(100, FileMeta::from_columnar_table(&col));
+        assert_eq!(meta.check_overlap_for_load_data(&ingest_files), None);
     }
 
     #[test]
@@ -3509,7 +3524,8 @@ mod tests {
     #[test]
     fn test_check_overlap_for_compaction() {
         use kvenginepb::{
-            ChangeSet, Compaction, MajorCompaction, TableChange, TableCreate, TableDelete,
+            ChangeSet, ColumnarCreate, Compaction, MajorCompaction, TableChange, TableCreate,
+            TableDelete,
         };
 
         // Helper to create a ChangeSet with MajorCompaction
@@ -3682,6 +3698,24 @@ mod tests {
             "Major Case 5: Should detect overlap in one of multiple output files"
         );
 
+        // Major Case 6: Ignore overlap with columnar files at the same cf/level.
+        let mut meta = make_meta_with_files(&[(1, 0, 1, b"key000", b"key049")]);
+        let mut col = ColumnarCreate::new();
+        col.set_id(100);
+        col.set_level(1);
+        col.set_smallest(b"key050".to_vec());
+        col.set_biggest(b"key099".to_vec());
+        meta.add_file(100, FileMeta::from_columnar_table(&col));
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 1)],
+            &[(10, 0, 1, b"key000", b"key099")], // Overlaps with columnar file 100.
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Major Case 6: Should ignore overlap with columnar files"
+        );
+
         // ===== Non-Major Compaction (L0/L1Plus) Tests =====
 
         // Non-Major Case 1: No overlap when output only overlaps with files being
@@ -3743,6 +3777,24 @@ mod tests {
             meta.check_overlap_for_compaction(&cs),
             Some((3, 10)),
             "Non-Major Case 4: Should detect overlap for L0 compaction"
+        );
+
+        // Non-Major Case 5: Ignore overlap with columnar files at output level.
+        let mut meta = make_meta_with_files(&[
+            (1, 0, 0, b"key000", b"key099"), // L0 top
+            (2, 0, 1, b"key000", b"key049"), // L1 bottom to be deleted
+        ]);
+        let mut col = ColumnarCreate::new();
+        col.set_id(101);
+        col.set_level(1);
+        col.set_smallest(b"key050".to_vec());
+        col.set_biggest(b"key099".to_vec());
+        meta.add_file(101, FileMeta::from_columnar_table(&col));
+        let cs = make_non_major_compaction_cs(0, 1, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Non-Major Case 5: Should ignore overlap with columnar files"
         );
     }
 }
