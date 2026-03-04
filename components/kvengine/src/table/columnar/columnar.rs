@@ -381,16 +381,16 @@ pub(crate) struct TableMeta {
 }
 
 impl TableMeta {
-    pub(crate) fn parse(table_id: i64, mut buf: &[u8]) -> Self {
+    pub(crate) fn parse(table_id: i64, mut buf: &[u8]) -> crate::table::Result<Self> {
         let num_cols = buf.get_u32_le();
-        let (handle_column, remained) = ColumnMeta::parse(buf);
+        let (handle_column, remained) = ColumnMeta::parse(buf)?;
         buf = remained;
-        let (version_column, remained) = ColumnMeta::parse(buf);
+        let (version_column, remained) = ColumnMeta::parse(buf)?;
         buf = remained;
         let mut columns = HashMap::default();
         let mut pk_col_ids = vec![];
         for _ in 0..(num_cols - 3) {
-            let (col, remained) = ColumnMeta::parse(buf);
+            let (col, remained) = ColumnMeta::parse(buf)?;
             buf = remained;
             if get_primary_key(&col.col_info) {
                 pk_col_ids.push(col.col_info.get_column_id());
@@ -407,18 +407,18 @@ impl TableMeta {
             handle_column.fixed_size,
             handle_column.nullable,
         );
-        decompress_pack(compressed_handle_idx_buf, &mut uncompressed_buf);
+        decompress_pack(compressed_handle_idx_buf, &mut uncompressed_buf)?;
         handle_index_buf.parse(&uncompressed_buf);
         let handle_index = HandleIndex::new(handle_index_buf);
         let _table_props_len = buf.get_u32_le() as usize;
         let _properties = &buf[.._table_props_len];
-        Self {
+        Ok(Self {
             table_id,
             handle_index,
             handle_column: Arc::new(handle_column),
             version_column: Arc::new(version_column),
             columns,
-        }
+        })
     }
 }
 
@@ -718,7 +718,7 @@ impl ColumnMeta {
         }
     }
 
-    pub(crate) fn parse(mut buf: &[u8]) -> (Self, &[u8]) {
+    pub(crate) fn parse(mut buf: &[u8]) -> crate::table::Result<(Self, &[u8])> {
         let pack_offsets = PackOffsets::parse(buf).unwrap();
         buf = &buf[pack_offsets.compute_size()..];
         let col_info_len = buf.get_u32_le() as usize;
@@ -734,7 +734,7 @@ impl ColumnMeta {
             let compressed_min_max_idx_buf = &buf[..min_max_idx_len];
             buf = &buf[min_max_idx_len..];
             let mut uncompressed_min_max_buf = avec![];
-            decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf);
+            decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf)?;
             let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
             min_max.parse(&uncompressed_min_max_buf);
             Some(min_max)
@@ -742,7 +742,7 @@ impl ColumnMeta {
             None
         };
         buf = &buf[4..]; // column props, currently not used.
-        (
+        Ok((
             Self {
                 col_info,
                 fixed_size,
@@ -752,7 +752,7 @@ impl ColumnMeta {
                 compressed_min_max_pack: vec![],
             },
             buf,
-        )
+        ))
     }
 
     // num_packs(4) | pack_offsets | num_old_packs(4) | old_pack_offsets |
@@ -917,7 +917,7 @@ impl ColumnarFile {
                 (index_offset + idx_start) as u64,
                 (idx_end - idx_start) as usize,
             )?;
-            let table_meta = TableMeta::parse(table_offsets.table_ids[i], &table_index_buf);
+            let table_meta = TableMeta::parse(table_offsets.table_ids[i], &table_index_buf)?;
             tables.insert(table_offsets.table_ids[i], Arc::new(table_meta));
         }
         Ok(Self {
@@ -1651,12 +1651,19 @@ pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
     col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
-pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>) {
+pub(crate) fn decompress_pack(
+    mut compressed_pack: &[u8],
+    out_buf: &mut AVec<u8>,
+) -> crate::table::Result<()> {
     let check_sum_offset = compressed_pack.len() - 4;
     let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
     compressed_pack = &compressed_pack[..check_sum_offset];
-    if crc32fast::hash(compressed_pack) != checksum {
-        panic!("checksum mismatch");
+    let got = crc32fast::hash(compressed_pack);
+    if got != checksum {
+        return Err(crate::table::Error::InvalidChecksum(format!(
+            "pack checksum mismatch expect {} got {}",
+            checksum, got
+        )));
     }
     let last_offset = compressed_pack.len() - 1;
     let compression_type = compressed_pack[last_offset];
@@ -1667,8 +1674,12 @@ pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>
         lz4::block::decompress_to_buffer(compressed_pack, Some(decompressed_len as i32), out_buf)
             .unwrap();
     } else {
-        panic!("unsupported compression type");
+        return Err(crate::table::Error::Other(format!(
+            "unsupported compression type {}",
+            compression_type
+        )));
     }
+    Ok(())
 }
 
 pub(crate) fn compress_pack(uncompressed_buf: &[u8], compressed_buf: &mut Vec<u8>) -> Vec<u8> {
@@ -1743,5 +1754,33 @@ impl ColumnarLevels {
 
     pub(crate) fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
         self.levels.iter_mut().for_each(|l| l.files.retain(&f));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aligned_vec::avec;
+
+    use super::{compress_pack, decompress_pack};
+    use crate::table::Error;
+
+    #[test]
+    fn test_decompress_pack_checksum_mismatch() {
+        let original_data = b"hello world, this is test data for compression";
+        let mut compress_buf = Vec::new();
+        let mut compressed = compress_pack(original_data, &mut compress_buf);
+
+        // Verify decompression works with valid data.
+        let mut out = avec![];
+        decompress_pack(&compressed, &mut out).unwrap();
+        assert_eq!(&out[..], original_data);
+
+        // Corrupt one byte in the compressed payload to break the checksum.
+        compressed[0] ^= 0xFF;
+
+        let mut out2 = avec![];
+        let result = decompress_pack(&compressed, &mut out2);
+        assert!(result.is_err());
+        assert!(matches!(result, Err(Error::InvalidChecksum(_))));
     }
 }
