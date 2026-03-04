@@ -1098,11 +1098,11 @@ impl RlogCache {
         if v.last_index == rlog.last_index {
             Some(&v.data)
         } else {
-            debug_assert!(
-                false,
-                "rlog cache: last_index not match, peer_id {}, rlog {:?}, cache.last_index {}",
-                peer_id, rlog, v.last_index
-            );
+            // The cache key is `(peer_id, first_index)`, but rfengine can legitimately have
+            // multiple rlog files that share the same `first_index` but different
+            // `last_index` (e.g. overlapped/overwritten rlog files across
+            // epochs). This is a normal cache key collision; treat it as a
+            // cache miss. See https://github.com/tidbcloud/cloud-storage-engine/issues/4609.
             None
         }
     }
