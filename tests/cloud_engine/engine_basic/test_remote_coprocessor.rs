@@ -2012,14 +2012,37 @@ fn test_memory_limiter() {
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    // About 160000 bytes, and 74000 bytes if compacted.
-    dag_test.set_memory_limiter_cap(50000);
+    // The snapshot size is sensitive to compaction and can vary across different
+    // environments. Derive the required limiter capacity from a baseline
+    // snapshot construction to avoid brittle magic numbers.
+    let tag = cloud_worker::get_cop_req_tag(&req);
+    let required_cap = {
+        let limiter = MemoryLimiter::new(u64::MAX, None);
+        let f = tikv_util::init_task_local(async {
+            let (_snap_access, guard) = SnapAccess::construct_snapshot(
+                &tag,
+                &dag_test.snap_ctx,
+                &snapshot.memtable_rows,
+                &snapshot.cs,
+                limiter.clone(),
+            )
+            .await
+            .unwrap();
+            let required_cap = limiter.used();
+            drop(guard);
+            required_cap
+        });
+        dag_test.ctx.rt.block_on(f)
+    };
+    assert!(required_cap > 0);
+
+    dag_test.set_memory_limiter_cap(required_cap - 1);
     let err = dag_test
         .execute(snapshot.clone(), quota_limiter.clone(), req.clone())
         .unwrap_err();
     assert!(err.to_string().contains("memory limit exceeded"));
 
-    dag_test.set_memory_limiter_cap(200000);
+    dag_test.set_memory_limiter_cap(required_cap);
     dag_test.execute(snapshot, quota_limiter, req).unwrap();
 }
 

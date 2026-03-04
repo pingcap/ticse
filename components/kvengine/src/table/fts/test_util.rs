@@ -271,7 +271,7 @@ impl TestWriteBatchBuilder {
                 .add(WRITE_CF, InnerKey::from_inner_buf(&e.key), &val, None)
                 .unwrap();
         }
-        let (_, data) = builder.finish();
+        let (_, data) = builder.finish().unwrap();
         let file = Arc::new(InMemFile::new(file_id, data));
         L0Table::new(file, BlockCache::None, false, None)
             .unwrap()
