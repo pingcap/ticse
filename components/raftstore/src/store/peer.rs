@@ -69,6 +69,7 @@ use time::{Duration as TimeDuration, Timespec};
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{TimeStamp, WriteBatchFlags};
 use uuid::Uuid;
+use api_version::{ApiV2, KeyMode, KvFormat};
 
 use super::{
     cmd_resp,
@@ -3248,6 +3249,14 @@ where
         None
     }
 
+    fn resolve_keyspace_id_for_encryption_meta(&self, meta: &kvenginepb::EncryptionMeta) -> u32 {
+        let start_key = self.region().get_start_key();
+        (ApiV2::parse_key_mode(start_key) == KeyMode::Txn)
+            .then(|| ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(start_key)))
+            .filter(|id| *id != 0)
+            .unwrap_or_else(|| meta.get_keyspace_id())
+    }
+
     fn preprocess_change_set<T>(
         &mut self,
         ctx: &mut PollContext<EK, ER, T>,
@@ -3268,9 +3277,10 @@ where
                         "err" => ?e,
                     );
                 } else {
-                    let keyspace_id = meta.get_keyspace_id();
+                    let keyspace_id = self.resolve_keyspace_id_for_encryption_meta(&meta);
+
                     // Append keyspace encryption meta with a monotonic file_id guard.
-                    maybe_persist_keyspace_encryption_meta_to_cf_raft(
+                    let added_to_write_batch = match maybe_persist_keyspace_encryption_meta_to_cf_raft(
                         &ctx.engines.kv,
                         preprocess_wb,
                         keyspace_id,
@@ -3278,7 +3288,20 @@ where
                         self.region_id,
                         entry.get_index(),
                         "preprocess_change_set",
-                    );
+                    ) {
+                        Ok(added) => added,
+                        Err(e) => {
+                            warn!(
+                                "{} [CMEK] failed to append keyspace encryption meta to writebatch in preprocess_change_set",
+                                self.tag;
+                                "region_id" => self.region_id,
+                                "keyspace_id" => keyspace_id,
+                                "log_index" => entry.get_index(),
+                                "err" => ?e,
+                            );
+                            false
+                        }
+                    };
 
                     if let Some(encryption_key_manager) =
                         ctx.engines.kv.get_nextgen_encryption_key_manager()
@@ -3286,6 +3309,7 @@ where
                         match current_data_key_from_encryption_meta_bytes(
                             encryption_key_manager.clone(),
                             &encryption_meta,
+                            Some(keyspace_id),
                         ) {
                             Ok(key) => {
                                 encryption_key_manager
@@ -3295,6 +3319,7 @@ where
                                     self.tag;
                                     "region_id" => self.region_id,
                                     "keyspace_id" => keyspace_id,
+                                    "added_to_write_batch" => added_to_write_batch,
                                     "encryption_header" => key.encryption_header(),
                                 );
                             }
@@ -3304,6 +3329,7 @@ where
                                     self.tag;
                                     "region_id" => self.region_id,
                                     "keyspace_id" => keyspace_id,
+                                    "added_to_write_batch" => added_to_write_batch,
                                     "err" => ?err,
                                 );
                             }

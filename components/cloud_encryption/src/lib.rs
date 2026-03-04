@@ -1,7 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[macro_use]
-extern crate serde_derive;
 mod metrics;
 
 use std::{
@@ -592,8 +590,9 @@ struct EncryptionKeyRef {
 pub fn current_data_key_from_encryption_meta_bytes(
     m: Arc<EncryptionKeyManager>,
     encryption_meta_bytes: &[u8],
+    keyspace_id: Option<u32>,
 ) -> Result<EncryptionKey> {
-    let key = m.register_encryption_meta_if_needed(encryption_meta_bytes);
+    let key = m.register_encryption_meta_if_needed(encryption_meta_bytes, keyspace_id);
     key.map(|k| k.with_key_manager(m))
 }
 
@@ -647,15 +646,18 @@ impl EncryptionKeyManager {
     fn register_encryption_meta_if_needed(
         &self,
         encryption_meta_bytes: &[u8],
+        keyspace_id: Option<u32>,
     ) -> Result<EncryptionKey> {
         let mut incoming = kvenginepb::EncryptionMeta::default();
         incoming.merge_from_bytes(encryption_meta_bytes).unwrap();
 
+        let keyspace_id = keyspace_id.unwrap_or_else(|| incoming.get_keyspace_id());
         let entry = self
             .keyspace_to_encryption_entry
-            .entry(incoming.keyspace_id)
+            .entry(keyspace_id)
             .or_insert_with(|| {
                 Arc::new(KeyspaceEncryptionEntry::new(
+                    keyspace_id,
                     &incoming,
                     self.runtime.clone(),
                 ))
@@ -759,6 +761,11 @@ impl EncryptionKeyManager {
 /// It handles the caching and lookup of encryption metadata, data keys,
 /// and master keys.
 struct KeyspaceEncryptionEntry {
+    // The keyspace this entry is registered for. It can differ from the
+    // keyspace_id inside the cached `EncryptionMeta` in restore scenarios where
+    // the serialized meta is reused across clusters.
+    keyspace_id: u32,
+
     // Tokio runtime for handling KMS operations (master key decryption).
     runtime: Arc<tokio::runtime::Runtime>,
 
@@ -773,8 +780,13 @@ struct KeyspaceEncryptionEntry {
 }
 
 impl KeyspaceEncryptionEntry {
-    pub fn new(encryption_meta: &EncryptionMeta, rt: Arc<tokio::runtime::Runtime>) -> Self {
+    pub fn new(
+        keyspace_id: u32,
+        encryption_meta: &EncryptionMeta,
+        rt: Arc<tokio::runtime::Runtime>,
+    ) -> Self {
         Self {
+            keyspace_id,
             meta: RwLock::new(Arc::new(encryption_meta.clone())),
             data_key_cache: DashMap::new(),
             master_key_cache: DashMap::new(),
@@ -804,13 +816,13 @@ impl KeyspaceEncryptionEntry {
         let data_key = m
             .data_keys
             .get(&data_key_id)
-            .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, m.keyspace_id))?;
+            .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, self.keyspace_id))?;
 
         let master_key = self.decrypt_master_key(&m)?;
         master_key
             .decrypt_encryption_key(&data_key.ciphertext)
             .map(|key| {
-                let key = key.with_keyspace_id(m.keyspace_id);
+                let key = key.with_keyspace_id(self.keyspace_id);
                 self.data_key_cache.insert(data_key_id, key.clone());
                 key
             })
@@ -969,9 +981,12 @@ mod tests {
         }
 
         let mgr = Arc::new(EncryptionKeyManager::new());
-        let k =
-            current_data_key_from_encryption_meta_bytes(mgr.clone(), &m.write_to_bytes().unwrap())
-                .expect("failed to get current key");
+        let k = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &m.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("failed to get current key");
         assert_eq!(k.core.plain_text, data_key2.core.plain_text);
         for dk in [&data_key1, &data_key2] {
             assert_eq!(
