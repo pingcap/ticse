@@ -636,6 +636,10 @@ pub enum Error {
     Lz4CompressBoundFailed { input_size: usize },
     #[error("lz4 compression failed for input {input_size} bytes")]
     Lz4CompressionFailed { input_size: usize },
+    #[error("zstd compress bound failed for input {input_size} bytes: {reason}")]
+    ZstdCompressBoundFailed { input_size: usize, reason: String },
+    #[error("zstd compression failed for input {input_size} bytes: {reason}")]
+    ZstdCompressionFailed { input_size: usize, reason: String },
     #[error("{0}")]
     Other(String),
 }

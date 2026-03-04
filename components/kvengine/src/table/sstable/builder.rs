@@ -809,7 +809,7 @@ impl BlockBuilder {
         match self.compression_tp {
             NO_COMPRESSION => (),
             LZ4_COMPRESSION => self.compress_lz4()?,
-            ZSTD_COMPRESSION => self.compress_zstd(),
+            ZSTD_COMPRESSION => self.compress_zstd()?,
             _ => panic!("unexpected compression type {}", self.compression_tp),
         }
         let checksum = checksum_tp.checksum(&self.buf[begin_off..]);
@@ -913,23 +913,63 @@ impl BlockBuilder {
         Ok(())
     }
 
-    fn compress_zstd(&mut self) {
+    fn compress_zstd(&mut self) -> Result<()> {
+        // Note: on error, the buffer content is unspecified/invalid.
+        // Callers must reset (or drop) the builder before reusing it.
+        let src_len = self.compression_buf.len();
         unsafe {
             let buf_len = self.buf.len();
-            let compress_bound = zstd_sys::ZSTD_compressBound(self.compression_buf.len());
+            let compress_bound = zstd_compress_bound_checked(src_len)?;
             self.buf.reserve(compress_bound);
             let src = &self.compression_buf;
             let dst = &mut self.buf[buf_len..];
-            let size = zstd_sys::ZSTD_compress(
+            let size = zstd_compress_checked(
                 dst.as_mut_ptr() as *mut libc::c_void,
                 compress_bound,
                 src.as_ptr() as *const libc::c_void,
                 src.len(),
                 self.compression_lvl as libc::c_int,
-            );
+            )?;
             self.buf.set_len(buf_len + size);
         }
+        Ok(())
     }
+}
+
+fn zstd_compress_bound_checked(src_len: usize) -> Result<usize> {
+    let compress_bound = unsafe { zstd_sys::ZSTD_compressBound(src_len) };
+    if unsafe { zstd_sys::ZSTD_isError(compress_bound) } != 0u32 {
+        let err_name_ptr = unsafe { zstd_sys::ZSTD_getErrorName(compress_bound) };
+        let reason = unsafe { std::ffi::CStr::from_ptr(err_name_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(Error::ZstdCompressBoundFailed {
+            input_size: src_len,
+            reason,
+        });
+    }
+    Ok(compress_bound)
+}
+
+unsafe fn zstd_compress_checked(
+    dst: *mut libc::c_void,
+    dst_capacity: usize,
+    src: *const libc::c_void,
+    src_len: usize,
+    compression_lvl: libc::c_int,
+) -> Result<usize> {
+    let size = zstd_sys::ZSTD_compress(dst, dst_capacity, src, src_len, compression_lvl);
+    if zstd_sys::ZSTD_isError(size) != 0u32 {
+        let err_name_ptr = zstd_sys::ZSTD_getErrorName(size);
+        let reason = std::ffi::CStr::from_ptr(err_name_ptr)
+            .to_string_lossy()
+            .into_owned();
+        return Err(Error::ZstdCompressionFailed {
+            input_size: src_len,
+            reason,
+        });
+    }
+    Ok(size)
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -1332,11 +1372,49 @@ mod tests {
         let original_buf_len = builder.buf.len();
         let original_compression_buf_len = builder.compression_buf.len();
 
-        builder.compress_zstd();
+        builder.compress_zstd().unwrap();
 
         // Buffer should now contain the compressed data
         assert!(builder.buf.len() > original_buf_len);
         assert!(builder.buf.len() < original_compression_buf_len);
+    }
+
+    #[test]
+    fn test_zstd_compress_error_is_handled() {
+        let src = vec![0u8; 1000];
+        let mut dst = Vec::<u8>::with_capacity(1);
+        let err = unsafe {
+            zstd_compress_checked(
+                dst.as_mut_ptr() as *mut libc::c_void,
+                dst.capacity(),
+                src.as_ptr() as *const libc::c_void,
+                src.len(),
+                3,
+            )
+            .unwrap_err()
+        };
+        match err {
+            Error::ZstdCompressionFailed { input_size, .. } => {
+                assert_eq!(input_size, src.len());
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_zstd_compress_bound_error_is_handled() {
+        let max_input_size = if usize::BITS == 64 {
+            0xFF00FF00FF00FF00usize
+        } else {
+            0xFF00FF00usize
+        };
+        let err = zstd_compress_bound_checked(max_input_size).unwrap_err();
+        match err {
+            Error::ZstdCompressBoundFailed { input_size, .. } => {
+                assert_eq!(input_size, max_input_size);
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
     }
 
     #[test]
