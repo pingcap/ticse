@@ -172,10 +172,14 @@ impl RestfulClient {
         endpoints: Vec<String>,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Self> {
+        let endpoints = Self::trim_schema(endpoints);
+        if endpoints.is_empty() {
+            return Err(box_err!("{}: no endpoints configured", tag.as_ref()));
+        }
         let endpoint_idx = (endpoints.len() > 1).then(|| AtomicUsize::new(0));
         Ok(Self {
             tag: tag.as_ref().to_owned(),
-            endpoints: Self::trim_schema(endpoints),
+            endpoints,
             security_mgr,
             last_endpoint_idx: endpoint_idx,
             retry_timeout: Duration::from_secs(3),
@@ -239,7 +243,15 @@ impl RestfulClient {
                 }
             }
         }
-        Err(err.expect("there must be error"))
+        Err(err.unwrap_or_else(|| {
+            box_err!(
+                "{}:{}:{}: request failed within retry timeout {:?}",
+                self.tag,
+                method.as_str(),
+                path,
+                self.retry_timeout
+            )
+        }))
     }
 
     pub async fn request_with_status(
@@ -293,7 +305,15 @@ impl RestfulClient {
                 }
             }
         }
-        Err(err.expect("there must be error"))
+        Err(err.unwrap_or_else(|| {
+            box_err!(
+                "{}:{}:{}: request_with_status failed within retry timeout {:?}",
+                self.tag,
+                method.as_str(),
+                path,
+                self.retry_timeout
+            )
+        }))
     }
 
     pub async fn get_with_status<T>(&self, path: impl AsRef<str>) -> Result<(StatusCode, Option<T>)>

@@ -153,7 +153,7 @@ impl EventHubData {
         };
     }
 
-    fn collect_metrics(&mut self, metrics: &Vec<Metric>) {
+    fn collect_metrics(&mut self, metrics: &[Metric]) {
         if metrics.is_empty() {
             return;
         }

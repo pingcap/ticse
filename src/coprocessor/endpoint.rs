@@ -722,6 +722,7 @@ impl<E: Engine> Endpoint<E> {
         if let Some(ref limiter) = read_limiter
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
+            && limiter.is_cpu_throttle_enabled()
         {
             let keyspace_id = tracker.req_ctx.context.keyspace_id;
             limiter.register_keyspace_for_service_limit(keyspace_id);
@@ -1084,14 +1085,18 @@ impl<E: Engine> Endpoint<E> {
                 )
             })
             .unwrap_or_default();
-        let (resource_publisher, keyspace_read_limiter) = if resource_enabled {
-            let keyspace_read_limiter = self
-                .read_limiter
+        let (resource_publisher, read_limiter, keyspace_read_limiter) = if resource_enabled {
+            let read_limiter = self.read_limiter.clone();
+            let keyspace_read_limiter = read_limiter
                 .as_ref()
                 .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id));
-            (self.resource_publisher.clone(), keyspace_read_limiter)
+            (
+                self.resource_publisher.clone(),
+                read_limiter,
+                keyspace_read_limiter,
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let remote_ctx = self.remote_ctx.clone();
         let res = self
@@ -1103,7 +1108,7 @@ impl<E: Engine> Endpoint<E> {
                     handler_builder,
                     remote_ctx,
                     resource_publisher,
-                    self.read_limiter.clone(),
+                    read_limiter,
                     keyspace_read_limiter,
                     resource_dry_run,
                     resource_debug,
@@ -1337,6 +1342,7 @@ impl<E: Engine> Endpoint<E> {
 
             let mut handler = handler_builder(snapshot, &tracker.req_ctx)?;
 
+            tracker.on_slow_down();
             tracker.on_begin_all_items();
 
             loop {
