@@ -632,7 +632,7 @@ enabled = false                # test backward compatibility
 wait-for-lock-timeout = "10ms"
 wake-up-delay-duration = 100   # test backward compatibility
 pipelined = false
-in-memory = false
+in-memory = true
 
 [cdc]
 enable = true
