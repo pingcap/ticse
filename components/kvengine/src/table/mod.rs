@@ -2,6 +2,7 @@
 
 pub mod blobtable;
 pub mod columnar;
+pub mod compression;
 pub mod file;
 pub mod fts;
 pub mod memtable;

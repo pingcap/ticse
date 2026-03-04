@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use super::BlobRef;
 use crate::table::{
     ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, Value, ZSTD_COMPRESSION,
-    sstable::{PROP_KEY_ENCRYPTION_VER, key_diff_idx, lz4_compress_append, zstd_compress_append},
+    compression::{lz4_compress_append, zstd_compress_append},
+    sstable::{PROP_KEY_ENCRYPTION_VER, key_diff_idx},
 };
 
 pub type ValueLength = u32; // Max value length is 4GB
