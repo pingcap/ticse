@@ -1599,10 +1599,7 @@ mod tests {
         builder.set_old_block_uncompressed_size_limit(size_for_two_old - 1);
         let err = builder.add(key, &v1, None).unwrap_err();
         match err {
-            Error::OldVersionBlockTooLarge {
-                size,
-                limit,
-            } => {
+            Error::OldVersionBlockTooLarge { size, limit } => {
                 assert_eq!(size, size_for_two_old);
                 assert_eq!(limit, size_for_two_old - 1);
             }
