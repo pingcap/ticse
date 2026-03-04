@@ -108,7 +108,7 @@ tidb_query_common = { path = "../tidb_query_common", default-features = false }
 tidb_query_datatype = { path = "../tidb_query_datatype", default-features = false }
 tikv_alloc = { path = "../tikv_alloc" }
 tikv_util = { path = "../tikv_util", default-features = false }
-time = "0.1"
+time = "0.2"
 tipb = { workspace = true }
 tokio = { version = "1.5", features = ["full"] }
 tokio-util = "0.7"
