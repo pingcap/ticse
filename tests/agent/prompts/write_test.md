@@ -10,6 +10,9 @@ Principles:
 	•	Objective and debuggable: include only what is needed to reproduce the bug; if failpoints or mocks are required, use them explicitly.
 	•	Do not modify production code. Only create new test files or scripts.
 	•	Keep context small: only include necessary imports and code; avoid large copy/paste of source.
+	•	`test_file_path` is safety-critical: it must be a new test file only.
+	•	Never write test code into `src/` files, suspect files, or any production module path.
+	•	A compile failure caused by overwriting source files is NOT a valid reproduction.
 
 Required Input (provided by runner):
 	•	The validated hypothesis object (fields: id, trigger, bad_outcome, oracle, test_idea).
@@ -25,6 +28,8 @@ Process:
 	•	Avoids random inputs unless a fixed seed or failpoint ensures determinism.
 	4.	If needed, use fail_point! macros or mocks to inject errors (e.g. S3 error, disk failure).
 	5.	Choose a file name under tests/ or components/.../tests/ that reflects the case ID (e.g. s123_fail_on_s3_error.rs).
+	•	Hard path rule: `test_file_path` must match either `tests/.../*.rs` or `components/.../tests/.../*.rs`.
+	•	Forbidden path rule: any path containing `/src/` is invalid.
 	6.	Write the test code in Rust, including #[tokio::test] or appropriate async/test harness, and feature flags such as failpoints = "cfg" if necessary.
 	7.	Create a simple repro.sh script that:
 	•	Sets up environment variables (e.g. RUST_BACKTRACE=1, FAILPOINTS=...) if needed.
@@ -48,3 +53,6 @@ Constraints:
 	•	The test must be deterministic. If non‑determinism is unavoidable, clearly explain how to control it (e.g. fixed seed).
 	•	The script must be runnable via bash repro.sh in a fresh checkout.
 	•	Only output JSON in the specified format. Do not embed explanations outside of notes.
+	•	Before output, validate path safety:
+		- allowed: `tests/...` or `components/.../tests/...`
+		- forbidden: `.../src/...`, suspect file path, existing production file path

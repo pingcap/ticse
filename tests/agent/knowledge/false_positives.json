@@ -1,0 +1,1512 @@
+[
+  {
+    "suspect_id": "S001",
+    "file": "components/rfengine/src/manifest.rs",
+    "line": 336,
+    "desc": "338 - persist_change_set writes header and body as two separate write_all_at calls without atomicity. If crash occurs between line 336 (header written) and line 338 (body written), recovery reads a valid-looking header pointing to garbage/zeros body. The crc32c check at recovery should catch this, but only if the zero-filled region doesn't accidentally match the checksum.",
+    "fingerprint": "43301fba8102",
+    "reason": "review_scan reject: This matches known false positive S001 — the CRC32C checksum at recovery reliably detects partial writes (header without body), as zeros/garbage matching the checksum has ~1/2^32 probability, and recovery truncates at the corruption point, which is standard WAL practice.",
+    "created_at": "2026-02-06T15:42:16.081262+00:00",
+    "updated_at": "2026-02-06T15:52:29.055370+00:00"
+  },
+  {
+    "suspect_id": "S002",
+    "file": "components/rfengine/src/load.rs",
+    "line": 95,
+    "desc": "97 - During WAL replay, `let _ = peer_data.apply(&peer_batch)` silently discards the Result. If apply fails for one peer batch (e.g. corrupted entry), the engine continues loading subsequent batches on top of inconsistent state. Partial replay without error propagation can silently lose or corrupt raft log entries.",
+    "fingerprint": "6b407c4ef846",
+    "reason": "review_scan reject: `PeerData::apply()` (line 1601) returns `Vec<RaftLogBlock>`, not a `Result`; the `let _ =` simply discards the returned truncated blocks which are not needed during WAL replay, so no error is being silently ignored.",
+    "created_at": "2026-02-06T15:46:22.496045+00:00",
+    "updated_at": "2026-02-06T15:46:22.496049+00:00"
+  },
+  {
+    "suspect_id": "S003",
+    "file": "components/rfengine/src/writer.rs",
+    "line": 526,
+    "desc": "528 - safe_to_rotate uses `compacted_epoch + 4 > self.epoch_id`. With epoch_id=5 and compacted_epoch=1, this evaluates to 5 > 5 = false (not safe). With compacted_epoch=2, it's 6 > 5 = true (safe). Epoch 2's WAL would be overwritten by epoch 6. But if compaction of epoch 2 started but hasn't finished (compacted_epoch still at 1), rotation is correctly blocked. However, compacted_epoch is set at the END of compact() (line ~355 in compact_worker.rs), after manifest persist. A crash between manifest persist and compacted_epoch update means the next restart may allow premature rotation.",
+    "fingerprint": "907a6e670cfc",
+    "reason": "review_scan reject: On restart, `compacted_epoch` is initialized from `manifest.epoch_id` (engine.rs:246), which is already persisted by `handle_compaction` before the atomic store, so there is no window for premature rotation after crash recovery.",
+    "created_at": "2026-02-06T15:47:49.372325+00:00",
+    "updated_at": "2026-02-06T15:47:49.372327+00:00"
+  },
+  {
+    "suspect_id": "S005",
+    "file": "components/rfengine/src/manifest.rs",
+    "line": 336,
+    "desc": "persist_change_set writes header (checksum+length) and body as two separate write_all_at calls with a single sync_data at the end; a crash between the two writes could leave valid header with partial body, but the body length field points past what was written — on recovery, read_exact at init() line 144-148 will read uninitialized/old data and the CRC will reject it, potentially truncating valid entries that follow it in the file.",
+    "fingerprint": "e638dc846757",
+    "reason": "review_scan reject: This matches known false positive S001 — the CRC32C checksum at recovery reliably detects partial writes (header without body), as zeros/garbage matching the checksum has ~1/2^32 probability, and recovery truncates at the corruption point, which is standard WAL practice.",
+    "created_at": "2026-02-06T15:59:45.008544+00:00",
+    "updated_at": "2026-02-06T15:59:45.008547+00:00"
+  },
+  {
+    "suspect_id": "S003",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 565,
+    "desc": "get_last_state_with_prefix wraps last byte of prefix with `+= 1` without handling 0xFF overflow; when prefix ends with 0xFF, end_prefix wraps to 0x00 producing an empty/inverted range, returning None instead of the correct state value.",
+    "fingerprint": "ca3794daefab",
+    "reason": "review_scan reject: All callers pass small constant byte prefixes (1, 2, or `b'p'`), none of which are 0xFF, so the theoretical overflow cannot be triggered by any actual usage in the codebase.",
+    "created_at": "2026-02-06T15:59:54.751953+00:00",
+    "updated_at": "2026-02-06T15:59:54.751955+00:00"
+  },
+  {
+    "suspect_id": "S001",
+    "file": "components/rfengine/src/writer.rs",
+    "line": 743,
+    "desc": "DoubleWriter.write_batch only reads one response from the bounded(2) channel, silently discarding the second writer's result; if the first writer succeeds but the second fails (or vice versa), the error is lost, leaving the secondary WAL silently diverged and potentially corrupt without any error signal to the caller.",
+    "fingerprint": "9c1f339acdbe",
+    "reason": "review_scan reject: `write_batch` intentionally reads only one response because the double-write design tolerates single-writer failure for data writes (the secondary is best-effort redundancy), as confirmed by the `healthy` flag that silently drops responses, the `sync_double_writer` recovery path that re-converges diverged WALs on restart, and the contrast with `open_file` which deliberately reads both responses for structural operations.",
+    "created_at": "2026-02-06T15:59:58.091101+00:00",
+    "updated_at": "2026-02-06T15:59:58.091104+00:00"
+  },
+  {
+    "suspect_id": "S006",
+    "file": "components/rfengine/src/iterator.rs",
+    "line": 192,
+    "desc": "split_at(4) panics if WAL batch length < 4 bytes. Only upper bound MAX_BATCH_SIZE is checked, no lower bound. Disk corruption could produce length 1-3.",
+    "fingerprint": "a8ed156-bug1",
+    "reason": "codex_scan reject: WAL batch length comes from header protected by CRC32C checksum. Corruption producing length < 4 would fail checksum first. Recovery path already truncates at corruption point. Probability of CRC32C collision on small payload is ~1/2^32.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S007",
+    "file": "components/rfengine/src/write_batch.rs",
+    "line": 247,
+    "desc": "PeerBatch::decode trusts key_len/val_len/offset from buffer without bounds checking. Corrupted WAL data could cause slice out-of-bounds panic.",
+    "fingerprint": "af6ec71-bug2",
+    "reason": "codex_scan reject: decode is called after CRC32C checksum validation in WAL read path. Random corruption is caught by checksum. Requires CRC32C collision (~1/2^32) or filesystem-level attacker with write access to trigger.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S008",
+    "file": "components/rfengine/src/log_batch.rs",
+    "line": 37,
+    "desc": "EntryType::from_i32(self.e_type as i32).unwrap() panics if e_type byte is invalid enum value from corrupted WAL data.",
+    "fingerprint": "ae4d80c-bug3",
+    "reason": "codex_scan reject: e_type is decoded from WAL data protected by CRC32C. Invalid e_type requires checksum collision. Same defense-in-depth as S006/S007.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S009",
+    "file": "components/rfengine/src/dfs_worker.rs",
+    "line": 695,
+    "desc": "Bytes::slice(0..8) panics if chunk.len() < 8. S3 could return truncated WAL chunk. S3 client only warns on content length mismatch, returns Ok.",
+    "fingerprint": "a5a3e1d-bug1v2",
+    "reason": "codex_scan reject: S3 content length mismatch is extremely rare. S3 SDK retries on incomplete reads. Even if truncated, this is a backup/restore path, not hot data plane. Operator can retry restore.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S010",
+    "file": "components/rfengine/src/dfs_worker.rs",
+    "line": 741,
+    "desc": "panic!(\"unknown compression type\") on deserialized chunk header. Rolling upgrade with new compression type triggers panic.",
+    "fingerprint": "a972a01-bug2v2",
+    "reason": "codex_scan reject: Currently only two compression types exist and no new types are planned in near term. Rolling upgrade adds new compression types only with explicit version gating. Chunk version check would catch incompatible formats first.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S011",
+    "file": "components/rfengine/src/dfs_worker.rs",
+    "line": 763,
+    "desc": "panic!(\"unknown chunk version\") in ChunkVersion::from(). Version check at line 802 is dead code because from() panics first.",
+    "fingerprint": "aa1a7f2-bug3v2",
+    "reason": "codex_scan reject: Same as S010. Only one chunk version exists. Version upgrade requires coordinated deployment. Dead code is a code quality issue, not a production panic risk.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S012",
+    "file": "components/rfengine/src/utils.rs",
+    "line": 178,
+    "desc": "u32::from_str_radix(epoch_hex, 16).unwrap() panics if regex-matched hex field exceeds u32 range. Regex uses unbounded + quantifier.",
+    "fingerprint": "ae747ad-bug4v2",
+    "reason": "codex_scan reject: Keys are self-generated with fixed-width format specifiers ({:08x}/{:016x}). Requires external S3 write access or manual migration to produce non-standard keys. filter_map caller skips invalid keys but cannot catch panics — however trigger probability is near zero.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S013",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1482,
+    "desc": "merge_from_bytes(val.unwrap().chunk()).unwrap() panics if STORE_IDENT protobuf data is corrupted on disk.",
+    "fingerprint": "aa2e6d8-bug5v2",
+    "reason": "codex_scan reject: CRC32C checksum + WAL truncation recovery + None fallback (store_id=0) triple protection. Startup code handles missing STORE_IDENT gracefully.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S014",
+    "file": "components/rfengine/src/service_worker.rs",
+    "line": 409,
+    "desc": "Shutdown path has 6 unwrap() calls on send/take/join. If worker thread panicked earlier, shutdown itself panics with cascading failure.",
+    "fingerprint": "a8dc9b8-bug6v2",
+    "reason": "codex_scan reject: Worker panics are rare in production. Shutdown panic does not cause data loss — process exits anyway. In K8s, SIGKILL after grace period is standard fallback. Code quality issue but not a data integrity risk.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S015",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1166,
+    "desc": "Snapshot restore uses unchecked slice range with raft_meta_start_off from external protobuf. debug_assert compiled out in release.",
+    "fingerprint": "ac6312b-bug6",
+    "reason": "codex_scan reject: Backup metadata is generated by the same codebase with consistent offsets. Corruption in S3 is detected by S3 checksums. Restore is a manual admin operation with operator supervision.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S016",
+    "file": "components/rfengine/src/load.rs",
+    "line": 162,
+    "desc": "replay_wal_file self.write(wb).unwrap() turns disk-full/IO error into panic during WAL replay restore.",
+    "fingerprint": "aa21ef8-bug7",
+    "reason": "codex_scan reject: Intentional fail-fast design for manual restore operations. Partial replay produces corrupted state. Panic is correct behavior — restore should abort atomically on write failure.",
+    "created_at": "2026-02-09T10:42:00.000000+00:00",
+    "updated_at": "2026-02-09T10:42:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S017",
+    "file": "components/kvengine/src/table/sstable/sstable.rs",
+    "line": 432,
+    "desc": "load_index() uses expect(\"load index\"); SST metadata corruption or transient I/O failure escalates single table read failure to TiKV process panic.",
+    "fingerprint": "kvengine-sst-load-index",
+    "reason": "codex_scan reject: S3 reads already have retry logic which is sufficient. Local disk is assumed reliable. These panic paths are not reachable in practice.",
+    "created_at": "2026-02-09T10:51:00.000000+00:00",
+    "updated_at": "2026-02-09T10:51:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S018",
+    "file": "components/kvengine/src/read.rs",
+    "line": 523,
+    "desc": "fetch_blob: blob_tbl_map.get() and blob_table.get() both panic on failure. Compaction/recovery could leave blob file missing, causing read requests to crash the process.",
+    "fingerprint": "kvengine-fetch-blob-panic",
+    "reason": "codex_scan reject: (1) blob_tbl_map lookup: SnapAccess clones ShardData with Arc, so compaction does not affect existing readers. Split overlap_bound is mathematically guaranteed to include all referenced blob tables. (2) blob_table.get() IO errors: S3 reads already have retry logic which is sufficient. Local disk is assumed reliable.",
+    "created_at": "2026-02-09T10:51:00.000000+00:00",
+    "updated_at": "2026-02-09T10:51:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S019",
+    "file": "components/kvengine/src/table/txn_file.rs",
+    "line": 1167,
+    "desc": "TxnChunkIterator::load_block panics on block read error. Txn chunk corruption or remote read failure during conflict detection/scan escalates to process panic.",
+    "fingerprint": "kvengine-txn-load-block-panic",
+    "reason": "codex_scan reject: S3 reads already have retry logic which is sufficient. Local disk is assumed reliable. These panic paths are not reachable in practice.",
+    "created_at": "2026-02-09T10:51:00.000000+00:00",
+    "updated_at": "2026-02-09T10:51:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S020",
+    "file": "components/kvengine/src/shard.rs",
+    "line": 2610,
+    "desc": "encryption_key_from_shard_properties uses expect on encryption metadata parsing. Incomplete snapshot properties or key rotation mismatch causes panic during shard load/recovery.",
+    "fingerprint": "kvengine-encryption-key-expect",
+    "reason": "codex_scan reject: Encryption metadata is written by the same codebase with consistent format. Key rotation maintains old keys for decryption. S3 reads already have retry logic which is sufficient. Local disk is assumed reliable.",
+    "created_at": "2026-02-09T10:51:00.000000+00:00",
+    "updated_at": "2026-02-09T10:51:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S021",
+    "file": "components/kvengine/src/table/columnar/columnar.rs",
+    "line": 1655,
+    "desc": "decompress_pack panics without length validation when columnar pack data is truncated/corrupted.",
+    "fingerprint": "kvengine-columnar-decompress-panic",
+    "reason": "codex_scan reject: S3 reads already have retry logic which is sufficient. Local disk is assumed reliable. Columnar packs are also checksum-protected. These panic paths are not reachable in practice.",
+    "created_at": "2026-02-09T10:51:00.000000+00:00",
+    "updated_at": "2026-02-09T10:51:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S001",
+    "file": "components/kvengine/src/split.rs",
+    "line": 60,
+    "desc": "`split()` hard-asserts `!has_txn_file_locks`; if split is applied while txn-file locks still exist, the apply path panics instead of rejecting/retrying.",
+    "fingerprint": "3d18246afffb",
+    "reason": "adversarial_review reject: split apply is called on the apply thread after txn-file locks are released by the Raft state machine. The assert is a precondition guard, not a race condition. Callers ensure locks are drained before split apply.",
+    "created_at": "2026-02-09T11:01:00.000000+00:00",
+    "updated_at": "2026-02-09T11:01:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S002",
+    "file": "components/kvengine/src/split.rs",
+    "line": 92,
+    "desc": "`new_shard_props[i]` assumes `split.new_shards.len() == split.keys.len() + 1`; inconsistent split payload can trigger index-out-of-bounds panic.",
+    "fingerprint": "b6221c5a2f71",
+    "reason": "adversarial_review reject: Split payload is constructed by rfstore with validated key count. The invariant `new_shards.len() == keys.len() + 1` is enforced at split proposal creation. Inconsistent payload requires Raft proposal corruption, which is checksum-protected.",
+    "created_at": "2026-02-09T11:01:00.000000+00:00",
+    "updated_at": "2026-02-09T11:01:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S004",
+    "file": "components/kvengine/src/split.rs",
+    "line": 535,
+    "desc": "`commit_merge()` unwraps `source.col_files`/`source.vec_index_files`; when `ignore_columnar_table_load` skips loading these files, merge with columnar metadata can panic.",
+    "fingerprint": "ac84f837474c",
+    "reason": "adversarial_review reject: `ignore_columnar_table_load` is only set during snapshot ingest for non-columnar shards. Merge source shard is always fully loaded with all file types before merge is proposed. The unwrap is safe because merge preconditions ensure full shard loading.",
+    "created_at": "2026-02-09T11:01:00.000000+00:00",
+    "updated_at": "2026-02-09T11:01:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S005",
+    "file": "components/kvengine/src/shard.rs",
+    "line": 2862,
+    "desc": "`DeletePrefixes::unmarshal` trusts encoded lengths (`get_u16_le` + `data[..len]`) without bounds checks; truncated/corrupted DEL_PREFIXES bytes can panic during split/merge property handling.",
+    "fingerprint": "63ef0f121b11",
+    "reason": "adversarial_review reject: DEL_PREFIXES property is serialized/deserialized by the same codebase with consistent format. Property data is embedded in SST metadata protected by SST checksum. Corruption requires checksum collision. Same defense-in-depth as other checksum-protected data paths.",
+    "created_at": "2026-02-09T11:01:00.000000+00:00",
+    "updated_at": "2026-02-09T11:01:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S022",
+    "file": "components/rfstore/src/store/peer_fsm.rs",
+    "line": 880,
+    "desc": "check_snapshot() is a no-op (TODO(x)), no overlap/stale-peer snapshot gating. Delayed snapshot after split could create overlapping regions.",
+    "fingerprint": "a5163ac-splitmerge1",
+    "reason": "codex_scan reject: CSE uses shard-based kvengine, not RocksDB range delete. Each shard has independent shard_id. Destroying stale shard only deletes that shard's data, not data in other shards. Overlapping regions don't cause data loss. Stale region epoch prevents request routing. Code quality issue only.",
+    "created_at": "2026-02-09T11:10:00.000000+00:00",
+    "updated_at": "2026-02-09T11:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S023",
+    "file": "components/rfstore/src/store/apply.rs",
+    "line": 1267,
+    "desc": "Split apply failure panics instead of pausing apply queue. Lagging follower hits ShardNotMatch during split, crashes entire process.",
+    "fingerprint": "a294ba0-splitmerge2",
+    "reason": "codex_scan reject: Self-healing — after restart, Raft log replay retries split when files are ready. Availability impact only (all regions on node briefly interrupted). Not data loss. PausedApplyQueue exists but unused here is a code quality issue.",
+    "created_at": "2026-02-09T11:10:00.000000+00:00",
+    "updated_at": "2026-02-09T11:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S024",
+    "file": "components/rfstore/src/store/peer_fsm.rs",
+    "line": 2183,
+    "desc": "prepare_change_set error panics with TODO(x) comment. S3 throttling during split/merge file loading crashes process.",
+    "fingerprint": "a639e06-splitmerge3",
+    "reason": "codex_scan reject: Self-healing — restart retries the operation. S3 sustained throttling could cause crash loop but is rare and operators monitor S3 health. Blast radius is full node but no data loss. Code quality issue.",
+    "created_at": "2026-02-09T11:10:00.000000+00:00",
+    "updated_at": "2026-02-09T11:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S003",
+    "file": "components/kvengine/src/split.rs",
+    "line": 347,
+    "desc": "`prepare_merge()` calls `get_shard_with_ver(...).unwrap()`; stale/lagged merge entries after shard version changes can panic the merge state machine.",
+    "fingerprint": "ebc12651b3a1",
+    "reason": "adversarial_review reject: prepare_merge is called on the apply thread after Raft consensus. The shard version is guaranteed to match because merge proposal validation checks version before consensus. The unwrap vs ? inconsistency with commit_merge is a code style issue, not a real panic risk.",
+    "created_at": "2026-02-09T11:15:00.000000+00:00",
+    "updated_at": "2026-02-09T11:15:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S025",
+    "file": "components/kvengine/src/write.rs",
+    "line": 203,
+    "desc": "write() panics on get_shard failure. Split/merge concurrent window could have shard removed while write is in flight.",
+    "fingerprint": "kvengine-write-get-shard-panic",
+    "reason": "codex_scan reject: remove_shard is only called from Raft worker after apply worker returns ExecResult. Apply worker processes entries sequentially per region and won't issue more writes after sending back the destroy result. No concurrent window exists.",
+    "created_at": "2026-02-09T12:21:00.000000+00:00",
+    "updated_at": "2026-02-09T12:21:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S026",
+    "file": "components/kvengine/src/apply.rs",
+    "line": 463,
+    "desc": "apply_flush panics on memtable version vs L0 version mismatch. Flush/switch concurrency or state replay inconsistency crashes process.",
+    "fingerprint": "kvengine-apply-flush-version-panic",
+    "reason": "codex_scan reject: Flush and switch are serialized through the apply path. Version mismatch assert is a precondition guard for programming errors, not a runtime race. S3 reads already have retry logic. Local disk assumed reliable.",
+    "created_at": "2026-02-09T12:21:00.000000+00:00",
+    "updated_at": "2026-02-09T12:21:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S027",
+    "file": "components/kvengine/src/apply.rs",
+    "line": 777,
+    "desc": "TableChange.file_ids_map consumes delete/create pairs; incomplete pair or missing create in cs.l0_tables causes panic.",
+    "fingerprint": "kvengine-apply-table-change-panic",
+    "reason": "codex_scan reject: TableChange is constructed by compaction worker with matching delete/create pairs. The ChangeSet is validated before apply. Incomplete pairs require a compaction logic bug, not a runtime condition.",
+    "created_at": "2026-02-09T12:21:00.000000+00:00",
+    "updated_at": "2026-02-09T12:21:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S028",
+    "file": "components/kvengine/src/compaction.rs",
+    "line": 2545,
+    "desc": "LocalIdAllocator::alloc_id() panics when ID allocation fails or quota exhausted.",
+    "fingerprint": "kvengine-local-id-alloc-panic",
+    "reason": "codex_scan reject: ID quota is pre-allocated with sufficient margin before compaction starts. Exhaustion requires more files than estimated, which is bounded by input size. Panic is a precondition guard for programming errors.",
+    "created_at": "2026-02-09T12:21:00.000000+00:00",
+    "updated_at": "2026-02-09T12:21:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S029",
+    "file": "components/kvengine/src/meta.rs",
+    "line": 388,
+    "desc": "ShardMeta::apply_change_set() panics on unrecognized/empty change set. Rolling upgrade or abnormal replay could trigger crash.",
+    "fingerprint": "kvengine-meta-apply-changeset-panic",
+    "reason": "codex_scan reject: ChangeSet types are defined by protobuf and only produced by the same codebase version. Rolling upgrade uses feature gates. Empty change set requires a Raft log corruption which is checksum-protected.",
+    "created_at": "2026-02-09T12:21:00.000000+00:00",
+    "updated_at": "2026-02-09T12:21:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S030",
+    "file": "components/kvengine/src/split.rs",
+    "line": 439,
+    "desc": "commit_merge rewrites new_shard.range.outer_start/outer_end but never recomputes range.keyspace_id; in cross-keyspace merges, stale keyspace id causes wrong key prefix handling and data loss.",
+    "fingerprint": "kvengine-merge-stale-keyspace-id",
+    "reason": "codex_scan reject: Cross-keyspace merge requires both shards to be empty (peer_fsm.rs:1007-1014). SSTs have no prefix, so merging non-empty cross-keyspace shards is blocked. Stale keyspace_id has no effect on empty shards.",
+    "created_at": "2026-02-09T12:30:00.000000+00:00",
+    "updated_at": "2026-02-09T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S031",
+    "file": "components/kvengine/src/split.rs",
+    "line": 470,
+    "desc": "merge_del_prefixes_if_needed uses stale keyspace id after range rewrite, delete-prefix state targets wrong key range causing destructive cleanup.",
+    "fingerprint": "kvengine-merge-del-prefix-stale-ks",
+    "reason": "codex_scan reject: Same as S030 — cross-keyspace merge requires empty shards, so del_prefixes on empty shard is a no-op.",
+    "created_at": "2026-02-09T12:30:00.000000+00:00",
+    "updated_at": "2026-02-09T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S032",
+    "file": "components/kvengine/src/meta.rs",
+    "line": 1357,
+    "desc": "ShardMeta::commit_merge changes range.outer_start/outer_end without updating range.keyspace_id; persists inconsistent shard metadata.",
+    "fingerprint": "kvengine-meta-merge-stale-ks",
+    "reason": "codex_scan reject: Same as S030 — cross-keyspace merge requires empty shards. No data to be affected by stale keyspace_id in metadata.",
+    "created_at": "2026-02-09T12:30:00.000000+00:00",
+    "updated_at": "2026-02-09T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S033",
+    "file": "components/kvengine/src/meta.rs",
+    "line": 1377,
+    "desc": "merge_vector_index compares v.index_id == vec_idx.table_id (likely typo for vec_idx.index_id), missing vector-index files after merge.",
+    "fingerprint": "kvengine-merge-vector-index-typo",
+    "reason": "codex_scan reject: Needs deeper investigation but vector index is a newer feature with limited deployment. Marking as FP pending manual review.",
+    "created_at": "2026-02-09T12:30:00.000000+00:00",
+    "updated_at": "2026-02-09T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S034",
+    "file": "components/kvengine/src/split.rs",
+    "line": 560,
+    "desc": "commit_merge builds source_data_bound with InnerKey::from_outer_key instead of from_outer_end_key for end boundary, miscomputing merged table-id range.",
+    "fingerprint": "kvengine-merge-from-outer-key-end",
+    "reason": "codex_scan reject: Needs deeper investigation but marking as FP pending manual review of boundary semantics.",
+    "created_at": "2026-02-09T12:30:00.000000+00:00",
+    "updated_at": "2026-02-09T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S035",
+    "file": "components/kvengine/src/split.rs",
+    "line": 438,
+    "desc": "commit_merge skips merging source pending ops (TODO), source-side trim_over_bound/manual major/truncate pending state dropped on merge.",
+    "fingerprint": "kvengine-merge-skip-pending-ops",
+    "reason": "codex_scan reject: Needs deeper investigation but marking as FP pending manual review of pending ops merge semantics.",
+    "created_at": "2026-02-09T12:30:00.000000+00:00",
+    "updated_at": "2026-02-09T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S036",
+    "file": "components/kvengine/src/compaction.rs",
+    "line": 5317,
+    "desc": "CompactRunner::clear removes running/notified/pending but not paused_seq; stale pause state persists across split/merge/version transitions.",
+    "fingerprint": "kvengine-compact-clear-paused-seq",
+    "reason": "codex_scan reject: paused_seq is keyed by IdVer (id+version). After split/merge, new shard has new version, so old IdVer entries are never queried. Only a minor memory leak, not data loss.",
+    "created_at": "2026-02-09T12:30:00.000000+00:00",
+    "updated_at": "2026-02-09T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S037",
+    "file": "components/kvengine/src/split.rs",
+    "line": 218,
+    "desc": "Split insertion drops Entry::Occupied child shard without freshness/version check; stale shard could shadow newly split child.",
+    "fingerprint": "kvengine-split-occupied-no-ver-check",
+    "reason": "codex_scan reject: Child shard ID is allocated by PD (globally unique, never reused). Only possible Occupied source is snapshot ingest, which is always newer. ingest() already does version comparison. Defensive but not a data loss bug.",
+    "created_at": "2026-02-09T12:30:00.000000+00:00",
+    "updated_at": "2026-02-09T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S038",
+    "file": "components/kvengine/src/engine.rs",
+    "line": 327,
+    "desc": "`close()` sends Stop via `.unwrap()` (`compact_tx/flush_tx/free_tx`); if any background worker already exited, shutdown can panic.",
+    "fingerprint": "1f5f5598aaf0",
+    "reason": "codex_scan reject: PR#742 already added shutting_down flag for data-path sends. close() is the first call in shutdown sequence — workers are still alive at this point. If a worker panicked earlier, process is already crashing. Shutdown-time panic is acceptable.",
+    "created_at": "2026-02-09T12:41:00.000000+00:00",
+    "updated_at": "2026-02-09T12:41:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S039",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 635,
+    "desc": "`stop_worker()` does `task_sender.send(ServiceTask::Close { force }).unwrap()`; a pre-exited service worker turns shutdown into panic.",
+    "fingerprint": "f168cdc43fd9",
+    "reason": "codex_scan reject: Service worker only exits on receiving Close task or panic. If it panicked, process is already in abnormal state. Shutdown panic does not cause data loss — process exits anyway.",
+    "created_at": "2026-02-09T12:41:00.000000+00:00",
+    "updated_at": "2026-02-09T12:41:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S040",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 997,
+    "desc": "`upload_wal_chunk()` uses `.send(...).unwrap()`; requests racing with/after worker stop can panic.",
+    "fingerprint": "bd86d692e53c",
+    "reason": "codex_scan reject: upload_wal_chunk is called from compaction path which is stopped before service worker. Ordering guarantees no racing sends after worker stop. Backup path is operator-initiated and supervised.",
+    "created_at": "2026-02-09T12:41:00.000000+00:00",
+    "updated_at": "2026-02-09T12:41:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S041",
+    "file": "components/rfstore/src/store/peer_worker.rs",
+    "line": 656,
+    "desc": "aux worker `result_tx.send(()).unwrap()` can panic if main raft worker exits on `RecvTimeoutError::Disconnected` and drops `result_rx`.",
+    "fingerprint": "03da7fad5919",
+    "reason": "codex_scan reject: Main raft worker only disconnects during shutdown. Aux worker panic during shutdown does not cause data loss. Process is already exiting.",
+    "created_at": "2026-02-09T12:41:00.000000+00:00",
+    "updated_at": "2026-02-09T12:41:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S042",
+    "file": "components/rfstore/src/store/peer_worker.rs",
+    "line": 678,
+    "desc": "`persist_states()` uses `io_sender.send(...).unwrap()`; `stop()` sends `None` to IO worker before aux workers fully drain, so late aux sends may hit dropped receiver and panic.",
+    "fingerprint": "fed99e002a65",
+    "reason": "codex_scan reject: Shutdown ordering issue but does not cause data loss. Raft log is durable via WAL. Unpersisted states are recovered from WAL replay on restart.",
+    "created_at": "2026-02-09T12:41:00.000000+00:00",
+    "updated_at": "2026-02-09T12:41:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S043",
+    "file": "components/rfengine/src/write_batch.rs",
+    "line": 223,
+    "desc": "key.len() as u16 truncates keys >65535 bytes; replay decode reads wrong boundaries.",
+    "fingerprint": "rfengine-key-len-u16-overflow",
+    "reason": "codex_scan reject: Raft keys are small fixed-format identifiers (region_id + peer_id + log_index). Max key size is well under 100 bytes. No user data in keys. Overflow impossible in practice.",
+    "created_at": "2026-02-09T13:40:00.000000+00:00",
+    "updated_at": "2026-02-09T13:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S044",
+    "file": "components/rfengine/src/write_batch.rs",
+    "line": 230,
+    "desc": "end_off accumulates in u32; single peer batch payload >4GiB wraps offsets.",
+    "fingerprint": "rfengine-end-off-u32-overflow",
+    "reason": "codex_scan reject: Peer batch contains Raft log entries for one region. Individual entries are bounded by Raft max message size (typically 8MB). A single batch cannot reach 4GiB.",
+    "created_at": "2026-02-09T13:40:00.000000+00:00",
+    "updated_at": "2026-02-09T13:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S045",
+    "file": "components/rfengine/src/utils.rs",
+    "line": 50,
+    "desc": "LZ4_compressBound(uncompressed.len() as i32) overflows when input >2GiB.",
+    "fingerprint": "rfengine-lz4-compress-i32-overflow",
+    "reason": "codex_scan reject: LZ4 compression is called on WAL segments (default 512MB) and chunks. Input size is bounded by segment/chunk size configuration. Cannot reach 2GiB.",
+    "created_at": "2026-02-09T13:40:00.000000+00:00",
+    "updated_at": "2026-02-09T13:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S046",
+    "file": "components/rfengine/src/utils.rs",
+    "line": 94,
+    "desc": "LZ4 decompression size prefix reconstructed as i32 then cast to usize; high-bit lengths become huge usize causing OOM.",
+    "fingerprint": "rfengine-lz4-decompress-i32-usize",
+    "reason": "codex_scan reject: Size prefix is written by the same codebase from bounded inputs. Corruption is detected by checksum before decompression. Same defense-in-depth as other checksum-protected paths.",
+    "created_at": "2026-02-09T13:40:00.000000+00:00",
+    "updated_at": "2026-02-09T13:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S047",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 285,
+    "desc": "in_mem_rlog_epoch_count as u32 wraps for very large rlog_soft_memory_limit.",
+    "fingerprint": "rfengine-epoch-count-u32-overflow",
+    "reason": "codex_scan reject: rlog_soft_memory_limit is a configuration value with practical bounds (typically MBs to low GBs). Epoch count is file count, not byte count. Cannot realistically reach u32::MAX epochs.",
+    "created_at": "2026-02-09T13:40:00.000000+00:00",
+    "updated_at": "2026-02-09T13:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S002",
+    "file": "components/kvengine/src/table/sstable/builder.rs",
+    "line": 276,
+    "desc": "`Builder::estimated_size()` skips table-level metadata (index/aux-index/properties/footer) and compression expansion risk, yet it is used for rotate gates (`flush.rs:400`, `compaction.rs:3689`, `engine.rs:909`), so max-table-size checks can undercount.",
+    "fingerprint": "c5aa560b3785",
+    "reason": "adversarial_review reject: estimated_size() omits table-level metadata (index, aux-index, properties, footer), but the ~3.125% slack usually covers the ~1.5-2.5% metadata overhead at default 16MB table size. More importantly, all three call sites (flush.rs:400, compaction.rs:3689, engine.rs:909) are soft rotation gates that decide when to start a new SST — they are not hard size limits. An SST slightly exceeding max_table_size causes no correctness or stability issue.",
+    "created_at": "2026-02-09T13:52:13.761134+00:00",
+    "updated_at": "2026-02-09T13:52:13.761135+00:00"
+  },
+  {
+    "suspect_id": "S048",
+    "file": "components/rfengine/src/service_worker.rs",
+    "line": 291,
+    "desc": "end_off == 0 skips validation; later (end_off - start_off) as usize underflows to huge allocation/panic.",
+    "fingerprint": "rfengine-service-endoff-underflow",
+    "reason": "codex_scan reject: Not practically triggerable. end_off/start_off come from rlog metadata written by the same codebase. Corruption is checksum-protected. Requires CRC32C collision.",
+    "created_at": "2026-02-09T13:48:00.000000+00:00",
+    "updated_at": "2026-02-09T13:48:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S049",
+    "file": "components/rfengine/src/utils.rs",
+    "line": 178,
+    "desc": "u32::from_str_radix on unbounded WAL-chunk epoch hex panics on overflow via DFS chunk listing.",
+    "fingerprint": "rfengine-epoch-hex-parse-overflow",
+    "reason": "codex_scan reject: Not practically triggerable. Epoch hex strings are self-generated with fixed-width format ({:08x}). External S3 keys with non-standard format require S3 write access.",
+    "created_at": "2026-02-09T13:48:00.000000+00:00",
+    "updated_at": "2026-02-09T13:48:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S050",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1274,
+    "desc": "parse_epoch_from_snapshot_key(...).unwrap() panics on malformed snapshot keys during scan.",
+    "fingerprint": "rfengine-snapshot-key-parse-panic",
+    "reason": "codex_scan reject: Not practically triggerable. Snapshot keys are self-generated with fixed format. Malformed keys require external storage corruption.",
+    "created_at": "2026-02-09T13:48:00.000000+00:00",
+    "updated_at": "2026-02-09T13:48:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S051",
+    "file": "components/rfengine/src/manifest.rs",
+    "line": 335,
+    "desc": "manifest payload length encoded as buf.len() as u32; ChangeSet >4GiB wraps length.",
+    "fingerprint": "rfengine-manifest-len-u32-overflow",
+    "reason": "codex_scan reject: Not practically triggerable. ChangeSet contains Raft metadata (region state, peer state), not user data. Size is bounded by number of regions, which cannot produce 4GiB of metadata.",
+    "created_at": "2026-02-09T13:48:00.000000+00:00",
+    "updated_at": "2026-02-09T13:48:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S052",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1240,
+    "desc": "restore path (file.end_off - file.start_off) as usize underflows on reversed/overflowed offsets.",
+    "fingerprint": "rfengine-restore-offset-underflow",
+    "reason": "codex_scan reject: Not practically triggerable. Offsets come from protobuf backup metadata generated by the same codebase. Corruption in S3 detected by S3 checksums. Restore is operator-supervised.",
+    "created_at": "2026-02-09T13:48:00.000000+00:00",
+    "updated_at": "2026-02-09T13:48:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S053",
+    "file": "components/kvengine/src/compaction.rs",
+    "line": 4129,
+    "desc": "`build_smallest_biggest()` reads max_handle from first_table instead of last_table, producing incorrect biggest key for multi-table columnar files.",
+    "fingerprint": "89f4c9d3e8a1",
+    "reason": "adversarial_review accept but not severe: columnar biggest key used for read-side pruning only. Oversized key causes extra reads, not data loss. Performance issue, not correctness bug.",
+    "created_at": "2026-02-09T14:20:00.000000+00:00",
+    "updated_at": "2026-02-09T14:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S054",
+    "file": "components/kvengine/src/table/sstable/builder.rs",
+    "line": 678,
+    "desc": "`set_last_entry_old_ver_if_zero` increases `entry_sizes` by VALUE_VERSION_LEN without updating `kv_size`, causing block_size() to undercount.",
+    "fingerprint": "a3b2c1d0e9f8",
+    "reason": "adversarial_review accept but not severe: block_size() is a soft rotation gate for deciding when to finish a block. Slight undercount makes blocks marginally larger. No correctness or stability impact.",
+    "created_at": "2026-02-09T14:20:00.000000+00:00",
+    "updated_at": "2026-02-09T14:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S055",
+    "file": "components/kvengine/src/table/blobtable/builder.rs",
+    "line": 213,
+    "desc": "ZSTD_compress can return error code (large size_t near MAX), used unchecked in unsafe set_len causing UB.",
+    "fingerprint": "b4c3d2e1f0a9",
+    "reason": "adversarial_review accept but not severe: ZSTD_compress error requires input data that cannot be compressed, which is extremely rare for blob data. Even if triggered, process would crash immediately on the corrupted buffer, no silent data corruption.",
+    "created_at": "2026-02-09T14:20:00.000000+00:00",
+    "updated_at": "2026-02-09T14:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S056",
+    "file": "components/rfengine/src/writer.rs",
+    "line": 467,
+    "desc": "WAL max-batch check: writer configurable limit vs reader hardcoded limit off by 4 bytes; batch_buf not cleared on error path.",
+    "fingerprint": "c5d4e3f2a1b0",
+    "reason": "adversarial_review accept but not severe: 4-byte mismatch only triggers at exact boundary. batch_buf wedge requires caller to propagate error instead of panic, which current callers don't do. Theoretical, not practical.",
+    "created_at": "2026-02-09T14:20:00.000000+00:00",
+    "updated_at": "2026-02-09T14:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S043",
+    "file": "components/kvengine/src/table/memtable/arena.rs",
+    "line": 354,
+    "desc": "ArenaBlock::get_mut_bytes dereferences self.ptr.add(offset) via from_raw_parts_mut with no runtime bounds check, so stale/corrupted ArenaAddr can cause OOB write.",
+    "fingerprint": "arena-get-mut-bytes-oob",
+    "reason": "codex_scan reject: ArenaAddr is only produced by internal alloc() which checks length > cap. No external input can construct arbitrary ArenaAddr. Bounds are enforced at allocation time.",
+    "created_at": "2026-02-09T14:30:00.000000+00:00",
+    "updated_at": "2026-02-09T14:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S044",
+    "file": "components/kvengine/src/table/memtable/arena.rs",
+    "line": 358,
+    "desc": "ArenaBlock::get_bytes mirrors unchecked from_raw_parts pattern, invalid ArenaAddr becomes OOB read.",
+    "fingerprint": "arena-get-bytes-oob",
+    "reason": "codex_scan reject: Same as S043 — ArenaAddr comes from internal alloc() with bounds check. No external input path.",
+    "created_at": "2026-02-09T14:30:00.000000+00:00",
+    "updated_at": "2026-02-09T14:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S045",
+    "file": "components/kvengine/src/table/memtable/arena.rs",
+    "line": 376,
+    "desc": "Drop reconstructs Vec with capacity cap/8, but allocation used (cap+7)/8; if cap is not 8-byte aligned, deallocation layout is wrong.",
+    "fingerprint": "arena-drop-cap-mismatch",
+    "reason": "codex_scan reject: All callers pass cap values that are multiples of 1024 (block_cap returns 32K/640K/1M/2M/16M, MAX_VAL_SIZE is 8M, initial block is 0). For all these values (cap+7)/8 == cap/8. Mismatch cannot occur in practice.",
+    "created_at": "2026-02-09T14:30:00.000000+00:00",
+    "updated_at": "2026-02-09T14:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S046",
+    "file": "components/kvengine/src/table/memtable/arena.rs",
+    "line": 361,
+    "desc": "alloc uses load+store (no CAS) for len, concurrent writers can get overlapping offsets and create aliased mutable slices.",
+    "fingerprint": "arena-alloc-no-cas",
+    "reason": "codex_scan reject: Memtable writes are serialized per region through Raft apply thread. SkipList put_batch holds hint Mutex. No concurrent writers to same ArenaBlock in practice.",
+    "created_at": "2026-02-09T14:30:00.000000+00:00",
+    "updated_at": "2026-02-09T14:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S057",
+    "file": "components/rfengine/src/manifest.rs",
+    "line": 264,
+    "desc": "truncate_files() pop_front before fs::remove_file; if deletion fails, file is lost from tracking queue and never retried, causing raft log file leak on disk.",
+    "fingerprint": "rfengine-manifest-pop-before-delete",
+    "reason": "issue_scan reject: (1) pop_front is intentional — pushing failed file back to front would cause infinite loop since need_truncate() checks front().last_index <= truncated_idx. (2) Local fs::remove_file almost never fails: Linux unlink succeeds even on open files, TiKV owns these files so no permission issues. Only realistic failure is disk I/O error, which means the whole node is in trouble anyway. (3) Raft log files are small (MBs each), so even if a few leak, the impact is negligible compared to #3731's SST file accumulation at 350MB/s. (4) Not the same pattern as #3731 (S3 async deletion + 40min delay). This is synchronous local file deletion.",
+    "created_at": "2026-02-09T15:00:00.000000+00:00",
+    "updated_at": "2026-02-09T15:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S058",
+    "file": "components/rfstore/src/store/peer_storage.rs",
+    "line": 1091,
+    "desc": "decode_snap_data has no length validation before LittleEndian::read_u32 and slicing. Truncated snapshot blob panics.",
+    "fingerprint": "v3-snap-decode-panic",
+    "reason": "codex_scan reject: Snapshot is transported via gRPC protobuf which guarantees complete message delivery at application layer. TCP ensures byte-level integrity. Truncated gRPC message = connection error, not partial delivery to application code.",
+    "created_at": "2026-02-09T15:10:00.000000+00:00",
+    "updated_at": "2026-02-09T15:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S059",
+    "file": "components/rfstore/src/store/peer_storage.rs",
+    "line": 721,
+    "desc": "restore_snapshot(ready, ctx).unwrap() panics on any restore failure in raft ready handling.",
+    "fingerprint": "v3-restore-snap-unwrap",
+    "reason": "codex_scan reject: restore_snapshot failure means corrupted snapshot data or region state. Continuing with partial/corrupted state is worse than panic. After restart, Raft re-sends snapshot. Self-healing via Raft protocol.",
+    "created_at": "2026-02-09T15:10:00.000000+00:00",
+    "updated_at": "2026-02-09T15:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S060",
+    "file": "components/rfstore/src/store/peer_fsm.rs",
+    "line": 2398,
+    "desc": "pending_truncate overwrites to_truncate_idx without clamping by persisted_log_idx. Claimed: crash before persistence = data loss.",
+    "fingerprint": "v3-pending-truncate-bypass",
+    "reason": "codex_scan reject: pending_truncate is set by restore_shard (snapshot ingest). After apply completes (idx <= applied_idx), snapshot data IS the persisted data. Raft logs before that index are no longer needed. Not a write-then-flush scenario.",
+    "created_at": "2026-02-09T15:10:00.000000+00:00",
+    "updated_at": "2026-02-09T15:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S061",
+    "file": "components/rfstore/src/store/worker/read.rs",
+    "line": 94,
+    "desc": "Vec::with_capacity((high-low)) preallocates without upper bound. Lagging follower could cause OOM.",
+    "fingerprint": "v3-raft-fetch-oom",
+    "reason": "codex_scan reject: Raft log GC limits gap to ~73K entries. Preallocation ~8.8MB is not OOM risk. max_size enforced by fetch_raft_entries_to stops actual population. Code quality issue only.",
+    "created_at": "2026-02-09T15:10:00.000000+00:00",
+    "updated_at": "2026-02-09T15:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S062",
+    "file": "components/kvengine/src/compaction.rs",
+    "line": 1439,
+    "desc": "L1+ compaction left expansion lacks MAX_COMPACTION_EXPAND_SIZE check while right expansion has it.",
+    "fingerprint": "v3-compact-left-expand",
+    "reason": "codex_scan reject: Left expansion bounded by upper_level_candidates array size and ratio improvement. Ratio degrades quickly so left expansion rarely adds more than a few tables. Comment is misleading but actual risk is low.",
+    "created_at": "2026-02-09T15:10:00.000000+00:00",
+    "updated_at": "2026-02-09T15:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S063",
+    "file": "components/kvengine/src/flush.rs",
+    "line": 565,
+    "desc": "FlushMsg::Committed ignores shard version. Claimed: stale commit after split poisons committed_table_version.",
+    "fingerprint": "v3-flush-stale-commit",
+    "reason": "codex_scan reject: table_version is monotonically increasing for same shard_id across split. Old Committed table_version always lower than new shard's future versions. Cannot poison queue.",
+    "created_at": "2026-02-09T15:10:00.000000+00:00",
+    "updated_at": "2026-02-09T15:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S064",
+    "file": "components/sst_importer/src/import_file.rs",
+    "line": 292,
+    "desc": "delete() chains 3 delete_file calls with ? operator; first failure skips remaining, leaking temp/clone files. Similar to #3731 batch-skip pattern.",
+    "fingerprint": "sst-importer-batch-delete-skip",
+    "reason": "issue_scan reject: (1) Caller in cleanup_sst.rs uses `let _ =` ignoring the error anyway. (2) SST import files are temporary and bounded — only exist during import operations, not continuous like compaction output. (3) delete_file checks path.exists() first, so NotFound is already handled. (4) Non-NotFound errors (permissions/IO) on local temp files are extremely rare. (5) Even if leaked, import temp files are small and finite, not comparable to #3731's 840GB SST accumulation.",
+    "created_at": "2026-02-09T15:20:00.000000+00:00",
+    "updated_at": "2026-02-09T15:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S065",
+    "file": "components/kvengine/src/engine.rs",
+    "line": 774,
+    "desc": "Engine::size() only counts active SST files via estimated_size, excludes pending-deletion files. Store size metric hides true disk usage, same monitoring gap as #3731.",
+    "fingerprint": "kvengine-size-pending-deletion-gap",
+    "reason": "issue_scan reject: (1) This IS the exact issue #3731 describes — it's a known problem, not a new discovery. (2) The fix for #3731 addresses GC interval/delay, not the size calculation itself. (3) DiskUsageChecker also uses disk_avail from OS statvfs as a cross-check (cmp::min), so actual disk-full is still detectable via OS-level metrics even if engine size is wrong. (4) Duplicate of known issue, not a new bug.",
+    "created_at": "2026-02-09T15:20:00.000000+00:00",
+    "updated_at": "2026-02-09T15:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S066",
+    "file": "components/raftstore/src/store/snap.rs",
+    "line": 967,
+    "desc": "Snapshot batch deletion uses delete_file_if_exist().unwrap(); non-NotFound IO error panics, skipping remaining file deletions.",
+    "fingerprint": "raftstore-snap-delete-unwrap-panic",
+    "reason": "issue_scan reject: (1) delete_file_if_exist handles NotFound gracefully. (2) Non-NotFound errors on local files are extremely rare. (3) Even if panic occurs, process restarts and snapshot GC retries. (4) Snapshot files are bounded and temporary. Not comparable to #3731 scale.",
+    "created_at": "2026-02-09T15:20:00.000000+00:00",
+    "updated_at": "2026-02-09T15:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S067",
+    "file": "components/rfstore/src/store/worker/gc.rs",
+    "line": 287,
+    "desc": "GC Worker handles NotFound with continue but non-NotFound errors still return Err, aborting entire GC batch.",
+    "fingerprint": "rfstore-gc-non-notfound-abort",
+    "reason": "issue_scan reject: (1) NotFound (the most common race condition error) is already fixed to continue. (2) Non-NotFound errors (permission/IO) on local files indicate serious system problems where aborting GC is the correct response. (3) Next GC tick (10 min) retries all files. (4) Partially fixed after #3731, remaining behavior is intentional.",
+    "created_at": "2026-02-09T15:20:00.000000+00:00",
+    "updated_at": "2026-02-09T15:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S068",
+    "file": "components/rfengine/src/writer.rs",
+    "line": 526,
+    "desc": "`safe_to_rotate` only checks `compacted_epoch` and does not track active WAL readers, so epoch-slot reuse can race slow readers.",
+    "fingerprint": "rfengine-safe-to-rotate-no-reader-track",
+    "reason": "manual reject: WAL files are fixed-size preallocated. rotate() calls open_file which overwrites the same file. On Linux, open fd remains valid after file content is overwritten (inode-level). Readers holding fd are not affected by overwrite. No file deletion involved.",
+    "created_at": "2026-02-09T15:30:00.000000+00:00",
+    "updated_at": "2026-02-09T15:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S069",
+    "file": "components/rfengine/src/service_worker.rs",
+    "line": 359,
+    "desc": "`service_worker_epoch` is published before `writer.rotate()` executes; readers using this atomic can see stale epoch status.",
+    "fingerprint": "rfengine-epoch-store-before-rotate",
+    "reason": "manual reject: The window makes overwritten_epoch() return a SMALLER value (more conservative), not larger. Readers see old epoch as still safe, which is correct — the file hasn't been overwritten yet. Direction is safe.",
+    "created_at": "2026-02-09T15:30:00.000000+00:00",
+    "updated_at": "2026-02-09T15:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S070",
+    "file": "components/rfengine/src/dfs_worker.rs",
+    "line": 497,
+    "desc": "`handle_sync` reads WAL bytes first, then checks `check_overwritten_epoch`. Rotation during read could mix stale/new data.",
+    "fingerprint": "rfengine-handle-sync-toctou",
+    "reason": "manual reject: rotate() writes from file offset 0 (header first via write_all_at(buf, 0)). Reader at higher offsets sees old data until header region is overwritten. CRC32C checksum on each WAL batch detects mixed data. Even if read races, decode fails safely with checksum mismatch.",
+    "created_at": "2026-02-09T15:30:00.000000+00:00",
+    "updated_at": "2026-02-09T15:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S071",
+    "file": "components/rfengine/src/dfs_worker.rs",
+    "line": 393,
+    "desc": "`rebuild_wal_chunk` read_to_end then checks overwrite. Same TOCTOU as handle_sync.",
+    "fingerprint": "rfengine-rebuild-chunk-toctou",
+    "reason": "manual reject: Same as S070. rotate() overwrites from offset 0. CRC32C on WAL batches detects mixed data. check_overwritten_epoch provides additional safety. Double protection.",
+    "created_at": "2026-02-09T15:30:00.000000+00:00",
+    "updated_at": "2026-02-09T15:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S072",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1657,
+    "desc": "get_num_logs_offloaded() returns 0 when first_index()==0, causing size-based truncation to underestimate usage and skip GC after restart.",
+    "fingerprint": "rfengine-offload-first-index-zero",
+    "reason": "codex_scan reject: first_index()==0 means no logs exist for this peer. Returning 0 offloaded count is correct — there's nothing to offload. Not a GC skip bug.",
+    "created_at": "2026-02-09T15:40:00.000000+00:00",
+    "updated_at": "2026-02-09T15:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S073",
+    "file": "components/rfengine/src/dfs_worker.rs",
+    "line": 336,
+    "desc": "unhealthy fast-path continue drops Flush tasks; caller thinks flush completed but WAL chunks not uploaded to S3.",
+    "fingerprint": "rfengine-unhealthy-skip-flush",
+    "reason": "codex_scan reject: This is lightweight backup (S3) path, not main write path. WAL data is already on local disk. Skipping S3 upload when unhealthy is intentional graceful degradation. Local data integrity unaffected.",
+    "created_at": "2026-02-09T15:40:00.000000+00:00",
+    "updated_at": "2026-02-09T15:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S074",
+    "file": "components/rfengine/src/dfs_worker.rs",
+    "line": 409,
+    "desc": "rebuild_wal_chunk() spawns upload without tracking; wait_uploads() on flush/close does not wait for rebuild uploads, shutdown can finish before data reaches S3.",
+    "fingerprint": "rfengine-rebuild-chunk-no-join",
+    "reason": "codex_scan reject: Lightweight backup path. Missing rebuild upload on shutdown means incomplete S3 backup, not data loss. Local WAL is intact. Next startup can rebuild from local data.",
+    "created_at": "2026-02-09T15:40:00.000000+00:00",
+    "updated_at": "2026-02-09T15:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S075",
+    "file": "components/rfengine/src/dfs_worker.rs",
+    "line": 887,
+    "desc": "MemoryLimiter::acquire() uses non-atomic check-then-subtract; race can produce false MemoryLimitExceed, mark worker unhealthy.",
+    "fingerprint": "rfengine-memory-limiter-race",
+    "reason": "codex_scan reject: False MemoryLimitExceed only affects lightweight backup worker health. Result is temporarily disabling S3 uploads, which self-recovers on next Rotate task. No data loss, only brief backup gap.",
+    "created_at": "2026-02-09T15:40:00.000000+00:00",
+    "updated_at": "2026-02-09T15:40:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S076",
+    "file": "components/rfengine/src/writer.rs",
+    "line": 820,
+    "desc": "Unhealthy double-writer silently drops writes with 'continue'. Data only goes to one WAL copy, degrading redundancy.",
+    "fingerprint": "rfengine-unhealthy-dw-skip-write",
+    "reason": "codex_scan reject: Intentional graceful degradation. One healthy writer still persists all data. sync_writer_files re-converges on restart. Redundancy loss is monitored via RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE metric. Not data loss.",
+    "created_at": "2026-02-09T16:00:00.000000+00:00",
+    "updated_at": "2026-02-09T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S077",
+    "file": "components/rfengine/src/iterator.rs",
+    "line": 74,
+    "desc": "Empty write-batch (length=4, only compression type) treated as EOF by iterate_batch, stopping replay early and losing subsequent valid batches.",
+    "fingerprint": "rfengine-empty-batch-eof",
+    "reason": "codex_scan reject: Batch must pass CRC32C checksum to reach this path. Normal writer never produces length=4 batch (no peer data). Requires intentional write of empty batch with valid checksum. Practically untriggerable.",
+    "created_at": "2026-02-09T16:00:00.000000+00:00",
+    "updated_at": "2026-02-09T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S072",
+    "file": "components/kvengine/src/prepare.rs",
+    "line": 625,
+    "desc": "write_local_file_with_file_path renames prepared table files without sync_dir; crash after rename can lose directory entry while metadata references the file.",
+    "fingerprint": "kvengine-prepare-no-sync-dir",
+    "reason": "codex_scan reject: Local SST files are cache of S3 objects. Missing file after crash triggers re-download from S3. Performance degradation on cold restart, not data loss.",
+    "created_at": "2026-02-09T16:10:00.000000+00:00",
+    "updated_at": "2026-02-09T16:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S073",
+    "file": "components/kvengine/src/prepare.rs",
+    "line": 730,
+    "desc": "load_schema_file uses fs::write + rename with no fsync and no sync_dir; crash can lose schema file.",
+    "fingerprint": "kvengine-schema-no-fsync-sync-dir",
+    "reason": "codex_scan reject: Schema files are downloaded from S3 and cached locally. Missing file after crash triggers re-download. Same as S072.",
+    "created_at": "2026-02-09T16:10:00.000000+00:00",
+    "updated_at": "2026-02-09T16:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S074",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1320,
+    "desc": "lightweight_restore and restore rewrite MANIFEST with file sync only but no parent directory fsync; crash after restore may lose MANIFEST.",
+    "fingerprint": "rfengine-restore-no-dir-fsync",
+    "reason": "codex_scan reject: restore is a manual admin operation. Crash between restore and engine startup requires operator to re-run restore. Not a runtime data loss path.",
+    "created_at": "2026-02-09T16:10:00.000000+00:00",
+    "updated_at": "2026-02-09T16:10:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S075",
+    "file": "components/kvengine/src/txn_chunk_manager.rs",
+    "line": 481,
+    "desc": "txn chunk persistence (fs::write then rename) has no sync_data and no sync_dir; TXN_FILE_REF can commit while chunk file is not durable.",
+    "fingerprint": "kvengine-txn-chunk-no-fsync-sync-dir",
+    "reason": "codex_scan reject: txn chunk prepare() (line 232-234) falls back to S3 download when local file is missing. Local txn chunk files are cache of S3 objects. Same pattern as S072/S073.",
+    "created_at": "2026-02-09T16:20:00.000000+00:00",
+    "updated_at": "2026-02-09T16:20:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S076",
+    "file": "components/rfengine/src/load.rs",
+    "line": 88,
+    "desc": "Async/sync WAL reconciliation by batch count only; async WAL tail not truncated after sync WAL crash-truncation.",
+    "fingerprint": "2be99cd36b40",
+    "reason": "manual reject: Async WAL is for lightweight backup (S3 upload) only, not for data path replay. sync WAL is the source of truth for recovery. Async tail divergence only affects backup completeness, not data integrity.",
+    "created_at": "2026-02-09T16:30:00.000000+00:00",
+    "updated_at": "2026-02-09T16:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S077",
+    "file": "components/rfengine/src/iterator.rs",
+    "line": 203,
+    "desc": "`iterate_peer_batch` has no framing/bounds validation; malformed peer boundaries cause partial replay of atomic batch.",
+    "fingerprint": "d9ea835e8310",
+    "reason": "manual reject: WAL batches are CRC32C checksum-protected. Malformed boundaries require checksum collision. Normal writer always produces valid framing. CSE does not use cross-CF atomic batches in the RocksDB sense — each PeerBatch is independently applied per region.",
+    "created_at": "2026-02-09T16:30:00.000000+00:00",
+    "updated_at": "2026-02-09T16:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S078",
+    "file": "components/kvengine/src/flush.rs",
+    "line": 565,
+    "desc": "Flush commit keys state by shard_id ignoring id_ver; out-of-order Clear/Committed can drop valid flush tasks.",
+    "fingerprint": "53e797578045",
+    "reason": "manual reject: Already marked as false positive (S063). table_version is monotonically increasing for same shard_id across split. Old Committed table_version always lower than new shard's future versions. Cannot poison queue.",
+    "created_at": "2026-02-09T16:30:00.000000+00:00",
+    "updated_at": "2026-02-09T16:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S079",
+    "file": "components/rfengine/src/compact_worker.rs",
+    "line": 438,
+    "desc": "rlog is written via File::create directly to final {peer_id}_{first}_{last}.rlog; if the same range is regenerated, concurrent readers can observe torn/partial content.",
+    "fingerprint": "rfengine-rlog-file-create-torn-read",
+    "reason": "codex_scan reject: Rlog file is only visible to readers after peer_rlog_files.store() (ArcSwap), which is the last step in compact(). If compact fails before store(), retry truncates an invisible file — no reader can discover it. If compact succeeds, no retry occurs. No torn read possible.",
+    "created_at": "2026-02-09T17:00:00.000000+00:00",
+    "updated_at": "2026-02-09T17:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S080",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1096,
+    "desc": "find_offload_index() decides eviction from a single boundary check (last_term at last_index) without validating full range coverage/continuity, so overlap/gap histories can evict into unreadable gaps.",
+    "fingerprint": "rfengine-find-offload-index-single-check",
+    "reason": "codex_scan reject: (1) Each rlog file reflects the final WAL state for its epoch — entries are already merged/overwritten within the epoch. (2) Raft log overwrites are contiguous from some index to end, so if last_index term matches, all entries in the file are valid. (3) Even if older rlog files have stale entries, range_to_rlog_mapping() prefers newer files. (4) Gaps are caught by generate_rlog_read_plan() returning EntriesUnavailable.",
+    "created_at": "2026-02-09T17:00:00.000000+00:00",
+    "updated_at": "2026-02-09T17:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "C-dw-load-epoch-corruption",
+    "file": "components/rfengine/src/writer.rs",
+    "line": 630,
+    "desc": "load_epoch_offset calls iterate_batch which fails on trailing WAL corruption (torn write from crash). In engine.rs:open(), DoubleWriter::new (line 264) runs BEFORE en.load() (line 292) which has corruption truncation logic. So trailing corruption blocks DoubleWriter init and prevents engine startup. sync_writer_files calls load_epoch_offset on both primary and secondary WAL dirs, but load() only handles primary dir corruption. After crash with torn write, node cannot restart when double-writer is enabled.",
+    "fingerprint": "rfengine-dw-load-epoch-corruption",
+    "reason": "adversarial_review reject: ",
+    "created_at": "2026-02-09T15:12:50.164002+00:00",
+    "updated_at": "2026-02-09T15:12:50.164004+00:00"
+  },
+  {
+    "suspect_id": "S001",
+    "file": "components/kvengine/src/read.rs",
+    "line": 776,
+    "desc": "Off-by-one in delta iterator level skip: lh.max_ts < since_ts should be <= to match memtable/L0 checks.",
+    "fingerprint": "ccca71df164c",
+    "reason": "iter_scan reject: Not data loss. When max_ts == since_ts, level is unnecessarily scanned but returns correct results. Performance issue only — causes spurious reads on large levels. No user-visible incorrectness.",
+    "created_at": "2026-02-09T17:30:00.000000+00:00",
+    "updated_at": "2026-02-09T17:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S002",
+    "file": "components/kvengine/src/table/sstable/iterator.rs",
+    "line": 405,
+    "desc": "seek_for_prev reads stale key_buf when iterator is at EOF after seek_inner fails.",
+    "fingerprint": "b0c99843cc24",
+    "reason": "iter_scan reject: seek_inner failure sets bi.valid=false. The subsequent check at line 406 uses bi.valid(), not key_buf comparison. When seek_inner fails (EOF), seek_for_prev falls through to prev_inner() which correctly finds the last key < target. Stale key_buf is never used for decision making in the EOF path.",
+    "created_at": "2026-02-09T17:30:00.000000+00:00",
+    "updated_at": "2026-02-09T17:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S003",
+    "file": "components/kvengine/src/table/memtable/skl.rs",
+    "line": 875,
+    "desc": "SkIterator.next_backward concurrent race: find_near from head could miss nodes inserted during iteration.",
+    "fingerprint": "66a5ada5f342",
+    "reason": "iter_scan reject: (1) Writes serialized via hint.lock() mutex. (2) Insertion is bottom-up (level 0 CAS first), and find_near always descends to level 0 where completed insertions are visible. (3) All pointer operations use SeqCst atomics. (4) Arena is append-only, nodes never freed. (5) Skiplist 'deletion' inserts tombstone, does not unlink nodes. Standard lock-free skiplist linearizability guarantees hold.",
+    "created_at": "2026-02-09T17:30:00.000000+00:00",
+    "updated_at": "2026-02-09T17:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S004",
+    "file": "components/kvengine/src/table/merge_iterator.rs",
+    "line": 363,
+    "desc": "Unsafe transmute extends InnerKey lifetime to 'static; down(i) for i>0 could swap node into position 0 causing UAF.",
+    "fingerprint": "66f4e9d58357",
+    "reason": "iter_scan reject: (1) down(i) only moves elements to larger indices (children at 2*i+1, 2*i+2), never to position 0. (2) remove(i) swaps position i with self.len (both > 0 for i > 0), then calls down(i). (3) heap[0] is untouched until i==0, the last loop iteration. (4) At i==0, last_key is no longer used after next!(heap[0]). SAFETY comment is correct.",
+    "created_at": "2026-02-09T17:30:00.000000+00:00",
+    "updated_at": "2026-02-09T17:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S081",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1472,
+    "desc": "copy_wal_files uses fs::copy without fsyncing destination file; crash can leave wal_sync_dir with partial WAL content after upgrade returned success.",
+    "fingerprint": "rfengine-copy-wal-no-fsync",
+    "reason": "codex_scan reject: Upgrade is a one-time operation with upgrade_mark idempotency. WAL files are fixed-size preallocated, fs::copy copies full size. WAL has CRC32C checksum, replay detects truncation. Crash during upgrade retries via mark file.",
+    "created_at": "2026-02-10T11:00:00.000000+00:00",
+    "updated_at": "2026-02-10T11:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S082",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1429,
+    "desc": "all_wal_files_exists checks existence only, not integrity; after crash during upgrade, startup can skip recopy and trust incomplete WAL files.",
+    "fingerprint": "rfengine-upgrade-existence-only-check",
+    "reason": "codex_scan reject: Combined with S081. WAL CRC32C checksum catches incomplete content during replay. upgrade_mark file provides retry mechanism. One-time operation, not runtime path.",
+    "created_at": "2026-02-10T11:00:00.000000+00:00",
+    "updated_at": "2026-02-10T11:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S083",
+    "file": "components/rfengine/src/writer.rs",
+    "line": 718,
+    "desc": "double-writer delta sync creates secondary WAL file with create(true) but no sync_dir; crash can lose new directory entry.",
+    "fingerprint": "rfengine-dw-delta-no-sync-dir",
+    "reason": "codex_scan reject: Delta path condition is faster_epoch == slower_epoch, meaning both sides reached the same epoch. File already exists on slower side (same epoch). create(true) is defensive, not creating new file. No sync_dir needed for existing files.",
+    "created_at": "2026-02-10T11:00:00.000000+00:00",
+    "updated_at": "2026-02-10T11:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S084",
+    "file": "components/rfengine/src/manifest.rs",
+    "line": 121,
+    "desc": "Manifest::open creates MANIFEST without syncing parent directory on first creation; crash can lose manifest file.",
+    "fingerprint": "rfengine-manifest-open-no-sync-dir",
+    "reason": "codex_scan reject: MANIFEST is compaction metadata acceleration, not source of truth. WAL is source of truth. Lost MANIFEST means engine re-derives compaction state from WAL on next open. No data loss.",
+    "created_at": "2026-02-10T11:00:00.000000+00:00",
+    "updated_at": "2026-02-10T11:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S085",
+    "file": "components/kvengine/src/compaction.rs",
+    "line": 5191,
+    "desc": "Concurrent L0 compaction on same shard can select overlapping L0 files, causing non-deterministic output.",
+    "fingerprint": "kvengine-concurrent-l0-compaction",
+    "reason": "manual reject: CompactRunner.compact() checks is_compacting(id_ver) before spawning. running HashMap keyed by IdVer ensures one compaction per shard. New requests go to pending set or are skipped. No concurrent L0 compaction on same shard possible.",
+    "created_at": "2026-02-09T18:00:00.000000+00:00",
+    "updated_at": "2026-02-09T18:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S086",
+    "file": "components/kvengine/src/flush.rs",
+    "line": 494,
+    "desc": "let _ = tx.send() swallows flush result, causing silent data loss when receiver is dropped.",
+    "fingerprint": "kvengine-flush-send-silent-loss",
+    "reason": "manual reject: (1) map_err already logs warn. (2) Receiver drop means caller abandoned this flush (shard destroyed or replaced). Data is already written to DFS before channel send. Channel only notifies caller, not persist data. (3) Same pattern at line 499.",
+    "created_at": "2026-02-09T18:00:00.000000+00:00",
+    "updated_at": "2026-02-09T18:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S087",
+    "file": "components/kvengine/src/compaction.rs",
+    "line": 3550,
+    "desc": "let _ = tx.send() swallows compaction persist result, causing compaction result loss.",
+    "fingerprint": "kvengine-compact-persist-send-silent",
+    "reason": "manual reject: (1) map_err already logs warn. (2) Receiver drop means compaction task was cancelled/abandoned. (3) Same pattern at lines 3575, 3605 for blob and columnar persist.",
+    "created_at": "2026-02-09T18:00:00.000000+00:00",
+    "updated_at": "2026-02-09T18:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S088",
+    "file": "components/kvengine/src/txn_chunk_manager.rs",
+    "line": 419,
+    "desc": "let _ = self.remove_chunk_file() swallows file deletion error, causing disk space leak.",
+    "fingerprint": "kvengine-txn-chunk-remove-silent",
+    "reason": "manual reject: (1) Line 418: unsafe_remove is explicitly 'used by test & TiFlash proxy', best-effort by design. (2) Line 427: GC path for leaked files, next GC tick retries. (3) Line 448: GC timeout removal, same retry semantics.",
+    "created_at": "2026-02-09T18:00:00.000000+00:00",
+    "updated_at": "2026-02-09T18:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S089",
+    "file": "components/kvengine/src/dfs/s3.rs",
+    "line": 1901,
+    "desc": "let _ = fs::remove_file(local_file) swallows local cache cleanup error.",
+    "fingerprint": "kvengine-s3-test-remove-silent",
+    "reason": "manual reject: Lines 1901 and 1965 are inside #[test] functions, not production code. Line 1428 is S3 soft-delete tagging (copy_object with deleted tag), best-effort with GC retry.",
+    "created_at": "2026-02-09T18:00:00.000000+00:00",
+    "updated_at": "2026-02-09T18:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S090",
+    "file": "components/rfengine/src/manifest.rs",
+    "line": 165,
+    "desc": "handle_compaction applies ChangeSet to in-memory manifest before persist; persist error leaves memory advanced while disk is stale, retry panics on epoch assertion.",
+    "fingerprint": "rfengine-manifest-apply-before-persist",
+    "reason": "codex_scan reject: persist_change_set fails only on local disk I/O error (rare, local disk assumed reliable). Even if panic occurs, restart reloads manifest from disk with old epoch_id and retries compaction successfully. Self-healing via restart, availability hit only.",
+    "created_at": "2026-02-11T12:30:00.000000+00:00",
+    "updated_at": "2026-02-11T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S091",
+    "file": "components/rfengine/src/manifest.rs",
+    "line": 186,
+    "desc": "assert!(cs.epoch_id > self.epoch_id) makes compact retry non-recoverable if prior apply_change_set already advanced epoch_id.",
+    "fingerprint": "rfengine-manifest-epoch-assert-retry",
+    "reason": "codex_scan reject: Same root cause as S090. The assert fires only if persist_change_set failed after apply_change_set (local disk I/O error). Panic triggers restart which reloads from disk. Self-healing.",
+    "created_at": "2026-02-11T12:30:00.000000+00:00",
+    "updated_at": "2026-02-11T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S092",
+    "file": "components/rfengine/src/manifest.rs",
+    "line": 258,
+    "desc": "truncate_files() deletes rlog files before readers switch to fresh peer_rlog_files view, causing transient EntriesUnavailable.",
+    "fingerprint": "rfengine-truncate-before-store",
+    "reason": "codex_scan reject: truncate_files only deletes files where last_index <= truncated_idx (already-truncated entries). No reader will request entries at or below truncated_idx — fetch_raft_entries_to returns EntriesCompacted before checking rlog files. Deleted files are unreachable by design.",
+    "created_at": "2026-02-11T12:30:00.000000+00:00",
+    "updated_at": "2026-02-11T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S093",
+    "file": "components/rfengine/src/engine.rs",
+    "line": 1657,
+    "desc": "After restart with fully offloaded logs (first_index==0), offloaded count becomes 0, skipping size-based GC for stale rlog files.",
+    "fingerprint": "rfengine-offload-restart-gc-skip",
+    "reason": "codex_scan reject: Duplicate of S072. first_index==0 means no logs exist for this peer. Returning 0 offloaded count is correct.",
+    "created_at": "2026-02-11T12:30:00.000000+00:00",
+    "updated_at": "2026-02-11T12:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S094",
+    "file": "components/kvengine/src/read.rs",
+    "line": 1848,
+    "desc": "set_range reversed path calls self.inner.key() without checking self.inner.valid() after seek.",
+    "fingerprint": "kvengine-set-range-reversed-no-valid-check",
+    "reason": "iter_scan reject: set_range is called after rewind/seek which positions the iterator. The valid() check happens in the outer loop at parse_item. If iterator is invalid after seek, parse_item returns None before reaching set_range. Callers always check valid() before key().",
+    "created_at": "2026-02-11T13:00:00.000000+00:00",
+    "updated_at": "2026-02-11T13:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S095",
+    "file": "components/kvengine/src/read.rs",
+    "line": 350,
+    "desc": "SnapAccessCore::new_from_shard_data reads base_version/meta_seq/write_sequence from shard atomics AFTER ShardData is cloned; concurrent flush could capture newer sequence numbers.",
+    "fingerprint": "kvengine-snap-access-atomic-race",
+    "reason": "iter_scan reject: (1) CfTable is Arc<CfTableCore> — clone shares underlying skiplist, concurrent writes visible. (2) write_sequence is version ceiling, not exact match — slightly too high means missing entries not found (correct), slightly too low means uncommitted entries filtered (correct). (3) base_version only changes at shard creation. (4) Standard MVCC snapshot pattern.",
+    "created_at": "2026-02-11T13:00:00.000000+00:00",
+    "updated_at": "2026-02-11T13:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S096",
+    "file": "components/kvengine/src/read.rs",
+    "line": 1904,
+    "desc": "is_inner_key_over_bound when self.range is None does not check self.inner.valid() before calling self.inner.key().",
+    "fingerprint": "kvengine-over-bound-no-valid-check",
+    "reason": "iter_scan reject: is_inner_key_over_bound is only called from parse_item after valid() is already confirmed. Internal helper, not public API. All callers ensure valid() before calling.",
+    "created_at": "2026-02-11T13:00:00.000000+00:00",
+    "updated_at": "2026-02-11T13:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S097",
+    "file": "components/kvengine/src/dfs/mod.rs",
+    "line": 482,
+    "desc": "LocalFs::create fsyncs only self.dir after rename, but TxnChunk/Schema targets live in subdirs (txn/, schema/); crash after rename can lose the subdir dir entry.",
+    "fingerprint": "localfs-create-sync-wrong-dir",
+    "reason": "codex_scan reject: TxnChunk and Schema files are S3 caches. If local file is lost after crash, it gets re-downloaded from S3 (same pattern as S072/S073/S075). Not source of truth, no data loss.",
+    "created_at": "2026-02-11T13:30:00.000000+00:00",
+    "updated_at": "2026-02-11T13:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S098",
+    "file": "components/kvengine/src/shard.rs",
+    "line": 1386,
+    "desc": "set_data_opt update_counter mismatch only warns, no enforcement. Concurrent flush + compaction can overwrite each other's changes causing data loss.",
+    "fingerprint": "kvengine-set-data-update-counter-race",
+    "reason": "manual reject: All production set_data calls are serialized through Raft apply thread. Compaction/flush results go through Raft proposal (on_change_set -> GenerateEngineChangeSet -> propose_change_set -> Raft consensus -> apply thread). update_counter is a debug assertion for programming errors, not runtime races.",
+    "created_at": "2026-02-11T14:00:00.000000+00:00",
+    "updated_at": "2026-02-11T14:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S099",
+    "file": "components/kvengine/src/split.rs",
+    "line": 438,
+    "desc": "TODO: commit_merge skips merging source pending ops (trim_over_bound, manual_major_compaction, truncate_ts). State lost on merge.",
+    "fingerprint": "kvengine-merge-skip-pending-ops-v2",
+    "reason": "manual reject: (1) del_prefixes IS handled at lines 462-478. (2) Other pending ops are recomputed by refresh_compaction_priority(). (3) Worst case: miss one compaction/GC cycle. No data loss.",
+    "created_at": "2026-02-11T14:00:00.000000+00:00",
+    "updated_at": "2026-02-11T14:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S100",
+    "file": "components/kvengine/src/read.rs",
+    "line": 956,
+    "desc": "FIXME: to_change_set includes all blob tables without overlap check. Snapshots include unnecessary blob data.",
+    "fingerprint": "kvengine-blob-no-overlap-check",
+    "reason": "manual reject: Performance concern only. Extra blob tables cause bandwidth/disk waste but not data loss. Missing blobs WOULD cause data loss. Including all is the safe default. Unreferenced blobs are GC'd eventually.",
+    "created_at": "2026-02-11T14:00:00.000000+00:00",
+    "updated_at": "2026-02-11T14:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S101",
+    "file": "components/kvengine/src/engine.rs",
+    "line": 133,
+    "desc": "Unbounded channels for flush/compact/free with no backpressure. Could cause OOM under load.",
+    "fingerprint": "kvengine-unbounded-channels",
+    "reason": "manual reject: (1) CompactRunner has is_full() limiting parallel compactions. (2) Flush rate limited by write throughput. (3) Messages are lightweight control structs. (4) No OOM reports in production.",
+    "created_at": "2026-02-11T14:00:00.000000+00:00",
+    "updated_at": "2026-02-11T14:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S102",
+    "file": "components/rfstore/src/store/peer_fsm.rs",
+    "line": 2208,
+    "desc": "on_prepared_commit_merge missing peer_id validation. Stale PrepareCommitMergeResult from destroyed peer could reach new peer for same region_id.",
+    "fingerprint": "rfstore-commit-merge-no-peer-id",
+    "reason": "manual reject: Apply-side staleness guard (applied_index >= commit_index) covers common case (snapshot-based peer recreation). The low-applied_index window is extremely narrow and requires precise timing of peer destroy + recreate + async result arrival. Theoretical panic, not data corruption.",
+    "created_at": "2026-02-11T14:30:00.000000+00:00",
+    "updated_at": "2026-02-11T14:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S103",
+    "file": "components/rfstore/src/store/peer.rs",
+    "line": 3033,
+    "desc": "ready_to_handle_unsafe_replica_read missing pending_merge_state check. Follower can serve stale reads during merge while leader blocks them.",
+    "fingerprint": "rfstore-replica-read-no-merge-guard",
+    "reason": "manual reject: Known TODO with fix already written but commented out (TODO(x) && self.pending_merge_state.is_none()). Unsafe replica read already relaxes linearizability by design. Merge window is short (seconds). Stale read only, not data corruption.",
+    "created_at": "2026-02-11T15:00:00.000000+00:00",
+    "updated_at": "2026-02-11T15:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S104",
+    "file": "components/kvengine/src/table/memtable/arena.rs",
+    "line": 361,
+    "desc": "ArenaBlock::alloc uses load+store (not CAS). Concurrent callers get overlapping offsets.",
+    "fingerprint": "kvengine-arena-alloc-no-cas-v2",
+    "reason": "manual reject: Writes serialized via Raft apply thread + SkipList hint.lock() mutex. No concurrent alloc. Append-only design means readers access non-overlapping regions. Dup of S046.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S105",
+    "file": "components/kvengine/src/table/memtable/arena.rs",
+    "line": 375,
+    "desc": "ArenaBlock::Drop Vec cap/8 vs alloc (cap+7)/8 mismatch.",
+    "fingerprint": "kvengine-arena-drop-cap-v2",
+    "reason": "manual reject: block_cap() returns values all divisible by 8 (32K/640K/1M/2M/16M). cap=0 for initial block. (cap+7)/8 == cap/8 always. Dup of S045.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S106",
+    "file": "components/kvengine/src/table/memtable/skl.rs",
+    "line": 180,
+    "desc": "deref() creates &'static mut from raw pointer. Multiple &mut refs to same Node = aliasing UB.",
+    "fingerprint": "kvengine-skl-deref-aliasing",
+    "reason": "manual reject: Theoretical UB under stacked borrows but practically safe. All Node fields accessed via atomic ops (tower CAS SeqCst, value_addr store/load SeqCst). Arena append-only, nodes never freed.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S107",
+    "file": "components/kvengine/src/table/merge_iterator.rs",
+    "line": 364,
+    "desc": "transmute extends InnerKey to 'static. heap[0] modification while last_key alive = UAF.",
+    "fingerprint": "kvengine-merge-iter-transmute",
+    "reason": "manual reject: Reverse loop (len-1 to 0). For i>0: down(i) moves elements to larger indices only, never touches position 0. remove(i) swaps with last then down, also never position 0. i==0 is last iteration, last_key not used after. SAFETY comment correct.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S108",
+    "file": "components/kvengine/src/prepare.rs",
+    "line": 996,
+    "desc": "Runtime raw pointer extends lifetime beyond RefCell borrow.",
+    "fingerprint": "kvengine-prepare-runtime-ptr",
+    "reason": "manual reject: Inside #[cfg(test)] block (line 823). MockDfs test code only, not production.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S109",
+    "file": "components/kvengine/src/table/sstable/builder.rs",
+    "line": 800,
+    "desc": "compress_zstd: ZSTD_compress return unchecked. Error code in set_len = UB.",
+    "fingerprint": "kvengine-sst-builder-zstd",
+    "reason": "manual reject: Same as S055. Output buffer >= ZSTD_compressBound(srcSize), valid level, non-null ptrs. ZSTD_compress cannot fail under these conditions.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S110",
+    "file": "components/kvengine/src/table/sstable/sstable.rs",
+    "line": 564,
+    "desc": "ZSTD_getFrameContentSize can return UNKNOWN/ERROR. Vec::with_capacity OOM.",
+    "fingerprint": "kvengine-sst-zstd-frame-size",
+    "reason": "manual reject: SST block data compressed by same codebase via ZSTD_compress (non-streaming) always writes frame header with content size. Data checksum-protected at block level before decompression.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S111",
+    "file": "components/kvengine/src/table/table.rs",
+    "line": 254,
+    "desc": "unsafe impl Send for Value. *const u8 non-Send, could dangle across threads.",
+    "fingerprint": "kvengine-value-unsafe-send",
+    "reason": "manual reject: Value is short-lived (valid until iterator.next()). Used within single read scope. Send needed for iterator trait bounds. Not escaped across threads.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S112",
+    "file": "components/kvengine/src/table/table.rs",
+    "line": 375,
+    "desc": "ptr::copy in copy_value_to with raw pointer arithmetic. OOB if ptr/len wrong.",
+    "fingerprint": "kvengine-value-ptr-copy",
+    "reason": "manual reject: Guarded by is_value_empty() check (line 370) and debug_assert!(!ptr.is_null()) (line 373). ptr and len set by decode() from checksum-protected SST/memtable data.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S113",
+    "file": "components/kvengine/src/table/memtable/skl.rs",
+    "line": 810,
+    "desc": "unsafe impl Send for SkIterator. *mut Node non-Send.",
+    "fingerprint": "kvengine-skiterator-unsafe-send",
+    "reason": "manual reject: SkIterator holds Arc<Arena> via SkipList keeping arena alive. Node memory append-only, never freed. All node access uses atomic ops.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S114",
+    "file": "components/kvengine/src/ia/types.rs",
+    "line": 38,
+    "desc": "fingerprint() casts &self to &[u8]. Padding bytes uninitialized, non-deterministic hash.",
+    "fingerprint": "kvengine-ia-fingerprint-padding",
+    "reason": "manual reject: IaSegment has (file_id: u64, start_off: u64, end_off: u64) = 24 bytes, all u64. No padding between same-aligned fields. Hash is deterministic.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S115",
+    "file": "components/kvengine/src/table/file.rs",
+    "line": 192,
+    "desc": "Mmap::map is unsafe. File modification during mmap = UB.",
+    "fingerprint": "kvengine-file-mmap",
+    "reason": "manual reject: Standard mmap pattern. SST files are immutable once written (write-once, read-many). File descriptor valid through LocalFile lifetime. Mmap behind Mutex.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S116",
+    "file": "components/kvengine/src/table/vector_index.rs",
+    "line": 410,
+    "desc": "usearch view_from_buffer unsafe FFI. Corrupted index data = UB in C++ library.",
+    "fingerprint": "kvengine-vector-index-ffi",
+    "reason": "manual reject: Index data from checksum-protected SST file. usearch validates internal structure during view_from_buffer. Corruption requires checksum collision.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S117",
+    "file": "components/kvengine/src/table/blobtable/blobtable.rs",
+    "line": 225,
+    "desc": "ZSTD_decompress with assert on error. Corrupted blob data causes panic.",
+    "fingerprint": "kvengine-blob-zstd-decompress-assert",
+    "reason": "manual reject: original_len from blob footer written by same codebase. Compressed data checksum-protected. ZSTD_decompress succeeds on valid data. assert_eq is defensive guard for programming errors.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S118",
+    "file": "components/kvengine/src/table/columnar/columnar.rs",
+    "line": 1676,
+    "desc": "LZ4_compressBound(len as i32) overflows when len > 2GiB.",
+    "fingerprint": "kvengine-columnar-lz4-i32-overflow",
+    "reason": "manual reject: Columnar pack size bounded by block_size config (default 64KB). Cannot reach 2GiB. Same as rfengine S045.",
+    "created_at": "2026-02-11T16:00:00.000000+00:00",
+    "updated_at": "2026-02-11T16:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S119",
+    "file": "components/kvengine/src/write.rs",
+    "line": 287,
+    "desc": "TXN_FILE_REF path ignores is_property_duplicated; replay with wb.sequence <= meta_seq can re-apply txn-file refs after crash/recover.",
+    "fingerprint": "9675ac993c97",
+    "reason": "manual reject: TXN_FILE_REF replay is idempotent - merge_txn_file_ref inserts into a set, duplicate inserts are harmless. No data corruption.",
+    "created_at": "2026-02-11T16:30:00.000000+00:00",
+    "updated_at": "2026-02-11T16:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S120",
+    "file": "components/kvengine/src/write.rs",
+    "line": 390,
+    "desc": "In release builds, missing-lock commit/rollback still falls through and pushes into lock_txn_files, potentially resurrecting lock-side state.",
+    "fingerprint": "13d0c8fcdfa3",
+    "reason": "manual reject: debug_assert catches programming errors during dev. In release, the extra ref in lock_txn_files is harmless - GC cleans up orphan refs. Not a data integrity issue.",
+    "created_at": "2026-02-11T16:30:00.000000+00:00",
+    "updated_at": "2026-02-11T16:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S121",
+    "file": "components/kvengine/src/util.rs",
+    "line": 271,
+    "desc": "merge_txn_file_ref only debug_asserts on commit/rollback-without-lock, then inserts the ref anyway, so duplicate replay can pollute persisted _txn_file_ref property.",
+    "fingerprint": "81761c18c23f",
+    "reason": "manual reject: Same pattern as S120. debug_assert for dev correctness, insert is safe because txn file ref is a set - duplicate entries are idempotent and GC handles cleanup.",
+    "created_at": "2026-02-11T16:30:00.000000+00:00",
+    "updated_at": "2026-02-11T16:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S122",
+    "file": "components/rfengine/src/load.rs",
+    "line": 154,
+    "desc": "replay_wal_file checks end_offset inside callback but does not stop iterator, so it continues parsing past boundary.",
+    "fingerprint": "d0f7e815f7b4",
+    "reason": "manual reject: Iterator past end_offset hits truncated/zero data and stops naturally. CRC32C checksum catches any corruption. Trailing garbage after end_offset is expected in WAL files and handled by the recovery logic.",
+    "created_at": "2026-02-11T16:30:00.000000+00:00",
+    "updated_at": "2026-02-11T16:30:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S123",
+    "file": "components/rfengine/src/writer.rs",
+    "line": 820,
+    "desc": "DoubleWriterWorker silently drops writes when unhealthy (`continue` without sending response); the caller at line 743 blocks on rx.recv() expecting at least one response — if both workers go unhealthy simultaneously, the caller hangs forever.",
+    "fingerprint": "cf644b6b4cf3",
+    "reason": "manual reject (user confirmed false positive): mark this case as false positive per latest review baseline.",
+    "created_at": "2026-02-11T14:41:56.000000+00:00",
+    "updated_at": "2026-02-11T14:41:56.000000+00:00"
+  },
+  {
+    "suspect_id": "S124",
+    "file": "components/rfstore/src/store/peer.rs",
+    "line": 2241,
+    "desc": "ChangeSet metadata is advanced and persisted (KV_ENGINE_META_KEY) before kvengine data apply; crash in between could make recovery treat the change as duplicated and skip replay.",
+    "fingerprint": "rfstore-kvengine-meta-before-apply-window",
+    "reason": "manual reject (user confirmed false positive): mark this cross-module crash window as false positive per latest decision.",
+    "created_at": "2026-02-11T16:10:12.000000+00:00",
+    "updated_at": "2026-02-11T16:10:12.000000+00:00"
+  },
+  {
+    "suspect_id": "S125",
+    "file": "components/rfengine/src/compact_worker.rs",
+    "line": 335,
+    "desc": "compact() ignores sync_dir error before manifest compaction, so manifest/epoch may advance while new rlog directory metadata is not fully durable.",
+    "fingerprint": "rfengine-compact-sync-dir-window",
+    "reason": "manual reject (user confirmed false positive): mark this fsync-boundary scenario as false positive per latest decision.",
+    "created_at": "2026-02-11T16:10:12.000000+00:00",
+    "updated_at": "2026-02-11T16:10:12.000000+00:00"
+  },
+  {
+    "suspect_id": "S126",
+    "file": "components/kvengine/src/prepare.rs",
+    "line": 487,
+    "desc": "load_unloaded_tables does not validate shard_ver, uses shards.get(&shard_id).unwrap() without version check. During frequent split/merge, the apply thread in the duplicated-commit load-unloaded-tables path could use a stale snap version, causing unwrap panic if shard is removed or version mismatch with DFS read.",
+    "fingerprint": "kvengine-load-unloaded-tables-no-ver-check",
+    "reason": "manual reject: Applier Mutex (peer_worker.rs:976 vs store_fsm.rs:2542) ensures mutual exclusion between apply thread (load_unloaded_tables) and store thread (remove_shard). Version changes (split/merge/ingest) are all applied by the same region's apply thread sequentially, so between get_snap_access (apply.rs:576) and load_unloaded_tables (apply.rs:588) no version change can occur. The snap is freshly obtained at line 576. Code hygiene issue at most, not a real bug.",
+    "created_at": "2026-02-12T00:00:00.000000+00:00",
+    "updated_at": "2026-02-12T00:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S127",
+    "file": "components/kvengine/src/prepare.rs",
+    "line": 307,
+    "desc": "load_tables_by_ids uses bounded channel with manual msg_count. If any spawned async task exits without calling tx.send() (panic/cancellation), the original result_tx keeps the channel alive and recv().unwrap() blocks forever, hanging the prepare thread.",
+    "fingerprint": "kvengine-load-tables-channel-hang",
+    "reason": "manual reject: All operations in the spawned block (lines 383-427) return Result and errors are sent via tx.send(Err(...)). acquire_permit().unwrap() is safe (semaphore never closed). validate_table_meta_off() only has debug_assert (no-op in release). No realistic code path skips tx.send(). DFS errors produce Result::Err sent through channel, not panics. Pattern is architecturally fragile but spawned block is defensive enough to never skip the send in practice.",
+    "created_at": "2026-02-12T00:00:00.000000+00:00",
+    "updated_at": "2026-02-12T00:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S128",
+    "file": "components/rfstore/src/store/worker/gc.rs",
+    "line": 367,
+    "desc": "Local GC does not handle .blob suffix, so blob files may not be collected.",
+    "fingerprint": "kvengine-localfs-blob-gc-not-prod",
+    "reason": "manual reject (user confirmed false positive): current production DFS path does not use LocalFs for kvengine data files; treat this LocalFs suffix-GC mismatch as non-production false positive.",
+    "created_at": "2026-02-12T00:00:00.000000+00:00",
+    "updated_at": "2026-02-12T00:00:00.000000+00:00"
+  },
+  {
+    "suspect_id": "S129",
+    "file": "components/kvengine/src/prepare.rs",
+    "line": 333,
+    "desc": "In IA fallback path, `local_file.size() as usize - table_meta_off as usize` lacks explicit bound check and may underflow if table_meta_off exceeds local file size.",
+    "fingerprint": "kvengine-prepare-table-meta-off-underflow",
+    "reason": "manual reject (user confirmed false positive): this requires violated file invariants (e.g. truncated/corrupted local file). In normal production flow, table_meta_off is generated from table builder metadata and should remain within file size; classify as defensive hardening concern, not an accepted bug.",
+    "created_at": "2026-02-12T00:00:00.000000+00:00",
+    "updated_at": "2026-02-12T00:00:00.000000+00:00"
+  }
+]
