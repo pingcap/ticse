@@ -72,6 +72,7 @@ use serde_json::Value;
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
+    server::status_server::profile::start_one_cpu_profile,
     storage::CloudStore,
 };
 use tikv_util::{
@@ -339,18 +340,22 @@ impl StatusServer {
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
         let use_jeprof = query_pairs.get("jeprof").map(|x| x.as_ref()) == Some("true");
+        if use_jeprof {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "jeprof=true is not supported on CSE",
+            ));
+        }
 
         let result = {
             let file = match dump_one_heap_profile() {
                 Ok(file) => file,
                 Err(e) => return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, e)),
             };
-            let path = file.path().to_string_lossy().into_owned();
-            if use_jeprof {
-                jeprof_heap_profile(&path)
-            } else {
-                read_file(&path)
-            }
+            let path = file.path();
+            read_file(path.to_string_lossy().as_ref())
+            // Note: file, which is a NamedTempFile, is supposed to be unlinked
+            // when it is dropped here.
         };
 
         match result {
@@ -555,18 +560,7 @@ impl StatusServer {
         match start_one_cpu_profile(end, frequency, output_protobuf).await {
             Ok(body) => {
                 info!("dump cpu profile successfully");
-                let mut response = Response::builder()
-                    .header(
-                        "Content-Disposition",
-                        "attachment; filename=\"cpu_profile\"",
-                    )
-                    .header("Content-Length", body.len());
-                response = if output_protobuf {
-                    response.header("Content-Type", mime::APPLICATION_OCTET_STREAM.to_string())
-                } else {
-                    response.header("Content-Type", mime::IMAGE_SVG.to_string())
-                };
-                Ok(response.body(body.into()).unwrap())
+                Ok(make_response(StatusCode::OK, body))
             }
             Err(e) => {
                 info!("dump cpu profile fail: {}", e);
