@@ -95,10 +95,10 @@ lazy_static! {
 
 fn parse_keyspace_encryption_meta_file_id(
     meta_bytes: &[u8],
-) -> std::result::Result<u64, protobuf::ProtobufError> {
+) -> std::result::Result<(u32, u64), protobuf::ProtobufError> {
     let mut meta = kvenginepb::EncryptionMeta::default();
     meta.merge_from_bytes(meta_bytes)?;
-    Ok(meta.get_current().get_file_id())
+    Ok((meta.get_keyspace_id(), meta.get_current().get_file_id()))
 }
 
 fn load_keyspace_encryption_meta_file_id_from_engine<EK: KvEngine>(
@@ -121,7 +121,7 @@ fn load_keyspace_encryption_meta_file_id_from_engine<EK: KvEngine>(
         return 0;
     };
     match parse_keyspace_encryption_meta_file_id(&existing_bytes) {
-        Ok(file_id) => file_id,
+        Ok((_meta_keyspace_id, file_id)) => file_id,
         Err(e) => {
             warn!(
                 "[CMEK] failed to parse persisted keyspace encryption meta from CF_RAFT";
@@ -168,7 +168,8 @@ pub(crate) fn maybe_persist_keyspace_encryption_meta_to_cf_raft<EK: KvEngine>(
         return Ok(false);
     }
 
-    let incoming_file_id = match parse_keyspace_encryption_meta_file_id(meta_bytes) {
+    let (meta_keyspace_id, incoming_file_id) = match parse_keyspace_encryption_meta_file_id(meta_bytes)
+    {
         Ok(v) => v,
         Err(e) => {
             warn!(
@@ -181,6 +182,11 @@ pub(crate) fn maybe_persist_keyspace_encryption_meta_to_cf_raft<EK: KvEngine>(
             );
             return Ok(false);
         }
+    };
+    let keyspace_id = if keyspace_id != 0 {
+        keyspace_id
+    } else {
+        meta_keyspace_id
     };
 
     // Fast path: consult best-effort cache first.
@@ -1597,7 +1603,8 @@ pub fn get_region_encryption_key<EK: KvEngine>(
             // Opportunistically populate the keyspace meta file_id
             // cache since we already read the meta bytes from CF_RAFT
             // here.
-            if let Ok(file_id) = parse_keyspace_encryption_meta_file_id(&meta) {
+            if let Ok((_meta_keyspace_id, file_id)) = parse_keyspace_encryption_meta_file_id(&meta)
+            {
                 let mut cache = KEYSPACE_ENCRYPTION_META_FILE_ID_CACHE.lock();
                 let prev = cache.get(&keyspace_id).copied().unwrap_or(0);
                 if file_id > prev {
@@ -2733,7 +2740,8 @@ pub mod tests {
             .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
             .unwrap()
             .unwrap();
-        let stored_file_id = parse_keyspace_encryption_meta_file_id(&stored).unwrap();
+        let (_stored_keyspace_id, stored_file_id) =
+            parse_keyspace_encryption_meta_file_id(&stored).unwrap();
         assert_eq!(stored_file_id, 2);
 
         // Rollback should be prevented.
@@ -2757,7 +2765,8 @@ pub mod tests {
             .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
             .unwrap()
             .unwrap();
-        let stored_file_id = parse_keyspace_encryption_meta_file_id(&stored).unwrap();
+        let (_stored_keyspace_id, stored_file_id) =
+            parse_keyspace_encryption_meta_file_id(&stored).unwrap();
         assert_eq!(stored_file_id, 2);
 
         // Forward should succeed.
@@ -2781,7 +2790,8 @@ pub mod tests {
             .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
             .unwrap()
             .unwrap();
-        let stored_file_id = parse_keyspace_encryption_meta_file_id(&stored).unwrap();
+        let (_stored_keyspace_id, stored_file_id) =
+            parse_keyspace_encryption_meta_file_id(&stored).unwrap();
         assert_eq!(stored_file_id, 3);
     }
 
@@ -2839,7 +2849,8 @@ pub mod tests {
             .get_value_cf(CF_RAFT, &keys::keyspace_encryption_meta_key(keyspace_id))
             .unwrap()
             .unwrap();
-        let stored_file_id = parse_keyspace_encryption_meta_file_id(&stored).unwrap();
+        let (_stored_keyspace_id, stored_file_id) =
+            parse_keyspace_encryption_meta_file_id(&stored).unwrap();
         assert_eq!(stored_file_id, 2);
 
         // Cache can lag behind disk until the next disk re-check.
