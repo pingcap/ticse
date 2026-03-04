@@ -77,7 +77,7 @@ thiserror = "1.0"
 tidb_query_datatype = { path = "../tidb_query_datatype", default-features = false }
 tikv_alloc = { path = "../tikv_alloc" }
 tikv_util = { path = "../tikv_util", default-features = false }
-time = "0.1"
+time = "0.3"
 tokio = { version = "1.5", features = ["full"] }
 toml = "0.5"
 txn_types = { path = "../txn_types", default-features = false }

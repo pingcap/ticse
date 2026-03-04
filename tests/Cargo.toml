@@ -185,7 +185,7 @@ tidb_query_expr = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
-time = "0.1"
+time = "0.3"
 tipb = { workspace = true }
 toml = "0.5"
 txn_types = { workspace = true }
