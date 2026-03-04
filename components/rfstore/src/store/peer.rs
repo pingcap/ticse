@@ -513,6 +513,14 @@ pub(crate) struct Peer {
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
 
+    /// The last raft log index of an in-flight `ENCRYPTION_META_KEY` property
+    /// update proposed by this peer.
+    ///
+    /// Used to serialize encryption meta changes at the proposal stage by
+    /// requiring the previous change to be applied before allowing a new
+    /// proposal.
+    pub(crate) pending_encryption_meta_change: Option<u64>,
+
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
     /// learner_skip_idx: the raft log which is skipped replicating to learner.
@@ -693,6 +701,7 @@ impl Peer {
             pending_snapshot_acks: HashMap::default(),
             wait_snapshot_ack_timeout,
             preprocessed_index: 0,
+            pending_encryption_meta_change: None,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -1613,6 +1622,7 @@ impl Peer {
             }
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
+                self.pending_encryption_meta_change = None;
             }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
@@ -2897,6 +2907,12 @@ impl Peer {
         let applied_index_term = apply_state.applied_index_term;
         self.raft_group.advance_apply_to(applied_index);
 
+        if let Some(pending_idx) = self.pending_encryption_meta_change {
+            if applied_index >= pending_idx {
+                self.pending_encryption_meta_change = None;
+            }
+        }
+
         self.truncate_pending_raft_log(ctx, applied_index);
 
         self.cmd_epoch_checker.advance_apply(
@@ -3290,6 +3306,7 @@ impl Peer {
         } else {
             Some(req.get_admin_request().get_cmd_type())
         };
+        let is_encryption_meta_change = Self::is_encryption_meta_change_request(&req);
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -3340,6 +3357,9 @@ impl Peer {
                     // possible.
                     self.raft_group.skip_bcast_commit(false);
                 }
+                if is_encryption_meta_change {
+                    self.pending_encryption_meta_change = Some(idx);
+                }
                 let p = Proposal {
                     is_conf_change: req_admin_cmd_type == Some(AdminCmdType::ChangePeer)
                         || req_admin_cmd_type == Some(AdminCmdType::ChangePeerV2),
@@ -3361,6 +3381,27 @@ impl Peer {
                 true
             }
         }
+    }
+
+    fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+        if !req.has_custom_request() {
+            return false;
+        }
+        let custom_req = req.get_custom_request();
+        let data = custom_req.get_data();
+        if data.is_empty() || !rlog::is_engine_meta_log(data) {
+            return false;
+        }
+
+        let custom_log = CustomRaftLog::new_from_data(data);
+        if custom_log.get_type() != CustomRaftLogType::EngineMeta {
+            return false;
+        }
+        let cs = match custom_log.get_change_set() {
+            Ok(cs) => cs,
+            Err(_) => return false,
+        };
+        !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
     }
 
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {
@@ -3983,6 +4024,28 @@ impl Peer {
         raft_ctx: &mut RaftContext,
         mut req: RaftCmdRequest,
     ) -> Result<Either<u64, u64>> {
+        if Self::is_encryption_meta_change_request(&req) {
+            if !self.has_applied_to_current_term() {
+                return Err(box_err!(
+                    "{} peer has not applied to current term, applied_term {}, current_term {}",
+                    self.tag(),
+                    self.get_store().applied_index_term(),
+                    self.term()
+                ));
+            }
+            if let Some(pending_idx) = self.pending_encryption_meta_change {
+                let applied_idx = self.get_store().applied_index();
+                if applied_idx < pending_idx {
+                    return Err(box_err!(
+                        "{} pending encryption meta change, applied_index {}, pending_index {}",
+                        self.tag(),
+                        applied_idx,
+                        pending_idx
+                    ));
+                }
+            }
+        }
+
         if self.pending_merge_state.is_some() {
             if req.has_admin_request() {
                 if req.get_admin_request().get_cmd_type() != AdminCmdType::RollbackMerge {

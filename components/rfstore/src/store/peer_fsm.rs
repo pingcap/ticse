@@ -1084,6 +1084,27 @@ impl<'a> PeerMsgHandler<'a> {
         let admin_req = msg.get_admin_request();
         let region = self.fsm.peer.get_preprocessed_region();
         if admin_req.has_prepare_merge() {
+            // Reject starting a merge while an `ENCRYPTION_META_KEY` update is still
+            // in-flight. We want to prevent the case where the source becomes
+            // newer than the target when prepare-merge is applied, because that
+            // could mean the data on the source region has an encryption meta
+            // rollback when the merge is committed (commit-merge keeps the
+            // target properties for same-keyspace merges).
+            //
+            // We don't reject CommitMerge here because that wouldn't stop the target from
+            // moving forward to a newer encryption meta anyway, and it's
+            // harmless for the target to be newer.
+            if let Some(pending_idx) = self.fsm.peer.pending_encryption_meta_change {
+                let applied_idx = self.fsm.peer.get_store().applied_index();
+                if applied_idx < pending_idx {
+                    return Err(box_err!(
+                        "{} pending encryption meta change, applied_index {}, pending_index {}, skip merge",
+                        self.fsm.peer.tag(),
+                        applied_idx,
+                        pending_idx
+                    ));
+                }
+            }
             let store_meta = store_meta.unwrap();
             // Just for simplicity, do not start region merge while in joint state
             if self.fsm.peer.in_joint_state() {
@@ -1149,7 +1170,7 @@ impl<'a> PeerMsgHandler<'a> {
             // `inconsistent_encryption_key` will always be false.
             if inconsistent_encryption_key {
                 return Err(kvengine::Error::CheckMerge(format!(
-                    "shards have inconsistent encryption key, source:{:?}, target:{:?}",
+                    "shards have inconsistent encryption meta/key, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
                     IdVer::new(target_id, target_version)
                 ))
