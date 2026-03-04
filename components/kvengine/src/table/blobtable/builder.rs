@@ -10,9 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::BlobRef;
 use crate::table::{
     ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, Value, ZSTD_COMPRESSION,
-    sstable::{
-        PROP_KEY_ENCRYPTION_VER, key_diff_idx, zstd_compress_bound_checked, zstd_compress_checked,
-    },
+    sstable::{PROP_KEY_ENCRYPTION_VER, key_diff_idx, lz4_compress_append, zstd_compress_append},
 };
 
 pub type ValueLength = u32; // Max value length is 4GB
@@ -273,7 +271,7 @@ impl BlobTableBuilder {
                 NO_COMPRESSION => blob,
                 LZ4_COMPRESSION => {
                     self.compressed_buf.clear();
-                    Self::compress_lz4(blob, &mut self.compressed_buf);
+                    Self::compress_lz4(blob, &mut self.compressed_buf)?;
                     &self.compressed_buf
                 }
                 ZSTD_COMPRESSION => {
@@ -311,22 +309,10 @@ impl BlobTableBuilder {
         self.add_blob(key, value.get_value(), None)
     }
 
-    fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> usize {
-        unsafe {
-            let uncompressed_len = uncompressed.len() as i32;
-            let compress_bound = lz4::liblz4::LZ4_compressBound(uncompressed_len);
-            let original_len = compressed_buf.len();
-            compressed_buf.resize(original_len + compress_bound as usize, 0);
-            let dst = &mut compressed_buf[original_len..];
-            let size = lz4::liblz4::LZ4_compress_default(
-                uncompressed.as_ptr() as *const libc::c_char,
-                dst.as_mut_ptr() as *mut libc::c_char,
-                uncompressed_len,
-                compress_bound,
-            ) as usize;
-            compressed_buf.set_len(original_len + size);
-            size
-        }
+    fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> Result<()> {
+        // Note: on error, `compressed_buf` content is unspecified/invalid.
+        // Callers should treat it as scratch and overwrite it before reuse.
+        lz4_compress_append(uncompressed, compressed_buf)
     }
 
     fn compress_zstd(
@@ -336,22 +322,7 @@ impl BlobTableBuilder {
     ) -> Result<()> {
         // Note: on error, `compressed_buf` content is unspecified/invalid.
         // Callers should treat it as scratch and overwrite it before reuse.
-        let uncompressed_len = uncompressed.len();
-        let compress_bound = zstd_compress_bound_checked(uncompressed_len)?;
-        let original_len = compressed_buf.len();
-        compressed_buf.resize(original_len + compress_bound, 0);
-        let dst = &mut compressed_buf[original_len..];
-        let size = unsafe {
-            zstd_compress_checked(
-                dst.as_mut_ptr() as *mut libc::c_void,
-                compress_bound,
-                uncompressed.as_ptr() as *const libc::c_void,
-                uncompressed_len,
-                compression_lvl as libc::c_int,
-            )?
-        };
-        compressed_buf.truncate(original_len + size);
-        Ok(())
+        zstd_compress_append(uncompressed, compression_lvl, compressed_buf)
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
