@@ -1824,7 +1824,12 @@ macro_rules! make_error_response_common {
             }
             Error::CpuThrottled(_) => {
                 $tag = "cpu_throttled";
-                $resp.set_other_error($e.to_string());
+                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+                server_is_busy_err.set_reason($e.to_string());
+                let mut errorpb = errorpb::Error::default();
+                errorpb.set_message($e.to_string());
+                errorpb.set_server_is_busy(server_is_busy_err);
+                $resp.set_region_error(errorpb);
             }
             Error::Other(_) => {
                 $tag = "other";
@@ -1901,7 +1906,12 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::CpuThrottled(_) => {
             tag = "cpu_throttled";
-            resp.set_other_error(e.to_string());
+            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+            server_is_busy_err.set_reason(e.to_string());
+            let mut errorpb = errorpb::Error::default();
+            errorpb.set_message(e.to_string());
+            errorpb.set_server_is_busy(server_is_busy_err);
+            resp.set_region_error(errorpb);
         }
         Error::Other(_) => {
             tag = "other";
@@ -3039,6 +3049,48 @@ mod tests {
         assert_eq!(
             region_err.get_message(),
             "Coprocessor task terminated due to exceeding the deadline"
+        );
+    }
+
+    #[test]
+    fn test_make_error_response_cpu_throttled() {
+        let msg = "[CPU throttle] Keyspace 1 request timeout during CPU token allocation";
+        let resp = make_error_response(Error::CpuThrottled(msg.to_string()));
+        let region_err = resp.get_region_error();
+        assert!(region_err.has_server_is_busy());
+        assert!(
+            region_err
+                .get_server_is_busy()
+                .reason
+                .contains("CPU throttled"),
+            "reason should contain CPU throttle info, got: {}",
+            region_err.get_server_is_busy().reason
+        );
+        assert!(
+            region_err.get_message().contains(msg),
+            "message should contain original error, got: {}",
+            region_err.get_message()
+        );
+    }
+
+    #[test]
+    fn test_make_error_delegate_response_cpu_throttled() {
+        let msg = "[CPU throttle] Request timeout waiting for CPU tokens";
+        let resp = make_error_delegate_response(Error::CpuThrottled(msg.to_string()));
+        let region_err = resp.get_region_error();
+        assert!(region_err.has_server_is_busy());
+        assert!(
+            region_err
+                .get_server_is_busy()
+                .reason
+                .contains("CPU throttled"),
+            "reason should contain CPU throttle info, got: {}",
+            region_err.get_server_is_busy().reason
+        );
+        assert!(
+            region_err.get_message().contains(msg),
+            "message should contain original error, got: {}",
+            region_err.get_message()
         );
     }
 }
