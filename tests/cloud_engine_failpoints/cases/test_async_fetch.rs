@@ -272,7 +272,6 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         let _ = sender.send(true);
     })
     .unwrap();
-    tikv_util::defer!(fail::remove("on_async_fetch_return"));
     cluster.start_node(stopped_node_id, |_, _| {});
     assert!(
         receiver
