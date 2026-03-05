@@ -152,9 +152,6 @@ ifeq ($(HAS_GIT_TAG),0)
 # When a git tag exists:
 # - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
 # - If the branch does NOT start with 'release', fall back to output the branch name.
-#
-# Sanitize TIKV_BUILD_GIT_BRANCH: keep only characters valid in semver build metadata
-# (alphanumeric, hyphen, and dot)
 export TIKV_BUILD_GIT_TAG ?= $(shell \
 if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
 	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
@@ -187,7 +184,7 @@ endif
 # Almost all the rules in this Makefile are PHONY
 # Declaring a rule as PHONY could improve correctness
 # But probably instead just improves performance by a little bit
-.PHONY: audit clippy format pre-format pre-clippy pre-audit unset-override pre-test print-build-info
+.PHONY: audit check-protobuf clippy format pre-format pre-clippy pre-audit print-build-info unset-override
 .PHONY: all build clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist

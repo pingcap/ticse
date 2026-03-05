@@ -1101,6 +1101,9 @@ mod tests {
             let writer = engine.writer.lock().unwrap();
             writer.get_epoch_id()
         };
+        // `persist` only waits for one double-writer worker. Flush both workers
+        // before checking WAL offsets to avoid races with in-flight writes.
+        engine.close_writer();
         let mut sync_it = WalIterator::new(&sync_wal_path, epoch, cfg.epoch_rotate_len).unwrap();
         sync_it.iterate_batch(|_, _| {}).unwrap();
         let expected_sync_offset = sync_it.offset;

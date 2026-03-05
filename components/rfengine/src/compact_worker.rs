@@ -1034,10 +1034,10 @@ impl quick_cache::Weighter<RlogCacheKey, RlogCacheValue> for RlogWeighter {
 struct RlogCacheKey {
     peer_id: u64,
     first_index: u64,
+    last_index: u64,
 }
 
 struct RlogCacheValue {
-    last_index: u64, // For verification.
     data: Bytes,
 }
 
@@ -1069,6 +1069,7 @@ impl RlogCache {
             let k = RlogCacheKey {
                 peer_id,
                 first_index: rlog.first_index,
+                last_index: rlog.last_index,
             };
 
             if rlog_data.len() > self.size_threshold {
@@ -1079,7 +1080,6 @@ impl RlogCache {
             }
 
             let v = RlogCacheValue {
-                last_index: rlog.last_index,
                 data: Bytes::copy_from_slice(rlog_data),
             };
             inner.insert(k, v);
@@ -1099,18 +1099,10 @@ impl RlogCache {
         let k = RlogCacheKey {
             peer_id,
             first_index: rlog.first_index,
+            last_index: rlog.last_index,
         };
         let v = inner.get(&k)?;
-        if v.last_index == rlog.last_index {
-            Some(&v.data)
-        } else {
-            debug_assert!(
-                false,
-                "rlog cache: last_index not match, peer_id {}, rlog {:?}, cache.last_index {}",
-                peer_id, rlog, v.last_index
-            );
-            None
-        }
+        Some(&v.data)
     }
 }
 
@@ -1166,6 +1158,26 @@ mod tests {
         local_stat.mut_region().end_key = get_txn_endkey_prefix(keyspace).to_vec();
         state.value = local_stat.write_to_bytes().unwrap();
         peer_meta.mut_states().push(state);
+    }
+
+    #[test]
+    fn test_rlog_cache_distinguish_last_index() {
+        let mut cache = RlogCache::new(1024, 64);
+        let peer_id = 7;
+
+        let mut file1 = RaftLogFile::default();
+        file1.first_index = 1;
+        file1.last_index = 10;
+
+        let mut file2 = RaftLogFile::default();
+        file2.first_index = 1;
+        file2.last_index = 20;
+
+        assert!(cache.add_rlog(peer_id, &file1, b"a"));
+        assert!(cache.add_rlog(peer_id, &file2, b"b"));
+
+        assert_eq!(cache.get_rlog_data(peer_id, &file1), Some(&b"a"[..]));
+        assert_eq!(cache.get_rlog_data(peer_id, &file2), Some(&b"b"[..]));
     }
 
     #[rstest::rstest]
