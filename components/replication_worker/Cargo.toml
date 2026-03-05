@@ -67,6 +67,7 @@ txn_types = { workspace = true }
 url = "2"
 
 [dev-dependencies]
+kvengine = { workspace = true, features = ["testexport"] }
 raft = { workspace = true }
 rstest = "0.18"
 test_pd_client = { workspace = true }
