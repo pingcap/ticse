@@ -444,7 +444,7 @@ fn test_columnar_to_fts_l0_allows_same_pk_same_version_from_overlapping_files() 
     }))
     .unwrap();
 
-    assert!(!outputs.is_empty(), "expected at least one packed output");
+    assert!(outputs.len() == 1, "expected one packed output");
     let packed = PackedFile::from_buffer(outputs[0].data.as_ref()).unwrap();
     let lp = block_on(packed.cached_get_lp(&lp_key(table_id, index_id)))
         .unwrap()

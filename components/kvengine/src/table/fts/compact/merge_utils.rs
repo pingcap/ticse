@@ -79,6 +79,11 @@ where
             // Order by PK ascending, version non-increasing.
             // For equal (PK, version), use (segment_ord, doc_id) tie-breakers for
             // deterministic output.
+            //
+            // Reason: equal (pk,version) rows are valid inputs. Without a
+            // stable tie-breaker, heap pop order for equal keys is not guaranteed,
+            // which can change doc_mapping and "first visible" duplicate choice
+            // across runs/nodes.
             self.pk_encoded
                 .cmp(&other.pk_encoded)
                 .then_with(|| other.version.cmp(&self.version))
