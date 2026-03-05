@@ -394,12 +394,7 @@ impl ServiceWorker {
         }
     }
 
-    fn handle_rotate(
-        &mut self,
-        epoch_id: u32,
-        cache_wb_for_compact: bool,
-        require_snapshot: bool,
-    ) {
+    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool, require_snapshot: bool) {
         let prev_epoch_id = self.epoch_id.swap(epoch_id + 1, Ordering::SeqCst);
         assert_eq!(prev_epoch_id, epoch_id); // panic on unexpected to avoid data corruption.
         if let Some(writer) = self.async_wal_writer.as_mut() {

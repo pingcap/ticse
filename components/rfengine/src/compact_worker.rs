@@ -250,12 +250,7 @@ impl CompactWorker {
         }
     }
 
-    fn handle_rotate(
-        &mut self,
-        epoch_id: u32,
-        cache_wb_for_compact: bool,
-        require_snapshot: bool,
-    ) {
+    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool, require_snapshot: bool) {
         try_force_stop!(self);
         if self.current_batch.epoch_id != 0 {
             assert_eq!(self.current_batch.epoch_id, epoch_id);
@@ -292,7 +287,7 @@ impl CompactWorker {
             self.handle_compact_with_backoff(compact_epoch, delay_epoches);
             info!("handle compact {} success after retry", compact_epoch);
         }
-        if self.manifest.should_snapshot() || require_snapshot {
+        if require_snapshot {
             self.handle_prepare_snapshot_backup();
         }
     }

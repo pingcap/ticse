@@ -606,7 +606,9 @@ impl Engine for RaftKv {
                                         );
                                 }
                             } else if tracker.metrics.local_read {
-                                ASYNC_REQUESTS_DURATIONS_VEC.snapshot_local_read.observe(elapse);
+                                ASYNC_REQUESTS_DURATIONS_VEC
+                                    .snapshot_local_read
+                                    .observe(elapse);
                             }
                         });
                         ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
