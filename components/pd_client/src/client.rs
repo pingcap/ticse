@@ -1528,6 +1528,7 @@ impl PdClient for RpcClient {
         &self,
         keyspace_id: u32,
         config: HashMap<String, Option<String>>,
+        preconditions: Option<HashMap<String, Option<String>>>,
     ) -> PdFuture<()> {
         let meta = match self.get_all_keyspaces(Some(keyspace_id), Some(1)) {
             Ok(mut metas) => metas.pop(),
@@ -1570,8 +1571,21 @@ impl PdClient for RpcClient {
         Box::pin(async move {
             let client = RestfulClient::new("pd_keyspace_config", endpoints, security_mgr)
                 .map_err(Error::Other)?;
-            let body = serde_json::to_vec(&serde_json::json!({ "config": config }))
-                .map_err(|e| Error::Other(Box::new(e)))?;
+            let mut body_map = serde_json::Map::new();
+            body_map.insert(
+                "config".into(),
+                serde_json::to_value(&config).map_err(|e| Error::Other(Box::new(e)))?,
+            );
+            if let Some(ref preconditions) = preconditions {
+                if !preconditions.is_empty() {
+                    body_map.insert(
+                        "preconditions".into(),
+                        serde_json::to_value(preconditions)
+                            .map_err(|e| Error::Other(Box::new(e)))?,
+                    );
+                }
+            }
+            let body = serde_json::to_vec(&body_map).map_err(|e| Error::Other(Box::new(e)))?;
             let _ = client
                 .request(
                     format!("pd/api/v2/keyspaces/{}/config", name),

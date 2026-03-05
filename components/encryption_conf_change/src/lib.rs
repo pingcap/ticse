@@ -258,34 +258,66 @@ impl EncryptionConfChangeManager {
         target: PdEncryptionMetaState,
         extra_config: HashMap<String, Option<String>>,
     ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
-        // Updating PD keyspace config is not an atomic transaction, so we implement a
-        // best-effort compare-and-verify flow:
-        // 1) verify current PD state matches `expected`
-        // 2) patch config with `target` + `extra_config` (where `None` means clearing a
-        //    key)
-        // 3) reload and verify PD state matches `target`
         let expected = validate_ids(expected)?;
         let target = validate_ids(target)?;
 
-        let current = self
-            .load_keyspace_encryption_status_from_pd(keyspace_id)?
-            .meta_state;
-        if current != expected {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "PD encryption meta file ID state changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
-                expected.current_file_id,
-                expected.next_file_id,
-                current.current_file_id,
-                current.next_file_id
-            )));
+        let mut preconditions = HashMap::new();
+        if expected.current_file_id == 0 {
+            let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
+            let config_view = meta.get_config();
+            match config_view.get(KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID) {
+                None => {
+                    preconditions.insert(
+                        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+                        None,
+                    );
+                }
+                Some(v) if v.is_empty() => {
+                    preconditions.insert(
+                        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+                        Some(String::new()),
+                    );
+                }
+                Some(v) => {
+                    let parsed = v.parse::<u64>().map_err(|e| {
+                        EncryptionConfChangeError::failed(format!(
+                            "failed to parse {}={}: {}",
+                            KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID, v, e
+                        ))
+                    })?;
+                    if parsed != 0 {
+                        return Err(EncryptionConfChangeError::failed(format!(
+                            "PD encryption meta file ID state changed concurrently: expected current_file_id=0, actual current_file_id={}",
+                            v
+                        )));
+                    }
+                    preconditions.insert(
+                        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+                        Some(v.to_owned()),
+                    );
+                }
+            }
+        } else {
+            preconditions.insert(
+                KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+                Some(expected.current_file_id.to_string()),
+            );
         }
+        preconditions.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
+            if expected.next_file_id == 0 {
+                None
+            } else {
+                Some(expected.next_file_id.to_string())
+            },
+        );
 
         let mut config = build_ids_config(target);
         config.extend(extra_config);
 
         self.inner
             .pd_client
-            .patch_keyspace_config(keyspace_id, config)
+            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
@@ -751,19 +783,6 @@ impl EncryptionConfChangeManager {
             next_file_id: gen_resp.file_id,
         };
 
-        let current_check = self
-            .load_encryption_job_state_from_pd(keyspace_id)?
-            .meta_state;
-        if current_check != pd_before {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "PD keyspace config changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
-                pd_before.current_file_id,
-                pd_before.next_file_id,
-                current_check.current_file_id,
-                current_check.next_file_id
-            )));
-        }
-
         let mut extra_config = HashMap::new();
         extra_config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
@@ -1059,18 +1078,18 @@ impl EncryptionConfChangeManager {
             )));
         }
 
-        let final_check = self.load_encryption_job_state_from_pd(keyspace_id)?;
-        if final_check.meta_state != meta_state {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "PD keyspace config changed concurrently before finalize: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
-                meta_state.current_file_id,
-                meta_state.next_file_id,
-                final_check.meta_state.current_file_id,
-                final_check.meta_state.next_file_id
-            )));
-        }
-
         let finalize_start = Instant::now();
+
+        let mut preconditions = HashMap::new();
+        preconditions.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+            Some(current_file_id.to_string()),
+        );
+        preconditions.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
+            Some(next_file_id.to_string()),
+        );
+
         let mut config = HashMap::new();
         config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
@@ -1086,7 +1105,7 @@ impl EncryptionConfChangeManager {
         );
 
         pd_client
-            .patch_keyspace_config(keyspace_id, config)
+            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
