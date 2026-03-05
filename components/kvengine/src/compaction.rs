@@ -5221,8 +5221,11 @@ async fn compact_for_cf(
                         } else {
                             Some(blob_ref.original_len)
                         };
-                        let new_blob_ref =
-                            bt_builder.add_blob(key, blob_or_compressed_blob, already_compressed);
+                        let new_blob_ref = bt_builder.add_blob(
+                            key,
+                            blob_or_compressed_blob,
+                            already_compressed,
+                        )?;
                         sst_builder.add(key, &val, Some(new_blob_ref))?;
                     } else {
                         val.fill_in_blob(blob_or_compressed_blob);
@@ -5230,7 +5233,7 @@ async fn compact_for_cf(
                     }
                 }
             } else if val.value_len() >= bt_config.min_blob_size as usize {
-                let blob_ref = bt_builder.add(key, &val);
+                let blob_ref = bt_builder.add(key, &val)?;
                 val.set_blob_ref();
                 sst_builder.add(key, &val, Some(blob_ref))?;
             } else {
