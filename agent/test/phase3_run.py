@@ -17,12 +17,16 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from report_utils import report_header
+from schema import validate_phase3
+
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 PROMPT_TEMPLATE = PROMPT_DIR / "phase3_validate.md"
 
 REPORT_WIDTH = 100
 LOG_EVERY = 10
-FILTER_RULES_VERSION = "v1"
+DEFAULT_FILTER_RULES_VERSION = "v3"
+STRICTNESS_LEVELS = ["baseline", "strict", "stricter"]
 
 
 def find_repo_root() -> Path:
@@ -167,6 +171,13 @@ def normalize_severity(value: Optional[str]) -> str:
     return "medium"
 
 
+def safe_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value if value is not None else default)
+    except (ValueError, TypeError):
+        return default
+
+
 def normalize_confidence(value) -> float:
     try:
         conf = float(value)
@@ -177,6 +188,28 @@ def normalize_confidence(value) -> float:
     if conf > 1.0:
         return 1.0
     return conf
+
+
+def apply_strictness(result: dict, level: str) -> dict:
+    if level == "baseline":
+        return result
+    verdict = result.get("verdict") or "unclear"
+    trigger_condition = (result.get("trigger_condition") or "").strip()
+    repro_plan = (result.get("repro_plan") or "").strip()
+    expected_failure = (result.get("expected_failure") or "").strip()
+    if verdict == "confirmed":
+        if not trigger_condition or not repro_plan or not expected_failure:
+            result["verdict"] = "rejected"
+            reason = (result.get("validation_reason") or result.get("reason") or "").strip()
+            suffix = "missing trigger/repro/expected failure"
+            result["validation_reason"] = f"{reason} ({suffix})".strip()
+            return result
+        if level == "stricter" and safe_float(result.get("confidence")) < 0.6:
+            result["verdict"] = "rejected"
+            reason = (result.get("validation_reason") or result.get("reason") or "").strip()
+            suffix = "confidence below stricter threshold"
+            result["validation_reason"] = f"{reason} ({suffix})".strip()
+    return result
 
 
 def build_report(results: list[dict]) -> str:
@@ -197,8 +230,7 @@ def build_report(results: list[dict]) -> str:
     )
 
     lines: list[str] = []
-    lines.append("# Phase 3 Report: Suspect Validation")
-    lines.append(f"Generated: {time.strftime('%Y-%m-%d')}")
+    lines.extend(report_header("Phase 3 Report: Suspect Validation", with_time=False))
     lines.append("## Stats")
     lines.append(f"- PRs with suspects: {total}")
     lines.append(f"- Total suspects validated: {total_suspects}")
@@ -244,12 +276,24 @@ def build_report(results: list[dict]) -> str:
             severity = s.get("severity") or ""
             confidence = s.get("confidence", 0)
             reason = s.get("validation_reason") or s.get("reason") or ""
+            trigger_condition = s.get("trigger_condition") or ""
+            repro_plan = s.get("repro_plan") or ""
+            expected_failure = s.get("expected_failure") or ""
             location = f"{path}::{func}" if func else path
             lines.append(f"#### Suspect {i}: `{location}`")
             lines.append(f"**Verdict: {verdict}** (severity={severity}, confidence={confidence:.2f})")
             if reason:
                 wrapped = textwrap.fill(reason, width=REPORT_WIDTH)
                 lines.append(wrapped)
+            if trigger_condition:
+                lines.append("**Trigger condition:**")
+                lines.append(textwrap.fill(trigger_condition, width=REPORT_WIDTH))
+            if repro_plan:
+                lines.append("**Repro plan:**")
+                lines.append(textwrap.fill(repro_plan, width=REPORT_WIDTH))
+            if expected_failure:
+                lines.append("**Expected failure:**")
+                lines.append(textwrap.fill(expected_failure, width=REPORT_WIDTH))
 
         test_strategy = r.get("test_strategy") or ""
         if test_strategy and any(s.get("verdict") == "confirmed" for s in suspects):
@@ -267,6 +311,12 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="use cache only, no codex calls")
     parser.add_argument("--rebuild", action="store_true", help="ignore cache and rebuild outputs")
     parser.add_argument("--reverse", action="store_true", help="process input records in reverse order")
+    parser.add_argument(
+        "--strictness",
+        choices=STRICTNESS_LEVELS,
+        default="baseline",
+        help="filtering strictness (baseline/strict/stricter)",
+    )
     args = parser.parse_args()
 
     repo_root = find_repo_root()
@@ -304,11 +354,13 @@ def main() -> None:
         cache = load_cache(cache_path)
 
     cache_lock = threading.Lock()
+    filter_version = f"{DEFAULT_FILTER_RULES_VERSION}:{args.strictness}"
 
     log(
         f"repo={repo_root} prs_with_suspects={len(records)} workers={args.workers} "
         f"test_limit={args.test or 'all'} dry_run={args.dry_run} rebuild={args.rebuild} "
-        f"order={'reverse' if args.reverse else 'forward'}"
+        f"order={'reverse' if args.reverse else 'forward'} strictness={args.strictness} "
+        f"filter_version={filter_version}"
     )
 
     def validate_suspect(
@@ -334,8 +386,43 @@ def main() -> None:
 
         cached = cache.get(cache_key)
         if cached and cached.get("prompt_hash") == prompt_hash and not args.rebuild:
-            if cached.get("filter_version") == FILTER_RULES_VERSION:
+            if cached.get("filter_version") == filter_version:
                 return cached.get("result", {})
+            raw_cached = cached.get("raw") or ""
+            if raw_cached:
+                obj = json_from_text(raw_cached) or {}
+                verdict = normalize_verdict(obj.get("verdict"))
+                validation_reason = str(obj.get("reason") or "").strip()
+                severity = normalize_severity(obj.get("severity"))
+                confidence = normalize_confidence(obj.get("confidence"))
+                trigger_condition = str(obj.get("trigger_condition") or "").strip()
+                repro_plan = str(obj.get("repro_plan") or "").strip()
+                expected_failure = str(obj.get("expected_failure") or "").strip()
+                result = {
+                    "path": path,
+                    "function": function,
+                    "reason": reason,
+                    "verdict": verdict,
+                    "validation_reason": validation_reason,
+                    "trigger_condition": trigger_condition,
+                    "repro_plan": repro_plan,
+                    "expected_failure": expected_failure,
+                    "severity": severity,
+                    "confidence": confidence,
+                }
+                result = apply_strictness(result, args.strictness)
+                cache_obj = {
+                    "key": cache_key,
+                    "prompt_hash": prompt_hash,
+                    "filter_version": filter_version,
+                    "raw": raw_cached,
+                    "result": result,
+                    "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                with cache_lock:
+                    cache[cache_key] = cache_obj
+                    append_cache(cache_path, cache_obj)
+                return result
 
         if args.dry_run:
             return {
@@ -344,6 +431,9 @@ def main() -> None:
                 "reason": reason,
                 "verdict": "unclear",
                 "validation_reason": "dry-run",
+                "trigger_condition": "",
+                "repro_plan": "",
+                "expected_failure": "",
                 "severity": "medium",
                 "confidence": 0.0,
             }
@@ -354,6 +444,9 @@ def main() -> None:
         validation_reason = str(obj.get("reason") or "").strip()
         severity = normalize_severity(obj.get("severity"))
         confidence = normalize_confidence(obj.get("confidence"))
+        trigger_condition = str(obj.get("trigger_condition") or "").strip()
+        repro_plan = str(obj.get("repro_plan") or "").strip()
+        expected_failure = str(obj.get("expected_failure") or "").strip()
 
         result = {
             "path": path,
@@ -361,14 +454,18 @@ def main() -> None:
             "reason": reason,
             "verdict": verdict,
             "validation_reason": validation_reason,
+            "trigger_condition": trigger_condition,
+            "repro_plan": repro_plan,
+            "expected_failure": expected_failure,
             "severity": severity,
             "confidence": confidence,
         }
+        result = apply_strictness(result, args.strictness)
 
         cache_obj = {
             "key": cache_key,
             "prompt_hash": prompt_hash,
-            "filter_version": FILTER_RULES_VERSION,
+            "filter_version": filter_version,
             "raw": raw,
             "result": result,
             "created": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -421,6 +518,9 @@ def main() -> None:
                     "practicality": record.get("practicality") or "",
                     "suspects": [],
                     "test_strategy": "",
+                    "trigger_condition": "",
+                    "repro_plan": "",
+                    "expected_failure": "",
                 }
             done += 1
             if done % LOG_EVERY == 0 or done == len(futs):
@@ -433,6 +533,9 @@ def main() -> None:
             ordered.append(results[pr_num])
 
     if not args.dry_run:
+        missing = sum(1 for r in ordered if validate_phase3(r))
+        if missing:
+            log(f"warning: {missing} records missing required fields")
         write_jsonl(out_jsonl, ordered)
         out_report.write_text(build_report(ordered))
         log(f"wrote {out_jsonl} and {out_report}")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 REPO = "tidbcloud/cloud-storage-engine"
 PATHS = [
@@ -28,6 +30,7 @@ ISSUE_REF_RE = re.compile(r"#(\d+)")
 MAX_TEXT_CHARS = 20000
 MAX_DIFF_CHARS = 40000
 CLEAN_VERSION = "v3"
+DECIDE_VERSION = "v1"
 CLAUDE_MODEL = "sonnet"
 TRIVIAL_COMMENT_RE = re.compile(
     r"^(lgtm|looks good|approved|ok|sgtm|ptal|done|thanks|thank you|nit|nits|\+1|:?\+1)([\s.!:;\-)\]]+.*)?$",
@@ -169,6 +172,7 @@ def append_cache(cache_path: Path, obj: dict) -> None:
 
 
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+PROMPT_HASHES: dict[str, str] = {}
 
 
 def _load_prompt(name: str, **kwargs: str) -> str:
@@ -177,6 +181,23 @@ def _load_prompt(name: str, **kwargs: str) -> str:
     for k, v in kwargs.items():
         template = template.replace(f"{{{k}}}", v)
     return template
+
+
+def _prompt_file_hash(name: str) -> str:
+    cached = PROMPT_HASHES.get(name)
+    if cached:
+        return cached
+    path = PROMPT_DIR / name
+    if not path.exists():
+        raise FileNotFoundError(f"missing prompt: {path}")
+    digest = hashlib.sha256(path.read_text().encode("utf-8")).hexdigest()[:12]
+    PROMPT_HASHES[name] = digest
+    return digest
+
+
+def _combined_prompt_hash(names: list[str]) -> str:
+    payload = "|".join(_prompt_file_hash(n) for n in names)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
 def _llm_run(repo_root: Path, prompt: str, model: str) -> str:
@@ -216,7 +237,7 @@ def _llm_run(repo_root: Path, prompt: str, model: str) -> str:
             pass
 
 
-def _json_from_text(text: str) -> dict | None:
+def _json_from_text(text: str) -> Optional[dict]:
     if not text:
         return None
     raw = text.strip()
@@ -442,7 +463,7 @@ def llm_clean_bundle(
     return result
 
 
-def pr_number_from_subject(subject: str) -> int | None:
+def pr_number_from_subject(subject: str) -> Optional[int]:
     m = PR_NUM_RE.search(subject or "")
     if not m:
         return None
@@ -640,13 +661,15 @@ def process_one_pr(
     clean_cache_map: dict[str, dict],
     cache_lock: threading.Lock,
     model: str,
+    clean_hash: str,
+    ruleset_version: str,
 ) -> dict:
     details = gh_pr_details(pr_num)
     bundle = build_pr_bundle(details)
     bundle_res = llm_clean_bundle(
         repo_root,
         bundle,
-        f"clean:{CLEAN_VERSION}:{model}:pr:{pr_num}:bundle",
+        f"clean:{CLEAN_VERSION}:{clean_hash}:{model}:pr:{pr_num}:bundle",
         clean_cache,
         clean_cache_map,
         cache_lock,
@@ -669,6 +692,7 @@ def process_one_pr(
         "url": details.get("url"),
         "merge_commit": details.get("merge_commit"),
         "filter_reason": filter_reason,
+        "ruleset_version": ruleset_version,
         "body_filtered": sections.get("PR_BODY", ""),
         "reviews_filtered": sections.get("REVIEWS", ""),
         "review_comments_filtered": sections.get("REVIEW_COMMENTS", ""),
@@ -769,6 +793,10 @@ def main() -> None:
     meta_cache = out_dir / "phase1_pr_meta.jsonl"
     out_path = out_dir / "phase1_report.md"
     output_jsonl = out_dir / "phase1_pr_details.jsonl"
+
+    decide_hash = _combined_prompt_hash(["phase1_decide.md", "phase1_decide_retry.md"])
+    clean_hash = _prompt_file_hash("phase1_clean_bundle.md")
+    ruleset_version = f"decide:{DECIDE_VERSION}:{decide_hash}|clean:{CLEAN_VERSION}:{clean_hash}"
 
     if args.render_only:
         items = load_jsonl_list(output_jsonl)
@@ -874,7 +902,7 @@ def main() -> None:
         futs = {}
         for idx, pr_num in enumerate(pr_numbers, start=1):
             text = pr_texts.get(pr_num) or f"PR #{pr_num}"
-            key = f"decide:{args.model}:pr:{pr_num}"
+            key = f"decide:{DECIDE_VERSION}:{decide_hash}:{args.model}:pr:{pr_num}"
             futs[ex.submit(
                 llm_decide,
                 repo_root,
@@ -906,7 +934,11 @@ def main() -> None:
     log(f"prs kept: {len(kept_prs)}")
 
     output_cache = load_cache(output_jsonl)
-    done_prs = {v["number"] for v in output_cache.values() if "number" in v}
+    done_prs = {
+        v["number"]
+        for v in output_cache.values()
+        if "number" in v and v.get("ruleset_version") == ruleset_version
+    }
     todo_prs = [n for n in kept_prs if n not in done_prs]
     log(f"prs to process: {len(todo_prs)} (already done: {len(done_prs)})")
 
@@ -917,6 +949,7 @@ def main() -> None:
         record = process_one_pr(
             repo_root, pr_num, filter_reason,
             clean_cache, clean_cache_map, cache_lock, args.model,
+            clean_hash, ruleset_version,
         )
         with output_lock:
             append_cache(output_jsonl, record)
@@ -937,7 +970,10 @@ def main() -> None:
     all_output = load_cache(output_jsonl)
     kept_index = {n: i for i, n in enumerate(kept_prs)}
     items = sorted(
-        [v for v in all_output.values() if v.get("number") in set(kept_prs)],
+        [
+            v for v in all_output.values()
+            if v.get("number") in set(kept_prs) and v.get("ruleset_version") == ruleset_version
+        ],
         key=lambda x: kept_index.get(x.get("number"), 1_000_000),
     )
     summary = {

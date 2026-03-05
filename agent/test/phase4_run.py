@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 AGENT_DIR = ROOT / "agent" / "test"
 LOG_DIR = AGENT_DIR / "phase4_logs"
 DEFAULT_TMP_ROOT = Path.home() / "dev" / "cloud-storage-engine-worktrees" / "phase4-tmp"
+DEFAULT_SHARED_TARGET = Path.home() / ".cache" / "cse-phase4-target"
 
 GROUPS_PATH = AGENT_DIR / "phase3_groups.json"
 DISCOVERY_PATH = AGENT_DIR / "kvengine-correctness-bug-discovery-phase2.md"
@@ -41,7 +43,10 @@ CHERRY_PICK_LOCK = threading.Lock()
 
 REPORT_MAX_LINES_PER_PR = 20
 REPORT_EVIDENCE_WIDTH = 92
-CODEX_TIMEOUT_SEC = 180
+CODEX_TIMEOUT_SEC = 600
+CODEX_MAX_RETRIES = 1
+# Max rounds of "codex writes/fixes test → compile → run" before giving up.
+MAX_TEST_ITER = 3
 
 TEST_ATTR_RE = re.compile(r"^\+\s*#\s*\[\s*(?:tokio::)?test[^\]]*\]")
 FN_RE = re.compile(r"\bfn\s+([A-Za-z0-9_]+)")
@@ -73,6 +78,8 @@ class Phase4Result:
     evidence: Any
     status: str
     proved_by_failure: bool
+    repro_status: str
+    failure_kind: str
     tests_run: list[dict]
     tests_added: list[dict]
     root_cause: str
@@ -82,6 +89,8 @@ class Phase4Result:
     commit_sha: Optional[str]
     notes: list[str]
     log_path: str
+    issue_url: Optional[str] = None
+    pr_url: Optional[str] = None
 
 
 @dataclass
@@ -97,6 +106,10 @@ class RunOutcome:
     ok: bool
     kind: str
     records: list[dict]
+    failure_output: str = ""
+
+
+STDOUT_LOCK = threading.Lock()
 
 
 def log_line(log_file: Path, message: str) -> None:
@@ -104,6 +117,12 @@ def log_line(log_file: Path, message: str) -> None:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     with log_file.open("a", encoding="utf-8") as handle:
         handle.write(f"[{timestamp}] {message}\n")
+
+
+def log_progress(pr_number: int, message: str) -> None:
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    with STDOUT_LOCK:
+        print(f"[{timestamp}] PR {pr_number}: {message}", flush=True)
 
 
 def run_cmd(cmd: list[str], cwd: Path, log_file: Path, timeout: Optional[int] = None) -> CommandResult:
@@ -125,14 +144,19 @@ def run_cmd(cmd: list[str], cwd: Path, log_file: Path, timeout: Optional[int] = 
             log_line(log_file, stderr.rstrip())
         return CommandResult(returncode=completed.returncode, stdout=stdout, stderr=stderr)
     except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout or ""
-        stderr = exc.stderr or ""
+        stdout = exc.stdout or b""
+        stderr = exc.stderr or b""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
         if stdout:
             log_line(log_file, stdout.rstrip())
         if stderr:
             log_line(log_file, stderr.rstrip())
         log_line(log_file, f"Command timed out after {timeout}s")
         return CommandResult(returncode=124, stdout=stdout, stderr=stderr, timeout=True)
+
 
 
 def run_codex(repo: Path, prompt: str, log_file: Path) -> bool:
@@ -151,39 +175,48 @@ def run_codex(repo: Path, prompt: str, log_file: Path) -> bool:
         str(repo),
     ]
     prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
-    log_line(log_file, f"$ {' '.join(cmd)}  # prompt={prompt_hash} len={len(prompt)}")
-    try:
-        completed = subprocess.run(
-            cmd,
-            cwd=repo,
-            input=prompt,
-            text=True,
-            capture_output=True,
-            timeout=CODEX_TIMEOUT_SEC,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        log_line(log_file, f"codex timed out after {CODEX_TIMEOUT_SEC}s")
-        return False
-    except Exception as exc:
-        log_line(log_file, f"codex invocation failed: {exc}")
-        return False
-    if completed.stdout:
-        log_line(log_file, completed.stdout.rstrip())
-    if completed.stderr:
-        log_line(log_file, completed.stderr.rstrip())
-    if completed.returncode != 0:
+    for attempt in range(1 + CODEX_MAX_RETRIES):
+        if attempt > 0:
+            log_line(log_file, f"codex retry {attempt}/{CODEX_MAX_RETRIES}")
+        log_line(log_file, f"$ {' '.join(cmd)}  # prompt={prompt_hash} len={len(prompt)}")
+        try:
+            completed = subprocess.run(
+                cmd,
+                cwd=repo,
+                input=prompt,
+                text=True,
+                capture_output=True,
+                timeout=CODEX_TIMEOUT_SEC,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            log_line(log_file, f"codex timed out after {CODEX_TIMEOUT_SEC}s")
+            continue
+        except Exception as exc:
+            log_line(log_file, f"codex invocation failed: {exc}")
+            continue
+        if completed.stdout:
+            log_line(log_file, completed.stdout.rstrip())
+        if completed.stderr:
+            log_line(log_file, completed.stderr.rstrip())
+        if completed.returncode == 0:
+            return True
         log_line(log_file, f"codex returned non-zero: {completed.returncode}")
-    return completed.returncode == 0
+    return False
 
 
 def choose_input_path(explicit_path: Optional[str]) -> Path:
     if explicit_path:
         return Path(explicit_path)
+    phase3b = AGENT_DIR / "phase3b.jsonl"
+    if phase3b.exists():
+        return phase3b
     phase3 = AGENT_DIR / "phase3.jsonl"
     if phase3.exists():
         return phase3
-    raise FileNotFoundError("Missing agent/test/phase3.jsonl (Phase4 requires Phase3 output)")
+    raise FileNotFoundError(
+        "Missing agent/test/phase3b.jsonl or agent/test/phase3.jsonl (Phase4 requires Phase3 output)"
+    )
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -198,6 +231,21 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
         except json.JSONDecodeError as exc:
             raise ValueError(f"Invalid JSON on line {idx} of {path}: {exc}") from exc
     return items
+
+
+def filter_confirmed_suspects(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    filtered: list[dict[str, Any]] = []
+    skipped = 0
+    for item in items:
+        suspects = item.get("suspects") or []
+        confirmed = [s for s in suspects if str(s.get("verdict") or "").lower() == "confirmed"]
+        if not confirmed:
+            skipped += 1
+            continue
+        item = dict(item)
+        item["suspects"] = confirmed
+        filtered.append(item)
+    return filtered, skipped
 
 
 def load_group_map() -> dict[str, list[str]]:
@@ -302,6 +350,24 @@ def collect_allowed_patterns(group: str, group_map: dict[str, list[str]]) -> lis
     return sorted(set(patterns))
 
 
+def verify_tests_in_source(repo: Path, tests: list[TestSpec]) -> set[str]:
+    """Check which test function names exist in source files (not via git diff)."""
+    found: set[str] = set()
+    for spec in tests:
+        if not spec.path:
+            continue
+        path = Path(spec.path)
+        if not path.exists():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if re.search(rf"\bfn\s+{re.escape(spec.test)}\b", content):
+            found.add(spec.test)
+    return found
+
+
 def collect_allowed_files(patterns: list[str]) -> list[Path]:
     files: list[Path] = []
     for pattern in patterns:
@@ -344,9 +410,24 @@ def find_crate_for_file(path: Path) -> str:
     return "tikv"
 
 
+TEST_ATTR_SOURCE_RE = re.compile(r"^\s*#\s*\[\s*(?:tokio::)?test[^\]]*\]")
+
+
 def detect_added_tests(repo: Path, rel_path: str) -> list[str]:
+    abs_path = repo / rel_path
+    # For untracked (new) files, git diff HEAD won't show them.
+    # Check if the file is tracked; if not, scan the file content directly.
+    tracked = subprocess.run(
+        ["git", "ls-files", "--", rel_path],
+        cwd=repo, text=True, capture_output=True, check=False,
+    )
+    if not (tracked.stdout or "").strip():
+        # Untracked new file — scan all test functions in it.
+        return _scan_tests_in_file(abs_path)
+
+    # Tracked file — use git diff to find only newly added tests.
     result = subprocess.run(
-        ["git", "diff", "-U0", "--", rel_path],
+        ["git", "diff", "-U0", "HEAD", "--", rel_path],
         cwd=repo,
         text=True,
         capture_output=True,
@@ -370,15 +451,46 @@ def detect_added_tests(repo: Path, rel_path: str) -> list[str]:
     return names
 
 
+def _scan_tests_in_file(path: Path) -> list[str]:
+    """Scan a source file for all #[test] / #[tokio::test] function names."""
+    if not path.exists():
+        return []
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    names: list[str] = []
+    pending = False
+    for line in content.splitlines():
+        if TEST_ATTR_SOURCE_RE.match(line):
+            pending = True
+            continue
+        if pending:
+            match = FN_RE.search(line)
+            if match:
+                names.append(match.group(1))
+                pending = False
+    return names
+
+
 def changed_files(repo: Path) -> list[str]:
+    # Use git status to detect modified, staged, AND untracked files.
     result = subprocess.run(
-        ["git", "diff", "--name-only"],
+        ["git", "status", "--porcelain"],
         cwd=repo,
         text=True,
         capture_output=True,
         check=False,
     )
-    files = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    files: list[str] = []
+    for line in (result.stdout or "").splitlines():
+        if not line or len(line) < 4:
+            continue
+        path = line[3:].strip()
+        if "->" in path:
+            path = path.split("->", 1)[1].strip()
+        if path and not path.startswith((".codex/", ".claude/", ".cargo/")):
+            files.append(path)
     return files
 
 
@@ -457,7 +569,7 @@ def stage_allowed_changes(repo: Path, allowed_patterns: list[str], log_file: Pat
     changed = git_status_paths(repo)
     staged: list[str] = []
     for path in changed:
-        if path.startswith(".codex/") or path.startswith(".claude/"):
+        if path.startswith((".codex/", ".claude/", ".cargo/")):
             continue
         if path in {".codex", ".claude", "CLAUDE.md", "AGENTS.md"}:
             continue
@@ -472,7 +584,7 @@ def enforce_allowed_changes(repo: Path, allowed_patterns: list[str], log_file: P
     changed = git_status_paths(repo)
     disallowed: list[str] = []
     for path in changed:
-        if path.startswith(".codex/") or path.startswith(".claude/"):
+        if path.startswith((".codex/", ".claude/", ".cargo/")):
             continue
         if path in {".codex", ".claude", "CLAUDE.md", "AGENTS.md"}:
             continue
@@ -483,11 +595,19 @@ def enforce_allowed_changes(repo: Path, allowed_patterns: list[str], log_file: P
     return disallowed
 
 
+def _truncate(text: str, max_chars: int = 4000) -> str:
+    """Keep last max_chars of text so codex sees the most relevant tail."""
+    if len(text) <= max_chars:
+        return text
+    return "...[truncated]\n" + text[-max_chars:]
+
+
 def run_tests(repo: Path, tests: list[TestSpec], log_file: Path) -> RunOutcome:
     test_records: list[dict] = []
+    last_failure_output = ""
     for spec in tests:
         compile_cmd = ["./scripts/test"] + spec.as_cmd_args() + ["--no-run"]
-        compile_result = run_cmd(compile_cmd, cwd=repo, log_file=log_file)
+        compile_result = run_cmd(compile_cmd, cwd=repo, log_file=log_file, timeout=900)
         record = {
             "pkg": spec.pkg,
             "test": spec.test,
@@ -498,25 +618,47 @@ def run_tests(repo: Path, tests: list[TestSpec], log_file: Path) -> RunOutcome:
         }
         test_records.append(record)
         if compile_result.returncode != 0:
-            return RunOutcome(ok=False, kind="compile_error", records=test_records)
+            # Compile errors go to stderr.
+            return RunOutcome(
+                ok=False, kind="compile_error", records=test_records,
+                failure_output=_truncate(compile_result.stderr + compile_result.stdout),
+            )
 
         run_cmd_line = ["./scripts/test"] + spec.as_cmd_args()
-        run_result = run_cmd(run_cmd_line, cwd=repo, log_file=log_file, timeout=10)
+        run_result = run_cmd(run_cmd_line, cwd=repo, log_file=log_file, timeout=300)
         record["run_rc"] = run_result.returncode
         record["timeout"] = run_result.timeout
+        # Test output (assertions, panics) goes to stdout; stderr has warnings.
+        combined = run_result.stdout + run_result.stderr
         if run_result.timeout:
-            return RunOutcome(ok=False, kind="timeout", records=test_records)
+            return RunOutcome(
+                ok=False, kind="timeout", records=test_records,
+                failure_output=_truncate(combined),
+            )
         if run_result.returncode != 0:
-            return RunOutcome(ok=False, kind="test_fail", records=test_records)
+            return RunOutcome(
+                ok=False, kind="test_fail", records=test_records,
+                failure_output=_truncate(combined),
+            )
     return RunOutcome(ok=True, kind="pass", records=test_records)
+
+
+def format_suspect_detail(s: dict[str, Any]) -> str:
+    lines = [f"- {s.get('path','')}::{s.get('function','')}: {s.get('reason','')}".strip(": ")]
+    if s.get("validation_reason"):
+        lines.append(f"  Analysis: {s['validation_reason']}")
+    if s.get("trigger_condition"):
+        lines.append(f"  Trigger: {s['trigger_condition']}")
+    if s.get("repro_plan"):
+        lines.append(f"  Repro plan: {s['repro_plan']}")
+    if s.get("expected_failure"):
+        lines.append(f"  Expected failure: {s['expected_failure']}")
+    return "\n".join(lines)
 
 
 def build_codex_add_tests_prompt(pr: dict[str, Any], allowed_patterns: list[str]) -> str:
     suspects = pr.get("suspects") or []
-    suspects_text = "\n".join(
-        f"- {s.get('path','')}::{s.get('function','')}: {s.get('reason','')}".strip(": ")
-        for s in suspects
-    ) or "- (none)"
+    suspects_text = "\n".join(format_suspect_detail(s) for s in suspects) or "- (none)"
     hypothesis = pr.get("hypothesis") or ""
     invariants = pr.get("invariants") or []
     invariants_text = "\n".join(f"- {inv}" for inv in invariants) or "- (none)"
@@ -539,11 +681,22 @@ def build_codex_add_tests_prompt(pr: dict[str, Any], allowed_patterns: list[str]
         Task:
         - Add NEW tests that reproduce the bug (fail fast on current code).
         - Do NOT fix production code yet.
-        - Tests must run <= 10s (runtime only; compile time excluded).
+        - Tests must run <= 5s (runtime only; compile time excluded).
+        - Use the repro plan and trigger condition above as your primary guide.
+        - Use failpoints where the repro plan suggests them.
+
+        CRITICAL - Write UNIT TESTS, not integration tests:
+        - Prefer unit tests that directly construct the struct/object and call the buggy method.
+        - Do NOT spin up a TiKV cluster, do NOT use test_cloud_server, do NOT use Cluster::new.
+        - Create test data (files, buffers) in a tempdir. Call the function under test directly.
+        - If the bug is in a struct method, construct the struct manually and invoke it.
+        - Example: to test TxnChunkIterator panic on I/O error, construct a TxnChunk from
+          a temp file and call iter.rewind() with a failpoint — no cluster needed.
 
         Test location rules:
-        - Unit tests may be added inside existing engine source files.
-        - Integration/failpoint tests must live under tests/cloud_engine_failpoints/cases.
+        - Unit tests should be added inside existing engine source files (e.g., components/kvengine/src/...).
+        - Only use tests/cloud_engine_failpoints/cases/ if a failpoint is absolutely required AND
+          the test cannot be placed as a unit test in the source file.
 
         Constraints:
         - Do not fetch from GitHub or the network.
@@ -592,14 +745,20 @@ def build_codex_fix_prompt(pr: dict[str, Any], allowed_patterns: list[str], fail
     ).strip()
 
 
-def failure_excerpt(log_file: Path) -> str:
-    try:
-        content = log_file.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    lines = content.splitlines()
-    excerpt = "\n".join(lines[-30:])
-    return excerpt or "(no output)"
+def _build_clippy_fix_prompt(allowed_patterns: list[str], clippy_errors: str) -> str:
+    return textwrap.dedent(
+        f"""
+        Fix the clippy errors below. Keep changes minimal.
+
+        Constraints:
+        - Do not fetch from GitHub or the network.
+        - Only modify files that match these globs:
+        {chr(10).join(f"  - {pattern}" for pattern in allowed_patterns)}
+
+        Clippy errors:
+        {clippy_errors}
+        """
+    ).strip()
 
 
 def wrap_lines(text: str, width: int, max_lines: int) -> list[str]:
@@ -682,6 +841,116 @@ def append_cache(path: Path, obj: dict[str, Any]) -> None:
         handle.write(json.dumps(obj, ensure_ascii=True) + "\n")
 
 
+PR_BASE_BRANCH = "dedicated"
+
+
+def create_issue(
+    repo: Path,
+    title: str,
+    evidence: str,
+    root_cause: str,
+    tests_added: list[dict],
+    log_file: Path,
+) -> Optional[str]:
+    """Create a GitHub issue and return the issue URL."""
+    test_names = ", ".join(t.get("test", "") for t in tests_added if t.get("test"))
+    body = textwrap.dedent(f"""\
+        ## Bug Report
+
+        ### What version of TiKV are you using?
+        Current HEAD (discovered by automated Phase4 analysis)
+
+        ### Steps to reproduce
+        Reproduced by automated test: `{test_names}`
+
+        ### What did you expect?
+        {root_cause}
+
+        ### What did happened?
+        {evidence}
+    """).strip()
+    result = subprocess.run(
+        ["gh", "issue", "create", "--title", title, "--body", body, "--label", "type/bug"],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        log_line(log_file, f"gh issue create failed: {result.stderr}")
+        return None
+    url = (result.stdout or "").strip()
+    log_line(log_file, f"Created issue: {url}")
+    return url
+
+
+def create_pr(
+    repo: Path,
+    branch: str,
+    title: str,
+    evidence: str,
+    issue_url: Optional[str],
+    tests_added: list[dict],
+    log_file: Path,
+) -> Optional[str]:
+    """Push branch and create a PR, return PR URL."""
+    # Push the worktree branch to origin.
+    push_result = subprocess.run(
+        ["git", "push", "-u", "origin", branch],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if push_result.returncode != 0:
+        log_line(log_file, f"git push failed: {push_result.stderr}")
+        return None
+
+    issue_ref = ""
+    if issue_url:
+        # Extract issue number from URL like https://github.com/owner/repo/issues/123
+        parts = issue_url.rstrip("/").split("/")
+        if parts and parts[-1].isdigit():
+            issue_ref = f"close #{parts[-1]}"
+
+    test_list = "\n".join(
+        f"  - `{t.get('test', '')}` ({t.get('kind', '')})" for t in tests_added if t.get("test")
+    )
+    body = textwrap.dedent(f"""\
+        ### What problem does this PR solve?
+        Issue Number: {issue_ref}
+
+        Problem Summary:
+        {evidence}
+
+        ### What is changed and how it works?
+        Fix the bug identified by automated Phase4 analysis. Tests added to reproduce the issue before fix.
+
+        ### Check List
+        ***all must be checked or comment on why it is not checked***
+
+        - [ ] Sync [feature docs](https://github.com/tidbcloud/cloud-storage-engine/tree/cloud-engine/doc/features)
+        - [x] Tests (At least one of them must be included.)
+        {test_list}
+        - [x] Do not break backward compatibility
+        - [ ] Do not have performance regression
+    """).strip()
+    result = subprocess.run(
+        ["gh", "pr", "create", "--title", title, "--body", body,
+         "--base", PR_BASE_BRANCH, "--head", branch],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        log_line(log_file, f"gh pr create failed: {result.stderr}")
+        return None
+    url = (result.stdout or "").strip()
+    log_line(log_file, f"Created PR: {url}")
+    return url
+
+
 def extract_group(pr: dict[str, Any]) -> str:
     """Extract group from PR record, handling both old (group) and new (groups) schema."""
     groups_raw = pr.get("groups") or pr.get("group") or pr.get("group_id") or "unknown"
@@ -696,6 +965,7 @@ def process_pr(
     tmp_root: Path,
     use_codex: bool,
     keep_worktrees: bool,
+    cherry_pick: bool,
     cache: dict[int, dict[str, Any]],
     cache_path: Path,
     rebuild: bool,
@@ -709,6 +979,7 @@ def process_pr(
 
     log_file = LOG_DIR / f"PR-{pr_number}.log"
     log_line(log_file, f"Starting PR {pr_number}: {title}")
+    log_progress(pr_number, f"starting ({group})")
 
     cache_key = pr_number
     record_hash = hash_record(pr)
@@ -723,6 +994,8 @@ def process_pr(
             evidence=cached.get("evidence", evidence),
             status=cached.get("status", "needs_manual"),
             proved_by_failure=bool(cached.get("proved_by_failure", False)),
+            repro_status=cached.get("repro_status", "unknown"),
+            failure_kind=cached.get("failure_kind", ""),
             tests_run=cached.get("tests_run", []),
             tests_added=cached.get("tests_added", []),
             root_cause=cached.get("root_cause", ""),
@@ -747,6 +1020,8 @@ def process_pr(
             evidence=evidence,
             status="needs_manual",
             proved_by_failure=False,
+            repro_status="unknown",
+            failure_kind="",
             tests_run=[],
             tests_added=[],
             root_cause=str(evidence) or "",
@@ -783,6 +1058,8 @@ def process_pr(
                 evidence=evidence,
                 status="needs_manual",
                 proved_by_failure=False,
+                repro_status="unknown",
+                failure_kind="",
                 tests_run=[],
                 tests_added=[],
                 root_cause=str(evidence) or "",
@@ -796,8 +1073,21 @@ def process_pr(
 
     copy_ai_config(ROOT, worktree_path)
 
+    # All worktrees share one target dir for incremental compilation.
+    shared_target = DEFAULT_SHARED_TARGET
+    shared_target.mkdir(parents=True, exist_ok=True)
+    cargo_config_dir = worktree_path / ".cargo"
+    cargo_config_dir.mkdir(parents=True, exist_ok=True)
+    cargo_config_file = cargo_config_dir / "config.toml"
+    if not cargo_config_file.exists():
+        cargo_config_file.write_text(
+            f'[build]\ntarget-dir = "{shared_target}"\n', encoding="utf-8"
+        )
+
     proved_by_failure = False
     status = "needs_manual"
+    repro_status = "unknown"
+    failure_kind = ""
     tests_added: list[TestSpec] = []
     test_records: list[dict] = []
     root_cause = str(hypothesis or evidence) or ""
@@ -810,6 +1100,7 @@ def process_pr(
     else:
         add_prompt = build_codex_add_tests_prompt(pr, allowed_patterns)
         log_line(log_file, "Invoking codex to add tests")
+        log_progress(pr_number, "codex: writing tests")
         add_ok = run_codex(worktree_path, add_prompt, log_file)
         if not add_ok:
             notes.append("Codex failed to add tests.")
@@ -822,46 +1113,51 @@ def process_pr(
             else:
                 tests_added = collect_new_tests(worktree_path, allowed_patterns, log_file)
 
-    if tests_added:
-        outcome = run_tests(worktree_path, tests_added, log_file)
-        test_records = outcome.records
+    def update_repro(outcome: RunOutcome) -> None:
+        nonlocal repro_status, failure_kind, proved_by_failure
+        failure_kind = outcome.kind
         if outcome.ok:
-            notes.append("New tests passed; bug not reproduced.")
-            status = "needs_manual"
-        elif outcome.kind == "compile_error":
-            fix_prompt = build_codex_fix_prompt(pr, allowed_patterns, failure_excerpt(log_file))
-            log_line(log_file, "Invoking codex to fix compile error")
-            fix_ok = run_codex(worktree_path, fix_prompt, log_file)
-            if fix_ok:
-                outcome = run_tests(worktree_path, tests_added, log_file)
-                test_records = outcome.records
-                if outcome.ok:
-                    notes.append("Tests passed after compile fix; bug not reproduced.")
-                    status = "needs_manual"
-                elif outcome.kind == "test_fail":
-                    proved_by_failure = True
-                else:
-                    notes.append(f"Tests still failing: {outcome.kind}")
-            else:
-                notes.append("Codex failed to fix compile error.")
-        elif outcome.kind == "timeout":
-            fix_prompt = build_codex_fix_prompt(pr, allowed_patterns, failure_excerpt(log_file))
-            log_line(log_file, "Invoking codex to fix timeout")
-            fix_ok = run_codex(worktree_path, fix_prompt, log_file)
-            if fix_ok:
-                outcome = run_tests(worktree_path, tests_added, log_file)
-                test_records = outcome.records
-                if outcome.ok:
-                    notes.append("Tests passed after timeout fix; bug not reproduced.")
-                    status = "needs_manual"
-                elif outcome.kind == "test_fail":
-                    proved_by_failure = True
-                else:
-                    notes.append(f"Tests still failing: {outcome.kind}")
-            else:
-                notes.append("Codex failed to fix timeout.")
-        elif outcome.kind == "test_fail":
+            repro_status = "no_repro"
+            return
+        if outcome.kind == "test_fail":
+            repro_status = "reproduced"
             proved_by_failure = True
+            return
+        if outcome.kind in {"compile_error", "timeout"}:
+            repro_status = "infra_fail"
+            return
+        repro_status = "unknown"
+
+    last_test_failure = ""
+    if tests_added:
+        for test_iter in range(MAX_TEST_ITER):
+            outcome = run_tests(worktree_path, tests_added, log_file)
+            test_records = outcome.records
+            update_repro(outcome)
+            if outcome.ok:
+                notes.append("New tests passed; bug not reproduced.")
+                status = "needs_manual"
+                break
+            if outcome.kind == "test_fail":
+                proved_by_failure = True
+                last_test_failure = outcome.failure_output
+                break
+            # compile_error or timeout — ask codex to fix, then retry
+            log_line(log_file, f"Test iter {test_iter+1}/{MAX_TEST_ITER}: {outcome.kind}, invoking codex to fix")
+            fix_prompt = build_codex_fix_prompt(pr, allowed_patterns, outcome.failure_output)
+            fix_ok = run_codex(worktree_path, fix_prompt, log_file)
+            if not fix_ok:
+                notes.append(f"Codex failed to fix {outcome.kind} on iter {test_iter+1}.")
+                break
+            # Re-detect tests in case codex renamed/moved them.
+            tests_added = collect_new_tests(worktree_path, allowed_patterns, log_file)
+            if not tests_added:
+                notes.append("No tests found after codex fix; giving up.")
+                break
+        else:
+            notes.append(f"Exhausted {MAX_TEST_ITER} test iterations without success.")
+    else:
+        repro_status = "no_tests"
 
     if proved_by_failure:
         staged = stage_allowed_changes(worktree_path, allowed_patterns, log_file)
@@ -884,20 +1180,53 @@ def process_pr(
 
     commit_sha: Optional[str] = None
     if proved_by_failure and test_commit_sha:
-        fix_prompt = build_codex_fix_prompt(pr, allowed_patterns, failure_excerpt(log_file))
+        fix_prompt = build_codex_fix_prompt(pr, allowed_patterns, last_test_failure)
         log_line(log_file, "Invoking codex to fix bug")
+        log_progress(pr_number, "codex: fixing bug")
         fix_ok = run_codex(worktree_path, fix_prompt, log_file)
         if not fix_ok:
             notes.append("Codex failed to fix bug.")
             status = "needs_manual"
         else:
-            outcome = run_tests(worktree_path, tests_added, log_file)
-            test_records = outcome.records
-            if outcome.ok:
-                status = "fixed"
-            else:
-                notes.append(f"Tests still failing after fix: {outcome.kind}")
+            # Verify codex didn't delete the tests (check source files directly, not git diff).
+            original_names = {t.test for t in tests_added}
+            surviving_names = verify_tests_in_source(worktree_path, tests_added)
+            if not original_names.issubset(surviving_names):
+                removed = original_names - surviving_names
+                notes.append(f"Codex removed/renamed test(s) during fix: {removed}; rejecting fix.")
                 status = "needs_manual"
+            else:
+                outcome = run_tests(worktree_path, tests_added, log_file)
+                test_records = outcome.records
+                if outcome.ok:
+                    status = "fixed"
+                else:
+                    notes.append(f"Tests still failing after fix: {outcome.kind}")
+                    status = "needs_manual"
+
+    if status == "fixed":
+        # Run make format + make clippy before committing.
+        # If clippy fails, ask codex to fix and retry once.
+        fmt_result = run_cmd(["make", "format"], cwd=worktree_path, log_file=log_file, timeout=120)
+        if fmt_result.returncode != 0:
+            notes.append("make format failed; needs manual fix.")
+            status = "needs_manual"
+        else:
+            for clippy_attempt in range(2):
+                clippy_result = run_cmd(["make", "clippy"], cwd=worktree_path, log_file=log_file, timeout=600)
+                if clippy_result.returncode == 0:
+                    break
+                if clippy_attempt == 0:
+                    # First failure: ask codex to fix clippy errors, then retry.
+                    clippy_errors = (clippy_result.stderr or "")[-3000:]
+                    clippy_fix_prompt = _build_clippy_fix_prompt(allowed_patterns, clippy_errors)
+                    log_line(log_file, "make clippy failed; invoking codex to fix clippy errors")
+                    log_progress(pr_number, "codex: fixing clippy")
+                    run_codex(worktree_path, clippy_fix_prompt, log_file)
+                    run_cmd(["make", "format"], cwd=worktree_path, log_file=log_file, timeout=120)
+                else:
+                    notes.append("make clippy failed after codex retry; needs manual fix.")
+                    status = "needs_manual"
 
     if status == "fixed":
         staged = stage_allowed_changes(worktree_path, allowed_patterns, log_file)
@@ -917,7 +1246,7 @@ def process_pr(
             )
             commit_sha = (sha_result.stdout or "").strip() or None
             fix_summary = commit_message
-            if commit_sha:
+            if commit_sha and cherry_pick:
                 with CHERRY_PICK_LOCK:
                     cherry_tests = run_cmd(["git", "cherry-pick", test_commit_sha], cwd=ROOT, log_file=log_file)
                     if cherry_tests.returncode != 0:
@@ -931,11 +1260,34 @@ def process_pr(
                             notes.append("Cherry-pick failed for fix commit; manual resolution required.")
                             status = "needs_manual"
 
-    if not keep_worktrees:
+    issue_url: Optional[str] = None
+    pr_url: Optional[str] = None
+    if status == "fixed" and commit_sha:
+        log_progress(pr_number, "creating issue + PR")
+        issue_title = f"[bug] {title}"
+        issue_url = create_issue(
+            worktree_path, issue_title, str(evidence), root_cause,
+            [{"test": t.test, "kind": t.kind} for t in tests_added], log_file,
+        )
+        pr_title = f"fix: {title}"
+        pr_url = create_pr(
+            worktree_path, branch_name, pr_title, str(evidence),
+            issue_url, [{"test": t.test, "kind": t.kind} for t in tests_added], log_file,
+        )
+        if pr_url:
+            notes.append(f"PR created: {pr_url}")
+        else:
+            notes.append("Failed to create PR; manual push required.")
+
+    if status == "fixed" and not keep_worktrees:
+        # Success: clean up worktree.
         with WORKTREE_LOCK:
             run_cmd(["git", "worktree", "remove", "--force", str(worktree_path)],
                     cwd=ROOT, log_file=log_file)
             run_cmd(["git", "branch", "-D", branch_name], cwd=ROOT, log_file=log_file)
+    elif status != "fixed":
+        # Failed: keep worktree for manual inspection.
+        log_line(log_file, f"Keeping worktree for manual inspection: {worktree_path}")
 
     tests_added_records = [
         {
@@ -956,6 +1308,8 @@ def process_pr(
         evidence=evidence,
         status=status,
         proved_by_failure=proved_by_failure,
+        repro_status=repro_status,
+        failure_kind=failure_kind,
         tests_run=test_records,
         tests_added=tests_added_records,
         root_cause=root_cause,
@@ -965,6 +1319,8 @@ def process_pr(
         commit_sha=commit_sha,
         notes=notes,
         log_path=str(log_file.relative_to(ROOT)),
+        issue_url=issue_url,
+        pr_url=pr_url,
     )
 
     cache_obj = {
@@ -976,6 +1332,8 @@ def process_pr(
         "evidence": evidence,
         "status": status,
         "proved_by_failure": proved_by_failure,
+        "repro_status": repro_status,
+        "failure_kind": failure_kind,
         "tests_run": test_records,
         "tests_added": tests_added_records,
         "root_cause": root_cause,
@@ -985,11 +1343,14 @@ def process_pr(
         "commit_sha": commit_sha,
         "notes": notes,
         "log": result.log_path,
+        "issue_url": issue_url,
+        "pr_url": pr_url,
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     append_cache(cache_path, cache_obj)
     cache[cache_key] = cache_obj
 
+    log_progress(pr_number, f"done → status={status} repro={repro_status}")
     return result
 
 
@@ -1005,6 +1366,8 @@ def write_jsonl(path: Path, results: list[Phase4Result]) -> None:
                 "confidence": result.confidence,
                 "status": result.status,
                 "proved_by_failure": result.proved_by_failure,
+                "repro_status": result.repro_status,
+                "failure_kind": result.failure_kind,
                 "tests_run": result.tests_run,
                 "tests_added": result.tests_added,
                 "root_cause": result.root_cause,
@@ -1014,6 +1377,8 @@ def write_jsonl(path: Path, results: list[Phase4Result]) -> None:
                 "commit_sha": result.commit_sha,
                 "notes": result.notes,
                 "log": result.log_path,
+                "issue_url": result.issue_url,
+                "pr_url": result.pr_url,
             }
             handle.write(json.dumps(record, ensure_ascii=True) + "\n")
 
@@ -1022,6 +1387,10 @@ def write_report(path: Path, input_path: Path, results: list[Phase4Result]) -> N
     total = len(results)
     fixed = sum(1 for r in results if r.status == "fixed")
     manual = sum(1 for r in results if r.status == "needs_manual")
+    reproduced = sum(1 for r in results if r.repro_status == "reproduced")
+    no_repro = sum(1 for r in results if r.repro_status == "no_repro")
+    infra_fail = sum(1 for r in results if r.repro_status == "infra_fail")
+    no_tests = sum(1 for r in results if r.repro_status == "no_tests")
 
     lines = [
         "# Phase4 Report",
@@ -1032,6 +1401,10 @@ def write_report(path: Path, input_path: Path, results: list[Phase4Result]) -> N
         f"- total: {total}",
         f"- fixed: {fixed}",
         f"- needs_manual: {manual}",
+        f"- reproduced: {reproduced}",
+        f"- no_repro: {no_repro}",
+        f"- infra_fail: {infra_fail}",
+        f"- no_tests: {no_tests}",
         "",
         "Summary List",
     ]
@@ -1039,7 +1412,9 @@ def write_report(path: Path, input_path: Path, results: list[Phase4Result]) -> N
         evid = (result.root_cause or "")
         evid_short = (evid[:120] + "...") if len(evid) > 120 else evid
         lines.append(
-            f"- PR {result.pr_number} [{result.group}] status={result.status} proved_by_failure={result.proved_by_failure} root_cause={evid_short}"
+            f"- PR {result.pr_number} [{result.group}] status={result.status} "
+            f"repro_status={result.repro_status} proved_by_failure={result.proved_by_failure} "
+            f"root_cause={evid_short}"
         )
 
     lines.append("")
@@ -1049,11 +1424,16 @@ def write_report(path: Path, input_path: Path, results: list[Phase4Result]) -> N
         section: list[str] = []
         section.append(f"PR {result.pr_number}: {result.title}")
         section.append(f"Status: {result.status}")
+        section.append(f"Repro status: {result.repro_status} (failure_kind={result.failure_kind})")
         section.append(f"Proved by failure: {result.proved_by_failure}")
         if result.test_commit_sha:
             section.append(f"Test commit: {result.test_commit_sha}")
         if result.commit_sha:
             section.append(f"Commit: {result.commit_sha}")
+        if result.issue_url:
+            section.append(f"Issue: {result.issue_url}")
+        if result.pr_url:
+            section.append(f"PR: {result.pr_url}")
         if result.root_cause:
             section.append("Root cause:")
             for line in wrap_lines(result.root_cause, REPORT_EVIDENCE_WIDTH, 3):
@@ -1063,9 +1443,9 @@ def write_report(path: Path, input_path: Path, results: list[Phase4Result]) -> N
         if result.tests_added:
             section.append("Tests added:")
             for test in result.tests_added:
-                path = test.get("path") or ""
-                name = test.get("test") or ""
-                section.append(f"- {path}::{name}")
+                test_path = test.get("path") or ""
+                test_name = test.get("test") or ""
+                section.append(f"- {test_path}::{test_name}")
         if result.code_evidence:
             section.append("Code evidence:")
             for item in result.code_evidence:
@@ -1097,16 +1477,51 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Phase4 agent workflow")
     parser.add_argument("--input", help="Optional input JSONL path")
     parser.add_argument("--tmp-root", default=str(DEFAULT_TMP_ROOT), help="Temporary worktree root")
-    parser.add_argument("--concurrency", type=int, default=5)
+    parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--no-codex", action="store_true", help="Disable codex execution")
+    parser.add_argument("--allow-unconfirmed", action="store_true", help="Allow unconfirmed suspects into Phase4")
     parser.add_argument("--keep-worktrees", action="store_true", help="Keep temp worktrees")
+    parser.add_argument("--cherry-pick", action="store_true", help="Cherry-pick fixes to main worktree (off by default)")
     parser.add_argument("--rebuild", action="store_true", help="Ignore cache and rebuild")
     parser.add_argument("--test", nargs="?", const=2, type=int, help="process N PRs (default 2)")
+    parser.add_argument("--mark-done", type=int, metavar="PR_NUMBER",
+                        help="Mark a PR as already fixed (skip in future runs)")
+    parser.add_argument("--pr", help="External PR URL/number for --mark-done")
     return parser.parse_args()
+
+
+def _handle_mark_done(args) -> int:
+    """Mark a source PR as already fixed so phase4 skips it."""
+    pr_number = args.mark_done
+    cache_path = AGENT_DIR / "phase4_cache.jsonl"
+    input_path = choose_input_path(args.input)
+    items = load_jsonl(input_path)
+    pr_record = next((r for r in items if int(r.get("pr_number", 0)) == pr_number), None)
+    input_hash = hash_record(pr_record) if pr_record else "manual"
+    ext_pr = args.pr or ""
+    cache_obj = {
+        "pr_number": pr_number,
+        "input_hash": input_hash,
+        "title": (pr_record or {}).get("title", ""),
+        "group": extract_group(pr_record or {}),
+        "status": "fixed",
+        "proved_by_failure": True,
+        "repro_status": "reproduced",
+        "notes": [f"Manually marked done. External PR: {ext_pr}" if ext_pr else "Manually marked done."],
+        "pr_url": ext_pr,
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    append_cache(cache_path, cache_obj)
+    print(f"Marked PR {pr_number} as done in cache (ext PR: {ext_pr or 'none'})")
+    return 0
 
 
 def main() -> int:
     args = parse_args()
+
+    if args.mark_done:
+        return _handle_mark_done(args)
+
     input_path = choose_input_path(args.input)
     group_map = load_group_map()
 
@@ -1117,6 +1532,15 @@ def main() -> int:
 
     if args.test:
         items = items[: args.test]
+
+    if not args.allow_unconfirmed:
+        items, skipped = filter_confirmed_suspects(items)
+        if skipped:
+            print(f"Filtered out {skipped} PRs without confirmed suspects")
+
+    if not items:
+        print("No entries left after filtering")
+        return 1
 
     tmp_root = Path(args.tmp_root)
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -1138,6 +1562,7 @@ def main() -> int:
                 tmp_root,
                 use_codex,
                 args.keep_worktrees,
+                args.cherry_pick,
                 cache,
                 cache_path,
                 args.rebuild,
@@ -1145,7 +1570,8 @@ def main() -> int:
             for pr in items
         ]
         for future in futures:
-            results.append(future.result())
+            result = future.result()
+            results.append(result)
 
     results.sort(key=lambda r: r.pr_number)
 

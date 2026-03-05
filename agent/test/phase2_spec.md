@@ -8,6 +8,9 @@ Each line is a JSON object with fields:
 - title: PR title string
 - groups: list of group ids (e.g. ["R1", "K1"]) — all groups where diff files match
 - evidence: bug description (1-4 sentences, what the bug is, root cause, failure mode)
+- trigger_condition: concrete preconditions to trigger the bug
+- repro_plan: minimal steps to reproduce
+- expected_failure: expected failure signal
 - practicality: exists | unlikely | unclear
 - suspects: list of up to 3 items: {path (absolute), function, reason}
   - reason MUST be 2-3 sentences explaining WHY this location might have the same bug
@@ -21,7 +24,7 @@ Notes:
 - Each suspect must have a specific, detailed reason.
 Example:
 ```json
-{"pr_number": 3973, "title": "...", "groups": ["R1"], "evidence": "...", "practicality": "exists", "suspects": [{"path": "/abs/path/file.rs", "function": "foo", "reason": "This function does X similar to the known bug. The Y field is not reset after Z, so stale values could cause W."}], "test_strategy": "...", "confidence": 0.72}
+{"pr_number": 3973, "title": "...", "groups": ["R1"], "evidence": "...", "trigger_condition": "...", "repro_plan": "...", "expected_failure": "...", "practicality": "exists", "suspects": [{"path": "/abs/path/file.rs", "function": "foo", "reason": "This function does X similar to the known bug. The Y field is not reset after Z, so stale values could cause W."}], "test_strategy": "...", "confidence": 0.72}
 ```
 ## Report Format (phase2_report.md)
 Top-level stats:

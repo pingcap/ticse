@@ -18,6 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from report_utils import report_header
+from schema import validate_phase2
+
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 PROMPT_TEMPLATE = PROMPT_DIR / "phase2_analyze.md"
 
@@ -29,7 +32,8 @@ MAX_SUSPECTS = 3
 MAX_BUG_DESC_CHARS = 600
 REPORT_WIDTH = 100
 LOG_EVERY = 10
-FILTER_RULES_VERSION = "v1"
+DEFAULT_FILTER_RULES_VERSION = "v1"
+STRICTNESS_LEVELS = ["baseline", "strict", "stricter"]
 
 
 @dataclass
@@ -264,6 +268,13 @@ def json_from_text(text: str) -> Optional[dict]:
     return None
 
 
+def safe_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value if value is not None else default)
+    except (ValueError, TypeError):
+        return default
+
+
 def normalize_confidence(value) -> float:
     try:
         conf = float(value)
@@ -297,6 +308,49 @@ def normalize_bug_description(value) -> str:
     if len(text) > MAX_BUG_DESC_CHARS:
         text = text[:MAX_BUG_DESC_CHARS] + "..."
     return text
+
+
+def normalize_text_field(value, limit: int = 400) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return text
+
+
+def apply_strictness(result: dict, level: str) -> dict:
+    if level == "baseline":
+        return result
+    practicality = result.get("practicality") or "unclear"
+    suspects = list(result.get("suspects") or [])
+    trigger_condition = result.get("trigger_condition") or ""
+    repro_plan = result.get("repro_plan") or ""
+
+    if level in {"strict", "stricter"}:
+        if practicality != "exists":
+            result["suspects"] = []
+            return result
+        if not trigger_condition or not repro_plan:
+            result["suspects"] = []
+            return result
+
+    if level == "stricter":
+        if safe_float(result.get("confidence")) < 0.6:
+            result["suspects"] = []
+            return result
+        filtered: list[dict] = []
+        for s in suspects:
+            reason = str(s.get("reason") or "")
+            path = str(s.get("path") or "")
+            func = str(s.get("function") or "")
+            if len(reason) < 40:
+                continue
+            if not path or not func:
+                continue
+            filtered.append(s)
+        result["suspects"] = filtered
+    return result
 
 
 def normalize_suspects(value, repo_root: Path, exclude_files: list[str]) -> list[dict]:
@@ -394,6 +448,9 @@ def build_result_from_obj(
     practicality = normalize_practicality(obj.get("practicality"))
     suspects = normalize_suspects(obj.get("suspects"), repo_root, diff_files)
     test_strategy = str(obj.get("test_strategy") or "").strip()
+    trigger_condition = normalize_text_field(obj.get("trigger_condition"))
+    repro_plan = normalize_text_field(obj.get("repro_plan"))
+    expected_failure = normalize_text_field(obj.get("expected_failure"))
     confidence = normalize_confidence(obj.get("confidence"))
 
     return {
@@ -404,6 +461,9 @@ def build_result_from_obj(
         "practicality": practicality,
         "suspects": suspects,
         "test_strategy": test_strategy,
+        "trigger_condition": trigger_condition,
+        "repro_plan": repro_plan,
+        "expected_failure": expected_failure,
         "confidence": confidence,
     }
 
@@ -414,8 +474,7 @@ def build_report(results: list[dict]) -> str:
     no_suspects = total - with_suspects
 
     lines: list[str] = []
-    lines.append("# Phase 2 Report: Bug Analysis + Similar Bug Search")
-    lines.append(f"Generated: {time.strftime('%Y-%m-%d')}")
+    lines.extend(report_header("Phase 2 Report: Bug Analysis + Similar Bug Search", with_time=False))
     lines.append("## Stats")
     lines.append(f"- Total bugs analyzed: {total}")
     lines.append(f"- Bugs with similar suspects found: {with_suspects}")
@@ -441,6 +500,9 @@ def build_report(results: list[dict]) -> str:
         suspects = r.get("suspects") or []
         practicality = r.get("practicality") or ""
         test_strategy = r.get("test_strategy") or ""
+        trigger_condition = r.get("trigger_condition") or ""
+        repro_plan = r.get("repro_plan") or ""
+        expected_failure = r.get("expected_failure") or ""
         confidence = r.get("confidence", 0)
         groups_str = ", ".join(r.get("groups") or ["unknown"])
 
@@ -457,6 +519,15 @@ def build_report(results: list[dict]) -> str:
         lines.append(f"**Confidence:** {confidence:.2f}")
         if practicality:
             lines.append(f"**Practicality:** {practicality}")
+        if trigger_condition:
+            lines.append("**Trigger condition:**")
+            lines.append(textwrap.fill(trigger_condition, width=REPORT_WIDTH))
+        if repro_plan:
+            lines.append("**Repro plan:**")
+            lines.append(textwrap.fill(repro_plan, width=REPORT_WIDTH))
+        if expected_failure:
+            lines.append("**Expected failure:**")
+            lines.append(textwrap.fill(expected_failure, width=REPORT_WIDTH))
 
         for i, s in enumerate(suspects, 1):
             path = s.get("path") or ""
@@ -483,6 +554,12 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="use cache only, no codex calls")
     parser.add_argument("--rebuild", action="store_true", help="ignore cache and rebuild outputs")
     parser.add_argument("--reverse", action="store_true", help="process input records in reverse order")
+    parser.add_argument(
+        "--strictness",
+        choices=STRICTNESS_LEVELS,
+        default="baseline",
+        help="filtering strictness (baseline/strict/stricter)",
+    )
     args = parser.parse_args()
 
     repo_root = find_repo_root()
@@ -523,11 +600,13 @@ def main() -> None:
         cache = load_cache(cache_path)
 
     cache_lock = threading.Lock()
+    filter_version = f"{DEFAULT_FILTER_RULES_VERSION}:{args.strictness}"
 
     log(
         f"repo={repo_root} prs={len(records)} workers={args.workers} "
         f"test_limit={args.test or 'all'} dry_run={args.dry_run} rebuild={args.rebuild} "
-        f"order={'reverse' if args.reverse else 'forward'}"
+        f"order={'reverse' if args.reverse else 'forward'} strictness={args.strictness} "
+        f"filter_version={filter_version}"
     )
 
     def process_one(record: dict) -> dict:
@@ -546,17 +625,18 @@ def main() -> None:
 
         cached = cache.get(cache_key)
         if cached and cached.get("prompt_hash") == prompt_hash and not args.rebuild:
-            if cached.get("filter_version") == FILTER_RULES_VERSION:
+            if cached.get("filter_version") == filter_version:
                 return cached.get("result", {})
             # Re-apply filter rules on cached raw output
             raw_cached = cached.get("raw") or ""
             if raw_cached:
                 obj = json_from_text(raw_cached) or {}
                 result = build_result_from_obj(obj, pr_num, title, group_ids, diff_files, repo_root)
+                result = apply_strictness(result, args.strictness)
                 cache_obj = {
                     "key": cache_key,
                     "prompt_hash": prompt_hash,
-                    "filter_version": FILTER_RULES_VERSION,
+                    "filter_version": filter_version,
                     "raw": raw_cached,
                     "result": result,
                     "created": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -575,17 +655,21 @@ def main() -> None:
                 "practicality": "unclear",
                 "suspects": [],
                 "test_strategy": "",
+                "trigger_condition": "",
+                "repro_plan": "",
+                "expected_failure": "",
                 "confidence": 0.0,
             }
 
         raw = run_codex(repo_root, prompt)
         obj = json_from_text(raw) or {}
         result = build_result_from_obj(obj, pr_num, title, group_ids, diff_files, repo_root)
+        result = apply_strictness(result, args.strictness)
 
         cache_obj = {
             "key": cache_key,
             "prompt_hash": prompt_hash,
-            "filter_version": FILTER_RULES_VERSION,
+            "filter_version": filter_version,
             "raw": raw,
             "result": result,
             "created": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -614,6 +698,9 @@ def main() -> None:
                     "practicality": "unclear",
                     "suspects": [],
                     "test_strategy": "",
+                    "trigger_condition": "",
+                    "repro_plan": "",
+                    "expected_failure": "",
                     "confidence": 0.0,
                 }
             done += 1
@@ -627,6 +714,9 @@ def main() -> None:
             ordered.append(results[pr_num])
 
     if not args.dry_run:
+        missing = sum(1 for r in ordered if validate_phase2(r))
+        if missing:
+            log(f"warning: {missing} records missing required fields")
         write_jsonl(out_jsonl, ordered)
         out_report.write_text(build_report(ordered))
         log(f"wrote {out_jsonl} and {out_report}")
