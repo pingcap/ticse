@@ -25,36 +25,14 @@ use tikv_util::{
     config::ReadableDuration,
 };
 
+use crate::cases::FailpointGuard;
+
 const KEYSPACE_ID: u32 = 1;
 const TABLE_ID: i64 = 42;
 
 const TIDB_SCHEMA_VERSION_KEY: &[u8] = b"SchemaVersionKey";
 const TIDB_META_KEY_PREFIX: u8 = b'm';
 const STRING_DATA_TYPE: u8 = b's';
-
-struct FailpointGuard {
-    names: Vec<&'static str>,
-}
-
-impl FailpointGuard {
-    fn new() -> Self {
-        Self { names: Vec::new() }
-    }
-
-    fn cfg(mut self, name: &'static str, actions: &str) -> Self {
-        fail::cfg(name, actions).unwrap();
-        self.names.push(name);
-        self
-    }
-}
-
-impl Drop for FailpointGuard {
-    fn drop(&mut self) {
-        for name in self.names.drain(..) {
-            fail::remove(name);
-        }
-    }
-}
 
 fn schema_version_key(keyspace_id: u32) -> Vec<u8> {
     let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);

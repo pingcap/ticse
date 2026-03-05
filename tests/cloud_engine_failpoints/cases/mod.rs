@@ -62,3 +62,28 @@ fn new_security_config() -> SecurityConfig {
     conf.master_key.key_id = "random".to_string();
     conf
 }
+
+struct FailpointGuard {
+    names: Vec<&'static str>,
+}
+
+impl FailpointGuard {
+    fn new() -> Self {
+        Self { names: Vec::new() }
+    }
+
+    #[must_use]
+    fn cfg(mut self, name: &'static str, actions: &str) -> Self {
+        fail::cfg(name, actions).unwrap();
+        self.names.push(name);
+        self
+    }
+}
+
+impl Drop for FailpointGuard {
+    fn drop(&mut self) {
+        for name in self.names.drain(..) {
+            fail::remove(name);
+        }
+    }
+}
