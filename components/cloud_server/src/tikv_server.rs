@@ -1319,6 +1319,12 @@ impl TikvServer {
         self.raw_engines.kv.clone()
     }
 
+    pub fn get_raft_kv(&self) -> RaftKv {
+        self.raft_kv
+            .clone()
+            .expect("raft kv should be initialized before access")
+    }
+
     pub fn get_raft_engine(&self) -> rfengine::RfEngine {
         self.raw_engines.raft.clone()
     }
