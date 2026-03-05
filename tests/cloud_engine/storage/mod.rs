@@ -1,6 +1,6 @@
 use kvproto::kvrpcpb::Context;
 use pd_client::PdClient;
-use test_cloud_server::{alloc_node_id_vec, ServerCluster};
+use test_cloud_server::{ServerCluster, alloc_node_id_vec};
 use test_pd_client::PdClientExt;
 use tikv_kv::Engine;
 

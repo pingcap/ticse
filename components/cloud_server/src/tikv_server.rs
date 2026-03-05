@@ -684,11 +684,14 @@ impl TikvServer {
 
     fn init_raftkv(&mut self, store_meta: &Arc<Mutex<StoreMeta>>) {
         info!("init raftkv");
-        let raft_kv = RaftKv::new(LocalReader::new(
-            self.raw_engines.kv.clone(),
-            store_meta.lock().unwrap().readers.clone(),
-            self.router.clone(),
-        ));
+        let raft_kv = RaftKv::new(
+            LocalReader::new(
+                self.raw_engines.kv.clone(),
+                store_meta.lock().unwrap().readers.clone(),
+                self.router.clone(),
+            ),
+            Some(self.region_info_accessor.clone()),
+        );
         self.raft_kv = Some(raft_kv);
     }
 

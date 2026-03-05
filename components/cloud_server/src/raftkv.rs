@@ -34,8 +34,12 @@ use raft::{
     StateRole,
     eraftpb::{self, MessageType},
 };
-use raftstore::coprocessor::{
-    Coprocessor, CoprocessorHost, ReadIndexObserver, dispatcher::BoxReadIndexObserver,
+use raftstore::{
+    RegionInfoAccessor,
+    coprocessor::{
+        Coprocessor, CoprocessorHost, ReadIndexObserver, RegionInfoProvider,
+        dispatcher::BoxReadIndexObserver,
+    },
 };
 use rfstore::{
     Error as RaftServerError, RaftStoreRouter, store,
@@ -253,6 +257,7 @@ impl WriteResFeed {
 #[derive(Clone)]
 pub struct RaftKv {
     reader: Arc<LocalReader>,
+    region_info_accessor: Option<RegionInfoAccessor>,
     txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
 }
 
@@ -301,9 +306,10 @@ fn on_read_result(mut read_resp: ReadResponse) -> Result<CmdRes> {
 
 impl RaftKv {
     /// Create a RaftKv using specified configuration.
-    pub fn new(reader: LocalReader) -> RaftKv {
+    pub fn new(reader: LocalReader, region_info_accessor: Option<RegionInfoAccessor>) -> RaftKv {
         RaftKv {
             reader: Arc::new(reader),
+            region_info_accessor,
             txn_extra_scheduler: None,
         }
     }
@@ -383,13 +389,13 @@ impl Engine for RaftKv {
     fn precheck_write_with_ctx(&self, ctx: &Context) -> tikv_kv::Result<()> {
         let region_id = ctx.get_region_id();
         if let Some(region_info_accessor) = self.region_info_accessor.as_ref() {
-            match region_info_accessor
-                .region_leaders()
-                .read()
-                .unwrap()
-                .get(&region_id)
-            {
-                Some(_) => Ok(()),
+            match region_info_accessor.find_region_by_id(region_id) {
+                Some(region_info) if region_info.is_leader() => Ok(()),
+                Some(region_info) => Err(RaftServerError::NotLeader(
+                    region_id,
+                    region_info.leader_peer().cloned(),
+                )
+                .into()),
                 None => Err(RaftServerError::NotLeader(region_id, None).into()),
             }
         } else {
