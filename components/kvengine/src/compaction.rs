@@ -4152,7 +4152,7 @@ async fn compact_destroy_range(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -4181,7 +4181,7 @@ async fn compact_destroy_range(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         let dfs_clone = dfs.clone();
@@ -4315,7 +4315,7 @@ async fn compact_destroy_range_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             compact_reader.set_unbounded_handle_range().await?;
@@ -4425,7 +4425,7 @@ async fn compact_truncate_ts(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -4454,7 +4454,7 @@ async fn compact_truncate_ts(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
 
@@ -4566,7 +4566,7 @@ async fn compact_truncate_ts_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             let mut truncate_ts_reader =
                 ColumnarTruncateTsReader::new(Box::new(reader), schema, truncate_ts);
             truncate_ts_reader.set_unbounded_handle_range().await?;
@@ -4680,7 +4680,7 @@ async fn compact_trim_over_bound(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -4707,7 +4707,7 @@ async fn compact_trim_over_bound(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         let dfs_clone = dfs.clone();
@@ -4841,7 +4841,7 @@ async fn compact_trim_over_bound_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             if schema.is_common_handle() {
@@ -4930,7 +4930,22 @@ fn persist_sst(
     opts: dfs::Options,
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
-    let res = builder.finish(0, &mut buf);
+    let res = match builder.finish(0, &mut buf) {
+        Ok(res) => res,
+        Err(err) => {
+            let err_msg = format!(
+                "persist_sst build failed: id={}, cf={}, level={}: {}",
+                id, cf, target_lvl, err
+            );
+            fs.get_runtime().spawn(async move {
+                let _ = tx
+                    .send(Err(dfs::Error::Other(err_msg)))
+                    .await
+                    .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
+            });
+            return;
+        }
+    };
     let tbl_create = new_table_create_pb(
         id,
         target_lvl,
@@ -5202,8 +5217,11 @@ async fn compact_for_cf(
                         } else {
                             Some(blob_ref.original_len)
                         };
-                        let new_blob_ref =
-                            bt_builder.add_blob(key, blob_or_compressed_blob, already_compressed);
+                        let new_blob_ref = bt_builder.add_blob(
+                            key,
+                            blob_or_compressed_blob,
+                            already_compressed,
+                        )?;
                         sst_builder.add(key, &val, Some(new_blob_ref))?;
                     } else {
                         val.fill_in_blob(blob_or_compressed_blob);
@@ -5211,7 +5229,7 @@ async fn compact_for_cf(
                     }
                 }
             } else if val.value_len() >= bt_config.min_blob_size as usize {
-                let blob_ref = bt_builder.add(key, &val);
+                let blob_ref = bt_builder.add(key, &val)?;
                 val.set_blob_ref();
                 sst_builder.add(key, &val, Some(blob_ref))?;
             } else {
@@ -5616,7 +5634,7 @@ async fn transform_for_columnar(
                 blob_tbls.clone(),
                 true,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             columnar_readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
@@ -5801,7 +5819,7 @@ async fn columnar_major_compact_for_clear_tables(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level as u32, schema, ctx.req.safe_ts);
             compact_reader.set_unbounded_handle_range().await?;
@@ -6010,7 +6028,7 @@ async fn convert_row_file_to_columnar_file(
                     None,
                     true,
                     ctx.encryption_key.clone(),
-                );
+                )?;
                 columnar_readers.push(Box::new(reader));
             }
         }
@@ -6150,7 +6168,7 @@ async fn compact_columnar_l0_files(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             readers.push(Box::new(reader));
         }
         if readers.is_empty() {
@@ -6309,7 +6327,7 @@ async fn compact_columnar_l1_files(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
-            );
+            )?;
             readers.push(Box::new(reader));
         }
         let concat_reader =
@@ -6431,7 +6449,7 @@ async fn compact_all_columnar_files(
                             schema.clone(),
                             None,
                             ctx.encryption_key.clone(),
-                        );
+                        )?;
                         readers.push(Box::new(reader));
                     }
                 }
@@ -6552,7 +6570,7 @@ async fn update_vector_index(
             vector_col_schema.clone(),
             None,
             ctx.encryption_key.clone(),
-        );
+        )?;
         readers.push(Box::new(reader));
     }
     if readers.is_empty() {

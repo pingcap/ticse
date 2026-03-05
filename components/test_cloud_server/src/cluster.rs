@@ -19,6 +19,7 @@ use dashmap::DashMap;
 use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
+use health_controller::space_usage::reset_update_storage_stats_interval;
 use hyper::{Body, Request, http};
 use kvengine::{
     LOCK_CF, ShardStats, WRITE_CF, dfs,
@@ -228,6 +229,7 @@ impl ServerCluster {
             )
         };
         update_conf(node_id, &mut config);
+        info!("run node using config"; "id" => node_id, "cfg" => ?&config);
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
         config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         self.confs.insert(node_id, config.clone());
@@ -1517,6 +1519,9 @@ pub fn new_test_config(
         .flow_control
         .validate()
         .expect("storage.flow-control is invalid"); // To fill optional arguments.
+    // Reset the interval of updating space usages to compatible to store heartbeat
+    // interval.
+    reset_update_storage_stats_interval(config.raft_store.pd_store_heartbeat_tick_interval.0);
     config
 }
 

@@ -1477,7 +1477,7 @@ pub const UNIFIED_READPOOL_MIN_CONCURRENCY: usize = 4;
 impl Default for UnifiedReadPoolConfig {
     fn default() -> UnifiedReadPoolConfig {
         let cpu_num = SysQuota::cpu_cores_quota();
-        let mut concurrency = (cpu_num * 0.8) as usize;
+        let mut concurrency = cpu_num as usize;
         concurrency = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, concurrency);
         Self {
             min_thread_count: 1,
@@ -2382,7 +2382,7 @@ impl Default for LogConfig {
     fn default() -> Self {
         Self {
             level: LogLevel(slog::Level::Info),
-            txn_info_logging: false,
+            txn_info_logging: true,
             format: LogFormat::Text,
             enable_timestamp: true,
             file: File::default(),

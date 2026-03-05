@@ -745,7 +745,11 @@ Rationale:
 ### Rlog cache staleness
 
 - Rlog cache entries are overwritten unconditionally to avoid stale data.
-- If last_index mismatches are detected, the cache entry is ignored.
+- The cache key is `(peer_id, first_index, last_index)`.
+- rfengine can legitimately have multiple rlog files for the same peer that
+  share `first_index` but have different `last_index` (e.g.
+  overlapped/overwritten rlog files across epochs). Including `last_index` in
+  the cache key avoids collisions.
 
 ## Configuration and tuning guidance
 
