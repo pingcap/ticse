@@ -100,11 +100,9 @@ impl EncryptionConfChangeManager {
                 && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID
                 && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID
         }) {
-            return Err(format!(
-                "invalid legacy key in PD keyspace config: {}",
-                invalid_key
-            )
-            .into());
+            return Err(
+                format!("invalid legacy key in PD keyspace config: {}", invalid_key).into(),
+            );
         }
 
         let current_file_id =
@@ -166,7 +164,9 @@ impl EncryptionConfChangeManager {
         let security_mgr = self.pd_client.get_security_mgr();
         let http_client = security_mgr
             .http_client(hyper::Client::builder())
-            .map_err(|e| EncryptionConfChangeError::new(format!("failed to build http client: {}", e)))?;
+            .map_err(|e| {
+                EncryptionConfChangeError::new(format!("failed to build http client: {}", e))
+            })?;
         Ok((security_mgr, http_client))
     }
 
@@ -178,8 +178,11 @@ impl EncryptionConfChangeManager {
         let ks_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let encoded_start_key = Key::from_raw(&ks_start_key).into_encoded();
         let first_region_info = pd_client
-            .get_region_info(&encoded_start_key)
-            .map_err(|e| EncryptionConfChangeError::new(format!("Failed to get first region: {}", e)))?;
+            .get_region_info_async(&encoded_start_key)
+            .await
+            .map_err(|e| {
+                EncryptionConfChangeError::new(format!("Failed to get first region: {}", e))
+            })?;
 
         let region_id = first_region_info.region.get_id();
         let leader = first_region_info
@@ -189,15 +192,13 @@ impl EncryptionConfChangeManager {
         let leader_store = pd_client
             .get_store_async(leader.get_store_id())
             .await
-            .map_err(|e| EncryptionConfChangeError::new(format!("Failed to get leader store: {}", e)))?;
+            .map_err(|e| {
+                EncryptionConfChangeError::new(format!("Failed to get leader store: {}", e))
+            })?;
 
         let store_status_addr = leader_store.get_status_address().to_owned();
         if store_status_addr.is_empty() {
-            return Err(format!(
-                "store {} has empty status address",
-                leader.get_store_id()
-            )
-            .into());
+            return Err(format!("store {} has empty status address", leader.get_store_id()).into());
         }
 
         Ok(GenMetaTarget {
@@ -353,7 +354,9 @@ impl EncryptionConfChangeManager {
         self.pd_client
             .patch_keyspace_config(keyspace_id, config)
             .await
-            .map_err(|e| EncryptionConfChangeError::new(format!("patch_keyspace_config failed: {}", e)))?;
+            .map_err(|e| {
+                EncryptionConfChangeError::new(format!("patch_keyspace_config failed: {}", e))
+            })?;
 
         let updated = self
             .load_keyspace_encryption_status_from_pd(keyspace_id)?
@@ -401,7 +404,7 @@ fn validate_ids(
 ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
     if state.next_file_id != 0 && state.next_file_id <= state.current_file_id {
         return Err(format!(
-            "invalid encryption meta file ID state: current_file_id={}, next_file_id={}",
+            "invalid encryption meta file ID state: next_file_id must be 0 or > current_file_id; got current_file_id={}, next_file_id={}",
             state.current_file_id, state.next_file_id
         )
         .into());
@@ -508,8 +511,8 @@ pub async fn generate_encryption_meta(
         region_id,
         mode: mode.clone(),
     };
-    let body_bytes =
-        serde_json::to_vec(&req_body).map_err(|e| EncryptionConfChangeError::new(format!("Serialize failed: {}", e)))?;
+    let body_bytes = serde_json::to_vec(&req_body)
+        .map_err(|e| EncryptionConfChangeError::new(format!("Serialize failed: {}", e)))?;
 
     let req = Request::post(uri)
         .body(Body::from(body_bytes))
@@ -568,8 +571,8 @@ pub async fn sync_region_encryption_meta(
         current_file_id,
         next_file_id,
     };
-    let body_bytes =
-        serde_json::to_vec(&req_body).map_err(|e| EncryptionConfChangeError::new(format!("Serialize failed: {}", e)))?;
+    let body_bytes = serde_json::to_vec(&req_body)
+        .map_err(|e| EncryptionConfChangeError::new(format!("Serialize failed: {}", e)))?;
 
     const MAX_ATTEMPTS: usize = 3;
     let mut store_id = leader_store_id;
@@ -588,7 +591,9 @@ pub async fn sync_region_encryption_meta(
 
         let req = Request::post(uri)
             .body(Body::from(body_bytes.clone()))
-            .map_err(|e| EncryptionConfChangeError::new(format!("Failed to build request: {}", e)))?;
+            .map_err(|e| {
+                EncryptionConfChangeError::new(format!("Failed to build request: {}", e))
+            })?;
 
         let resp = http_client
             .request(req)
@@ -596,13 +601,14 @@ pub async fn sync_region_encryption_meta(
             .map_err(|e| EncryptionConfChangeError::new(format!("Request failed: {}", e)))?;
 
         let status = resp.status();
-        let body = hyper::body::to_bytes(resp.into_body())
-            .await
-            .map_err(|e| EncryptionConfChangeError::new(format!("Failed to read response: {}", e)))?;
+        let body = hyper::body::to_bytes(resp.into_body()).await.map_err(|e| {
+            EncryptionConfChangeError::new(format!("Failed to read response: {}", e))
+        })?;
 
         if status.is_success() {
-            return serde_json::from_slice(&body)
-                .map_err(|e| EncryptionConfChangeError::new(format!("Failed to parse response: {}", e)));
+            return serde_json::from_slice(&body).map_err(|e| {
+                EncryptionConfChangeError::new(format!("Failed to parse response: {}", e))
+            });
         }
 
         // Retry on conflicts / not found, which are commonly caused by leader changes.
@@ -612,7 +618,9 @@ pub async fn sync_region_encryption_meta(
             let leader = pd_client
                 .get_region_leader_by_id(region_id)
                 .await
-                .map_err(|e| EncryptionConfChangeError::new(format!("Failed to get region leader: {}", e)))?;
+                .map_err(|e| {
+                    EncryptionConfChangeError::new(format!("Failed to get region leader: {}", e))
+                })?;
             let (_, leader_peer) =
                 leader.ok_or_else(|| format!("Region {} not found in PD", region_id))?;
             store_id = leader_peer.get_store_id();
@@ -655,7 +663,7 @@ impl KeyspaceRegionScanner {
         }
     }
 
-    pub fn next_region(
+    pub async fn next_region_async(
         &mut self,
         pd_client: &dyn PdClient,
     ) -> Result<Option<RegionInfo>, EncryptionConfChangeError> {
@@ -667,9 +675,14 @@ impl KeyspaceRegionScanner {
             return Ok(None);
         }
 
+        let current_key = self.current_key.clone();
         let region_info = pd_client
-            .get_region_info(&self.current_key)
-            .map_err(|e| EncryptionConfChangeError::new(format!("Failed to get region info: {}", e)))?;
+            .get_region_info_async(&current_key)
+            .await
+            .map_err(|e| {
+                EncryptionConfChangeError::new(format!("Failed to get region info: {}", e))
+            })?;
+
         let region_id = region_info.region.get_id();
         let region_end = region_info.region.get_end_key().to_vec();
         let at_keyspace_end =

@@ -1530,39 +1530,36 @@ impl PdClient for RpcClient {
         config: HashMap<String, String>,
     ) -> PdFuture<()> {
         let meta = match self.get_all_keyspaces(Some(keyspace_id), Some(1)) {
-            Ok(mut metas) => metas.pop(),
-            Err(e) => return Box::pin(async move { Err(e) }),
+            Ok(mut metas) => match metas.pop() {
+                Some(m) if m.get_id() == keyspace_id => Ok(m),
+                Some(m) => Err(Error::Other(box_err!(
+                    "keyspace not found: requested {}, got {}",
+                    keyspace_id,
+                    m.get_id()
+                ))),
+                None => Err(Error::Other(box_err!(
+                    "keyspace not found: {}",
+                    keyspace_id
+                ))),
+            },
+            Err(e) => Err(e),
         };
         let meta = match meta {
-            Some(m) if m.get_id() == keyspace_id => m,
-            Some(m) => {
-                return Box::pin(async move {
-                    Err(Error::Other(box_err!(
-                        "keyspace not found: requested {}, got {}",
-                        keyspace_id,
-                        m.get_id()
-                    )))
-                });
+            Ok(m) => {
+                if m.get_name().is_empty() {
+                    return Box::pin(async move {
+                        Err(Error::Other(box_err!(
+                            "keyspace name is empty for id {}",
+                            keyspace_id
+                        )))
+                    });
+                }
+                m
             }
-            None => {
-                return Box::pin(async move {
-                    Err(Error::Other(box_err!(
-                        "keyspace not found: {}",
-                        keyspace_id
-                    )))
-                });
-            }
+            Err(e) => return Box::pin(async move { Err(e) }),
         };
 
         let name = meta.get_name().to_owned();
-        if name.is_empty() {
-            return Box::pin(async move {
-                Err(Error::Other(box_err!(
-                    "keyspace name is empty for id {}",
-                    keyspace_id
-                )))
-            });
-        }
 
         let endpoints: Vec<String> = self.get_leader().get_client_urls().to_vec();
         let security_mgr = self.get_security_mgr();

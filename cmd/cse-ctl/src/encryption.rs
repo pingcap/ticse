@@ -783,7 +783,7 @@ fn execute_sync_meta(args: SyncMetaArgs) {
         let mut scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
 
         loop {
-            let region_info = match scanner.next_region(ctx.pd_client.as_ref()) {
+            let region_info = match scanner.next_region_async(ctx.pd_client.as_ref()).await {
                 Ok(region_info) => region_info,
                 Err(e) => {
                     eprintln!("{}", e);
