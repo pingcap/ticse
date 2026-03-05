@@ -8,7 +8,6 @@
 use std::{sync::mpsc::sync_channel, thread, time::Duration};
 
 use kvproto::kvrpcpb::{self, Op};
-#[cfg(feature = "testexport")]
 use raftstore::store::LocksStatus;
 use test_cloud_server::{
     client::TxnMutations, util::scan_locks_from_storage, ServerCluster, TryWaiter,
@@ -873,7 +872,6 @@ fn test_split_with_in_memory_pessimistic_locks() {
 ///
 /// This test verifies that we can access the in-memory lock status through
 /// the test infrastructure.
-#[cfg(feature = "testexport")]
 #[test]
 fn test_in_memory_lock_status() {
     test_util::init_log_for_test();
@@ -1008,8 +1006,28 @@ fn test_new_lock_after_transfer() {
     // Wait for pipelined lock
     thread::sleep(Duration::from_millis(100));
 
-    // Note: In in-memory mode, the lock is NOT written to storage, so we can't
-    // verify it via MVCC. We verify by successfully prewriting and committing.
+    let region = client.get_region_by_key(&key);
+    let txn_ext = cluster.get_txn_ext(region.id).unwrap();
+    {
+        let pessimistic_locks = txn_ext.pessimistic_locks.read();
+        assert!(
+            pessimistic_locks.is_writable(),
+            "in-memory lock table should be back to Normal after transfer"
+        );
+        assert_eq!(pessimistic_locks.status, LocksStatus::Normal);
+        let (locks, has_remain) = pessimistic_locks.scan_locks(None, None, |_, _| true, 10);
+        assert!(!has_remain);
+        assert_eq!(locks.len(), 1);
+        let (locked_key, lock) = &locks[0];
+        assert_eq!(locked_key, &Key::from_raw(&key));
+        assert_eq!(lock.ts, start_ts);
+        assert_eq!(lock.for_update_ts, for_update_ts);
+    }
+
+    // In in-memory mode, pessimistic lock should not be persisted in lock CF.
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(storage_locks.is_empty(), "{:?}", storage_locks);
 
     // Commit
     let mutations = vec![new_put_mutation(key.clone(), i_to_val(1))];
@@ -1410,7 +1428,6 @@ fn test_scan_lock_merge_with_limit() {
 /// Note: Full merge testing is complex due to CSE-specific requirements
 /// (initial flush, etc.). This test verifies the status transition and that
 /// locks can be committed after failed merge.
-#[cfg(feature = "testexport")]
 #[test]
 fn test_merge_status_with_in_memory_pessimistic_locks() {
     test_util::init_log_for_test();
@@ -2395,7 +2412,6 @@ fn test_pessimistic_lock_check_valid() {
 /// port of the classic raftstore test
 /// `test_propose_in_memory_pessimistic_locks` from `tests/integrations/
 /// raftstore/test_transfer_leader.rs`.
-#[cfg(feature = "testexport")]
 #[test]
 fn test_propose_in_memory_pessimistic_locks() {
     test_util::init_log_for_test();
@@ -2506,7 +2522,6 @@ fn test_propose_in_memory_pessimistic_locks() {
 /// it can apply the `TransferLeader` "fence" command and ACK back to the
 /// leader. This ensures the leader-side lock table does not stay stuck in
 /// `TransferringLeader`.
-#[cfg(feature = "testexport")]
 #[test]
 fn test_memory_pessimistic_locks_status_after_transfer_leader_failure() {
     test_util::init_log_for_test();
@@ -2525,7 +2540,8 @@ fn test_memory_pessimistic_locks_status_after_transfer_leader_failure() {
     client.split_keyspace(keyspace_id);
 
     let key = i_to_key(1);
-    let region_id = client.get_region_id(&key);
+    let region = client.get_region_by_key(&key);
+    let region_id = region.id;
 
     let leader = cluster
         .leader_of_region(region_id)
@@ -2545,13 +2561,29 @@ fn test_memory_pessimistic_locks_status_after_transfer_leader_failure() {
     txn_ext
         .pessimistic_locks
         .write()
-        .insert(vec![(Key::from_raw(&key), lock)])
+        .insert(vec![(Key::from_raw(&key), lock.clone())])
         .unwrap();
 
     assert_eq!(
         txn_ext.pessimistic_locks.read().status,
         LocksStatus::Normal,
         "initial status should be Normal"
+    );
+    {
+        let pessimistic_locks = txn_ext.pessimistic_locks.read();
+        let (locks, has_remain) = pessimistic_locks.scan_locks(None, None, |_, _| true, 10);
+        assert!(!has_remain);
+        assert_eq!(locks.len(), 1);
+        let (locked_key, lock_in_memory) = &locks[0];
+        assert_eq!(locked_key, &Key::from_raw(&key));
+        assert_eq!(lock_in_memory.ts, lock.start_ts);
+        assert_eq!(lock_in_memory.for_update_ts, lock.for_update_ts);
+    }
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(
+        storage_locks.is_empty(),
+        "lock should stay in memory and not be written to storage"
     );
 
     let other_peer = cluster
@@ -2641,6 +2673,60 @@ fn test_memory_pessimistic_locks_status_after_transfer_leader_failure() {
         leader.get_id(),
         "leader should remain unchanged on failed transfer"
     );
+    {
+        let pessimistic_locks = txn_ext.pessimistic_locks.read();
+        let (locks, has_remain) = pessimistic_locks.scan_locks(None, None, |_, _| true, 10);
+        assert!(!has_remain);
+        assert_eq!(locks.len(), 1);
+        let (locked_key, lock_in_memory) = &locks[0];
+        assert_eq!(locked_key, &Key::from_raw(&key));
+        assert_eq!(lock_in_memory.ts, lock.start_ts);
+        assert_eq!(lock_in_memory.for_update_ts, lock.for_update_ts);
+    }
+
+    // After recovering to Normal, new lock requests should be written to
+    // in-memory pessimistic locks again.
+    let new_key = i_to_key(2);
+    let new_start_ts = client.get_ts();
+    let new_for_update_ts = client.get_ts();
+    let (_, key_errors) = client
+        .kv_pessimistic_lock(
+            new_key.clone().into(),
+            vec![new_key.clone().into()],
+            new_start_ts,
+            5000,
+            new_for_update_ts,
+            None,
+        )
+        .expect("new pessimistic lock should succeed after recovering to Normal");
+    assert!(key_errors.is_empty());
+
+    {
+        let pessimistic_locks = txn_ext.pessimistic_locks.read();
+        assert!(
+            pessimistic_locks.is_writable(),
+            "in-memory lock table should stay writable after transfer failure recovery"
+        );
+        let (locks, has_remain) = pessimistic_locks.scan_locks(None, None, |_, _| true, 10);
+        assert!(!has_remain);
+        let (new_locked_key, new_lock) = locks
+            .iter()
+            .find(|(k, _)| k == &Key::from_raw(&new_key))
+            .expect("new key should exist in in-memory pessimistic lock table");
+        assert_eq!(new_locked_key, &Key::from_raw(&new_key));
+        assert_eq!(new_lock.ts, new_start_ts);
+        assert_eq!(new_lock.for_update_ts, new_for_update_ts);
+    }
+    let region = client.get_region_by_key(&new_key);
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(
+        storage_locks
+            .iter()
+            .all(|(locked_key, _)| locked_key != &Key::from_raw(&new_key)),
+        "{:?}",
+        storage_locks
+    );
 
     cluster.stop();
 }
@@ -2661,7 +2747,6 @@ fn test_memory_pessimistic_locks_status_after_transfer_leader_failure() {
 /// a failpoint to pause at the point where the lock table write guard has been
 /// downgraded to a read guard, then verify a concurrent prewrite can proceed
 /// and observes the in-memory lock.
-#[cfg(feature = "testexport")]
 #[test]
 fn test_concurrent_write_after_transfer_leader_invalidates_locks() {
     test_util::init_log_for_test();
