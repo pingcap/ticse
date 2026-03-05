@@ -381,6 +381,18 @@ impl FixupProcessor {
             .inc();
     }
 
+    #[inline]
+    fn lock_pending_cb_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        match self.pending_cb_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                self.pending_cb_lock.clear_poison();
+                guard
+            }
+        }
+    }
+
     /// `on_successful_split` sets a callback function that's invoked when a
     /// partition is split without error.
     pub fn on_successful_split(&self, f: impl Fn() + Send + Sync + 'static) {
@@ -469,11 +481,7 @@ impl FixupProcessor {
                 }
             }
             let pending_len = inner.pending_fixups.len();
-            let cb_guard = cb.as_ref().map(|_| {
-                self.pending_cb_lock
-                    .lock()
-                    .expect("poisoned pending_cb_lock")
-            });
+            let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
             (pending_len, cb_guard)
         };
         if let Some(cb) = cb {
@@ -539,11 +547,7 @@ impl FixupProcessor {
             }
 
             let pending_len = inner.pending_fixups.len();
-            let cb_guard = cb.as_ref().map(|_| {
-                self.pending_cb_lock
-                    .lock()
-                    .expect("poisoned pending_cb_lock")
-            });
+            let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
             (pending_len, cb_guard)
         };
 
@@ -651,11 +655,7 @@ impl FixupProcessor {
             }
 
             let pending_len = inner.pending_fixups.len();
-            let cb_guard = cb.as_ref().map(|_| {
-                self.pending_cb_lock
-                    .lock()
-                    .expect("poisoned pending_cb_lock")
-            });
+            let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
             (pending_len, cb_guard)
         };
 
@@ -694,11 +694,7 @@ impl FixupProcessor {
             }
 
             let pending_len = inner.pending_fixups.len();
-            let cb_guard = cb.as_ref().map(|_| {
-                self.pending_cb_lock
-                    .lock()
-                    .expect("poisoned pending_cb_lock")
-            });
+            let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
             (pending_len, cb_guard)
         };
 
@@ -723,7 +719,7 @@ impl FixupProcessor {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::{AtomicI32, Ordering},
+        sync::atomic::{AtomicBool, AtomicI32, Ordering},
         time::Duration,
     };
 
@@ -812,6 +808,42 @@ mod tests {
             .expect("next_fixup should return on shutdown")
             .unwrap();
         assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pending_callback_lock_poisoning_does_not_cascade() {
+        let shutdown = CancellationToken::new();
+        let index = new_test_index().await;
+        let fp = Arc::new(FixupProcessor::new(
+            shutdown,
+            Arc::downgrade(&index),
+            SEED,
+            index.options.is_deterministic,
+            index.options.max_fixups,
+        ));
+
+        let panicked = Arc::new(AtomicBool::new(false));
+        let panicked_clone = panicked.clone();
+        fp.on_pending_splits_merges(move |_| {
+            if !panicked_clone.swap(true, Ordering::Relaxed) {
+                panic!("poison on_pending_splits_merges callback");
+            }
+        });
+
+        let fp_clone = fp.clone();
+        let first = tokio::spawn(async move {
+            fp_clone.add_split(1, 2, false).await;
+        })
+        .await;
+        assert!(first.is_err());
+        assert!(first.unwrap_err().is_panic());
+
+        let fp_clone = fp.clone();
+        tokio::spawn(async move {
+            fp_clone.add_split(1, 3, false).await;
+        })
+        .await
+        .expect("second add_split should not panic");
     }
 
     #[tokio::test]

@@ -169,6 +169,15 @@ Queue behavior (`fixup/processor.rs`):
 - deduplicates by `(FixupType, partition_key)`,
 - bounded by `max_fixups`,
 - overflow is dropped intentionally and tracked by metrics.
+- unexpected fixup failures apply a per-key cooldown with exponential backoff (to avoid rapid re-enqueue loops under
+  persistent bugs/misconfiguration); suppressed enqueues are tracked as dropped reason `cooldown`.
+
+Retry behavior (`fixup/split.rs`):
+
+- Split fixups treat `FixupError::RetryableAborted` as retryable and retry the protocol in-place with backoff (plus jitter).
+  This is important for forward progress under concurrent foreground inserts/searches and avoids leaving partitions stuck
+  in intermediate states (e.g. `Updating`).
+- `FixupError::Aborted` is treated as a no-op success (the fixup is retired).
 
 ## 5. Write paths
 
@@ -239,8 +248,8 @@ Do not mix original-space and ROT-space vectors in the same partition payload.
 
 ### 8.1 Store opening modes
 
-- `KvStore::new`: may initialize allocator metadata.
-- `KvStore::open_existing`: read-only open path that avoids initialization side effects.
+- `KvStore::new`: may initialize allocator metadata; does not enable process cache by default.
+- `KvStore::open_existing`: read-only open path that avoids initialization side effects and does not enable process cache by default.
 
 ### 8.1.1 Transaction modes
 
@@ -265,11 +274,32 @@ Read-only fetches (`for_update=false`) of a missing root return `PartitionNotFou
 
 They are intentionally not enabled together.
 
-Process cache validity key includes:
+Direct `KvStore` constructors do not install a process-local cache by default.
+When SPFresh is hosted in `tikv-worker`, one shared `PartitionCache` is owned
+by the process-local `IndexManager` and reused across indexes.
+The cache entry key includes
+`(keyspace_id, table_id, index_id, partition_key, exclude_leaf_vectors)`
+and total capacity comes from worker config.
 
-- `partition_key`,
-- `exclude_leaf_vectors`,
+The current process cache implementation is intentionally read-optimized:
+
+- entries live in a concurrent `DashMap`,
+- `get` only performs map lookup, `Hints.data_version` validation, and flips a
+  per-entry reference bit,
+- insertion/eviction serializes on a small mutex-protected state block,
+- eviction uses per-level second-chance FIFO queues, scanned from low level to
+  high level, so partitions closer to the root are protected more strongly.
+
+Queue membership is approximate by design. Stale queue items (for removed keys,
+replaced keys, or entries whose level changed) are skipped lazily during
+eviction rather than being cleaned up eagerly on the read path.
+
+Cache-hit validation additionally checks:
+
 - `Hints.data_version`.
+
+Snapshot-cache lookups still batch-read `Hints` for version validation before a
+cache hit can be confirmed.
 
 `Hints.data_version` is set to the transaction start timestamp version when writing hints, and is bumped on:
 
@@ -305,7 +335,8 @@ Useful hooks:
 - `FixupProcessor::pending_count`
 - `FixupProcessor::queue_state`
 
-Metrics are in `src/metrics.rs` (fixup queue, overflow/dropped fixups, partition cache, index manager calls/latency).
+Metrics are in `src/metrics.rs` (fixup queue, enqueue overflow, dropped reasons including `cooldown`,
+fixup duration histogram `tikv_spfresh_fixup_duration_seconds`, partition cache, index manager calls/latency).
 
 For data-driven tests:
 

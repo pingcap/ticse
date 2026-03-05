@@ -140,6 +140,11 @@ async fn demo() -> Result<()> {
   - `min_partition_size`, `max_partition_size`, `base_beam_size`
   - `max_insert_attempts`, `max_delete_attempts`
   - plus runtime fallback for `max_workers`/`max_fixups`.
+- When SPFresh is hosted in `tikv-worker`, the partition cache is shared across
+  all indexes owned by the process-local `IndexManager`; total capacity comes
+  from worker config, not persisted index config.
+- Direct `KvStore::new` / `KvStore::open_existing` calls do not install a
+  process-local partition cache by default.
 - `KvStore::new` initializes index-scoped metadata (partition-id allocator). Root partition metadata is created lazily by write/locking paths.
 
 ## Tests

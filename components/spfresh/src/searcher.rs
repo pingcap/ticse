@@ -382,16 +382,15 @@ fn unrandomize_results(idx: &Index, search_set: &mut SearchSet) -> Result<()> {
     let mut scratch = Vec::<f32>::new();
     for candidate in search_set.candidates_mut() {
         if let ChildKey::VectorKey(_) = candidate.child_key {
-            let child_key = candidate.child_key.clone();
-            let vector = candidate.vector.as_mut().ok_or_else(|| {
-                Error::Other(Box::new(std::io::Error::new(
+            let Some(vector) = candidate.vector.as_mut() else {
+                return Err(Error::Other(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
                         "expected leaf result vector for {:?} when unrandomizing",
-                        child_key
+                        candidate.child_key
                     ),
-                )))
-            })?;
+                ))));
+            };
             scratch.resize(vector.len(), 0.0);
             idx.unrandomize_vector(vector.as_ref(), &mut scratch)?;
             scratch = vector.replace_data(std::mem::take(&mut scratch));
@@ -459,16 +458,14 @@ async fn search_child_partitions(
 }
 
 /// Builds synthetic parent results for the root split targets (if present).
-async fn build_root_targets(
-    root_state: &PartitionStateDetails,
-) -> Result<Option<[SearchResult; 2]>> {
+fn build_root_targets(root_state: &PartitionStateDetails) -> Option<[SearchResult; 2]> {
     let target1 = root_state.target1;
     let target2 = root_state.target2;
     if target1 == INVALID_KEY || target2 == INVALID_KEY {
-        return Ok(None);
+        return None;
     }
 
-    Ok(Some([
+    Some([
         SearchResult {
             query_distance: 0.0,
             error_bound: 0.0,
@@ -485,7 +482,7 @@ async fn build_root_targets(
             child_key: ChildKey::PartitionKey(target2),
             vector: None,
         },
-    ]))
+    ])
 }
 
 /// Handles the root partition when it is not in the `Ready` state during
@@ -498,7 +495,7 @@ async fn handle_non_ready_root(
     root_state: &PartitionStateDetails,
     root_level: Level,
 ) -> Result<()> {
-    let Some(targets) = build_root_targets(root_state).await? else {
+    let Some(targets) = build_root_targets(root_state) else {
         return Ok(());
     };
 
@@ -624,7 +621,7 @@ mod tests {
         partition_meta::{INVALID_KEY, LEAF_LEVEL, PartitionMetadata, SECOND_LEVEL},
         rot::{QueryVector, RandomOrthoTransformer, RotAlgorithm},
         store::Store,
-        test_util::new_mock_store_arc,
+        test_util::{drain_search_set, new_mock_store_arc, search_set_with_limit},
     };
 
     async fn create_leaf_partition(
@@ -686,18 +683,6 @@ mod tests {
         (pk, meta)
     }
 
-    fn drain_all(search_set: &mut SearchSet) -> SearchResults {
-        let mut all = Vec::new();
-        loop {
-            let batch = search_set.pop_results();
-            if batch.is_empty() {
-                break;
-            }
-            all.extend(batch);
-        }
-        all
-    }
-
     fn create_test_query_vector(vec: &[f32]) -> QueryVector {
         let query_vec = VectorRef::from_f32(vec);
         let rot = RandomOrthoTransformer::new(RotAlgorithm::None, query_vec.len(), 0);
@@ -752,16 +737,14 @@ mod tests {
                     ctx.options.base_beam_size = 1;
                     ctx.query = qv;
 
-                    let mut search_set = SearchSet::new();
-                    search_set.max_results = 16;
-                    search_set.max_extra_results = 0;
+                    let mut search_set = search_set_with_limit(16);
 
                     let mut searcher = Searcher::default();
                     searcher.init();
 
                     // Batch 1.
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
-                    let batch1 = drain_all(&mut search_set);
+                    let batch1 = drain_search_set(&mut search_set);
                     assert!(!batch1.is_empty());
                     assert!(
                         batch1
@@ -781,7 +764,7 @@ mod tests {
 
                     // Batch 2 should allow duplicates across batches.
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
-                    let batch2 = drain_all(&mut search_set);
+                    let batch2 = drain_search_set(&mut search_set);
                     assert!(!batch2.is_empty());
                     assert!(
                         batch2
@@ -862,16 +845,14 @@ mod tests {
                     ctx.options.base_beam_size = 1;
                     ctx.query = qv;
 
-                    let mut search_set = SearchSet::new();
-                    search_set.max_results = 16;
-                    search_set.max_extra_results = 0;
+                    let mut search_set = search_set_with_limit(16);
                     search_set.excluded_partitions = vec![p2];
 
                     let mut searcher = Searcher::default();
                     searcher.init();
 
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
-                    let batch1 = drain_all(&mut search_set);
+                    let batch1 = drain_search_set(&mut search_set);
                     assert_eq!(batch1.len(), 1);
                     assert_eq!(batch1[0].parent_partition_key, p1);
                     assert_eq!(batch1[0].vector.as_ref().unwrap().len(), 2);
@@ -924,9 +905,7 @@ mod tests {
                         ctx.options.base_beam_size = 1;
                         ctx.query = qv;
 
-                        let mut search_set = SearchSet::new();
-                        search_set.max_results = 1;
-                        search_set.max_extra_results = 0;
+                        let mut search_set = search_set_with_limit(1);
 
                         let mut searcher = Searcher::default();
                         searcher.init();
@@ -997,15 +976,13 @@ mod tests {
                     ctx.options.base_beam_size = 2;
                     ctx.query = qv;
 
-                    let mut search_set = SearchSet::new();
-                    search_set.max_results = 16;
-                    search_set.max_extra_results = 0;
+                    let mut search_set = search_set_with_limit(16);
 
                     let mut searcher = Searcher::default();
                     searcher.init();
 
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
-                    let batch = drain_all(&mut search_set);
+                    let batch = drain_search_set(&mut search_set);
                     let keys: Vec<Vec<u8>> = batch
                         .iter()
                         .filter_map(|r| r.child_key.key_bytes().map(|b| b.to_vec()))
@@ -1046,15 +1023,13 @@ mod tests {
                     ctx.for_insert = true;
                     ctx.query = qv;
 
-                    let mut search_set = SearchSet::new();
-                    search_set.max_results = 1;
-                    search_set.max_extra_results = 0;
+                    let mut search_set = search_set_with_limit(1);
 
                     let mut searcher = Searcher::default();
                     searcher.init();
 
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
-                    let batch = drain_all(&mut search_set);
+                    let batch = drain_search_set(&mut search_set);
                     assert_eq!(batch.len(), 1);
                     assert_eq!(batch[0].child_key, ChildKey::PartitionKey(ROOT_KEY));
                     assert_eq!(batch[0].vector, Some(Vector::copy_from_f32(&[0.0, 0.0])));
@@ -1111,8 +1086,7 @@ mod tests {
                     ctx.options.base_beam_size = 2;
                     ctx.query = qv;
 
-                    let mut search_set = SearchSet::new();
-                    search_set.max_results = 16;
+                    let mut search_set = search_set_with_limit(16);
 
                     let mut searcher = Searcher::default();
                     searcher.init();
@@ -1186,14 +1160,13 @@ mod tests {
                     ctx.options.base_beam_size = 2;
                     ctx.query = qv;
 
-                    let mut search_set = SearchSet::new();
-                    search_set.max_results = 16;
+                    let mut search_set = search_set_with_limit(16);
 
                     let mut searcher = Searcher::default();
                     searcher.init();
 
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
-                    let batch = drain_all(&mut search_set);
+                    let batch = drain_search_set(&mut search_set);
                     let keys: Vec<Vec<u8>> = batch
                         .iter()
                         .filter_map(|r| r.child_key.key_bytes().map(|b| b.to_vec()))
@@ -1264,14 +1237,13 @@ mod tests {
                     ctx.query = qv;
                     ctx.for_delete = true;
 
-                    let mut search_set = SearchSet::new();
-                    search_set.max_results = 16;
+                    let mut search_set = search_set_with_limit(16);
 
                     let mut searcher = Searcher::default();
                     searcher.init();
 
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
-                    let batch = drain_all(&mut search_set);
+                    let batch = drain_search_set(&mut search_set);
                     assert_eq!(batch.len(), 1);
                     assert_eq!(
                         batch[0].child_key,
@@ -1321,8 +1293,7 @@ mod tests {
                     ctx.options.base_beam_size = 1;
                     ctx.query = qv;
 
-                    let mut search_set = SearchSet::new();
-                    search_set.max_results = 16;
+                    let mut search_set = search_set_with_limit(16);
 
                     let mut searcher = Searcher::default();
                     searcher.init();

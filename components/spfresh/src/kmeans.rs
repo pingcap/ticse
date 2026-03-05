@@ -69,6 +69,7 @@ impl BalancedKmeans {
 
         // Assignment buffer: false = Left partition, true = Right partition
         let mut temp_assignments = vec![false; count];
+        let mut temp_distances: Vec<(f64, usize)> = Vec::with_capacity(count);
 
         // Working buffers for new centroid values
         let mut new_left_centroid = Vector::zeros(dims);
@@ -99,11 +100,13 @@ impl BalancedKmeans {
         // Iteratively refine centroids until convergence.
         for _ in 0..max_iterations {
             // Assign each vector to its nearest centroid
-            self.assign_partitions(
+            let _ = Self::assign_partitions_with_metric_inner(
+                self.distance_metric,
                 vectors,
                 left_centroid.as_ref(),
                 right_centroid.as_ref(),
                 &mut temp_assignments,
+                &mut temp_distances,
             );
 
             // Recalculate centroids based on new assignments
@@ -194,16 +197,39 @@ impl BalancedKmeans {
         right_centroid: VectorRef<'_>,
         assignments: &mut [bool],
     ) -> usize {
+        let mut temp_distances = Vec::with_capacity(vectors.len());
+        Self::assign_partitions_with_metric_inner(
+            distance_metric,
+            vectors,
+            left_centroid,
+            right_centroid,
+            assignments,
+            &mut temp_distances,
+        )
+    }
+
+    fn assign_partitions_with_metric_inner(
+        distance_metric: DistanceMetric,
+        vectors: &[Vector],
+        left_centroid: VectorRef<'_>,
+        right_centroid: VectorRef<'_>,
+        assignments: &mut [bool],
+        temp_distances: &mut Vec<(f64, usize)>,
+    ) -> usize {
         let count = vectors.len();
         assert_eq!(
             assignments.len(),
             count,
-            "Assignment slice must match vector count"
+            "assignment slice must match vector count"
         );
 
-        // Distance delta buffer: (left_dist - right_dist, original_index)
-        // Used for rebalancing if initial assignment is too imbalanced
-        let mut temp_distances = Vec::with_capacity(count);
+        // Distance delta buffer: (left_dist - right_dist, original_index).
+        //
+        // Used for rebalancing if initial assignment is too imbalanced. This
+        // buffer is passed in by the caller so K-means iterations can reuse it
+        // without re-allocating.
+        temp_distances.clear();
+        temp_distances.reserve(count);
 
         let is_spherical = matches!(
             distance_metric,
@@ -268,7 +294,7 @@ impl BalancedKmeans {
 
         // Fast path: partitions are already balanced
         if left_count >= min_count && (count - left_count) >= min_count {
-            for &(delta, idx) in &temp_distances {
+            for &(delta, idx) in temp_distances.iter() {
                 assignments[idx] = delta >= 0.0; // false=left, true=right
             }
             return left_count;

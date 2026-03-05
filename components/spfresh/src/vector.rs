@@ -118,6 +118,13 @@ impl Index<usize> for VectorRef<'_> {
 #[inline]
 /// Computes the dot product `a · b`.
 pub fn dot(a: VectorRef<'_>, b: VectorRef<'_>) -> f64 {
+    debug_assert_eq!(
+        a.len(),
+        b.len(),
+        "vector length mismatch: a={}, b={}",
+        a.len(),
+        b.len()
+    );
     SpatialSimilarity::dot(a.data(), b.data()).unwrap_or(0.0)
 }
 
@@ -130,6 +137,13 @@ pub fn norm(a: VectorRef<'_>) -> f64 {
 #[inline]
 /// Computes the squared Euclidean distance `||a - b||^2`.
 pub fn l2_squared(a: VectorRef<'_>, b: VectorRef<'_>) -> f64 {
+    debug_assert_eq!(
+        a.len(),
+        b.len(),
+        "vector length mismatch: a={}, b={}",
+        a.len(),
+        b.len()
+    );
     SpatialSimilarity::sqeuclidean(a.data(), b.data()).unwrap_or(0.0)
 }
 
@@ -139,7 +153,16 @@ pub fn measure_distance(metric: DistanceMetric, a: VectorRef<'_>, b: VectorRef<'
     match metric {
         DistanceMetric::L2Squared => l2_squared(a, b),
         DistanceMetric::InnerProduct => -dot(a, b),
-        DistanceMetric::Cosine => SpatialSimilarity::cosine(a.data(), b.data()).unwrap_or(1.0),
+        DistanceMetric::Cosine => {
+            debug_assert_eq!(
+                a.len(),
+                b.len(),
+                "vector length mismatch: a={}, b={}",
+                a.len(),
+                b.len()
+            );
+            SpatialSimilarity::cosine(a.data(), b.data()).unwrap_or(1.0)
+        }
     }
 }
 
@@ -151,5 +174,31 @@ pub fn normalize_in_place(v: &mut [f32]) {
         for x in v {
             *x *= inv;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "vector length mismatch")]
+    fn test_dot_debug_asserts_on_length_mismatch() {
+        dot(
+            VectorRef::from_f32(&[1.0, 2.0]),
+            VectorRef::from_f32(&[1.0]),
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "vector length mismatch")]
+    fn test_measure_distance_debug_asserts_on_length_mismatch() {
+        measure_distance(
+            DistanceMetric::Cosine,
+            VectorRef::from_f32(&[1.0, 2.0]),
+            VectorRef::from_f32(&[1.0]),
+        );
     }
 }

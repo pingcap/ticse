@@ -22,11 +22,12 @@ use crate::{
         encode_partition_hints_value, encode_partition_meta_item_key, encode_partition_state_value,
         encode_start_vector_key, encode_vector_key, encode_vector_value,
     },
+    index_manager::IndexKey,
     index_meta::IndexMetaItem,
     kv_txn_client::{KvClientTxnTrait, KvTxnClientTrait},
     kvtxn::KvTxn,
     partition::{MAX_PARTITION_SIZE, Partition, ROOT_KEY},
-    partition_cache::{PartitionCache, PartitionCacheConfig},
+    partition_cache::PartitionCache,
     partition_meta::{
         INVALID_LEVEL, LEAF_LEVEL, LEVEL_LEN, Level, PARTITION_KEY_LEN, PartitionKey,
         PartitionMetadata, PartitionStateDetails,
@@ -267,7 +268,8 @@ pub struct KvStore {
     client: Box<dyn KvTxnClientTrait>,
     prefix: Vec<u8>,
     empty_vec: Vector, // A zero-valued vector, used when root centroid does not exist.
-    partition_cache: Arc<PartitionCache>,
+    partition_cache: Option<Arc<PartitionCache>>,
+    partition_cache_index_key: IndexKey,
     /// A reserved key used to allocate globally unique partition IDs for this
     /// index.
     pub(crate) max_partition_id_key: tikv_client::Key,
@@ -276,7 +278,26 @@ pub struct KvStore {
 }
 
 impl KvStore {
+    #[inline]
+    fn lock_partition_id_allocator(&self) -> std::sync::MutexGuard<'_, PartitionIdAllocator> {
+        match self.partition_id_allocator.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                // Drop any cached ID range: the panic may have interrupted an allocation,
+                // and returning IDs from a partially-consumed range risks collisions.
+                guard.clear();
+                self.partition_id_allocator.clear_poison();
+                guard
+            }
+        }
+    }
+
     /// Creates (or opens) a store scoped to a keyspace/table/index prefix.
+    ///
+    /// Public callers do not get a process-local partition cache by default.
+    /// Shared snapshot caching is installed by
+    /// [`crate::index_manager::IndexManager`] in worker deployments.
     pub async fn new(
         client: Box<dyn KvTxnClientTrait>,
         keyspace_id: u32,
@@ -284,26 +305,37 @@ impl KvStore {
         index_id: i64,
         dims: usize,
     ) -> Result<Self> {
-        Self::new_with_partition_cache_config(
-            client,
-            keyspace_id,
-            table_id,
-            index_id,
-            dims,
-            PartitionCacheConfig::default(),
-        )
-        .await
+        Self::new_impl(client, keyspace_id, table_id, index_id, dims, None).await
     }
 
-    /// Creates (or opens) a store scoped to a keyspace/table/index prefix with
-    /// a custom process-local partition cache configuration.
-    pub async fn new_with_partition_cache_config(
+    /// Creates (or opens) a store using a caller-owned shared process-local
+    /// partition cache.
+    pub(crate) async fn new_with_shared_partition_cache(
         client: Box<dyn KvTxnClientTrait>,
         keyspace_id: u32,
         table_id: i64,
         index_id: i64,
         dims: usize,
-        partition_cache: PartitionCacheConfig,
+        partition_cache: Arc<PartitionCache>,
+    ) -> Result<Self> {
+        Self::new_impl(
+            client,
+            keyspace_id,
+            table_id,
+            index_id,
+            dims,
+            Some(partition_cache),
+        )
+        .await
+    }
+
+    async fn new_impl(
+        client: Box<dyn KvTxnClientTrait>,
+        keyspace_id: u32,
+        table_id: i64,
+        index_id: i64,
+        dims: usize,
+        partition_cache: Option<Arc<PartitionCache>>,
     ) -> Result<Self> {
         if dims == 0 {
             return Err(Error::Other(Box::new(std::io::Error::new(
@@ -313,6 +345,12 @@ impl KvStore {
         }
         let prefix = encode_index_key_prefix(keyspace_id, table_id, index_id);
         let max_partition_id_key = Self::max_partition_id_key(&prefix);
+        let partition_cache_index_key = IndexKey {
+            keyspace_id,
+            table_id,
+            index_id,
+        };
+        let partition_cache = partition_cache.filter(|cache| cache.is_enabled());
 
         let mut txn = client.begin_txn().await?;
         let mut val = Vec::with_capacity(8);
@@ -326,14 +364,19 @@ impl KvStore {
             }
             Err(e) => {
                 let _ = txn.rollback().await;
-                return Err(e);
+                return Err(Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("failed to initialize kv store: {}", e),
+                ))));
             }
-        };
+        }
+
         Ok(KvStore {
             client,
             prefix,
             empty_vec: Vector::zeros(dims),
-            partition_cache: Arc::new(PartitionCache::new(partition_cache)),
+            partition_cache,
+            partition_cache_index_key,
             max_partition_id_key,
             partition_id_allocator: Mutex::new(PartitionIdAllocator::default()),
             partition_id_refill_lock: TokioMutex::new(()),
@@ -345,6 +388,7 @@ impl KvStore {
     ///
     /// This is intended for read-only callers (e.g. `/vector_search`) that
     /// must not create metadata keys as a side effect of "opening" the store.
+    /// Public callers do not get a process-local partition cache by default.
     pub fn open_existing(
         client: Box<dyn KvTxnClientTrait>,
         keyspace_id: u32,
@@ -352,26 +396,36 @@ impl KvStore {
         index_id: i64,
         dims: usize,
     ) -> Result<Self> {
-        Self::open_existing_with_partition_cache_config(
-            client,
-            keyspace_id,
-            table_id,
-            index_id,
-            dims,
-            PartitionCacheConfig::default(),
-        )
+        Self::open_existing_impl(client, keyspace_id, table_id, index_id, dims, None)
     }
 
-    /// Opens an existing store scoped to a keyspace/table/index prefix without
-    /// performing any initialization writes, using a custom process-local
-    /// partition cache configuration.
-    pub fn open_existing_with_partition_cache_config(
+    /// Opens an existing store using a caller-owned shared process-local
+    /// partition cache.
+    pub(crate) fn open_existing_with_shared_partition_cache(
         client: Box<dyn KvTxnClientTrait>,
         keyspace_id: u32,
         table_id: i64,
         index_id: i64,
         dims: usize,
-        partition_cache: PartitionCacheConfig,
+        partition_cache: Arc<PartitionCache>,
+    ) -> Result<Self> {
+        Self::open_existing_impl(
+            client,
+            keyspace_id,
+            table_id,
+            index_id,
+            dims,
+            Some(partition_cache),
+        )
+    }
+
+    fn open_existing_impl(
+        client: Box<dyn KvTxnClientTrait>,
+        keyspace_id: u32,
+        table_id: i64,
+        index_id: i64,
+        dims: usize,
+        partition_cache: Option<Arc<PartitionCache>>,
     ) -> Result<Self> {
         if dims == 0 {
             return Err(Error::Other(Box::new(std::io::Error::new(
@@ -381,11 +435,18 @@ impl KvStore {
         }
         let prefix = encode_index_key_prefix(keyspace_id, table_id, index_id);
         let max_partition_id_key = Self::max_partition_id_key(&prefix);
+        let partition_cache_index_key = IndexKey {
+            keyspace_id,
+            table_id,
+            index_id,
+        };
+        let partition_cache = partition_cache.filter(|cache| cache.is_enabled());
         Ok(Self {
             client,
             prefix,
             empty_vec: Vector::zeros(dims),
-            partition_cache: Arc::new(PartitionCache::new(partition_cache)),
+            partition_cache,
+            partition_cache_index_key,
             max_partition_id_key,
             partition_id_allocator: Mutex::new(PartitionIdAllocator::default()),
             partition_id_refill_lock: TokioMutex::new(()),
@@ -443,7 +504,7 @@ impl KvStore {
     /// continue allocating new keys without collisions.
     pub async fn set_max_partition_id_for_tests(&self, max_id: PartitionKey) -> Result<()> {
         let _guard = self.partition_id_refill_lock.lock().await;
-        self.partition_id_allocator.lock().unwrap().clear();
+        self.lock_partition_id_allocator().clear();
 
         let mut txn = self.client.begin_txn().await?;
         let mut val = Vec::with_capacity(8);
@@ -453,7 +514,7 @@ impl KvStore {
             return Err(e);
         }
         txn.commit().await?;
-        self.partition_id_allocator.lock().unwrap().clear();
+        self.lock_partition_id_allocator().clear();
         Ok(())
     }
 
@@ -525,7 +586,8 @@ impl KvStore {
             &mut *txn,
             &self.prefix,
             &self.empty_vec,
-            Some(self.partition_cache.clone()),
+            self.partition_cache.clone(),
+            self.partition_cache_index_key,
             false, // enable_txn_cache
         );
         let result = f(&mut kv_txn as &mut dyn Txn).await;
@@ -548,6 +610,7 @@ impl crate::store::Store for KvStore {
             &self.prefix,
             &self.empty_vec,
             None, // process_cache
+            self.partition_cache_index_key,
             true, // enable_txn_cache
         );
         let result = f(&mut kv_txn as &mut dyn Txn).await;
@@ -564,17 +627,25 @@ impl crate::store::Store for KvStore {
     }
 
     async fn make_partition_key(&self) -> Result<PartitionKey> {
-        if let Some(id) = self.partition_id_allocator.lock().unwrap().try_alloc() {
+        let id = {
+            let mut allocator = self.lock_partition_id_allocator();
+            allocator.try_alloc()
+        };
+        if let Some(id) = id {
             return Ok(id);
         }
 
         let _guard = self.partition_id_refill_lock.lock().await;
-        if let Some(id) = self.partition_id_allocator.lock().unwrap().try_alloc() {
+        let id = {
+            let mut allocator = self.lock_partition_id_allocator();
+            allocator.try_alloc()
+        };
+        if let Some(id) = id {
             return Ok(id);
         }
 
         let (start, max) = self.allocate_partition_id_range().await?;
-        let mut allocator = self.partition_id_allocator.lock().unwrap();
+        let mut allocator = self.lock_partition_id_allocator();
         allocator.set_range(start, max);
         Ok(allocator
             .try_alloc()
@@ -769,7 +840,7 @@ impl crate::store::Store for KvStore {
             }
 
             let found = txn.batch_get(keys).await?;
-            let mut found_by_key = HashMap::with_capacity(found.len().saturating_mul(2));
+            let mut found_by_key = HashMap::with_capacity(found.len());
             for tikv_client::KvPair(key, value) in found {
                 found_by_key.insert(key, value);
             }
@@ -1004,22 +1075,22 @@ impl crate::store::Store for KvStore {
                 )));
             }
 
-            let mut existing_keys =
-                std::collections::HashSet::with_capacity(vector_keys.len().saturating_mul(2));
+            let mut existing_keys = std::collections::HashSet::with_capacity(vector_keys.len());
             let found = txn.batch_get(vector_keys.clone()).await?;
             for tikv_client::KvPair(key, _) in found {
                 existing_keys.insert(Vec::<u8>::from(key));
             }
 
-            let mut mutations = Vec::new();
-            for (vec, key) in vectors.iter().zip(vector_keys.iter()) {
-                let key_bytes: Vec<u8> = key.clone().into();
-                if existing_keys.contains(&key_bytes) {
+            let mut mutations = Vec::with_capacity(vectors.len().saturating_add(1));
+            for (vec, key) in vectors.iter().zip(vector_keys.into_iter()) {
+                let key_bytes: &[u8] = (&key).into();
+                if existing_keys.contains(key_bytes) {
                     continue;
                 }
 
+                let key_bytes = Vec::from(key_bytes);
                 let value = encode_vector_value(vec.as_ref());
-                mutations.push(Mutation::Put(key.clone(), value));
+                mutations.push(Mutation::Put(key, value));
                 existing_keys.insert(key_bytes);
             }
             if mutations.is_empty() {
@@ -1089,8 +1160,7 @@ impl crate::store::Store for KvStore {
                 )));
             }
 
-            let mut existing_keys =
-                std::collections::HashSet::with_capacity(vector_keys.len().saturating_mul(2));
+            let mut existing_keys = std::collections::HashSet::with_capacity(vector_keys.len());
             let found = txn.batch_get(vector_keys).await?;
             for tikv_client::KvPair(key, _) in found {
                 existing_keys.insert(Vec::<u8>::from(key));
@@ -1254,10 +1324,15 @@ impl crate::store::Store for KvStore {
                 hints_partition_by_key.insert(hints_key, *partition_key);
             }
 
-            let mut existing_values =
-                HashMap::<Key, Vec<u8>>::with_capacity(to_check.len().saturating_mul(2));
+            let mut source_values =
+                HashMap::<Key, Vec<u8>>::with_capacity(source_vector_keys.len());
+            let mut existing_target_keys: std::collections::HashSet<Key> =
+                std::collections::HashSet::new();
             let mut count_hints_by_partition = HashMap::with_capacity(partition_keys.len());
             let found = txn.batch_get(to_check).await?;
+            let prefix_len = self.prefix.len();
+            let partition_key_end = prefix_len + PARTITION_KEY_LEN;
+            let target_partition_key_bytes = target_partition_key.to_be_bytes();
             for tikv_client::KvPair(key, value) in found {
                 if let Some(partition_key) = hints_partition_by_key.get(&key).copied() {
                     let (_version, count_hint) =
@@ -1268,27 +1343,45 @@ impl crate::store::Store for KvStore {
                             )))
                         })?;
                     count_hints_by_partition.insert(partition_key, count_hint);
+                    continue;
+                }
+
+                let key_bytes: &[u8] = (&key).into();
+                if key_bytes.len() < partition_key_end {
+                    return Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "vector key too short in try_move_vectors_multi_source batch_get result",
+                    ))));
+                }
+                let key_partition_bytes = &key_bytes[prefix_len..partition_key_end];
+                if key_partition_bytes == target_partition_key_bytes {
+                    existing_target_keys.insert(key);
                 } else {
-                    existing_values.insert(key, value);
+                    source_values.insert(key, value);
                 }
             }
 
             let mut moved = 0usize;
             let mut moved_by_source = HashMap::<PartitionKey, u32>::new();
-            let mut mutations = Vec::new();
+            let mut mutations = Vec::with_capacity(
+                source_vector_keys
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(partition_keys.len()),
+            );
+            let have_existing_targets = !existing_target_keys.is_empty();
             for i in 0..source_vector_keys.len() {
                 let source_key = &source_vector_keys[i];
                 let target_key = &target_vector_keys[i];
-                if existing_values.contains_key(target_key) {
+                if have_existing_targets && existing_target_keys.contains(target_key) {
                     continue;
                 }
-                let Some(vector_value) = existing_values.remove(source_key) else {
+                let Some(vector_value) = source_values.remove(source_key) else {
                     continue;
                 };
 
                 mutations.push(Mutation::Delete(source_key.clone()));
                 mutations.push(Mutation::Put(target_key.clone(), vector_value));
-                existing_values.insert(target_key.clone(), Vec::new());
 
                 moved = moved.saturating_add(1);
                 moved_by_source
@@ -1408,10 +1501,16 @@ impl crate::store::Store for KvStore {
             .into();
             to_check.push(target_hints_key.clone());
 
-            let mut existing_values =
-                HashMap::<Key, Vec<u8>>::with_capacity(to_check.len().saturating_mul(2));
+            let mut source_values =
+                HashMap::<Key, Vec<u8>>::with_capacity(source_vector_keys.len());
+            let mut existing_target_keys: std::collections::HashSet<Key> =
+                std::collections::HashSet::new();
             let found = txn.batch_get(to_check).await?;
             let mut target_count_hint = None;
+            let prefix_len = self.prefix.len();
+            let partition_key_end = prefix_len + PARTITION_KEY_LEN;
+            let source_partition_key_bytes = source_partition_key.to_be_bytes();
+            let target_partition_key_bytes = target_partition_key.to_be_bytes();
             for tikv_client::KvPair(key, value) in found {
                 if key == target_hints_key {
                     let (_version, count_hint) =
@@ -1422,26 +1521,44 @@ impl crate::store::Store for KvStore {
                             )))
                         })?;
                     target_count_hint = Some(count_hint);
+                    continue;
+                }
+
+                let key_bytes: &[u8] = (&key).into();
+                if key_bytes.len() < partition_key_end {
+                    return Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "vector key too short in try_copy_vectors_by_child_keys batch_get result",
+                    ))));
+                }
+                let key_partition_bytes = &key_bytes[prefix_len..partition_key_end];
+                if key_partition_bytes == target_partition_key_bytes {
+                    existing_target_keys.insert(key);
+                } else if key_partition_bytes == source_partition_key_bytes {
+                    source_values.insert(key, value);
                 } else {
-                    existing_values.insert(key, value);
+                    return Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected key in try_copy_vectors_by_child_keys batch_get result",
+                    ))));
                 }
             }
 
-            let mut copied = 0;
-            let mut mutations = Vec::new();
+            let mut copied = 0usize;
+            let mut mutations = Vec::with_capacity(child_keys.len().saturating_add(1));
+            let have_existing_targets = !existing_target_keys.is_empty();
             for i in 0..child_keys.len() {
                 let source_key = &source_vector_keys[i];
                 let target_key = &target_vector_keys[i];
-                if existing_values.contains_key(target_key) {
+                if have_existing_targets && existing_target_keys.contains(target_key) {
                     continue;
                 }
-                let Some(vector_value) = existing_values.remove(source_key) else {
+                let Some(vector_value) = source_values.remove(source_key) else {
                     continue;
                 };
 
                 mutations.push(Mutation::Put(target_key.clone(), vector_value));
-                copied += 1;
-                existing_values.insert(target_key.clone(), Vec::new());
+                copied = copied.saturating_add(1);
             }
 
             if copied > 0 {
@@ -1546,25 +1663,20 @@ impl KvStore {
             + 'static,
         T: Send + 'static,
     {
-        use std::sync::{Arc, Mutex};
-
         use crate::store::Store;
 
-        let result_slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
-        let result_slot_inner = result_slot.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
         self.run_transaction(Box::new(move |txn| {
-            let result_slot = result_slot_inner.clone();
             Box::pin(async move {
                 let result = f(txn).await?;
-                *result_slot.lock().unwrap() = Some(result);
+                let _ = tx.send(result);
                 Ok(())
             })
         }))
         .await?;
 
-        let result = result_slot.lock().unwrap().take();
-        result.ok_or_else(|| {
+        rx.await.map_err(|_| {
             crate::store_error::Error::Other(Box::new(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "transaction did not return a result",
@@ -1579,23 +1691,18 @@ impl KvStore {
             + 'static,
         T: Send + 'static,
     {
-        use std::sync::{Arc, Mutex};
-
-        let result_slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
-        let result_slot_inner = result_slot.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
         self.run_snapshot_transaction(Box::new(move |txn| {
-            let result_slot = result_slot_inner.clone();
             Box::pin(async move {
                 let result = f(txn).await?;
-                *result_slot.lock().unwrap() = Some(result);
+                let _ = tx.send(result);
                 Ok(())
             })
         }))
         .await?;
 
-        let result = result_slot.lock().unwrap().take();
-        result.ok_or_else(|| {
+        rx.await.map_err(|_| {
             crate::store_error::Error::Other(Box::new(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "transaction did not return a result",
@@ -1633,6 +1740,22 @@ mod tests {
         let prefix = vec![1, 2, 3];
         let key: Vec<u8> = KvStore::max_partition_id_key(&prefix).into();
         assert_eq!(key, vec![1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn test_new_does_not_enable_process_cache_by_default() {
+        let store = KvStore::new(Box::new(MockKvTxnClient::new()), 1, 1, 1, 3)
+            .await
+            .unwrap();
+
+        assert!(store.partition_cache.is_none());
+    }
+
+    #[test]
+    fn test_open_existing_does_not_enable_process_cache_by_default() {
+        let store = KvStore::open_existing(Box::new(MockKvTxnClient::new()), 1, 1, 1, 3).unwrap();
+
+        assert!(store.partition_cache.is_none());
     }
 
     #[tokio::test]
@@ -1762,6 +1885,22 @@ mod tests {
     #[tokio::test]
     async fn test_make_partition_key() {
         let store = new_mock_store().await;
+        let key1 = store.make_partition_key().await.unwrap();
+        assert_eq!(key1, 2);
+        let key2 = store.make_partition_key().await.unwrap();
+        assert_eq!(key2, 3);
+    }
+
+    #[tokio::test]
+    async fn test_make_partition_key_recovers_after_allocator_lock_poisoning() {
+        let store = new_mock_store().await;
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.partition_id_allocator.lock().unwrap();
+            panic!("poison partition_id_allocator");
+        }));
+        assert!(res.is_err());
+
         let key1 = store.make_partition_key().await.unwrap();
         assert_eq!(key1, 2);
         let key2 = store.make_partition_key().await.unwrap();
@@ -2474,6 +2613,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(copied_again, 0);
+    }
+
+    #[tokio::test]
+    async fn test_try_copy_vectors_by_child_keys_does_not_overwrite_existing_target() {
+        let store = new_mock_store().await;
+        let source_partition_key = 1;
+        let target_partition_key = 2;
+        let source_metadata = new_metadata_for_test(source_partition_key);
+        let target_metadata = new_metadata_for_test(target_partition_key);
+
+        store
+            .try_create_empty_partition(source_partition_key, &source_metadata)
+            .await
+            .unwrap();
+        store
+            .try_create_empty_partition(target_partition_key, &target_metadata)
+            .await
+            .unwrap();
+
+        let key = ChildKey::VectorKey(Bytes::from(vec![9]));
+        let source_vec = Vector::copy_from_f32(&[1.0]);
+        let target_vec = Vector::copy_from_f32(&[9.0]);
+        store
+            .try_add_to_partition(
+                source_partition_key,
+                std::slice::from_ref(&source_vec),
+                std::slice::from_ref(&key),
+                &source_metadata,
+            )
+            .await
+            .unwrap();
+        store
+            .try_add_to_partition(
+                target_partition_key,
+                std::slice::from_ref(&target_vec),
+                std::slice::from_ref(&key),
+                &target_metadata,
+            )
+            .await
+            .unwrap();
+
+        let copied = store
+            .try_copy_vectors_by_child_keys(
+                source_partition_key,
+                target_partition_key,
+                std::slice::from_ref(&key),
+                &target_metadata,
+            )
+            .await
+            .unwrap();
+        assert_eq!(copied, 0);
+
+        let target = store.try_get_partition(target_partition_key).await.unwrap();
+        assert_eq!(target.vectors().len(), 1);
+        assert_eq!(target.vectors()[0], target_vec);
     }
 
     #[tokio::test]

@@ -20,46 +20,52 @@ pub const INVALID_KEY: PartitionKey = 0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum PartitionState {
-    // Missing indicates that the partition does not exist, either because it was deleted or
-    // because it never existed in the first place.
+    /// The partition does not exist (deleted or never created).
     Missing = 0,
-    // Ready indicates that the partition can be searched, can have vectors added or removed, and
-    // can be split or merged.
+
+    /// The partition can be searched and updated (insert/delete).
     Ready = 1,
-    // Splitting indicates that empty sub-partitions are being created to receive vectors from a
-    // split of this partition. Searches, inserts, and deletes are still allowed, but not merges.
+
+    /// Empty split targets are being created to receive vectors from this
+    /// partition.
+    ///
+    /// Searches, inserts, and deletes are still allowed, but not merges.
     Splitting = 2,
-    // Merging indicates that the partition is actively moving vectors into other partitions at
-    // the same level. Searches are allowed, but not inserts, deletes, or splits. An in-progress
-    // merge can be continued in this state.
+
+    /// Vectors are being moved into other partitions at the same level.
+    ///
+    /// Searches are allowed, but not inserts, deletes, or splits.
     Merging = 3,
-    // Updating indicates that the partition is a target of an ongoing split or merge operation.
-    // Searches, inserts, and deletes are allowed, but not splits or merges.
+
+    /// The partition is a target of an ongoing split or merge operation.
+    ///
+    /// Searches, inserts, and deletes are allowed, but not splits or merges.
     Updating = 4,
-    // DrainingForSplitState indicates that the partition is actively moving vectors to target
-    // split sub-partitions. Searches are allowed, but not inserts or merges. An in-progress split
-    // can be continued in this state.
+
+    /// Vectors are being moved to split targets.
+    ///
+    /// Searches are allowed, but not inserts or merges.
     DrainingForSplit = 5,
 
     // 6 is reserved
-
-    // AddingLevel indicates that a root partition has been drained after a split and has had its
-    // level increased by one. What remains is to add the target split sub-partitions to the
-    // partition. Searches, inserts, and deletes are allowed, but merges. An in-progress split can
-    // be continued in this state.
+    /// Root-only: the root partition has drained after a split and increased
+    /// its level by one.
+    ///
+    /// What remains is to add the split targets to the root partition.
+    /// Searches, inserts, and deletes are allowed, but not merges.
     AddingLevel = 7,
 
     // 8 is reserved
-
-    // DeletingForSplit indicates that a non-root splitting partition is about to be removed from
-    // its tree and deleted. Searches are allowed, but not inserts or merges. An in-progress split
-    // can be continued in this state.
+    /// Non-root-only: the splitting partition is about to be removed from its
+    /// parent partition.
+    ///
+    /// Searches are allowed, but not inserts or merges.
     DeletingForSplit = 9,
 }
 
 impl PartitionState {
-    /// from_u32 returns the given value as a PartitionState. If the value is
-    /// not recognized, it returns Missing.
+    /// Converts `i` into a [`PartitionState`], defaulting to
+    /// [`PartitionState::Missing`] for unknown values.
     pub fn from_u32(i: u32) -> PartitionState {
         match i {
             0 => PartitionState::Missing,
@@ -74,8 +80,7 @@ impl PartitionState {
         }
     }
 
-    /// AllowAdd returns true if vectors can be added to the partition in this
-    /// state.
+    /// Returns true if vectors can be added to the partition in this state.
     pub fn allow_add(&self) -> bool {
         matches!(
             self,
@@ -86,21 +91,19 @@ impl PartitionState {
         )
     }
 
-    /// CanSkipRemove returns true if there's no need to remove vectors from the
-    /// partition because the partition is being drained or is about to be
-    /// deleted.
+    /// Returns true if vector removal can be skipped because the partition is
+    /// draining or is about to be removed.
     pub fn can_skip_remove(&self) -> bool {
         !self.allow_add()
     }
 
-    /// AllowRemove returns true if vectors can be removed from the partition in
-    /// this state.
+    /// Returns true if vectors can be removed from the partition in this state.
     pub fn allow_remove(&self) -> bool {
         *self != PartitionState::Missing
     }
 
-    /// AllowMerge returns true if vectors in the partition can be merged into
-    /// sibling partitions.
+    /// Returns true if vectors in the partition can be merged into sibling
+    /// partitions.
     pub fn allow_merge(&self) -> bool {
         matches!(self, PartitionState::Ready | PartitionState::Merging)
     }
@@ -512,6 +515,19 @@ mod tests {
         details.state = PartitionState::Ready;
         details.timestamp = SystemTime::now() - Duration::from_secs(1);
         assert!(!details.maybe_split_stalled(Duration::from_millis(1)));
+        assert!(!details.maybe_merge_stalled(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn test_state_details_stalled_detection_ignores_future_timestamps() {
+        let mut details = PartitionStateDetails::default();
+
+        details.state = PartitionState::Splitting;
+        details.timestamp = SystemTime::now() + Duration::from_secs(1);
+        assert!(!details.maybe_split_stalled(Duration::from_millis(1)));
+
+        details.state = PartitionState::Merging;
+        details.timestamp = SystemTime::now() + Duration::from_secs(1);
         assert!(!details.maybe_merge_stalled(Duration::from_millis(1)));
     }
 

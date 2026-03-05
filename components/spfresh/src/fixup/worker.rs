@@ -83,10 +83,21 @@ pub struct FixupWorker {
 }
 
 #[derive(Debug)]
+/// Error returned by background fixup execution.
+///
+/// Fixup protocols use errors as control flow:
+/// - [`FixupError::Aborted`] stops the fixup and is treated as a no-op success.
+/// - [`FixupError::RetryableAborted`] is retried with backoff.
+/// - [`FixupError::StoreError`] indicates an unexpected store-layer error.
+/// - [`FixupError::NotImplemented`] indicates the fixup type is unsupported.
 pub enum FixupError {
+    /// Unexpected store-layer error.
     StoreError(store_error::Error),
+    /// Fixup aborted and should be treated as a no-op success.
     Aborted(String),
+    /// Fixup aborted due to a retryable condition failure.
     RetryableAborted(store_error::ConditionFailedReason),
+    /// Fixup type is not implemented.
     NotImplemented,
 }
 
@@ -114,7 +125,11 @@ pub fn map_store_error(err: store_error::Error) -> FixupError {
             match reason {
                 store_error::ConditionFailedReason::InvalidStateTransition {
                     operation, ..
-                } if operation == "try_add_to_partition" => FixupError::RetryableAborted(reason),
+                } if operation == "try_add_to_partition" => {
+                    // `try_add_to_partition` can transiently conflict with split steps
+                    // (e.g. `DrainingForSplit`) and is safe to retry with backoff.
+                    FixupError::RetryableAborted(reason)
+                }
                 _ => FixupError::Aborted(reason.to_string()),
             }
         }
@@ -231,8 +246,27 @@ impl FixupWorker {
             };
 
             if let Err(e) = result {
-                // This is a background task, so just log error and continue.
-                // TODO: Create a backoff mechanism so that bugs don't cause rapid retries.
+                let typ = match next.typ {
+                    FixupType::Split => "split",
+                    FixupType::Merge => "merge",
+                };
+                let class = match &e {
+                    FixupError::StoreError(_) => "store_error",
+                    FixupError::Aborted(_) => "aborted",
+                    FixupError::RetryableAborted(_) => "retryable_aborted",
+                    FixupError::NotImplemented => "not_implemented",
+                };
+                crate::metrics::SPFRESH_FIXUP_ERROR_TOTAL
+                    .with_label_values(&[typ, class])
+                    .inc();
+
+                // This is a background task, so just log the error and continue.
+                //
+                // Note: split fixups retry `FixupError::RetryableAborted` internally with
+                // backoff (`fixup/split.rs`). Other failures are retired here;
+                // foreground paths may enqueue again later.
+                // TODO: Consider a per-partition cooldown to avoid rapid re-enqueue loops under
+                // persistent bugs/misconfiguration.
                 error!(
                     "fixup failed";
                     "fixup_type" => format!("{:?}", next.typ),

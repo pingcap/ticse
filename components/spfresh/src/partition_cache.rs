@@ -2,19 +2,28 @@
 
 //! Process-local cache for decoded SPFresh partitions.
 //!
-//! The cache is keyed only by `partition_key`. Each entry also stores
-//! `exclude_leaf_vectors` and `data_version` (from
-//! `PartitionMetaItem::Hints`) as validation fields. Callers must supply the
-//! expected values; mismatches are treated as cache misses.
+//! The cache entry key is
+//! `(keyspace_id, table_id, index_id, partition_key, exclude_leaf_vectors)`.
+//! Each entry additionally stores `data_version` (from
+//! `PartitionMetaItem::Hints`) as a cache-hit validation field. Callers must
+//! supply the expected version; mismatches are treated as cache misses.
 
 use std::{
-    hash::Hash,
-    sync::{Arc, Mutex},
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use tikv_util::lru::{LruCache, SizePolicy};
+use dashmap::{DashMap, mapref::entry::Entry};
+use tikv_util::sys::SysQuota;
 
-use crate::{partition::Partition, partition_meta::PartitionKey};
+use crate::{
+    index_manager::IndexKey,
+    partition::Partition,
+    partition_meta::{Level, PartitionKey},
+};
 
 /// Configuration for the process-local partition cache.
 #[derive(Clone, Debug)]
@@ -25,69 +34,104 @@ pub struct PartitionCacheConfig {
     pub max_bytes: usize,
 }
 
+impl PartitionCacheConfig {
+    const DEFAULT_MEMORY_FRACTION_DIVISOR: u64 = 2;
+
+    /// Builds a cache config from an explicit byte budget.
+    pub fn from_max_bytes(max_bytes: u64) -> Self {
+        Self {
+            enabled: max_bytes > 0,
+            max_bytes: max_bytes.min(usize::MAX as u64) as usize,
+        }
+    }
+
+    fn default_max_bytes_from_memory_limit() -> u64 {
+        SysQuota::memory_limit_in_bytes() / Self::DEFAULT_MEMORY_FRACTION_DIVISOR
+    }
+}
+
 impl Default for PartitionCacheConfig {
     fn default() -> Self {
-        // Default to enabled with a conservative bound: large enough to hold a
-        // few leaf partitions in common configurations, but still bounded to
-        // prevent unbounded process memory growth.
+        Self::from_max_bytes(Self::default_max_bytes_from_memory_limit())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PartitionCacheKey {
+    index_key: IndexKey,
+    partition_key: PartitionKey,
+    exclude_leaf_vectors: bool,
+}
+
+impl PartitionCacheKey {
+    fn new(index_key: IndexKey, partition_key: PartitionKey, exclude_leaf_vectors: bool) -> Self {
         Self {
-            enabled: true,
-            max_bytes: 4 * 1024 * 1024 * 1024, // 4 GiB
+            index_key,
+            partition_key,
+            exclude_leaf_vectors,
         }
     }
 }
 
 struct CacheEntry {
     partition: Arc<Partition>,
-    exclude_leaf_vectors: bool,
     data_version: u64,
     weight_bytes: usize,
+    level: Level,
+    referenced: AtomicBool,
+}
+
+impl CacheEntry {
+    #[inline]
+    fn new(
+        partition: Arc<Partition>,
+        data_version: u64,
+        weight_bytes: usize,
+        level: Level,
+    ) -> Self {
+        Self {
+            partition,
+            data_version,
+            weight_bytes,
+            level,
+            referenced: AtomicBool::new(true),
+        }
+    }
 }
 
 #[derive(Default)]
-struct ByteTracker(usize);
-
-impl<K, V> SizePolicy<K, V> for ByteTracker
-where
-    K: Eq + Hash,
-    V: EntryWeight,
-{
-    fn current(&self) -> usize {
-        self.0
-    }
-
-    fn on_insert(&mut self, _key: &K, value: &V) {
-        self.0 = self.0.saturating_add(value.weight_bytes());
-    }
-
-    fn on_remove(&mut self, _key: &K, value: &V) {
-        self.0 = self.0.saturating_sub(value.weight_bytes());
-    }
-
-    fn on_reset(&mut self, val: usize) {
-        self.0 = val;
-    }
+struct EvictState {
+    total_bytes: usize,
+    total_entries: usize,
+    // Queue by level index. We intentionally use a `Vec` instead of a map
+    // because SPFresh tree height is small, so direct indexing is cheaper and
+    // simpler on the eviction hot path.
+    queues_by_level: Vec<VecDeque<PartitionCacheKey>>,
 }
 
-trait EntryWeight {
-    fn weight_bytes(&self) -> usize;
-}
-
-impl EntryWeight for CacheEntry {
-    fn weight_bytes(&self) -> usize {
-        self.weight_bytes
+impl EvictState {
+    fn queue_for_level(&mut self, level: Level) -> &mut VecDeque<PartitionCacheKey> {
+        let index = level as usize;
+        if self.queues_by_level.len() <= index {
+            self.queues_by_level.resize_with(index + 1, VecDeque::new);
+        }
+        &mut self.queues_by_level[index]
     }
-}
 
-struct Inner {
-    // Capacity is expressed in "bytes" via `ByteTracker`.
-    lru: LruCache<PartitionKey, CacheEntry, ByteTracker>,
+    fn clear(&mut self) {
+        self.total_bytes = 0;
+        self.total_entries = 0;
+        self.queues_by_level.clear();
+    }
 }
 
 /// Process-local cache for decoded [`Partition`] values.
 pub(crate) struct PartitionCache {
     cfg: PartitionCacheConfig,
-    inner: Mutex<Inner>,
+    entries: DashMap<PartitionCacheKey, CacheEntry>,
+    // Only cache writes and evictions serialize on this mutex. Cache hits stay
+    // on the `DashMap` read path and only flip a per-entry reference bit.
+    evict: Mutex<EvictState>,
 }
 
 impl Drop for PartitionCache {
@@ -98,13 +142,11 @@ impl Drop for PartitionCache {
 
         use crate::metrics::{SPFRESH_PARTITION_CACHE_BYTES, SPFRESH_PARTITION_CACHE_ENTRIES};
 
-        let mut guard = match self.inner.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let bytes = guard.lru.size();
-        let entries = guard.lru.len();
-        guard.lru.clear();
+        let mut state = self.lock_evict_state();
+        let bytes = state.total_bytes;
+        let entries = state.total_entries;
+        self.entries.clear();
+        state.clear();
 
         if bytes > 0 {
             SPFRESH_PARTITION_CACHE_BYTES.add(-(bytes as i64));
@@ -117,18 +159,10 @@ impl Drop for PartitionCache {
 
 impl PartitionCache {
     pub(crate) fn new(cfg: PartitionCacheConfig) -> Self {
-        // Use sampled promotion to reduce overhead on hot paths.
-        const SAMPLE_MASK: usize = 7;
-        let max_bytes = cfg.max_bytes.max(1);
         Self {
             cfg,
-            inner: Mutex::new(Inner {
-                lru: LruCache::with_capacity_sample_and_trace(
-                    max_bytes,
-                    SAMPLE_MASK,
-                    ByteTracker::default(),
-                ),
-            }),
+            entries: DashMap::new(),
+            evict: Mutex::new(EvictState::default()),
         }
     }
 
@@ -139,6 +173,7 @@ impl PartitionCache {
 
     pub(crate) fn get(
         &self,
+        index_key: IndexKey,
         partition_key: PartitionKey,
         exclude_leaf_vectors: bool,
         data_version: u64,
@@ -147,30 +182,26 @@ impl PartitionCache {
             return None;
         }
 
-        let mut guard = self.inner.lock().unwrap();
-        let (cached_exclude_leaf_vectors, cached_data_version) =
-            match guard.lru.get_no_promote(&partition_key) {
-                Some(entry) => (entry.exclude_leaf_vectors, entry.data_version),
-                None => return None,
-            };
+        let cache_key = PartitionCacheKey::new(index_key, partition_key, exclude_leaf_vectors);
+        let entry = self.entries.get(&cache_key)?;
+        let cached_data_version = entry.data_version;
 
-        if cached_exclude_leaf_vectors != exclude_leaf_vectors
-            || cached_data_version != data_version
-        {
-            // The cache is keyed only by partition_key, so mismatches mean the
-            // cached entry is stale or the wrong shape for the current caller.
-            self.remove_locked(&mut guard, &partition_key, true /* count_evict */);
+        if cached_data_version < data_version {
+            drop(entry);
+            self.invalidate_stale_entry(cache_key, data_version);
+            return None;
+        }
+        if cached_data_version != data_version {
             return None;
         }
 
-        guard
-            .lru
-            .get(&partition_key)
-            .map(|entry| entry.partition.clone())
+        entry.referenced.store(true, Ordering::Relaxed);
+        Some(entry.partition.clone())
     }
 
     pub(crate) fn insert(
         &self,
+        index_key: IndexKey,
         partition_key: PartitionKey,
         exclude_leaf_vectors: bool,
         data_version: u64,
@@ -180,56 +211,168 @@ impl PartitionCache {
         if !self.is_enabled() {
             return;
         }
+
         let estimated_bytes = estimated_bytes.max(1);
         if estimated_bytes > self.cfg.max_bytes {
-            // Avoid inserting entries larger than the full cache budget. This
-            // prevents pathological behavior (evicting everything) inside the
-            // generic LRU implementation.
+            // Avoid inserting entries larger than the full cache budget.
             return;
         }
 
-        let mut guard = self.inner.lock().unwrap();
-        let before_bytes = guard.lru.size();
-        let before_len = guard.lru.len();
-        let existed = guard.lru.get_no_promote(&partition_key).is_some();
+        let cache_key = PartitionCacheKey::new(index_key, partition_key, exclude_leaf_vectors);
+        let level = partition.level();
 
-        guard.lru.insert(
-            partition_key,
-            CacheEntry {
-                partition,
-                exclude_leaf_vectors,
-                data_version,
-                weight_bytes: estimated_bytes,
-            },
+        let mut state = self.lock_evict_state();
+        let before_bytes = state.total_bytes;
+        let before_entries = state.total_entries;
+
+        match self.entries.entry(cache_key) {
+            Entry::Occupied(mut occupied) => {
+                let existing = occupied.get();
+                if existing.data_version > data_version {
+                    return;
+                }
+
+                let old_weight = existing.weight_bytes;
+                let old_level = existing.level;
+                let _old = occupied.insert(CacheEntry::new(
+                    partition,
+                    data_version,
+                    estimated_bytes,
+                    level,
+                ));
+
+                state.total_bytes = state
+                    .total_bytes
+                    .saturating_sub(old_weight)
+                    .saturating_add(estimated_bytes);
+
+                if old_level != level {
+                    state.queue_for_level(level).push_back(cache_key);
+                }
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(CacheEntry::new(
+                    partition,
+                    data_version,
+                    estimated_bytes,
+                    level,
+                ));
+                state.total_bytes = state.total_bytes.saturating_add(estimated_bytes);
+                state.total_entries = state.total_entries.saturating_add(1);
+                state.queue_for_level(level).push_back(cache_key);
+            }
+        }
+
+        let mut evicted = 0;
+        while state.total_bytes > self.cfg.max_bytes {
+            if !self.evict_one_locked(&mut state) {
+                break;
+            }
+            evicted += 1;
+        }
+
+        self.update_metrics(
+            before_bytes,
+            state.total_bytes,
+            before_entries,
+            state.total_entries,
+            evicted,
         );
-
-        let after_bytes = guard.lru.size();
-        let after_len = guard.lru.len();
-        let evicted = if existed {
-            before_len.saturating_sub(after_len)
-        } else {
-            before_len.saturating_add(1).saturating_sub(after_len)
-        };
-
-        self.update_metrics(before_bytes, after_bytes, before_len, after_len, evicted);
     }
 
-    fn remove_locked(&self, guard: &mut Inner, key: &PartitionKey, count_evict: bool) {
-        let before_bytes = guard.lru.size();
-        let before_len = guard.lru.len();
-        let removed = guard.lru.remove(key);
-        let after_bytes = guard.lru.size();
-        let after_len = guard.lru.len();
+    fn lock_evict_state(&self) -> MutexGuard<'_, EvictState> {
+        match self.evict.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
 
-        if removed.is_some() {
+    // Re-check staleness under the eviction lock so an older snapshot miss
+    // never removes an entry that was already refreshed by a newer snapshot.
+    fn invalidate_stale_entry(&self, cache_key: PartitionCacheKey, expected_data_version: u64) {
+        let mut state = self.lock_evict_state();
+        let before_bytes = state.total_bytes;
+        let before_entries = state.total_entries;
+
+        let removed_weight = match self.entries.entry(cache_key) {
+            Entry::Occupied(occupied) if occupied.get().data_version < expected_data_version => {
+                let weight = occupied.get().weight_bytes;
+                let _ = occupied.remove_entry();
+                Some(weight)
+            }
+            _ => None,
+        };
+
+        if let Some(weight) = removed_weight {
+            state.total_bytes = state.total_bytes.saturating_sub(weight);
+            state.total_entries = state.total_entries.saturating_sub(1);
+            crate::metrics::SPFRESH_PARTITION_CACHE_INVALIDATE_TOTAL
+                .with_label_values(&["stale_version"])
+                .inc();
             self.update_metrics(
                 before_bytes,
-                after_bytes,
-                before_len,
-                after_len,
-                if count_evict { 1 } else { 0 },
+                state.total_bytes,
+                before_entries,
+                state.total_entries,
+                0,
             );
         }
+    }
+
+    fn evict_one_locked(&self, state: &mut EvictState) -> bool {
+        for (level, queue) in state.queues_by_level.iter_mut().enumerate() {
+            if Self::evict_from_queue(
+                &self.entries,
+                queue,
+                level as Level,
+                &mut state.total_bytes,
+                &mut state.total_entries,
+            ) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    // Queue entries are intentionally approximate: stale keys, duplicates, and
+    // entries whose level changed are cleaned up lazily on eviction.
+    fn evict_from_queue(
+        entries: &DashMap<PartitionCacheKey, CacheEntry>,
+        queue: &mut VecDeque<PartitionCacheKey>,
+        expected_level: Level,
+        total_bytes: &mut usize,
+        total_entries: &mut usize,
+    ) -> bool {
+        while let Some(cache_key) = queue.pop_front() {
+            let occupied = match entries.entry(cache_key) {
+                Entry::Occupied(occupied) => occupied,
+                Entry::Vacant(_) => continue,
+            };
+
+            let decision = {
+                let entry = occupied.get();
+                if entry.level != expected_level {
+                    None
+                } else if entry.referenced.swap(false, Ordering::Relaxed) {
+                    queue.push_back(cache_key);
+                    None
+                } else {
+                    Some(entry.weight_bytes)
+                }
+            };
+
+            let Some(weight_bytes) = decision else {
+                continue;
+            };
+
+            let _ = occupied.remove_entry();
+            *total_bytes = total_bytes.saturating_sub(weight_bytes);
+            *total_entries = total_entries.saturating_sub(1);
+            return true;
+        }
+
+        false
     }
 
     fn update_metrics(
@@ -263,19 +406,41 @@ impl PartitionCache {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Barrier, thread};
+
     use super::*;
     use crate::{
         Vector,
         partition::Partition,
-        partition_meta::{LEAF_LEVEL, PartitionMetadata},
+        partition_meta::{LEAF_LEVEL, PartitionMetadata, SECOND_LEVEL},
     };
 
-    fn make_partition() -> Arc<Partition> {
+    fn make_partition(level: u32, value: f32) -> Arc<Partition> {
         Arc::new(Partition::new(
-            PartitionMetadata::new_ready(LEAF_LEVEL, Vector::copy_from_f32(&[1.0])),
+            PartitionMetadata::new_ready(level, Vector::copy_from_f32(&[value])),
             Vec::new(),
             Vec::new(),
         ))
+    }
+
+    fn make_leaf_partition() -> Arc<Partition> {
+        make_partition(LEAF_LEVEL, 1.0)
+    }
+
+    fn make_non_leaf_partition() -> Arc<Partition> {
+        make_partition(SECOND_LEVEL, 2.0)
+    }
+
+    fn make_high_level_partition() -> Arc<Partition> {
+        make_partition(SECOND_LEVEL + 1, 3.0)
+    }
+
+    fn index_key(index_id: i64) -> IndexKey {
+        IndexKey {
+            keyspace_id: 1,
+            table_id: 2,
+            index_id,
+        }
     }
 
     #[test]
@@ -288,12 +453,244 @@ mod tests {
         let k1: PartitionKey = 1;
         let k2: PartitionKey = 2;
 
-        cache.insert(k1, false, 1, make_partition(), 6);
-        assert!(cache.get(k1, false, 1).is_some());
-        cache.insert(k2, false, 1, make_partition(), 6);
+        cache.insert(index_key(3), k1, false, 1, make_leaf_partition(), 6);
+        assert!(cache.get(index_key(3), k1, false, 1).is_some());
+        cache.insert(index_key(3), k2, false, 1, make_leaf_partition(), 6);
 
-        // Capacity is 10, so inserting k2 (6) after k1 (6) must evict k1.
-        assert!(cache.get(k1, false, 1).is_none());
-        assert!(cache.get(k2, false, 1).is_some());
+        assert!(cache.get(index_key(3), k1, false, 1).is_none());
+        assert!(cache.get(index_key(3), k2, false, 1).is_some());
+    }
+
+    #[test]
+    fn test_partition_cache_config_default_uses_half_memory_limit() {
+        let cfg = PartitionCacheConfig::default();
+
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.max_bytes,
+            (SysQuota::memory_limit_in_bytes() / 2).min(usize::MAX as u64) as usize
+        );
+    }
+
+    #[test]
+    fn test_partition_cache_config_keeps_explicit_max_bytes() {
+        let cfg = PartitionCacheConfig::from_max_bytes(1234);
+
+        assert!(cfg.enabled);
+        assert_eq!(cfg.max_bytes, 1234);
+    }
+
+    #[test]
+    fn test_cache_key_includes_index_identity() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 16,
+        });
+        let partition_key: PartitionKey = 7;
+
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            1,
+            make_leaf_partition(),
+            6,
+        );
+        cache.insert(
+            index_key(4),
+            partition_key,
+            false,
+            1,
+            make_leaf_partition(),
+            6,
+        );
+
+        assert!(cache.get(index_key(3), partition_key, false, 1).is_some());
+        assert!(cache.get(index_key(4), partition_key, false, 1).is_some());
+    }
+
+    #[test]
+    fn test_cache_key_includes_exclude_leaf_vectors() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 16,
+        });
+        let partition_key: PartitionKey = 7;
+
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            1,
+            make_leaf_partition(),
+            6,
+        );
+        cache.insert(
+            index_key(3),
+            partition_key,
+            true,
+            1,
+            make_leaf_partition(),
+            6,
+        );
+
+        assert!(cache.get(index_key(3), partition_key, false, 1).is_some());
+        assert!(cache.get(index_key(3), partition_key, true, 1).is_some());
+    }
+
+    #[test]
+    fn test_older_snapshot_miss_does_not_evict_newer_entry() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 16,
+        });
+        let partition_key: PartitionKey = 7;
+
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            2,
+            make_leaf_partition(),
+            6,
+        );
+
+        assert!(cache.get(index_key(3), partition_key, false, 1).is_none());
+        assert!(cache.get(index_key(3), partition_key, false, 2).is_some());
+    }
+
+    #[test]
+    fn test_newer_version_invalidates_stale_entry() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 16,
+        });
+        let partition_key: PartitionKey = 7;
+
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            1,
+            make_leaf_partition(),
+            6,
+        );
+
+        assert!(cache.get(index_key(3), partition_key, false, 2).is_none());
+        assert!(cache.get(index_key(3), partition_key, false, 1).is_none());
+    }
+
+    #[test]
+    fn test_older_insert_does_not_overwrite_newer_entry() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 16,
+        });
+        let partition_key: PartitionKey = 7;
+        let newer = make_partition(LEAF_LEVEL, 10.0);
+
+        cache.insert(index_key(3), partition_key, false, 2, newer.clone(), 6);
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            1,
+            make_partition(LEAF_LEVEL, 20.0),
+            6,
+        );
+
+        let found = cache
+            .get(index_key(3), partition_key, false, 2)
+            .expect("expected cached partition");
+        assert!(Arc::ptr_eq(&found, &newer));
+    }
+
+    #[test]
+    fn test_lower_level_churn_does_not_evict_higher_level() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 12,
+        });
+        let high_level_key: PartitionKey = 1;
+
+        cache.insert(
+            index_key(3),
+            high_level_key,
+            false,
+            1,
+            make_high_level_partition(),
+            4,
+        );
+        cache.insert(index_key(3), 2, false, 1, make_leaf_partition(), 4);
+        cache.insert(index_key(3), 3, false, 1, make_non_leaf_partition(), 4);
+        cache.insert(index_key(3), 4, false, 1, make_leaf_partition(), 4);
+
+        assert!(cache.get(index_key(3), high_level_key, false, 1).is_some());
+    }
+
+    #[test]
+    fn test_level_change_skips_stale_queue_entry() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 12,
+        });
+        let partition_key: PartitionKey = 1;
+
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            1,
+            make_leaf_partition(),
+            4,
+        );
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            2,
+            make_non_leaf_partition(),
+            4,
+        );
+        cache.insert(index_key(3), 2, false, 1, make_leaf_partition(), 4);
+        cache.insert(index_key(3), 3, false, 1, make_leaf_partition(), 4);
+        cache.insert(index_key(3), 4, false, 1, make_leaf_partition(), 4);
+
+        assert!(cache.get(index_key(3), partition_key, false, 2).is_some());
+    }
+
+    #[test]
+    fn test_concurrent_get_smoke() {
+        let cache = Arc::new(PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 16,
+        }));
+        let partition_key: PartitionKey = 7;
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            1,
+            make_non_leaf_partition(),
+            6,
+        );
+
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let cache = cache.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..1_000 {
+                    assert!(cache.get(index_key(3), partition_key, false, 1).is_some());
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("thread should finish cleanly");
+        }
     }
 }

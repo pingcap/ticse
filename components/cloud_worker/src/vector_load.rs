@@ -54,7 +54,10 @@ use spfresh::{
     index_manager::{ActiveIndex, IndexInitConfig, IndexKey, IndexManager, IndexManagerError},
     store::Store,
 };
-use tikv_util::{config::ReadableSize, error, info};
+use tikv_util::{
+    config::{AbsoluteOrPercentSize, ReadableSize},
+    error, info,
+};
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -126,6 +129,16 @@ impl VectorLoadConfig {
             return Err("vector_load.writer_queue_capacity must be > 0".into());
         }
         Ok(())
+    }
+}
+
+fn build_process_partition_cache_config(
+    capacity: AbsoluteOrPercentSize,
+) -> spfresh::PartitionCacheConfig {
+    let max_bytes = capacity.as_memory_size().min(usize::MAX as u64) as usize;
+    spfresh::PartitionCacheConfig {
+        enabled: !capacity.is_zero() && max_bytes > 0,
+        max_bytes,
     }
 }
 
@@ -596,6 +609,7 @@ impl VectorLoadManager {
         runtime: Arc<tokio::runtime::Runtime>,
         data_dir: &str,
         worker_limiter: WorkerLimiter,
+        partition_cache_capacity: AbsoluteOrPercentSize,
         cfg: VectorLoadConfig,
     ) -> Result<Self, String> {
         cfg.validate().map_err(|e| e.to_string())?;
@@ -647,7 +661,10 @@ impl VectorLoadManager {
         };
         let checkpoint_writer = CheckpointWriter::new(checkpoint_storage.clone());
 
-        let index_manager = IndexManager::new_tikv(txn_client.clone());
+        let index_manager = IndexManager::new_tikv(
+            txn_client.clone(),
+            build_process_partition_cache_config(partition_cache_capacity),
+        );
 
         Ok(Self {
             pd,
@@ -2279,7 +2296,28 @@ pub(crate) async fn handle_vector_load(
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::sys::SysQuota;
+
     use super::*;
+
+    #[test]
+    fn test_build_process_partition_cache_config_zero_disables_cache() {
+        let cfg = build_process_partition_cache_config(AbsoluteOrPercentSize::Abs(ReadableSize(0)));
+
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.max_bytes, 0);
+    }
+
+    #[test]
+    fn test_build_process_partition_cache_config_percent_uses_memory_limit() {
+        let cfg = build_process_partition_cache_config(AbsoluteOrPercentSize::Percent(50.0));
+
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.max_bytes,
+            (SysQuota::memory_limit_in_bytes() / 2).min(usize::MAX as u64) as usize
+        );
+    }
 
     fn validate_chunk_body(body: &Bytes, dims: usize, row_prefix: &[u8]) -> Result<u64, String> {
         let records = parse_chunk_body(body, dims, row_prefix)?;

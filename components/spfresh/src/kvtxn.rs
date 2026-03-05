@@ -20,6 +20,7 @@ use crate::{
         encode_partition_meta_item_key, encode_partition_state_value, encode_prefix_vector_key,
         encode_start_vector_key, encode_vector_key, encode_vector_value,
     },
+    index_manager::IndexKey,
     kv_txn_client::KvClientTxnTrait,
     partition::{MAX_PARTITION_SIZE, Partition, ROOT_KEY},
     partition_cache::PartitionCache,
@@ -50,6 +51,7 @@ pub struct KvTxn<'a> {
     pub prefix: &'a [u8],
     pub empty_vec: &'a Vector,
     process_cache: Option<Arc<PartitionCache>>,
+    process_cache_index_key: IndexKey,
     /// Per-transaction cache for decoded partition state (`level` +
     /// `state_details`) read under a metadata lock.
     ///
@@ -73,6 +75,7 @@ pub struct KvTxn<'a> {
     partition_cache: Option<TxnPartitionCache>,
     partition_scan_count: usize,
     partition_metadata_batch_get_count: usize,
+    partition_hints_batch_get_count: usize,
 }
 
 const TXN_PARTITION_CACHE_CAPACITY: usize = 128;
@@ -198,6 +201,7 @@ impl<'a> KvTxn<'a> {
         prefix: &'a [u8],
         empty_vec: &'a Vector,
         process_cache: Option<Arc<PartitionCache>>,
+        process_cache_index_key: IndexKey,
         enable_txn_cache: bool,
     ) -> Self {
         assert!(
@@ -209,6 +213,7 @@ impl<'a> KvTxn<'a> {
             prefix,
             empty_vec,
             process_cache,
+            process_cache_index_key,
             partition_state_cache: HashMap::new(),
             partition_cache: if enable_txn_cache {
                 Some(TxnPartitionCache::default())
@@ -217,6 +222,7 @@ impl<'a> KvTxn<'a> {
             },
             partition_scan_count: 0,
             partition_metadata_batch_get_count: 0,
+            partition_hints_batch_get_count: 0,
         }
     }
 }
@@ -818,6 +824,11 @@ impl KvTxn<'_> {
         self.partition_metadata_batch_get_count
     }
 
+    #[cfg(test)]
+    fn partition_hints_batch_get_count_for_test(&self) -> usize {
+        self.partition_hints_batch_get_count
+    }
+
     #[inline]
     fn get_cached_partition(&mut self, key: CachedPartitionKey) -> Option<Arc<Partition>> {
         self.with_partition_cache(|cache| cache.get(key)).flatten()
@@ -839,14 +850,14 @@ impl KvTxn<'_> {
         search_set: &mut SearchSet,
         distance_metric: DistanceMetric,
     ) -> Result<(), Error> {
-        let mut to_load = Vec::new();
+        let mut to_load = Vec::with_capacity(to_search.len());
         for item in to_search.iter() {
             let cache_key = CachedPartitionKey::new(item.key, item.exclude_leaf_vectors);
             if self.get_cached_partition(cache_key).is_none() {
                 to_load.push(item.clone());
             }
         }
-        let metadatas_by_partition = self.batch_get_partition_metadatas(&to_load).await?;
+        let mut metadatas_by_partition = self.batch_get_partition_metadatas(&to_load).await?;
 
         // Load partitions and perform search.
         for item in to_search.iter_mut() {
@@ -856,8 +867,8 @@ impl KvTxn<'_> {
             let partition = match self.get_cached_partition(cache_key) {
                 Some(partition) => partition,
                 None => {
-                    let metadata = match metadatas_by_partition.get(&partition_key) {
-                        Some(metadata) => metadata.clone(),
+                    let metadata = match metadatas_by_partition.remove(&partition_key) {
+                        Some(metadata) => metadata,
                         None => match self.get_partition_metadata(partition_key, false).await {
                             Ok(metadata) => metadata,
                             Err(Error::PartitionNotFound(_)) => {
@@ -921,7 +932,12 @@ impl KvTxn<'_> {
                 continue;
             };
 
-            if let Some(partition) = cache.get(item.key, item.exclude_leaf_vectors, data_version) {
+            if let Some(partition) = cache.get(
+                self.process_cache_index_key,
+                item.key,
+                item.exclude_leaf_vectors,
+                data_version,
+            ) {
                 crate::metrics::SPFRESH_PARTITION_CACHE_HIT_TOTAL
                     .with_label_values(&[level_is_leaf_label(partition.level())])
                     .inc();
@@ -931,14 +947,14 @@ impl KvTxn<'_> {
 
         // 2) Load missing partitions from TiKV (state+centroid + scan) and insert into
         //    caches.
-        let mut to_load = Vec::new();
+        let mut to_load = Vec::with_capacity(to_search.len());
         for item in to_search.iter() {
             let cache_key = CachedPartitionKey::new(item.key, item.exclude_leaf_vectors);
             if !cached_partitions.contains_key(&cache_key) {
                 to_load.push(item.clone());
             }
         }
-        let metadatas_by_partition = self.batch_get_partition_metadatas(&to_load).await?;
+        let mut metadatas_by_partition = self.batch_get_partition_metadatas(&to_load).await?;
 
         for item in to_search.iter_mut() {
             let partition_key = item.key;
@@ -950,7 +966,12 @@ impl KvTxn<'_> {
                     let process_cached = if let Some(&data_version) =
                         data_versions_by_partition.get(&partition_key)
                     {
-                        cache.get(partition_key, exclude_leaf_vectors, data_version)
+                        cache.get(
+                            self.process_cache_index_key,
+                            partition_key,
+                            exclude_leaf_vectors,
+                            data_version,
+                        )
                     } else {
                         None
                     };
@@ -962,8 +983,8 @@ impl KvTxn<'_> {
                         cached_partitions.insert(cache_key, partition.clone());
                         partition
                     } else {
-                        let metadata = match metadatas_by_partition.get(&partition_key) {
-                            Some(metadata) => metadata.clone(),
+                        let metadata = match metadatas_by_partition.remove(&partition_key) {
+                            Some(metadata) => metadata,
                             None => match self.get_partition_metadata(partition_key, false).await {
                                 Ok(metadata) => metadata,
                                 Err(Error::PartitionNotFound(_)) => {
@@ -990,6 +1011,7 @@ impl KvTxn<'_> {
                         if let Some(&data_version) = data_versions_by_partition.get(&partition_key)
                         {
                             cache.insert(
+                                self.process_cache_index_key,
                                 partition_key,
                                 exclude_leaf_vectors,
                                 data_version,
@@ -1045,6 +1067,10 @@ impl KvTxn<'_> {
         if partition_keys.is_empty() {
             return Ok(HashMap::new());
         }
+
+        self.partition_hints_batch_get_count += 1;
+        crate::metrics::SPFRESH_PARTITION_CACHE_HINT_BATCH_GET_TOTAL.inc();
+        crate::metrics::SPFRESH_PARTITION_CACHE_HINT_KEYS_TOTAL.inc_by(partition_keys.len() as u64);
 
         let mut keys = Vec::with_capacity(partition_keys.len());
         for partition_key in partition_keys {
@@ -1544,7 +1570,18 @@ mod tests {
 
         let mut raw_txn = client.begin_txn().await.unwrap();
         let add_start_ts = raw_txn.start_timestamp().version();
-        let mut kv_txn = KvTxn::new(&mut *raw_txn, &prefix, &empty_vec, None, false);
+        let mut kv_txn = KvTxn::new(
+            &mut *raw_txn,
+            &prefix,
+            &empty_vec,
+            None,
+            IndexKey {
+                keyspace_id: 0,
+                table_id: 0,
+                index_id: 0,
+            },
+            false,
+        );
         kv_txn
             .add_to_partition(p_key, metadata.level, vec.as_ref(), child_key.clone())
             .await
@@ -1571,7 +1608,18 @@ mod tests {
 
         let mut raw_txn = client.begin_txn().await.unwrap();
         let remove_start_ts = raw_txn.start_timestamp().version();
-        let mut kv_txn = KvTxn::new(&mut *raw_txn, &prefix, &empty_vec, None, false);
+        let mut kv_txn = KvTxn::new(
+            &mut *raw_txn,
+            &prefix,
+            &empty_vec,
+            None,
+            IndexKey {
+                keyspace_id: 0,
+                table_id: 0,
+                index_id: 0,
+            },
+            false,
+        );
         kv_txn
             .remove_from_partition(p_key, metadata.level, child_key)
             .await
@@ -1724,7 +1772,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_to_partition_rejects_disallowed_state() {
+    async fn test_kvtxn_add_to_partition_rejects_disallowed_state() {
         let store = new_mock_store().await;
         let p_key = 1;
         let mut metadata = new_metadata_for_test(p_key);
@@ -1771,11 +1819,9 @@ mod tests {
         let mut search_set = search_set_with_limit(10);
 
         let mut to_search = [PartitionToSearch {
-            key: p_key,
-            count: 0,
-            exclude_leaf_vectors: false,
             level: metadata.level,
             state_details: metadata.state_details.clone(),
+            ..default_partition_to_search(p_key)
         }];
         let child_key_0_for_assert = child_keys[0].clone(); // Clone for assertion
 
@@ -1795,6 +1841,54 @@ mod tests {
                     assert!(search_set.count() > 0);
                     let top = search_set.pop_best_result().unwrap();
                     assert_eq!(top.child_key, child_key_0_for_assert);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_search_partitions_omits_vectors_when_include_vectors_false() {
+        let store = new_mock_store().await;
+        let p_key = 1;
+        let metadata = create_ready_partition(&store, p_key).await;
+
+        let vectors = [Vector::copy_from_f32(&[1.0, 2.0])];
+        let child_keys = [ChildKey::VectorKey(Bytes::from(vec![1]))];
+        store
+            .try_add_to_partition(p_key, &vectors, &child_keys, &metadata)
+            .await
+            .unwrap();
+
+        let query_vector = Vector::copy_from_f32(&[1.1, 2.1]);
+        let mut search_set = search_set_with_limit(10);
+        search_set.include_vectors = false;
+        // Make the expectation explicit: even when "return original vectors" is
+        // enabled, `include_vectors=false` must omit vectors entirely.
+        search_set.return_original_vectors = true;
+
+        let mut to_search = [PartitionToSearch {
+            level: metadata.level,
+            state_details: metadata.state_details.clone(),
+            ..default_partition_to_search(p_key)
+        }];
+
+        store
+            .run_transaction_typed(move |txn| {
+                Box::pin(async move {
+                    txn.search_partitions(
+                        &mut to_search,
+                        query_vector.as_ref(),
+                        &mut search_set,
+                        crate::DistanceMetric::L2Squared,
+                    )
+                    .await
+                    .unwrap();
+
+                    assert_eq!(to_search[0].count, 1);
+                    let top = search_set.pop_best_result().expect("expected a result");
+                    assert!(top.vector.is_none());
                     Ok(())
                 })
             })
@@ -1828,7 +1922,18 @@ mod tests {
         let empty_vec = Vector::zeros(3);
         let mut raw_txn = client.begin_txn().await.unwrap();
         // This test explicitly verifies txn cache behavior, so enable it.
-        let mut kv_txn = KvTxn::new(&mut *raw_txn, &prefix, &empty_vec, None, true);
+        let mut kv_txn = KvTxn::new(
+            &mut *raw_txn,
+            &prefix,
+            &empty_vec,
+            None,
+            IndexKey {
+                keyspace_id: 0,
+                table_id: 0,
+                index_id: 0,
+            },
+            true,
+        );
 
         let query_vector = Vector::copy_from_f32(&[1.1, 2.1]);
         let mut first_search_set = search_set_with_limit(10);
@@ -1894,7 +1999,18 @@ mod tests {
         let empty_vec = Vector::zeros(3);
         let mut raw_txn = client.begin_txn().await.unwrap();
         // This test explicitly verifies txn cache invalidation behavior, so enable it.
-        let mut kv_txn = KvTxn::new(&mut *raw_txn, &prefix, &empty_vec, None, true);
+        let mut kv_txn = KvTxn::new(
+            &mut *raw_txn,
+            &prefix,
+            &empty_vec,
+            None,
+            IndexKey {
+                keyspace_id: 0,
+                table_id: 0,
+                index_id: 0,
+            },
+            true,
+        );
 
         let query_vector = Vector::copy_from_f32(&[1.1, 2.1]);
         let mut search_set = search_set_with_limit(10);
@@ -1971,6 +2087,11 @@ mod tests {
             &prefix,
             &empty_vec,
             Some(process_cache.clone()),
+            IndexKey {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
             false,
         );
 
@@ -1986,6 +2107,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kv_txn_1.partition_metadata_batch_get_count_for_test(), 1);
+        assert_eq!(kv_txn_1.partition_hints_batch_get_count_for_test(), 1);
         assert_eq!(kv_txn_1.partition_scan_count_for_test(), 1);
         assert_eq!(to_search_1[0].count, 2);
 
@@ -1995,6 +2117,11 @@ mod tests {
             &prefix,
             &empty_vec,
             Some(process_cache.clone()),
+            IndexKey {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
             false,
         );
 
@@ -2010,8 +2137,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Cache should eliminate the KV scan in the second snapshot transaction.
+        // Cache should eliminate the metadata/partition scan in the second
+        // snapshot transaction, but still validates cached entries via hints.
         assert_eq!(kv_txn_2.partition_metadata_batch_get_count_for_test(), 0);
+        assert_eq!(kv_txn_2.partition_hints_batch_get_count_for_test(), 1);
         assert_eq!(kv_txn_2.partition_scan_count_for_test(), 0);
         assert_eq!(to_search_2[0].count, 2);
     }
@@ -2049,6 +2178,11 @@ mod tests {
             &prefix,
             &empty_vec,
             Some(process_cache.clone()),
+            IndexKey {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
             false,
         );
         let mut search_set_1 = search_set_with_limit(10);
@@ -2079,6 +2213,11 @@ mod tests {
             &prefix,
             &empty_vec,
             Some(process_cache),
+            IndexKey {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
             false,
         );
         let mut search_set_2 = search_set_with_limit(10);
@@ -2129,6 +2268,11 @@ mod tests {
             &prefix,
             &empty_vec,
             Some(process_cache.clone()),
+            IndexKey {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
             false,
         );
         let mut search_set_1 = search_set_with_limit(10);
@@ -2154,6 +2298,11 @@ mod tests {
             &prefix,
             &empty_vec,
             Some(process_cache),
+            IndexKey {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
             false,
         );
         let mut search_set_2 = search_set_with_limit(10);

@@ -20,6 +20,17 @@ use crate::{
     vector::{measure_distance, normalize_in_place},
 };
 
+fn expected_metadata_for_cas(metadata: &PartitionMetadata) -> PartitionMetadata {
+    // `Store` compare-and-swap operations only validate `level` + `state_details`.
+    // The centroid is immutable and stored separately, so cloning it here is
+    // wasted work (and can be expensive for large dims).
+    PartitionMetadata {
+        level: metadata.level,
+        centroid: Vector::from(Vec::new()),
+        state_details: metadata.state_details,
+    }
+}
+
 impl FixupWorker {
     async fn maybe_enqueue_split_fixup_for_ready_partition(
         &self,
@@ -161,6 +172,9 @@ impl FixupWorker {
                 Err(FixupError::RetryableAborted(reason)) => {
                     if !self.single_step && retries < MAX_RETRIES {
                         retries += 1;
+                        crate::metrics::SPFRESH_FIXUP_RETRY_TOTAL
+                            .with_label_values(&["split"])
+                            .inc();
                         let index = self.upgrade_index()?;
                         let base = std::cmp::max(
                             index.options.stalled_op_timeout,
@@ -182,6 +196,9 @@ impl FixupWorker {
                         continue;
                     }
 
+                    crate::metrics::SPFRESH_FIXUP_ABORTED_TOTAL
+                        .with_label_values(&["split", "retryable_aborted"])
+                        .inc();
                     info!(
                         "split_partition aborted for partition {}: {}",
                         partition_key, reason
@@ -189,6 +206,9 @@ impl FixupWorker {
                     return Ok(());
                 }
                 Err(FixupError::Aborted(e)) => {
+                    crate::metrics::SPFRESH_FIXUP_ABORTED_TOTAL
+                        .with_label_values(&["split", "aborted"])
+                        .inc();
                     info!(
                         "split_partition aborted for partition {}: {}",
                         partition_key, e
@@ -249,7 +269,7 @@ impl FixupWorker {
 
         // State: Ready -> Splitting
         if metadata.state_details.state == PartitionState::Ready {
-            let expected = metadata.clone();
+            let expected = expected_metadata_for_cas(&metadata);
             let target1 = index
                 .store
                 .make_partition_key()
@@ -336,7 +356,7 @@ impl FixupWorker {
                     )
                     .await?;
 
-                let expected = metadata.clone();
+                let expected = expected_metadata_for_cas(&metadata);
                 metadata
                     .state_details
                     .make_draining_for_split(left_partition_key, right_partition_key);
@@ -373,7 +393,9 @@ impl FixupWorker {
                     .try_get_partition_metadata(&mut to_get)
                     .await
                     .map_err(map_store_error)?;
-                (to_get[0].get_metadata(), to_get[1].get_metadata())
+                let left_metadata = to_get[0].take_metadata();
+                let right_metadata = to_get[1].take_metadata();
+                (left_metadata, right_metadata)
             } else {
                 return Ok(());
             };
@@ -441,14 +463,14 @@ impl FixupWorker {
             self.clear_partition(partition_key, &metadata).await?;
 
             if parent_partition_key != INVALID_KEY {
-                let expected = metadata.clone();
+                let expected = expected_metadata_for_cas(&metadata);
                 metadata
                     .state_details
                     .make_deleting_for_split(left_partition_key, right_partition_key);
                 self.update_metadata(partition_key, &metadata, &expected)
                     .await?;
             } else {
-                let expected = metadata.clone();
+                let expected = expected_metadata_for_cas(&metadata);
                 metadata.level += 1;
                 metadata
                     .state_details
@@ -460,13 +482,13 @@ impl FixupWorker {
 
         if metadata.state_details.state == PartitionState::DeletingForSplit {
             if left_metadata.state_details.state == PartitionState::Updating {
-                let expected = left_metadata.clone();
+                let expected = expected_metadata_for_cas(&left_metadata);
                 left_metadata.state_details.make_ready();
                 self.update_metadata(left_partition_key, &left_metadata, &expected)
                     .await?;
             }
             if right_metadata.state_details.state == PartitionState::Updating {
-                let expected = right_metadata.clone();
+                let expected = expected_metadata_for_cas(&right_metadata);
                 right_metadata.state_details.make_ready();
                 self.update_metadata(right_partition_key, &right_metadata, &expected)
                     .await?;
@@ -526,7 +548,7 @@ impl FixupWorker {
             self.add_target_partition_to_root(right_partition_key, &metadata, &right_metadata)
                 .await?;
 
-            let expected = metadata.clone();
+            let expected = expected_metadata_for_cas(&metadata);
             metadata.state_details.make_ready();
             self.update_metadata(partition_key, &metadata, &expected)
                 .await?;
@@ -964,21 +986,20 @@ impl FixupWorker {
         root_metadata: &PartitionMetadata,
         metadata: &PartitionMetadata,
     ) -> FixupResult<()> {
+        if metadata.state_details.state != PartitionState::Updating {
+            self.maybe_enqueue_split_fixup_for_ready_partition(ROOT_KEY, partition_key, metadata)
+                .await?;
+            return Ok(());
+        }
+
         let mut metadata = metadata.clone();
-        if metadata.state_details.state == PartitionState::Updating {
-            self.add_to_parent_partition(
-                ROOT_KEY,
-                root_metadata,
-                &metadata.centroid,
-                partition_key,
-            )
+        self.add_to_parent_partition(ROOT_KEY, root_metadata, &metadata.centroid, partition_key)
             .await?;
 
-            let expected = metadata.clone();
-            metadata.state_details.make_ready();
-            self.update_metadata(partition_key, &metadata, &expected)
-                .await?;
-        }
+        let expected = expected_metadata_for_cas(&metadata);
+        metadata.state_details.make_ready();
+        self.update_metadata(partition_key, &metadata, &expected)
+            .await?;
 
         self.maybe_enqueue_split_fixup_for_ready_partition(ROOT_KEY, partition_key, &metadata)
             .await?;
@@ -1333,7 +1354,7 @@ impl FixupWorker {
             .try_get_partition_metadata(&mut to_get)
             .await
             .map_err(map_store_error)?;
-        Ok(to_get[0].get_metadata())
+        Ok(to_get[0].take_metadata())
     }
 
     /// Adds a child partition reference (centroid + key) to a parent partition.
@@ -1470,9 +1491,8 @@ mod tests {
         kvstore::KvStore,
         partition::ROOT_KEY,
         partition_meta::{LEAF_LEVEL, SECOND_LEVEL},
-        search_set::SearchSet,
         store::Store,
-        test_util::new_mock_store_arc,
+        test_util::{new_mock_store_arc, search_set_with_limit},
     };
 
     struct TestContext {
@@ -1620,8 +1640,7 @@ mod tests {
                 move |txn| {
                     Box::pin(async move {
                         let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
-                        let mut search_set = SearchSet::new();
-                        search_set.max_results = 1024;
+                        let mut search_set = search_set_with_limit(1024);
                         index
                             .search(
                                 &mut ctx,
@@ -1892,7 +1911,7 @@ mod tests {
             PartitionState::DeletingForSplit
         );
 
-        let state = source_partition.metadata().state_details.clone();
+        let state = source_partition.metadata().state_details;
         let targets = [state.target1, state.target2];
         assert!(targets[0] != INVALID_KEY && targets[1] != INVALID_KEY);
 
@@ -2042,7 +2061,7 @@ mod tests {
         assert_eq!(new_children_count, 2);
 
         let split_partition = ctx.index.store.try_get_partition(split_key).await.unwrap();
-        let state = split_partition.metadata().state_details.clone();
+        let state = split_partition.metadata().state_details;
         let targets = [state.target1, state.target2];
         let mut target_keys = std::collections::HashSet::new();
         for target in targets {
@@ -2123,7 +2142,7 @@ mod tests {
         );
 
         let split_partition = ctx.index.store.try_get_partition(split_key).await.unwrap();
-        let state = split_partition.metadata().state_details.clone();
+        let state = split_partition.metadata().state_details;
         let targets = [state.target1, state.target2];
         let mut moved_found = false;
         for target in targets {
@@ -2380,7 +2399,7 @@ mod tests {
         .await;
 
         let source = ctx.index.store.try_get_partition(p_key).await.unwrap();
-        let state = source.metadata().state_details.clone();
+        let state = source.metadata().state_details;
         let targets = [state.target1, state.target2];
         assert!(targets[0] != INVALID_KEY && targets[1] != INVALID_KEY);
 
@@ -2755,7 +2774,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_to_partition_rejects_disallowed_state() {
+    async fn test_worker_add_to_partition_rejects_disallowed_state() {
         let ctx = setup_test_context(false).await;
         let (p_key, _meta) = create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![0.0], 0).await;
 

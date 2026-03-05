@@ -344,6 +344,7 @@ fn start_server_impl(
             thread_pool.clone(),
             &config.data_dir,
             coprocessor_limiter.clone(),
+            config.spfresh_partition_cache_capacity,
             config.vector_load.clone(),
         )
         .unwrap(),
@@ -909,6 +910,9 @@ pub struct Config {
     /// Enable columnar reader. Default is false.
     pub read_columnar: bool,
 
+    /// Process-wide SPFresh partition-cache capacity.
+    pub spfresh_partition_cache_capacity: AbsoluteOrPercentSize,
+
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
     // Embedded configurations must be placed at the end of the struct.
@@ -974,6 +978,7 @@ impl Default for Config {
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
+            spfresh_partition_cache_capacity: AbsoluteOrPercentSize::Percent(50.0),
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),

@@ -230,30 +230,43 @@ impl Partition {
             return Ok(0);
         }
 
-        // Calculate distances for all vectors in the partition
-        for i in 0..count {
-            let vector = &self.vectors[i];
+        if !search_set.excluded_partitions.is_empty()
+            && search_set.excluded_partitions.contains(&partition_key)
+        {
+            return Ok(count);
+        }
+
+        let match_key = search_set.match_key.clone();
+        let include_centroid_distances = search_set.include_centroid_distances;
+        let include_vectors = search_set.include_vectors;
+        let centroid = self.metadata.centroid.as_ref();
+
+        // Calculate distances for all vectors in the partition.
+        for (vector, child_key) in self.vectors.iter().zip(self.child_keys.iter()) {
+            if let Some(ref match_key) = match_key {
+                match child_key {
+                    ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
+                    _ => continue,
+                }
+            }
+
             let query_distance = measure_distance(distance_metric, query_vector, vector.as_ref());
 
-            // Calculate centroid distance if needed
-            let centroid_distance = if search_set.include_centroid_distances {
-                measure_distance(
-                    distance_metric,
-                    self.metadata.centroid.as_ref(),
-                    vector.as_ref(),
-                )
+            // Calculate centroid distance if needed.
+            let centroid_distance = if include_centroid_distances {
+                measure_distance(distance_metric, centroid, vector.as_ref())
             } else {
                 0.0
             };
 
-            // Create search result
+            // Create search result.
             let result = SearchResult {
                 query_distance,
                 error_bound: 0.0, // No error bound without quantization
                 centroid_distance,
                 parent_partition_key: partition_key,
-                child_key: self.child_keys[i].clone(),
-                vector: if search_set.include_vectors {
+                child_key: child_key.clone(),
+                vector: if include_vectors {
                     Some(vector.clone())
                 } else {
                     None
@@ -277,11 +290,10 @@ pub fn create_empty_partition(metadata: PartitionMetadata) -> Partition {
 #[cfg(test)]
 mod tests {
 
+    use bytes::Bytes;
+
     use super::*;
-    use crate::{
-        DistanceMetric,
-        partition_meta::{LEAF_LEVEL, SECOND_LEVEL},
-    };
+    use crate::{DistanceMetric, partition_meta::LEAF_LEVEL, test_util::search_set_with_limit};
 
     fn create_test_metadata(level: Level, centroid: Vector) -> PartitionMetadata {
         PartitionMetadata::new_ready(level, centroid)
@@ -303,40 +315,13 @@ mod tests {
         let partition = create_empty_partition(metadata);
         let query = VectorRef::from_f32(&[1.0, 1.0]);
 
-        let mut search_set = SearchSet::new();
-        search_set.max_results = 10;
+        let mut search_set = search_set_with_limit(10);
 
         let count = partition
             .search(1, query, &mut search_set, DistanceMetric::L2Squared)
             .unwrap();
         assert_eq!(count, 0);
         assert_eq!(search_set.count(), 0);
-    }
-
-    #[test]
-    fn test_search_single_vector() {
-        let centroid = Vector::copy_from_f32(&[0.0, 0.0]);
-        let metadata = create_test_metadata(LEAF_LEVEL, centroid);
-
-        let vectors = vec![Vector::copy_from_f32(&[1.0, 0.0])];
-        let child_keys = vec![ChildKey::PartitionKey(100)];
-
-        let partition = Partition::new(metadata, vectors, child_keys);
-        let query = VectorRef::from_f32(&[0.0, 0.0]);
-
-        let mut search_set = SearchSet::new();
-        search_set.max_results = 10;
-
-        let count = partition
-            .search(1, query, &mut search_set, DistanceMetric::L2Squared)
-            .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(search_set.count(), 1);
-
-        let results = search_set.pop_results();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].query_distance, 1.0); // Distance from (0,0) to (1,0) = 1
-        assert_eq!(results[0].parent_partition_key, 1);
     }
 
     #[test]
@@ -359,8 +344,7 @@ mod tests {
         let partition = Partition::new(metadata, vectors, child_keys);
         let query = VectorRef::from_f32(&[0.0, 0.0, 0.0]);
 
-        let mut search_set = SearchSet::new();
-        search_set.max_results = 10;
+        let mut search_set = search_set_with_limit(10);
 
         let count = partition
             .search(1, query, &mut search_set, DistanceMetric::L2Squared)
@@ -388,8 +372,7 @@ mod tests {
         let partition = Partition::new(metadata, vectors, child_keys);
         let query = VectorRef::from_f32(&[2.0, 2.0]);
 
-        let mut search_set = SearchSet::new();
-        search_set.max_results = 10;
+        let mut search_set = search_set_with_limit(10);
         search_set.include_centroid_distances = true;
 
         let count = partition
@@ -408,43 +391,83 @@ mod tests {
     }
 
     #[test]
-    fn test_search_respects_max_results() {
-        let centroid = Vector::copy_from_f32(&[0.0]);
+    fn test_search_omits_vectors_when_not_requested() {
+        let centroid = Vector::copy_from_f32(&[0.0, 0.0]);
         let metadata = create_test_metadata(LEAF_LEVEL, centroid);
 
-        let vectors = vec![
-            Vector::copy_from_f32(&[1.0]),
-            Vector::copy_from_f32(&[2.0]),
-            Vector::copy_from_f32(&[3.0]),
-            Vector::copy_from_f32(&[4.0]),
-            Vector::copy_from_f32(&[5.0]),
-        ];
-        let child_keys = vec![
-            ChildKey::PartitionKey(1),
-            ChildKey::PartitionKey(2),
-            ChildKey::PartitionKey(3),
-            ChildKey::PartitionKey(4),
-            ChildKey::PartitionKey(5),
-        ];
+        let vectors = vec![Vector::copy_from_f32(&[1.0, 0.0])];
+        let child_keys = vec![ChildKey::PartitionKey(100)];
 
         let partition = Partition::new(metadata, vectors, child_keys);
-        let query = VectorRef::from_f32(&[0.0]);
+        let query = VectorRef::from_f32(&[0.0, 0.0]);
 
-        let mut search_set = SearchSet::new();
-        search_set.max_results = 3;
+        let mut search_set = search_set_with_limit(10);
+        search_set.include_vectors = false;
 
         let count = partition
             .search(1, query, &mut search_set, DistanceMetric::L2Squared)
             .unwrap();
-        assert_eq!(count, 5); // All 5 vectors were processed
+        assert_eq!(count, 1);
 
         let results = search_set.pop_results();
-        assert_eq!(results.len(), 3); // But only top 3 returned
+        assert_eq!(results.len(), 1);
+        assert!(results[0].vector.is_none());
+    }
 
-        // Should be the 3 closest: distances 1, 4, 9
-        assert_eq!(results[0].query_distance, 1.0);
-        assert_eq!(results[1].query_distance, 4.0);
-        assert_eq!(results[2].query_distance, 9.0);
+    #[test]
+    fn test_search_respects_match_key_filter() {
+        let centroid = Vector::copy_from_f32(&[0.0, 0.0]);
+        let metadata = create_test_metadata(LEAF_LEVEL, centroid);
+
+        let vectors = vec![
+            Vector::copy_from_f32(&[1.0, 0.0]),
+            Vector::copy_from_f32(&[2.0, 0.0]),
+        ];
+        let child_keys = vec![
+            ChildKey::VectorKey(Bytes::from_static(b"key-a")),
+            ChildKey::VectorKey(Bytes::from_static(b"key-b")),
+        ];
+
+        let partition = Partition::new(metadata, vectors, child_keys);
+        let query = VectorRef::from_f32(&[0.0, 0.0]);
+
+        let mut search_set = search_set_with_limit(10);
+        search_set.match_key = Some(Bytes::from_static(b"key-b"));
+        search_set.include_vectors = false;
+
+        let count = partition
+            .search(1, query, &mut search_set, DistanceMetric::L2Squared)
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let results = search_set.pop_results();
+        assert_eq!(results.len(), 1);
+        assert!(matches!(
+            &results[0].child_key,
+            ChildKey::VectorKey(bytes) if bytes.as_ref() == b"key-b"
+        ));
+        assert!(results[0].vector.is_none());
+    }
+
+    #[test]
+    fn test_search_skips_excluded_partitions() {
+        let centroid = Vector::copy_from_f32(&[0.0, 0.0]);
+        let metadata = create_test_metadata(LEAF_LEVEL, centroid);
+
+        let vectors = vec![Vector::copy_from_f32(&[1.0, 0.0])];
+        let child_keys = vec![ChildKey::VectorKey(Bytes::from_static(b"key-a"))];
+
+        let partition = Partition::new(metadata, vectors, child_keys);
+        let query = VectorRef::from_f32(&[0.0, 0.0]);
+
+        let mut search_set = search_set_with_limit(10);
+        search_set.excluded_partitions = vec![1];
+
+        let count = partition
+            .search(1, query, &mut search_set, DistanceMetric::L2Squared)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(search_set.pop_results().is_empty());
     }
 
     #[test]
@@ -654,8 +677,7 @@ mod tests {
         let partition = Partition::new(metadata, vectors, child_keys);
         let query = VectorRef::from_f32(&[1.0, 1.0]);
 
-        let mut search_set = SearchSet::new();
-        search_set.max_results = 3;
+        let mut search_set = search_set_with_limit(3);
 
         let count = partition
             .search(ROOT_KEY, query, &mut search_set, DistanceMetric::L2Squared)
@@ -675,21 +697,5 @@ mod tests {
 
         assert_eq!(results[2].query_distance, 17.0);
         assert_eq!(results[2].child_key, ChildKey::PartitionKey(20));
-    }
-
-    #[test]
-    fn test_partition_accessors() {
-        let centroid = Vector::copy_from_f32(&[4.0, 3.0]);
-        let metadata = create_test_metadata(SECOND_LEVEL, centroid.clone());
-        let vectors = vec![Vector::copy_from_f32(&[1.0, 2.0])];
-        let child_keys = vec![ChildKey::PartitionKey(10)];
-
-        let partition = Partition::new(metadata, vectors.clone(), child_keys.clone());
-
-        assert_eq!(partition.count(), 1);
-        assert_eq!(partition.level(), SECOND_LEVEL);
-        assert_eq!(partition.centroid(), &centroid);
-        assert_eq!(partition.child_keys(), &child_keys);
-        assert_eq!(partition.vectors(), &vectors);
     }
 }

@@ -152,26 +152,38 @@ type ForUpdateFuture<'a, T> = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::result::Result<T, tikv_client::Error>> + Send + 'a>,
 >;
 
-async fn for_update_with_retry<T, R, Op>(
+async fn for_update_with_retry<T, R, Op, ContextFn>(
     txn: &mut T,
-    context: String,
+    context_fn: ContextFn,
     max_retries: usize,
     mut op: Op,
 ) -> Result<R>
 where
     for<'a> Op: FnMut(&'a mut T) -> ForUpdateFuture<'a, R>,
+    ContextFn: FnOnce() -> String,
 {
     use std::time::Duration;
 
     const RESOLVE_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(5);
     const RESOLVE_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(200);
 
+    let mut context: Option<String> = None;
+    let mut context_fn = Some(context_fn);
     let mut remaining = max_retries;
     let mut resolve_lock_backoff = RESOLVE_LOCK_INITIAL_BACKOFF;
     loop {
         match op(txn).await {
             Ok(v) => return Ok(v),
             Err(e) => {
+                if context.is_none() {
+                    let make_context = context_fn
+                        .take()
+                        .expect("context_fn must be available on first error");
+                    context = Some(make_context());
+                }
+                let context = context
+                    .as_ref()
+                    .expect("context must be populated on error");
                 let err = map_tikv_error_with_context(e, context.clone());
                 if is_pessimistic_retry_error(&err) {
                     remaining = remaining.saturating_sub(1);
@@ -202,11 +214,11 @@ where
 
 async fn get_for_update_with_retry<T: RawForUpdate + Send>(
     txn: &mut T,
-    key: Key,
-    context: String,
+    key: &Key,
+    context_fn: impl FnOnce() -> String,
     max_retries: usize,
 ) -> Result<Option<Vec<u8>>> {
-    for_update_with_retry(txn, context, max_retries, |txn| {
+    for_update_with_retry(txn, context_fn, max_retries, |txn| {
         txn.get_for_update_raw(key.clone())
     })
     .await
@@ -214,15 +226,15 @@ async fn get_for_update_with_retry<T: RawForUpdate + Send>(
 
 async fn batch_get_for_update_with_retry<T: RawForUpdate + Send>(
     txn: &mut T,
-    keys: Vec<Key>,
-    context: String,
+    keys: &[Key],
+    context_fn: impl FnOnce() -> String,
     max_retries: usize,
 ) -> Result<Vec<KvPair>> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    for_update_with_retry(txn, context, max_retries, |txn| {
-        txn.batch_get_for_update_raw(keys.clone())
+    for_update_with_retry(txn, context_fn, max_retries, |txn| {
+        txn.batch_get_for_update_raw(keys.to_vec())
     })
     .await
 }
@@ -428,10 +440,15 @@ impl KvClientTxnTrait for KvClientTxn {
         //
         // `tikv-client` does not currently retry this automatically, so we
         // retry here to match the expected `SELECT ... FOR UPDATE` behavior.
-        let context = format!("get_for_update(key={:?})", key);
         const OP: &str = "txn_get_for_update";
         let start = Instant::now();
-        let res = get_for_update_with_retry(&mut self.txn, key, context, 32).await;
+        let res = get_for_update_with_retry(
+            &mut self.txn,
+            &key,
+            || format!("get_for_update(key={:?})", key),
+            32,
+        )
+        .await;
         let result = if res.is_ok() {
             RPC_RESULT_OK
         } else {
@@ -474,10 +491,15 @@ impl KvClientTxnTrait for KvClientTxn {
         // callers are expected to retry with a newer per-request `for_update_ts`.
         // `tikv-client` does not currently retry these for `batch_get_for_update`,
         // so we handle them here.
-        let context = format!("batch_get_for_update(keys={:?})", keys);
         const OP: &str = "txn_batch_get_for_update";
         let start = Instant::now();
-        let res = batch_get_for_update_with_retry(&mut self.txn, keys, context, 32).await;
+        let res = batch_get_for_update_with_retry(
+            &mut self.txn,
+            &keys,
+            || format!("batch_get_for_update(keys={:?})", keys),
+            32,
+        )
+        .await;
         let result = if res.is_ok() {
             RPC_RESULT_OK
         } else {
@@ -724,6 +746,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn for_update_with_retry_does_not_build_context_on_success() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct StubTxn;
+
+        #[async_trait]
+        impl RawForUpdate for StubTxn {
+            async fn get_for_update_raw(
+                &mut self,
+                _key: Key,
+            ) -> std::result::Result<Option<Vec<u8>>, tikv_client::Error> {
+                Ok(Some(b"v".to_vec()))
+            }
+        }
+
+        let key: Key = b"k".to_vec().into();
+        let context_built = Arc::new(AtomicBool::new(false));
+        let context_built_clone = context_built.clone();
+
+        let mut txn = StubTxn;
+        let res = get_for_update_with_retry(
+            &mut txn,
+            &key,
+            || {
+                context_built_clone.store(true, Ordering::Relaxed);
+                "context".to_string()
+            },
+            3,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res, Some(b"v".to_vec()));
+        assert!(
+            !context_built.load(Ordering::Relaxed),
+            "context closure should not run on the success path"
+        );
+    }
+
+    #[tokio::test]
     async fn get_for_update_with_retry_retries_resolve_lock_error() {
         struct StubTxn {
             attempts: usize,
@@ -748,11 +810,15 @@ mod tests {
         }
 
         let key: Key = b"k".to_vec().into();
-        let context = format!("get_for_update(key={:?})", key);
         let mut txn = StubTxn { attempts: 0 };
-        let res = get_for_update_with_retry(&mut txn, key, context, 3)
-            .await
-            .unwrap();
+        let res = get_for_update_with_retry(
+            &mut txn,
+            &key,
+            || format!("get_for_update(key={:?})", key),
+            3,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(txn.attempts, 2);
         assert_eq!(res, Some(b"v".to_vec()));
@@ -779,11 +845,15 @@ mod tests {
         }
 
         let key: Key = b"k".to_vec().into();
-        let context = format!("get_for_update(key={:?})", key);
         let mut txn = StubTxn { attempts: 0 };
-        let err = get_for_update_with_retry(&mut txn, key, context, 2)
-            .await
-            .unwrap_err();
+        let err = get_for_update_with_retry(
+            &mut txn,
+            &key,
+            || format!("get_for_update(key={:?})", key),
+            2,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(txn.attempts, 2);
         assert!(is_resolve_lock_error(&err));
@@ -815,11 +885,15 @@ mod tests {
         }
 
         let key: Key = b"k".to_vec().into();
-        let context = format!("get_for_update(key={:?})", key);
         let mut txn = StubTxn { attempts: 0 };
-        let res = get_for_update_with_retry(&mut txn, key, context, 3)
-            .await
-            .unwrap();
+        let res = get_for_update_with_retry(
+            &mut txn,
+            &key,
+            || format!("get_for_update(key={:?})", key),
+            3,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(txn.attempts, 2);
         assert_eq!(res, Some(b"v".to_vec()));
@@ -847,11 +921,15 @@ mod tests {
         }
 
         let key: Key = b"k".to_vec().into();
-        let context = format!("get_for_update(key={:?})", key);
         let mut txn = StubTxn { attempts: 0 };
-        let err = get_for_update_with_retry(&mut txn, key, context, 3)
-            .await
-            .unwrap_err();
+        let err = get_for_update_with_retry(
+            &mut txn,
+            &key,
+            || format!("get_for_update(key={:?})", key),
+            3,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(txn.attempts, 1);
         assert!(!is_pessimistic_retry_error(&err));
@@ -892,11 +970,15 @@ mod tests {
 
         let key: Key = b"k".to_vec().into();
         let keys = vec![key.clone()];
-        let context = format!("batch_get_for_update(keys={:?})", keys);
         let mut txn = StubTxn { attempts: 0 };
-        let res = batch_get_for_update_with_retry(&mut txn, keys, context, 3)
-            .await
-            .unwrap();
+        let res = batch_get_for_update_with_retry(
+            &mut txn,
+            &keys,
+            || format!("batch_get_for_update(keys={:?})", keys),
+            3,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(txn.attempts, 2);
         assert_eq!(res.len(), 1);
@@ -930,11 +1012,15 @@ mod tests {
 
         let key: Key = b"k".to_vec().into();
         let keys = vec![key.clone()];
-        let context = format!("batch_get_for_update(keys={:?})", keys);
         let mut txn = StubTxn { attempts: 0 };
-        let res = batch_get_for_update_with_retry(&mut txn, keys, context, 3)
-            .await
-            .unwrap();
+        let res = batch_get_for_update_with_retry(
+            &mut txn,
+            &keys,
+            || format!("batch_get_for_update(keys={:?})", keys),
+            3,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(txn.attempts, 2);
         assert_eq!(res.len(), 1);
@@ -970,11 +1056,15 @@ mod tests {
 
         let key: Key = b"k".to_vec().into();
         let keys = vec![key.clone()];
-        let context = format!("batch_get_for_update(keys={:?})", keys);
         let mut txn = StubTxn { attempts: 0 };
-        let res = batch_get_for_update_with_retry(&mut txn, keys, context, 3)
-            .await
-            .unwrap();
+        let res = batch_get_for_update_with_retry(
+            &mut txn,
+            &keys,
+            || format!("batch_get_for_update(keys={:?})", keys),
+            3,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(txn.attempts, 2);
         assert_eq!(res.len(), 1);
@@ -1003,11 +1093,15 @@ mod tests {
         }
 
         let keys: Vec<Key> = vec![b"k".to_vec().into()];
-        let context = format!("batch_get_for_update(keys={:?})", keys);
         let mut txn = StubTxn { attempts: 0 };
-        let err = batch_get_for_update_with_retry(&mut txn, keys, context, 2)
-            .await
-            .unwrap_err();
+        let err = batch_get_for_update_with_retry(
+            &mut txn,
+            &keys,
+            || format!("batch_get_for_update(keys={:?})", keys),
+            2,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(txn.attempts, 2);
         assert!(is_resolve_lock_error(&err));

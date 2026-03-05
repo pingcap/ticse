@@ -11,7 +11,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -369,24 +369,22 @@ impl TestIndexState {
     {
         // `KvStore::run_transaction` only returns `Result<()>`, but several DDT
         // commands need to return typed values. Capture the typed result via an
-        // out-of-band slot.
-        let result_slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
-        let result_slot_inner = result_slot.clone();
+        // out-of-band channel to avoid blocking mutexes in async code.
+        let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
         self.store
             .run_transaction(Box::new(move |txn| {
-                let result_slot = result_slot_inner.clone();
                 Box::pin(async move {
                     let result = f(txn).await?;
-                    *result_slot.lock().unwrap() = Some(result);
+                    let _ = tx.send(result);
                     Ok(())
                 })
             }))
             .await
             .map_err(|e| anyhow!("transaction failed: {:?}", e))?;
 
-        let result = result_slot.lock().unwrap().take();
-        result.ok_or_else(|| anyhow!("transaction did not return a result"))
+        rx.await
+            .map_err(|_| anyhow!("transaction did not return a result"))
     }
 
     async fn run_snapshot_txn_typed<T, F>(&self, f: F) -> Result<T>
@@ -394,23 +392,21 @@ impl TestIndexState {
         F: for<'a> FnOnce(&'a mut dyn Txn) -> BoxFuture<'a, StoreResult<T>> + Send + 'static,
         T: Send + 'static,
     {
-        let result_slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
-        let result_slot_inner = result_slot.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
         self.store
             .run_snapshot_transaction(Box::new(move |txn| {
-                let result_slot = result_slot_inner.clone();
                 Box::pin(async move {
                     let result = f(txn).await?;
-                    *result_slot.lock().unwrap() = Some(result);
+                    let _ = tx.send(result);
                     Ok(())
                 })
             }))
             .await
             .map_err(|e| anyhow!("snapshot transaction failed: {:?}", e))?;
 
-        let result = result_slot.lock().unwrap().take();
-        result.ok_or_else(|| anyhow!("snapshot transaction did not return a result"))
+        rx.await
+            .map_err(|_| anyhow!("snapshot transaction did not return a result"))
     }
 
     async fn ensure_root_exists(&self) -> Result<()> {

@@ -9,7 +9,7 @@ use crate::{
     kvstore::KvStore,
     partition::Partition,
     partition_meta::{INVALID_LEVEL, LEAF_LEVEL, PartitionKey, PartitionMetadata},
-    search_set::SearchSet,
+    search_set::{SearchResults, SearchSet},
     store::{PartitionToSearch, Store},
 };
 
@@ -50,6 +50,19 @@ pub fn search_set_with_limit(max_results: usize) -> SearchSet {
     let mut search_set = SearchSet::new();
     search_set.max_results = max_results;
     search_set
+}
+
+/// Drains all currently available result batches from a [`SearchSet`].
+pub fn drain_search_set(search_set: &mut SearchSet) -> SearchResults {
+    let mut all = Vec::new();
+    loop {
+        let batch = search_set.pop_results();
+        if batch.is_empty() {
+            break;
+        }
+        all.extend(batch);
+    }
+    all
 }
 
 /// Returns a default [`PartitionToSearch`] for leaf search tests.

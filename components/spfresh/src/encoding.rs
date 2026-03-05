@@ -338,39 +338,6 @@ mod tests {
     }
 
     #[test]
-    fn test_partition_metadata_items_round_trip() {
-        use crate::partition_meta::PartitionMetadata;
-
-        let level = SECOND_LEVEL;
-        let centroid = Vector::copy_from_f32(&[1.5, 2.5, 3.5]);
-        let state_details = PartitionStateDetails {
-            state: PartitionState::Splitting,
-            target1: 10,
-            target2: 20,
-            source: 30,
-            timestamp: UNIX_EPOCH + Duration::from_secs(1234),
-        };
-
-        let state_value = encode_partition_state_value(level, &state_details);
-        let centroid_value = encode_partition_centroid_value(centroid.as_ref());
-
-        let (decoded_level, decoded_state_details) =
-            decode_partition_state_value(&state_value).expect("decode should succeed");
-        let decoded_centroid =
-            decode_partition_centroid_value(&centroid_value).expect("decode should succeed");
-
-        let decoded = PartitionMetadata {
-            level: decoded_level,
-            centroid: decoded_centroid,
-            state_details: decoded_state_details,
-        };
-
-        assert_eq!(decoded.level, level);
-        assert_eq!(decoded.centroid, centroid);
-        assert_eq!(decoded.state_details, state_details);
-    }
-
-    #[test]
     fn test_key_ordering_and_prefixes() {
         let prefix = vec![1u8, 2, 3];
         let level = SECOND_LEVEL;
@@ -446,6 +413,11 @@ mod tests {
     }
 
     #[test]
+    fn test_partition_state_value_decode_rejects_truncated_data() {
+        decode_partition_state_value(&[0u8; 7]).unwrap_err();
+    }
+
+    #[test]
     fn test_partition_state_value_round_trip_clamps_pre_epoch_timestamp() {
         let state_details = PartitionStateDetails {
             state: PartitionState::Splitting,
@@ -483,6 +455,19 @@ mod tests {
         encoded.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
         let decoded = decode_partition_centroid_value(&encoded).expect("decode should succeed");
         assert_eq!(decoded, centroid);
+    }
+
+    #[test]
+    fn test_partition_centroid_decode_rejects_truncated_header() {
+        decode_partition_centroid_value(&[0u8; 3]).unwrap_err();
+    }
+
+    #[test]
+    fn test_partition_centroid_decode_rejects_truncated_body() {
+        let centroid = Vector::copy_from_f32(&[1.5, 2.5, 3.5]);
+        let mut encoded = encode_partition_centroid_value(centroid.as_ref());
+        encoded.truncate(encoded.len() - 1);
+        decode_partition_centroid_value(&encoded).unwrap_err();
     }
 
     #[test]

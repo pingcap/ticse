@@ -70,23 +70,21 @@ async fn run_txn_typed<T>(
 where
     T: Send + 'static,
 {
-    let slot: Arc<std::sync::Mutex<Option<T>>> = Arc::new(std::sync::Mutex::new(None));
-    let slot_inner = slot.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
     store
         .run_transaction(Box::new(move |txn| {
-            let slot = slot_inner.clone();
             Box::pin(async move {
                 let out = f(txn).await?;
-                *slot.lock().unwrap() = Some(out);
+                let _ = tx.send(out);
                 Ok(())
             })
         }))
         .await
-        .map_err(|e| anyhow!("transaction failed: {e:?}"))?;
+        .context("transaction failed")?;
 
-    let result = slot.lock().unwrap().take();
-    result.ok_or_else(|| anyhow!("transaction did not return a result"))
+    rx.await
+        .map_err(|_| anyhow!("transaction did not return a result"))
 }
 
 async fn run_snapshot_txn_typed<T>(
@@ -96,23 +94,21 @@ async fn run_snapshot_txn_typed<T>(
 where
     T: Send + 'static,
 {
-    let slot: Arc<std::sync::Mutex<Option<T>>> = Arc::new(std::sync::Mutex::new(None));
-    let slot_inner = slot.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
     store
         .run_snapshot_transaction(Box::new(move |txn| {
-            let slot = slot_inner.clone();
             Box::pin(async move {
                 let out = f(txn).await?;
-                *slot.lock().unwrap() = Some(out);
+                let _ = tx.send(out);
                 Ok(())
             })
         }))
         .await
-        .map_err(|e| anyhow!("snapshot transaction failed: {e:?}"))?;
+        .context("snapshot transaction failed")?;
 
-    let result = slot.lock().unwrap().take();
-    result.ok_or_else(|| anyhow!("snapshot transaction did not return a result"))
+    rx.await
+        .map_err(|_| anyhow!("snapshot transaction did not return a result"))
 }
 
 fn make_index_options(case: DatasetCase) -> IndexOptions {

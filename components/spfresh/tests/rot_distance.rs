@@ -7,7 +7,7 @@
 //! The goal is to ensure the main public APIs keep working under different
 //! configurations, without relying on large golden files.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use spfresh::{
@@ -75,28 +75,22 @@ where
     T: Send + 'static,
 {
     // `Store::run_transaction` only returns `Result<()>`. Capture typed results
-    // via an out-of-band slot.
-    let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
-    let slot_inner = slot.clone();
+    // via an out-of-band channel to avoid blocking mutexes in async code.
+    let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
     store
         .run_transaction(Box::new(move |txn| {
-            let slot = slot_inner.clone();
             Box::pin(async move {
                 let v = f(txn).await?;
-                *slot.lock().unwrap() = Some(v);
+                let _ = tx.send(v);
                 Ok(())
             })
         }))
         .await
         .map_err(|e| anyhow!("transaction failed: {e:?}"))?;
 
-    let out = slot
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| anyhow!("transaction did not return a result"))?;
-    Ok(out)
+    rx.await
+        .map_err(|_| anyhow!("transaction did not return a result"))
 }
 
 async fn run_snapshot_txn_typed<T>(
@@ -106,27 +100,21 @@ async fn run_snapshot_txn_typed<T>(
 where
     T: Send + 'static,
 {
-    let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
-    let slot_inner = slot.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
     store
         .run_snapshot_transaction(Box::new(move |txn| {
-            let slot = slot_inner.clone();
             Box::pin(async move {
                 let v = f(txn).await?;
-                *slot.lock().unwrap() = Some(v);
+                let _ = tx.send(v);
                 Ok(())
             })
         }))
         .await
         .map_err(|e| anyhow!("snapshot transaction failed: {e:?}"))?;
 
-    let out = slot
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| anyhow!("snapshot transaction did not return a result"))?;
-    Ok(out)
+    rx.await
+        .map_err(|_| anyhow!("snapshot transaction did not return a result"))
 }
 
 async fn insert_vector(test_index: &TestIndexHarness, key: &str, vec: &[f32]) -> Result<()> {

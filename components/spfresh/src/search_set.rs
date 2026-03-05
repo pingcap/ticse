@@ -138,6 +138,10 @@ impl SearchStats {
 /// vector. Candidates are repeatedly added via the Add methods and then the pop
 /// methods returns a sorted list of the best candidates. Candidates are
 /// de-duplicated, such that no two results will have the same child key.
+///
+/// Callers must set [`Self::max_results`] before calling any `pop_*` method.
+/// `max_results` defaults to `0`, which causes all `pop_*` methods to return an
+/// empty result set.
 #[derive(Clone)]
 pub struct SearchSet {
     /// MaxResults specifies the max number of best search results to return
@@ -183,6 +187,12 @@ pub struct SearchSet {
 
     /// deDuper is used to de-duplicate search results by their child keys.
     de_duper: Option<ChildKeyDeDup>,
+    /// Scratch deduper used for prefix probing in
+    /// `find_best_candidates_no_extra`.
+    ///
+    /// The main `de_duper` tracks already-returned keys across repeated `pop_*`
+    /// calls; we must avoid mutating it while probing different scan prefixes.
+    probe_de_duper: Option<ChildKeyDeDup>,
     /// If true, then at least one `pop_*` method has been called since the
     /// last time candidates were added. When new candidates are subsequently
     /// added, the de-duper is cleared so that duplicates can appear across
@@ -210,6 +220,7 @@ impl Default for SearchSet {
             return_original_vectors: true,
             stats: SearchStats::default(),
             de_duper: None,
+            probe_de_duper: None,
             dedup_stale: false,
             pruning_threshold: 0,
             candidates: Vec::new(),
@@ -236,6 +247,9 @@ impl SearchSet {
         self.candidates.clear();
         if let Some(ref mut de_duper) = self.de_duper {
             de_duper.clear();
+        }
+        if let Some(ref mut probe) = self.probe_de_duper {
+            probe.clear();
         }
         self.stats = SearchStats::default();
         self.dedup_stale = false;
@@ -477,32 +491,30 @@ impl SearchSet {
 
     fn find_best_candidates_no_extra(&mut self, max_results: usize) -> (usize, usize) {
         let total_candidates = self.candidates.len();
-        let baseline = self
-            .de_duper
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| ChildKeyDeDup::new(max_results));
 
         let mut scan_len = max_results.min(total_candidates);
+        let mut last_sorted_len = 0;
         while scan_len < total_candidates {
             // Partition candidates so the best `scan_len` are in the prefix.
             self.candidates
                 .select_nth_unstable_by(scan_len - 1, |a, b| a.compare(b));
             self.candidates[..scan_len].sort_unstable_by(|a, b| a.compare(b));
+            last_sorted_len = scan_len;
 
-            if self.prefix_has_enough_unique(&baseline, max_results, scan_len) {
+            if self.prefix_has_enough_unique(max_results, scan_len) {
                 break;
             }
 
             scan_len = (scan_len.saturating_mul(2)).min(total_candidates);
         }
 
-        self.candidates[..scan_len].sort_unstable_by(|a, b| a.compare(b));
+        if last_sorted_len != scan_len {
+            self.candidates[..scan_len].sort_unstable_by(|a, b| a.compare(b));
+        }
         let de_duper = self
             .de_duper
             .as_mut()
             .expect("de_duper must be initialized before finding best candidates");
-        *de_duper = baseline;
 
         let mut non_dup_count = 0;
         let mut total_count = 0;
@@ -522,13 +534,16 @@ impl SearchSet {
         (non_dup_count, total_count - non_dup_count)
     }
 
-    fn prefix_has_enough_unique(
-        &self,
-        baseline: &ChildKeyDeDup,
-        max_results: usize,
-        scan_len: usize,
-    ) -> bool {
-        let mut probe = baseline.clone();
+    fn prefix_has_enough_unique(&mut self, max_results: usize, scan_len: usize) -> bool {
+        let baseline = self
+            .de_duper
+            .as_ref()
+            .expect("de_duper must be initialized before finding best candidates");
+        let probe = self
+            .probe_de_duper
+            .get_or_insert_with(|| ChildKeyDeDup::new(max_results));
+        probe.reset_from(baseline);
+
         let mut non_dup_count = 0;
         for candidate in self.candidates[..scan_len].iter() {
             if probe.try_add(&candidate.child_key) {
@@ -603,6 +618,18 @@ mod tests {
 
     use super::*;
 
+    struct CommonResults {
+        r1: SearchResult,
+        r2: SearchResult,
+        r3: SearchResult,
+        r4: SearchResult,
+        r5: SearchResult,
+        r6: SearchResult,
+        r7: SearchResult,
+        r8: SearchResult,
+        r9: SearchResult,
+    }
+
     fn create_result(
         query_distance: f64,
         error_bound: f64,
@@ -616,6 +643,32 @@ mod tests {
             parent_partition_key,
             child_key: ChildKey::VectorKey(Bytes::from(vec![key_byte])),
             vector: None,
+        }
+    }
+
+    fn common_results() -> CommonResults {
+        CommonResults {
+            r1: create_result(3.0, 0.5, 100, 10),
+            r2: create_result(6.0, 1.0, 200, 20),
+            r3: create_result(1.0, 0.5, 300, 30),
+            r4: create_result(4.0, 0.5, 400, 40),
+            r5: create_result(6.0, 1.5, 500, 50),
+            r6: create_result(5.0, 1.0, 600, 60),
+            r7: create_result(4.0, 1.5, 700, 70),
+            r8: create_result(0.5, 0.5, 800, 80),
+            r9: create_result(9.0, 1.0, 500, 90),
+        }
+    }
+
+    fn child_keys(results: &[SearchResult]) -> Vec<ChildKey> {
+        results.iter().map(|r| r.child_key.clone()).collect()
+    }
+
+    fn new_search_set(max_results: usize, max_extra_results: usize) -> SearchSet {
+        SearchSet {
+            max_results,
+            max_extra_results,
+            ..Default::default()
         }
     }
 
@@ -679,99 +732,97 @@ mod tests {
 
     #[test]
     fn test_search_set_empty() {
-        let mut search_set = SearchSet {
-            max_results: 3,
-            max_extra_results: 7,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(3, 7);
         assert_eq!(0, search_set.count());
         assert_eq!(0, search_set.pop_results().len());
     }
 
     #[test]
+    fn test_search_set_new_defaults_to_zero_max_results() {
+        let mut search_set = SearchSet::new();
+        assert_eq!(search_set.max_results, 0);
+
+        search_set.add(create_result(1.0, 0.0, 1, 1));
+        assert_eq!(search_set.count(), 1);
+
+        // `pop_results` uses `max_results`, so with the default of `0` it should
+        // return no results and leave the candidates intact.
+        assert!(search_set.pop_results().is_empty());
+        assert_eq!(search_set.count(), 1);
+    }
+
+    #[test]
     fn test_exceed_max_results_outside_error_bounds() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 3,
-            max_extra_results: 7,
-            ..Default::default()
-        };
-        search_set.add(result1.clone());
-        search_set.add(result2);
-        search_set.add(result3.clone());
-        search_set.add(result4.clone());
-        assert_eq!(4, search_set.count());
+        let mut search_set = new_search_set(3, 7);
+        search_set.add_all(vec![
+            results.r1.clone(),
+            results.r2,
+            results.r3.clone(),
+            results.r4.clone(),
+        ]);
 
-        let results = search_set.pop_results();
-        assert_eq!(3, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
-        assert_eq!(result1.child_key, results[1].child_key);
-        assert_eq!(result4.child_key, results[2].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r3.child_key.clone(),
+                results.r1.child_key.clone(),
+                results.r4.child_key.clone(),
+            ]
+        );
     }
 
     #[test]
     fn test_exceed_max_results_within_error_bounds() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 3,
-            max_extra_results: 7,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(3, 7);
         search_set.add_all(vec![
-            result1.clone(),
-            result2,
-            result3.clone(),
-            result4.clone(),
-            result5,
-            result6.clone(),
+            results.r1.clone(),
+            results.r2,
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r5,
+            results.r6.clone(),
         ]);
 
-        let results = search_set.pop_results();
-        assert_eq!(4, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
-        assert_eq!(result1.child_key, results[1].child_key);
-        assert_eq!(result4.child_key, results[2].child_key);
-        assert_eq!(result6.child_key, results[3].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r3.child_key.clone(),
+                results.r1.child_key.clone(),
+                results.r4.child_key.clone(),
+                results.r6.child_key.clone(),
+            ]
+        );
     }
 
     #[test]
     fn test_dont_allow_extra_results() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 3,
-            max_extra_results: 0,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(3, 0);
         search_set.add_all(vec![
-            result1.clone(),
-            result2,
-            result3.clone(),
-            result4.clone(),
-            result5,
-            result6,
+            results.r1.clone(),
+            results.r2,
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r5,
+            results.r6,
         ]);
 
-        let results = search_set.pop_results();
-        assert_eq!(3, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
-        assert_eq!(result1.child_key, results[1].child_key);
-        assert_eq!(result4.child_key, results[2].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r3.child_key.clone(),
+                results.r1.child_key.clone(),
+                results.r4.child_key.clone(),
+            ]
+        );
     }
 
     #[test]
@@ -801,49 +852,38 @@ mod tests {
 
     #[test]
     fn test_ignore_duplicate_results() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
-        let result7 = create_result(4.0, 1.5, 700, 70);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 3,
-            max_extra_results: 7,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(3, 7);
         search_set.add_all(vec![
-            result1.clone(),
-            result2,
-            result1.clone(),
-            result3.clone(),
-            result4.clone(),
-            result1.clone(),
-            result5,
-            result6.clone(),
-            result7.clone(),
-            result1,
+            results.r1.clone(),
+            results.r2,
+            results.r1.clone(),
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r1.clone(),
+            results.r5,
+            results.r6.clone(),
+            results.r7.clone(),
+            results.r1.clone(),
         ]);
 
-        let results = search_set.pop_results();
-        assert_eq!(5, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
-        assert_eq!(result4.child_key, results[2].child_key);
-        assert_eq!(result7.child_key, results[3].child_key);
-        assert_eq!(result6.child_key, results[4].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r3.child_key.clone(),
+                results.r1.child_key.clone(),
+                results.r4.child_key.clone(),
+                results.r7.child_key.clone(),
+                results.r6.child_key.clone(),
+            ]
+        );
     }
 
     #[test]
     fn test_ignore_results_without_matching_primary_key() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
-        let result7 = create_result(4.0, 1.5, 700, 70);
+        let results = common_results();
 
         let mut search_set = SearchSet {
             max_results: 2,
@@ -851,237 +891,219 @@ mod tests {
             ..Default::default()
         };
         search_set.add_all(vec![
-            result1,
-            result2,
-            result3,
-            result4,
-            result5,
-            result6.clone(),
-            result7,
+            results.r1,
+            results.r2,
+            results.r3,
+            results.r4,
+            results.r5,
+            results.r6.clone(),
+            results.r7,
         ]);
 
-        let results = search_set.pop_results();
-        assert_eq!(1, results.len());
-        assert_eq!(result6.child_key, results[0].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(child_keys(&popped), vec![results.r6.child_key.clone()]);
     }
 
     #[test]
     fn test_remove_by_parent() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 4,
-            max_extra_results: 2,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(4, 2);
         search_set.add_all(vec![
-            result1.clone(),
-            result2.clone(),
-            result3.clone(),
-            result4.clone(),
-            result5.clone(),
-            result6.clone(),
+            results.r1.clone(),
+            results.r2.clone(),
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r5.clone(),
+            results.r6.clone(),
         ]);
         search_set.remove_by_parent(100);
 
-        let results = search_set.pop_results();
-        assert_eq!(5, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
-        assert_eq!(result4.child_key, results[1].child_key);
-        assert_eq!(result6.child_key, results[2].child_key);
-        assert_eq!(result2.child_key, results[3].child_key);
-        assert_eq!(result5.child_key, results[4].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r3.child_key.clone(),
+                results.r4.child_key.clone(),
+                results.r6.child_key.clone(),
+                results.r2.child_key.clone(),
+                results.r5.child_key.clone(),
+            ]
+        );
 
         // Test removing different parent
-        let mut search_set = SearchSet {
-            max_results: 4,
-            max_extra_results: 2,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(4, 2);
         search_set.add_all(vec![
-            result1.clone(),
-            result2,
-            result3.clone(),
-            result4.clone(),
-            result5.clone(),
-            result6.clone(),
+            results.r1.clone(),
+            results.r2,
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r5.clone(),
+            results.r6.clone(),
         ]);
         search_set.remove_by_parent(200);
 
-        let results = search_set.pop_results();
-        assert_eq!(5, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
-        assert_eq!(result1.child_key, results[1].child_key);
-        assert_eq!(result4.child_key, results[2].child_key);
-        assert_eq!(result6.child_key, results[3].child_key);
-        assert_eq!(result5.child_key, results[4].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r3.child_key.clone(),
+                results.r1.child_key.clone(),
+                results.r4.child_key.clone(),
+                results.r6.child_key.clone(),
+                results.r5.child_key.clone(),
+            ]
+        );
     }
 
     #[test]
     fn test_trigger_pruning() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 2,
-            max_extra_results: 1,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(2, 1);
         search_set.pruning_threshold = 5;
         search_set.add_all(vec![
-            result1.clone(),
-            result2,
-            result3.clone(),
-            result4.clone(),
-            result5,
-            result6,
+            results.r1.clone(),
+            results.r2,
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r5,
+            results.r6,
         ]);
         assert_eq!(4, search_set.count());
 
-        let results = search_set.pop_results();
-        assert_eq!(3, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
-        assert_eq!(result1.child_key, results[1].child_key);
-        assert_eq!(result4.child_key, results[2].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r3.child_key.clone(),
+                results.r1.child_key.clone(),
+                results.r4.child_key.clone(),
+            ]
+        );
     }
 
     #[test]
     fn test_pop_results_repeatedly_with_duplicates() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
-        let result7 = create_result(4.0, 1.5, 700, 70);
-        let result8 = create_result(0.5, 0.5, 800, 80);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 2,
-            max_extra_results: 1,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(2, 1);
         search_set.add_all(vec![
-            result1.clone(),
-            result2.clone(),
-            result1.clone(),
-            result3.clone(),
-            result4.clone(),
-            result1.clone(),
-            result5.clone(),
-            result6.clone(),
-            result7.clone(),
-            result1.clone(),
-            result8.clone(),
+            results.r1.clone(),
+            results.r2.clone(),
+            results.r1.clone(),
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r1.clone(),
+            results.r5.clone(),
+            results.r6.clone(),
+            results.r7.clone(),
+            results.r1.clone(),
+            results.r8.clone(),
         ]);
 
-        let results = search_set.pop_results();
-        assert_eq!(2, results.len());
-        assert_eq!(result8.child_key, results[0].child_key);
-        assert_eq!(result3.child_key, results[1].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![results.r8.child_key.clone(), results.r3.child_key.clone(),]
+        );
 
-        let results = search_set.pop_results();
-        assert_eq!(3, results.len());
-        assert_eq!(result1.child_key, results[0].child_key);
-        assert_eq!(result4.child_key, results[1].child_key);
-        assert_eq!(result7.child_key, results[2].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r1.child_key.clone(),
+                results.r4.child_key.clone(),
+                results.r7.child_key.clone(),
+            ]
+        );
 
-        let results = search_set.pop_results();
-        assert_eq!(3, results.len());
-        assert_eq!(result6.child_key, results[0].child_key);
-        assert_eq!(result2.child_key, results[1].child_key);
-        assert_eq!(result5.child_key, results[2].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r6.child_key.clone(),
+                results.r2.child_key.clone(),
+                results.r5.child_key.clone(),
+            ]
+        );
 
         // After results have been popped, a subsequent add starts a new batch
         // and duplicates can be returned again.
-        search_set.add_all(vec![result1.clone(), result1.clone()]);
-        let results = search_set.pop_results();
-        assert_eq!(1, results.len());
-        assert_eq!(result1.child_key, results[0].child_key);
+        search_set.add_all(vec![results.r1.clone(), results.r1.clone()]);
+        let popped = search_set.pop_results();
+        assert_eq!(child_keys(&popped), vec![results.r1.child_key.clone()]);
     }
 
     #[test]
     fn test_pop_best_result_repeatedly_with_duplicates() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
-        let result7 = create_result(4.0, 1.5, 700, 70);
-        let result8 = create_result(0.5, 0.5, 800, 80);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 3,
-            max_extra_results: 7,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(3, 7);
         search_set.add_all(vec![
-            result1.clone(),
-            result2.clone(),
-            result1.clone(),
-            result3.clone(),
-            result4.clone(),
-            result1.clone(),
-            result5.clone(),
-            result6.clone(),
-            result7.clone(),
-            result1.clone(),
-            result8.clone(),
+            results.r1.clone(),
+            results.r2.clone(),
+            results.r1.clone(),
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r1.clone(),
+            results.r5.clone(),
+            results.r6.clone(),
+            results.r7.clone(),
+            results.r1.clone(),
+            results.r8.clone(),
         ]);
 
         assert_eq!(
-            result8.child_key,
+            results.r8.child_key.clone(),
             search_set.pop_best_result().unwrap().child_key
         );
         assert_eq!(
-            result3.child_key,
+            results.r3.child_key.clone(),
             search_set.pop_best_result().unwrap().child_key
         );
         assert_eq!(
-            result1.child_key,
+            results.r1.child_key.clone(),
             search_set.pop_best_result().unwrap().child_key
         );
         assert_eq!(
-            result4.child_key,
+            results.r4.child_key.clone(),
             search_set.pop_best_result().unwrap().child_key
         );
         assert_eq!(
-            result7.child_key,
+            results.r7.child_key.clone(),
             search_set.pop_best_result().unwrap().child_key
         );
         assert_eq!(
-            result6.child_key,
+            results.r6.child_key.clone(),
             search_set.pop_best_result().unwrap().child_key
         );
         assert_eq!(
-            result2.child_key,
+            results.r2.child_key.clone(),
             search_set.pop_best_result().unwrap().child_key
         );
         assert_eq!(
-            result5.child_key,
+            results.r5.child_key.clone(),
             search_set.pop_best_result().unwrap().child_key
         );
 
         // After results have been popped, a subsequent add starts a new batch
         // and duplicates can be returned again.
         search_set.add_all(vec![
-            result1.clone(),
-            result5,
-            result3.clone(),
-            result8.clone(),
+            results.r1.clone(),
+            results.r5.clone(),
+            results.r3.clone(),
+            results.r8.clone(),
         ]);
-        let results = search_set.pop_results();
-        assert_eq!(3, results.len());
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r8.child_key.clone(),
+                results.r3.child_key.clone(),
+                results.r1.child_key.clone(),
+            ]
+        );
     }
 
     #[test]
@@ -1103,43 +1125,28 @@ mod tests {
 
     #[test]
     fn test_add_set_no_match_key() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
-        let result7 = create_result(4.0, 1.5, 700, 70);
-        let result8 = create_result(0.5, 0.5, 800, 80);
+        let results = common_results();
 
         // set1 has results 1 to 4.
-        let mut set1 = SearchSet {
-            max_results: 3,
-            max_extra_results: 1,
-            ..Default::default()
-        };
+        let mut set1 = new_search_set(3, 1);
         set1.add_all(vec![
-            result1.clone(),
-            result2.clone(),
-            result1.clone(),
-            result3.clone(),
-            result4.clone(),
+            results.r1.clone(),
+            results.r2.clone(),
+            results.r1.clone(),
+            results.r3.clone(),
+            results.r4.clone(),
         ]);
 
         // set2 has results 5 to 8, with duplicate results 1 and 2.
-        let mut set2 = SearchSet {
-            max_results: 2,
-            max_extra_results: 1,
-            ..Default::default()
-        };
+        let mut set2 = new_search_set(2, 1);
         set2.add_all(vec![
-            result1.clone(),
-            result5.clone(),
-            result6.clone(),
-            result2.clone(),
-            result7.clone(),
-            result1.clone(),
-            result8.clone(),
+            results.r1.clone(),
+            results.r5.clone(),
+            results.r6.clone(),
+            results.r2.clone(),
+            results.r7.clone(),
+            results.r1.clone(),
+            results.r8.clone(),
         ]);
 
         // Move all candidates from set1 into set2.
@@ -1147,22 +1154,31 @@ mod tests {
         assert_eq!(0, set1.count());
         assert_eq!(12, set2.count());
 
-        let results2 = set2.pop_results();
-        assert_eq!(2, results2.len());
-        assert_eq!(result8.child_key, results2[0].child_key);
-        assert_eq!(result3.child_key, results2[1].child_key);
+        let popped = set2.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![results.r8.child_key.clone(), results.r3.child_key.clone(),]
+        );
 
-        let results2 = set2.pop_results();
-        assert_eq!(3, results2.len());
-        assert_eq!(result1.child_key, results2[0].child_key);
-        assert_eq!(result4.child_key, results2[1].child_key);
-        assert_eq!(result7.child_key, results2[2].child_key);
+        let popped = set2.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r1.child_key.clone(),
+                results.r4.child_key.clone(),
+                results.r7.child_key.clone(),
+            ]
+        );
 
-        let results2 = set2.pop_results();
-        assert_eq!(3, results2.len());
-        assert_eq!(result6.child_key, results2[0].child_key);
-        assert_eq!(result2.child_key, results2[1].child_key);
-        assert_eq!(result5.child_key, results2[2].child_key);
+        let popped = set2.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r6.child_key.clone(),
+                results.r2.child_key.clone(),
+                results.r5.child_key.clone(),
+            ]
+        );
 
         // Add empty set.
         let mut set1 = SearchSet {
@@ -1170,7 +1186,13 @@ mod tests {
             max_extra_results: 1,
             ..Default::default()
         };
-        set1.add_all(vec![result1.clone(), result2, result1, result3, result4]);
+        set1.add_all(vec![
+            results.r1.clone(),
+            results.r2.clone(),
+            results.r1.clone(),
+            results.r3.clone(),
+            results.r4.clone(),
+        ]);
         let mut set2 = SearchSet {
             max_results: 2,
             max_extra_results: 1,
@@ -1182,31 +1204,20 @@ mod tests {
 
     #[test]
     fn test_find_best_distances() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
-        let result7 = create_result(4.0, 1.5, 700, 70);
-        let result8 = create_result(0.5, 0.5, 800, 80);
+        let results = common_results();
 
-        let mut search_set = SearchSet {
-            max_results: 2,
-            max_extra_results: 1,
-            ..Default::default()
-        };
+        let mut search_set = new_search_set(2, 1);
         search_set.add_all(vec![
-            result1.clone(),
-            result2,
-            result3,
-            result4,
-            result1.clone(),
-            result5,
-            result6,
-            result7,
-            result1,
-            result8,
+            results.r1.clone(),
+            results.r2,
+            results.r3.clone(),
+            results.r4,
+            results.r1.clone(),
+            results.r5,
+            results.r6,
+            results.r7,
+            results.r1.clone(),
+            results.r8.clone(),
         ]);
 
         let distances = vec![0.0; 0];
@@ -1215,14 +1226,14 @@ mod tests {
         let distances = vec![0.0; 1];
         let result = search_set.find_best_distances(distances);
         assert_eq!(1, result.len());
-        assert_eq!(0.5, result[0]);
+        assert_eq!(results.r8.query_distance, result[0]);
 
         let distances = vec![0.0; 4];
         let result = search_set.find_best_distances(distances);
         assert_eq!(4, result.len());
-        assert!(result.contains(&0.5));
-        assert!(result.contains(&3.0));
-        assert!(result.contains(&1.0));
+        assert!(result.contains(&results.r8.query_distance));
+        assert!(result.contains(&results.r1.query_distance));
+        assert!(result.contains(&results.r3.query_distance));
 
         let distances = vec![0.0; 8];
         let result = search_set.find_best_distances(distances);
@@ -1254,15 +1265,7 @@ mod tests {
 
     #[test]
     fn test_excluded_partitions() {
-        let result1 = create_result(3.0, 0.5, 100, 10);
-        let result2 = create_result(6.0, 1.0, 200, 20);
-        let result3 = create_result(1.0, 0.5, 300, 30);
-        let result4 = create_result(4.0, 0.5, 400, 40);
-        let result5 = create_result(6.0, 1.5, 500, 50);
-        let result6 = create_result(5.0, 1.0, 600, 60);
-        let result7 = create_result(4.0, 1.5, 700, 70);
-        let result8 = create_result(0.5, 0.5, 800, 80);
-        let result9 = create_result(9.0, 1.0, 500, 90);
+        let results = common_results();
 
         let mut search_set = SearchSet {
             max_results: 9,
@@ -1270,25 +1273,29 @@ mod tests {
             ..Default::default()
         };
         search_set.add_all(vec![
-            result1.clone(),
-            result2.clone(),
-            result3.clone(),
-            result4.clone(),
-            result1.clone(),
-            result5,
-            result6.clone(),
-            result7.clone(),
-            result8,
-            result9,
+            results.r1.clone(),
+            results.r2.clone(),
+            results.r3.clone(),
+            results.r4.clone(),
+            results.r1.clone(),
+            results.r5,
+            results.r6.clone(),
+            results.r7.clone(),
+            results.r8,
+            results.r9,
         ]);
 
-        let results = search_set.pop_results();
-        assert_eq!(5, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
-        assert_eq!(result4.child_key, results[1].child_key);
-        assert_eq!(result7.child_key, results[2].child_key);
-        assert_eq!(result6.child_key, results[3].child_key);
-        assert_eq!(result2.child_key, results[4].child_key);
+        let popped = search_set.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![
+                results.r3.child_key.clone(),
+                results.r4.child_key.clone(),
+                results.r7.child_key.clone(),
+                results.r6.child_key.clone(),
+                results.r2.child_key.clone(),
+            ]
+        );
 
         let mut set1 = SearchSet {
             max_results: 3,
@@ -1299,10 +1306,16 @@ mod tests {
             max_results: 3,
             ..Default::default()
         };
-        set2.add_all(vec![result1, result2, result3.clone()]);
+        set2.add_all(vec![
+            results.r1.clone(),
+            results.r2.clone(),
+            results.r3.clone(),
+        ]);
         set1.append_set(&mut set2);
-        let results = set1.pop_results();
-        assert_eq!(2, results.len());
-        assert_eq!(result3.child_key, results[0].child_key);
+        let popped = set1.pop_results();
+        assert_eq!(
+            child_keys(&popped),
+            vec![results.r3.child_key.clone(), results.r1.child_key.clone()]
+        );
     }
 }

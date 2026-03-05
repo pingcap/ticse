@@ -132,6 +132,54 @@ impl ChildKeyDeDup {
         }
     }
 
+    /// Resets this deduper to match the *current state* of `other`, while
+    /// attempting to reuse existing allocations.
+    ///
+    /// This is a hot-path utility used by `SearchSet` to probe whether a
+    /// partially sorted prefix has enough unique results without mutating the
+    /// main deduper that tracks already-returned keys across repeated `pop_*`
+    /// calls.
+    pub(crate) fn reset_from(&mut self, other: &ChildKeyDeDup) {
+        // The KeyBytes map keys are derived from `seed` and `hash_key_bytes`.
+        // Keep them consistent with `other`, otherwise lookups would miss and
+        // de-duplication would silently break.
+        self.initial_capacity = other.initial_capacity;
+        self.seed = other.seed;
+        self.hash_key_bytes = other.hash_key_bytes;
+
+        match other.partition_keys.as_ref() {
+            Some(src) => {
+                let dst = self
+                    .partition_keys
+                    .get_or_insert_with(|| HashSet::with_capacity(src.len()));
+                dst.clear();
+                dst.reserve(src.len());
+                dst.extend(src.iter().copied());
+            }
+            None => {
+                if let Some(dst) = self.partition_keys.as_mut() {
+                    dst.clear();
+                }
+            }
+        }
+
+        match other.key_bytes_map.as_ref() {
+            Some(src) => {
+                let dst = self
+                    .key_bytes_map
+                    .get_or_insert_with(|| HashMap::with_capacity(src.len()));
+                dst.clear();
+                dst.reserve(src.len());
+                dst.extend(src.iter().map(|(k, v)| (*k, v.clone())));
+            }
+            None => {
+                if let Some(dst) = self.key_bytes_map.as_mut() {
+                    dst.clear();
+                }
+            }
+        }
+    }
+
     /// defaultHashKeyBytes is the default implementation of hashKeyBytes.
     /// The seed is mixed into the hash input, similar to Go's maphash.Seed.
     fn default_hash_key_bytes(key: &KeyBytes, seed: u64) -> u64 {
@@ -236,6 +284,28 @@ mod tests {
         assert_eq!(0, dd.count());
         assert!(dd.try_add(&key));
         assert!(dd.try_add(&vec_key));
+    }
+
+    #[test]
+    fn test_child_key_dedup_reset_from_copies_seed_and_state() {
+        let mut baseline = ChildKeyDeDup::new(10);
+        let pk = ChildKey::PartitionKey(42);
+        let vk1 = ChildKey::VectorKey(Bytes::from_static(b"k1"));
+        let vk2 = ChildKey::VectorKey(Bytes::from_static(b"k2"));
+        assert!(baseline.try_add(&pk));
+        assert!(baseline.try_add(&vk1));
+        assert!(baseline.try_add(&vk2));
+
+        let mut probe = ChildKeyDeDup::new(1);
+        probe.reset_from(&baseline);
+        assert_eq!(baseline.count(), probe.count());
+
+        assert!(!probe.try_add(&pk));
+        assert!(!probe.try_add(&vk1));
+        assert!(!probe.try_add(&vk2));
+
+        let new_vk = ChildKey::VectorKey(Bytes::from_static(b"k3"));
+        assert!(probe.try_add(&new_vk));
     }
 
     // Custom hash function for testing that forces collisions.

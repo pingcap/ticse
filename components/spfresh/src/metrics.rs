@@ -47,6 +47,31 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Total number of aborted fixups by type and abort kind.
+    pub static ref SPFRESH_FIXUP_ABORTED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_fixup_aborted_total",
+        "Total number of aborted SPFresh fixups by type and abort kind.",
+        &["type", "kind"],
+    )
+    .unwrap();
+
+    /// Total number of fixup retries by type.
+    pub static ref SPFRESH_FIXUP_RETRY_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_fixup_retry_total",
+        "Total number of retry rounds performed by SPFresh fixups, by type.",
+        &["type"],
+    )
+    .unwrap();
+
+    /// Total number of fixups that returned an unexpected error, by type and
+    /// error class.
+    pub static ref SPFRESH_FIXUP_ERROR_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_fixup_error_total",
+        "Total number of SPFresh fixups that returned an unexpected error, by type and error class.",
+        &["type", "class"],
+    )
+    .unwrap();
+
     /// Total number of process-local partition cache hits by partition type.
     pub static ref SPFRESH_PARTITION_CACHE_HIT_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_spfresh_partition_cache_hit_total",
@@ -66,7 +91,29 @@ lazy_static! {
     /// Total number of process-local partition cache evictions.
     pub static ref SPFRESH_PARTITION_CACHE_EVICT_TOTAL: IntCounter = register_int_counter!(
         "tikv_spfresh_partition_cache_evict_total",
-        "Total number of SPFresh partition cache evictions."
+        "Total number of SPFresh partition cache capacity evictions."
+    )
+    .unwrap();
+
+    /// Total number of process-local partition cache invalidations by reason.
+    pub static ref SPFRESH_PARTITION_CACHE_INVALIDATE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_partition_cache_invalidate_total",
+        "Total number of SPFresh partition cache invalidations by reason.",
+        &["reason"],
+    )
+    .unwrap();
+
+    /// Total number of partition-hints batch gets issued for process-cache validation.
+    pub static ref SPFRESH_PARTITION_CACHE_HINT_BATCH_GET_TOTAL: IntCounter = register_int_counter!(
+        "tikv_spfresh_partition_cache_hint_batch_get_total",
+        "Total number of partition-hints batch gets issued for SPFresh process-cache validation."
+    )
+    .unwrap();
+
+    /// Total number of partition-hints keys requested for process-cache validation.
+    pub static ref SPFRESH_PARTITION_CACHE_HINT_KEYS_TOTAL: IntCounter = register_int_counter!(
+        "tikv_spfresh_partition_cache_hint_keys_total",
+        "Total number of partition-hints keys requested for SPFresh process-cache validation."
     )
     .unwrap();
 
@@ -119,6 +166,38 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
     )
     .unwrap();
+
+    /// Total number of high-level index operations, by operation and result.
+    pub static ref SPFRESH_INDEX_OP_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_index_op_total",
+        "Total count of spfresh index operations, by operation and result.",
+        &["op", "result"],
+    )
+    .unwrap();
+
+    /// Bucketed histogram of index operation duration, in seconds.
+    pub static ref SPFRESH_INDEX_OP_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "tikv_spfresh_index_op_duration_seconds",
+        "Bucketed histogram of spfresh index operation duration, in seconds.",
+        &["op"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap() // 50us ~ 120s
+    )
+    .unwrap();
+
+    /// Total number of records passed to `Index::batch_insert`, by result.
+    pub static ref SPFRESH_BATCH_INSERT_RECORDS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_batch_insert_records_total",
+        "Total number of records passed to spfresh Index::batch_insert, by result.",
+        &["result"],
+    )
+    .unwrap();
+
+    /// Total number of batch-insert reroute rounds.
+    pub static ref SPFRESH_BATCH_INSERT_RETRY_TOTAL: IntCounter = register_int_counter!(
+        "tikv_spfresh_batch_insert_retry_total",
+        "Total number of reroute rounds performed by spfresh Index::batch_insert."
+    )
+    .unwrap();
 }
 
 /// Ensures `spfresh` metrics are registered with the global Prometheus
@@ -138,6 +217,30 @@ pub(crate) fn register() {
     let _ = SPFRESH_FIXUP_DROPPED_TOTAL
         .with_label_values(&["channel_closed"])
         .get();
+    let _ = SPFRESH_FIXUP_ABORTED_TOTAL
+        .with_label_values(&["split", "aborted"])
+        .get();
+    let _ = SPFRESH_FIXUP_ABORTED_TOTAL
+        .with_label_values(&["split", "retryable_aborted"])
+        .get();
+    let _ = SPFRESH_FIXUP_RETRY_TOTAL
+        .with_label_values(&["split"])
+        .get();
+
+    for (typ, class) in [
+        ("split", "store_error"),
+        ("split", "aborted"),
+        ("split", "retryable_aborted"),
+        ("split", "not_implemented"),
+        ("merge", "store_error"),
+        ("merge", "aborted"),
+        ("merge", "retryable_aborted"),
+        ("merge", "not_implemented"),
+    ] {
+        let _ = SPFRESH_FIXUP_ERROR_TOTAL
+            .with_label_values(&[typ, class])
+            .get();
+    }
 
     let _ = SPFRESH_PARTITION_CACHE_HIT_TOTAL
         .with_label_values(&["true"])
@@ -154,6 +257,44 @@ pub(crate) fn register() {
     let _ = SPFRESH_PARTITION_CACHE_EVICT_TOTAL.get();
     let _ = SPFRESH_PARTITION_CACHE_BYTES.get();
     let _ = SPFRESH_PARTITION_CACHE_ENTRIES.get();
+
+    for (op, result) in [
+        ("insert", "ok"),
+        ("insert", "err"),
+        ("batch_insert", "ok"),
+        ("batch_insert", "err"),
+        ("delete", "ok"),
+        ("delete", "not_found"),
+        ("delete", "err"),
+        ("search", "ok"),
+        ("search", "err"),
+        ("search_for_insert", "ok"),
+        ("search_for_insert", "err"),
+        ("search_for_delete", "ok"),
+        ("search_for_delete", "not_found"),
+        ("search_for_delete", "err"),
+    ] {
+        let _ = SPFRESH_INDEX_OP_TOTAL
+            .with_label_values(&[op, result])
+            .get();
+    }
+    for op in [
+        "insert",
+        "batch_insert",
+        "delete",
+        "search",
+        "search_for_insert",
+        "search_for_delete",
+    ] {
+        let _ = SPFRESH_INDEX_OP_DURATION_SECONDS.with_label_values(&[op]);
+    }
+    let _ = SPFRESH_BATCH_INSERT_RECORDS_TOTAL
+        .with_label_values(&["ok"])
+        .get();
+    let _ = SPFRESH_BATCH_INSERT_RECORDS_TOTAL
+        .with_label_values(&["err"])
+        .get();
+    let _ = SPFRESH_BATCH_INSERT_RETRY_TOTAL.get();
 }
 
 /// Installs metric observers on the given index instance.
@@ -180,4 +321,30 @@ pub(crate) fn install_for_index(index: &crate::index::Index) {
     index.on_successful_split(|| {
         SPFRESH_SPLIT_FIXUP_SUCCESS_TOTAL.inc();
     });
+}
+
+#[inline]
+pub(crate) fn op_result_label<T>(res: &crate::store_error::Result<T>) -> &'static str {
+    match res {
+        Ok(_) => "ok",
+        Err(_) => "err",
+    }
+}
+
+#[inline]
+pub(crate) fn delete_result_label(res: &crate::store_error::Result<bool>) -> &'static str {
+    match res {
+        Ok(true) => "ok",
+        Ok(false) => "not_found",
+        Err(_) => "err",
+    }
+}
+
+#[inline]
+pub(crate) fn option_result_label<T>(res: &crate::store_error::Result<Option<T>>) -> &'static str {
+    match res {
+        Ok(Some(_)) => "ok",
+        Ok(None) => "not_found",
+        Err(_) => "err",
+    }
 }

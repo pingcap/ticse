@@ -62,7 +62,13 @@ impl PartitionMetadataToGet {
             .expect("metadata not populated; call Store::try_get_partition_metadata first")
     }
 
-    /// Returns the fetched metadata.
+    /// Returns an owned copy of the fetched metadata.
+    ///
+    /// This clones the metadata (including the centroid buffer) and can be
+    /// expensive for high-dimensional indexes. Prefer
+    /// [`Self::get_metadata_ref`] when a borrow is sufficient, or
+    /// [`Self::take_metadata`] when you need owned metadata once and can
+    /// consume this entry.
     ///
     /// # Panics
     /// Panics if the metadata has not been populated via
@@ -72,6 +78,20 @@ impl PartitionMetadataToGet {
             .as_ref()
             .expect("metadata not populated; call Store::try_get_partition_metadata first")
             .clone()
+    }
+
+    /// Takes the fetched metadata, leaving this entry empty.
+    ///
+    /// This is useful for avoiding a potentially expensive clone of the
+    /// centroid buffer when callers only need owned metadata once.
+    ///
+    /// # Panics
+    /// Panics if the metadata has not been populated via
+    /// [`Store::try_get_partition_metadata`].
+    pub fn take_metadata(&mut self) -> PartitionMetadata {
+        self.metadata
+            .take()
+            .expect("metadata not populated; call Store::try_get_partition_metadata first")
     }
 
     /// Sets the fetched metadata for this entry.

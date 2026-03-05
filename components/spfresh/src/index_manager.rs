@@ -15,44 +15,59 @@ use tikv_client::TransactionClient;
 use tokio::sync::Mutex;
 
 use crate::{
-    DistanceMetric,
+    DistanceMetric, PartitionCacheConfig,
     index::{Index, IndexOptions},
     kv_txn_client::{KvTxnClient, KvTxnClientTrait},
     kvstore::KvStore,
     metrics,
+    partition_cache::PartitionCache,
 };
 
 /// Identifies a vector index in TiKV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IndexKey {
+    /// TiKV keyspace ID that owns this index.
     pub keyspace_id: u32,
+    /// Table ID that owns this index.
     pub table_id: i64,
+    /// Index ID within the table.
     pub index_id: i64,
 }
 
 /// An active (loaded) index instance on this node.
 #[derive(Clone)]
 pub struct ActiveIndex {
+    /// Backing store used by the index.
     pub kv_store: Arc<KvStore>,
+    /// In-process SPFresh index handle.
     pub index: Arc<Index>,
 }
 
 /// Parameters used to (lazily) initialize an index.
 #[derive(Clone, Debug)]
 pub struct IndexInitConfig {
+    /// Vector dimension.
     pub dims: usize,
+    /// Distance metric used by this index.
     pub distance_metric: DistanceMetric,
+    /// Per-index seed used for randomized transforms and clustering.
     pub seed: u64,
+    /// Tunable options that affect search/write behavior.
     pub options: IndexOptions,
     /// Raw configuration value stored in TiKV under the index's metadata key.
     pub index_config_value: Vec<u8>,
 }
 
+/// Errors returned by [`IndexManager`] operations.
 #[derive(Debug)]
 pub enum IndexManagerError {
+    /// Input argument is invalid.
     InvalidArgument(String),
+    /// The index does not exist in TiKV (e.g. config key missing).
     IndexNotFound,
+    /// The stored index config does not match the expected config.
     ConfigMismatch,
+    /// Any other error (e.g. TiKV client error or internal failure).
     Other(anyhow::Error),
 }
 
@@ -76,7 +91,10 @@ impl std::error::Error for IndexManagerError {
     }
 }
 
+/// Factory used by [`IndexManager`] to create TiKV transaction clients for new
+/// [`KvStore`] instances.
 pub trait KvTxnClientFactory: Send + Sync {
+    /// Creates a new transaction client handle.
     fn new_client(&self) -> Box<dyn KvTxnClientTrait>;
 }
 
@@ -98,6 +116,7 @@ struct IndexSlot {
 
 struct IndexManagerInner {
     txn_client_factory: Arc<dyn KvTxnClientFactory>,
+    partition_cache: Arc<PartitionCache>,
     slots: DashMap<IndexKey, Arc<Mutex<IndexSlot>>>,
 }
 
@@ -111,19 +130,28 @@ pub struct IndexManager {
 }
 
 impl IndexManager {
-    pub fn new(txn_client_factory: Arc<dyn KvTxnClientFactory>) -> Self {
+    /// Creates a new index manager backed by a transaction client factory and
+    /// a shared process-local [`PartitionCache`].
+    pub fn new(
+        txn_client_factory: Arc<dyn KvTxnClientFactory>,
+        partition_cache: PartitionCacheConfig,
+    ) -> Self {
         Self {
             inner: Arc::new(IndexManagerInner {
                 txn_client_factory,
+                partition_cache: Arc::new(PartitionCache::new(partition_cache)),
                 slots: DashMap::default(),
             }),
         }
     }
 
     /// Creates an index manager backed by a `tikv-client`
-    /// [`TransactionClient`].
-    pub fn new_tikv(txn_client: TransactionClient) -> Self {
-        Self::new(Arc::new(TikvTxnClientFactory { client: txn_client }))
+    /// [`TransactionClient`] and a shared process-local partition cache.
+    pub fn new_tikv(txn_client: TransactionClient, partition_cache: PartitionCacheConfig) -> Self {
+        Self::new(
+            Arc::new(TikvTxnClientFactory { client: txn_client }),
+            partition_cache,
+        )
     }
 
     /// Returns the active index for `key`, initializing it if needed.
@@ -174,12 +202,13 @@ impl IndexManager {
         let load_start = Instant::now();
         let res = async {
             let kv_store = Arc::new(
-                KvStore::new(
+                KvStore::new_with_shared_partition_cache(
                     self.inner.txn_client_factory.new_client(),
                     key.keyspace_id,
                     key.table_id,
                     key.index_id,
                     init.dims,
+                    self.inner.partition_cache.clone(),
                 )
                 .await
                 .map_err(|e| IndexManagerError::Other(anyhow::Error::new(e)))
@@ -267,12 +296,13 @@ impl IndexManager {
         let load_start = Instant::now();
         let res = async {
             let kv_store = Arc::new(
-                KvStore::open_existing(
+                KvStore::open_existing_with_shared_partition_cache(
                     self.inner.txn_client_factory.new_client(),
                     key.keyspace_id,
                     key.table_id,
                     key.index_id,
                     init.dims,
+                    self.inner.partition_cache.clone(),
                 )
                 .map_err(|e| IndexManagerError::Other(anyhow::Error::new(e)))
                 .context("open kv store")
@@ -442,9 +472,12 @@ mod tests {
     #[tokio::test]
     async fn test_index_manager_caches_and_validates_config() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let manager = IndexManager::new(Arc::new(TestFactory {
-            calls: calls.clone(),
-        }));
+        let manager = IndexManager::new(
+            Arc::new(TestFactory {
+                calls: calls.clone(),
+            }),
+            PartitionCacheConfig::default(),
+        );
         let key = IndexKey {
             keyspace_id: 2,
             table_id: 3,
@@ -485,9 +518,12 @@ mod tests {
     #[tokio::test]
     async fn test_index_manager_only_initializes_once_concurrently() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let manager = IndexManager::new(Arc::new(TestFactory {
-            calls: calls.clone(),
-        }));
+        let manager = IndexManager::new(
+            Arc::new(TestFactory {
+                calls: calls.clone(),
+            }),
+            PartitionCacheConfig::default(),
+        );
         let key = IndexKey {
             keyspace_id: 2,
             table_id: 3,
@@ -525,10 +561,13 @@ mod tests {
     async fn test_index_manager_get_or_load_not_found() {
         let calls = Arc::new(AtomicUsize::new(0));
         let client = MockKvTxnClient::new();
-        let manager = IndexManager::new(Arc::new(SharedClientFactory {
-            calls: calls.clone(),
-            client,
-        }));
+        let manager = IndexManager::new(
+            Arc::new(SharedClientFactory {
+                calls: calls.clone(),
+                client,
+            }),
+            PartitionCacheConfig::default(),
+        );
 
         let key = IndexKey {
             keyspace_id: 1,
@@ -567,10 +606,13 @@ mod tests {
         txn.insert(config_key, expected_cfg.clone()).await.unwrap();
         txn.commit().await.unwrap();
 
-        let manager = IndexManager::new(Arc::new(SharedClientFactory {
-            calls: calls.clone(),
-            client,
-        }));
+        let manager = IndexManager::new(
+            Arc::new(SharedClientFactory {
+                calls: calls.clone(),
+                client,
+            }),
+            PartitionCacheConfig::default(),
+        );
 
         let init = IndexInitConfig {
             dims: 2,
