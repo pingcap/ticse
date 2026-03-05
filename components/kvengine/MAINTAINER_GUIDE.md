@@ -794,6 +794,10 @@ Why:
   or when a manual major compaction is requested from row data.
 - Table ids to add or clear are computed from schema changes.
 - Schema file version is validated to avoid rebuilding with stale schema.
+- Row-version pruning by `safe_ts` is applied on the merged MVCC stream
+  before row decode in the row-to-columnar reader path, so versions older
+  than the first `version <= safe_ts` boundary (for the same handle, across
+  all inputs) are skipped instead of being schema-checked.
 
 Why:
 

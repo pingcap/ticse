@@ -1554,6 +1554,80 @@ impl ColumnarRowTableReader {
         })
     }
 
+    fn append_deleted_row_columns(block: &mut Block) {
+        for col in &mut block.columns {
+            if col.nullable {
+                col.push_null();
+            } else {
+                col.push_zero();
+            }
+        }
+    }
+
+    fn push_handle_from_key(&self, block: &mut Block, key: InnerKey<'_>) {
+        if self.is_int_handle {
+            let int_handle = decode_int_handle(key.deref()).unwrap();
+            block.handles.push_value(&int_handle.to_le_bytes());
+        } else {
+            let common_handle = decode_common_handle(key.deref()).unwrap();
+            block.handles.push_value(common_handle);
+        }
+    }
+
+    fn build_row_key_from_handle_bytes(&self, handle: &[u8]) -> Vec<u8> {
+        if self.is_int_handle {
+            let int_handle = if handle.is_empty() {
+                i64::MIN
+            } else {
+                (&handle[..]).get_i64_le()
+            };
+            encode_row_key(self.schema.table_id, int_handle)
+        } else {
+            encode_common_handle_row_key(self.schema.table_id, handle)
+        }
+    }
+
+    async fn push_row_value(
+        &mut self,
+        block: &mut Block,
+        value: table::Value,
+        ctx: &'static str,
+    ) -> table::Result<()> {
+        let version = value.version;
+        let is_deleted = value.is_deleted() || value.is_value_empty();
+        block.versions.push_version(version, is_deleted);
+        if is_deleted {
+            Self::append_deleted_row_columns(block);
+            return Ok(());
+        }
+
+        if value.is_blob_ref() {
+            let blob_ref = value.get_blob_ref();
+            let blob_tbl = self
+                .blob_tbls
+                .as_ref()
+                .and_then(|tbls| tbls.get(&blob_ref.fid))
+                .ok_or_else(|| {
+                    table::Error::Other(format!(
+                        "{ctx} blob table not found (fid={})",
+                        blob_ref.fid
+                    ))
+                })?;
+            let value_buf = blob_tbl
+                .get_by_ref_async(
+                    &blob_ref,
+                    &mut self.decryption_buf,
+                    self.encryption_key.clone(),
+                )
+                .await
+                .map_err(|e| table::Error::Other(e.to_string()))?;
+            self.decode_row_columns(block, &value_buf)?;
+            Ok(())
+        } else {
+            self.decode_row_columns(block, value.get_value())
+        }
+    }
+
     fn decode_row_columns(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
         if row_value[0] == CODEC_VERSION {
             self.decode_row_columns_v2(block, row_value)
@@ -1921,47 +1995,10 @@ impl ColumnarReader for ColumnarRowTableReader {
             if !key.starts_with(&self.prefix) {
                 break;
             }
-            if self.is_int_handle {
-                let int_handle = decode_int_handle(key.deref()).unwrap();
-                block.handles.push_value(&int_handle.to_le_bytes());
-            } else {
-                let common_handle = decode_common_handle(key.deref()).unwrap();
-                block.handles.push_value(common_handle);
-            }
             let value = self.iter.value();
-            let version = value.version;
-            let mut handle_row_value = |reader: &mut Self, row_value: &[u8]| -> table::Result<()> {
-                let is_deleted = row_value.is_empty();
-                block.versions.push_version(version, is_deleted);
-                if is_deleted {
-                    for col in &mut block.columns {
-                        if col.nullable {
-                            col.push_null();
-                        } else {
-                            col.push_zero();
-                        }
-                    }
-                } else {
-                    reader.decode_row_columns(block, row_value)?;
-                }
-                Ok(())
-            };
-            if value.is_blob_ref() {
-                let blob_ref = value.get_blob_ref();
-                let blob_tbl = self.blob_tbls.as_ref().unwrap().get(&blob_ref.fid).unwrap();
-                let row_value = blob_tbl
-                    .get_by_ref_async(
-                        &blob_ref,
-                        &mut self.decryption_buf,
-                        self.encryption_key.clone(),
-                    )
-                    .await
-                    .unwrap();
-                handle_row_value(self, &row_value)?
-            } else {
-                let row_value = value.get_value();
-                handle_row_value(self, row_value)?
-            };
+            self.push_handle_from_key(block, key);
+            self.push_row_value(block, value, "ColumnarRowTableReader")
+                .await?;
             read_rows += 1;
             if self.iter.is_cf_sync(WRITE_CF) {
                 self.iter.next_all_version();
@@ -1970,6 +2007,383 @@ impl ColumnarReader for ColumnarRowTableReader {
             }
         }
         Ok(read_rows)
+    }
+}
+
+struct PrefixedRowIterator {
+    prefix: Vec<u8>,
+    iter: Box<dyn table::Iterator>,
+}
+
+impl PrefixedRowIterator {
+    fn new(prefix: Vec<u8>, iter: Box<dyn table::Iterator>) -> Self {
+        Self { prefix, iter }
+    }
+}
+
+#[maybe_async::async_trait]
+impl table::Iterator for PrefixedRowIterator {
+    #[maybe_async]
+    async fn next(&mut self) {
+        self.iter.next().await;
+    }
+
+    fn is_next_sync(&self) -> bool {
+        self.iter.is_next_sync()
+    }
+
+    #[maybe_async]
+    async fn next_version(&mut self) -> bool {
+        self.iter.next_version().await
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        self.iter.is_next_version_sync()
+    }
+
+    #[maybe_async]
+    async fn rewind(&mut self) {
+        self.iter.rewind().await;
+    }
+
+    #[maybe_async]
+    async fn seek(&mut self, key: InnerKey<'_>) {
+        self.iter.seek(key).await;
+    }
+
+    fn is_cf_sync(&self, cf: usize) -> bool {
+        self.iter.is_cf_sync(cf)
+    }
+
+    fn key(&self) -> InnerKey<'_> {
+        self.iter.key()
+    }
+
+    fn value(&self) -> table::Value {
+        self.iter.value()
+    }
+
+    fn valid(&self) -> bool {
+        if !self.iter.valid() {
+            return false;
+        }
+        self.iter.key().starts_with(&self.prefix)
+    }
+}
+
+/// Reader/struct relationships introduced for merged MVCC decode.
+///
+/// Ownership graph (has-a) + data flow (left-to-right):
+///
+/// ```text
+/// RowMvccReader(read_ts)      RowToColumnarReader(safe_ts, level)
+///          |                               |
+///          +---------------+---------------+
+///                          v
+///               ColumnarRowTableReader
+///               (iter = AsyncMergeIterator)
+///                    |
+///                    +--> AsyncMergeIterator<Vec<Box<dyn table::Iterator>>>
+///                             ^
+///                             |
+///                    PrefixedRowIterator(table_prefix)
+///                             ^
+///                             |
+///                  per-source row iterator (memtable / SST)
+///
+/// Output:
+///   (handle, version, row_value) --decode--> Block
+/// ```
+///
+/// Notes:
+/// - Prefix filtering is required because the merged iterator contains mixed
+///   keys; `PrefixedRowIterator` guarantees a bounded table-only stream.
+/// - `ColumnarRowTableReader` provides the row-value decode logic (including
+///   BlobRef resolution + decryption buffer reuse). `RowMvccReader` and
+///   `RowToColumnarReader` drive the merged iterator because they need custom
+///   MVCC visibility / `safe_ts` pruning on the merged stream.
+fn build_prefixed_row_merge_iter(
+    table_id: i64,
+    iters: Vec<Box<dyn table::Iterator>>,
+) -> Box<dyn table::Iterator> {
+    let mut prefix = encode_row_key(table_id, 0);
+    prefix.truncate(PREFIX_LEN);
+    let iters: Vec<Box<dyn table::Iterator>> = iters
+        .into_iter()
+        .map(|iter| {
+            Box::new(PrefixedRowIterator::new(prefix.clone(), iter)) as Box<dyn table::Iterator>
+        })
+        .collect();
+    Box::new(crate::table::AsyncMergeIterator::new(iters, false, false))
+}
+
+/// Merge multiple row iterators (typically from memtables / row SSTs) into a
+/// single globally ordered MVCC stream for one table, pick the latest visible
+/// version for each handle (by `read_ts`) on the merged stream, and decode only
+/// that version into a columnar block.
+///
+/// Why this exists:
+/// - `ColumnarRowTableReader` decodes *every* MVCC version it visits. During
+///   reads, older versions are typically filtered out later by
+///   `ColumnarMvccReader`, but decoding them eagerly can fail with
+///   `SchemaOutOfDate` (e.g. `read null for not null column`) even though the
+///   visible version is schema-compatible.
+/// - MVCC visibility must be decided on the *merged* MVCC stream across all row
+///   inputs; filtering per input is insufficient when a newer version in one
+///   source overwrites an older (and potentially schema-incompatible) version
+///   in another source.
+pub(crate) struct RowMvccReader {
+    row_reader: ColumnarRowTableReader,
+    read_ts: u64,
+}
+
+impl RowMvccReader {
+    pub fn new(
+        schema: Schema,
+        iters: Vec<Box<dyn table::Iterator>>,
+        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        check_schema: bool,
+        encryption_key: Option<EncryptionKey>,
+        read_ts: u64,
+    ) -> table::Result<Self> {
+        let merge_iter = build_prefixed_row_merge_iter(schema.table_id, iters);
+        Ok(Self {
+            row_reader: ColumnarRowTableReader::new(
+                schema,
+                merge_iter,
+                blob_tbls,
+                check_schema,
+                encryption_key,
+            )?,
+            read_ts,
+        })
+    }
+}
+
+#[async_trait]
+impl ColumnarReader for RowMvccReader {
+    fn schema(&self) -> &Schema {
+        self.row_reader.schema()
+    }
+
+    async fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
+        let row_key = self.row_reader.build_row_key_from_handle_bytes(handle);
+        self.row_reader
+            .iter
+            .seek_async(InnerKey::from_inner_buf(&row_key))
+            .await;
+        Ok(())
+    }
+
+    async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
+        let mut read_rows = 0;
+        while read_rows < limit {
+            if !self.row_reader.iter.valid() {
+                break;
+            }
+
+            // For the current handle (row key), walk versions in descending order
+            // and pick the first version <= read_ts.
+            while self.row_reader.iter.valid()
+                && self.row_reader.iter.value().version > self.read_ts
+            {
+                if self.row_reader.iter.next_version_async().await {
+                    continue;
+                }
+                // No more versions for this handle across all sources.
+                self.row_reader.iter.next_async().await;
+            }
+            if !self.row_reader.iter.valid() {
+                break;
+            }
+            if self.row_reader.iter.value().version > self.read_ts {
+                // A safety net: in case the iterator can't advance versions but
+                // also can't advance keys, avoid an infinite loop.
+                self.row_reader.iter.next_async().await;
+                continue;
+            }
+
+            let key = self.row_reader.iter.key();
+            let value = self.row_reader.iter.value();
+
+            self.row_reader.push_handle_from_key(block, key);
+            self.row_reader
+                .push_row_value(block, value, "RowMvccReader")
+                .await?;
+            read_rows += 1;
+
+            // Skip remaining versions of the same handle.
+            self.row_reader.iter.next_async().await;
+        }
+        Ok(read_rows)
+    }
+}
+
+/// Merge multiple row iterators (typically from multiple row SSTs / memtables)
+/// into a single globally ordered MVCC stream for one table, apply `safe_ts`
+/// pruning on the merged stream, and decode only the retained versions into a
+/// columnar block.
+///
+/// Why this exists:
+/// - `safe_ts` pruning semantics are defined on the merged MVCC stream (across
+///   all inputs).
+/// - Decoding older versions that will be pruned can trigger `SchemaOutOfDate`
+///   (e.g. `null_in_not_null`) and abort a columnar rebuild unnecessarily.
+///
+/// The pruning rule matches `ColumnarCompactReader`:
+/// - Keep all versions with `version > safe_ts`.
+/// - Keep the first `version <= safe_ts` per handle (the boundary).
+/// - Drop older versions after the boundary.
+/// - Additionally, for bottommost level (`level == 2`), drop a tombstone
+///   boundary row (`is_deleted` and `version <= safe_ts`).
+pub(crate) struct RowToColumnarReader {
+    row_reader: ColumnarRowTableReader,
+    safe_ts: u64,
+    level: u32,
+    end_row_key: Option<Vec<u8>>,
+    drained: bool,
+}
+
+impl RowToColumnarReader {
+    pub fn new(
+        schema: Schema,
+        iters: Vec<Box<dyn table::Iterator>>,
+        blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+        check_schema: bool,
+        encryption_key: Option<EncryptionKey>,
+        safe_ts: u64,
+        level: u32,
+    ) -> table::Result<Self> {
+        let merge_iter = build_prefixed_row_merge_iter(schema.table_id, iters);
+        Ok(Self {
+            row_reader: ColumnarRowTableReader::new(
+                schema,
+                merge_iter,
+                blob_tbls,
+                check_schema,
+                encryption_key,
+            )?,
+            safe_ts,
+            level,
+            end_row_key: None,
+            drained: true,
+        })
+    }
+
+    fn reached_end_by_key(&self, key: InnerKey<'_>) -> bool {
+        if let Some(end_row_key) = self.end_row_key.as_ref() {
+            key.deref() >= end_row_key.as_slice()
+        } else {
+            false
+        }
+    }
+}
+
+#[async_trait]
+impl ColumnarFilterReader for RowToColumnarReader {
+    async fn set_handle_range(
+        &mut self,
+        start_handle: &[u8],
+        end_handle: &[u8],
+    ) -> crate::table::Result<()> {
+        self.drained = false;
+        self.end_row_key = Some(self.row_reader.build_row_key_from_handle_bytes(end_handle));
+        let start_row_key = self
+            .row_reader
+            .build_row_key_from_handle_bytes(start_handle);
+        self.row_reader
+            .iter
+            .seek_async(InnerKey::from_inner_buf(&start_row_key))
+            .await;
+        Ok(())
+    }
+
+    async fn set_int_handle_range(
+        &mut self,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> crate::table::Result<()> {
+        self.drained = false;
+        let table_id = self.row_reader.schema().table_id;
+        self.end_row_key = end_handle.map(|end_handle| encode_row_key(table_id, end_handle));
+        let start_row_key = encode_row_key(table_id, start_handle);
+        self.row_reader
+            .iter
+            .seek_async(InnerKey::from_inner_buf(&start_row_key))
+            .await;
+        Ok(())
+    }
+
+    fn get_schema(&self) -> &Schema {
+        self.row_reader.schema()
+    }
+
+    fn reset(&mut self) {
+        // The underlying `table::Iterator` does not have a cheap reset that is both
+        // sync and async-friendly, and current callers only use this reader for
+        // a single forward scan. Keep the default no-op behavior but clear
+        // local state to avoid surprises.
+        self.end_row_key = None;
+        self.drained = true;
+    }
+
+    async fn try_read_block(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> crate::table::Result<(usize, bool)> {
+        block.reset();
+        if limit == 0 {
+            // Avoid triggering the `read_block()` retry loop.
+            return Ok((0, true));
+        }
+        if self.drained {
+            return Ok((0, true));
+        }
+        let mut read_row = 0;
+        while read_row < limit {
+            if !self.row_reader.iter.valid() {
+                break;
+            }
+            let key = self.row_reader.iter.key();
+            if self.reached_end_by_key(key) {
+                self.drained = true;
+                break;
+            }
+
+            let value = self.row_reader.iter.value();
+            let version = value.version;
+
+            let is_deleted = value.is_deleted() || value.is_value_empty();
+            if version <= self.safe_ts {
+                // `version <= safe_ts` is the per-handle boundary; after retaining
+                // (or dropping) it, we can drop all older versions by moving to
+                // the next handle directly.
+                if !(self.level == 2 && is_deleted) {
+                    self.row_reader.push_handle_from_key(block, key);
+                    self.row_reader
+                        .push_row_value(block, value, "RowToColumnarReader")
+                        .await?;
+                    read_row += 1;
+                }
+                self.row_reader.iter.next_async().await;
+                continue;
+            }
+
+            self.row_reader.push_handle_from_key(block, key);
+            self.row_reader
+                .push_row_value(block, value, "RowToColumnarReader")
+                .await?;
+
+            read_row += 1;
+            self.row_reader.iter.next_all_version_async().await;
+        }
+
+        let drained = self.drained || !self.row_reader.iter.valid();
+        if read_row == 0 && drained {
+            return Ok((0, true));
+        }
+        Ok((read_row, drained))
     }
 }
 
@@ -3096,6 +3510,557 @@ pub mod tests {
             table::Error::SchemaOutOfDate(info) => assert!(info.contains("null_in_not_null")),
             other => panic!("unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_row_mvcc_reader_skips_older_versions_before_decode() {
+        init_log_for_test();
+        let table_id = 1;
+
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2],
+            vec![],
+            // max_col_id
+            2,
+            vec![],
+            vec![],
+        );
+        let schema = Schema::new(schema_buf_builder.build());
+
+        let row_key = encode_row_key(schema.table_id, 1);
+        let mut eval_ctx = EvalContext::default();
+
+        let mut latest_row = vec![];
+        latest_row
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(1_i64)),
+                    Column::new(2, Some(b"ok".to_vec())),
+                ],
+            )
+            .unwrap();
+
+        // An older schema-incompatible version (missing a NOT NULL column).
+        let mut old_row_missing_not_null_col = vec![];
+        old_row_missing_not_null_col
+            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
+            .unwrap();
+
+        let mut wb = WriteBatch::new();
+        wb.put(
+            InnerKey::from_inner_buf(&row_key),
+            0,
+            &UserMeta::new(99, 150).to_array(),
+            150,
+            &old_row_missing_not_null_col,
+        );
+        wb.put(
+            InnerKey::from_inner_buf(&row_key),
+            0,
+            &UserMeta::new(299, 300).to_array(),
+            300,
+            &latest_row,
+        );
+        let cf_tbl = CfTable::new();
+        cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+
+        // Baseline: decoding all versions fails on the old schema-incompatible version.
+        let iter_all = cf_tbl.get_cf(WRITE_CF).new_iterator(false);
+        let mut row_tbl_reader =
+            ColumnarRowTableReader::new(schema.clone(), iter_all, None, false, None).unwrap();
+        block_on(row_tbl_reader.seek(&1_i64.to_le_bytes())).unwrap();
+        let mut block = Block::new(&schema);
+        let err = block_on(row_tbl_reader.read(&mut block, 16)).unwrap_err();
+        match err {
+            table::Error::SchemaOutOfDate(info) => assert!(info.contains("read null")),
+            other => panic!("unexpected error: {:?}", other),
+        }
+
+        // New behavior: pick the latest visible version per handle first, then decode.
+        // The old version is skipped and should not trigger SchemaOutOfDate.
+        let iter_visible = cf_tbl.get_cf(WRITE_CF).new_iterator(false);
+        let mut mvcc_reader = RowMvccReader::new(
+            schema.clone(),
+            vec![iter_visible],
+            None,
+            false,
+            None,
+            500, // read_ts, latest version is visible
+        )
+        .unwrap();
+        block_on(mvcc_reader.seek(&1_i64.to_le_bytes())).unwrap();
+        let mut out = Block::new(&schema);
+        let read = block_on(mvcc_reader.read(&mut out, 16)).unwrap();
+        assert_eq!(read, 1);
+        assert_eq!(out.length(), 1);
+        assert_eq!(out.handles.get_int_handle_value(0), 1);
+        assert_eq!(out.versions.get_version(0), 300);
+        assert!(!out.versions.is_null(0));
+        assert_eq!(out.columns[1].get_value(0).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn test_row_to_columnar_safe_ts_prunes_globally_before_decode() {
+        init_log_for_test();
+        let table_id = 1;
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2],
+            vec![],
+            // max_col_id
+            2,
+            vec![],
+            vec![],
+        );
+        let schema = Schema::new(schema_buf_builder.build());
+        let row_key = encode_row_key(schema.table_id, 1);
+
+        let mut eval_ctx = EvalContext::default();
+        let mut latest_row = vec![];
+        latest_row
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(1_i64)),
+                    Column::new(2, Some(b"ok".to_vec())),
+                ],
+            )
+            .unwrap();
+        let mut old_row_missing_not_null_col = vec![];
+        old_row_missing_not_null_col
+            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
+            .unwrap();
+
+        let mut wb_a = WriteBatch::new();
+        wb_a.put(
+            InnerKey::from_inner_buf(&row_key),
+            0,
+            &UserMeta::new(199, 200).to_array(),
+            200,
+            &old_row_missing_not_null_col,
+        );
+        let cf_tbl_a = CfTable::new();
+        cf_tbl_a
+            .get_cf(WRITE_CF)
+            .put_batch(&mut wb_a, None, WRITE_CF);
+
+        let mut wb_b = WriteBatch::new();
+        wb_b.put(
+            InnerKey::from_inner_buf(&row_key),
+            0,
+            &UserMeta::new(299, 300).to_array(),
+            300,
+            &latest_row,
+        );
+        let cf_tbl_b = CfTable::new();
+        cf_tbl_b
+            .get_cf(WRITE_CF)
+            .put_batch(&mut wb_b, None, WRITE_CF);
+
+        // Baseline: merge row readers + safe_ts prune after decode fails because source
+        // A attempts to decode a globally prunable old version first.
+        let iter_a = cf_tbl_a.get_cf(WRITE_CF).new_iterator(false);
+        let iter_b = cf_tbl_b.get_cf(WRITE_CF).new_iterator(false);
+        let reader_a =
+            ColumnarRowTableReader::new(schema.clone(), iter_a, None, true, None).unwrap();
+        let reader_b =
+            ColumnarRowTableReader::new(schema.clone(), iter_b, None, true, None).unwrap();
+        let merge_reader =
+            ColumnarMergeReader::new(schema.clone(), vec![Box::new(reader_a), Box::new(reader_b)]);
+        let mut compact_reader =
+            ColumnarCompactReader::new(Box::new(merge_reader), 0, &schema, 300);
+        let err = block_on(compact_reader.set_unbounded_handle_range()).unwrap_err();
+        match err {
+            table::Error::SchemaOutOfDate(_) => {}
+            other => panic!("unexpected error: {:?}", other),
+        }
+
+        // Fixed: global safe_ts pruning before decode skips source A's old version.
+        let iter_a = cf_tbl_a.get_cf(WRITE_CF).new_iterator(false);
+        let iter_b = cf_tbl_b.get_cf(WRITE_CF).new_iterator(false);
+        let mut row_reader = RowToColumnarReader::new(
+            schema.clone(),
+            vec![iter_a, iter_b],
+            None,
+            true,
+            None,
+            300,
+            0,
+        )
+        .unwrap();
+        block_on(row_reader.set_unbounded_handle_range()).unwrap();
+        let mut block = Block::new(&schema);
+        let read_rows = block_on(row_reader.read_block(&mut block, 16)).unwrap();
+        assert_eq!(read_rows, 1);
+        assert_eq!(block.length(), 1);
+        assert_eq!(block.versions.get_version(0), 300);
+        assert!(!block.versions.is_null(0));
+        assert_eq!(block.columns[1].get_value(0).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn test_row_to_columnar_safe_ts_prunes_globally_before_decode_common_handle() {
+        init_log_for_test();
+        let table_id = 1;
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_common_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2],
+            vec![],
+            // max_col_id
+            2,
+            vec![],
+            vec![],
+        );
+        let schema = Schema::new(schema_buf_builder.build());
+        let row_key = encode_common_handle_row_key(schema.table_id, b"h1");
+
+        let mut eval_ctx = EvalContext::default();
+        let mut latest_row = vec![];
+        latest_row
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(1_i64)),
+                    Column::new(2, Some(b"ok".to_vec())),
+                ],
+            )
+            .unwrap();
+        let mut old_row_missing_not_null_col = vec![];
+        old_row_missing_not_null_col
+            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
+            .unwrap();
+
+        let mut wb_a = WriteBatch::new();
+        wb_a.put(
+            InnerKey::from_inner_buf(&row_key),
+            0,
+            &UserMeta::new(199, 200).to_array(),
+            200,
+            &old_row_missing_not_null_col,
+        );
+        let cf_tbl_a = CfTable::new();
+        cf_tbl_a
+            .get_cf(WRITE_CF)
+            .put_batch(&mut wb_a, None, WRITE_CF);
+
+        let mut wb_b = WriteBatch::new();
+        wb_b.put(
+            InnerKey::from_inner_buf(&row_key),
+            0,
+            &UserMeta::new(299, 300).to_array(),
+            300,
+            &latest_row,
+        );
+        let cf_tbl_b = CfTable::new();
+        cf_tbl_b
+            .get_cf(WRITE_CF)
+            .put_batch(&mut wb_b, None, WRITE_CF);
+
+        let iter_a = cf_tbl_a.get_cf(WRITE_CF).new_iterator(false);
+        let iter_b = cf_tbl_b.get_cf(WRITE_CF).new_iterator(false);
+        let mut row_reader = RowToColumnarReader::new(
+            schema.clone(),
+            vec![iter_a, iter_b],
+            None,
+            true,
+            None,
+            300,
+            0,
+        )
+        .unwrap();
+        block_on(row_reader.set_unbounded_handle_range()).unwrap();
+        let mut block = Block::new(&schema);
+        let read_rows = block_on(row_reader.read_block(&mut block, 16)).unwrap();
+        assert_eq!(read_rows, 1);
+        assert_eq!(block.length(), 1);
+        assert_eq!(block.versions.get_version(0), 300);
+        assert!(!block.versions.is_null(0));
+        assert_eq!(block.columns[1].get_value(0).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn test_row_to_columnar_safe_ts_drops_tombstone_boundary_at_level_2() {
+        init_log_for_test();
+        let table_id = 1;
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2],
+            vec![],
+            // max_col_id
+            2,
+            vec![],
+            vec![],
+        );
+        let schema = Schema::new(schema_buf_builder.build());
+
+        let row_key_1 = encode_row_key(schema.table_id, 1);
+        let row_key_2 = encode_row_key(schema.table_id, 2);
+
+        let mut eval_ctx = EvalContext::default();
+        let mut row_2 = vec![];
+        row_2
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(2_i64)),
+                    Column::new(2, Some(b"ok".to_vec())),
+                ],
+            )
+            .unwrap();
+
+        // An older live version that is schema-incompatible. It must be pruned by the
+        // tombstone boundary (safe_ts <= tombstone version) at level 2,
+        // otherwise the reader would fail with `SchemaOutOfDate`.
+        let mut old_row_missing_not_null_col = vec![];
+        old_row_missing_not_null_col
+            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
+            .unwrap();
+
+        let mut wb = WriteBatch::new();
+        wb.put(
+            InnerKey::from_inner_buf(&row_key_1),
+            0,
+            &UserMeta::new(99, 150).to_array(),
+            150,
+            &old_row_missing_not_null_col,
+        );
+        wb.put(
+            InnerKey::from_inner_buf(&row_key_1),
+            0,
+            &UserMeta::new(199, 200).to_array(),
+            200,
+            &[],
+        );
+        wb.put(
+            InnerKey::from_inner_buf(&row_key_2),
+            0,
+            &UserMeta::new(299, 300).to_array(),
+            300,
+            &row_2,
+        );
+        let cf_tbl = CfTable::new();
+        cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+
+        let iter = cf_tbl.get_cf(WRITE_CF).new_iterator(false);
+        let mut row_reader =
+            RowToColumnarReader::new(schema.clone(), vec![iter], None, true, None, 200, 2).unwrap();
+        block_on(row_reader.set_unbounded_handle_range()).unwrap();
+
+        let mut block = Block::new(&schema);
+        let read_rows = block_on(row_reader.read_block(&mut block, 16)).unwrap();
+        assert_eq!(read_rows, 1);
+        assert_eq!(block.length(), 1);
+        assert_eq!(block.handles.get_int_handle_value(0), 2);
+        assert_eq!(block.versions.get_version(0), 300);
+        assert!(!block.versions.is_null(0));
+        assert_eq!(block.columns[1].get_value(0).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn test_row_to_columnar_safe_ts_multi_handle_keeps_boundary_and_resets_state() {
+        init_log_for_test();
+        let table_id = 1;
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![col_1, col_2],
+            vec![],
+            // max_col_id
+            2,
+            vec![],
+            vec![],
+        );
+        let schema = Schema::new(schema_buf_builder.build());
+
+        let row_key_1 = encode_row_key(schema.table_id, 1);
+        let row_key_2 = encode_row_key(schema.table_id, 2);
+
+        let mut eval_ctx = EvalContext::default();
+        let mut h1_v400 = vec![];
+        h1_v400
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(1_i64)),
+                    Column::new(2, Some(b"h1v400".to_vec())),
+                ],
+            )
+            .unwrap();
+        let mut h1_v250 = vec![];
+        h1_v250
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(1_i64)),
+                    Column::new(2, Some(b"h1v250".to_vec())),
+                ],
+            )
+            .unwrap();
+        let mut h2_v500 = vec![];
+        h2_v500
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(2_i64)),
+                    Column::new(2, Some(b"h2v500".to_vec())),
+                ],
+            )
+            .unwrap();
+        let mut h2_v100 = vec![];
+        h2_v100
+            .write_row(
+                &mut eval_ctx,
+                vec![
+                    Column::new(1, Some(2_i64)),
+                    Column::new(2, Some(b"h2v100".to_vec())),
+                ],
+            )
+            .unwrap();
+
+        // Schema-incompatible old versions (missing NOT NULL col2). They are globally
+        // prunable because a more recent boundary `version <= safe_ts` exists
+        // in another source.
+        let mut h1_v200_missing_not_null_col = vec![];
+        h1_v200_missing_not_null_col
+            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
+            .unwrap();
+        let mut h2_v50_missing_not_null_col = vec![];
+        h2_v50_missing_not_null_col
+            .write_row(&mut eval_ctx, vec![Column::new(1, Some(2_i64))])
+            .unwrap();
+
+        let safe_ts = 300;
+
+        let mut wb_a = WriteBatch::new();
+        wb_a.put(
+            InnerKey::from_inner_buf(&row_key_1),
+            0,
+            &UserMeta::new(199, 200).to_array(),
+            200,
+            &h1_v200_missing_not_null_col,
+        );
+        wb_a.put(
+            InnerKey::from_inner_buf(&row_key_2),
+            0,
+            &UserMeta::new(49, 50).to_array(),
+            50,
+            &h2_v50_missing_not_null_col,
+        );
+        let cf_tbl_a = CfTable::new();
+        cf_tbl_a
+            .get_cf(WRITE_CF)
+            .put_batch(&mut wb_a, None, WRITE_CF);
+
+        let mut wb_b = WriteBatch::new();
+        // Insert versions in increasing order for each key.
+        wb_b.put(
+            InnerKey::from_inner_buf(&row_key_1),
+            0,
+            &UserMeta::new(249, 250).to_array(),
+            250,
+            &h1_v250,
+        );
+        wb_b.put(
+            InnerKey::from_inner_buf(&row_key_1),
+            0,
+            &UserMeta::new(399, 400).to_array(),
+            400,
+            &h1_v400,
+        );
+        wb_b.put(
+            InnerKey::from_inner_buf(&row_key_2),
+            0,
+            &UserMeta::new(99, 100).to_array(),
+            100,
+            &h2_v100,
+        );
+        wb_b.put(
+            InnerKey::from_inner_buf(&row_key_2),
+            0,
+            &UserMeta::new(499, 500).to_array(),
+            500,
+            &h2_v500,
+        );
+        let cf_tbl_b = CfTable::new();
+        cf_tbl_b
+            .get_cf(WRITE_CF)
+            .put_batch(&mut wb_b, None, WRITE_CF);
+
+        let iter_a = cf_tbl_a.get_cf(WRITE_CF).new_iterator(false);
+        let iter_b = cf_tbl_b.get_cf(WRITE_CF).new_iterator(false);
+        let mut row_reader = RowToColumnarReader::new(
+            schema.clone(),
+            vec![iter_a, iter_b],
+            None,
+            true,
+            None,
+            safe_ts,
+            0,
+        )
+        .unwrap();
+        block_on(row_reader.set_unbounded_handle_range()).unwrap();
+        let mut block = Block::new(&schema);
+        let read_rows = block_on(row_reader.read_block(&mut block, 16)).unwrap();
+        assert_eq!(read_rows, 4);
+        assert_eq!(block.length(), 4);
+
+        assert_eq!(block.handles.get_int_handle_value(0), 1);
+        assert_eq!(block.versions.get_version(0), 400);
+        assert_eq!(block.columns[1].get_value(0).unwrap(), b"h1v400");
+
+        assert_eq!(block.handles.get_int_handle_value(1), 1);
+        assert_eq!(block.versions.get_version(1), 250);
+        assert_eq!(block.columns[1].get_value(1).unwrap(), b"h1v250");
+
+        assert_eq!(block.handles.get_int_handle_value(2), 2);
+        assert_eq!(block.versions.get_version(2), 500);
+        assert_eq!(block.columns[1].get_value(2).unwrap(), b"h2v500");
+
+        assert_eq!(block.handles.get_int_handle_value(3), 2);
+        assert_eq!(block.versions.get_version(3), 100);
+        assert_eq!(block.columns[1].get_value(3).unwrap(), b"h2v100");
     }
 
     #[test]

@@ -63,8 +63,8 @@ use crate::{
         columnar::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
-            ColumnarRowTableReader, ColumnarTableBuildOptions, ColumnarTableBuilder,
-            ColumnarTruncateTsReader, GLOBAL_COMMON_HANDLE_END, is_virtual_generated_column,
+            ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
+            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -5622,25 +5622,19 @@ async fn transform_for_columnar(
         let schema: Schema = schema
             .retain_columns(|col| !is_virtual_generated_column(col))
             .into();
-        let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        let mut iters: Vec<Box<dyn Iterator>> = Vec::with_capacity(tbls.len());
         for tbl in tbls {
-            let iter = tbl.new_iterator(false, false);
-            let reader = ColumnarRowTableReader::new(
-                schema.clone(),
-                iter,
-                blob_tbls.clone(),
-                true,
-                ctx.encryption_key.clone(),
-            )?;
-            columnar_readers.push(Box::new(reader));
+            iters.push(tbl.new_iterator(false, false));
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
-        let mut compact_reader = ColumnarCompactReader::new(
-            Box::new(merge_reader),
-            target_lvl,
-            &schema,
+        let mut compact_reader = RowToColumnarReader::new(
+            schema.clone(),
+            iters,
+            blob_tbls.clone(),
+            true,
+            ctx.encryption_key.clone(),
             ctx.req.safe_ts,
-        );
+            target_lvl,
+        )?;
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
@@ -6015,26 +6009,24 @@ async fn convert_row_file_to_columnar_file(
         let schema: Schema = schema
             .retain_columns(|col| !is_virtual_generated_column(col))
             .into();
-        let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        let mut iters: Vec<Box<dyn crate::table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
-                let iter = tbl.new_iterator(false, false);
-                let reader = ColumnarRowTableReader::new(
-                    schema.clone(),
-                    iter,
-                    None,
-                    true,
-                    ctx.encryption_key.clone(),
-                )?;
-                columnar_readers.push(Box::new(reader));
+                iters.push(tbl.new_iterator(false, false));
             }
         }
-        if columnar_readers.is_empty() {
+        if iters.is_empty() {
             continue;
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
-        let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 0, &schema, ctx.req.safe_ts);
+        let mut compact_reader = RowToColumnarReader::new(
+            schema.clone(),
+            iters,
+            None,
+            true,
+            ctx.encryption_key.clone(),
+            ctx.req.safe_ts,
+            0,
+        )?;
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,

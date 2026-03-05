@@ -56,7 +56,7 @@ use crate::{
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
-            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, filter::TableScanCtx,
+            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader, filter::TableScanCtx,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
@@ -1734,7 +1734,7 @@ impl SnapAccessCore {
         } else {
             schema.clone()
         };
-        let mut readers = self.collect_column_row_readers(&schema_to_read)?;
+        let mut readers = self.collect_column_row_readers(&schema_to_read, read_ts)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1776,21 +1776,17 @@ impl SnapAccessCore {
         Ok(Some(mvcc_reader))
     }
 
-    fn collect_column_row_readers(&self, schema: &Schema) -> Result<Vec<Box<dyn ColumnarReader>>> {
-        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+    fn collect_column_row_readers(
+        &self,
+        schema: &Schema,
+        read_ts: u64,
+    ) -> Result<Vec<Box<dyn ColumnarReader>>> {
+        let mut iters: Vec<Box<dyn TableIterator>> = vec![];
 
         for mem in &self.data.mem_tbls {
             let skl = mem.get_cf(WRITE_CF);
             if !skl.is_empty() {
-                let iter = skl.new_iterator(false);
-                let row_reader = ColumnarRowTableReader::new(
-                    schema.clone(),
-                    iter,
-                    None,
-                    false,
-                    self.encryption_key.clone(),
-                )?;
-                readers.push(Box::new(row_reader));
+                iters.push(skl.new_iterator(false));
             }
         }
         for l0 in &self.data.col_levels.unconverted_l0s {
@@ -1800,18 +1796,24 @@ impl SnapAccessCore {
                     self.tag,
                     l0_write.id()
                 );
-                let iter = l0_write.new_iterator(false, true);
-                let row_reader = ColumnarRowTableReader::new(
-                    schema.clone(),
-                    iter,
-                    None,
-                    false,
-                    self.encryption_key.clone(),
-                )?;
-                readers.push(Box::new(row_reader));
+                iters.push(l0_write.new_iterator(false, true));
             }
         }
-        Ok(readers)
+        if iters.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let blob_tbls =
+            (!self.data.blob_tbl_map.is_empty()).then(|| self.data.blob_tbl_map.clone());
+        let row_reader = RowMvccReader::new(
+            schema.clone(),
+            iters,
+            blob_tbls,
+            false, // match the row reader behavior in the normal columnar read path
+            self.encryption_key.clone(),
+            read_ts,
+        )?;
+        Ok(vec![Box::new(row_reader)])
     }
 
     /// Construct a FTS reader for fallback purpose: It will always fulfill the
@@ -1829,7 +1831,7 @@ impl SnapAccessCore {
         read_ts: u64,
     ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
         let schema_row = FtsBruteForceReader::build_inner_schema(&schema, query)?;
-        let mut r_row = self.collect_column_row_readers(&schema_row)?;
+        let mut r_row = self.collect_column_row_readers(&schema_row, read_ts)?;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -2050,7 +2052,7 @@ impl SnapAccessCore {
         // with the vector column. We wrap a distance projection transformation
         // over these column readers so that they finally produce the expected output.
         // For vector index reader, it produces the vector distance column directly.
-        let mut readers = self.collect_column_row_readers(&schema_with_vec)?;
+        let mut readers = self.collect_column_row_readers(&schema_with_vec, read_ts)?;
         let mem_l0_readers_count = readers.len();
         if enable_distance_proj {
             readers = readers
