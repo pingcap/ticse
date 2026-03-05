@@ -1148,7 +1148,9 @@ fn make_blob_table_with_kvs(
         let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
         let mut v = Value::decode(value_buf.as_slice());
         v.set_blob_ref();
-        let blob_ref = blob_builder.add(InnerKey::from_inner_buf(k.as_bytes()), &v);
+        let blob_ref = blob_builder
+            .add(InnerKey::from_inner_buf(k.as_bytes()), &v)
+            .unwrap();
         sst_builder
             .add(InnerKey::from_inner_buf(k.as_bytes()), &v, Some(blob_ref))
             .unwrap();
