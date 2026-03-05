@@ -3040,6 +3040,7 @@ dependencies = [
  "protobuf 2.8.0",
  "quick_cache",
  "raft",
+ "rand 0.8.5",
  "serde",
  "serde_derive",
  "slog",
@@ -9759,6 +9760,7 @@ dependencies = [
  "toml",
  "txn_types",
  "uuid 0.8.2",
+ "zipf 7.0.0",
 ]
 
 [[package]]

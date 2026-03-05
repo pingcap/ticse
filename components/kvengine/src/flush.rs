@@ -144,10 +144,11 @@ impl Engine {
     }
 
     pub(crate) async fn flush_normal(&self, task: FlushTask) -> Result<pb::ChangeSet> {
-        fail_point!("kvengine_flush_normal", |_| Err(dfs::Error::Io(
-            "injected error".to_string()
-        )
-        .into()));
+        fail_point!(
+            "kvengine_flush_normal",
+            engine_traits::error_injection::should_inject("kvengine_flush_normal"),
+            |_| Err(dfs::Error::Io("injected error".to_string()).into())
+        );
 
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let m = task.normal.as_ref().unwrap();
@@ -359,6 +360,11 @@ impl Engine {
         m: &CfTable,
         task: &FlushTask,
     ) -> Result<Vec<(L0Create, Bytes)>> {
+        fail_point!(
+            "kvengine_flush_build_error",
+            engine_traits::error_injection::should_inject("kvengine_flush_build_error"),
+            |_| Err(dfs::Error::Io("injected error".to_string()).into())
+        );
         let start = task.inner_start();
         let end = task.inner_end();
         let opts = &self.opts.table_builder_options;

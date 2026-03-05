@@ -637,9 +637,11 @@ impl Engine {
             return None;
         }
         store_bool(&shard.compacting, true);
-        fail_point!("kvengine_compact", |_| Some(Err(
-            FallbackLocalCompactorDisabled
-        )));
+        fail_point!(
+            "kvengine_compact",
+            engine_traits::error_injection::should_inject("kvengine_compact"),
+            |_| Some(Err(FallbackLocalCompactorDisabled))
+        );
         match shard.get_compaction_priority() {
             Some(CompactionPriority::L0 { .. }) => self.trigger_l0_compaction(&shard).await,
             Some(CompactionPriority::L1Plus { cf, level, .. }) => {
@@ -1193,6 +1195,11 @@ impl Engine {
             info!("{} zero L0 tables", tag);
             return None;
         }
+        fail_point!(
+            "kvengine_l0_compaction_error",
+            engine_traits::error_injection::should_inject("kvengine_l0_compaction_error"),
+            |_| Some(Err(dfs::Error::Io("injected error".to_string()).into()))
+        );
         if let Some(res) = self.try_move_down_l0(shard, &data) {
             info!("{} move down l0", tag);
             return Some(Ok(res));
