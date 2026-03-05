@@ -86,6 +86,7 @@ use crate::{
 
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
+const IN_MEMORY_PESSIMISTIC_LOCKS_DROP_MAX_ERRORS: usize = 32;
 // The minimal percent of region finishing applying pending logs.
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
@@ -1196,6 +1197,12 @@ impl<'a> StoreMsgHandler<'a> {
                 callback,
             } => {
                 self.on_sync_region_by_id(region_id, callback);
+            }
+            StoreMsg::DropInMemoryPessimisticLocks {
+                region_id,
+                callback,
+            } => {
+                self.on_drop_in_memory_pessimistic_locks(region_id, callback);
             }
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 tikv_util::set_current_region_thread_local(region_id);
@@ -2381,6 +2388,45 @@ impl<'a> StoreMsgHandler<'a> {
                 callback,
             })
             .unwrap();
+    }
+
+    fn on_drop_in_memory_pessimistic_locks(
+        &mut self,
+        region_id: Option<u64>,
+        callback: Box<dyn FnOnce(InMemoryPessimisticLocksStoreDropResult) + Send>,
+    ) {
+        let target_region_ids = region_id.map_or_else(
+            || {
+                self.ctx
+                    .store_meta
+                    .lock()
+                    .unwrap()
+                    .region_map
+                    .scan_regions(vec![], vec![], 0, false)
+                    .into_iter()
+                    .map(|region| region.id)
+                    .collect::<Vec<_>>()
+            },
+            |region_id| vec![region_id],
+        );
+
+        let mut result = InMemoryPessimisticLocksStoreDropResult::default();
+        for target_region_id in target_region_ids {
+            let Some(peer) = self.try_get_peer(target_region_id) else {
+                if result.errors.len() < IN_MEMORY_PESSIMISTIC_LOCKS_DROP_MAX_ERRORS {
+                    result
+                        .errors
+                        .push(format!("region {} peer not found", target_region_id));
+                }
+                continue;
+            };
+            let peer_fsm = peer.peer_fsm.lock().unwrap();
+            let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+            result.cleared_regions += 1;
+            result.cleared_locks += pessimistic_locks.len();
+            pessimistic_locks.clear();
+        }
+        callback(result);
     }
 
     fn on_apply_result(&mut self, region_id: u64, peer_id: u64) -> Option<u64> {

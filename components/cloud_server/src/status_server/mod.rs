@@ -4,6 +4,8 @@ mod encryption_meta;
 #[cfg(test)]
 mod encryption_meta_gen_tests;
 mod encryption_meta_sync;
+#[cfg(test)]
+mod in_memory_pessimistic_locks_tests;
 mod metrics;
 mod profile;
 
@@ -70,7 +72,7 @@ use rfstore::{
     store::{
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
-        Callback, CasualMessage, InMemoryPessimisticLocksDropResult, RegionSnapshot, StoreMsg,
+        Callback, CasualMessage, InMemoryPessimisticLocksStoreDropResult, RegionSnapshot, StoreMsg,
         RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
     },
     RaftRouter, RaftStoreRouter,
@@ -146,7 +148,8 @@ const STATUS_SERVER_TLS_SESSION_ID_CONTEXT: &[u8] = b"tikv-status-server";
 const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Default thread pool size for DFS::s3.
 const DEFAULT_S3_DFS_POOL_SIZE: usize = 2;
-const IN_MEMORY_PESSIMISTIC_LOCKS_OP_TIMEOUT: Duration = Duration::from_secs(3);
+const IN_MEMORY_PESSIMISTIC_LOCKS_REGION_OP_TIMEOUT: Duration = Duration::from_secs(3);
+const IN_MEMORY_PESSIMISTIC_LOCKS_STORE_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const IN_MEMORY_PESSIMISTIC_LOCKS_MAX_ERRORS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
@@ -2479,37 +2482,15 @@ impl StatusServer {
             errors: vec![],
         };
 
-        match target {
-            InMemoryPessimisticLocksTarget::Region(region_id) => {
-                match Self::drop_region_in_memory_pessimistic_locks(&ctx.router, region_id).await {
-                    Ok(result) => {
-                        response.cleared_regions = 1;
-                        response.cleared_locks = result.cleared_locks;
-                    }
-                    Err(err) => {
-                        Self::push_in_memory_pessimistic_locks_error(&mut response.errors, err);
-                    }
-                }
-            }
-            InMemoryPessimisticLocksTarget::Store => {
-                let region_ids = match Self::list_all_region_ids(&ctx.router).await {
-                    Ok(region_ids) => region_ids,
-                    Err(err) => return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err)),
-                };
-                for region_id in region_ids {
-                    match Self::drop_region_in_memory_pessimistic_locks(&ctx.router, region_id)
-                        .await
-                    {
-                        Ok(result) => {
-                            response.cleared_regions += 1;
-                            response.cleared_locks += result.cleared_locks;
-                        }
-                        Err(err) => {
-                            Self::push_in_memory_pessimistic_locks_error(&mut response.errors, err);
-                        }
-                    }
-                }
-            }
+        let result =
+            match Self::drop_in_memory_pessimistic_locks_via_store(&ctx.router, target).await {
+                Ok(result) => result,
+                Err(err) => return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err)),
+            };
+        response.cleared_regions = result.cleared_regions;
+        response.cleared_locks = result.cleared_locks;
+        for err in result.errors {
+            Self::push_in_memory_pessimistic_locks_error(&mut response.errors, err);
         }
 
         info!(
@@ -2525,6 +2506,30 @@ impl StatusServer {
         Ok(make_json_response(StatusCode::OK, &response))
     }
 
+    async fn drop_in_memory_pessimistic_locks_via_store(
+        router: &RaftRouter,
+        target: InMemoryPessimisticLocksTarget,
+    ) -> std::result::Result<InMemoryPessimisticLocksStoreDropResult, String> {
+        let (region_id, timeout) = match target {
+            InMemoryPessimisticLocksTarget::Store => {
+                (None, IN_MEMORY_PESSIMISTIC_LOCKS_STORE_OP_TIMEOUT)
+            }
+            InMemoryPessimisticLocksTarget::Region(region_id) => {
+                (Some(region_id), IN_MEMORY_PESSIMISTIC_LOCKS_REGION_OP_TIMEOUT)
+            }
+        };
+        let (callback, future) = paired_future_callback();
+        router.send_store_msg(StoreMsg::DropInMemoryPessimisticLocks {
+            region_id,
+            callback,
+        });
+        match tokio::time::timeout(timeout, future).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(e)) => Err(format!("drop request canceled: {}", e)),
+            Err(_) => Err(format!("drop request timed out after {:?}", timeout)),
+        }
+    }
+
     fn in_memory_pessimistic_locks_scope(
         target: InMemoryPessimisticLocksTarget,
     ) -> (&'static str, Option<u64>) {
@@ -2537,44 +2542,6 @@ impl StatusServer {
     fn push_in_memory_pessimistic_locks_error(errors: &mut Vec<String>, err: String) {
         if errors.len() < IN_MEMORY_PESSIMISTIC_LOCKS_MAX_ERRORS {
             errors.push(err);
-        }
-    }
-
-    async fn list_all_region_ids(router: &RaftRouter) -> std::result::Result<Vec<u64>, String> {
-        let (callback, future) = paired_future_callback();
-        router.send_store_msg(StoreMsg::GetRegionsInRange {
-            start: vec![],
-            end: vec![],
-            callback,
-        });
-        match tokio::time::timeout(IN_MEMORY_PESSIMISTIC_LOCKS_OP_TIMEOUT, future).await {
-            Ok(Ok(regions)) => Ok(regions.into_iter().map(|r| r.id()).collect()),
-            Ok(Err(e)) => Err(format!("region listing canceled: {}", e)),
-            Err(_) => Err(format!(
-                "region listing timed out after {:?}",
-                IN_MEMORY_PESSIMISTIC_LOCKS_OP_TIMEOUT
-            )),
-        }
-    }
-
-    async fn drop_region_in_memory_pessimistic_locks(
-        router: &RaftRouter,
-        region_id: u64,
-    ) -> std::result::Result<InMemoryPessimisticLocksDropResult, String> {
-        let (cb, future) = paired_future_callback();
-        router.send_casual_msg(
-            region_id,
-            CasualMessage::DropInMemoryPessimisticLocks {
-                callback: Box::new(move |result| cb(result)),
-            },
-        );
-        match tokio::time::timeout(IN_MEMORY_PESSIMISTIC_LOCKS_OP_TIMEOUT, future).await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(e)) => Err(format!("region {} drop request canceled: {}", region_id, e)),
-            Err(_) => Err(format!(
-                "region {} drop request timed out after {:?}",
-                region_id, IN_MEMORY_PESSIMISTIC_LOCKS_OP_TIMEOUT
-            )),
         }
     }
 
@@ -3290,7 +3257,6 @@ fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTa
 }
 
 #[cfg(test)]
-<<<<<<< Updated upstream
 mod tests {
     use std::{
         future::Future,
@@ -3499,8 +3465,3 @@ mod tests {
         status_server.stop();
     }
 }
-=======
-mod encryption_meta_gen_tests;
-#[cfg(test)]
-mod in_memory_pessimistic_locks_tests;
->>>>>>> Stashed changes
