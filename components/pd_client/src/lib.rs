@@ -817,6 +817,21 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Patch keyspace config in PD.
+    ///
+    /// The config is a string map stored in PD keyspace meta.
+    ///
+    /// Note: In real PD, updating config is done via PD HTTP API. The default
+    /// `RpcClient` implementation uses HTTP, while mock/test PD may implement
+    /// this method in-memory.
+    fn patch_keyspace_config(
+        &self,
+        _keyspace_id: u32,
+        _config: HashMap<String, String>,
+    ) -> PdFuture<()> {
+        unimplemented!();
+    }
+
     fn get_buckets(&self, _region_id: u64) -> Option<BucketStat> {
         unimplemented!();
     }
