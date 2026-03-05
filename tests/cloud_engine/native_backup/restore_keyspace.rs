@@ -656,18 +656,6 @@ fn test_restore_archived_keyspace_impl(
     let mut ref_store_list = Vec::with_capacity(BACKUP_DAYS);
     let mut last_ref_store = client.dump_ref_store();
     for idx in 0..BACKUP_DAYS {
-        let archive_day = date_time.and_utc();
-        if idx > 0 && expire_store_backup {
-            let wal_prefix = format!(
-                "{}/{}/store_backup",
-                dfs_config.s3_bucket, dfs_config.prefix
-            );
-            let expired = oss
-                .expire_path(&wal_prefix, Duration::from_secs(2 * 24 * 60 * 60))
-                .unwrap();
-            info!("expired wal objects before archiving"; "case_idx" => case_idx, "loop_idx" => loop_idx, "backup_idx" => idx, "expired" => expired, "day" => %archive_day.date_naive());
-        }
-
         // Import data.
         let commit_action = CommitAction::AsyncCommitSecondaryKeys(Duration::MAX);
         let write_method = [TxnWriteMethod::Normal, TxnWriteMethod::FileBased]
@@ -741,6 +729,22 @@ fn test_restore_archived_keyspace_impl(
             shards_count,
             date_time.date()
         );
+
+        if idx > 0 && expire_store_backup {
+            // Expire snapshots after archiving. Keep WAL chunks so replay can
+            // still build continuous chunk ranges during restore.
+            for node_id in cluster.get_nodes() {
+                let store_id = cluster.get_store_id(node_id);
+                let snapshot_prefix = format!(
+                    "{}/{}/store_backup/{:016x}/snapshots",
+                    dfs_config.s3_bucket, dfs_config.prefix, store_id
+                );
+                let expired = oss
+                    .expire_path(&snapshot_prefix, Duration::from_secs(2 * 24 * 60 * 60))
+                    .unwrap();
+                info!("expired snapshot objects after archiving"; "case_idx" => case_idx, "loop_idx" => loop_idx, "backup_idx" => idx, "expired" => expired, "day" => %date_time.date());
+            }
+        }
 
         date_time = date_time.checked_add_days(chrono::Days::new(1)).unwrap();
         pd_client.set_tso(TimeStamp::compose(date_time.timestamp_millis() as u64, 0));
