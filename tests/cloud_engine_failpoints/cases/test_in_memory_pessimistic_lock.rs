@@ -1146,9 +1146,7 @@ fn test_in_memory_pessimistic_lock_remains_deleted_when_raft_propose_fails() {
             )])
             .unwrap();
 
-        let ctx = client
-            .new_rpc_ctx(region_id, &prewrite_key)
-            .unwrap();
+        let ctx = client.new_rpc_ctx(region_id, &prewrite_key).unwrap();
         let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
         let mut mutation = kvrpcpb::Mutation::default();
@@ -1182,10 +1180,10 @@ fn test_in_memory_pessimistic_lock_remains_deleted_when_raft_propose_fails() {
             resp
         );
         assert!(resp.get_errors().is_empty(), "{:?}", resp);
-        // Currently, if a prewrite or rollback fails after marking the in-memory pessimistic lock
-        // deleted and before committing (thus will never apply to storage), the in-memory
-        // pessimistic lock will be left with the deleted mark. It's not an normal state, but
-        // can be tolerated.
+        // Currently, if a prewrite or rollback fails after marking the in-memory
+        // pessimistic lock deleted and before committing (thus will never apply
+        // to storage), the in-memory pessimistic lock will be left with the
+        // deleted mark. It's not an normal state, but can be tolerated.
         assert_eq!(
             txn_ext
                 .pessimistic_locks
@@ -1220,9 +1218,7 @@ fn test_in_memory_pessimistic_lock_remains_deleted_when_raft_propose_fails() {
             )])
             .unwrap();
 
-        let ctx = client
-            .new_rpc_ctx(region_id, &rollback_key)
-            .unwrap();
+        let ctx = client.new_rpc_ctx(region_id, &rollback_key).unwrap();
         let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
         let mut req = kvrpcpb::BatchRollbackRequest::default();

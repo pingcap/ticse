@@ -1580,9 +1580,11 @@ fn test_propose_in_memory_pessimistic_locks_when_merging() {
     let locks_for_update_ts = client.get_ts();
     let locks_min_commit_ts = client.get_ts();
 
-    // Insert lock l1 into the left region
+    // Insert two locks into the left region:
+    // - l1_deleted: marked deleted=true
+    // - l1_normal: keep deleted=false
     let txn_ext = cluster.get_txn_ext(left.id).unwrap();
-    let l1 = PessimisticLock {
+    let l1_deleted = PessimisticLock {
         primary: i_to_key(1).into_boxed_slice(),
         start_ts: locks_start_ts,
         ttl: 3000,
@@ -1591,11 +1593,29 @@ fn test_propose_in_memory_pessimistic_locks_when_merging() {
         last_change_ts: 5.into(),
         versions_to_last_change: 3,
     };
-    txn_ext
-        .pessimistic_locks
-        .write()
-        .insert(vec![(Key::from_raw(&i_to_key(1)), l1.clone())])
-        .unwrap();
+    let l1_normal = PessimisticLock {
+        primary: i_to_key(0).into_boxed_slice(),
+        start_ts: locks_start_ts,
+        ttl: 3000,
+        for_update_ts: locks_for_update_ts,
+        min_commit_ts: locks_min_commit_ts,
+        last_change_ts: 5.into(),
+        versions_to_last_change: 3,
+    };
+    {
+        let mut pessimistic_locks = txn_ext.pessimistic_locks.write();
+        pessimistic_locks
+            .insert(vec![
+                (Key::from_raw(&i_to_key(1)), l1_deleted.clone()),
+                (Key::from_raw(&i_to_key(0)), l1_normal.clone()),
+            ])
+            .unwrap();
+        // Merge should include locks even if they are marked deleted.
+        let (_, deleted) = pessimistic_locks
+            .get_mut(&Key::from_raw(&i_to_key(1)))
+            .unwrap();
+        *deleted = true;
+    }
 
     // Insert lock l2 into the right region
     let txn_ext = cluster.get_txn_ext(right.id).unwrap();
@@ -1629,26 +1649,41 @@ fn test_propose_in_memory_pessimistic_locks_when_merging() {
     assert!(!has_remain);
     assert_eq!(
         storage_locks.len(),
-        1,
+        2,
         "incorrect storage locks: {:?}",
         storage_locks
     );
-    assert_eq!(storage_locks[0].0, Key::from_raw(&i_to_key(1)));
-    assert_eq!(storage_locks[0].1, l1.into_lock());
+    let l1_deleted_storage = storage_locks
+        .iter()
+        .find(|(k, _)| k == &Key::from_raw(&i_to_key(1)))
+        .unwrap();
+    assert_eq!(l1_deleted_storage.1, l1_deleted.clone().into_lock());
+    let l1_normal_storage = storage_locks
+        .iter()
+        .find(|(k, _)| k == &Key::from_raw(&i_to_key(0)))
+        .unwrap();
+    assert_eq!(l1_normal_storage.1, l1_normal.clone().into_lock());
 
     let txn_ext = cluster.get_txn_ext(right.id).unwrap();
+    let pessimistic_locks = txn_ext.pessimistic_locks.read();
     assert!(
-        txn_ext
-            .pessimistic_locks
-            .read()
+        pessimistic_locks.is_writable(),
+        "in-memory lock table should be valid after merge"
+    );
+    assert_eq!(pessimistic_locks.status, LocksStatus::Normal);
+    assert_eq!(pessimistic_locks.version, new_region.epoch.version);
+    assert!(
+        pessimistic_locks
             .get(&Key::from_raw(&i_to_key(1)))
             .is_none()
     );
+    assert!(
+        pessimistic_locks
+            .get(&Key::from_raw(&i_to_key(0)))
+            .is_none()
+    );
     assert_eq!(
-        txn_ext
-            .pessimistic_locks
-            .read()
-            .get(&Key::from_raw(&i_to_key(3))),
+        pessimistic_locks.get(&Key::from_raw(&i_to_key(3))),
         Some(&(l2, false))
     );
 }
