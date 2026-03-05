@@ -203,7 +203,7 @@ enum IterState {
 
 pub struct TableIterator {
     t: SsTable,
-    idx: Arc<Index>,
+    idx: Option<Arc<Index>>,
     old_idx: Option<Arc<Index>>,
     b_pos: i32,
     bi: BlockIterator,
@@ -237,7 +237,10 @@ impl fmt::Debug for TableIterator {
 
 impl TableIterator {
     pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
-        let idx = t.load_index();
+        let (idx, err) = match t.try_load_index() {
+            Ok(idx) => (Some(idx), None),
+            Err(e) => (None, Some(e)),
+        };
         Self {
             t,
             idx,
@@ -248,7 +251,7 @@ impl TableIterator {
             old_bi: BlockIterator::default(),
             reversed,
             fill_cache,
-            err: None,
+            err,
             key_buf: BytesMut::new(),
             iter_state: IterState::NewVersion,
             block_buf: vec![],
@@ -258,7 +261,9 @@ impl TableIterator {
 
     fn reset(&mut self) {
         self.b_pos = 0;
-        self.err = None;
+        if self.idx.is_some() {
+            self.err = None;
+        }
         self.iter_state = IterState::NewVersion;
         self.old_bi.reset_current_entry();
     }
@@ -273,7 +278,7 @@ impl TableIterator {
         let block = match self
             .t
             .load_block(
-                &self.idx,
+                self.idx.as_ref().unwrap(),
                 self.b_pos as usize,
                 &mut self.block_buf,
                 &mut self.decryption_buf,
@@ -324,7 +329,10 @@ impl TableIterator {
     #[maybe_async::both]
     async fn seek_to_first(&mut self) {
         self.reset();
-        let num_blocks = self.idx.num_blocks();
+        if self.err.is_some() {
+            return;
+        }
+        let num_blocks = self.idx.as_ref().unwrap().num_blocks();
         if num_blocks == 0 {
             self.err = Some(table::Error::Eof);
             return;
@@ -339,7 +347,10 @@ impl TableIterator {
     #[maybe_async::both]
     async fn seek_to_last(&mut self) {
         self.reset();
-        let num_blocks = self.idx.num_blocks();
+        if self.err.is_some() {
+            return;
+        }
+        let num_blocks = self.idx.as_ref().unwrap().num_blocks();
         if num_blocks == 0 {
             self.err = Some(table::Error::Eof);
             return;
@@ -377,7 +388,10 @@ impl TableIterator {
     #[maybe_async::both]
     async fn seek_inner(&mut self, key: InnerKey<'_>) {
         self.reset();
-        let idx = self.idx.seek_block(key);
+        if self.err.is_some() {
+            return;
+        }
+        let idx = self.idx.as_ref().unwrap().seek_block(key);
         if idx == 0 {
             // The smallest key in our table is already strictly > key. We can return that.
             // This is like a SeekToFirst.
@@ -394,7 +408,7 @@ impl TableIterator {
         self.seek_in_block(idx - 1, key).await;
         if self.err.is_some() {
             // Case 1. Need to visit block[idx].
-            if idx == self.idx.num_blocks() {
+            if idx == self.idx.as_ref().unwrap().num_blocks() {
                 // If idx == len(itr.t.blockEndOffsets), then input key is greater than ANY
                 // element of table. There's nothing we can do. Valid() should
                 // return false as we seek to end of table.
@@ -422,7 +436,7 @@ impl TableIterator {
     async fn next_inner(&mut self) {
         self.err = None;
         self.iter_state = IterState::NewVersion;
-        if self.b_pos >= self.idx.num_blocks() as i32 {
+        if self.b_pos >= self.idx.as_ref().unwrap().num_blocks() as i32 {
             self.err = Some(table::Error::Eof);
             return;
         }

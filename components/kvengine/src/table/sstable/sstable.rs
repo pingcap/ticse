@@ -426,16 +426,22 @@ impl SsTableCore {
         Index::new(idx_data)
     }
 
-    pub fn load_index(&self) -> Arc<Index> {
+    pub fn try_load_index(&self) -> Result<Arc<Index>> {
         self.idx
             .get(|| self.init_index(self.footer.index_offset, self.footer.index_len()))
-            .expect("load index")
+    }
+
+    pub fn load_index(&self) -> Arc<Index> {
+        self.try_load_index().expect("load index")
+    }
+
+    pub fn try_load_old_index(&self) -> Result<Arc<Index>> {
+        self.old_idx
+            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
-        self.old_idx
-            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
-            .expect("load old index")
+        self.try_load_old_index().expect("load old index")
     }
 
     pub fn expire_cache(&self, level: usize, file_ttl: u64) {
