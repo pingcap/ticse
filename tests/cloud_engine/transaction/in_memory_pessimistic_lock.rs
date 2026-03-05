@@ -920,25 +920,32 @@ fn test_in_memory_lock_status() {
         .expect("pessimistic lock should succeed");
     assert!(key_errors.is_empty());
 
-    // Wait for lock to be applied
-    thread::sleep(Duration::from_millis(200));
-
-    // Verify lock is in memory
-    // Note: In in-memory mode, the lock is stored in memory only, not in storage.
-    // We verify by checking the TxnExt pessimistic_locks table directly.
+    // Verify lock appears in in-memory table with expected fields.
+    let lock_key = Key::from_raw(&key);
     let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
-    {
+    let ok = TryWaiter::timeout_dur(Duration::from_secs(5)).try_wait(|| {
         let locks = txn_ext.pessimistic_locks.read();
-        assert_eq!(
-            locks.status,
-            LocksStatus::Normal,
-            "status should still be Normal"
-        );
-        // In in-memory mode, the lock should be in the in-memory table
-        // Note: We can't verify the exact lock here because the lock might be
-        // stored with a different key format. We verify by committing
-        // successfully.
-    }
+        if let Some((lock, deleted)) = locks.get(&lock_key) {
+            locks.status == LocksStatus::Normal
+                && !*deleted
+                && lock.start_ts == start_ts
+                && lock.for_update_ts == for_update_ts
+                && lock.primary.as_ref() == key.as_slice()
+        } else {
+            false
+        }
+    });
+    assert!(ok, "lock should be present in in-memory lock table");
+
+    // In-memory mode should not persist this lock to storage.
+    let region = client.get_region_by_key(&key);
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(
+        storage_locks.is_empty(),
+        "in-memory lock should not be persisted to storage: {:?}",
+        storage_locks
+    );
 
     // Commit the transaction
     let mutations = vec![new_put_mutation(key.clone(), i_to_val(1))];
@@ -1003,8 +1010,23 @@ fn test_new_lock_after_transfer() {
         .expect("pessimistic lock should succeed after transfer");
     assert!(key_errors.is_empty());
 
-    // Wait for pipelined lock
-    thread::sleep(Duration::from_millis(100));
+    // Verify the new lock is held in memory and not persisted to storage.
+    let lock_key = Key::from_raw(&key);
+    let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+    let ok = TryWaiter::timeout_dur(Duration::from_secs(5)).try_wait(|| {
+        if let Some((lock, deleted)) = txn_ext.pessimistic_locks.read().get(&lock_key) {
+            !*deleted
+                && lock.start_ts == start_ts
+                && lock.for_update_ts == for_update_ts
+                && lock.primary.as_ref() == key.as_slice()
+        } else {
+            false
+        }
+    });
+    assert!(
+        ok,
+        "lock should be visible in in-memory lock table after leader transfer"
+    );
 
     let region = client.get_region_by_key(&key);
     let txn_ext = cluster.get_txn_ext(region.id).unwrap();
@@ -1027,7 +1049,11 @@ fn test_new_lock_after_transfer() {
     // In in-memory mode, pessimistic lock should not be persisted in lock CF.
     let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
-    assert!(storage_locks.is_empty(), "{:?}", storage_locks);
+    assert!(
+        storage_locks.is_empty(),
+        "newly acquired lock should stay in memory: {:?}",
+        storage_locks
+    );
 
     // Commit
     let mutations = vec![new_put_mutation(key.clone(), i_to_val(1))];
@@ -1066,11 +1092,13 @@ fn test_multiple_locks_multiple_regions() {
     let keys = [i_to_key(25), i_to_key(75), i_to_key(125), i_to_key(175)];
     let lock_ttl = 5000;
     let mut start_tss = vec![];
+    let mut for_update_tss = vec![];
 
     for key in &keys {
         let start_ts = client.get_ts();
         let for_update_ts = client.get_ts();
         start_tss.push(start_ts);
+        for_update_tss.push(for_update_ts);
 
         let (_, key_errors) = client
             .kv_pessimistic_lock(
@@ -1085,13 +1113,6 @@ fn test_multiple_locks_multiple_regions() {
         assert!(key_errors.is_empty());
     }
 
-    // Wait for pipelined locks
-    thread::sleep(Duration::from_millis(100));
-
-    // Note: In in-memory mode, locks are NOT written to storage, so we can't
-    // verify them via MVCC. We verify by checking region distribution and
-    // successfully committing all transactions.
-
     // Verify keys are in different regions
     let mut region_ids = vec![];
     for key in &keys {
@@ -1105,6 +1126,42 @@ fn test_multiple_locks_multiple_regions() {
         "keys should be in multiple regions: {:?}",
         region_ids
     );
+
+    // Verify each lock is present in the corresponding region's in-memory table.
+    for ((key, start_ts), for_update_ts) in
+        keys.iter().zip(start_tss.iter()).zip(for_update_tss.iter())
+    {
+        let region_id = client.get_region_id(key);
+        let txn_ext = cluster.get_txn_ext(region_id).expect("TxnExt not found");
+        let lock_key = Key::from_raw(key);
+        {
+            let locks = txn_ext.pessimistic_locks.read();
+            let (lock, deleted) = locks.get(&lock_key).unwrap_or_else(|| {
+                panic!(
+                    "lock should exist in region {} for key {:?}",
+                    region_id, key
+                )
+            });
+            assert!(!deleted);
+            assert_eq!(lock.start_ts, *start_ts);
+            assert_eq!(lock.for_update_ts, *for_update_ts);
+            assert_eq!(lock.primary.as_ref(), key.as_slice());
+        }
+    }
+
+    // No lock should be persisted to storage in these regions.
+    for region_id in &region_ids {
+        let region = client.get_region_by_id(*region_id);
+        let (storage_locks, has_remain) =
+            scan_locks_from_storage(&cluster, &region, None, None, 100);
+        assert!(!has_remain);
+        assert!(
+            storage_locks.is_empty(),
+            "region {} should not have storage locks: {:?}",
+            region_id,
+            storage_locks
+        );
+    }
 
     // Commit all transactions
     for (key, start_ts) in keys.iter().zip(start_tss.iter()) {
@@ -1486,13 +1543,39 @@ fn test_merge_status_with_in_memory_pessimistic_locks() {
         );
     }
 
-    // Try to merge (may fail due to CSE-specific requirements, but that's OK)
-    // The important thing is that the lock status handling is correct
+    // Pause proposing to observe the intermediate MergingRegion status
+    // deterministically.
+    fail::cfg("raft_propose_pause", "pause").unwrap();
+    defer!(fail::remove("raft_propose_pause"));
+
     let right_key = i_to_key(75);
     client.try_merge(&left_key, &right_key);
 
-    // Wait a bit for merge attempt
-    thread::sleep(Duration::from_millis(500));
+    let entered_merging = TryWaiter::timeout_dur(Duration::from_secs(5))
+        .try_wait(|| txn_ext.pessimistic_locks.read().status == LocksStatus::MergingRegion);
+    assert!(
+        entered_merging,
+        "lock table should enter MergingRegion during merge attempt"
+    );
+
+    fail::remove("raft_propose_pause");
+
+    // If merge succeeds, `left_region` may be destroyed and the old lock table can
+    // stay in MergingRegion. If merge doesn't finish within this test window, the
+    // source lock table may also remain MergingRegion transiently. Do a best-effort
+    // wait for recovery but don't make it a hard requirement.
+    client.clear_region_cache();
+    let effective_region_id = client.get_region_id(&left_key);
+    if effective_region_id == left_region {
+        let _ = TryWaiter::timeout_dur(Duration::from_secs(10))
+            .try_wait(|| txn_ext.pessimistic_locks.read().status != LocksStatus::MergingRegion);
+    } else {
+        let effective_ext = cluster
+            .get_txn_ext(effective_region_id)
+            .expect("effective TxnExt not found");
+        let _ = TryWaiter::timeout_dur(Duration::from_secs(10))
+            .try_wait(|| effective_ext.pessimistic_locks.read().status == LocksStatus::Normal);
+    }
 
     // The transaction should still be able to commit regardless of merge
     // success/failure This verifies locks are preserved even when merge is
@@ -2027,32 +2110,58 @@ fn test_concurrent_lock_acquisition() {
     client.split_keyspace(keyspace_id);
 
     let lock_ttl = 5000;
-    let num_txns = 5;
+    let num_txns = 5usize;
     let mut txn_info = Vec::new();
+    let mut handles = Vec::new();
+    let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(num_txns + 1));
 
-    // Step 1: Acquire locks on different keys concurrently (sequentially in test)
+    // Step 1: Acquire locks on different keys concurrently.
     for i in 0..num_txns {
         let key = i_to_key(i * 10);
         let start_ts = client.get_ts();
         let for_update_ts = client.get_ts();
+        let region_id = client.get_region_id(&key);
+        let ctx = client
+            .new_rpc_ctx(region_id, &key)
+            .expect("failed to create context");
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
-        let (_, key_errors) = client
-            .kv_pessimistic_lock(
-                key.clone().into(),
-                vec![key.clone().into()],
-                start_ts,
-                lock_ttl,
-                for_update_ts,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("txn {} pessimistic lock should succeed: {:?}", i, e));
-        assert!(key_errors.is_empty());
+        let mut mutation = kvrpcpb::Mutation::default();
+        mutation.set_op(Op::PessimisticLock);
+        mutation.set_key(key.clone());
+        let mut req = kvrpcpb::PessimisticLockRequest::default();
+        req.set_context(ctx);
+        req.set_mutations(vec![mutation].into());
+        req.set_start_version(start_ts.into_inner());
+        req.set_for_update_ts(for_update_ts.into_inner());
+        req.set_primary_lock(key.clone());
+        req.set_lock_ttl(lock_ttl);
 
+        let barrier = start_barrier.clone();
+        let handle = thread::spawn(move || {
+            barrier.wait();
+            kv_client.kv_pessimistic_lock(&req).unwrap()
+        });
+        handles.push((i, handle));
         txn_info.push((key, start_ts, for_update_ts));
     }
 
-    // Wait for pipelined locks
-    thread::sleep(Duration::from_millis(200));
+    start_barrier.wait();
+    for (i, handle) in handles {
+        let resp = handle.join().unwrap();
+        assert!(
+            !resp.has_region_error(),
+            "txn {} should not have region error: {:?}",
+            i,
+            resp
+        );
+        assert!(
+            resp.get_errors().is_empty(),
+            "txn {} lock request should succeed: {:?}",
+            i,
+            resp.get_errors()
+        );
+    }
 
     // Step 2: Verify all locks exist via scan_lock
     let max_ts = client.get_ts();
