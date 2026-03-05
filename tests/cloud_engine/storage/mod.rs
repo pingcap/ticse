@@ -19,7 +19,10 @@ fn test_raftkv_precheck_write_with_ctx() {
 
     cluster.wait_region_replicated(&i_to_key(1), 3);
     // make sure leader has been elected.
-    assert_eq!(client.get_key_version(&i_to_key(1), u64::MAX).unwrap(), None);
+    assert_eq!(
+        client.get_key_version(&i_to_key(1), u64::MAX).unwrap(),
+        None
+    );
 
     let region = cluster
         .get_pd_client()
