@@ -158,6 +158,8 @@ pub struct EncryptionMetaSyncLatestRequest {
     pub region_id: u64,
     pub current_file_id: u64,
     pub next_file_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_start_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

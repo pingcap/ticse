@@ -22,6 +22,9 @@ enum SyncCheck {
     ReadyToSync,
 }
 
+const ERROR_CODE_START_KEY_MISMATCH: &str = "start_key_mismatch";
+const ERROR_CODE_POST_APPLY_VERIFY_FAILED: &str = "post_apply_verify_failed";
+
 #[derive(Debug)]
 struct DataKeysValidationError {
     missing: Vec<u32>,
@@ -203,6 +206,10 @@ impl StatusServer {
             ));
         }
 
+        if let Err(e) = Self::verify_applied_encryption_meta(&engine, &request) {
+            return Ok(make_response(e.status_code(), e.to_string()));
+        }
+
         let response = EncryptionMetaSyncLatestResponse {
             file_id: request.next_file_id,
             data_key_id: new_current_data_key_id,
@@ -256,6 +263,8 @@ impl StatusServer {
         shard: &Shard,
         existing_meta: Option<&kvenginepb::EncryptionMeta>,
     ) -> Result<SyncCheck, SyncLatestError> {
+        Self::validate_expected_start_key(request, shard)?;
+
         if request.next_file_id <= request.current_file_id {
             return Err(SyncLatestError::BadRequest(format!(
                 "next_file_id {} must be greater than current_file_id {}",
@@ -312,6 +321,91 @@ impl StatusServer {
         }
 
         Ok(SyncCheck::ReadyToSync)
+    }
+
+    fn validate_expected_start_key(
+        request: &EncryptionMetaSyncLatestRequest,
+        shard: &Shard,
+    ) -> Result<(), SyncLatestError> {
+        let Some(expected_start_key_hex) = request.expected_start_key.as_deref() else {
+            return Ok(());
+        };
+
+        let expected_start_key = hex::decode(expected_start_key_hex).map_err(|e| {
+            SyncLatestError::BadRequest(format!(
+                "invalid expected_start_key hex: {} (err={})",
+                expected_start_key_hex, e
+            ))
+        })?;
+
+        if expected_start_key.as_slice() == shard.range.outer_start.as_ref() {
+            return Ok(());
+        }
+
+        Err(SyncLatestError::Conflict(format!(
+            "error_code={}: expected_start_key={}, actual_start_key={}, region_id={}",
+            ERROR_CODE_START_KEY_MISMATCH,
+            expected_start_key_hex,
+            hex::encode(shard.range.outer_start.as_ref()),
+            request.region_id,
+        )))
+    }
+
+    fn verify_applied_encryption_meta(
+        engine: &kvengine::Engine,
+        request: &EncryptionMetaSyncLatestRequest,
+    ) -> Result<(), SyncLatestError> {
+        let shard = engine.get_shard(request.region_id).ok_or_else(|| {
+            SyncLatestError::NotFound(format!(
+                "shard {} not found during post-apply verification",
+                request.region_id
+            ))
+        })?;
+
+        let meta_bytes = shard.get_property(ENCRYPTION_META_KEY).ok_or_else(|| {
+            SyncLatestError::Conflict(format!(
+                "error_code={}: ENCRYPTION_META_KEY missing during post-apply verification, region_id={}",
+                ERROR_CODE_POST_APPLY_VERIFY_FAILED, request.region_id
+            ))
+        })?;
+
+        if meta_bytes.is_empty() {
+            return Err(SyncLatestError::Conflict(format!(
+                "error_code={}: ENCRYPTION_META_KEY empty during post-apply verification, region_id={}",
+                ERROR_CODE_POST_APPLY_VERIFY_FAILED, request.region_id
+            )));
+        }
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.merge_from_bytes(&meta_bytes).map_err(|e| {
+            SyncLatestError::Internal(format!(
+                "failed to parse encryption meta during post-apply verification: {}",
+                e
+            ))
+        })?;
+
+        if meta.get_keyspace_id() != request.keyspace_id {
+            return Err(SyncLatestError::Conflict(format!(
+                "error_code={}: keyspace_id mismatch during post-apply verification: expected={}, got={}, region_id={}",
+                ERROR_CODE_POST_APPLY_VERIFY_FAILED,
+                request.keyspace_id,
+                meta.get_keyspace_id(),
+                request.region_id
+            )));
+        }
+
+        let actual_file_id = meta.get_current().get_file_id();
+        if actual_file_id != request.next_file_id {
+            return Err(SyncLatestError::Conflict(format!(
+                "error_code={}: current.file_id mismatch during post-apply verification: expected={}, got={}, region_id={}",
+                ERROR_CODE_POST_APPLY_VERIFY_FAILED,
+                request.next_file_id,
+                actual_file_id,
+                request.region_id
+            )));
+        }
+
+        Ok(())
     }
 
     async fn get_new_meta(
@@ -398,5 +492,80 @@ impl StatusServer {
         }
 
         Ok(new_current_data_key_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::test_engine::new_test_engine_api_v2;
+    use protobuf::Message;
+
+    use super::*;
+
+    fn meta_bytes(keyspace_id: u32, current_file_id: u64) -> Vec<u8> {
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.keyspace_id = keyspace_id;
+        meta.mut_current().set_file_id(current_file_id);
+        meta.mut_current().set_data_key_id(1);
+        meta.write_to_bytes().unwrap()
+    }
+
+    #[test]
+    fn test_validate_expected_start_key_mismatch_returns_conflict() {
+        let (test_engine, _meta_change_tx) = new_test_engine_api_v2();
+        let engine = test_engine.engine.clone();
+        let shard = engine.get_shard(1).unwrap();
+
+        let correct = hex::encode(shard.range.outer_start.as_ref());
+
+        let ok_req = EncryptionMetaSyncLatestRequest {
+            keyspace_id: shard.range.keyspace_id,
+            region_id: 1,
+            current_file_id: 0,
+            next_file_id: 1,
+            expected_start_key: Some(correct),
+        };
+        assert!(StatusServer::validate_expected_start_key(&ok_req, &shard).is_ok());
+
+        let bad_req = EncryptionMetaSyncLatestRequest {
+            expected_start_key: Some("00".to_string()),
+            ..ok_req
+        };
+
+        let err = StatusServer::validate_expected_start_key(&bad_req, &shard).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::CONFLICT);
+        assert!(
+            err.to_string()
+                .contains(&format!("error_code={}", ERROR_CODE_START_KEY_MISMATCH)),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_verify_applied_encryption_meta_detects_file_id_mismatch() {
+        let (test_engine, _meta_change_tx) = new_test_engine_api_v2();
+        let engine = test_engine.engine.clone();
+        let shard = engine.get_shard(1).unwrap();
+        let keyspace_id = shard.range.keyspace_id;
+
+        shard.set_property(ENCRYPTION_META_KEY, &meta_bytes(keyspace_id, 10));
+
+        let request = EncryptionMetaSyncLatestRequest {
+            keyspace_id,
+            region_id: 1,
+            current_file_id: 9,
+            next_file_id: 11,
+            expected_start_key: None,
+        };
+
+        let err = StatusServer::verify_applied_encryption_meta(&engine, &request).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::CONFLICT);
+        assert!(
+            err.to_string()
+                .contains(&format!("error_code={}", ERROR_CODE_POST_APPLY_VERIFY_FAILED)),
+            "{}",
+            err
+        );
     }
 }

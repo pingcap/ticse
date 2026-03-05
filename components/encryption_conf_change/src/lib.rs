@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     error::Error as StdError,
     fmt,
+    future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -135,6 +136,8 @@ impl EncryptionConfChangeError {
 #[derive(Debug)]
 pub enum EncryptionSyncError {
     Canceled,
+    /// Region topology changed during rollout scan (e.g. split/merge). Caller should rescan.
+    TopologyChanged(String),
     Failed(String),
 }
 
@@ -979,59 +982,41 @@ impl EncryptionConfChangeManager {
         let current_file_id = meta_state.current_file_id;
         let next_file_id = meta_state.next_file_id;
 
-        let mut summary = RolloutJobSummary::default();
-        let mut first_failure: Option<(u64, String)> = None;
-        let mut scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
+        let scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
         let sync_start = Instant::now();
-        let mut regions_total: u64 = 0;
+        let pd_client_for_sync = pd_client.clone();
+        let security_mgr_for_sync = security_mgr.clone();
+        let http_client_for_sync = http_client.clone();
 
-        while let Some(region_info) = scanner
-            .next_region(pd_client.as_ref())
-            .map_err(EncryptionConfChangeError::failed)?
-        {
-            regions_total += 1;
-            if *cancel_rx.borrow() {
-                return Err(EncryptionConfChangeError::Canceled);
-            }
-
-            let region_id = region_info.region.get_id();
-            let leader = match region_info.leader.as_ref() {
-                Some(leader) => leader,
-                None => {
-                    summary.regions_failed += 1;
-                    if first_failure.is_none() {
-                        first_failure = Some((region_id, "no leader in PD region info".to_owned()));
-                    }
-                    continue;
+        let (summary, regions_total, first_failure) = sync_keyspace_regions_with_rescan(
+            pd_client.as_ref(),
+            keyspace_id,
+            scanner,
+            cancel_rx.clone(),
+            move |region_id, leader_store_id, expected_start_key, cancel_rx| {
+                let pd_client = pd_client_for_sync.clone();
+                let security_mgr = security_mgr_for_sync.clone();
+                let http_client = http_client_for_sync.clone();
+                async move {
+                    request_region_sync_meta(
+                        pd_client.as_ref(),
+                        security_mgr.as_ref(),
+                        &http_client,
+                        keyspace_id,
+                        region_id,
+                        leader_store_id,
+                        current_file_id,
+                        next_file_id,
+                        expected_start_key,
+                        DEFAULT_SYNC_LATEST_TIMEOUT,
+                        Some(cancel_rx),
+                    )
+                    .await
+                    .map(|_| ())
                 }
-            };
-
-            match request_region_sync_meta(
-                pd_client.as_ref(),
-                security_mgr.as_ref(),
-                &http_client,
-                keyspace_id,
-                region_id,
-                leader.get_store_id(),
-                current_file_id,
-                next_file_id,
-                DEFAULT_SYNC_LATEST_TIMEOUT,
-                Some(cancel_rx.clone()),
-            )
-            .await
-            {
-                Ok(_) => summary.regions_success += 1,
-                Err(EncryptionSyncError::Canceled) => {
-                    return Err(EncryptionConfChangeError::Canceled);
-                }
-                Err(EncryptionSyncError::Failed(msg)) => {
-                    summary.regions_failed += 1;
-                    if first_failure.is_none() {
-                        first_failure = Some((region_id, msg));
-                    }
-                }
-            }
-        }
+            },
+        )
+        .await?;
         info!(
             "[CMEK] encryption conf-change job sync finished: keyspace_id={}, current_file_id={}, next_file_id={}, regions_total={}, regions_success={}, regions_failed={}, elapsed_ms={}",
             keyspace_id,
@@ -1219,6 +1204,8 @@ pub struct EncryptionMetaSyncLatestRequest {
     pub region_id: u64,
     pub current_file_id: u64,
     pub next_file_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_start_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1241,6 +1228,7 @@ pub async fn request_region_sync_meta(
     leader_store_id: u64,
     current_file_id: u64,
     next_file_id: u64,
+    expected_start_key: Option<String>,
     timeout: Duration,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<EncryptionMetaSyncLatestResponse, EncryptionSyncError> {
@@ -1249,6 +1237,7 @@ pub async fn request_region_sync_meta(
         region_id,
         current_file_id,
         next_file_id,
+        expected_start_key,
     };
     let body_bytes = serde_json::to_vec(&req_body)
         .map_err(|e| EncryptionSyncError::failed(format!("failed to serialize request: {}", e)))?;
@@ -1289,11 +1278,16 @@ pub async fn request_region_sync_meta(
         let body = hyper::body::to_bytes(resp.into_body())
             .await
             .map_err(|e| EncryptionSyncError::failed(format!("failed to read response: {}", e)))?;
+        let body_str = String::from_utf8_lossy(&body);
 
         if status.is_success() {
             return serde_json::from_slice(&body).map_err(|e| {
                 EncryptionSyncError::failed(format!("failed to parse response: {}", e))
             });
+        }
+
+        if status == StatusCode::CONFLICT && body_str.contains("error_code=start_key_mismatch") {
+            return Err(EncryptionSyncError::TopologyChanged(body_str.to_string()));
         }
 
         // Retry on conflicts / not found, which are commonly caused by leader changes.
@@ -1316,18 +1310,137 @@ pub async fn request_region_sync_meta(
         if status == StatusCode::CONFLICT {
             return Err(EncryptionSyncError::failed(format!(
                 "Conflict (leader may have changed): {}",
-                String::from_utf8_lossy(&body)
+                body_str
             )));
         }
 
         return Err(EncryptionSyncError::failed(format!(
             "encryption/sync-latest failed ({}): {}",
             status,
-            String::from_utf8_lossy(&body)
+            body_str
         )));
     }
 
     Err(EncryptionSyncError::failed("unreachable"))
+}
+
+async fn sync_keyspace_regions_with_rescan<F, Fut>(
+    pd_client: &dyn PdClient,
+    keyspace_id: u32,
+    mut scanner: KeyspaceRegionScanner,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut sync_fn: F,
+) -> Result<(RolloutJobSummary, u64, Option<(u64, String)>), EncryptionConfChangeError>
+where
+    F: FnMut(u64, u64, Option<String>, watch::Receiver<bool>) -> Fut,
+    Fut: Future<Output = Result<(), EncryptionSyncError>>,
+{
+    let mut summary = RolloutJobSummary::default();
+    let mut first_failure: Option<(u64, String)> = None;
+
+    let mut topology_retries: usize = 0;
+    let mut topology_retry_key: Option<Vec<u8>> = None;
+    let mut regions_total: u64 = 0;
+
+    const MAX_TOPOLOGY_RETRIES_PER_SCAN_KEY: usize = 20;
+
+    loop {
+        if *cancel_rx.borrow() {
+            return Err(EncryptionConfChangeError::Canceled);
+        }
+
+        let scan_key = scanner.current_key.clone();
+        let Some(region_info) = scanner
+            .next_region(pd_client)
+            .map_err(EncryptionConfChangeError::failed)?
+        else {
+            break;
+        };
+
+        let region_id = region_info.region.get_id();
+        let leader_store_id = match region_info.leader.as_ref() {
+            Some(leader) => leader.get_store_id(),
+            None => {
+                summary.regions_failed += 1;
+                regions_total += 1;
+                if first_failure.is_none() {
+                    first_failure =
+                        Some((region_id, "no leader in PD region info".to_owned()));
+                }
+                continue;
+            }
+        };
+
+        let expected_start_key = match Key::from_encoded(scan_key.clone()).into_raw() {
+            Ok(raw) => Some(hex::encode(raw)),
+            Err(e) => {
+                return Err(EncryptionConfChangeError::failed(format!(
+                    "failed to decode scan key to raw: {:?}",
+                    e
+                )));
+            }
+        };
+
+        match sync_fn(
+            region_id,
+            leader_store_id,
+            expected_start_key,
+            cancel_rx.clone(),
+        )
+        .await
+        {
+            Ok(()) => {
+                topology_retries = 0;
+                topology_retry_key = None;
+                summary.regions_success += 1;
+                regions_total += 1;
+            }
+            Err(EncryptionSyncError::Canceled) => {
+                return Err(EncryptionConfChangeError::Canceled);
+            }
+            Err(EncryptionSyncError::TopologyChanged(msg)) => {
+                if topology_retry_key.as_deref() == Some(&scan_key) {
+                    topology_retries += 1;
+                } else {
+                    topology_retry_key = Some(scan_key.clone());
+                    topology_retries = 1;
+                }
+
+                if topology_retries > MAX_TOPOLOGY_RETRIES_PER_SCAN_KEY {
+                    return Err(EncryptionConfChangeError::failed(format!(
+                        "region topology keeps changing, exceeded max retries {} for scan_key={}, last_err={}",
+                        MAX_TOPOLOGY_RETRIES_PER_SCAN_KEY,
+                        hex::encode(&scan_key),
+                        msg,
+                    )));
+                }
+
+                info!(
+                    "[CMEK] sync-latest detected topology change, rescan current key: keyspace_id={}, scan_key={}, retries={}, region_id={}, err={}",
+                    keyspace_id,
+                    hex::encode(&scan_key),
+                    topology_retries,
+                    region_id,
+                    msg,
+                );
+
+                // Rescan from the same key. `next_region()` has already advanced scanner's
+                // progress, so rewind it.
+                scanner.current_key = scan_key;
+                scanner.finished = false;
+                continue;
+            }
+            Err(EncryptionSyncError::Failed(msg)) => {
+                summary.regions_failed += 1;
+                regions_total += 1;
+                if first_failure.is_none() {
+                    first_failure = Some((region_id, msg));
+                }
+            }
+        }
+    }
+
+    Ok((summary, regions_total, first_failure))
 }
 
 pub struct KeyspaceRegionScanner {
@@ -1395,5 +1508,137 @@ async fn wait_job_finished(
                 "job status channel closed unexpectedly".to_owned(),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use kvproto::metapb;
+    use security::GetSecurityManager;
+
+    use super::*;
+
+    struct SplitTestPdClient {
+        start_key: Vec<u8>,
+        mid_key: Vec<u8>,
+        end_key: Vec<u8>,
+        calls: AtomicUsize,
+    }
+
+    impl SplitTestPdClient {
+        fn new(start_key: Vec<u8>, mid_key: Vec<u8>, end_key: Vec<u8>) -> Self {
+            Self {
+                start_key,
+                mid_key,
+                end_key,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl GetSecurityManager for SplitTestPdClient {}
+
+    impl PdClient for SplitTestPdClient {
+        fn get_region_info(&self, key: &[u8]) -> pd_client::Result<RegionInfo> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+
+            let (region_id, start_key, end_key) = if call == 0 {
+                // Pre-split: a single region covers the entire keyspace.
+                (100, self.start_key.clone(), self.end_key.clone())
+            } else if key < self.mid_key.as_slice() {
+                // Post-split left region.
+                (101, self.start_key.clone(), self.mid_key.clone())
+            } else {
+                // Post-split right region (keeps old region_id in TiKV split).
+                (100, self.mid_key.clone(), self.end_key.clone())
+            };
+
+            let mut region = metapb::Region::default();
+            region.set_id(region_id);
+            region.set_start_key(start_key);
+            region.set_end_key(end_key);
+
+            let mut leader = metapb::Peer::default();
+            leader.set_store_id(1);
+
+            Ok(RegionInfo::new(region, Some(leader)))
+        }
+    }
+
+    #[test]
+    fn test_sync_keyspace_regions_rescans_on_topology_change() {
+        let keyspace_id = 42u32;
+        let start_raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let end_raw = ApiV2::get_keyspace_end_by_id(keyspace_id);
+
+        let mut mid_raw = start_raw.clone();
+        mid_raw.extend_from_slice(b"m");
+
+        let start_key = Key::from_raw(&start_raw).into_encoded();
+        let mid_key = Key::from_raw(&mid_raw).into_encoded();
+        let end_key = Key::from_raw(&end_raw).into_encoded();
+
+        assert!(start_key < mid_key);
+        assert!(mid_key < end_key);
+
+        let pd_client = SplitTestPdClient::new(start_key, mid_key, end_key);
+        let scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let start_hex = hex::encode(&start_raw);
+        let mid_hex = hex::encode(&mid_raw);
+
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        let (summary, regions_total, first_failure) = rt
+            .block_on(sync_keyspace_regions_with_rescan(
+                &pd_client,
+                keyspace_id,
+                scanner,
+                cancel_rx,
+                move |region_id, _leader_store_id, expected_start_key, _cancel_rx| {
+                    let sync_calls = sync_calls.clone();
+                    let start_hex = start_hex.clone();
+                    let mid_hex = mid_hex.clone();
+                    async move {
+                        let call = sync_calls.fetch_add(1, Ordering::SeqCst);
+                        match call {
+                            0 => {
+                                assert_eq!(region_id, 100);
+                                assert_eq!(expected_start_key.as_deref(), Some(start_hex.as_str()));
+                                Err(EncryptionSyncError::TopologyChanged(
+                                    "error_code=start_key_mismatch".to_string(),
+                                ))
+                            }
+                            1 => {
+                                assert_eq!(region_id, 101);
+                                assert_eq!(expected_start_key.as_deref(), Some(start_hex.as_str()));
+                                Ok(())
+                            }
+                            2 => {
+                                assert_eq!(region_id, 100);
+                                assert_eq!(expected_start_key.as_deref(), Some(mid_hex.as_str()));
+                                Ok(())
+                            }
+                            _ => panic!("unexpected sync call {}", call),
+                        }
+                    }
+                },
+            ))
+            .unwrap();
+
+        assert_eq!(summary.regions_success, 2);
+        assert_eq!(summary.regions_failed, 0);
+        assert_eq!(regions_total, 2);
+        assert!(first_failure.is_none());
     }
 }
