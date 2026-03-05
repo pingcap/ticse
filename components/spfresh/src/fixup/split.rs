@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
+use rand::Rng;
 use slog_global::{debug, info, warn};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::sleep};
 
 use crate::{
     DistanceMetric, Vector,
@@ -141,24 +142,61 @@ impl FixupWorker {
     /// Starts or continues a split fixup for `partition_key`.
     ///
     /// `FixupError::Aborted` is treated as a no-op success.
+    /// `FixupError::RetryableAborted` is retried with backoff to ensure the
+    /// split can make progress under heavy concurrent updates.
     pub async fn split_partition(
         &mut self,
         parent_partition_key: PartitionKey,
         partition_key: PartitionKey,
     ) -> FixupResult<()> {
-        let res = self
-            .do_split_partition(parent_partition_key, partition_key)
-            .await;
-        match res {
-            Ok(()) => Ok(()),
-            Err(FixupError::Aborted(e)) => {
-                info!(
-                    "split_partition aborted for partition {}: {}",
-                    partition_key, e
-                );
-                Ok(())
+        const MAX_RETRIES: usize = 3;
+
+        let mut retries = 0;
+        loop {
+            let res = self
+                .do_split_partition(parent_partition_key, partition_key)
+                .await;
+            match res {
+                Ok(()) => return Ok(()),
+                Err(FixupError::RetryableAborted(reason)) => {
+                    if !self.single_step && retries < MAX_RETRIES {
+                        retries += 1;
+                        let index = self.upgrade_index()?;
+                        let base = std::cmp::max(
+                            index.options.stalled_op_timeout,
+                            std::time::Duration::from_millis(1),
+                        );
+                        let jitter_max_ms = ((base.as_millis() / 10).min(200)) as u64;
+                        let jitter = if jitter_max_ms == 0 {
+                            std::time::Duration::from_millis(0)
+                        } else {
+                            std::time::Duration::from_millis(self.rng.gen_range(0..=jitter_max_ms))
+                        };
+                        let backoff = base.checked_add(jitter).unwrap_or(base);
+
+                        debug!(
+                            "split_partition retrying after abort (partition={}, attempt={}/{}, backoff={:?}, reason={})",
+                            partition_key, retries, MAX_RETRIES, backoff, reason
+                        );
+                        sleep(backoff).await;
+                        continue;
+                    }
+
+                    info!(
+                        "split_partition aborted for partition {}: {}",
+                        partition_key, reason
+                    );
+                    return Ok(());
+                }
+                Err(FixupError::Aborted(e)) => {
+                    info!(
+                        "split_partition aborted for partition {}: {}",
+                        partition_key, e
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
     }
 
