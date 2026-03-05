@@ -263,7 +263,7 @@ impl IndexOptions {
     /// Default value for [`IndexOptions::stalled_op_timeout`] used by fixup
     /// stalling checks. Do not change it to a too small value, fixups may
     /// likely be aborted before they are finished.
-    pub const DEFAULT_STALLED_OP_TIMEOUT_MS: u64 = 1000;
+    pub const DEFAULT_STALLED_OP_TIMEOUT_MS: u64 = 500;
     pub const DEFAULT_STALLED_OP_TIMEOUT: Duration =
         Duration::from_millis(Self::DEFAULT_STALLED_OP_TIMEOUT_MS);
     /// Default value for [`IndexOptions::max_insert_attempts`] when unset
