@@ -291,6 +291,19 @@ impl<W: Write> PackedFileBuilder<W> {
                         "Versions with the same PK and version must have consistent delete marks."
                     );
                 }
+                if version == self.this_lp.last_version && is_delete == self.this_lp.last_is_deleted
+                {
+                    warn!(
+                        "FTS PackedFileBuilder observed duplicated (pk,version) in same LP";
+                        "table_id" => self.this_lp.table_id,
+                        "index_id" => self.this_lp.index_id,
+                        "is_int_handle" => self.this_lp.is_int_pk,
+                        "lp_key" => ?hex(&self.this_lp.lp_key),
+                        "pk_encoded" => ?hex(pk_encoded),
+                        "version" => version,
+                        "is_deleted" => is_delete,
+                    );
+                }
             }
         }
 

@@ -269,6 +269,20 @@ impl<W: Write, Pk: PkType> DedicatedFileBuilder<W, Pk> {
                         "Versions with the same PK and version must have consistent delete marks."
                     );
                 }
+                if version == self.this_handle_block.last_version
+                    && is_delete == self.this_handle_block.last_is_deleted
+                {
+                    warn!(
+                        "FTS DedicatedFileBuilder observed duplicated (pk,version) in same file";
+                        "table_id" => self.table_id,
+                        "index_id" => self.props.get_index_id(),
+                        "is_int_handle" => Pk::IS_INT,
+                        "lp_key" => ?hex(self.props.get_lp_key()),
+                        "pk_encoded" => ?hex(pk_encoded),
+                        "version" => version,
+                        "is_deleted" => is_delete,
+                    );
+                }
             }
 
             let is_new_pk = pk_encoded != last_pk_encoded;
