@@ -930,8 +930,8 @@ impl crate::store::Store for KvStore {
                         partition_key,
                         expected_level: expected.level,
                         expected_state_details: expected.state_details,
-                        current_level: current_level,
-                        current_state_details: current_state_details,
+                        current_level,
+                        current_state_details,
                     },
                 ));
             }

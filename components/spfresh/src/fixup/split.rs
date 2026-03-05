@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use slog_global::{debug, info};
+use slog_global::{debug, info, warn};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -964,7 +964,29 @@ impl FixupWorker {
                 parent_partition_key,
             )));
         }
+
         if parent_metadata.level != parent_level {
+            // Root is allowed to change its level (AddingLevel path) while other
+            // splits are in progress. In that case, a partition that was
+            // previously a direct child of root can be re-parented under one of
+            // root's new children at the expected parent level.
+            //
+            // Keep the removal step best-effort and idempotent: attempt to
+            // remove the child reference from root (in case it still exists),
+            // and also from any root children at the expected level.
+            if parent_partition_key == ROOT_KEY {
+                warn!(
+                    "root level changed while removing partition {}; attempting re-parented removal (root_state={}, root_level={}, expected_parent_level={})",
+                    partition_key,
+                    parent_metadata.state_details,
+                    parent_metadata.level,
+                    parent_level,
+                );
+                self.remove_from_reparented_root(parent_level, partition_key, &parent_metadata)
+                    .await?;
+                return Ok(());
+            }
+
             return Err(FixupError::Aborted(format!(
                 "skipping remove from parent partition {} (state={}, level={}, expected_level={})",
                 parent_partition_key,
@@ -996,6 +1018,123 @@ impl FixupWorker {
             }
         }
 
+        Ok(())
+    }
+
+    async fn remove_from_reparented_root(
+        &mut self,
+        expected_parent_level: Level,
+        partition_key: PartitionKey,
+        root_metadata: &PartitionMetadata,
+    ) -> FixupResult<()> {
+        let index = self.upgrade_index()?;
+        let child_to_remove = [ChildKey::PartitionKey(partition_key)];
+        let mut removed_any = match index
+            .store
+            .try_remove_from_partition(ROOT_KEY, &child_to_remove, root_metadata)
+            .await
+        {
+            Ok(removed) => removed,
+            Err(store_error::Error::ConditionFailed(reason)) => {
+                debug!(
+                    "skipping root removal for partition {} due to concurrent root update: {}",
+                    partition_key, reason
+                );
+                false
+            }
+            Err(store_error::Error::PartitionNotFound(_)) => false,
+            Err(e) => return Err(map_store_error(e)),
+        };
+        if removed_any {
+            info!(
+                "removed partition {} from root {} (state={})",
+                partition_key, ROOT_KEY, root_metadata.state_details
+            );
+        }
+
+        // Prefer explicit root split targets when available (root can be empty
+        // during AddingLevel/DrainingForSplit). For Ready root, targets are
+        // cleared, so fall back to scanning the current root partition payload.
+        let mut candidates = Vec::new();
+        if root_metadata.state_details.target1 != INVALID_KEY
+            || root_metadata.state_details.target2 != INVALID_KEY
+        {
+            candidates.reserve(2);
+            if root_metadata.state_details.target1 != INVALID_KEY
+                && root_metadata.state_details.target1 != partition_key
+            {
+                candidates.push(root_metadata.state_details.target1);
+            }
+            if root_metadata.state_details.target2 != INVALID_KEY
+                && root_metadata.state_details.target2 != partition_key
+            {
+                candidates.push(root_metadata.state_details.target2);
+            }
+        } else if let Some(root_partition) = self.get_partition(ROOT_KEY).await? {
+            candidates.reserve(root_partition.child_keys().len());
+            for child in root_partition.child_keys() {
+                if let ChildKey::PartitionKey(pk) = child {
+                    if *pk != partition_key {
+                        candidates.push(*pk);
+                    }
+                }
+            }
+        }
+
+        if !candidates.is_empty() {
+            let mut to_get: Vec<PartitionMetadataToGet> = candidates
+                .into_iter()
+                .map(PartitionMetadataToGet::new)
+                .collect();
+            index
+                .store
+                .try_get_partition_metadata(&mut to_get)
+                .await
+                .map_err(map_store_error)?;
+
+            for item in to_get.iter() {
+                let candidate = item.key;
+                let parent_metadata = item.get_metadata_ref();
+                if parent_metadata.state_details.state == PartitionState::Missing
+                    || parent_metadata.level != expected_parent_level
+                {
+                    continue;
+                }
+
+                let removed = match index
+                    .store
+                    .try_remove_from_partition(candidate, &child_to_remove, parent_metadata)
+                    .await
+                {
+                    Ok(removed) => removed,
+                    Err(store_error::Error::ConditionFailed(reason)) => {
+                        debug!(
+                            "skipping removal for partition {} from candidate parent {} due to concurrent update: {}",
+                            partition_key, candidate, reason
+                        );
+                        continue;
+                    }
+                    Err(store_error::Error::PartitionNotFound(_)) => continue,
+                    Err(e) => return Err(map_store_error(e)),
+                };
+                if removed {
+                    info!(
+                        "removed partition {} from re-parented parent {} (level={}, state={})",
+                        partition_key,
+                        candidate,
+                        parent_metadata.level,
+                        parent_metadata.state_details,
+                    );
+                    removed_any = true;
+                }
+            }
+        }
+
+        if removed_any && self.single_step {
+            return Err(FixupError::Aborted(
+                "removing from re-parented root children in single-step mode".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -2358,6 +2497,123 @@ mod tests {
             found,
             "inserted vector should be redirected to a split target even if unlinked"
         );
+    }
+
+    #[tokio::test]
+    async fn test_split_removes_deleting_for_split_after_root_adds_level() {
+        let mut ctx = setup_test_context(false).await;
+        upgrade_root_to_second_level(&ctx.store).await;
+
+        // Create a leaf partition large enough to trigger a split.
+        let (source_key, source_meta) =
+            create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![0.0], 12).await;
+
+        // Add enough leaf children so root is oversized and can be split (level
+        // change) while the leaf split is in progress.
+        let mut children = Vec::new();
+        children.push((source_key, source_meta));
+        for i in 0..11 {
+            let (pk, meta) =
+                create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![(i + 1) as f32], 0).await;
+            children.push((pk, meta));
+        }
+
+        let root = ctx.index.store.try_get_partition(ROOT_KEY).await.unwrap();
+        let vectors: Vec<Vector> = children.iter().map(|(_, m)| m.centroid.clone()).collect();
+        let child_keys: Vec<ChildKey> = children
+            .iter()
+            .map(|(pk, _)| ChildKey::PartitionKey(*pk))
+            .collect();
+        ctx.index
+            .store
+            .try_add_to_partition(ROOT_KEY, &vectors, &child_keys, root.metadata())
+            .await
+            .unwrap();
+
+        // Advance the leaf split until it transitions to DeletingForSplit,
+        // before it can remove itself from root.
+        ctx.worker.single_step = true;
+        step_split_until_state(
+            &mut ctx.worker,
+            &ctx.store,
+            ROOT_KEY,
+            source_key,
+            PartitionState::DeletingForSplit,
+        )
+        .await;
+        ctx.worker.single_step = false;
+
+        // Split root to add a new level, re-parenting the DeletingForSplit leaf
+        // under one of root's new child partitions.
+        let res = ctx.worker.do_split_partition(INVALID_KEY, ROOT_KEY).await;
+        assert!(res.is_ok(), "root split failed: {:?}", res);
+
+        let root = ctx.index.store.try_get_partition(ROOT_KEY).await.unwrap();
+        assert_eq!(root.level(), SECOND_LEVEL + 1);
+        assert_eq!(root.count(), 2);
+
+        let root_children = root.child_keys();
+        let left_parent = match root_children[0] {
+            ChildKey::PartitionKey(k) => k,
+            _ => panic!("expected partition key"),
+        };
+        let right_parent = match root_children[1] {
+            ChildKey::PartitionKey(k) => k,
+            _ => panic!("expected partition key"),
+        };
+
+        let mut found = false;
+        for parent in [left_parent, right_parent] {
+            let part = ctx.index.store.try_get_partition(parent).await.unwrap();
+            assert_eq!(
+                part.level(),
+                SECOND_LEVEL,
+                "expected root child {} to be at level {}",
+                parent,
+                SECOND_LEVEL
+            );
+            if part
+                .child_keys()
+                .iter()
+                .any(|k| matches!(k, ChildKey::PartitionKey(pk) if *pk == source_key))
+            {
+                found = true;
+            }
+        }
+        assert!(
+            found,
+            "expected DeletingForSplit source {} to be present under a new root child",
+            source_key
+        );
+
+        // Allow the split to be considered "stalled" so the fixup will attempt
+        // to make progress even though another worker might have recently
+        // transitioned state (timestamp-based cooperation).
+        let stalled_op_timeout = ctx
+            .worker
+            .upgrade_index()
+            .expect("index should still be alive")
+            .options
+            .stalled_op_timeout;
+        sleep(stalled_op_timeout + Duration::from_millis(1)).await;
+
+        // Continue the leaf split with a now-stale parent key (ROOT_KEY). The
+        // fixup should still remove the source from its current parent.
+        let res = ctx.worker.do_split_partition(ROOT_KEY, source_key).await;
+        assert!(res.is_ok(), "split removal failed: {:?}", res);
+
+        for parent in [left_parent, right_parent] {
+            let part = ctx.index.store.try_get_partition(parent).await.unwrap();
+            assert!(
+                !part
+                    .child_keys()
+                    .iter()
+                    .any(|k| matches!(k, ChildKey::PartitionKey(pk) if *pk == source_key)),
+                "source {} should be removed from re-parented parent {}",
+                source_key,
+                parent
+            );
+        }
     }
 
     #[tokio::test]
