@@ -154,7 +154,7 @@ impl Default for WorkerScalerConfig {
             sts_configs: vec![],
             shared_sts_config: None,
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
-            shared_pool_enabled: true,
+            shared_pool_enabled: false,
             shared_pool_name: DEFAULT_SHARED_POOL_NAME.to_string(),
             shared_min_replicas: DEFAULT_SHARED_MIN_REPLICAS,
             shared_max_replicas: DEFAULT_SHARED_MAX_REPLICAS,
