@@ -2554,6 +2554,7 @@ dependencies = [
  "cloud_encryption",
  "cloud_worker",
  "colored",
+ "encryption_conf_change",
  "engine_traits",
  "futures 0.3.28",
  "hex 0.4.3",
@@ -3128,6 +3129,22 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
+ "workspace-hack",
+]
+
+[[package]]
+name = "encryption_conf_change"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "cloud_encryption",
+ "hyper",
+ "kvproto",
+ "pd_client",
+ "security",
+ "serde",
+ "serde_json",
+ "txn_types",
  "workspace-hack",
 ]
 
