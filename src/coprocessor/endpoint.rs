@@ -359,9 +359,6 @@ impl<E: Engine> Endpoint<E> {
                         remote_ctx,
                         paging_size,
                     ) {
-                        with_tls_tracker(|tracker| {
-                            tracker.req_info.is_remote = true;
-                        });
                         return Ok(handler);
                     }
                     let data_version = snap.ext().get_data_version();
