@@ -540,7 +540,6 @@ impl ClusterClient {
     {
         let start_ts = *options.start_ts.get_or_insert_with(|| self.get_ts());
         let for_update_ts = *options.for_update_ts.get_or_insert_with(|| self.get_ts());
-        println!("try_put_kv_pessimistic: ts, {:?}", start_ts);
         assert!(options.for_update_ts.unwrap() > options.start_ts.unwrap());
         let lock_ttl = Duration::from_secs(20);
 
@@ -582,15 +581,7 @@ impl ClusterClient {
         }
 
         assert!(!lock_keys.is_empty());
-        let primary_key = mutations[0].key.clone();
-        // self.kv_pessimistic_lock(
-        //         primary_key.clone(),
-        //         lock_keys.clone(),
-        //         start_ts,
-        //         lock_ttl.as_millis() as u64,
-        //         for_update_ts,
-        //         None,
-        //     )?;
+        let primary_key = lock_keys[0].clone();
         for k in &lock_keys {
             self.kv_pessimistic_lock(
                 primary_key.clone(),
