@@ -1446,7 +1446,9 @@ mod tests {
             });
             let value_buf = Value::encode_buf(0, &[], 10, &row_value);
             let val = Value::decode(value_buf.as_slice());
-            let blob_ref = blob_builder.add(InnerKey::from_inner_buf(&row_key), &val);
+            let blob_ref = blob_builder
+                .add(InnerKey::from_inner_buf(&row_key), &val)
+                .unwrap();
 
             let mut blob_ref_bytes =
                 vec![0u8; std::mem::size_of::<crate::table::blobtable::BlobRef>()];
