@@ -1774,6 +1774,19 @@ impl<'a> StoreMsgHandler<'a> {
         let region_epoch = peer_fsm.peer.region().get_region_epoch().clone();
         let term = peer_fsm.peer.term();
 
+        if change_set.get_shard_ver() != region_epoch.get_version() {
+            let err = crate::Error::EpochNotMatch(
+                format!(
+                    "propose engine change set: shard_ver {} does not match region_epoch.version {}",
+                    change_set.get_shard_ver(),
+                    region_epoch.get_version(),
+                ),
+                vec![peer_fsm.peer.region().clone()],
+            );
+            callback.invoke_with_response(super::cmd_resp::new_error(err));
+            return;
+        }
+
         let mut req = RaftCmdRequest::default();
         req.mut_header().set_region_id(region_id);
         req.mut_header().set_peer(peer_meta);

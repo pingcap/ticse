@@ -851,17 +851,28 @@ impl Applier {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
-                                self.encryption_key = current_data_key_from_encryption_meta_bytes(
+                                match current_data_key_from_encryption_meta_bytes(
                                     ctx.engine.get_encryption_key_manager(),
                                     cs.get_property_value(),
-                                )
-                                .ok();
-                                info!(
-                                    "{} exec custom log: encryption_key updated after sync",
-                                    self.tag();
-                                    "log_index" => log_index,
-                                );
-                                sync_encryption_meta = true;
+                                ) {
+                                    Ok(key) => {
+                                        self.encryption_key = Some(key);
+                                        info!(
+                                            "{} exec custom log: encryption_key updated after sync",
+                                            self.tag();
+                                            "log_index" => log_index,
+                                        );
+                                        sync_encryption_meta = true;
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "{} exec custom log: failed to update encryption_key from encryption meta, keep previous",
+                                            self.tag();
+                                            "log_index" => log_index,
+                                            "err" => ?e,
+                                        );
+                                    }
+                                }
                             }
                         }
                         if cs.has_major_compaction()
@@ -874,6 +885,15 @@ impl Applier {
                             self.clear_mem_table_state();
                         }
                     } else {
+                        if is_property_change_set(&cs) && cs.get_property_key() == ENCRYPTION_META_KEY {
+                            return Err(Error::EpochNotMatch(
+                                format!(
+                                    "exec custom log: encryption meta shard_ver {} does not match current_ver {}",
+                                    cs.shard_ver, current_ver
+                                ),
+                                vec![self.region.clone()],
+                            ));
+                        }
                         warn!("{} exec custom log: shard version not match", self.tag();
                             "cs.ver" => cs.shard_ver, "log_index" => log_index);
                     }
@@ -3198,6 +3218,34 @@ mod tests {
     use raft_proto::eraftpb::Entry;
 
     use super::*;
+
+    #[test]
+    fn test_exec_custom_log_encryption_meta_epoch_mismatch_returns_error() {
+        let (test_engine, _meta_change_tx) = kvengine::test_engine::new_test_engine_api_v2();
+        let engine = test_engine.engine.clone();
+
+        let mut ctx = ApplyContext::new(engine, None, None);
+        ctx.exec_log_index = 10;
+        ctx.exec_log_term = 1;
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(2);
+
+        let mut cs = kvengine::new_change_set(1, 3);
+        cs.set_property_key(ENCRYPTION_META_KEY.to_string());
+        cs.set_property_value(vec![1]);
+
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&cs);
+        let custom_req = custom_builder.build();
+        let custom_log = CustomRaftLog::new_from_data(custom_req.get_data());
+
+        let err = applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &custom_log, Some(cs))
+            .unwrap_err();
+
+        assert!(matches!(err, Error::EpochNotMatch(_, _)), "{:?}", err);
+    }
 
     #[test]
     fn test_mem_table_state() {

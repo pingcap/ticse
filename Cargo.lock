@@ -2896,6 +2896,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "cloud_encryption",
+ "hex 0.4.3",
  "hyper",
  "kvproto",
  "log",
