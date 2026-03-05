@@ -2791,8 +2791,9 @@ impl ApplyContext {
     }
 
     pub(crate) fn maybe_flush_metrics(&mut self) {
+        const METRICS_FLUSH_INTERVAL: u64 = 128;
         self.handle_counter += 1;
-        if self.handle_counter >= 128 {
+        if self.handle_counter >= METRICS_FLUSH_INTERVAL {
             self.handle_counter = 0;
             self.apply_wait.flush();
             self.apply_time.flush();

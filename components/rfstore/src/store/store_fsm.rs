@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{
-            AtomicU64,
+            AtomicU64, AtomicUsize,
             Ordering::{self, SeqCst},
         },
     },
@@ -62,14 +62,17 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
-    sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
+    sys::{
+        disk, path_in_diff_mount_point,
+        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+    },
     time::Instant,
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
 };
 use time::Timespec;
 
-use super::{Config, get_max_apply_pool_size, *};
+use super::{Config, *};
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
@@ -110,7 +113,7 @@ pub struct RaftBatchSystem {
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
-    apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
+    apply_pool: Option<tokio::runtime::Runtime>,
 }
 
 impl RaftBatchSystem {
@@ -317,31 +320,45 @@ impl RaftBatchSystem {
             host: CoprocessorHost,
         }
 
-        // impl Sync for ApplyPoolCtx because `CoprocessorHost` is not Sync.
-        // But it's safe here because we only access the `CoprocessorHost` for `Clone`.
+        // SAFETY: This is safe because `CoprocessorHost`'s `clone` method only clones
+        // `Arc`s, which is a thread-safe operation. The `ApplyPoolCtx` is captured by
+        // the `after_start` closure, which is required to be `Sync`. The closure is
+        // executed in each new thread of the pool, and it only clones the context.
+        // The context itself is not accessed concurrently across threads without
+        // cloning. This `unsafe impl` is a workaround to satisfy the `Sync`
+        // bound on the closure due to `CoprocessorHost` not being `Sync`.
         unsafe impl Sync for ApplyPoolCtx {}
 
         let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
-        let max_apply_pool_size = get_max_apply_pool_size();
-        let props = tikv_util::thread_group::current_properties();
+        // let max_apply_pool_size = get_max_apply_pool_size();
         let apply_pool_ctx = ApplyPoolCtx {
             engine: ctx.engines.kv.clone(),
             router: ctx.router.clone(),
             host: ctx.coprocessor_host.clone(),
         };
-        let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
-            .name_prefix("apply")
-            .stack_size(10 << 20) // 10MiB)
-            .thread_count(1, apply_pool_size, max_apply_pool_size)
-            .after_start(move || {
+
+        let props = tikv_util::thread_group::current_properties();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_name_fn(move || {
+                static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
+                let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
+                format!("apply-{}", id)
+            })
+            .worker_threads(apply_pool_size)
+            .after_start_wrapper(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                let apply_ctx = ApplyContext::new(apply_pool_ctx.engine.clone(), Some(apply_pool_ctx.router.clone()), Some(apply_pool_ctx.host.clone()));
+                tikv_util::sys::thread::add_thread_name_to_map();
+                let apply_ctx = ApplyContext::new(
+                    apply_pool_ctx.engine.clone(),
+                    Some(apply_pool_ctx.router.clone()),
+                    Some(apply_pool_ctx.host.clone()),
+                );
                 APPLY_CTX_STATE.with_borrow_mut(|c| {
                     // this is safe as `after_start` is ensured to be only called once.
                     c.write(apply_ctx);
                 })
             })
-            .before_stop(|| {
+            .before_stop_wrapper(|| {
                 // SAFETY: this is safe as we always initialize it in `after_start`.
                 unsafe {
                     APPLY_CTX_STATE.with_borrow_mut(|c| {
@@ -349,8 +366,10 @@ impl RaftBatchSystem {
                     });
                 }
             })
-            .build_future_pool();
-        self.apply_pool = Some(apply_pool);
+            .enable_all()
+            .build()
+            .unwrap();
+        self.apply_pool = Some(runtime);
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
@@ -379,7 +398,7 @@ impl RaftBatchSystem {
             io_sender,
             store_fsm,
             cpu_util_ref.clone(),
-            self.apply_pool.as_ref().unwrap().clone(),
+            self.apply_pool.as_ref().unwrap().handle().clone(),
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
@@ -405,11 +424,7 @@ impl RaftBatchSystem {
 
     pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
         assert!(self.io_sender.is_some() && self.apply_pool.is_some());
-        RfstoreConfigManager::new(
-            self.conf.clone(),
-            self.io_sender.take().unwrap(),
-            self.apply_pool.as_ref().unwrap().clone(),
-        )
+        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.take().unwrap())
     }
 
     pub fn shutdown(&mut self) {
@@ -417,7 +432,6 @@ impl RaftBatchSystem {
             return;
         }
         self.router.send_store(StoreMsg::Stop);
-        self.apply_pool.as_ref().unwrap().shutdown();
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }
