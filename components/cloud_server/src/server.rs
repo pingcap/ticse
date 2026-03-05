@@ -249,7 +249,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             .http2_max_ping_strikes(i32::MAX) // For pings without data from clients.
             .keepalive_time(cfg.value().grpc_keepalive_time.into())
             .keepalive_timeout(cfg.value().grpc_keepalive_timeout.into())
-            .default_compression_algorithm(cfg.value().grpc_compression_algorithm(false /* for_raft_msg */))
             .default_gzip_compression_level(cfg.value().grpc_gzip_compression_level)
             .default_compression_level(compression_level);
         if let Some(ms) = duration_to_i32_ms(cfg.value().grpc_connection_idle_time.0) {
