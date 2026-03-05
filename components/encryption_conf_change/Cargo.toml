@@ -1,0 +1,16 @@
+[package]
+name = "encryption_conf_change"
+version = "0.0.1"
+edition = "2018"
+publish = false
+
+[dependencies]
+api_version = { workspace = true }
+cloud_encryption = { workspace = true }
+hyper = { version = "0.14", features = ["full"] }
+kvproto = { workspace = true }
+pd_client = { workspace = true }
+security = { workspace = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+txn_types = { workspace = true }
