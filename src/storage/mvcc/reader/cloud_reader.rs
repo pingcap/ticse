@@ -160,9 +160,10 @@ impl CloudReader {
         self.statistics.write.get += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
         self.statistics.write.flow_stats.read_keys += 1;
-        self.statistics.write.processed_keys += 1;
-        self.statistics.processed_size += raw_key.len() + item.value_len();
+        self.statistics.total_size += raw_key.len() + item.value_len();
         if item.value_len() > 0 {
+            self.statistics.write.processed_keys += 1;
+            self.statistics.processed_size += raw_key.len() + item.value_len();
             return Ok(Some(item.get_value().to_vec()));
         }
         Ok(None)
@@ -222,9 +223,10 @@ impl CloudReader {
         self.statistics.write.seek += 1;
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
-        self.statistics.write.processed_keys += 1;
-        self.statistics.processed_size += raw_key.len() + item.value_len();
+        self.statistics.total_size += raw_key.len() + item.value_len();
         if item.user_meta_len() > 0 {
+            self.statistics.write.processed_keys += 1;
+            self.statistics.processed_size += raw_key.len() + item.value_len();
             let user_meta = UserMeta::from_slice(item.user_meta());
             let (commit_ts, write) = parse_write(&user_meta, item.get_value());
             return Ok(Some((commit_ts, write)));

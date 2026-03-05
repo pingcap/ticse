@@ -335,6 +335,9 @@ impl<S: EngineSnapshot> MvccReader<S> {
         if val.is_some() {
             self.statistics.data.processed_keys += 1;
             self.statistics.processed_size += key.len() + val.as_ref().unwrap().len();
+            self.statistics.total_size += key.len() + val.as_ref().unwrap().len();
+        } else {
+            self.statistics.total_size += key.len();
         }
         Ok(val)
     }

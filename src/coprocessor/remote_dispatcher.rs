@@ -235,11 +235,11 @@ impl RemoteContext {
     pub fn report_lazy_remote_pattern(
         &self,
         pattern: String,
-        processed_size: usize,
+        total_size: usize,
         processed_duration: Duration,
     ) {
         let mut stats = self.lazy_remote_patterns.entry(pattern).or_default();
-        stats.push(processed_size, processed_duration);
+        stats.push(total_size, processed_duration);
     }
 
     pub fn should_offload(&self, pattern: &str) -> bool {
@@ -593,14 +593,15 @@ struct RemotePatternStats {
 
 #[derive(Default, Copy, Clone)]
 struct ProcessStat {
+    // The total size of data processed by the pattern.
     size: usize,
     duration: Duration,
 }
 
 impl RemotePatternStats {
-    fn push(&mut self, processed_size: usize, process_duration: Duration) {
+    fn push(&mut self, total_size: usize, process_duration: Duration) {
         self.process_stats.push_back(ProcessStat {
-            size: processed_size,
+            size: total_size,
             duration: process_duration,
         });
         if self.process_stats.len() > 5 {

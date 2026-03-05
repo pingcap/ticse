@@ -681,14 +681,14 @@ impl<E: Engine> Endpoint<E> {
         tracker.collect_scan_process_time(exec_summary);
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
-        let processed_size = storage_stats.processed_size;
+        let total_size = storage_stats.total_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
                     lazy_remote_pattern,
-                    processed_size,
+                    total_size,
                     processed_time,
                 );
             }
@@ -711,11 +711,11 @@ impl<E: Engine> Endpoint<E> {
         if let Some(resource_publisher) = &resource_publisher
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
-            && processed_size > 0
+            && total_size > 0
         {
             resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Read {
-                    bytes: processed_size as u64,
+                    bytes: total_size as u64,
                 },
                 scope: Scope::Region {
                     keyspace_id: tracker.req_ctx.context.keyspace_id,
@@ -1399,10 +1399,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
 
     let mut detail_v2 = ScanDetailV2::default();
     detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
-    let discounted_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
-    detail_v2.set_processed_versions_size(discounted_size as u64);
+    detail_v2.set_processed_versions_size(storage_stats.processed_size as u64);
     detail_v2.set_total_versions(storage_stats.write.total_op_count() as u64);
-    detail_v2.set_total_versions_size(storage_stats.total_size as u64);
+    let discounted_size = storage_stats.total_size * SIZE_DISCOUNT_PERCENT / 100;
+    detail_v2.set_total_versions_size(discounted_size as u64);
 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);

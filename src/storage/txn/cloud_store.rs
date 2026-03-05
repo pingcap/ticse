@@ -312,6 +312,7 @@ impl<S: Snapshot> CloudStore<S> {
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();
         statistics.write.processed_keys += 1;
         statistics.processed_size += user_key.len() + item.value_len();
+        statistics.total_size += user_key.len() + item.value_len();
         Ok(item)
     }
 
@@ -733,6 +734,7 @@ impl CloudDeltaScanner {
                     }
                 };
                 self.stats.processed_size += key_len + val_len;
+                self.stats.total_size += key_len + val_len;
 
                 let entry = DeltaEntry::Version {
                     user_meta,
@@ -846,6 +848,7 @@ impl CloudStoreScanner {
             let val = self.iter.val();
             self.stats.write.flow_stats.read_keys += 1;
             self.stats.write.flow_stats.read_bytes += key_len + val.len();
+            self.stats.total_size += key_len + val.len();
             if !val.is_empty() || self.output_delete {
                 // Tick processed_key because it's visible to user.
                 self.stats.write.processed_keys += 1;
