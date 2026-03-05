@@ -683,6 +683,12 @@ impl EncryptionKeyManager {
         entry.get_data_key(key_ref.data_key_id)
     }
 
+    pub fn encryption_meta_by_keyspace(&self, keyspace_id: u32) -> Option<Arc<EncryptionMeta>> {
+        self.keyspace_to_encryption_entry
+            .get(&keyspace_id)
+            .map(|entry| entry.value().encryption_meta())
+    }
+
     /// Deregisters the encryption key associated with a shard.
     pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
         self.shard_to_current_key.remove(&shard_id);
@@ -805,6 +811,10 @@ impl KeyspaceEncryptionEntry {
         if new_file_id > old_file_id {
             *g = Arc::new(incoming.clone());
         }
+    }
+
+    fn encryption_meta(&self) -> Arc<EncryptionMeta> {
+        self.meta.read().unwrap().clone()
     }
 
     /// Retrieves or decrypts the data key from metadata and caches it.
@@ -988,6 +998,9 @@ mod tests {
         let k =
             current_data_key_from_encryption_meta_bytes(mgr.clone(), &m.write_to_bytes().unwrap())
                 .expect("failed to get current key");
+        let meta = mgr.encryption_meta_by_keyspace(keyspace_id).unwrap();
+        assert_eq!(meta.get_keyspace_id(), keyspace_id);
+        assert_eq!(meta.get_master_key().get_vendor(), config.vendor);
         assert_eq!(k.core.plain_text, data_key2.core.plain_text);
 
         // Test fetching data key by keyspace.

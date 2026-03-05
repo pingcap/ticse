@@ -8,9 +8,13 @@ publish = false
 api_version = { workspace = true }
 cloud_encryption = { workspace = true }
 hyper = { version = "0.14", features = ["full"] }
+kvengine = { path = "../kvengine", default-features = false }
+kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 pd_client = { workspace = true }
+protobuf = "2.8"
 security = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+thiserror = "1.0"
 txn_types = { workspace = true }
