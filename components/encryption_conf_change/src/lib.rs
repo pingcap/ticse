@@ -70,7 +70,8 @@ pub struct PdKeyspaceEncryptionStatus {
 pub enum KeyspaceEncryptionMetaId {
     /// Keyspace is not encrypted in the selected (stable/latest) view.
     Unencrypted,
-    /// PD indicates the encryption meta can be fetched via DFS with this file id.
+    /// PD indicates the encryption meta can be fetched via DFS with this file
+    /// id.
     MetaFileId(u64),
     /// Encryption is enabled, but PD does not have a usable file id yet.
     ///
@@ -81,8 +82,10 @@ pub enum KeyspaceEncryptionMetaId {
 impl PdKeyspaceEncryptionStatus {
     /// Selects the encryption meta file id according to PD keyspace state.
     ///
-    /// - `latest_unstable=false` returns the stable view (usually `current_file_id`)
-    /// - `latest_unstable=true` returns the latest view (uses `next_file_id` if set)
+    /// - `latest_unstable=false` returns the stable view (usually
+    ///   `current_file_id`)
+    /// - `latest_unstable=true` returns the latest view (uses `next_file_id` if
+    ///   set)
     pub fn select_meta_id(&self, latest_unstable: bool) -> KeyspaceEncryptionMetaId {
         use KeyspaceEncryptionMetaId::*;
 

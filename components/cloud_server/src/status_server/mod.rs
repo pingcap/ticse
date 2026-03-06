@@ -2260,8 +2260,9 @@ impl StatusServer {
     /// This endpoint is intended for other components (e.g. CDC) to fetch
     /// encryption meta from TiKV for decrypting external data.
     ///
-    /// For keyspace requests, `latest_unstable=true` selects PD's `next_file_id`
-    /// (if any) according to the keyspace encryption rollout state.
+    /// For keyspace requests, `latest_unstable=true` selects PD's
+    /// `next_file_id` (if any) according to the keyspace encryption rollout
+    /// state.
     ///
     /// Response:
     /// - Default: protobuf (`application/protobuf`)
@@ -2431,11 +2432,14 @@ impl StatusServer {
                             ));
                         }
                         Err(encryption_conf_change::EncryptionMetaLoadError::Decode {
-                            source, ..
+                            source,
+                            ..
                         }) => {
                             return Ok(make_response(
                                 StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("failed to parse encryption meta file_id {file_id}: {source}"),
+                                format!(
+                                    "failed to parse encryption meta file_id {file_id}: {source}"
+                                ),
                             ));
                         }
                     }
