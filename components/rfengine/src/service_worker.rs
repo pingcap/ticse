@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use file_system::IoRateLimiter;
 use rfenginepb::StoreBackupMeta;
-use slog_global::{error, info};
+use slog_global::{error, info, warn};
 use tikv_util::{
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
@@ -27,6 +27,7 @@ use tikv_util::{
 use crate::{
     compact_worker::{backup_callback, wal_file_name, CompactTask, CompactWorker, WorkerHandle},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
+    iterator::WalIterator,
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
     metrics::ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER,
@@ -316,7 +317,23 @@ impl ServiceWorker {
                 } else {
                     partial_content = true;
                     let wal_file_name = wal_file_name(&writer.dir, epoch_id);
-                    let file_meta = fs::metadata(wal_file_name).unwrap();
+                    let file_meta = match fs::metadata(&wal_file_name) {
+                        Ok(meta) => meta,
+                        Err(err) => {
+                            let msg = format!(
+                                "{}: dump wal chunk epoch {} start_off {} end_off {}: metadata {} failed {:?}",
+                                store_id,
+                                epoch_id,
+                                start_off,
+                                end_off,
+                                wal_file_name.display(),
+                                err
+                            );
+                            error!("{}", msg);
+                            callback(Err(crate::Error::Other(msg)));
+                            return;
+                        }
+                    };
                     file_meta.len()
                 }
             } else {
@@ -467,7 +484,30 @@ fn dump_wal_chunk(dir: &Path, epoch_id: u32, start_off: u64, end_off: u64) -> cr
     let dump_len = (end_off - start_off) as usize;
     let mut buf = vec![0; dump_len];
     file.read_exact(&mut buf)?;
-    Ok(Bytes::from(buf))
+    let bytes = Bytes::from(buf);
+    let valid_end_off = wal_valid_end_off_from_bytes(&bytes, epoch_id, start_off)?;
+    let valid_len = (valid_end_off.saturating_sub(start_off)) as usize;
+    let valid_len = valid_len.min(bytes.len());
+    if valid_len < bytes.len() {
+        warn!(
+            "truncate wal dump for epoch {} from {} to {} (requested end_off {})",
+            epoch_id,
+            bytes.len(),
+            valid_len,
+            end_off
+        );
+        return Ok(bytes.slice(0..valid_len));
+    }
+    Ok(bytes)
+}
+
+fn wal_valid_end_off_from_bytes(data: &Bytes, epoch_id: u32, start_off: u64) -> crate::Result<u64> {
+    let mut it = WalIterator::new_from_chunks(data.clone(), epoch_id, start_off);
+    match it.iterate_batch(|_, _| {}) {
+        Ok(()) => Ok(it.offset),
+        Err(Error::Corruption { offset, .. }) => Ok(offset),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

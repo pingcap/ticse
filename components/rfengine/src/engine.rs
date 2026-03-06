@@ -36,6 +36,7 @@ use tikv_util::{
 
 use crate::{
     config::Config,
+    iterator::WalIterator,
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{
         generate_rlog_read_plan, manifest_path, persist_change_set, rlog_by_entry_index, Manifest,
@@ -1375,11 +1376,36 @@ pub fn restore(
         objects.sort_by(|(a, _), (b, _)| a.cmp(b));
         let wal_path = wal_file_name(dir, store_meta.get_manifest().epoch_id + 1);
         let file = OpenOptions::new().write(true).open(wal_path).unwrap();
+        let mut max_end_off = 0;
         for (i, (_, data)) in objects.into_iter().enumerate() {
-            file.write_all_at(&data, store_meta.get_wal_chunks()[i].start_off)
-                .unwrap();
+            let chunk = &store_meta.get_wal_chunks()[i];
+            let start_off = chunk.start_off;
+            let valid_end_off = wal_valid_end_off_from_bytes(&data, chunk.epoch, start_off)
+                .unwrap_or_else(|err| {
+                    warn!(
+                        "restore wal chunk epoch {} start_off {} end_off {}: failed to scan data {:?}",
+                        chunk.epoch, start_off, chunk.end_off, err
+                    );
+                    start_off
+                });
+            let valid_len = (valid_end_off.saturating_sub(start_off)) as usize;
+            let valid_len = valid_len.min(data.len());
+            let end_off = start_off + valid_len as u64;
+            let data = if valid_len == data.len() {
+                data
+            } else {
+                warn!(
+                    "restore wal chunk epoch {} truncating data len {} -> {}",
+                    chunk.epoch,
+                    data.len(),
+                    valid_len
+                );
+                data.slice(0..valid_len)
+            };
+            file.write_all_at(&data, start_off).unwrap();
+            max_end_off = max_end_off.max(end_off);
         }
-        let end_off = wal_chunks.last().unwrap().end_off;
+        let end_off = max_end_off;
         let eof = vec![0u8; 4096];
         file.write_all_at(&eof, end_off).unwrap();
         file.sync_data().unwrap();
@@ -1398,6 +1424,15 @@ pub fn restore(
         .unwrap();
     if store_meta.has_manifest() {
         persist_change_set(&manifest_file, 0, store_meta.get_manifest()).unwrap();
+    }
+}
+
+fn wal_valid_end_off_from_bytes(data: &Bytes, epoch_id: u32, start_off: u64) -> Result<u64> {
+    let mut it = WalIterator::new_from_chunks(data.clone(), epoch_id, start_off);
+    match it.iterate_batch(|_, _| {}) {
+        Ok(()) => Ok(it.offset),
+        Err(Error::Corruption { offset, .. }) => Ok(offset),
+        Err(e) => Err(e),
     }
 }
 
