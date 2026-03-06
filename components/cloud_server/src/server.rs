@@ -15,8 +15,11 @@ use api_version::KvFormat;
 use engine_traits::Error as EngineTraitError;
 use futures::{channel::oneshot::Canceled, compat::Stream01CompatExt, stream::StreamExt};
 use grpcio::{
-    ChannelBuilder, Environment, Error as GrpcError, ResourceQuota, Server as GrpcServer,
-    ServerBuilder,
+    ChannelBuilder,
+    CompressionLevel::{
+        GRPC_COMPRESS_LEVEL_HIGH, GRPC_COMPRESS_LEVEL_LOW, GRPC_COMPRESS_LEVEL_NONE,
+    },
+    Environment, Error as GrpcError, ResourceQuota, Server as GrpcServer, ServerBuilder,
 };
 use grpcio_health::create_health;
 use health_controller::HealthController;
@@ -33,6 +36,7 @@ use tikv::{
     read_pool::ReadPool,
     server::{
         Config, Proxy,
+        config::GrpcCompressionType,
         load_statistics::*,
         metrics::{MEMORY_USAGE_GAUGE, SERVER_INFO_GAUGE_VEC},
         resolve::StoreAddrResolver,
@@ -221,6 +225,21 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         let ip = format!("{}", addr.ip());
         let mem_quota = ResourceQuota::new(Some("ServerMemQuota"))
             .resize_memory(cfg.value().grpc_memory_pool_quota.0 as usize);
+
+        // Best-effort algorithm selection: If the client doesn't support the specified
+        // algorithm, the server may fall back to a different one or disable
+        // compression entirely.
+        //
+        // This is a bit hacky to map Low and High to gzip and deflate respectively.
+        // See CompressionAlgorithmForLevel in gRPC implementation for details.
+        //
+        // We cannot set default compression algorithm here, because it won't check
+        // whether the client side supports the algorithm
+        let compression_level = match cfg.value().grpc_compression_type {
+            GrpcCompressionType::None => GRPC_COMPRESS_LEVEL_NONE,
+            GrpcCompressionType::Deflate => GRPC_COMPRESS_LEVEL_HIGH,
+            GrpcCompressionType::Gzip => GRPC_COMPRESS_LEVEL_LOW,
+        };
         let mut channel_builder = ChannelBuilder::new(Arc::clone(&env))
             .stream_initial_window_size(cfg.value().grpc_stream_initial_window_size.0 as i32)
             .max_concurrent_stream(cfg.value().grpc_concurrent_stream)
@@ -230,8 +249,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             .http2_max_ping_strikes(i32::MAX) // For pings without data from clients.
             .keepalive_time(cfg.value().grpc_keepalive_time.into())
             .keepalive_timeout(cfg.value().grpc_keepalive_timeout.into())
-            .default_compression_algorithm(cfg.value().grpc_compression_algorithm())
-            .default_gzip_compression_level(cfg.value().grpc_gzip_compression_level);
+            .default_gzip_compression_level(cfg.value().grpc_gzip_compression_level)
+            .default_compression_level(compression_level);
         if let Some(ms) = duration_to_i32_ms(cfg.value().grpc_connection_idle_time.0) {
             channel_builder = channel_builder
                 .raw_cfg_int(CString::new("grpc.max_connection_idle_ms").unwrap(), ms);

@@ -153,6 +153,14 @@ lazy_static! {
         "raft_engine_dfs_requests_total",
         "Total number of requests to DFS",
     ).unwrap();
+    pub static ref RFENGINE_DFS_UPLOAD_BYTES_ACKED: IntCounter = register_int_counter!(
+        "raft_engine_dfs_uploaded_bytes_acked",
+        "Total number of bytes uploaded to DFS",
+    ).unwrap();
+    pub static ref RFENGINE_DFS_REQUESTS_ACKED: IntCounter = register_int_counter!(
+        "raft_engine_dfs_requests_acked",
+        "Total number of requests to DFS",
+    ).unwrap();
 }
 
 #[cfg(feature = "testexport")]
