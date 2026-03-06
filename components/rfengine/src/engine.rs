@@ -17,6 +17,7 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use api_version::ApiV2;
@@ -773,6 +774,9 @@ pub fn lightweight_restore(
 ) -> Result<u32> {
     let start_time = Instant::now_coarse();
 
+    // Restore rewrites MANIFEST to the snapshot epoch. Rename stale WAL files
+    // first so modulo-reused names cannot keep old headers from previous runs.
+    clear_wal_files(dir)?;
     init_wal_files(dir, None, None, epoch_rotate_len)?;
 
     let mut snap_store_meta = StoreBackupMeta::default();
@@ -821,6 +825,58 @@ fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_i
                 || get_keyspace_id_from_peer(peer).is_some_and(|x| keyspace_ids_set.contains(&x))
         })
         .for_each(|peer| cs.mut_peers().push(peer));
+}
+
+fn clear_wal_files(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+
+    let rename_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let process_id = std::process::id();
+
+    for entry in fs::read_dir(dir).with_ctx(|| format!("read dir {}", dir.display()))? {
+        let entry = entry.with_ctx(|| format!("read dir entry in {}", dir.display()))?;
+        if !entry
+            .file_type()
+            .with_ctx(|| format!("read file type {}", entry.path().display()))?
+            .is_file()
+        {
+            continue;
+        }
+
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "wal") {
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| Error::Other(format!("invalid wal file path {}", path.display())))?
+                .to_string_lossy();
+            let mut attempt = 0u32;
+            loop {
+                let renamed = path.with_file_name(format!(
+                    "{file_name}.stale-{rename_seed}-{process_id}-{attempt}"
+                ));
+                match fs::rename(&path, &renamed) {
+                    Ok(()) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        attempt += 1;
+                    }
+                    Err(err) => {
+                        return Err(Error::Other(format!(
+                            "rename wal {} -> {}: {}",
+                            path.display(),
+                            renamed.display(),
+                            err
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn init_wal_files(
@@ -1808,6 +1864,53 @@ mod tests {
         )
         .unwrap();
         assert!(wal_secondary_dir.exists());
+    }
+
+    #[test]
+    fn test_lightweight_restore_clears_stale_wal_headers() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(16 * 1024);
+        cfg.disable_compaction = true;
+
+        // Create a stale WAL header for epoch 1.
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+        engine.stop_worker(true);
+        drop(engine);
+
+        // Restore to snapshot epoch 8 so startup expects WAL epoch 9, which maps
+        // to the same WAL file slot as epoch 1 when epoch_rotate_len is 4.
+        let mut snap_store_meta = StoreBackupMeta::default();
+        snap_store_meta.mut_manifest().set_epoch_id(8);
+        snap_store_meta.raft_meta_start_off = 0;
+        let snap_meta = Bytes::from(snap_store_meta.write_to_bytes().unwrap());
+
+        let mut snap_rlog_meta = StoreRaftLogBackupMeta::default();
+        snap_rlog_meta
+            .mut_header()
+            .set_compression_type(CompressionType::Lz4Compression.to());
+        let snap_rlog = Bytes::from(snap_rlog_meta.write_to_bytes().unwrap());
+
+        lightweight_restore(
+            1,
+            None,
+            tmp_dir.path(),
+            8,
+            snap_meta,
+            snap_rlog,
+            cfg.epoch_rotate_len,
+        )
+        .unwrap();
+
+        let stale_wal_cnt = fs::read_dir(tmp_dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".wal.stale-"))
+            .count();
+        assert_eq!(stale_wal_cnt, cfg.epoch_rotate_len);
+
+        let reopened = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+        reopened.stop_worker(true);
     }
 
     #[rstest::rstest]
