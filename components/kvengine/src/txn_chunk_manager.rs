@@ -15,6 +15,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::{DashMap, mapref::entry::Entry};
+use fail::fail_point;
 use futures::executor::block_on;
 use regex::Regex;
 use tikv_util::{
@@ -239,13 +240,14 @@ impl TxnChunkManagerCore {
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
         let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
 
-        let txn_chunk = if let Some(local_path) = self.get_local_path(txn_chunk_id) {
-            let txn_file_tmp_path = local_path.join(Self::tmp_file_name(txn_chunk_id));
-            fs::write(&txn_file_tmp_path, file_data.chunk())
-                .table_ctx(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
+        let txn_chunk = if self.get_local_path(txn_chunk_id).is_some() {
             let local_file_path = self.local_file_path(txn_chunk_id).unwrap();
-            fs::rename(&txn_file_tmp_path, &local_file_path)
-                .table_ctx(txn_chunk_id, "txn_chunk.prepare.rename")?;
+            self.write_and_rename_tmp_to_txn_file(
+                txn_chunk_id,
+                file_data.chunk(),
+                "txn_chunk_mgr.prepare.write_tmp",
+                "txn_chunk.prepare.rename",
+            )?;
             self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
         } else {
             let file = InMemFile::new(txn_chunk_id, file_data);
@@ -321,14 +323,15 @@ impl TxnChunkManagerCore {
         let file_data = file_data.map_err(|err| -> Error {
             box_err!("read_txn_chunk failed: {:?}, chunk_id {}", err, chunk_id)
         })?;
-        let txn_chunk = if let Some(local_dir) = self.get_local_path(chunk_id) {
+        let txn_chunk = if self.get_local_path(chunk_id).is_some() {
             let local_file_path = self.local_file_path(chunk_id).unwrap();
             if !local_file_path.exists() {
-                let txn_file_tmp_path = local_dir.join(Self::tmp_file_name(chunk_id));
-                fs::write(&txn_file_tmp_path, file_data.chunk())
-                    .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.write_tmp")?;
-                fs::rename(&txn_file_tmp_path, &local_file_path)
-                    .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.rename")?;
+                self.write_and_rename_tmp_to_txn_file(
+                    chunk_id,
+                    file_data.chunk(),
+                    "txn_chunk_mgr.recv_chunk.write_tmp",
+                    "txn_chunk_mgr.recv_chunk.rename",
+                )?;
             }
             self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?
         } else {
@@ -356,11 +359,12 @@ impl TxnChunkManagerCore {
         }
         let local_file_path = self.local_file_path(chunk_id).unwrap();
         if !local_file_path.exists() {
-            let txn_file_tmp_path = local_file_path.with_file_name(Self::tmp_file_name(chunk_id));
-            fs::write(&txn_file_tmp_path, file_data.chunk())
-                .table_ctx(chunk_id, "write_local_chunk")?;
-            fs::rename(&txn_file_tmp_path, &local_file_path)
-                .table_ctx(chunk_id, "rename_local_chunk")?;
+            self.write_and_rename_tmp_to_txn_file(
+                chunk_id,
+                file_data.chunk(),
+                "write_local_chunk",
+                "rename_local_chunk",
+            )?;
         }
         Ok(())
     }
@@ -493,6 +497,24 @@ impl TxnChunkManagerCore {
             return None;
         }
         Some(get_local_dir(&self.local_paths, txn_chunk_id))
+    }
+
+    fn write_and_rename_tmp_to_txn_file(
+        &self,
+        chunk_id: u64,
+        file_data: &[u8],
+        write_ctx: &'static str,
+        rename_ctx: &'static str,
+    ) -> Result<()> {
+        let local_path = self.get_local_path(chunk_id).unwrap();
+        let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
+        fs::write(&txn_file_tmp_path, file_data).table_ctx(chunk_id, write_ctx)?;
+
+        fail_point!("before_rename_tmp_to_txn");
+
+        let local_file_path = self.local_file_path(chunk_id).unwrap();
+        fs::rename(&txn_file_tmp_path, local_file_path).table_ctx(chunk_id, rename_ctx)?;
+        Ok(())
     }
 
     // `encryption_key` is required only when `is_prepared` is false.
