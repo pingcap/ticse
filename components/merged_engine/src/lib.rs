@@ -1377,7 +1377,7 @@ impl MergedEngine {
                 }
             }
 
-            debug!(
+            info!(
                 "{} recover_from_merged_raft_engine", tag;
                 "region" => ?region_state,
                 "raft_state" => ?raft_state,
