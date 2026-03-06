@@ -4,7 +4,6 @@ use std::{collections::HashMap, sync::Arc};
 
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
-use dashmap::DashMap;
 use http::{header, Request, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
@@ -50,6 +49,7 @@ pub(crate) async fn handle_txn_chunk(
         Some(keyspace_id) => keyspace_id,
     };
     let _keyspace_permit = ctx.coprocessor_limiter.acquire_permit(keyspace_id).await;
+
     let keyspace_info = match ctx
         .txn_chunk_handler
         .acquire_keyspace_info(ctx.clone(), keyspace_id)
@@ -165,14 +165,12 @@ pub(crate) struct KeyspaceInfo {
 
 pub(crate) struct TxnChunkHandler {
     target_block_entries: usize,
-    keyspaces: DashMap<u32 /* keyspace_id */, KeyspaceInfo>,
 }
 
 impl TxnChunkHandler {
     pub(crate) fn new(target_block_entries: usize) -> Self {
         Self {
             target_block_entries,
-            keyspaces: DashMap::new(),
         }
     }
 
@@ -181,21 +179,15 @@ impl TxnChunkHandler {
         ctx: Arc<Context>,
         keyspace_id: u32,
     ) -> Result<KeyspaceInfo> {
-        if let Some(keyspace_info) = self.keyspaces.get(&keyspace_id) {
-            return Ok(keyspace_info.value().clone());
-        }
-
         let encryption_key = encryption::load_encryption_key_for_keyspace(
             keyspace_id,
             ctx.pd.clone(),
+            ctx.s3fs.clone(),
             ctx.encryption_key_manager.clone(),
-            &ctx.master_key,
         )
         .await?;
 
-        let keyspace_info = KeyspaceInfo { encryption_key };
-        self.keyspaces.insert(keyspace_id, keyspace_info.clone());
-        Ok(keyspace_info)
+        Ok(KeyspaceInfo { encryption_key })
     }
 }
 

@@ -155,8 +155,8 @@ pub async fn handle_write_sst(
                     let encryption_key = match encryption::load_encryption_key_for_keyspace(
                         current_keyspace_id,
                         ctx.pd.clone(),
+                        ctx.s3fs.clone(),
                         ctx.encryption_key_manager.clone(),
-                        &ctx.master_key,
                     )
                     .await
                     {
