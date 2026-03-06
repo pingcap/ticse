@@ -2074,6 +2074,70 @@ mod tests {
         TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap()
     }
 
+    #[cfg(feature = "failpoints")]
+    fn build_txn_chunk_local_file<F>(
+        start: usize,
+        end: usize,
+        id: u64,
+        op_fn: F,
+        enc_key: Option<&EncryptionKey>,
+        dir: &tempfile::TempDir,
+    ) -> TxnChunk
+    where
+        F: Fn(usize) -> u8,
+    {
+        use crate::table::file::LocalFile;
+
+        let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned());
+        let kb = new_key_builder();
+        for i in (start..end).step_by(2) {
+            let key = kb.i_to_key(i);
+            let val = get_test_value(i);
+            let op = op_fn(i);
+            chunk_builder.add_entry(InnerKey::from_outer_key(&key), op, val.as_bytes());
+        }
+        let mut chunk_data = vec![];
+        chunk_builder.finish(&mut chunk_data);
+
+        let chunk_path = dir.path().join(format!("txn_chunk_{id}.txn"));
+        std::fs::write(&chunk_path, &chunk_data).unwrap();
+        let local_file = LocalFile::open(id, &chunk_path, false).unwrap();
+        TxnChunk::new(Arc::new(local_file), BlockCache::None, enc_key.cloned()).unwrap()
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_txn_chunk_iterator_io_error_is_reported() {
+        use std::{sync::mpsc, time::Duration};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let chunk = build_txn_chunk_local_file(0, 40, 1, |_| OP_PUT, None, &temp_dir);
+        let mut iter = TxnChunkIterator::new(chunk, false);
+
+        fail::cfg("local_file_read_io_error", "return").unwrap();
+        tikv_util::defer!(fail::remove("local_file_read_io_error"));
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                iter.rewind();
+                iter.valid()
+            }));
+            let _ = tx.send(res);
+        });
+
+        let result = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("iterator rewind timed out");
+        handle.join().expect("iterator thread panicked");
+
+        assert!(result.is_ok(), "iterator should not panic on I/O error");
+        assert!(
+            !result.unwrap(),
+            "iterator should be invalid after I/O error"
+        );
+    }
+
     #[rstest]
     #[case::base(None)]
     #[case::enc(Some(generate_encryption_key()))]
