@@ -30,6 +30,7 @@ pub struct GrpcRequestDuration {
     pub begin: Instant,
     pub label: GrpcTypeKind,
     pub source: String,
+    pub sent: Instant,
 }
 impl GrpcRequestDuration {
     pub fn new(begin: Instant, label: GrpcTypeKind, source: String) -> Self {
@@ -37,6 +38,7 @@ impl GrpcRequestDuration {
             begin,
             label,
             source,
+            sent: Instant::now(),
         }
     }
 }
