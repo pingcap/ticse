@@ -82,7 +82,7 @@ const REMOVE_DELAY: Duration = Duration::from_secs(90);
 pub struct InMemFs {
     files: dashmap::DashMap<u64, Bytes>,
     pending_remove: dashmap::DashMap<u64, Instant>,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Default for InMemFs {
@@ -96,13 +96,15 @@ impl InMemFs {
         Self {
             files: Default::default(),
             pending_remove: Default::default(),
-            runtime: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("memory-fs")
-                .enable_all()
-                .with_sys_hooks()
-                .build()
-                .unwrap(),
+            runtime: Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("memory-fs")
+                    .enable_all()
+                    .with_sys_hooks()
+                    .build()
+                    .unwrap(),
+            ),
         }
     }
 }
@@ -158,7 +160,15 @@ impl Dfs for InMemFs {
     }
 
     fn get_runtime(&self) -> &Runtime {
-        &self.runtime
+        self.runtime.as_ref().expect("inmem fs runtime dropped")
+    }
+}
+
+impl Drop for InMemFs {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            std::thread::spawn(move || drop(runtime));
+        }
     }
 }
 
@@ -412,7 +422,7 @@ impl Deref for LocalFs {
 pub struct LocalFsCore {
     dir: PathBuf,
     tmp_file_id: AtomicU64,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl LocalFsCore {
@@ -426,12 +436,14 @@ impl LocalFsCore {
         Self {
             dir: dir.to_owned(),
             tmp_file_id: AtomicU64::new(0),
-            runtime: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(8)
-                .enable_all()
-                .with_sys_hooks()
-                .build()
-                .unwrap(),
+            runtime: Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(8)
+                    .enable_all()
+                    .with_sys_hooks()
+                    .build()
+                    .unwrap(),
+            ),
         }
     }
 }
@@ -504,13 +516,21 @@ impl Dfs for LocalFs {
     }
 
     fn get_runtime(&self) -> &Runtime {
-        &self.runtime
+        self.runtime.as_ref().expect("local fs runtime dropped")
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
         let local_file_name = self.local_file_path(file_id, opts.file_type);
         let meta = std::fs::metadata(local_file_name)?;
         Ok(meta.len())
+    }
+}
+
+impl Drop for LocalFsCore {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            std::thread::spawn(move || drop(runtime));
+        }
     }
 }
 
@@ -681,7 +701,7 @@ mod tests {
                 }
             }
         };
-        localfs.runtime.spawn(f_exists_before);
+        localfs.get_runtime().spawn(f_exists_before);
         assert!(!rx.recv().unwrap());
 
         // Test size before create - should return error
@@ -697,7 +717,7 @@ mod tests {
                 }
             }
         };
-        localfs.runtime.spawn(f_size_before);
+        localfs.get_runtime().spawn(f_size_before);
         assert!(rx.recv().unwrap());
 
         let fs = localfs.clone();
@@ -718,7 +738,7 @@ mod tests {
                 }
             }
         };
-        localfs.runtime.spawn(f);
+        localfs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
 
         // Test exists after create
@@ -734,7 +754,7 @@ mod tests {
                 }
             }
         };
-        localfs.runtime.spawn(f_exists_after);
+        localfs.get_runtime().spawn(f_exists_after);
         assert!(rx.recv().unwrap());
 
         // Test size after create
@@ -751,7 +771,7 @@ mod tests {
                 }
             }
         };
-        localfs.runtime.spawn(f_size);
+        localfs.get_runtime().spawn(f_size);
         let (success, size) = rx.recv().unwrap();
         assert!(success);
         assert_eq!(size, expected_size);
@@ -772,7 +792,7 @@ mod tests {
                 }
             }
         };
-        localfs.runtime.spawn(f_read);
+        localfs.get_runtime().spawn(f_read);
         assert!(rx.recv().unwrap());
 
         let local_file = localfs.local_sst_file_path(file_id);
@@ -786,7 +806,7 @@ mod tests {
             fs.remove(file_id, None, opts).await;
             tx.send(true).unwrap();
         };
-        localfs.runtime.spawn(f_remove);
+        localfs.get_runtime().spawn(f_remove);
         assert!(rx.recv().unwrap());
         std::fs::File::open(&local_file).unwrap_err();
 
@@ -803,7 +823,7 @@ mod tests {
                 }
             }
         };
-        localfs.runtime.spawn(f_exists_after_remove);
+        localfs.get_runtime().spawn(f_exists_after_remove);
         assert!(!rx.recv().unwrap());
 
         // Test size after remove - should return error
@@ -819,7 +839,7 @@ mod tests {
                 }
             }
         };
-        localfs.runtime.spawn(f_size_after_remove);
+        localfs.get_runtime().spawn(f_size_after_remove);
         assert!(rx.recv().unwrap());
     }
 
