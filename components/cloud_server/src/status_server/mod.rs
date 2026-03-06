@@ -2350,12 +2350,13 @@ impl StatusServer {
             .get_encryption_key_manager()
             .encryption_meta_by_keyspace(keyspace_id);
 
-        let pd_status = match tokio::task::spawn_blocking(move || {
+        let keyspace_id_for_pd = keyspace_id;
+        let pd_status_task = tokio::task::spawn_blocking(move || {
             let mgr = encryption_conf_change::EncryptionConfChangeManager::new(pd_client);
-            mgr.load_keyspace_encryption_status_from_pd(keyspace_id)
-        })
-        .await
-        {
+            mgr.load_keyspace_encryption_status_from_pd(keyspace_id_for_pd)
+        });
+
+        let pd_status = match pd_status_task.await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) if e.is_keyspace_not_found() => {
                 return Ok(make_response(
