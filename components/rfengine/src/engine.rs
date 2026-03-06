@@ -844,11 +844,19 @@ fn clear_wal_files(dir: &Path) -> Result<()> {
         let path = entry.path();
         // `lightweight_restore` is an offline procedure and should be run
         // against a directory that is not concurrently used by an engine
-        // process. We delete the old WAL slots directly to avoid accumulating
-        // large stale WAL files across repeated restore attempts.
-        if path.extension().is_some_and(|ext| ext == "wal") {
-            fs::remove_file(&path).with_ctx(|| format!("remove wal file {}", path.display()))?;
+        // process. We delete only rfengine's numeric WAL slot files (e.g.
+        // `0.wal`, `1.wal`) to avoid surprising users by deleting unrelated
+        // `.wal` files that happen to live in the same directory.
+        if path.extension().is_none_or(|ext| ext != "wal") {
+            continue;
         }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if stem.is_empty() || !stem.as_bytes().iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        fs::remove_file(&path).with_ctx(|| format!("remove wal file {}", path.display()))?;
     }
     Ok(())
 }
@@ -1879,7 +1887,16 @@ mod tests {
         let wal_cnt = fs::read_dir(tmp_dir.path())
             .unwrap()
             .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "wal"))
+            .filter(|entry| {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "wal") {
+                    return false;
+                }
+                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    return false;
+                };
+                !stem.is_empty() && stem.as_bytes().iter().all(|b| b.is_ascii_digit())
+            })
             .count();
         assert_eq!(wal_cnt, cfg.epoch_rotate_len);
 
