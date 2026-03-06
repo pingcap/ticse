@@ -671,9 +671,8 @@ This surfaces the fact that WAL chunks or snapshots may be incomplete.
 Restore steps:
 
 1) Recreate WAL files and write a new MANIFEST for the snapshot.
-   - Existing local `*.wal` files are renamed first (with a unique stale
-     suffix in-place) so modulo-reused WAL slots cannot keep stale epoch
-     headers across repeated restore attempts.
+   - Existing local `*.wal` files are removed first so modulo-reused WAL slots
+     cannot keep stale epoch headers across repeated restore attempts.
 2) Rebuild rlog files from the snapshot rlog object.
 3) Filter peers by keyspace if requested.
 4) Return the restored epoch to allow WAL replay.

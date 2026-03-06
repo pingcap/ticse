@@ -17,7 +17,6 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use api_version::ApiV2;
@@ -774,7 +773,7 @@ pub fn lightweight_restore(
 ) -> Result<u32> {
     let start_time = Instant::now_coarse();
 
-    // Restore rewrites MANIFEST to the snapshot epoch. Rename stale WAL files
+    // Restore rewrites MANIFEST to the snapshot epoch. Delete stale WAL files
     // first so modulo-reused names cannot keep old headers from previous runs.
     clear_wal_files(dir)?;
     init_wal_files(dir, None, None, epoch_rotate_len)?;
@@ -832,12 +831,6 @@ fn clear_wal_files(dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let rename_seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let process_id = std::process::id();
-
     for entry in fs::read_dir(dir).with_ctx(|| format!("read dir {}", dir.display()))? {
         let entry = entry.with_ctx(|| format!("read dir entry in {}", dir.display()))?;
         if !entry
@@ -849,31 +842,12 @@ fn clear_wal_files(dir: &Path) -> Result<()> {
         }
 
         let path = entry.path();
+        // `lightweight_restore` is an offline procedure and should be run
+        // against a directory that is not concurrently used by an engine
+        // process. We delete the old WAL slots directly to avoid accumulating
+        // large stale WAL files across repeated restore attempts.
         if path.extension().is_some_and(|ext| ext == "wal") {
-            let file_name = path
-                .file_name()
-                .ok_or_else(|| Error::Other(format!("invalid wal file path {}", path.display())))?
-                .to_string_lossy();
-            let mut attempt = 0u32;
-            loop {
-                let renamed = path.with_file_name(format!(
-                    "{file_name}.stale-{rename_seed}-{process_id}-{attempt}"
-                ));
-                match fs::rename(&path, &renamed) {
-                    Ok(()) => break,
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        attempt += 1;
-                    }
-                    Err(err) => {
-                        return Err(Error::Other(format!(
-                            "rename wal {} -> {}: {}",
-                            path.display(),
-                            renamed.display(),
-                            err
-                        )));
-                    }
-                }
-            }
+            fs::remove_file(&path).with_ctx(|| format!("remove wal file {}", path.display()))?;
         }
     }
     Ok(())
@@ -1902,12 +1876,12 @@ mod tests {
         )
         .unwrap();
 
-        let stale_wal_cnt = fs::read_dir(tmp_dir.path())
+        let wal_cnt = fs::read_dir(tmp_dir.path())
             .unwrap()
             .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().contains(".wal.stale-"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "wal"))
             .count();
-        assert_eq!(stale_wal_cnt, cfg.epoch_rotate_len);
+        assert_eq!(wal_cnt, cfg.epoch_rotate_len);
 
         let reopened = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
         reopened.stop_worker(true);
