@@ -545,7 +545,9 @@ mod tests {
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to blob refs.
-            let blob_ref = builder.add(InnerKey::from_inner_buf(key.as_bytes()), &value);
+            let blob_ref = builder
+                .add(InnerKey::from_inner_buf(key.as_bytes()), &value)
+                .unwrap();
             test_data.push(TestData { blob, blob_ref });
         }
 
@@ -595,7 +597,9 @@ mod tests {
         let test_data = b"test_data".to_vec();
         let encoded = Value::encode_buf(0, &[0], 0, &test_data);
         let value = Value::decode(encoded.as_slice());
-        let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+        let blob_ref = builder
+            .add(InnerKey::from_inner_buf(b"test_key"), &value)
+            .unwrap();
 
         // Create a preloaded table from the blob data
         let table_data = builder.finish();
@@ -662,10 +666,12 @@ mod tests {
             let key_str = format!("key_{:03}", i);
             let val_str = format!("val_{:03}", i);
             let val_buf = Value::encode_buf(b'A', &[0], 0, val_str.as_bytes());
-            let blob_ref = builder.add(
-                InnerKey::from_inner_buf(key_str.as_bytes()),
-                &Value::decode(val_buf.as_slice()),
-            );
+            let blob_ref = builder
+                .add(
+                    InnerKey::from_inner_buf(key_str.as_bytes()),
+                    &Value::decode(val_buf.as_slice()),
+                )
+                .unwrap();
             offsets.push(blob_ref);
         }
         let file = InMemFile::new(1, builder.finish());
@@ -708,7 +714,9 @@ mod tests {
                 BLOB_BLOCK_SIZE,
                 None,
             );
-            let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+            let blob_ref = builder
+                .add(InnerKey::from_inner_buf(b"test_key"), &value)
+                .unwrap();
 
             let file = Arc::new(InMemFile::new(1, builder.finish()));
             let table = BlobTable::new(file).unwrap();
@@ -808,7 +816,9 @@ mod tests {
         let test_data = b"test_data".to_vec();
         let encoded = Value::encode_buf(0, &[0], 0, &test_data);
         let value = Value::decode(encoded.as_slice());
-        let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+        let blob_ref = builder
+            .add(InnerKey::from_inner_buf(b"test_key"), &value)
+            .unwrap();
 
         // Corrupt the data
         let mut file_data = builder.finish().to_vec();
@@ -882,9 +892,9 @@ mod tests {
         let value = Value::decode(encoded.as_slice());
 
         // Add entries in mixed order
-        builder.add(medium_key, &value);
-        builder.add(large_key, &value);
-        builder.add(small_key, &value);
+        builder.add(medium_key, &value).unwrap();
+        builder.add(large_key, &value).unwrap();
+        builder.add(small_key, &value).unwrap();
 
         // Create the blob table
         let file_data = builder.finish();
@@ -921,7 +931,9 @@ mod tests {
         let test_data = vec![b'x'; 2048]; // 2KB data
         let encoded = Value::encode_buf(0, &[0], 0, &test_data);
         let value = Value::decode(encoded.as_slice());
-        builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+        builder
+            .add(InnerKey::from_inner_buf(b"test_key"), &value)
+            .unwrap();
 
         let file = Arc::new(InMemFile::new(42, builder.finish()));
         let table = BlobTable::new(file).unwrap();

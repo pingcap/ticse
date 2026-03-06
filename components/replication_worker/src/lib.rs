@@ -17,10 +17,7 @@ mod wal_fetcher;
 mod wal_spool;
 mod worker;
 
-use std::{
-    collections::{HashMap, HashMap as StdHashMap},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use api_version::ApiV2;
 use apply_observer::is_index_key;
@@ -28,11 +25,15 @@ pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cdc::{Conn, ConnId};
+use collections::HashMap;
 pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
-use kvengine::{LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF, table::SnapVersion};
+use kvengine::{
+    LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF,
+    table::{InnerKey, OwnedInnerKey, SnapVersion},
+};
 use kvproto::{
     cdcpb,
     cdcpb::{ChangeDataEvent, ChangeDataRequest},
@@ -46,10 +47,13 @@ use kvproto::{
     raft_cmdpb::AdminRequest,
     tikvpb_grpc::Tikv,
 };
-use merged_engine::MergedEngineConfig;
+use merged_engine::{KeyspaceShardMetas, LoadShardsMode, MergedEngineConfig, PinnedShardPolicy};
+#[cfg(feature = "testexport")]
+pub use metrics::REP_SHARD_LOAD_TOTAL;
 use pd_client::PdClient;
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
+use rfengine::RfEngine;
 pub use scheduler::*;
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
@@ -63,7 +67,7 @@ use tikv_util::{
 };
 use txn_types::{Lock, LockType, TimeStamp};
 pub use wal::WalConfig;
-pub use worker::ReplicationWorker;
+pub use worker::{LazyLoadConfig, ReplicationWorker};
 
 use crate::{
     delegate::{InitId, RequestId},
@@ -106,6 +110,7 @@ pub struct ReplicationWorkerConfig {
     pub wal: WalConfig,
     pub safepoint: SafepointConfig,
     pub merged_engine: MergedEngineConfig,
+    pub lazy_load: LazyLoadConfig,
 }
 
 impl Default for ReplicationWorkerConfig {
@@ -126,6 +131,7 @@ impl Default for ReplicationWorkerConfig {
             wal: Default::default(),
             safepoint: Default::default(),
             merged_engine: Default::default(),
+            lazy_load: Default::default(),
         }
     }
 }
@@ -229,6 +235,16 @@ pub trait KeyspaceService: Send {
     fn get_pd_client(&self) -> Arc<dyn PdClient>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedLoadTrigger {
+    /// Triggered by merged_engine region create/update events.
+    RegionChange,
+    /// Triggered by `kv_get` when a pinned shard is missing.
+    KvGet,
+    /// Triggered by `kv_scan` when a pinned shard is missing.
+    KvScan,
+}
+
 pub enum CdcMsg {
     AddKeyspace {
         keyspace_id: u32,
@@ -243,7 +259,18 @@ pub enum CdcMsg {
     },
     LoadKeyspaceShardMetas {
         keyspace_id: u32,
-        cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
+        cb: Box<dyn FnOnce(Result<KeyspaceShardMetas>) + Send>,
+    },
+    LoadRegionShardMeta {
+        region_id: u64,
+        cb: Box<dyn FnOnce(Result<ShardMeta>) + Send>,
+    },
+    LoadRegionShard {
+        region_id: u64,
+        attempt_token: u64,
+        prepare_res: Result<()>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        compact_guard: Option<kvengine::table::tiny_meta::CompactPauseGuard>,
     },
     NewTask {
         keyspace_id: u32,
@@ -292,6 +319,15 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
+    /// Region is logically destroyed by a topology change in merged_engine.
+    RegionDestroyed {
+        region_id: u64,
+        region_version: u64,
+    },
+    EnsurePinnedShardLoaded {
+        region_id: u64,
+        trigger: PinnedLoadTrigger,
+    },
     Deregister(Deregister),
     RemoveTask {
         keyspace_id: u32,
@@ -325,17 +361,34 @@ pub enum Deregister {
 #[derive(Clone)]
 struct ReplicationService {
     kv: kvengine::Engine,
+    raft: RfEngine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
+    load_shards_mode: LoadShardsMode,
     memory_quota: Arc<MemoryQuota>,
     runtime: tokio::runtime::Handle,
     txn_client: Arc<TxnClient>,
     enable_resolve_lock: bool,
 }
 
+enum PinnedShardCheck<'a> {
+    InnerKey(InnerKey<'a>),
+    InnerRange {
+        start_key: InnerKey<'a>,
+        end_key: InnerKey<'a>,
+    },
+}
+
+struct BoundedScanRange {
+    outer_start_key: Bytes,
+    outer_end_key: Bytes,
+}
+
 impl ReplicationService {
     pub fn new(
         kv: kvengine::Engine,
+        raft: RfEngine,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
+        load_shards_mode: LoadShardsMode,
         runtime: tokio::runtime::Handle,
         pd_endpoints: Vec<String>,
         security_config: SecurityConfig,
@@ -365,7 +418,9 @@ impl ReplicationService {
         );
         Ok(Self {
             kv,
+            raft,
             scheduler,
+            load_shards_mode,
             memory_quota: Arc::new(MemoryQuota::new(1024 * 1024 * 1024)),
             runtime,
             txn_client: Arc::new(txn_client),
@@ -381,6 +436,98 @@ impl ReplicationService {
             outer_req_key.extend_from_slice(req_key);
             Some(outer_req_key.into())
         }
+    }
+
+    fn get_region_inner_bounds(&self, region_id: u64) -> Option<(OwnedInnerKey, OwnedInnerKey)> {
+        let region_state = rfstore::store::load_last_peer_state(&self.raft, region_id)?;
+        if merged_engine::peer_is_skippable(&region_state) {
+            return None;
+        }
+        crate::util::get_inner_bounds_from_region(region_state.get_region())
+    }
+
+    fn should_pin_inner_range_for_region(
+        &self,
+        pinned_policy: &dyn PinnedShardPolicy,
+        region_id: u64,
+        start_key: InnerKey<'_>,
+        end_key: InnerKey<'_>,
+    ) -> bool {
+        let Some((region_inner_start, region_inner_end)) = self.get_region_inner_bounds(region_id)
+        else {
+            return false;
+        };
+        let region_inner_start = region_inner_start.as_ref();
+        let region_inner_end = region_inner_end.as_ref();
+        let (bounded_start_key, bounded_end_key) = crate::util::clamp_range_to_bounds(
+            &start_key,
+            &end_key,
+            &region_inner_start,
+            &region_inner_end,
+        );
+        pinned_policy.should_pin_inner_range(
+            InnerKey::from_inner_buf(bounded_start_key),
+            InnerKey::from_inner_buf(bounded_end_key),
+        )
+    }
+
+    fn build_bounded_scan_range(
+        shard: &Shard,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> BoundedScanRange {
+        let shard_inner_start = shard.inner_start();
+        let shard_inner_end = shard.inner_end();
+        let (bounded_start_key, bounded_end_key) = crate::util::clamp_range_to_bounds(
+            start_key,
+            end_key,
+            &shard_inner_start,
+            &shard_inner_end,
+        );
+        let outer_start_key = Self::prepend_keyspace_prefix(shard, bounded_start_key)
+            .unwrap_or_else(|| shard.outer_start.clone());
+        let outer_end_key = Self::prepend_keyspace_prefix(shard, bounded_end_key)
+            .unwrap_or_else(|| shard.outer_end.clone());
+        BoundedScanRange {
+            outer_start_key,
+            outer_end_key,
+        }
+    }
+
+    fn handle_lazy_load_shard_not_found(
+        &self,
+        region_id: u64,
+        trigger: PinnedLoadTrigger,
+        pin_check: PinnedShardCheck<'_>,
+    ) -> Option<kvproto::errorpb::Error> {
+        let should_ensure_pinned_shard = match (&self.load_shards_mode, pin_check) {
+            (LoadShardsMode::Lazy { pinned_policy }, PinnedShardCheck::InnerKey(key)) => {
+                pinned_policy.should_pin_inner_key(key)
+            }
+            (
+                LoadShardsMode::Lazy { pinned_policy },
+                PinnedShardCheck::InnerRange { start_key, end_key },
+            ) => self.should_pin_inner_range_for_region(
+                pinned_policy.as_ref(),
+                region_id,
+                start_key,
+                end_key,
+            ),
+            (LoadShardsMode::EagerAll, _) => false,
+        };
+        if !should_ensure_pinned_shard {
+            return None;
+        }
+
+        let _ = self
+            .scheduler
+            .send(CdcMsg::EnsurePinnedShardLoaded { region_id, trigger });
+
+        let mut region_err = kvproto::errorpb::Error::default();
+        region_err
+            .mut_server_is_busy()
+            .set_reason(format!("pinned shard not loaded: region {}", region_id));
+        Some(region_err)
     }
 
     fn get_shard(
@@ -422,6 +569,28 @@ impl ReplicationService {
         Ok(shard)
     }
 
+    fn get_shard_with_lazy_load(
+        &self,
+        rpc_ctx: &kvproto::kvrpcpb::Context,
+        trigger: PinnedLoadTrigger,
+        pin_check: PinnedShardCheck<'_>,
+    ) -> std::result::Result<Arc<Shard>, kvproto::errorpb::Error> {
+        match Self::get_shard(&self.kv, rpc_ctx) {
+            Ok(shard) => Ok(shard),
+            Err(region_err) if region_err.has_region_not_found() => {
+                if let Some(err) = self.handle_lazy_load_shard_not_found(
+                    rpc_ctx.get_region_id(),
+                    trigger,
+                    pin_check,
+                ) {
+                    return Err(err);
+                }
+                Err(region_err)
+            }
+            Err(region_err) => Err(region_err),
+        }
+    }
+
     async fn kv_scan_lock_impl(
         runtime: tokio::runtime::Handle,
         kv: kvengine::Engine,
@@ -443,10 +612,8 @@ impl ReplicationService {
         };
         let tag = shard.tag();
         let keyspace_id = shard.keyspace_id;
-        let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
-            .unwrap_or_else(|| shard.outer_start.clone());
-        let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
-            .unwrap_or_else(|| shard.outer_end.clone());
+        let scan_range =
+            Self::build_bounded_scan_range(&shard, req.get_start_key(), req.get_end_key());
         let max_version = req.max_version.into();
         let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
@@ -460,8 +627,8 @@ impl ReplicationService {
                     Self::scan_locks(
                         snap_access,
                         keyspace_prefix_len,
-                        outer_start_key,
-                        outer_end_key,
+                        scan_range.outer_start_key,
+                        scan_range.outer_end_key,
                         max_version,
                         limit,
                     )
@@ -691,25 +858,28 @@ impl Tikv for ReplicationService {
             return;
         }
         let mut resp = ScanResponse::default();
-        let region_id = req.get_context().get_region_id();
-        let region_version = req.get_context().get_region_epoch().get_version();
-        let res = self.kv.get_shard_with_ver(region_id, region_version);
-        if res.is_err() {
-            let mut region_err = kvproto::errorpb::Error::default();
-            let epoch_not_match = EpochNotMatch::default();
-            region_err.set_epoch_not_match(epoch_not_match);
-            resp.set_region_error(region_err);
-            ctx.spawn(
-                sink.success(resp)
-                    .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
-            );
-            return;
-        }
-        let shard = res.unwrap();
-        let outer_start_key = Self::prepend_keyspace_prefix(&shard, req.get_start_key())
-            .unwrap_or_else(|| shard.outer_start.clone());
-        let outer_end_key = Self::prepend_keyspace_prefix(&shard, req.get_end_key())
-            .unwrap_or_else(|| shard.outer_end.clone());
+        let rpc_ctx = req.get_context();
+        let region_id = rpc_ctx.get_region_id();
+        let shard = match self.get_shard_with_lazy_load(
+            rpc_ctx,
+            PinnedLoadTrigger::KvScan,
+            PinnedShardCheck::InnerRange {
+                start_key: InnerKey::from_inner_buf(req.get_start_key()),
+                end_key: InnerKey::from_inner_buf(req.get_end_key()),
+            },
+        ) {
+            Ok(shard) => shard,
+            Err(region_err) => {
+                resp.set_region_error(region_err);
+                ctx.spawn(
+                    sink.success(resp)
+                        .unwrap_or_else(|e| error!("kv_scan failed"; "error" => ?e)),
+                );
+                return;
+            }
+        };
+        let scan_range =
+            Self::build_bounded_scan_range(&shard, req.get_start_key(), req.get_end_key());
         let read_ts = Some(req.get_version());
         let snap_access = shard.new_snap_access();
         let task = async move {
@@ -718,7 +888,8 @@ impl Tikv for ReplicationService {
             let mut iter = snap_access
                 .new_iterator_async(WRITE_CF, false, false, read_ts, false)
                 .await;
-            iter.set_range_async(outer_start_key, outer_end_key).await;
+            iter.set_range_async(scan_range.outer_start_key, scan_range.outer_end_key)
+                .await;
             let mut kv_pairs = vec![];
             let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id).len();
             while iter.valid() {
@@ -765,21 +936,23 @@ impl Tikv for ReplicationService {
 
     fn kv_get(&mut self, ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
         let mut resp = GetResponse::default();
-        let region_id = req.get_context().get_region_id();
-        let region_version = req.get_context().get_region_epoch().get_version();
-        let res = self.kv.get_shard_with_ver(region_id, region_version);
-        if res.is_err() {
-            let mut region_err = kvproto::errorpb::Error::default();
-            let epoch_not_match = EpochNotMatch::default();
-            region_err.set_epoch_not_match(epoch_not_match);
-            resp.set_region_error(region_err);
-            ctx.spawn(
-                sink.success(resp)
-                    .unwrap_or_else(|e| error!("kv_get failed"; "error" => ?e)),
-            );
-            return;
-        }
-        let shard = res.unwrap();
+        let rpc_ctx = req.get_context();
+        let region_id = rpc_ctx.get_region_id();
+        let shard = match self.get_shard_with_lazy_load(
+            rpc_ctx,
+            PinnedLoadTrigger::KvGet,
+            PinnedShardCheck::InnerKey(InnerKey::from_inner_buf(req.get_key())),
+        ) {
+            Ok(shard) => shard,
+            Err(region_err) => {
+                resp.set_region_error(region_err);
+                ctx.spawn(
+                    sink.success(resp)
+                        .unwrap_or_else(|e| error!("kv_get failed"; "error" => ?e)),
+                );
+                return;
+            }
+        };
         let snap_access = shard.new_snap_access();
         let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
         let task = async move {

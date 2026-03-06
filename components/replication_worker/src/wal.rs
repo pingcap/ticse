@@ -92,7 +92,7 @@ pub struct WalConfig {
 impl Default for WalConfig {
     fn default() -> Self {
         Self {
-            tolerate_store_err: false,
+            tolerate_store_err: true,
             tikv_rfengine_wal_size: ReadableSize::mb(512),
             update_stores_wal_size_limit: AbsoluteOrPercentSize::Percent(20.0),
             max_fetch_concurrency: 9,

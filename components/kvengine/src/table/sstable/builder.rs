@@ -12,7 +12,9 @@ use xorf::BinaryFuse8;
 use super::super::table::Value;
 use crate::table::{
     BIT_HAS_OLD_VERSION, ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result,
-    SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION, blobtable::BlobRef,
+    SnapVersion, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
+    blobtable::BlobRef,
+    compression::{lz4_compress_append, zstd_compress_append},
 };
 
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
@@ -809,7 +811,7 @@ impl BlockBuilder {
         match self.compression_tp {
             NO_COMPRESSION => (),
             LZ4_COMPRESSION => self.compress_lz4()?,
-            ZSTD_COMPRESSION => self.compress_zstd(),
+            ZSTD_COMPRESSION => self.compress_zstd()?,
             _ => panic!("unexpected compression type {}", self.compression_tp),
         }
         let checksum = checksum_tp.checksum(&self.buf[begin_off..]);
@@ -878,57 +880,25 @@ impl BlockBuilder {
     }
 
     fn compress_lz4(&mut self) -> Result<()> {
-        // Note: on error, the buffer content is unspecified/invalid.
-        // Callers must reset (or drop) the builder before reusing it.
         let src_len = self.compression_buf.len();
-        let src_len_i32 = i32::try_from(src_len).map_err(|_| Error::Lz4CompressBoundFailed {
-            input_size: src_len,
-        })?;
-        let compress_bound = unsafe { lz4::liblz4::LZ4_compressBound(src_len_i32) };
-        if compress_bound <= 0 {
-            return Err(Error::Lz4CompressBoundFailed {
-                input_size: src_len,
-            });
-        }
-
-        unsafe {
-            self.buf.put_u32_le(src_len as u32);
-            let buf_len = self.buf.len();
-            self.buf.reserve(compress_bound as usize);
-            let src = &self.compression_buf;
-            let dst = &mut self.buf[buf_len..];
-            let size = lz4::liblz4::LZ4_compress_default(
-                src.as_ptr() as *const libc::c_char,
-                dst.as_mut_ptr() as *mut libc::c_char,
-                src.len() as i32,
-                compress_bound,
-            );
-            if size <= 0 {
-                return Err(Error::Lz4CompressionFailed {
-                    input_size: src_len,
-                });
-            }
-            self.buf.set_len(buf_len + size as usize);
+        let origin_len = self.buf.len();
+        self.buf.put_u32_le(src_len as u32);
+        if let Err(e) = lz4_compress_append(&self.compression_buf, &mut self.buf) {
+            self.buf.truncate(origin_len);
+            return Err(e);
         }
         Ok(())
     }
 
-    fn compress_zstd(&mut self) {
-        unsafe {
-            let buf_len = self.buf.len();
-            let compress_bound = zstd_sys::ZSTD_compressBound(self.compression_buf.len());
-            self.buf.reserve(compress_bound);
-            let src = &self.compression_buf;
-            let dst = &mut self.buf[buf_len..];
-            let size = zstd_sys::ZSTD_compress(
-                dst.as_mut_ptr() as *mut libc::c_void,
-                compress_bound,
-                src.as_ptr() as *const libc::c_void,
-                src.len(),
-                self.compression_lvl as libc::c_int,
-            );
-            self.buf.set_len(buf_len + size);
+    fn compress_zstd(&mut self) -> Result<()> {
+        let origin_len = self.buf.len();
+        if let Err(e) =
+            zstd_compress_append(&self.compression_buf, self.compression_lvl, &mut self.buf)
+        {
+            self.buf.truncate(origin_len);
+            return Err(e);
         }
+        Ok(())
     }
 }
 
@@ -1332,7 +1302,7 @@ mod tests {
         let original_buf_len = builder.buf.len();
         let original_compression_buf_len = builder.compression_buf.len();
 
-        builder.compress_zstd();
+        builder.compress_zstd().unwrap();
 
         // Buffer should now contain the compressed data
         assert!(builder.buf.len() > original_buf_len);
