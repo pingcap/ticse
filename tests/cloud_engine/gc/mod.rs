@@ -102,7 +102,7 @@ fn test_local_file_gc() {
     // Collect existing files.
     let exist_files = || -> Option<Vec<String>> {
         let mut files = vec![];
-        for ff in vec![
+        for ff in [
             &new_file_paths,
             &new_tmp_file_paths,
             &new_schema_file_paths,
