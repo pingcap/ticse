@@ -15,7 +15,7 @@ use rfstore::{
 };
 use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, warn};
 
-use crate::{Error, Result};
+use crate::{Error, RegionProgress, Result};
 
 pub(crate) struct Preprocessor {
     preprocessed_index: u64,
@@ -151,6 +151,7 @@ impl Preprocessor {
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         synced_index: u64,
+        progress: &RegionProgress,
     ) -> Result<()> {
         const FETCH_BATCH: u64 = 1024;
 
@@ -166,6 +167,17 @@ impl Preprocessor {
         if low_idx >= high_idx {
             return Ok(());
         }
+
+        let stats = ctx.raft.get_peer_stats(region_id);
+        let states = ctx.raft.get_peer_all_states(region_id, false);
+        let truncated_state = rfstore::store::load_raft_truncated_state(ctx.raft, region_id);
+        info!("{} recover_txn_file_locks: [{}, {})", tag, low_idx, high_idx;
+            "stats" => ?stats,
+            "states" => ?states,
+            "truncated_state" => ?truncated_state,
+            "shard_meta" => ?shard_meta,
+            "progress" => ?progress,
+        );
 
         let raft = ctx.raft;
         let mut entry_buf: Vec<Entry> =
