@@ -716,7 +716,10 @@ impl EncryptionKeyManager {
 
         if let Some(entry) = self.keyspace_to_encryption_entry.get(&keyspace_id) {
             let data_key_id = {
-                let meta = entry.meta.read().unwrap();
+                let meta = entry
+                    .meta
+                    .read()
+                    .expect("RwLock on encryption meta is poisoned");
                 meta.get_current().data_key_id
             };
             let data_key = entry.get_data_key(data_key_id)?;
@@ -805,7 +808,10 @@ impl KeyspaceEncryptionEntry {
     }
 
     pub fn update_meta_if_newer(&self, incoming: &kvenginepb::EncryptionMeta) {
-        let mut g = self.meta.write().unwrap();
+        let mut g = self
+            .meta
+            .write()
+            .expect("RwLock on encryption meta is poisoned");
         let old_file_id = g.current.as_ref().map(|e| e.file_id).unwrap_or(0);
         let new_file_id = incoming.current.as_ref().map(|e| e.file_id).unwrap_or(0);
         if new_file_id > old_file_id {
@@ -814,7 +820,10 @@ impl KeyspaceEncryptionEntry {
     }
 
     fn encryption_meta(&self) -> Arc<EncryptionMeta> {
-        self.meta.read().unwrap().clone()
+        self.meta
+            .read()
+            .expect("RwLock on encryption meta is poisoned")
+            .clone()
     }
 
     /// Retrieves or decrypts the data key from metadata and caches it.
@@ -826,7 +835,10 @@ impl KeyspaceEncryptionEntry {
         defer!({
             ENCRYPTION_KEY_GET_DURATION.observe(start.saturating_elapsed().as_secs_f64());
         });
-        let m = self.meta.read().unwrap();
+        let m = self
+            .meta
+            .read()
+            .expect("RwLock on encryption meta is poisoned");
         let data_key = m
             .data_keys
             .get(&data_key_id)

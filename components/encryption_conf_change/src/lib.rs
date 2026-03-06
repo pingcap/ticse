@@ -17,38 +17,33 @@ const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_c
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
-#[derive(Clone, Debug)]
-pub struct EncryptionConfChangeError {
-    msg: String,
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum EncryptionConfChangeError {
+    #[error("keyspace not found: {0}")]
+    KeyspaceNotFound(u32),
+    #[error("{0}")]
+    Failed(String),
 }
 
 impl EncryptionConfChangeError {
     pub fn new(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into() }
+        Self::Failed(msg.into())
     }
 
     pub fn is_keyspace_not_found(&self) -> bool {
-        self.msg.starts_with("keyspace not found")
+        matches!(self, Self::KeyspaceNotFound(_))
     }
 }
-
-impl std::fmt::Display for EncryptionConfChangeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.msg.fmt(f)
-    }
-}
-
-impl std::error::Error for EncryptionConfChangeError {}
 
 impl From<String> for EncryptionConfChangeError {
     fn from(msg: String) -> Self {
-        Self::new(msg)
+        Self::Failed(msg)
     }
 }
 
 impl From<&str> for EncryptionConfChangeError {
     fn from(msg: &str) -> Self {
-        Self::new(msg)
+        Self::Failed(msg.to_owned())
     }
 }
 
@@ -477,14 +472,9 @@ impl EncryptionConfChangeManager {
 
         let meta = metas
             .pop()
-            .ok_or_else(|| format!("keyspace not found: {}", keyspace_id))?;
+            .ok_or(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id))?;
         if meta.get_id() != keyspace_id {
-            return Err(format!(
-                "keyspace not found: requested {}, got {}",
-                keyspace_id,
-                meta.get_id(),
-            )
-            .into());
+            return Err(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id));
         }
         Ok(meta)
     }

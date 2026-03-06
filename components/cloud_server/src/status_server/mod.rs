@@ -2396,10 +2396,20 @@ impl StatusServer {
                         ),
                     ));
                 };
+                let body = match meta.write_to_bytes() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        let msg = format!(
+                            "failed to serialize encryption meta for keyspace {keyspace_id}: {e}"
+                        );
+                        error!("{}", msg);
+                        return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+                    }
+                };
                 Ok(Response::builder()
                     .status(StatusCode::OK)
                     .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-                    .body(meta.write_to_bytes().unwrap().into())
+                    .body(body.into())
                     .unwrap())
             }
             KeyspaceEncryptionMetaId::MetaFileId(file_id) => {
@@ -2446,10 +2456,19 @@ impl StatusServer {
                     }
                 };
 
+                let body = match meta.write_to_bytes() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        let msg =
+                            format!("failed to serialize encryption meta file_id {file_id}: {e}");
+                        error!("{}", msg);
+                        return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+                    }
+                };
                 Ok(Response::builder()
                     .status(StatusCode::OK)
                     .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-                    .body(meta.write_to_bytes().unwrap().into())
+                    .body(body.into())
                     .unwrap())
             }
         }
