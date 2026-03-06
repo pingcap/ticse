@@ -635,6 +635,29 @@ mod tests {
     use super::*;
     use crate::dfs::LocalFs;
 
+    fn assert_dfs_runtime_drop_safe_in_async_context(fs: Arc<dyn Dfs + 'static>) {
+        let task_fs = fs.clone();
+        let join = fs.get_runtime().spawn(async move {
+            tokio::task::yield_now().await;
+            drop(task_fs);
+        });
+
+        drop(fs);
+
+        let observer_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = observer_rt
+            .block_on(async move { tokio::time::timeout(Duration::from_secs(3), join).await });
+
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => panic!("dfs runtime drop panicked: {}", err),
+            Err(_) => panic!("timeout waiting for dfs runtime drop"),
+        }
+    }
+
     #[test]
     fn test_local_fs() {
         ::test_util::init_log_for_test();
@@ -798,5 +821,22 @@ mod tests {
         };
         localfs.runtime.spawn(f_size_after_remove);
         assert!(rx.recv().unwrap());
+    }
+
+    #[test]
+    fn test_local_fs_runtime_drop_in_async_context() {
+        ::test_util::init_log_for_test();
+
+        let local_dir = tempfile::tempdir().unwrap();
+        let fs: Arc<dyn Dfs + 'static> = Arc::new(LocalFs::new(local_dir.path()));
+        assert_dfs_runtime_drop_safe_in_async_context(fs);
+    }
+
+    #[test]
+    fn test_inmem_fs_runtime_drop_in_async_context() {
+        ::test_util::init_log_for_test();
+
+        let fs: Arc<dyn Dfs + 'static> = Arc::new(InMemFs::new());
+        assert_dfs_runtime_drop_safe_in_async_context(fs);
     }
 }
