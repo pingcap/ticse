@@ -426,16 +426,34 @@ impl SsTableCore {
         Index::new(idx_data)
     }
 
-    pub fn load_index(&self) -> Arc<Index> {
+    pub(crate) fn try_load_index(&self) -> Result<Arc<Index>> {
         self.idx
             .get(|| self.init_index(self.footer.index_offset, self.footer.index_len()))
-            .expect("load index")
+    }
+
+    pub(crate) fn try_load_old_index(&self) -> Result<Arc<Index>> {
+        self.old_idx
+            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
+    }
+
+    pub fn load_index(&self) -> Arc<Index> {
+        match self.try_load_index() {
+            Ok(idx) => idx,
+            Err(err) => {
+                error!("load index failed"; "file_id" => self.file.id(), "err" => ?err);
+                Arc::new(Index::placeholder())
+            }
+        }
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
-        self.old_idx
-            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
-            .expect("load old index")
+        match self.try_load_old_index() {
+            Ok(idx) => idx,
+            Err(err) => {
+                error!("load old index failed"; "file_id" => self.file.id(), "err" => ?err);
+                Arc::new(Index::placeholder())
+            }
+        }
     }
 
     pub fn expire_cache(&self, level: usize, file_ttl: u64) {
@@ -759,6 +777,15 @@ impl Index {
             block_addrs,
             block_keys,
         })
+    }
+
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            common_prefix: Bytes::new(),
+            block_key_offs: Bytes::from(vec![0u8; 4]),
+            block_addrs: Bytes::from(vec![0u8; BLOCK_ADDR_SIZE]),
+            block_keys: Bytes::new(),
+        }
     }
 
     fn get_common_prefix(&self) -> InnerKey<'_> {

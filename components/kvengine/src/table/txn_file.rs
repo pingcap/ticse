@@ -816,8 +816,7 @@ impl TxnChunkInner {
             self.file.as_ref(),
             raw_hash_idx_data,
             self.footer.checksum_type,
-        )
-        .unwrap();
+        )?;
         Ok(TxnChunkHashIndex::new(hash_idx_data))
     }
 }
@@ -1164,7 +1163,8 @@ impl TxnChunkIterator {
                 self.block_iter.set_block(block_key, block);
             }
             Err(err) => {
-                panic!("load block failed, err {:?}, chunk {:?}", err, self.chunk);
+                self.block_iter = TxnChunkBlockIterator::default();
+                self.block_iter.err = Some(err);
             }
         }
     }
@@ -1302,6 +1302,7 @@ impl TxnChunkBlockIterator {
         self.entry_offs = block.slice(..(self.num_keys + 1) * U32_SIZE);
         block.advance(self.entry_offs.len());
         self.block_data = block;
+        self.err = None;
     }
 
     fn get_common_prefix(&self) -> InnerKey<'_> {
@@ -1343,6 +1344,11 @@ impl TxnChunkBlockIterator {
 
     fn set_idx(&mut self, i: i32) {
         self.entry_idx = i;
+        if let Some(err) = &self.err {
+            if !matches!(err, Error::Eof) {
+                return;
+            }
+        }
         if self.entry_idx < 0 || self.entry_idx >= self.num_keys as i32 {
             self.err = Some(table::Error::Eof);
         } else {
