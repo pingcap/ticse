@@ -75,7 +75,10 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     errors::*,
-    store::metrics::{RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE},
+    store::metrics::{
+        IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC, RAFT_ENTRY_CRYPT_DURATION,
+        STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+    },
     RaftRouter,
 };
 
@@ -2986,6 +2989,9 @@ impl Peer {
                     "fence" => self.prepare_merge_fence,
                     "applied_index" => applied_index,
                 );
+                IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC
+                    .with_label_values(&["merge", "fence_retry"])
+                    .inc();
                 // Route through Store FSM to run merge prechecks that require StoreMeta.
                 // Use direct send to detect a disconnected Store FSM; otherwise the
                 // merge fence could block the region indefinitely.
@@ -4574,6 +4580,11 @@ impl Peer {
             "region_id" => self.region_id,
             "lock_count" => lock_count,
         );
+        if lock_count > 0 {
+            IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC
+                .with_label_values(&["merge", "proposed_locks"])
+                .inc_by(lock_count as u64);
+        }
 
         // Propose the locks - errors will be handled by the caller which will
         // call post_propose_fail to reset the status.

@@ -1925,6 +1925,17 @@ impl<'a> StoreMsgHandler<'a> {
             // Locks that belong to the derived region stay in the original map.
             pessimistic_locks.group_by_regions(&regions, &derived)
         };
+        let moved_locks = regions
+            .iter()
+            .zip(region_locks.iter())
+            .filter(|(region, _)| region.get_id() != region_id)
+            .map(|(_, locks)| locks.len() as u64)
+            .sum::<u64>();
+        if moved_locks > 0 {
+            IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC
+                .with_label_values(&["split", "moved_locks"])
+                .inc_by(moved_locks);
+        }
 
         fail_point!("on_split_invalidate_locks");
 
@@ -2724,6 +2735,9 @@ impl<'a> StoreMsgHandler<'a> {
                 let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
                 if pessimistic_locks.status == LocksStatus::MergingRegion {
                     pessimistic_locks.status = LocksStatus::Normal;
+                    IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC
+                        .with_label_values(&["merge", "rollback_reset"])
+                        .inc();
                 }
             }
             peer_fsm.peer.heartbeat_pd(self.ctx);
