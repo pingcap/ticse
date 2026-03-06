@@ -1766,19 +1766,28 @@ fn now_unix_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, sync::atomic::Ordering,
+        collections::HashMap,
+        fs::{self, OpenOptions},
+        os::unix::prelude::FileExt,
+        sync::{atomic::Ordering, mpsc, Arc},
         time::Duration,
     };
 
     use ::test_util::eventually;
+    use bytes::Bytes;
+    use engine_traits::{ListObjectContent, ObjectCacheWithHook};
     use eraftpb::EntryType;
     use protobuf::Message;
+    use rfenginepb::ChangeSet;
     use tikv_util::config::ReadableSize;
 
     use super::*;
     use crate::{
+        compact_worker::wal_file_name,
+        dfs_worker::CompressionType,
         log_batch::{RaftLogOp, RAFT_LOG_BLOCK_CAP},
         test_util::{init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry},
+        writer::{WalWriter, WriterType},
     };
 
     #[test]
@@ -1910,6 +1919,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct StubObjectStorage {
+        objects: HashMap<String, Bytes>,
+    }
+
+    impl StubObjectStorage {
+        fn new(objects: HashMap<String, Bytes>) -> Self {
+            Self { objects }
+        }
+    }
+
+    impl ObjectStorage for StubObjectStorage {
+        fn put_objects(&self, _objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
+            Err("unexpected put_objects".to_string())
+        }
+
+        fn get_objects(
+            &self,
+            keys: Vec<(String, GetObjectOptions)>,
+            _cache: Option<&ObjectCacheWithHook>,
+        ) -> std::result::Result<Vec<(String, Bytes)>, String> {
+            let mut out = Vec::with_capacity(keys.len());
+            for (key, _) in keys {
+                let data = self
+                    .objects
+                    .get(&key)
+                    .ok_or_else(|| format!("missing object {}", key))?;
+                out.push((key, data.clone()));
+            }
+            Ok(out)
+        }
+
+        fn list_objects(
+            &self,
+            _start_after: &str,
+            _prefix: Option<&str>,
+            _max_keys: Option<u32>,
+        ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
+            Err("unexpected list_objects".to_string())
+        }
+    }
+
+    #[test]
+    fn test_restore_truncates_short_wal_chunk_data() {
+        init_logger();
+        let source_dir = tempfile::tempdir().unwrap();
+        let restore_dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new(128 * 1024);
+        let epoch_id = 5;
+        let store_id = 42;
+
+        let mut writer = WalWriter::new(
+            source_dir.path(),
+            &cfg,
+            Arc::new(AtomicU32::new(0)),
+            WriterType::Async,
+        );
+        writer.open_file(epoch_id, 0).unwrap();
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 1, b"k", b"v");
+        let peer_batches = wb.into_vector();
+        writer.write_batch(&peer_batches, false).unwrap();
+        let full_len = writer.file_off as usize;
+        drop(writer);
+
+        let source_wal_path = wal_file_name(source_dir.path(), epoch_id);
+        let full_data = fs::read(source_wal_path).unwrap();
+        assert!(full_len > 128);
+        let truncated_len = full_len - 128;
+        let truncated_data = Bytes::from(full_data[..truncated_len].to_vec());
+
+        let mut wal_chunk = rfenginepb::WalChunk::new();
+        wal_chunk.set_epoch(epoch_id);
+        wal_chunk.set_start_off(0);
+        wal_chunk.set_end_off(full_len as u64);
+
+        let mut manifest = ChangeSet::new();
+        manifest.set_epoch_id(epoch_id);
+
+        let mut store_meta = StoreBackupMeta::default();
+        store_meta.set_store_id(store_id);
+        store_meta.set_manifest(manifest);
+        store_meta.set_raft_meta_start_off(0);
+        store_meta.mut_wal_chunks().push(wal_chunk);
+
+        let mut raft_meta = StoreRaftLogBackupMeta::new();
+        raft_meta
+            .mut_header()
+            .set_compression_type(CompressionType::NoCompression.to());
+        let mut raft_meta_bytes = Vec::new();
+        raft_meta.write_to_vec(&mut raft_meta_bytes).unwrap();
+
+        let wal_key = wal_file_key(store_id, epoch_id, 0, full_len as u64);
+        let raft_key = store_raft_log_file_key(store_id, epoch_id);
+        let mut objects = HashMap::new();
+        objects.insert(wal_key, truncated_data.clone());
+        objects.insert(raft_key, Bytes::from(raft_meta_bytes));
+        let object_storage: Arc<dyn ObjectStorage> = Arc::new(StubObjectStorage::new(objects));
+
+        let mut cluster_backup = ClusterBackupMeta::new();
+        cluster_backup.mut_stores().push(store_meta);
+
+        let restore_path = restore_dir.path().to_path_buf();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            restore(
+                object_storage,
+                &cluster_backup,
+                store_id,
+                &restore_path,
+                None,
+            );
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("restore timed out");
+
+        let restored_wal_path = wal_file_name(restore_dir.path(), epoch_id + 1);
+        let wal_len = fs::metadata(restored_wal_path).unwrap().len();
+        let expected_max = truncated_len as u64 + 4096;
+        assert!(
+            wal_len <= expected_max,
+            "restore should not extend beyond truncated data (len {} > max {})",
+            wal_len,
+            expected_max
+        );
     }
 
     #[test]

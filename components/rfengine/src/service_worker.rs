@@ -469,3 +469,102 @@ fn dump_wal_chunk(dir: &Path, epoch_id: u32, start_off: u64, end_off: u64) -> cr
     file.read_exact(&mut buf)?;
     Ok(Bytes::from(buf))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{self, OpenOptions},
+        os::unix::fs::FileExt,
+        sync::{
+            atomic::{AtomicU32, AtomicU64, AtomicUsize},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use tempfile::tempdir;
+    use tikv_util::mpsc;
+
+    use super::*;
+    use crate::{
+        config::Config,
+        dfs_worker::Healthy,
+        write_batch::WriteBatch,
+        writer::{WalWriter, WriterType},
+    };
+
+    #[test]
+    fn test_handle_dump_truncates_corrupted_tail() {
+        let tmp_dir = tempdir().unwrap();
+        let cfg = Config::new(128 * 1024);
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+
+        let mut old_writer = WalWriter::new(
+            tmp_dir.path(),
+            &cfg,
+            compacted_epoch.clone(),
+            WriterType::Async,
+        );
+        old_writer.open_file(1, 0).unwrap();
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 1, b"k", b"v");
+        let peer_batches = wb.into_vector();
+        old_writer.write_batch(&peer_batches, false).unwrap();
+        let valid_end = old_writer.file_off;
+        drop(old_writer);
+
+        let wal_path = wal_file_name(tmp_dir.path(), 1);
+        {
+            let file = OpenOptions::new().write(true).open(&wal_path).unwrap();
+            file.write_all_at(&[0xAA, 0xBB], valid_end).unwrap();
+        }
+        let file_len = fs::metadata(&wal_path).unwrap().len();
+        assert!(file_len > valid_end);
+
+        let mut async_writer =
+            WalWriter::new(tmp_dir.path(), &cfg, compacted_epoch, WriterType::Async);
+        async_writer.open_file(2, 0).unwrap();
+
+        let (_tx, rx) = mpsc::unbounded();
+        let (compact_tx, _compact_rx) = mpsc::unbounded();
+        let worker = ServiceWorker {
+            engine_id: Arc::new(AtomicU64::new(1)),
+            epoch_id: Arc::new(AtomicU32::new(2)),
+            async_wal_writer: Some(async_writer),
+            compact_wb: None,
+            pending_compact_wb_count: Arc::new(AtomicUsize::new(0)),
+            bytes_since_last_sync: 0,
+            rx,
+            compact_worker_handle: WorkerHandle {
+                task_sender: compact_tx,
+                handle: None,
+            },
+            dfs_worker_handle: None,
+            dfs_worker_healthy: Healthy::default(),
+            statistics: Arc::new(DfsMeter::default()),
+        };
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut worker = worker;
+            worker.handle_dump(
+                1,
+                0,
+                0,
+                Box::new(move |res| {
+                    let _ = result_tx.send(res);
+                }),
+            );
+        });
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("handle_dump timed out");
+        let (chunk, partial) = result.expect("dump failed");
+        assert!(partial);
+        assert_eq!(
+            chunk.len() as u64,
+            valid_end,
+            "dump should truncate corrupted tail"
+        );
+    }
+}
