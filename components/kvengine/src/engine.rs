@@ -352,8 +352,13 @@ impl Engine {
     // This method is used for merged_engine to prepare remote files on adding
     // keyspace.
     pub fn prepare_shards(&self, metas: &collections::HashMap<u64, ShardMeta>) -> Result<()> {
+        if metas.is_empty() {
+            return Ok(());
+        };
+
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
+        let concurrency = std::cmp::max(1, std::cmp::min(concurrency, metas.len()));
         info!("prepare concurrency {}", concurrency);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
         let mut msg_count = 0;
@@ -695,6 +700,12 @@ impl EngineCore {
     pub fn shards(&self) -> impl Iterator<Item = Arc<Shard>> + '_ {
         let ids = self.get_all_shard_id_vers();
         ids.into_iter().filter_map(move |iv| self.get_shard(iv.id))
+    }
+
+    /// Returns the number of loaded shards.
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
     }
 
     pub fn get_shard_with_ver(&self, shard_id: u64, shard_ver: u64) -> Result<Arc<Shard>> {
