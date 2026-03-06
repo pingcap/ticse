@@ -1784,9 +1784,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         to_be_write: &mut WriteData,
         context: &Context,
     ) -> bool {
+        IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC.attempt.inc();
         let txn_ext = match txn_ext {
             Some(txn_ext) => txn_ext,
-            None => return false,
+            None => {
+                IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC
+                    .no_txn_ext
+                    .inc();
+                return false;
+            }
         };
         let mut pessimistic_locks = txn_ext.pessimistic_locks.write();
         // When not writable, it only means we cannot write locks to the in-memory lock
@@ -1794,10 +1800,22 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // When term or epoch version has changed, the request must fail. To be simple,
         // here we just let the request fallback to propose and let raftstore generate
         // an appropriate error.
-        if !pessimistic_locks.is_writable()
-            || pessimistic_locks.term != context.get_term()
-            || pessimistic_locks.version != context.get_region_epoch().get_version()
-        {
+        if !pessimistic_locks.is_writable() {
+            IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC
+                .not_writable
+                .inc();
+            return false;
+        }
+        if pessimistic_locks.term != context.get_term() {
+            IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC
+                .term_mismatch
+                .inc();
+            return false;
+        }
+        if pessimistic_locks.version != context.get_region_epoch().get_version() {
+            IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC
+                .version_mismatch
+                .inc();
             return false;
         }
         match pessimistic_locks.insert_with_limits(
@@ -2156,7 +2174,7 @@ mod tests {
 
     use futures_executor::block_on;
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
-    use raftstore::store::{ReadStats, WriteStats};
+    use raftstore::store::{LocksStatus, ReadStats, TxnExt, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
     use txn_types::{Key, TimeStamp};
 
@@ -2844,5 +2862,76 @@ mod tests {
             scheduler.pessimistic_lock_mode(),
             PessimisticLockMode::Pipelined
         );
+    }
+
+    #[test]
+    fn test_in_memory_pessimistic_lock_fallback_reason_metrics() {
+        let (scheduler, _engine) = new_test_scheduler();
+        let counter = |reason: &str| {
+            IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER
+                .with_label_values(&[reason])
+                .get()
+        };
+        let ctx = Context::default();
+
+        // no_txn_ext
+        let mut write_data = WriteData::default();
+        let before_no_txn_ext = counter("no_txn_ext");
+        assert!(!scheduler.try_write_in_memory_pessimistic_locks(None, &mut write_data, &ctx));
+        IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC.flush();
+        assert_eq!(counter("no_txn_ext"), before_no_txn_ext + 1);
+
+        let txn_ext = TxnExt::default();
+
+        // not_writable
+        {
+            let mut locks = txn_ext.pessimistic_locks.write();
+            locks.status = LocksStatus::NotLeader;
+            locks.term = 0;
+            locks.version = 0;
+        }
+        let mut write_data = WriteData::default();
+        let before_not_writable = counter("not_writable");
+        assert!(!scheduler.try_write_in_memory_pessimistic_locks(
+            Some(&txn_ext),
+            &mut write_data,
+            &ctx,
+        ));
+        IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC.flush();
+        assert_eq!(counter("not_writable"), before_not_writable + 1);
+
+        // term_mismatch
+        {
+            let mut locks = txn_ext.pessimistic_locks.write();
+            locks.status = LocksStatus::Normal;
+            locks.term = 1;
+            locks.version = 0;
+        }
+        let mut write_data = WriteData::default();
+        let before_term_mismatch = counter("term_mismatch");
+        assert!(!scheduler.try_write_in_memory_pessimistic_locks(
+            Some(&txn_ext),
+            &mut write_data,
+            &ctx,
+        ));
+        IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC.flush();
+        assert_eq!(counter("term_mismatch"), before_term_mismatch + 1);
+
+        // version_mismatch
+        {
+            let mut locks = txn_ext.pessimistic_locks.write();
+            locks.status = LocksStatus::Normal;
+            locks.term = 0;
+            locks.version = 1;
+        }
+        let mut write_data = WriteData::default();
+        let before_version_mismatch = counter("version_mismatch");
+        assert!(!scheduler.try_write_in_memory_pessimistic_locks(
+            Some(&txn_ext),
+            &mut write_data,
+            &ctx,
+        ));
+        IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC.flush();
+        assert_eq!(counter("version_mismatch"), before_version_mismatch + 1);
     }
 }

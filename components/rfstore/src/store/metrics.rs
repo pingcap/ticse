@@ -84,6 +84,13 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "rfstore_in_memory_pessimistic_lock_region_change_total",
+        "Count of in-memory pessimistic lock region-change events by event and type",
+        &["event", "type"]
+    )
+    .unwrap();
+
     pub static ref STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "rfstore_sync_aux_worker_duration_seconds",
         "Bucketed histogram of syncing aux workers",

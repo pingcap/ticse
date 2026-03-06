@@ -216,8 +216,13 @@ make_auto_flush_static_metric! {
     }
 
     pub label_enum InMemoryPessimisticLockingResult {
+        attempt,
         success,
         full,
+        no_txn_ext,
+        not_writable,
+        term_mismatch,
+        version_mismatch,
     }
 
     pub struct CommandScanDetails: LocalIntCounter {

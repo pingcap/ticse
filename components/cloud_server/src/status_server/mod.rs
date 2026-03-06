@@ -4,6 +4,8 @@ mod encryption_meta;
 #[cfg(test)]
 mod encryption_meta_gen_tests;
 mod encryption_meta_sync;
+#[cfg(test)]
+mod in_memory_pessimistic_locks_tests;
 mod metrics;
 mod profile;
 
@@ -70,8 +72,8 @@ use rfstore::{
     store::{
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
-        Callback, CasualMessage, RegionSnapshot, StoreMsg, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM,
-        TERM_KEY,
+        Callback, CasualMessage, InMemoryPessimisticLocksStoreDropResult, RegionSnapshot, StoreMsg,
+        RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -146,6 +148,9 @@ const STATUS_SERVER_TLS_SESSION_ID_CONTEXT: &[u8] = b"tikv-status-server";
 const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Default thread pool size for DFS::s3.
 const DEFAULT_S3_DFS_POOL_SIZE: usize = 2;
+const IN_MEMORY_PESSIMISTIC_LOCKS_REGION_OP_TIMEOUT: Duration = Duration::from_secs(3);
+const IN_MEMORY_PESSIMISTIC_LOCKS_STORE_OP_TIMEOUT: Duration = Duration::from_secs(30);
+const IN_MEMORY_PESSIMISTIC_LOCKS_MAX_ERRORS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -169,6 +174,29 @@ struct SyncRegionByIdRequest {
     pub region_id: u64,
     #[serde(default)]
     pub debug: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InMemoryPessimisticLocksDropRequest {
+    #[serde(default)]
+    pub region_id: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InMemoryPessimisticLocksTarget {
+    Store,
+    Region(u64),
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct InMemoryPessimisticLocksDropResponse {
+    pub scope: &'static str,
+    pub region_id: Option<u64>,
+    pub cleared_regions: usize,
+    pub cleared_locks: usize,
+    pub errors: Vec<String>,
 }
 
 use encryption_meta::{parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode};
@@ -2407,6 +2435,116 @@ impl StatusServer {
         }
     }
 
+    fn parse_in_memory_pessimistic_locks_target_from_drop_request(
+        req: InMemoryPessimisticLocksDropRequest,
+    ) -> InMemoryPessimisticLocksTarget {
+        req.region_id.map_or(
+            InMemoryPessimisticLocksTarget::Store,
+            InMemoryPessimisticLocksTarget::Region,
+        )
+    }
+
+    fn parse_in_memory_pessimistic_locks_drop_request(
+        body: &[u8],
+    ) -> std::result::Result<InMemoryPessimisticLocksDropRequest, String> {
+        if body.is_empty() {
+            return Ok(InMemoryPessimisticLocksDropRequest::default());
+        }
+        serde_json::from_slice::<InMemoryPessimisticLocksDropRequest>(body)
+            .map_err(|err| format!("invalid request body: {}", err))
+    }
+
+    async fn drop_in_memory_pessimistic_locks(
+        req: Request<Body>,
+        ctx: &StatusContext,
+        remote_addr: SocketAddr,
+        caller_cn: Option<String>,
+    ) -> hyper::Result<Response<Body>> {
+        let mut body = Vec::new();
+        req.into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+        let req = match Self::parse_in_memory_pessimistic_locks_drop_request(&body) {
+            Ok(req) => req,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+        let target = Self::parse_in_memory_pessimistic_locks_target_from_drop_request(req);
+
+        let (scope, region_id) = Self::in_memory_pessimistic_locks_scope(target);
+        let mut response = InMemoryPessimisticLocksDropResponse {
+            scope,
+            region_id,
+            cleared_regions: 0,
+            cleared_locks: 0,
+            errors: vec![],
+        };
+
+        let result =
+            match Self::drop_in_memory_pessimistic_locks_via_store(&ctx.router, target).await {
+                Ok(result) => result,
+                Err(err) => return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err)),
+            };
+        response.cleared_regions = result.cleared_regions;
+        response.cleared_locks = result.cleared_locks;
+        for err in result.errors {
+            Self::push_in_memory_pessimistic_locks_error(&mut response.errors, err);
+        }
+
+        info!(
+            "in-memory pessimistic locks dropped";
+            "scope" => response.scope,
+            "region_id" => response.region_id,
+            "cleared_regions" => response.cleared_regions,
+            "cleared_locks" => response.cleared_locks,
+            "errors" => response.errors.len(),
+            "caller_cn" => caller_cn.unwrap_or_default(),
+            "remote_addr" => remote_addr.to_string(),
+        );
+        Ok(make_json_response(StatusCode::OK, &response))
+    }
+
+    async fn drop_in_memory_pessimistic_locks_via_store(
+        router: &RaftRouter,
+        target: InMemoryPessimisticLocksTarget,
+    ) -> std::result::Result<InMemoryPessimisticLocksStoreDropResult, String> {
+        let (region_id, timeout) = match target {
+            InMemoryPessimisticLocksTarget::Store => {
+                (None, IN_MEMORY_PESSIMISTIC_LOCKS_STORE_OP_TIMEOUT)
+            }
+            InMemoryPessimisticLocksTarget::Region(region_id) => {
+                (Some(region_id), IN_MEMORY_PESSIMISTIC_LOCKS_REGION_OP_TIMEOUT)
+            }
+        };
+        let (callback, future) = paired_future_callback();
+        router.send_store_msg(StoreMsg::DropInMemoryPessimisticLocks {
+            region_id,
+            callback,
+        });
+        match tokio::time::timeout(timeout, future).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(e)) => Err(format!("drop request canceled: {}", e)),
+            Err(_) => Err(format!("drop request timed out after {:?}", timeout)),
+        }
+    }
+
+    fn in_memory_pessimistic_locks_scope(
+        target: InMemoryPessimisticLocksTarget,
+    ) -> (&'static str, Option<u64>) {
+        match target {
+            InMemoryPessimisticLocksTarget::Store => ("store", None),
+            InMemoryPessimisticLocksTarget::Region(region_id) => ("region", Some(region_id)),
+        }
+    }
+
+    fn push_in_memory_pessimistic_locks_error(errors: &mut Vec<String>, err: String) {
+        if errors.len() < IN_MEMORY_PESSIMISTIC_LOCKS_MAX_ERRORS {
+            errors.push(err);
+        }
+    }
+
     fn handle_get_metrics(
         req: Request<Body>,
         mgr: &ConfigController,
@@ -2473,11 +2611,13 @@ impl StatusServer {
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let x509 = conn.get_x509();
+            let remote_addr = conn.remote_addr();
             let ctx = ctx.clone();
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
                     let x509 = x509.clone();
+                    let remote_addr = remote_addr;
                     let ctx = ctx.clone();
                     tikv_util::init_task_local(async move {
                         let path = req.uri().path().to_owned();
@@ -2502,10 +2642,23 @@ impl StatusServer {
                                 | (&Method::GET, "/debug/pprof/profile")
                         );
 
-                        if should_check_cert && !check_cert(ctx.security_config.clone(), x509) {
+                        if should_check_cert && !check_cert(ctx.security_config.clone(), x509.clone())
+                        {
                             return Ok(make_response(
                                 StatusCode::FORBIDDEN,
                                 "certificate role error",
+                            ));
+                        }
+                        if matches!(
+                            (method.as_str(), path.as_str()),
+                            ("POST", "/debug/in_memory_pessimistic_locks/drop")
+                        ) && !check_in_memory_pessimistic_lock_debug_access(
+                            ctx.security_config.clone(),
+                            remote_addr,
+                        ) {
+                            return Ok(make_response(
+                                StatusCode::FORBIDDEN,
+                                "this endpoint requires cert_allowed_cn or loopback access",
                             ));
                         }
 
@@ -2553,6 +2706,16 @@ impl StatusServer {
                             }
                             (Method::GET, "/debug/pprof/profile") => {
                                 Self::dump_cpu_prof_to_resp(req).await
+                            }
+                            (Method::POST, "/debug/in_memory_pessimistic_locks/drop") => {
+                                let caller_cn = cert_common_name(x509.as_ref());
+                                Self::drop_in_memory_pessimistic_locks(
+                                    req,
+                                    &ctx,
+                                    remote_addr,
+                                    caller_cn,
+                                )
+                                .await
                             }
                             (Method::GET, "/debug/fail_point") => {
                                 info!("debug fail point API start");
@@ -2724,17 +2887,26 @@ struct StatusContext {
 // To unify TLS/Plain connection usage in start_serve function
 trait ServerConnection {
     fn get_x509(&self) -> Option<X509>;
+    fn remote_addr(&self) -> SocketAddr;
 }
 
 impl ServerConnection for SslStream<AddrStream> {
     fn get_x509(&self) -> Option<X509> {
         self.ssl().peer_certificate()
     }
+
+    fn remote_addr(&self) -> SocketAddr {
+        self.get_ref().remote_addr()
+    }
 }
 
 impl ServerConnection for AddrStream {
     fn get_x509(&self) -> Option<X509> {
         None
+    }
+
+    fn remote_addr(&self) -> SocketAddr {
+        self.remote_addr()
     }
 }
 
@@ -2763,6 +2935,27 @@ fn check_cert(security_config: Arc<SecurityConfig>, cert: Option<X509>) -> bool 
     } else {
         true
     }
+}
+
+fn check_in_memory_pessimistic_lock_debug_access(
+    security_config: Arc<SecurityConfig>,
+    remote_addr: SocketAddr,
+) -> bool {
+    if security_config.cert_allowed_cn.is_empty() {
+        remote_addr.ip().is_loopback()
+    } else {
+        true
+    }
+}
+
+fn cert_common_name(cert: Option<&X509>) -> Option<String> {
+    cert.and_then(|x509| {
+        x509.subject_name()
+            .entries_by_nid(openssl::nid::Nid::COMMONNAME)
+            .next()
+            .and_then(|name| str::from_utf8(name.data().as_slice()).ok())
+            .map(str::to_owned)
+    })
 }
 
 fn tls_incoming(
@@ -2956,6 +3149,23 @@ where
         .status(status_code)
         .body(message.into())
         .unwrap()
+}
+
+fn make_json_response<T>(status_code: StatusCode, payload: &T) -> Response<Body>
+where
+    T: serde::Serialize,
+{
+    match serde_json::to_vec(payload) {
+        Ok(body) => Response::builder()
+            .status(status_code)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+        Err(err) => make_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to encode json response: {}", err),
+        ),
+    }
 }
 
 /// Create a meta response with file metadata in JSON format.

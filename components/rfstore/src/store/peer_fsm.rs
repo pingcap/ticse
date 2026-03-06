@@ -62,9 +62,10 @@ use crate::{
         load_last_peer_state,
         metrics::{
             INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
-            INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
+            INGEST_WAIT_COMPACTION_COUNTER, IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC,
+            STORE_INGEST_CONVERT_TASK_STATUS,
         },
-        msg::Callback,
+        msg::{Callback, InMemoryPessimisticLocksDropResult},
         notify_req_region_removed,
         peer::{Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
@@ -331,6 +332,9 @@ impl<'a> PeerMsgHandler<'a> {
                 shard_ver,
                 callback,
             } => self.on_check_leader(shard_ver, callback),
+            CasualMessage::DropInMemoryPessimisticLocks { callback } => {
+                self.on_drop_in_memory_pessimistic_locks(callback)
+            }
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
         }
@@ -510,6 +514,7 @@ impl<'a> PeerMsgHandler<'a> {
                 .router
                 .send_store(StoreMsg::CheckMerge(peer.region_id));
         }
+
         let snapshot_not_ready_peers = &peer.get_store().snapshot_not_ready_peers;
         if !snapshot_not_ready_peers.borrow().is_empty() {
             let peers = snapshot_not_ready_peers.take();
@@ -714,11 +719,13 @@ impl<'a> PeerMsgHandler<'a> {
         let mut builder = CustomBuilder::new();
         builder.set_type(CustomRaftLogType::PessimisticLock);
         let mut lock_count = 0;
+        let mut skipped_deleted_count = 0;
         {
             let pessimistic_locks = RwLockWriteGuard::downgrade(pessimistic_locks);
             fail_point!("invalidate_locks_before_transfer_leader");
             for (key, (lock, deleted)) in &*pessimistic_locks {
                 if *deleted {
+                    skipped_deleted_count += 1;
                     // Skip locks marked as deleted. The corresponding writes are already
                     // in the raft pipeline and will be proposed. See PeerPessimisticLocks
                     // comments for the safety argument.
@@ -731,12 +738,21 @@ impl<'a> PeerMsgHandler<'a> {
                 lock_count += 1;
             }
         }
+        if skipped_deleted_count > 0 {
+            IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC
+                .with_label_values(&["transfer_leader", "skipped_deleted"])
+                .inc_by(skipped_deleted_count as u64);
+        }
 
         if lock_count == 0 {
             // All locks were marked as deleted. Propose a TransferLeader command to
             // ensure ordering with writes that removed them.
             return true;
         }
+
+        IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC
+            .with_label_values(&["transfer_leader", "proposed_locks"])
+            .inc_by(lock_count as u64);
 
         let mut cmd = RaftCmdRequest::default();
         cmd.set_custom_request(builder.build());
@@ -790,6 +806,9 @@ impl<'a> PeerMsgHandler<'a> {
                 "ticks" => self.fsm.reactivate_memory_lock_ticks,
             );
             pessimistic_locks.status = LocksStatus::Normal;
+            IN_MEMORY_PESSIMISTIC_LOCK_REGION_CHANGE_COUNTER_VEC
+                .with_label_values(&["transfer_leader", "reactivation"])
+                .inc();
             self.fsm.reactivate_memory_lock_ticks = 0;
         } else {
             // Continue checking.
@@ -2002,6 +2021,21 @@ impl<'a> PeerMsgHandler<'a> {
                 .push(self.region().clone());
         }
         callback.invoke_with_response(resp);
+    }
+
+    fn on_drop_in_memory_pessimistic_locks(
+        &mut self,
+        callback: Box<dyn FnOnce(InMemoryPessimisticLocksDropResult) + Send>,
+    ) {
+        let mut pessimistic_locks = self.fsm.peer.txn_ext.pessimistic_locks.write();
+        let result = InMemoryPessimisticLocksDropResult {
+            region_id: self.region_id(),
+            peer_id: self.fsm.peer_id(),
+            cleared_locks: pessimistic_locks.len(),
+        };
+        // Keep API orthogonal: only clear the map, do not change status/term/version.
+        pessimistic_locks.clear();
+        callback(result);
     }
 
     fn on_clear_columnar(&mut self) {

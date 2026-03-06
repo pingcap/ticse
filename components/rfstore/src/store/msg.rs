@@ -217,6 +217,11 @@ pub enum StoreMsg {
         region_id: u64,
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
+    DropInMemoryPessimisticLocks {
+        /// `None` means drop for all regions in this store.
+        region_id: Option<u64>,
+        callback: Box<dyn FnOnce(InMemoryPessimisticLocksStoreDropResult) + Send>,
+    },
     ApplyResult {
         region_id: u64,
         peer_id: u64,
@@ -285,6 +290,11 @@ impl StoreMsg {
             StoreMsg::SyncRegionById { region_id, .. } => StoreMsgDebug::SyncRegionById {
                 region_id: *region_id,
             },
+            StoreMsg::DropInMemoryPessimisticLocks { region_id, .. } => {
+                StoreMsgDebug::DropInMemoryPessimisticLocks {
+                    region_id: *region_id,
+                }
+            }
             StoreMsg::ApplyResult { region_id, peer_id } => StoreMsgDebug::ApplyResult {
                 region_id: *region_id,
                 peer_id: *peer_id,
@@ -348,6 +358,9 @@ pub(crate) enum StoreMsgDebug {
     },
     SyncRegionById {
         region_id: u64,
+    },
+    DropInMemoryPessimisticLocks {
+        region_id: Option<u64>,
     },
     ApplyResult {
         region_id: u64,
@@ -699,6 +712,20 @@ pub enum SignificantMsg {
     LeaderCallback(Callback),
 }
 
+#[derive(Debug, Clone)]
+pub struct InMemoryPessimisticLocksDropResult {
+    pub region_id: u64,
+    pub peer_id: u64,
+    pub cleared_locks: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryPessimisticLocksStoreDropResult {
+    pub cleared_regions: usize,
+    pub cleared_locks: usize,
+    pub errors: Vec<String>,
+}
+
 /// Message that will be sent to a peer.
 ///
 /// These messages are not significant and can be dropped occasionally.
@@ -743,6 +770,9 @@ pub enum CasualMessage {
     CheckLeader {
         shard_ver: u64,
         callback: Callback,
+    },
+    DropInMemoryPessimisticLocks {
+        callback: Box<dyn FnOnce(InMemoryPessimisticLocksDropResult) + Send>,
     },
     ClearColumnar,
     TriggerRefreshShardStates,
@@ -789,6 +819,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::CheckLeader { shard_ver, .. } => {
                 write!(fmt, "check leader with version {}", shard_ver)
+            }
+            CasualMessage::DropInMemoryPessimisticLocks { .. } => {
+                write!(fmt, "drop in-memory pessimistic locks")
             }
             CasualMessage::ClearColumnar => {
                 write!(fmt, "clear columnar",)

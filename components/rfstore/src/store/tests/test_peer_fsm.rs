@@ -1,6 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{mpsc::channel, Arc, Mutex},
+    time::Duration,
+};
 
 use kvengine::table::{
     columnar::{Schema, SchemaBuf, SchemaFile},
@@ -18,7 +22,9 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
+use raftstore::store::LocksStatus;
 use tikv_util::worker::Worker;
+use txn_types::{Key, PessimisticLock};
 
 use super::*;
 use crate::{
@@ -1285,6 +1291,119 @@ fn test_prepare_merge_fence_allows_engine_meta_initial_flush() {
         before + 1,
         "EngineMeta(initial_flush) should be allowed under fence"
     );
+}
+
+#[test]
+fn test_drop_in_memory_pessimistic_locks_clears_map_only() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    let lock = PessimisticLock {
+        primary: b"p".to_vec().into_boxed_slice(),
+        start_ts: 10.into(),
+        ttl: 3000,
+        for_update_ts: 20.into(),
+        min_commit_ts: 30.into(),
+        last_change_ts: 0.into(),
+        versions_to_last_change: 0,
+    };
+    {
+        let mut pessimistic_locks = fsm.peer.txn_ext.pessimistic_locks.write();
+        pessimistic_locks.status = LocksStatus::MergingRegion;
+        pessimistic_locks.term = 11;
+        pessimistic_locks.version = 12;
+        pessimistic_locks
+            .insert(vec![
+                (Key::from_raw(b"k1"), lock.clone()),
+                (Key::from_raw(b"k2"), lock),
+            ])
+            .unwrap();
+    }
+
+    let (tx, rx) = channel();
+    let mut msgs = vec![Box::new(PeerMsg::CasualMessage(
+        CasualMessage::DropInMemoryPessimisticLocks {
+            callback: Box::new(move |result| tx.send(result).unwrap()),
+        },
+    ))];
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.handle_msgs(&mut msgs);
+
+    let result = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("expected drop callback");
+    assert_eq!(result.region_id, fsm.peer.region_id);
+    assert_eq!(result.peer_id, fsm.peer.peer_id());
+    assert_eq!(result.cleared_locks, 2);
+
+    let pessimistic_locks = fsm.peer.txn_ext.pessimistic_locks.read();
+    assert!(pessimistic_locks.is_empty());
+    assert_eq!(pessimistic_locks.status, LocksStatus::MergingRegion);
+    assert_eq!(pessimistic_locks.term, 11);
+    assert_eq!(pessimistic_locks.version, 12);
+}
+
+#[test]
+fn test_store_msg_drop_in_memory_pessimistic_locks() {
+    test_util::init_log_for_test();
+    let (fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    let lock = PessimisticLock {
+        primary: b"p".to_vec().into_boxed_slice(),
+        start_ts: 10.into(),
+        ttl: 3000,
+        for_update_ts: 20.into(),
+        min_commit_ts: 30.into(),
+        last_change_ts: 0.into(),
+        versions_to_last_change: 0,
+    };
+    {
+        let mut pessimistic_locks = fsm.peer.txn_ext.pessimistic_locks.write();
+        pessimistic_locks.status = LocksStatus::MergingRegion;
+        pessimistic_locks.term = 11;
+        pessimistic_locks.version = 12;
+        pessimistic_locks
+            .insert(vec![
+                (Key::from_raw(b"k1"), lock.clone()),
+                (Key::from_raw(b"k2"), lock),
+            ])
+            .unwrap();
+    }
+
+    let region = fsm.peer.region().clone();
+    let region_id = region.id;
+
+    let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
+    store_meta.lock().unwrap().region_map.put(region);
+
+    let mut store_ctx = StoreContext::new(raft_ctx, store_meta);
+    let applier = Applier::new_from_peer(&fsm);
+    store_ctx.insert_peer(region_id, PeerStates::new(applier, fsm));
+
+    let (_store_tx, store_rx) = tikv_util::mpsc::unbounded();
+    let mut store_fsm = StoreFsm::new(store_rx, &Config::default());
+
+    let (tx, rx) = channel();
+    let mut handler = StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
+    handler.handle_msg(StoreMsg::DropInMemoryPessimisticLocks {
+        region_id: Some(region_id),
+        callback: Box::new(move |result| tx.send(result).unwrap()),
+    });
+
+    let result = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("expected store drop callback");
+    assert_eq!(result.cleared_regions, 1);
+    assert_eq!(result.cleared_locks, 2);
+    assert!(result.errors.is_empty());
+
+    let peer = store_ctx.get_peer(region_id);
+    let peer_fsm = peer.peer_fsm.lock().unwrap();
+    let pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.read();
+    assert!(pessimistic_locks.is_empty());
+    assert_eq!(pessimistic_locks.status, LocksStatus::MergingRegion);
+    assert_eq!(pessimistic_locks.term, 11);
+    assert_eq!(pessimistic_locks.version, 12);
 }
 
 #[test]
