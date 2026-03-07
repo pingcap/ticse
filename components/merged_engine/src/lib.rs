@@ -468,7 +468,7 @@ impl MergedEngine {
         raft.set_engine_id(merged_store_id);
         let manifest_dir = ctx.local_dir.join("manifest");
         let mut manifest = box_try!(Manifest::open(&manifest_dir));
-        let (region_progresses, tombstone_regions) = if manifest.store_progresses.is_empty() {
+        let (mut region_progresses, tombstone_regions) = if manifest.store_progresses.is_empty() {
             let (region_progresses, store_progresses, backup_meta) =
                 box_try!(Self::recover_from_backup(&ctx, backup_meta, &raft));
             manifest.store_progresses = store_progresses;
@@ -573,7 +573,12 @@ impl MergedEngine {
         kv.set_loaded();
 
         if ctx.config.cleanup_uncommitted_entries {
-            box_try!(Self::cleanup_uncommitted_entries(&ctx, &mut manifest, &kv));
+            box_try!(Self::cleanup_uncommitted_entries(
+                &ctx,
+                &mut manifest,
+                &kv,
+                &mut region_progresses
+            ));
         }
 
         if let Some(meta_pack) = meta_packer.as_mut() {
@@ -621,12 +626,19 @@ impl MergedEngine {
         ctx: &MergedEngineContext,
         manifest: &mut Manifest,
         kv: &kvengine::Engine,
+        region_progresses: &mut HashMap<u64 /* region_id */, RegionProgress>,
     ) -> Result<()> {
         let removed_entries = manifest
             .uncommitted_entries
             .split_by_region(|region_id| kv.get_shard(region_id).is_some());
         if removed_entries.is_empty() {
             return Ok(());
+        }
+
+        for region_id in removed_entries.get_regions_id() {
+            if let Some(progress) = region_progresses.get_mut(region_id) {
+                progress.entries.clear();
+            }
         }
 
         let ts = SystemTime::now()

@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::hash_map::Keys,
     fmt,
     fs::{self, File, create_dir_all},
     os::unix::fs::FileExt,
@@ -276,6 +277,12 @@ impl UncommittedEntries {
 
     pub(crate) fn len(&self) -> usize {
         self.regions.len()
+    }
+
+    pub(crate) fn get_regions_id(
+        &self,
+    ) -> Keys<u64, HashMap<u64 /* log_index */, RaftLogOpWithCounter>> {
+        self.regions.keys()
     }
 }
 
