@@ -530,13 +530,6 @@ fn build_json_output(
     output
 }
 
-fn sync_meta_hint(keyspace_id: u32) -> String {
-    format!(
-        "cse-ctl encryption sync-meta --keyspace-id {} [--mode local|remote] [--config ...] [--pd ...]",
-        keyspace_id
-    )
-}
-
 fn option_non_empty(name: &str, v: &Option<String>) -> Result<Option<String>, String> {
     match v {
         Some(s) => {
@@ -747,10 +740,6 @@ fn execute_gen_meta(args: GenMetaArgs) {
             cmek_id
         );
     }
-
-    if result.pd_updated {
-        println!("Please run: {}", sync_meta_hint(keyspace_id));
-    }
 }
 
 fn execute_sync_meta(args: SyncMetaArgs) {
@@ -781,7 +770,7 @@ fn execute_sync_meta(args: SyncMetaArgs) {
             }
 
             let start_result = match runtime.block_on(async {
-                mgr.run_rollout_job(StartRolloutJobRequest { keyspace_id })
+                mgr.handle_start_rollout_job(StartRolloutJobRequest { keyspace_id })
                     .await
             }) {
                 Ok(result) => result,
@@ -836,7 +825,7 @@ fn execute_sync_meta(args: SyncMetaArgs) {
         }
         SyncMetaMode::Remote => {
             let resp = match runtime
-                .block_on(async { mgr.start_rollout_job_on_owner(keyspace_id).await })
+                .block_on(async { mgr.request_start_rollout_job_on_owner(keyspace_id).await })
             {
                 Ok(resp) => resp,
                 Err(e) => {

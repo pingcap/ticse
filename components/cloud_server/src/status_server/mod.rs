@@ -3040,7 +3040,7 @@ async fn handle_encryption_start_rollout_job(
         }
     };
 
-    match mgr.run_rollout_job(start_req).await {
+    match mgr.handle_start_rollout_job(start_req).await {
         Ok(result) => Ok(json_response(StatusCode::OK, &result.response)),
         Err(e) => Ok(conf_change_error_to_response(e)),
     }
@@ -3071,22 +3071,17 @@ async fn handle_encryption_cancel_rollout_job(
 }
 
 fn conf_change_error_to_response(e: EncryptionConfChangeError) -> Response<Body> {
-    match e {
-        EncryptionConfChangeError::WrongOwner { .. } => json_response(
-            StatusCode::CONFLICT,
-            &EncryptionConfChangeErrorResponse {
-                error: "wrong_owner".to_owned(),
-                message: e.to_string(),
-            },
-        ),
-        _ => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &EncryptionConfChangeErrorResponse {
-                error: "internal_error".to_owned(),
-                message: e.to_string(),
-            },
-        ),
-    }
+    let (status_code, error) = match &e {
+        EncryptionConfChangeError::WrongOwner { .. } => (StatusCode::CONFLICT, "wrong_owner"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    json_response(
+        status_code,
+        &EncryptionConfChangeErrorResponse {
+            error: error.to_owned(),
+            message: e.to_string(),
+        },
+    )
 }
 
 /// Create a meta response with file metadata in JSON format.
