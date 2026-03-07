@@ -1398,11 +1398,15 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     handler.collect_scan_statistics(&mut storage_stats);
 
     let mut detail_v2 = ScanDetailV2::default();
+    // To be compatible with TiDB, we need to discount both processed_size and
+    // total_size.
+    // See https://github.com/tidbcloud/client-go-cse/blob/a6c924350/internal/resourcecontrol/resource_control.go#L154
+    let discounted_processed_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
+    let discounted_total_size = storage_stats.total_size * SIZE_DISCOUNT_PERCENT / 100;
     detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
-    detail_v2.set_processed_versions_size(storage_stats.processed_size as u64);
+    detail_v2.set_processed_versions_size(discounted_processed_size as u64);
     detail_v2.set_total_versions(storage_stats.write.total_op_count() as u64);
-    let discounted_size = storage_stats.total_size * SIZE_DISCOUNT_PERCENT / 100;
-    detail_v2.set_total_versions_size(discounted_size as u64);
+    detail_v2.set_total_versions_size(discounted_total_size as u64);
 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);

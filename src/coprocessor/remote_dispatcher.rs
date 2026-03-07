@@ -27,8 +27,7 @@ use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result,
-        metrics::{COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_PROCESSED_SIZE},
+        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result, metrics::*,
     },
     storage::txn::check_locks,
 };
@@ -459,11 +458,9 @@ impl RequestHandler for RemoteDagDispatcher {
                 let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
-                let processed_size = resp
-                    .get_exec_details_v2()
-                    .get_scan_detail_v2()
-                    .get_processed_versions_size();
-                COPR_REMOTE_PROCESSED_SIZE.inc_by(processed_size);
+                let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
+                COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
+                COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }

@@ -1441,7 +1441,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             limit,
                         )
                         .map_err(txn::Error::from);
-                    statistics.add(&reader.statistics);
+                    statistics.add(&reader.take_statistics());
                     let (kv_pairs, _) = result?;
                     let mut locks = Vec::with_capacity(kv_pairs.len());
                     for (key, lock) in kv_pairs {

@@ -295,34 +295,70 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
     client.split_keyspace(keyspace_id);
     cluster.wait_pd_region_count(3);
 
-    client.put_kv(1..4, i_to_key, i_to_val);
-    client.del_kv(2..3, i_to_key);
+    client.put_kv(1..50, i_to_key, i_to_val);
+    client.del_kv(2..49, i_to_key);
 
     let region_id = client.get_region_id("x123".as_bytes());
     let engine = cluster.get_kvengine(node_id);
-    let snapshot = engine.get_snap_access(region_id).unwrap();
-    let mut scanner = CloudStoreScanner::new(
-        snapshot,
-        false,
-        true,
-        TsSet::Empty,
-        u64::MAX,
-        None,
-        None,
-        false,
-    )
-    .unwrap();
 
-    let mut keys = Vec::new();
-    while let Some((key, _)) = scanner.next().unwrap() {
-        keys.push(key.into_raw().unwrap());
+    // No mvcc versions, should return key1 only, processed_keys should be 1.
+    // total_size should be approximate to processed_size.
+    {
+        let snapshot = engine.get_snap_access(region_id).unwrap();
+        let mut scanner = CloudStoreScanner::new(
+            snapshot,
+            false,
+            true,
+            TsSet::Empty,
+            u64::MAX,
+            None,
+            Some(Key::from_raw(&i_to_key(2))),
+            false,
+        )
+        .unwrap();
+        let mut keys = Vec::new();
+        while let Some((key, _)) = scanner.next().unwrap() {
+            keys.push(key.into_raw().unwrap());
+        }
+
+        assert_eq!(keys, vec![i_to_key(1)]);
+        let stats = scanner.take_statistics();
+        assert_eq!(stats.write.next, 2);
+        assert_eq!(stats.write.processed_keys, 1);
+        assert_eq!(stats.write.next_tombstone, 0);
+        assert_eq!(stats.processed_size, 913);
+        assert_eq!(stats.total_size, 936);
     }
 
-    assert_eq!(keys, vec![i_to_key(1), i_to_key(3)]);
-    let stats = scanner.take_statistics();
-    assert_eq!(stats.write.next, 3);
-    assert_eq!(stats.write.processed_keys, 2);
-    assert_eq!(stats.write.next_tombstone, 1);
+    // Lots of MVCC versions, should return key1 and key49, processed_keys should be
+    // 2. total_size should be large than processed_size.
+    {
+        let snapshot = engine.get_snap_access(region_id).unwrap();
+        let mut scanner = CloudStoreScanner::new(
+            snapshot,
+            false,
+            true,
+            TsSet::Empty,
+            u64::MAX,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let mut keys = Vec::new();
+        while let Some((key, _)) = scanner.next().unwrap() {
+            keys.push(key.into_raw().unwrap());
+        }
+
+        assert_eq!(keys, vec![i_to_key(1), i_to_key(49)]);
+        let stats = scanner.take_statistics();
+        assert_eq!(stats.write.next, 49);
+        assert_eq!(stats.write.processed_keys, 2);
+        assert_eq!(stats.write.next_tombstone, 47);
+        assert_eq!(stats.processed_size, 1826);
+        assert_eq!(stats.total_size, 2682);
+    }
 
     cluster.stop();
 }

@@ -213,7 +213,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     #[inline(always)]
     pub fn take_statistics(&mut self) -> Statistics {
         if self.cloud_reader.is_some() {
-            return std::mem::take(&mut self.cloud_reader.as_mut().unwrap().statistics);
+            return self.cloud_reader.as_mut().unwrap().take_statistics();
         }
         std::mem::take(&mut self.reader.statistics)
     }
