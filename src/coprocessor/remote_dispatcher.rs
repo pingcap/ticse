@@ -833,6 +833,28 @@ mod tests {
     }
 
     #[test]
+    fn test_try_remote_dag_handler_allows_table_scan_small_paging() {
+        let (engine, _applier_tx) = new_test_engine();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let (_runtime, remote_ctx) = new_remote_ctx(0, 1, Duration::from_millis(10));
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1]));
+        let req_ctx = build_req_ctx(vec![make_range(0, 1)], None, TimeStamp::max());
+
+        // Table scan with small paging should NOT be blocked by the index paging gate.
+        let handler = try_remote_dag_handler(
+            Some(&snap),
+            &dag,
+            &req_ctx,
+            Some(remote_ctx),
+            Some(REMOTE_MIN_PAGING_SIZE),
+        );
+        assert!(handler.is_some());
+    }
+
+    #[test]
     fn test_try_remote_dag_handler_rejects_small_index_paging() {
         let (engine, _applier_tx) = new_test_engine();
         let snap = engine.get_shard(1).unwrap().new_snap_access();
