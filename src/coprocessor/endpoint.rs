@@ -122,6 +122,21 @@ fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
     }
 }
 
+#[cfg(feature = "failpoints")]
+fn apply_lazy_remote_failpoints(processed_size: &mut usize, processed_time: &mut Duration) {
+    fail_point!("lazy_remote_report_size", |arg| {
+        if let Some(size) = arg {
+            *processed_size = size.parse().unwrap();
+        }
+    });
+    fail_point!("lazy_remote_report_time_ms", |arg| {
+        if let Some(ms) = arg {
+            *processed_time = Duration::from_millis(ms.parse().unwrap());
+        }
+    });
+    fail_point!("lazy_remote_report_sleep");
+}
+
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -1006,6 +1021,19 @@ impl<E: Engine> Endpoint<E> {
         handler.collect_scan_statistics(&mut storage_stats);
         let processed_size = storage_stats.processed_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
+        let (processed_size, processed_time) = {
+            #[cfg(feature = "failpoints")]
+            {
+                let mut processed_size = processed_size;
+                let mut processed_time = processed_time;
+                apply_lazy_remote_failpoints(&mut processed_size, &mut processed_time);
+                (processed_size, processed_time)
+            }
+            #[cfg(not(feature = "failpoints"))]
+            {
+                (processed_size, processed_time)
+            }
+        };
         tracker.collect_storage_statistics(storage_stats);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
@@ -1509,6 +1537,11 @@ impl<E: Engine> Endpoint<E> {
                 Err(e) => make_error_delegate_response(e),
             }
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    pub fn remote_ctx_for_test(&self) -> Option<RemoteContext> {
+        self.remote_ctx.clone()
     }
 }
 
@@ -2336,6 +2369,165 @@ mod tests {
             self.nth += 1;
             result
         }
+    }
+
+    #[cfg(feature = "failpoints")]
+    struct LazyRemoteStatsFixture {
+        processed_size: usize,
+        processed_time: Duration,
+    }
+
+    #[cfg(feature = "failpoints")]
+    impl LazyRemoteStatsFixture {
+        fn new(processed_size: usize, processed_time: Duration) -> Self {
+            Self {
+                processed_size,
+                processed_time,
+            }
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[async_trait]
+    impl RequestHandler for LazyRemoteStatsFixture {
+        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+            Ok(coppb::Response::default().into())
+        }
+
+        fn collect_scan_statistics(&mut self, dest: &mut storage::Statistics) {
+            dest.processed_size = self.processed_size;
+        }
+
+        fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
+            dest.time_processed_ns = self.processed_time.as_nanos() as usize;
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    struct FailpointGuard(&'static str);
+
+    #[cfg(feature = "failpoints")]
+    static FAILPOINT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "failpoints")]
+    impl FailpointGuard {
+        fn new(name: &'static str, action: &str) -> Self {
+            fail::cfg(name, action).unwrap();
+            FailpointGuard(name)
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    impl Drop for FailpointGuard {
+        fn drop(&mut self) {
+            let _ = fail::remove(self.0);
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn new_test_endpoint_with_remote(
+        min_blocks_size: usize,
+        min_process_duration: Duration,
+    ) -> Endpoint<RocksEngine> {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let mut copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+        copr.set_remote_url(
+            "http://127.0.0.1".to_string(),
+            "http://127.0.0.1".to_string(),
+            min_blocks_size,
+            1,
+            min_process_duration,
+        );
+        copr
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn lazy_remote_req_ctx(pattern: &str) -> ReqContext {
+        let mut inner = ReqContextInner::default_for_test();
+        inner.lazy_remote_pattern = Some(pattern.to_string());
+        inner.into()
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn run_lazy_remote_request(
+        copr: &Endpoint<RocksEngine>,
+        req_ctx: ReqContext,
+        processed_size: usize,
+        processed_time: Duration,
+    ) {
+        let handler_builder = Box::new(move |_, _: &_| {
+            Ok(LazyRemoteStatsFixture::new(processed_size, processed_time).into_boxed())
+        });
+        block_on(copr.handle_unary_request(req_ctx, handler_builder)).unwrap();
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_lazy_remote_report_size_failpoint_triggers_offload() {
+        let _lock = FAILPOINT_TEST_LOCK.lock().unwrap();
+        let copr = new_test_endpoint_with_remote(100, Duration::from_secs(10));
+        let remote_ctx = copr.remote_ctx_for_test().unwrap();
+        let pattern = "lazy_remote_size".to_string();
+        let req_ctx = lazy_remote_req_ctx(&pattern);
+        let _guard = FailpointGuard::new("lazy_remote_report_size", "return(200)");
+
+        run_lazy_remote_request(&copr, req_ctx.clone(), 1, Duration::from_millis(1));
+        assert!(!remote_ctx.should_offload(&pattern));
+
+        run_lazy_remote_request(&copr, req_ctx, 1, Duration::from_millis(1));
+        assert!(remote_ctx.should_offload(&pattern));
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_lazy_remote_report_time_failpoint_triggers_offload() {
+        let _lock = FAILPOINT_TEST_LOCK.lock().unwrap();
+        let copr = new_test_endpoint_with_remote(10_000, Duration::from_millis(300));
+        let remote_ctx = copr.remote_ctx_for_test().unwrap();
+        let pattern = "lazy_remote_time".to_string();
+        let req_ctx = lazy_remote_req_ctx(&pattern);
+        let _guard = FailpointGuard::new("lazy_remote_report_time_ms", "return(600)");
+
+        run_lazy_remote_request(&copr, req_ctx.clone(), 1, Duration::from_millis(1));
+        assert!(!remote_ctx.should_offload(&pattern));
+
+        run_lazy_remote_request(&copr, req_ctx, 1, Duration::from_millis(1));
+        assert!(remote_ctx.should_offload(&pattern));
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_lazy_remote_report_sleep_failpoint_does_not_skip_report() {
+        let _lock = FAILPOINT_TEST_LOCK.lock().unwrap();
+        let copr = new_test_endpoint_with_remote(100, Duration::from_secs(10));
+        let remote_ctx = copr.remote_ctx_for_test().unwrap();
+        let pattern = "lazy_remote_sleep".to_string();
+        let req_ctx = lazy_remote_req_ctx(&pattern);
+        let _guard = FailpointGuard::new("lazy_remote_report_sleep", "1*sleep(500)");
+
+        let start = Instant::now();
+        run_lazy_remote_request(&copr, req_ctx.clone(), 200, Duration::from_millis(1));
+        assert!(
+            start.saturating_elapsed() >= Duration::from_millis(450),
+            "lazy remote sleep failpoint should delay the request"
+        );
+        assert!(!remote_ctx.should_offload(&pattern));
+
+        run_lazy_remote_request(&copr, req_ctx, 200, Duration::from_millis(1));
+        assert!(remote_ctx.should_offload(&pattern));
     }
 
     #[test]
