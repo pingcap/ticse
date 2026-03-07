@@ -256,6 +256,27 @@ impl UncommittedEntries {
     ) -> Option<&HashMap<u64, RaftLogOpWithCounter>> {
         self.regions.get(&region_id)
     }
+
+    pub(crate) fn split_by_region<F>(&mut self, mut keep: F) -> Self
+    where
+        F: FnMut(u64 /* region_id */) -> bool,
+    {
+        let removed_regions = self
+            .regions
+            .extract_if(|region_id, _| !keep(*region_id))
+            .collect();
+        Self {
+            regions: removed_regions,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.regions.len()
+    }
 }
 
 #[cfg(test)]
@@ -264,7 +285,10 @@ mod tests {
     use collections::HashMap;
     use rfengine::RaftLogOp;
 
-    use crate::{RaftLogOpWithCounter, RegionProgress, Result, StoreProgress, manifest::Manifest};
+    use crate::{
+        RaftLogOpWithCounter, RegionProgress, Result, StoreProgress,
+        manifest::{Manifest, UncommittedEntries},
+    };
 
     #[test]
     fn test_manifest() -> Result<()> {
@@ -377,5 +401,26 @@ mod tests {
             })
             .collect();
         (region_entries, region_progresses)
+    }
+
+    #[test]
+    fn test_uncommitted_entries_split_by_region() {
+        let region_entry_indexes = vec![(1, vec![10, 11]), (2, vec![20]), (3, vec![30, 31])];
+        let (region_entries, _) = make_region_entries_and_progresses(region_entry_indexes);
+        let mut uncommitted = UncommittedEntries {
+            regions: region_entries,
+        };
+
+        let removed = uncommitted.split_by_region(|region_id| region_id != 2);
+
+        assert_eq!(uncommitted.len(), 2);
+        assert!(uncommitted.get_region_entries(1).is_some());
+        assert!(uncommitted.get_region_entries(3).is_some());
+        assert!(uncommitted.get_region_entries(2).is_none());
+
+        assert_eq!(removed.len(), 1);
+        assert!(removed.get_region_entries(2).is_some());
+        assert!(removed.get_region_entries(1).is_none());
+        assert!(removed.get_region_entries(3).is_none());
     }
 }

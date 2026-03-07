@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use api_version::ApiV2;
@@ -138,6 +138,7 @@ pub struct MergedEngineConfig {
     pub raft_write_batch_size: ReadableSize,
     pub force_ia: bool,
     pub get_latest_backup_timeout: ReadableDuration,
+    pub cleanup_uncommitted_entries: bool,
     pub meta_pack: MetaPackConfig,
 }
 
@@ -151,6 +152,7 @@ impl Default for MergedEngineConfig {
             raft_write_batch_size: ReadableSize::mb(4),
             force_ia: true,
             get_latest_backup_timeout: ReadableDuration::minutes(30),
+            cleanup_uncommitted_entries: false,
             meta_pack: MetaPackConfig::default(),
         }
     }
@@ -570,6 +572,10 @@ impl MergedEngine {
         }));
         kv.set_loaded();
 
+        if ctx.config.cleanup_uncommitted_entries {
+            box_try!(Self::cleanup_uncommitted_entries(&ctx, &mut manifest, &kv));
+        }
+
         if let Some(meta_pack) = meta_packer.as_mut() {
             box_try!(meta_pack.start_worker(kv.clone()));
         }
@@ -609,6 +615,45 @@ impl MergedEngine {
 
     fn get_region_tag(&self, region_id: u64, region_ver: u64) -> ShardTag {
         ShardTag::new(self.merged_store_id(), IdVer::new(region_id, region_ver))
+    }
+
+    fn cleanup_uncommitted_entries(
+        ctx: &MergedEngineContext,
+        manifest: &mut Manifest,
+        kv: &kvengine::Engine,
+    ) -> Result<()> {
+        let removed_entries = manifest
+            .uncommitted_entries
+            .split_by_region(|region_id| kv.get_shard(region_id).is_some());
+        if removed_entries.is_empty() {
+            return Ok(());
+        }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut backup_manifest_dir = ctx.local_dir.join(format!("manifest-{}", ts));
+        let mut suffix = 0;
+        while backup_manifest_dir.exists() {
+            suffix += 1;
+            backup_manifest_dir = ctx.local_dir.join(format!("manifest-{}-{}", ts, suffix));
+        }
+
+        let mut backup_manifest = Manifest::open(&backup_manifest_dir)?;
+        backup_manifest.uncommitted_entries = removed_entries;
+        backup_manifest.persist()?;
+
+        let removed_regions = backup_manifest.uncommitted_entries.len();
+        let retained_regions = manifest.uncommitted_entries.len();
+
+        info!(
+            "cleanup_uncommitted_entries: filtered stale uncommitted entries";
+            "removed_regions" => removed_regions,
+            "retained_regions" => retained_regions,
+            "backup_manifest_dir" => %backup_manifest_dir.display()
+        );
+        Ok(())
     }
 
     fn notify_region_change(
