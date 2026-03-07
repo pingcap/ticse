@@ -99,6 +99,10 @@ pub struct ReplicationWorkerConfig {
 
     /// The address keywords of stores to be skipped during replication.
     pub skip_store_addr_keywords: Vec<String>,
+    /// The address keywords of stores to be included during replication.
+    /// When non-empty, only stores matching this list are kept, and this list
+    /// has higher priority than `skip_store_addr_keywords`.
+    pub include_only_store_addr_keywords: Vec<String>,
 
     /// Whether to resolve locks in `kv_scan_lock`.
     pub enable_resolve_lock: bool,
@@ -122,6 +126,7 @@ impl Default for ReplicationWorkerConfig {
             report_region_interval: ReadableDuration::secs(60),
             local_file_gc_timeout: ReadableDuration::minutes(10),
             skip_store_addr_keywords: vec![],
+            include_only_store_addr_keywords: vec![],
             enable_resolve_lock: false,
             wal: Default::default(),
             safepoint: Default::default(),
