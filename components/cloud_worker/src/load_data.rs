@@ -37,6 +37,10 @@ use crate::{
 
 const LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 
+fn is_valid_task_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Remote load data worker API:
 ///
 /// 1. init task: POST
@@ -81,6 +85,9 @@ pub(crate) async fn handle_load_data(
         .get("task_id")
         .map(|x| x.to_string())
         .unwrap_or_default();
+    if !task_id.is_empty() && !is_valid_task_id(&task_id) {
+        return Ok(make_response(StatusCode::BAD_REQUEST, "invalid task_id"));
+    }
     if task_id.is_empty() {
         if parts.method == Method::GET {
             let tasks = manager.list_tasks();
@@ -287,6 +294,12 @@ pub(crate) async fn handle_load_data(
                 get_param::<String>(&query_pairs, "task_id_prefix").unwrap_or_default();
             // Handle bulk delete by task_id_prefix
             if !task_id_prefix.is_empty() {
+                if !is_valid_task_id(&task_id_prefix) {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid task_id_prefix",
+                    ));
+                }
                 manager
                     .delete_by_task_id_prefix(task_id_prefix.as_str())
                     .await;
@@ -309,6 +322,38 @@ pub(crate) async fn handle_load_data(
             }
         }
         _ => Ok(make_response(StatusCode::BAD_REQUEST, "invalid method")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_task_id;
+
+    #[test]
+    fn test_task_id_validation() {
+        for task_id in [
+            "1-1701753296955293956-139-0",
+            "1-1701753296955293956-139--1",
+            "taskid-1-0",
+            "abc-DEF-123",
+        ] {
+            assert!(is_valid_task_id(task_id), "{task_id}");
+        }
+
+        for task_id in [
+            "",
+            "../task",
+            "/tmp/task",
+            "task/id",
+            "task?id",
+            "task#id",
+            "task id",
+            "task:id",
+            "task@id",
+            "task.id",
+        ] {
+            assert!(!is_valid_task_id(task_id), "{task_id}");
+        }
     }
 }
 
