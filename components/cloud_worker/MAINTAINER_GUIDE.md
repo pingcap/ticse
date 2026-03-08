@@ -489,6 +489,9 @@ When worker scaler is enabled:
   pointing to a load-data worker pod.
 - An init request may also return 302 if a pod is already available
   or if the task should run remotely.
+- An init request returns 503 while a remote worker is still waiting
+  for startup capacity or pod readiness. Lightning should retry until
+  the request becomes a 302 redirect.
 
 Rationale:
 - Clients keep the same HTTP API while workers scale dynamically.
@@ -509,6 +512,7 @@ and only used when `worker_scaler.run` is enabled.
 - Current number of local running tasks.
 - `spawn_data_size` threshold.
 - `spawn_running_tasks` threshold.
+- `starting-worker-count-limit` threshold for non-ready LDW pods.
 - Maximum allowed task size (`max_size`).
 
 ### Key responsibilities

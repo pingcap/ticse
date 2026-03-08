@@ -26,13 +26,17 @@ use load_data::{
     task::LoadTaskStates,
 };
 use security::SecurityManager;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
+use tikv_util::{config::ReadableSize, error, info, warn};
 use tokio::sync::RwLock;
 
 use crate::{
     error::{Error, Result},
-    metrics::WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC,
+    metrics::{
+        WORKER_SCALER_LAUNCH_CREATE_COUNTER, WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC,
+        WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC,
+    },
 };
 
 const DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB: usize = 20;
@@ -45,8 +49,11 @@ const DEFAULT_WORKER_MAX_CORES: f64 = 4.0;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
-const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
 const DEFAULT_POD_WARM_UP_SECCONDS: i64 = 60 * 10;
+// Conservative startup limit to avoid bursting pod scheduling, PVC creation,
+// and volume attachment all at once. Tune upward only after verifying the
+// cluster can absorb the additional startup pressure.
+const DEFAULT_STARTING_WORKER_COUNT_LIMIT: usize = 2;
 
 const APP_LABEL: &str = "app";
 const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
@@ -68,6 +75,86 @@ const WORKER_SCALER_QUERY_RETRY_INTERVAL: u64 = 1;
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum WorkerLaunchState {
+    #[default]
+    WaitingCapacity,
+    WaitingPodReady,
+    Ready,
+}
+
+impl WorkerLaunchState {
+    fn as_str(self) -> &'static str {
+        match self {
+            WorkerLaunchState::WaitingCapacity => "waiting_capacity",
+            WorkerLaunchState::WaitingPodReady => "waiting_pod_ready",
+            WorkerLaunchState::Ready => "ready",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerLaunchAction {
+    ReuseExisting,
+    WaitForWorkerCapacity,
+    WaitForStartupCapacity,
+    Create,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerStateRefreshErrorKind {
+    Retryable,
+    Unexpected,
+}
+
+fn decide_worker_launch_action(
+    launch_state: WorkerLaunchState,
+    managed_workers: usize,
+    worker_count_limit: usize,
+    starting_workers: usize,
+    starting_worker_count_limit: usize,
+) -> WorkerLaunchAction {
+    if matches!(
+        launch_state,
+        WorkerLaunchState::WaitingPodReady | WorkerLaunchState::Ready
+    ) {
+        return WorkerLaunchAction::ReuseExisting;
+    }
+    if managed_workers >= worker_count_limit {
+        return WorkerLaunchAction::WaitForWorkerCapacity;
+    }
+    if starting_workers >= starting_worker_count_limit {
+        return WorkerLaunchAction::WaitForStartupCapacity;
+    }
+    WorkerLaunchAction::Create
+}
+
+fn classify_worker_state_refresh_error(err: &kube::Error) -> WorkerStateRefreshErrorKind {
+    match err {
+        kube::Error::Api(response)
+            if matches!(response.code, 404 | 409 | 410 | 429) || response.code >= 500 =>
+        {
+            WorkerStateRefreshErrorKind::Retryable
+        }
+        kube::Error::HyperError(_) | kube::Error::Service(_) => {
+            WorkerStateRefreshErrorKind::Retryable
+        }
+        _ => WorkerStateRefreshErrorKind::Unexpected,
+    }
+}
+
+fn set_launch_metrics(waiting_capacity: i64, waiting_pod_ready: i64, ready: i64) {
+    WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC
+        .with_label_values(&[WorkerLaunchState::WaitingCapacity.as_str()])
+        .set(waiting_capacity);
+    WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC
+        .with_label_values(&[WorkerLaunchState::WaitingPodReady.as_str()])
+        .set(waiting_pod_ready);
+    WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC
+        .with_label_values(&[WorkerLaunchState::Ready.as_str()])
+        .set(ready);
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -107,6 +194,7 @@ pub struct WorkerScalerConfig {
     pub idle_task_expire_sec: i64,
     pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
+    pub starting_worker_count_limit: usize,
     pub sts_configs: Vec<StsConfig>,
 }
 
@@ -129,6 +217,7 @@ impl Default for WorkerScalerConfig {
             worker_min_storage_gb: DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB,
             sts_configs: vec![],
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
+            starting_worker_count_limit: DEFAULT_STARTING_WORKER_COUNT_LIMIT,
         }
     }
 }
@@ -189,6 +278,8 @@ pub(crate) struct WorkerScalerCore {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkerPod {
     name: String,
+    launch_state: WorkerLaunchState,
+    created_at: i64,
     started_at: i64,
     updated_at: i64,
     svc_name: String,
@@ -203,27 +294,58 @@ pub(crate) struct WorkerPod {
 
 impl WorkerPod {
     fn new(name: String) -> Self {
-        Self {
-            name,
-            ..Default::default()
-        }
+        let mut pod = Self::default();
+        pod.name = name;
+        pod
     }
 
-    fn init(&mut self, task_id: &str, pod: &Pod) {
+    fn mark_waiting_capacity(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        self.launch_state = WorkerLaunchState::WaitingCapacity;
+        if self.created_at == 0 {
+            self.created_at = now;
+        }
+        self.updated_at = now;
+    }
+
+    fn mark_waiting_pod_ready(&mut self, task_id: &str) {
+        let now = chrono::Utc::now().timestamp();
+        self.launch_state = WorkerLaunchState::WaitingPodReady;
+        if self.created_at == 0 {
+            self.created_at = now;
+        }
+        self.updated_at = now;
+        self.svc_name = new_worker_svc_name(task_id);
+    }
+
+    fn init(&mut self, task_id: &str, pod: &Pod) -> bool {
         self.name = pod.name_any();
         if let Some(status) = &pod.status {
             if let Some(conditions) = &status.conditions {
                 if let Some(ready_condition) = conditions.iter().find(|c| c.type_ == "Ready") {
                     if ready_condition.status == "True" {
                         if let Some(t) = &ready_condition.last_transition_time {
+                            self.launch_state = WorkerLaunchState::Ready;
+                            self.created_at = self.created_at.max(t.0.timestamp());
                             self.started_at = t.0.timestamp();
                             self.updated_at = t.0.timestamp();
                             self.svc_name = new_worker_svc_name(task_id);
+                            return true;
                         }
                     }
                 }
             }
         }
+        self.mark_waiting_pod_ready(task_id);
+        false
+    }
+
+    fn is_ready(&self) -> bool {
+        self.launch_state == WorkerLaunchState::Ready
+    }
+
+    fn is_starting(&self) -> bool {
+        self.launch_state == WorkerLaunchState::WaitingPodReady
     }
 
     fn update_task_states(
@@ -373,10 +495,12 @@ impl WorkerScaler {
             let task_id = parse_task_id_by_pod_name(name.as_str());
             assert!(!task_id.is_empty());
             info!("load pod {}", name);
-            let worker_pod = WorkerPod::new(name);
+            let mut worker_pod = WorkerPod::new(name);
+            worker_pod.init(&task_id, &pod);
             self.pods_map
                 .insert(task_id, Arc::new(RwLock::new(worker_pod)));
         }
+        self.refresh_launch_metrics().await;
         Ok(())
     }
 
@@ -410,27 +534,55 @@ impl WorkerScaler {
     }
 
     pub(crate) async fn create_worker(&self, task_id: &str, data_size_gb: usize) -> Result<()> {
-        if self.pods_map.len() >= self.config.worker_count_limit {
-            return Err(Error::CheckError(format!(
-                "worker count limit {} reached",
-                self.config.worker_count_limit
-            )));
-        }
+        let task_key = task_id.to_string();
+        let locked_worker_pod = match self.pods_map.entry(task_key) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let mut worker_pod = WorkerPod::new(new_worker_pod_name(task_id));
+                worker_pod.mark_waiting_capacity();
+                info!("{} enters waiting-capacity", task_id);
+                entry.insert(Arc::new(RwLock::new(worker_pod))).clone()
+            }
+        };
 
-        match self.pods_map.entry(task_id.to_string()) {
-            Entry::Occupied(_) => {
-                // don't return directly because the pod may be not ready.
+        let launch_state = { locked_worker_pod.read().await.launch_state };
+        let managed_workers = self.count_managed_workers().await;
+        let starting_workers = self.count_starting_workers().await;
+        let launch_action = decide_worker_launch_action(
+            launch_state,
+            managed_workers,
+            self.config.worker_count_limit,
+            starting_workers,
+            self.config.starting_worker_count_limit,
+        );
+        match launch_action {
+            WorkerLaunchAction::ReuseExisting => {
+                self.refresh_worker_state(task_id).await;
             }
-            Entry::Vacant(e) => {
-                let mut worker_pod = WorkerPod::default();
-                worker_pod.name = new_worker_pod_name(task_id);
-                e.insert(Arc::new(RwLock::new(worker_pod)));
+            WorkerLaunchAction::WaitForWorkerCapacity => {
+                info!(
+                    "{} wait for worker capacity, managed workers {} limit {}",
+                    task_id, managed_workers, self.config.worker_count_limit
+                );
+                self.refresh_launch_metrics().await;
             }
+            WorkerLaunchAction::WaitForStartupCapacity => {
+                info!(
+                    "{} wait for startup capacity, starting workers {} limit {}",
+                    task_id, starting_workers, self.config.starting_worker_count_limit
+                );
+                self.refresh_launch_metrics().await;
+            }
+            WorkerLaunchAction::Create => {}
+        }
+        if launch_action != WorkerLaunchAction::Create {
+            return Ok(());
         }
 
         let sts_config = get_sts_config(data_size_gb, &self.config);
         let sts_name = new_worker_sts_name(task_id);
         let svc_name = new_worker_svc_name(task_id);
+        WORKER_SCALER_LAUNCH_CREATE_COUNTER.inc();
         match self.create_sts(task_id, sts_name.clone(), sts_config).await {
             Ok(()) => {
                 info!("created sts {}", sts_name);
@@ -465,27 +617,14 @@ impl WorkerScaler {
         }
         info!("created sts {:?} with svc {:?}", sts_name, svc_name);
 
-        match self
-            .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
-            .await
         {
-            Ok(pod) => {
-                let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
-                let mut worker_pod = locked_worker_pod.write().await;
-                if worker_pod.started_at == 0 {
-                    worker_pod.init(task_id, &pod);
-                }
-                Ok(())
-            }
-            Err(err) => {
-                error!(
-                    "{} wait worker pod ready error {}",
-                    task_id,
-                    err.to_string()
-                );
-                Err(Error::CheckError(err.to_string()))
-            }
+            let mut worker_pod = locked_worker_pod.write().await;
+            worker_pod.mark_waiting_pod_ready(task_id);
         }
+        info!("{} enters waiting-pod-ready", task_id);
+        self.refresh_worker_state(task_id).await;
+        self.refresh_launch_metrics().await;
+        Ok(())
     }
 
     async fn create_sts(
@@ -613,27 +752,92 @@ impl WorkerScaler {
         Ok(())
     }
 
-    async fn wait_worker_pod_ready(&self, task_id: &str, timeout: Duration) -> kube::Result<Pod> {
-        let start = Instant::now();
-        let pod_name = new_worker_pod_name(task_id);
-        loop {
-            if start.saturating_elapsed() > timeout {
-                return Err(kube::Error::Service(box_err!(format!(
-                    "wait worker {} ready timeout",
-                    pod_name
-                ))));
+    async fn refresh_worker_state(&self, task_id: &str) {
+        let Some(locked_worker_pod) = self.pods_map.get(task_id).map(|x| x.clone()) else {
+            return;
+        };
+        let pod_name = {
+            let worker_pod = locked_worker_pod.read().await;
+            worker_pod.name.clone()
+        };
+        match self.pod_api.get(&pod_name).await {
+            Ok(pod) => {
+                let mut worker_pod = locked_worker_pod.write().await;
+                let prev_launch_state = worker_pod.launch_state;
+                worker_pod.init(task_id, &pod);
+                if worker_pod.launch_state != prev_launch_state {
+                    info!(
+                        "{} launch state updated to {}",
+                        task_id,
+                        worker_pod.launch_state.as_str()
+                    );
+                }
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            Err(err) => match classify_worker_state_refresh_error(&err) {
+                WorkerStateRefreshErrorKind::Retryable => {
+                    info!(
+                        "{} worker pod {} is not ready yet: {:?}",
+                        task_id, pod_name, err
+                    );
+                }
+                WorkerStateRefreshErrorKind::Unexpected => {
+                    warn!(
+                        "{} unexpected error refreshing worker pod {} state: {:?}",
+                        task_id, pod_name, err
+                    );
+                }
+            },
+        }
+        self.refresh_launch_metrics().await;
+    }
 
-            let pod = self.pod_api.get(&pod_name).await?;
-            if pod.status.is_none() {
-                continue;
-            }
-            let status = pod.status.as_ref().unwrap();
-            if status.phase == Some("Running".into()) {
-                return Ok(pod);
+    async fn count_starting_workers(&self) -> usize {
+        let worker_pods: Vec<_> = self
+            .pods_map
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        let mut count = 0;
+        for worker_pod in worker_pods {
+            if worker_pod.read().await.is_starting() {
+                count += 1;
             }
         }
+        count
+    }
+
+    async fn count_managed_workers(&self) -> usize {
+        let worker_pods: Vec<_> = self
+            .pods_map
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        let mut count = 0;
+        for worker_pod in worker_pods {
+            if worker_pod.read().await.launch_state != WorkerLaunchState::WaitingCapacity {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    async fn refresh_launch_metrics(&self) {
+        let worker_pods: Vec<_> = self
+            .pods_map
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        let mut waiting_capacity = 0;
+        let mut waiting_pod_ready = 0;
+        let mut ready = 0;
+        for worker_pod in worker_pods {
+            match worker_pod.read().await.launch_state {
+                WorkerLaunchState::WaitingCapacity => waiting_capacity += 1,
+                WorkerLaunchState::WaitingPodReady => waiting_pod_ready += 1,
+                WorkerLaunchState::Ready => ready += 1,
+            }
+        }
+        set_launch_metrics(waiting_capacity, waiting_pod_ready, ready);
     }
 
     async fn delete_sts(&self, task_id: &str) {
@@ -738,6 +942,15 @@ impl WorkerScaler {
 
     async fn maybe_clean_up(&self, task_id: &str) {
         info!("try to clean up {}", task_id);
+        let Some(locked_worker_pod) = self.pods_map.get(task_id).map(|x| x.clone()) else {
+            return;
+        };
+        {
+            let worker_pod = locked_worker_pod.read().await;
+            if worker_pod.launch_state == WorkerLaunchState::WaitingCapacity {
+                return;
+            }
+        }
         let pod_name = new_worker_pod_name(task_id);
         let pod = self.pod_api.get(&pod_name).await;
         if let Err(err) = pod {
@@ -745,8 +958,12 @@ impl WorkerScaler {
             return;
         }
         let pod = pod.unwrap();
-        if pod.status.is_none() || pod.status.clone().unwrap().phase.unwrap() != "Running" {
-            warn!("{} is not running", pod_name);
+        let ready = {
+            let mut worker_pod = locked_worker_pod.write().await;
+            worker_pod.init(task_id, &pod)
+        };
+        self.refresh_launch_metrics().await;
+        if !ready {
             return;
         }
 
@@ -755,11 +972,7 @@ impl WorkerScaler {
             warn!("check svc {} err {:?}", svc_name, err);
             return;
         }
-        let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
         let mut worker_pod = locked_worker_pod.write().await;
-        if worker_pod.started_at == 0 {
-            worker_pod.init(task_id, &pod);
-        }
 
         // `canceled` flag will be set. We did not clean up the task
         // immediately, this way we can ensure that the pod can survive for
@@ -799,6 +1012,7 @@ impl WorkerScaler {
         self.delete_svc(task_id).await;
         self.delete_pvc(task_id).await;
         self.pods_map.remove(task_id);
+        self.refresh_launch_metrics().await;
     }
 
     pub(crate) async fn delete_by_task_id_prefix(&self, task_id_prefix: &str) {
@@ -816,7 +1030,7 @@ impl WorkerScaler {
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
         let svc_name = worker_pod.svc_name.as_str();
-        if svc_name.is_empty() {
+        if svc_name.is_empty() || !worker_pod.is_ready() {
             return None;
         }
         self.security_mgr
@@ -829,22 +1043,18 @@ impl WorkerScaler {
     }
 
     pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
-        let start = Instant::now();
-        let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
-        loop {
-            {
-                let locked_worker_pod = self.pods_map.get(task_id)?;
-                let worker_pod = locked_worker_pod.read().await;
-                if !worker_pod.svc_name.is_empty() {
-                    return self.get_worker_addr(&worker_pod);
-                }
-            }
-            if start.saturating_elapsed() > timeout {
-                warn!("{} wait for load data worker timeout", task_id);
-                return None;
-            }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+        self.refresh_worker_state(task_id).await;
+        let locked_worker_pod = self.pods_map.get(task_id).map(|x| x.clone())?;
+        let worker_pod = locked_worker_pod.read().await;
+        self.get_worker_addr(&worker_pod)
+    }
+
+    pub(crate) async fn has_worker_task(&self, task_id: &str) -> bool {
+        if !self.pods_map.contains_key(task_id) {
+            return false;
         }
+        self.refresh_worker_state(task_id).await;
+        true
     }
 
     pub(crate) fn get_worker_tasks_url(&self, worker_addr: &str) -> String {
@@ -1027,14 +1237,18 @@ mod tests {
         api::core::v1::{Pod, PodCondition},
         apimachinery::pkg::apis::meta::v1::Time,
     };
+    use kube::core::ErrorResponse;
     use load_data::task::LoadTaskStates;
     use rand::prelude::*;
 
-    use crate::worker_scaler::{
-        StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScalerConfig,
-        find_sts_config, gen_default_sts_configs, new_worker_pod_name, new_worker_svc_name,
-        parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
+    use super::{
+        StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerLaunchAction, WorkerLaunchState,
+        WorkerPod, WorkerScalerConfig, WorkerStateRefreshErrorKind,
+        classify_worker_state_refresh_error, decide_worker_launch_action, find_sts_config,
+        gen_default_sts_configs, new_worker_pod_name, new_worker_svc_name,
+        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, set_launch_metrics,
     };
+    use crate::metrics::WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC;
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
         format!("{}-ldw-{}-0", pvc_template_name, task_id)
@@ -1174,6 +1388,7 @@ mod tests {
     #[test]
     fn test_config_merge_sts_configs() {
         let mut config = WorkerScalerConfig::default();
+        assert_eq!(config.starting_worker_count_limit, 2);
         // test override default config
         config.sts_configs.push(StsConfig {
             min_data_size_gb: 10,
@@ -1224,6 +1439,137 @@ mod tests {
         let mut target_sts_configs: Vec<_> = sts_configs_map.into_iter().map(|c| c.1).collect();
         target_sts_configs.sort_by(|a, b| a.min_data_size_gb.cmp(&b.min_data_size_gb));
         assert_eq!(config.sts_configs, target_sts_configs);
+    }
+
+    #[test]
+    fn test_worker_pod_requires_ready_condition() {
+        let mut pod = Pod::default();
+        let task_id = "taskid-1-0";
+        let pod_name = new_worker_pod_name(task_id);
+        pod.metadata.name = Some(pod_name.clone());
+        pod.status = Some(Default::default());
+        let now = chrono::Utc::now();
+        pod.status.as_mut().unwrap().conditions = Some(vec![PodCondition {
+            last_transition_time: Some(Time(now)),
+            message: Some("containers not ready".to_string()),
+            reason: Some("ContainersNotReady".to_string()),
+            status: "False".to_string(),
+            type_: "Ready".to_string(),
+            ..Default::default()
+        }]);
+
+        let mut worker_pod = WorkerPod::new(pod_name);
+        assert!(!worker_pod.init(task_id, &pod));
+        assert_eq!(worker_pod.launch_state, WorkerLaunchState::WaitingPodReady);
+        assert!(!worker_pod.is_ready());
+    }
+
+    #[test]
+    fn test_worker_pod_launch_state_transitions() {
+        let task_id = "taskid-1-0";
+        let pod_name = new_worker_pod_name(task_id);
+        let mut worker_pod = WorkerPod::new(pod_name.clone());
+        worker_pod.mark_waiting_capacity();
+        assert_eq!(worker_pod.launch_state, WorkerLaunchState::WaitingCapacity);
+        assert!(worker_pod.created_at > 0);
+
+        let mut pod = Pod::default();
+        pod.metadata.name = Some(pod_name);
+        pod.status = Some(Default::default());
+        assert!(!worker_pod.init(task_id, &pod));
+        assert_eq!(worker_pod.launch_state, WorkerLaunchState::WaitingPodReady);
+        assert!(worker_pod.is_starting());
+        assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
+
+        let now = chrono::Utc::now();
+        pod.status.as_mut().unwrap().conditions = Some(vec![PodCondition {
+            last_transition_time: Some(Time(now)),
+            message: Some("pod has been ready".to_string()),
+            reason: Some("PodReady".to_string()),
+            status: "True".to_string(),
+            type_: "Ready".to_string(),
+            ..Default::default()
+        }]);
+        assert!(worker_pod.init(task_id, &pod));
+        assert_eq!(worker_pod.launch_state, WorkerLaunchState::Ready);
+        assert!(worker_pod.is_ready());
+        assert!(!worker_pod.is_starting());
+    }
+
+    #[test]
+    fn test_decide_worker_launch_action_waits_for_starting_capacity() {
+        assert_eq!(
+            decide_worker_launch_action(WorkerLaunchState::WaitingCapacity, 1, 8, 2, 2),
+            WorkerLaunchAction::WaitForStartupCapacity
+        );
+    }
+
+    #[test]
+    fn test_decide_worker_launch_action_reuses_existing_task() {
+        assert_eq!(
+            decide_worker_launch_action(WorkerLaunchState::WaitingPodReady, 1, 8, 1, 2),
+            WorkerLaunchAction::ReuseExisting
+        );
+        assert_eq!(
+            decide_worker_launch_action(WorkerLaunchState::Ready, 1, 8, 0, 2),
+            WorkerLaunchAction::ReuseExisting
+        );
+    }
+
+    #[test]
+    fn test_decide_worker_launch_action_waits_for_worker_capacity() {
+        assert_eq!(
+            decide_worker_launch_action(WorkerLaunchState::WaitingCapacity, 4, 4, 0, 2),
+            WorkerLaunchAction::WaitForWorkerCapacity
+        );
+    }
+
+    #[test]
+    fn test_classify_worker_state_refresh_error() {
+        let retryable = kube::Error::Api(ErrorResponse {
+            status: "Failure".to_string(),
+            message: "pod not found".to_string(),
+            reason: "NotFound".to_string(),
+            code: 404,
+        });
+        assert_eq!(
+            classify_worker_state_refresh_error(&retryable),
+            WorkerStateRefreshErrorKind::Retryable
+        );
+
+        let unexpected = kube::Error::Api(ErrorResponse {
+            status: "Failure".to_string(),
+            message: "forbidden".to_string(),
+            reason: "Forbidden".to_string(),
+            code: 403,
+        });
+        assert_eq!(
+            classify_worker_state_refresh_error(&unexpected),
+            WorkerStateRefreshErrorKind::Unexpected
+        );
+    }
+
+    #[test]
+    fn test_set_launch_metrics() {
+        set_launch_metrics(3, 2, 1);
+        assert_eq!(
+            WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC
+                .with_label_values(&[WorkerLaunchState::WaitingCapacity.as_str()])
+                .get(),
+            3
+        );
+        assert_eq!(
+            WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC
+                .with_label_values(&[WorkerLaunchState::WaitingPodReady.as_str()])
+                .get(),
+            2
+        );
+        assert_eq!(
+            WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC
+                .with_label_values(&[WorkerLaunchState::Ready.as_str()])
+                .get(),
+            1
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ use tikv_util::{debug, error, info, sys::thread::StdThreadBuildWrapper};
 
 use crate::{
     common::{get_param, make_response},
+    metrics::LOAD_DATA_INIT_RESPONSE_COUNTER_VEC,
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
@@ -169,12 +170,25 @@ pub(crate) async fn handle_load_data(
                     let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
                     if let Some(addr) = worker_addr {
                         info!("{} get worker addr from cache: {}", task_id, addr);
+                        LOAD_DATA_INIT_RESPONSE_COUNTER_VEC
+                            .with_label_values(&["redirect"])
+                            .inc();
                         let resp = Response::builder()
                             .header("Location", addr)
                             .status(StatusCode::FOUND)
                             .body(Body::empty())
                             .unwrap();
                         return Ok(resp);
+                    }
+                    if worker_scaler.has_worker_task(&task_id).await {
+                        info!("{} remote worker is still starting", task_id);
+                        LOAD_DATA_INIT_RESPONSE_COUNTER_VEC
+                            .with_label_values(&["waiting"])
+                            .inc();
+                        return Ok(make_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "load data worker is still starting",
+                        ));
                     }
                 }
 
@@ -192,17 +206,27 @@ pub(crate) async fn handle_load_data(
                         .await;
                     match res {
                         Ok(()) => {
-                            let worker_addr = worker_scaler
-                                .get_worker_addr_by_task_id(&task_id)
-                                .await
-                                .unwrap();
-                            info!("{} get worker addr: {}", task_id, worker_addr);
-                            let resp = Response::builder()
-                                .header("Location", worker_addr)
-                                .status(StatusCode::FOUND)
-                                .body(Body::empty())
-                                .unwrap();
-                            return Ok(resp);
+                            if let Some(worker_addr) =
+                                worker_scaler.get_worker_addr_by_task_id(&task_id).await
+                            {
+                                info!("{} get worker addr: {}", task_id, worker_addr);
+                                LOAD_DATA_INIT_RESPONSE_COUNTER_VEC
+                                    .with_label_values(&["redirect"])
+                                    .inc();
+                                let resp = Response::builder()
+                                    .header("Location", worker_addr)
+                                    .status(StatusCode::FOUND)
+                                    .body(Body::empty())
+                                    .unwrap();
+                                return Ok(resp);
+                            }
+                            LOAD_DATA_INIT_RESPONSE_COUNTER_VEC
+                                .with_label_values(&["waiting"])
+                                .inc();
+                            return Ok(make_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "load data worker is still starting",
+                            ));
                         }
                         Err(err) => {
                             return Ok(make_response(
@@ -224,6 +248,9 @@ pub(crate) async fn handle_load_data(
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);
                 info!("{} init task successfully", task_id);
+                LOAD_DATA_INIT_RESPONSE_COUNTER_VEC
+                    .with_label_values(&["ok"])
+                    .inc();
                 Ok(make_response(StatusCode::OK, ""))
             }
         }
@@ -551,13 +578,18 @@ impl LoadDataManager {
 
     pub(crate) async fn delete_by_task_id_prefix(&self, task_id_prefix: &str) {
         info!("Deleting tasks with prefix: {}", task_id_prefix);
-        self.running_tasks
+        let task_ids: Vec<_> = self
+            .running_tasks
             .iter()
             .filter(|entry| entry.key().starts_with(task_id_prefix))
-            .for_each(|entry| {
-                info!("{} task is being cleaned up", entry.key());
-                entry.value().cancel("deleted".to_string());
-            });
+            .map(|entry| entry.key().clone())
+            .collect();
+        for task_id in task_ids {
+            if let Some(scheduler) = self.running_tasks.get(&task_id) {
+                info!("{} task is being cleaned up", task_id);
+                scheduler.cancel("deleted".to_string());
+            }
+        }
 
         // clean up task in scaler
         if let Some(scaler) = &self.worker_scaler {

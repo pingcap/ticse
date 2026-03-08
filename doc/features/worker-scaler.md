@@ -21,6 +21,7 @@ worker-min-storage-gb = 128
 worker-max-cores = 8
 expire-seconds = 600
 worker-count-limit = 1024
+starting-worker-count-limit = 2
 ```
 
 - The `run` option runs the Worker-Scaler within a `tikv-worker` process.
@@ -32,12 +33,20 @@ worker-count-limit = 1024
 - The `worker-max-cores` specifies the maximum cores for the `load-data-worker` pod.
 - The `expire-seconds` specifies the expiration time for the `load-data-worker` pod, if the pod is not used for `expire-seconds`, we will delete the pod.
 - The `worker-count-limit` limits the max running `load-data-worker` pods.
+- The `starting-worker-count-limit` limits how many `load-data-worker` pods may
+  be in non-ready startup states at once. When the limit is hit, `tikv-api`
+  returns `503` and Lightning retries later.
 
 ## Implementation
 
 When the `tikv-api` process received a `load_data` initial request, we check if the task should be run locally or spawn a new `load-data-worker` 
 pod to handle the task.
 This determination is based on two factors: the `data_size` parameter provided in the request and the current count of tasks being run locally.
+
+If a task should run on LDW but the remote worker is not `Ready=True` yet, the
+init request returns `503 Service Unavailable`. This is a waiting signal, not a
+terminal failure. Once the LDW pod is ready, the same init request returns
+`302 Found` with the worker address.
 
 To spawn a new `load-data-worker` pod, we create a new stateful-set based on the `template-sts-name` option, and change the
 new stateful-set name based on the unique task id, so each task creates a unique stateful-set.

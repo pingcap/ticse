@@ -155,6 +155,26 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref WORKER_SCALER_LAUNCH_TASKS_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_worker_scaler_launch_tasks",
+        "Current number of worker scaler tasks by launch state",
+        &["state"],
+    )
+    .unwrap();
+
+    pub static ref WORKER_SCALER_LAUNCH_CREATE_COUNTER: IntCounter = register_int_counter!(
+        "tikv_worker_worker_scaler_launch_create_total",
+        "Total count of worker scaler create attempts",
+    )
+    .unwrap();
+
+    pub static ref LOAD_DATA_INIT_RESPONSE_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_load_data_init_response_total",
+        "Total count of load_data init responses by result",
+        &["result"],
+    )
+    .unwrap();
+
     pub static ref WORKER_MEMORY_LIMITER_CURRENT_USED: IntGauge = register_int_gauge!(
         "tikv_worker_memory_limiter_current_used",
         "Current used memory reported by worker memory limiter",
