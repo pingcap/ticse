@@ -21,7 +21,7 @@ engine_traits = { path = "../engine_traits", default-features = false }
 error_code = { path = "../error_code", default-features = false }
 fail = "0.5"
 file_system = { path = "../file_system", default-features = false }
-fslock = "0.1.7"
+fslock = { version = "0.1.7", features = ["multilock"] }
 kvengine = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = "1.3"
