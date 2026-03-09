@@ -801,4 +801,39 @@ mod tests {
             .collect();
         assert_eq!(filtered_addrs, vec!["tikv-poc-p0-tikv-0"]);
     }
+
+    #[test]
+    fn test_get_skipped_stores_include_only_overrides_skip_keywords() {
+        let store_addrs = vec![
+            "tikv-p0-tikv-0", // id: 0
+            "tikv-p1-tikv-0",
+            "tikv-poc-p0-tikv-0", // id: 2
+            "tikv-poc-p1-tikv-0",
+            "tikv-poc-p2-tikv-0",
+            "tikv-p2-tikv-0",
+            "tikv-hot-p0-tikv-0", // id: 6
+            "tikv-hot-p1-tikv-0",
+            "tikv-hot-p2-tikv-0",
+        ];
+        let stores = store_addrs
+            .into_iter()
+            .enumerate()
+            .map(|(i, addr)| {
+                let mut store = metapb::Store::default();
+                store.set_id(i as u64);
+                store.set_address(addr.to_string());
+                store
+            })
+            .collect::<Vec<_>>();
+
+        let skip_keywords = vec!["poc".to_string(), "hot".to_string()];
+        let include_only_keywords = vec!["tikv-poc-p0".to_string()];
+
+        let skipped_stores =
+            get_skipped_stores(&skip_keywords, &include_only_keywords, &stores).unwrap();
+        assert_eq!(
+            skipped_stores,
+            HashSet::from_iter([0u64, 1, 3, 4, 5, 6, 7, 8])
+        );
+    }
 }
