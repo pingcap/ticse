@@ -203,11 +203,10 @@ impl RfEngineCore {
         )?;
 
         // Lock the rfengine directory to prevent concurrent opening.
-        let lock_path = dir.join("LOCK");
-        let mut lock = fslock::LockFile::open(&lock_path)?;
-        if !lock.try_lock()? {
-            panic!("rfengine lock failed, maybe already used by another process");
-        }
+        let lock = match try_acquire_lock_file(dir)? {
+            Some(lock) => lock,
+            None => panic!("{}", lock_conflict_message(dir)),
+        };
 
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
@@ -772,14 +771,10 @@ pub fn lightweight_restore(
     }
     // Use the same lock file as `RfEngineCore::open` so restore fails fast if
     // the target directory is still in use by a running engine process.
-    let lock_path = dir.join("LOCK");
-    let mut lock = fslock::LockFile::open(&lock_path)?;
-    if !lock.try_lock()? {
-        return Err(Error::Other(format!(
-            "rfengine lock failed for {}, maybe already used by another process",
-            dir.display()
-        )));
-    }
+    let _lock = match try_acquire_lock_file(dir)? {
+        Some(lock) => lock,
+        None => return Err(Error::Other(lock_conflict_message(dir))),
+    };
 
     // Restore rewrites MANIFEST to the snapshot epoch. Delete stale WAL files
     // first so modulo-reused names cannot keep old headers from previous runs.
@@ -1258,6 +1253,22 @@ impl Display for PeerTag {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{}", self.engine_id, self.region_id)
     }
+}
+
+fn lock_conflict_message(dir: &Path) -> String {
+    format!(
+        "rfengine lock failed for {}, maybe already used by another process",
+        dir.display()
+    )
+}
+
+fn try_acquire_lock_file(dir: &Path) -> Result<Option<fslock::LockFile>> {
+    let lock_path = dir.join("LOCK");
+    let mut lock = fslock::LockFile::open(&lock_path)?;
+    if !lock.try_lock()? {
+        return Ok(None);
+    }
+    Ok(Some(lock))
 }
 
 #[cfg(test)]
