@@ -48,8 +48,8 @@ use resource_control::{
     CPU_TOKEN_WAIT_DURATION_HISTOGRAM, REQUEST_WAIT_HISTOGRAM_VEC,
 };
 use resource_metering::{
-    FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes,
-    record_network_in_bytes, record_network_out_bytes,
+    record_logical_read_bytes, record_network_in_bytes, record_network_out_bytes, FutureExt,
+    ResourceTagFactory, StreamExt,
 };
 use security::SecurityManager;
 use tidb_query_common::{

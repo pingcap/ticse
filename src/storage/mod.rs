@@ -88,11 +88,11 @@ use kvproto::{
 };
 use pd_client::FeatureGate;
 use protobuf::Message;
-use raftstore::store::{ReadStats, TxnExt, WriteStats, util::build_key_range};
+use raftstore::store::{util::build_key_range, ReadStats, TxnExt, WriteStats};
 use rand::prelude::*;
 use resource_metering::{
-    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_network_in_bytes,
-    record_network_out_bytes,
+    record_logical_read_bytes, record_network_in_bytes, record_network_out_bytes, FutureExt,
+    ResourceTagFactory,
 };
 use tikv_kv::{OnAppliedCb, SnapshotExt};
 use tikv_util::{
@@ -941,11 +941,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                             buckets.as_ref(),
                                         );
                                         statistics.add(&stat);
-                                        let value_size = v
-                                            .as_ref()
-                                            .map_or(0, |v| {
-                                                v.as_ref().map_or(0, |v1| v1.len()) as u64
-                                            });
+                                        let value_size = v.as_ref().map_or(0, |v| {
+                                            v.as_ref().map_or(0, |v1| v1.len()) as u64
+                                        });
                                         record_network_out_bytes(value_size);
                                         record_logical_read_bytes(stat.processed_size as u64);
                                         consumer.consume(

@@ -60,8 +60,8 @@ use tikv_util::{
     worker::Scheduler,
 };
 use tracker::{
-    set_tls_trace_ctx, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType,
-    Tracker, GLOBAL_TRACKERS,
+    set_tls_trace_ctx, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType, Tracker,
+    GLOBAL_TRACKERS,
 };
 use txn_types::{self, Key};
 

@@ -49,8 +49,8 @@ use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::Feature;
 use raftstore::store::{FlowStatsReporter, TxnExt};
 use resource_metering::{
-    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_logical_write_bytes,
-    record_network_in_bytes,
+    record_logical_read_bytes, record_logical_write_bytes, record_network_in_bytes, FutureExt,
+    ResourceTagFactory,
 };
 use smallvec::{smallvec, SmallVec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
