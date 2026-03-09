@@ -1,5 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod metrics;
+
 use std::{
     collections::HashMap,
     error::Error as StdError,
@@ -21,6 +23,8 @@ use security::{HttpClient, SecurityManager};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use txn_types::Key;
+
+use crate::metrics::ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE;
 
 pub const DEFAULT_SYNC_LATEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_START_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -790,6 +794,7 @@ impl EncryptionConfChangeManager {
                     status_rx,
                 },
             );
+            ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE.set(job_guard.len() as i64);
         }
 
         let mgr = self.clone();
@@ -1062,6 +1067,7 @@ impl EncryptionConfChangeManager {
             .is_some_and(|job| job.job_id == job_id);
         if should_remove {
             job_guard.remove(&keyspace_id);
+            ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE.set(job_guard.len() as i64);
         }
     }
 }
