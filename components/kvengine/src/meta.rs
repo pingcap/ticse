@@ -29,7 +29,10 @@ use crate::{
     table_id::{
         get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
     },
-    util::{TxnFileLocks, TxnFileRefPropertyHelper, is_matched_vector_index, is_same_vector_index},
+    util::{
+        InvalidatedPessimisticLockPropertyHelper, TxnFileLocks, TxnFileRefPropertyHelper,
+        is_matched_vector_index, is_same_vector_index,
+    },
 };
 
 #[derive(Default, Clone, Debug)]
@@ -911,6 +914,26 @@ impl ShardMeta {
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
+        if !comp
+            .get_gc_invalidated_pessimistic_lock_start_ts()
+            .is_empty()
+        {
+            let mut invalidated_pessimistic_locks =
+                InvalidatedPessimisticLockPropertyHelper::from_property(
+                    self.get_property(INVALIDATED_PESSIMISTIC_LOCKS),
+                )
+                .unwrap();
+            if invalidated_pessimistic_locks
+                .remove_start_tses(comp.get_gc_invalidated_pessimistic_lock_start_ts())
+            {
+                let prop = invalidated_pessimistic_locks.marshall();
+                if prop.is_empty() {
+                    self.del_property(INVALIDATED_PESSIMISTIC_LOCKS);
+                } else {
+                    self.set_property(INVALIDATED_PESSIMISTIC_LOCKS, &prop);
+                }
+            }
+        }
         self.del_property(MANUAL_MAJOR_COMPACTION);
     }
 
@@ -1675,6 +1698,7 @@ impl ShardMeta {
             self.clear_fts();
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
+            self.del_property(INVALIDATED_PESSIMISTIC_LOCKS);
             self.del_property(STORAGE_CLASS_KEY);
         }
         if !clear_source {
@@ -1711,6 +1735,26 @@ impl ShardMeta {
                 self.range.keyspace_id,
             ) {
                 self.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+            }
+            let mut invalidated_pessimistic_locks =
+                InvalidatedPessimisticLockPropertyHelper::from_property(
+                    self.get_property(INVALIDATED_PESSIMISTIC_LOCKS),
+                )
+                .unwrap();
+            let source_invalidated_pessimistic_locks =
+                InvalidatedPessimisticLockPropertyHelper::from_property(
+                    source.get_property(INVALIDATED_PESSIMISTIC_LOCKS),
+                )
+                .unwrap()
+                .into_invalidated_pessimistic_locks();
+            for (start_ts, flush_barrier) in source_invalidated_pessimistic_locks.iter() {
+                invalidated_pessimistic_locks.insert_if_absent(start_ts, flush_barrier);
+            }
+            let prop = invalidated_pessimistic_locks.marshall();
+            if prop.is_empty() {
+                self.del_property(INVALIDATED_PESSIMISTIC_LOCKS);
+            } else {
+                self.set_property(INVALIDATED_PESSIMISTIC_LOCKS, &prop);
             }
             self.schema.merge_from(&self.tag(), &source.schema);
         } else {

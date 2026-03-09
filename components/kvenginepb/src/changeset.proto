@@ -71,6 +71,7 @@ message MajorCompaction {
   repeated uint64 oldBlobTables = 3;
   bool conflicted = 4;
   bool update_inner_key_offset = 5;
+  repeated uint64 gc_invalidated_pessimistic_lock_start_ts = 6;
 }
 
 message SchemaMeta {
@@ -199,6 +200,15 @@ message Properties {
   uint64 shardID = 1;
   repeated string keys = 2;
   repeated bytes values = 3;
+}
+
+message InvalidatedPessimisticLock {
+  uint64 start_ts = 1;
+  uint64 flush_barrier = 2;
+}
+
+message InvalidatedPessimisticLocks {
+  repeated InvalidatedPessimisticLock locks = 1;
 }
 
 message TableChange {

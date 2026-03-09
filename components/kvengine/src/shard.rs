@@ -45,7 +45,10 @@ use crate::{
         tiny_meta::TypedTinyMeta,
         vector_index::{VectorIndex, VectorIndexes},
     },
-    util::{TxnFileRefPropertyHelper, evenly_distribute},
+    util::{
+        InvalidatedPessimisticLockPropertyHelper, InvalidatedPessimisticLocks,
+        TxnFileRefPropertyHelper, evenly_distribute,
+    },
     *,
 };
 
@@ -194,6 +197,7 @@ pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
 pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const TXN_FILE_REF: &str = "_txn_file_ref";
+pub const INVALIDATED_PESSIMISTIC_LOCKS: &str = "_invalidated_pessimistic_locks";
 
 // Following properties are maintained by ShardMeta, and should be skipped
 // during flush.
@@ -207,7 +211,11 @@ pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub fn is_property_need_initial_flush(key: &str) -> bool {
     matches!(
         key,
-        INGEST_ID_KEY | TRIM_OVER_BOUND | MANUAL_MAJOR_COMPACTION | TXN_FILE_REF
+        INGEST_ID_KEY
+            | TRIM_OVER_BOUND
+            | MANUAL_MAJOR_COMPACTION
+            | TXN_FILE_REF
+            | INVALIDATED_PESSIMISTIC_LOCKS
     )
 }
 
@@ -226,12 +234,16 @@ pub fn is_property_need_flush(key: &str) -> bool {
 // - MANUAL_MAJOR_COMPACTION: safe to ignore.
 #[inline]
 pub fn is_property_must_persist(key: &str) -> bool {
-    matches!(key, TXN_FILE_REF)
+    matches!(key, TXN_FILE_REF | INVALIDATED_PESSIMISTIC_LOCKS)
 }
 
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
-const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
+const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[
+    DEL_PREFIXES_KEY,
+    TXN_FILE_REF,
+    INVALIDATED_PESSIMISTIC_LOCKS,
+];
 
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
@@ -327,6 +339,13 @@ impl Shard {
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
                 pending_ops.storage_class_spec = StorageClassSpec::unmarshal(Some(&val));
             }
+        }
+        if let Some(val) = get_shard_property(INVALIDATED_PESSIMISTIC_LOCKS, props) {
+            let invalidated_pessimistic_locks =
+                InvalidatedPessimisticLocks::from_property(Some(Bytes::from(val))).unwrap();
+            let mut builder = ShardDataBuilder::new(shard.get_data());
+            builder.set_invalidated_pessimistic_locks(invalidated_pessimistic_locks);
+            shard.set_data_opt(builder.build(), false);
         }
         shard
     }
@@ -877,6 +896,11 @@ impl Shard {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 pending_ops.manual_major_compaction = MajorCompactionType::from(val);
             }
+            INVALIDATED_PESSIMISTIC_LOCKS => {
+                if val.is_empty() {
+                    self.properties.remove(INVALIDATED_PESSIMISTIC_LOCKS);
+                }
+            }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 pending_ops.storage_class_spec = StorageClassSpec::unmarshal(Some(val));
@@ -1091,6 +1115,30 @@ impl Shard {
         }
     }
 
+    fn collect_gc_invalidated_pessimistic_lock_start_tses(shard_data: &ShardData) -> Vec<u64> {
+        if !shard_data.has_invalidated_pessimistic_locks() {
+            return vec![];
+        }
+        shard_data
+            .get_invalidated_pessimistic_locks()
+            .iter()
+            .filter_map(|(start_ts, flush_barrier)| {
+                if flush_barrier == 0 {
+                    return None;
+                }
+                let pending_memtable = shard_data.mem_tbls.iter().any(|mem_tbl| {
+                    let snap_version = mem_tbl.get_snap_version().into_inner();
+                    snap_version != 0 && snap_version <= flush_barrier
+                });
+                (!pending_memtable).then_some(start_ts)
+            })
+            .collect()
+    }
+
+    pub(crate) fn get_gc_invalidated_pessimistic_lock_start_tses(&self) -> Vec<u64> {
+        Self::collect_gc_invalidated_pessimistic_lock_start_tses(&self.get_data())
+    }
+
     fn refresh_compaction_priority(&self) {
         let data = self.get_data();
 
@@ -1143,6 +1191,15 @@ impl Shard {
                     schema_version: data.schema_file.as_ref().unwrap().get_version(),
                 })
             };
+            return;
+        }
+        let invalidated_pessimistic_lock_start_tses =
+            Self::collect_gc_invalidated_pessimistic_lock_start_tses(&data);
+        if !invalidated_pessimistic_lock_start_tses.is_empty() && !data.has_unconverted_l0s() {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::Major {
+                score: 1.6,
+                is_manual: false,
+            });
             return;
         }
         if !data.blob_tbl_map.is_empty() {
@@ -2241,6 +2298,8 @@ impl Shard {
         let mut builder = ShardDataBuilder::new(shard_data);
         builder.set_mem_tbls(mem_tbls);
         builder.set_lock_txn_files(lock_txn_files);
+        builder
+            .set_invalidated_pessimistic_locks(parent_data.invalidated_pessimistic_locks.clone());
         self.set_data(builder.build());
     }
 
@@ -2271,6 +2330,33 @@ impl Shard {
             self.set_property(TXN_FILE_REF, &prop.marshall());
             debug!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
         }
+    }
+
+    pub(crate) fn clear_invalidated_pessimistic_locks(&self, start_tses: &[u64]) {
+        if start_tses.is_empty() {
+            return;
+        }
+        let Some(val) = self.get_property(INVALIDATED_PESSIMISTIC_LOCKS) else {
+            return;
+        };
+        let mut prop = InvalidatedPessimisticLockPropertyHelper::from_property(Some(val)).unwrap();
+        if !prop.remove_start_tses(start_tses) {
+            return;
+        }
+        let invalidated_pessimistic_locks_bin = prop.marshall();
+        let invalidated_pessimistic_locks = prop.into_invalidated_pessimistic_locks();
+        if invalidated_pessimistic_locks.is_empty() {
+            self.properties.remove(INVALIDATED_PESSIMISTIC_LOCKS);
+        } else {
+            self.set_property(
+                INVALIDATED_PESSIMISTIC_LOCKS,
+                &invalidated_pessimistic_locks_bin,
+            );
+        }
+
+        let mut builder = ShardDataBuilder::new(self.get_data());
+        builder.set_invalidated_pessimistic_locks(invalidated_pessimistic_locks);
+        self.set_data(builder.build());
     }
 
     pub(crate) fn get_outdated_schema_ver(&self) -> i64 {
@@ -2346,6 +2432,7 @@ pub(crate) struct ShardDataBuilder {
     limiter: Option<RegionLimiter>,
     blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
     lock_txn_files: Option<Vec<TxnFile>>,
+    invalidated_pessimistic_locks: Option<InvalidatedPessimisticLocks>,
     schema: Option<(
         i64, // schema_version
         u64, // restore_version
@@ -2371,6 +2458,7 @@ impl ShardDataBuilder {
             limiter: None,
             blob_tbls: None,
             lock_txn_files: None,
+            invalidated_pessimistic_locks: None,
             schema: None,
             columnar_levels: None,
             vector_indexes: None,
@@ -2414,6 +2502,13 @@ impl ShardDataBuilder {
 
     pub(crate) fn set_lock_txn_files(&mut self, lock_txn_files: Vec<TxnFile>) {
         self.lock_txn_files = Some(lock_txn_files);
+    }
+
+    pub(crate) fn set_invalidated_pessimistic_locks(
+        &mut self,
+        invalidated_pessimistic_locks: InvalidatedPessimisticLocks,
+    ) {
+        self.invalidated_pessimistic_locks = Some(invalidated_pessimistic_locks);
     }
 
     pub(crate) fn set_schema(
@@ -2501,6 +2596,9 @@ impl ShardDataBuilder {
             self.lock_txn_files
                 .take()
                 .unwrap_or_else(|| self.old.lock_txn_files.clone()),
+            self.invalidated_pessimistic_locks
+                .take()
+                .unwrap_or_else(|| self.old.invalidated_pessimistic_locks.clone()),
             self.limiter
                 .take()
                 .unwrap_or_else(|| self.old.limiter.clone()),
@@ -2577,6 +2675,7 @@ impl ShardData {
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
             vec![],
+            InvalidatedPessimisticLocks::default(),
             limiter,
             INITIAL_UPDATE_COUNTER,
             0,
@@ -2599,6 +2698,7 @@ impl ShardData {
         cfs: [ShardCf; 3],
         unloaded_tbls: HashMap<u64, FileMeta>,
         lock_txn_files: Vec<TxnFile>,
+        invalidated_pessimistic_locks: InvalidatedPessimisticLocks,
         limiter: RegionLimiter,
         update_counter: u64,
         schema_version: i64,
@@ -2618,6 +2718,7 @@ impl ShardData {
                 inner_key_off,
                 mem_tbls,
                 lock_txn_files,
+                invalidated_pessimistic_locks,
                 l0_tbls,
                 blob_tbl_map,
                 cfs,
@@ -2647,6 +2748,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) inner_key_off: usize,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) lock_txn_files: Vec<TxnFile>,
+    pub(crate) invalidated_pessimistic_locks: InvalidatedPessimisticLocks,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
     pub(crate) cfs: [ShardCf; 3],
@@ -2792,6 +2894,16 @@ impl ShardDataCore {
     #[inline]
     pub(crate) fn get_lock_txn_files(&self) -> &[TxnFile] {
         &self.lock_txn_files
+    }
+
+    #[inline]
+    pub(crate) fn has_invalidated_pessimistic_locks(&self) -> bool {
+        !self.invalidated_pessimistic_locks.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn get_invalidated_pessimistic_locks(&self) -> &InvalidatedPessimisticLocks {
+        &self.invalidated_pessimistic_locks
     }
 
     pub(crate) fn for_each_level<F>(&self, mut f: F)

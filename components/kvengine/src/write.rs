@@ -11,7 +11,10 @@ use tikv_util::defer;
 use crate::{
     metrics::*,
     table::{self, InnerKey, SnapVersion, TxnFile, memtable},
-    util::TxnFileRefPropertyHelper,
+    util::{
+        InvalidatedPessimisticLockPropertyHelper, InvalidatedPessimisticLocks,
+        TxnFileRefPropertyHelper,
+    },
     *,
 };
 
@@ -285,6 +288,14 @@ impl Engine {
                     data = shard.get_data();
                     mem_tbl = data.get_writable_mem_table();
                 }
+                INVALIDATED_PESSIMISTIC_LOCKS => {
+                    self.write_invalidated_pessimistic_locks(&shard, snap_version, v.chunk());
+                    wb.set_switch_mem_table();
+                    need_refresh_shard_states = true;
+
+                    data = shard.get_data();
+                    mem_tbl = data.get_writable_mem_table();
+                }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
@@ -361,6 +372,36 @@ impl Engine {
         shard.properties.set(TXN_FILE_REF, &prop.marshall());
         debug!("{} merge txn file ref", tag; "wb_ref" => ?wb_ref, "prop" => ?prop);
         (is_commit, is_rollback)
+    }
+
+    fn write_invalidated_pessimistic_locks(
+        &self,
+        shard: &Shard,
+        snap_version: SnapVersion,
+        v: &[u8],
+    ) {
+        let wb_invalidated_pessimistic_locks =
+            InvalidatedPessimisticLocks::from_property(Some(Bytes::copy_from_slice(v))).unwrap();
+        let old_data = shard.get_data();
+        let mut invalidated_pessimistic_locks = old_data.invalidated_pessimistic_locks.clone();
+        let mut prop = InvalidatedPessimisticLockPropertyHelper::from_property(
+            shard.get_property(INVALIDATED_PESSIMISTIC_LOCKS),
+        )
+        .unwrap();
+
+        for (start_ts, _) in wb_invalidated_pessimistic_locks.iter() {
+            prop.insert_if_absent(start_ts, snap_version.into_inner());
+            invalidated_pessimistic_locks.insert(start_ts, snap_version.into_inner());
+        }
+
+        let prop_bin = prop.marshall();
+        shard
+            .properties
+            .set(INVALIDATED_PESSIMISTIC_LOCKS, &prop_bin);
+
+        let mut builder = ShardDataBuilder::new(old_data);
+        builder.set_invalidated_pessimistic_locks(invalidated_pessimistic_locks);
+        shard.set_data(builder.build());
     }
 
     fn merge_lock_txn_files(

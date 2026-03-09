@@ -428,6 +428,7 @@ pub struct MajorCompaction {
     // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
     ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
     blob_tables: Vec<u64>,
+    gc_invalidated_pessimistic_lock_start_tses: Vec<u64>,
     sst_config: TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
 }
@@ -2082,6 +2083,8 @@ impl Engine {
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
         let mut num_ln_files = 0;
+        let gc_invalidated_pessimistic_lock_start_tses =
+            shard.get_gc_invalidated_pessimistic_lock_start_tses();
         for (cf, shard_cf) in data.cfs.iter().enumerate() {
             let mut ssts_for_cf = vec![];
             for lh in &shard_cf.levels {
@@ -2102,12 +2105,17 @@ impl Engine {
                 "{} trigger_major_compaction skipped, no tables to compact", shard.tag();
                 "is_manual" => is_manual,
             );
-            if is_manual {
-                // Return empty change set to remove the manual compaction property.
+            if is_manual || !gc_invalidated_pessimistic_lock_start_tses.is_empty() {
+                // Return empty change set so apply can clear replicated properties that no
+                // longer need a physical rewrite.
                 let mut cs = pb::ChangeSet::new();
                 cs.set_shard_id(shard.id);
                 cs.set_shard_ver(shard.ver);
-                cs.set_major_compaction(pb::MajorCompaction::new());
+                let mut major = pb::MajorCompaction::new();
+                major
+                    .mut_gc_invalidated_pessimistic_lock_start_ts()
+                    .extend_from_slice(&gc_invalidated_pessimistic_lock_start_tses);
+                cs.set_major_compaction(major);
                 return Some(Ok(cs));
             } else {
                 return None;
@@ -2132,6 +2140,7 @@ impl Engine {
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
+            gc_invalidated_pessimistic_lock_start_tses,
             sst_config,
             bt_config,
         };
@@ -5036,6 +5045,7 @@ async fn compact_for_cf(
     sst_config: &TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
     keep_latest_obsolete_tombstone: bool,
+    gc_invalidated_pessimistic_lock_start_tses: &[u64],
     blob_tables: &HashMap<u64, BlobTable>,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
@@ -5083,6 +5093,13 @@ async fn compact_for_cf(
     };
     let mut cnt = 0;
     let mut last_key = BytesMut::new();
+    let gc_invalidated_pessimistic_lock_start_tses =
+        (cf == LOCK_CF && !gc_invalidated_pessimistic_lock_start_tses.is_empty()).then(|| {
+            gc_invalidated_pessimistic_lock_start_tses
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>()
+        });
     // Whether to skip the entry if it has the same key as the last entry iterated.
     // This will be set to true when:
     //   * The last entry is the latest version of a key that is before the GC safe
@@ -5144,6 +5161,21 @@ async fn compact_for_cf(
             // rest of the versions.
 
             skip_same_key = true;
+
+            if !val.is_deleted() {
+                if let Some(start_tses) = &gc_invalidated_pessimistic_lock_start_tses {
+                    let lock = txn_types::Lock::parse(val.get_value()).unwrap_or_else(|err| {
+                        panic!(
+                            "[{}] failed to parse lock during major compaction, key {:?}, err {:?}",
+                            shard_id, key, err
+                        )
+                    });
+                    if start_tses.contains(&lock.ts.into_inner()) {
+                        iter.next_all_version();
+                        continue;
+                    }
+                }
+            }
 
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
@@ -5372,6 +5404,7 @@ async fn l0_compact(
             l0_compaction.bt_config,
             //&None,
             true,
+            &[],
             &HashMap::new(),
             id_allocator,
         )
@@ -5426,6 +5459,7 @@ async fn l1_plus_compact(
         &l1_plus_compaction.sst_config,
         None,
         l1_plus_compaction.keep_latest_obsolete_tombstone,
+        &[],
         &HashMap::new(),
         id_allocator,
     )
@@ -5448,6 +5482,8 @@ async fn major_compact(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut ret = pb::MajorCompaction::new();
+    ret.mut_gc_invalidated_pessimistic_lock_start_ts()
+        .extend_from_slice(&major_compaction.gc_invalidated_pessimistic_lock_start_tses);
     // Always load existing blob tables so we can dereference blob refs during
     // compaction. When `bt_config` is None (blob disabled), `compact_for_cf`
     // will expand BlobRef into inline values, so it's safe to delete old blob
@@ -5520,6 +5556,7 @@ async fn major_compact(
             &major_compaction.sst_config,
             major_compaction.bt_config,
             false,
+            &major_compaction.gc_invalidated_pessimistic_lock_start_tses,
             &blob_tables,
             id_allocator,
         )

@@ -29,6 +29,7 @@ use crate::{
         get_table_id_from_data_bound, has_consistent_tracked_fts_indexes,
         keys_belong_to_same_table, merge_columnar_table_ids,
     },
+    util::{InvalidatedPessimisticLockPropertyHelper, InvalidatedPessimisticLocks},
     *,
 };
 
@@ -450,6 +451,7 @@ impl Engine {
                 old_shard.range,
             );
             old_shard.set_property(DEL_PREFIXES_KEY, &[]);
+            old_shard.del_property(INVALIDATED_PESSIMISTIC_LOCKS);
             let source_sc = get_shard_property(STORAGE_CLASS_KEY, source_snap.get_properties());
             old_shard.set_property(STORAGE_CLASS_KEY, source_sc.as_deref().unwrap_or_default());
             old_shard.set_data_opt(
@@ -493,6 +495,30 @@ impl Engine {
                 new_shard.keyspace_id,
             ) {
                 new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+            }
+            let mut invalidated_pessimistic_locks =
+                InvalidatedPessimisticLockPropertyHelper::from_property(
+                    old_shard.get_property(INVALIDATED_PESSIMISTIC_LOCKS),
+                )
+                .unwrap();
+            let source_invalidated_pessimistic_locks =
+                InvalidatedPessimisticLockPropertyHelper::from_property(
+                    get_shard_property(INVALIDATED_PESSIMISTIC_LOCKS, source_snap.get_properties())
+                        .map(Bytes::from),
+                )
+                .unwrap()
+                .into_invalidated_pessimistic_locks();
+            for (start_ts, flush_barrier) in source_invalidated_pessimistic_locks.iter() {
+                invalidated_pessimistic_locks.insert_if_absent(start_ts, flush_barrier);
+            }
+            let invalidated_pessimistic_locks_prop = invalidated_pessimistic_locks.marshall();
+            if invalidated_pessimistic_locks_prop.is_empty() {
+                new_shard.del_property(INVALIDATED_PESSIMISTIC_LOCKS);
+            } else {
+                new_shard.set_property(
+                    INVALIDATED_PESSIMISTIC_LOCKS,
+                    &invalidated_pessimistic_locks_prop,
+                );
             }
 
             let source_sc_spec = StorageClassSpec::unmarshal(
@@ -601,6 +627,15 @@ impl Engine {
             let mut schema_version = old_data.schema_version;
             let mut restore_version = old_data.restore_version;
             let mut schema_file = old_data.schema_file.clone();
+            let source_invalidated_pessimistic_locks = InvalidatedPessimisticLocks::from_property(
+                get_shard_property(INVALIDATED_PESSIMISTIC_LOCKS, source_snap.get_properties())
+                    .map(Bytes::from),
+            )
+            .unwrap();
+            let mut invalidated_pessimistic_locks = old_data.invalidated_pessimistic_locks.clone();
+            for (start_ts, flush_barrier) in source_invalidated_pessimistic_locks.iter() {
+                invalidated_pessimistic_locks.insert(start_ts, flush_barrier);
+            }
             // If the target shard has no schema file and the source has schema file, we
             // should merge the schema file to target.
             if schema_file.is_none() && source.schema_file.is_some() {
@@ -637,6 +672,7 @@ impl Engine {
             builder.set_cfs(new_cfs);
             builder.set_unloaded_tbls(unloaded_tbls);
             builder.set_lock_txn_files(lock_txn_files);
+            builder.set_invalidated_pessimistic_locks(invalidated_pessimistic_locks);
             builder.set_columnar_levels(columnar_levels);
             builder.set_schema(schema_version, restore_version, schema_file);
             builder.set_vector_indexes(vector_indexes);

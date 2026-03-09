@@ -1,25 +1,41 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::bail;
+use bytes::Bytes;
 use cloud_encryption::EncryptionKey;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use rstest::rstest;
 
 use crate::{
-    GLOBAL_SHARD_END_KEY, LOCK_CF, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
+    GLOBAL_SHARD_END_KEY, INVALIDATED_PESSIMISTIC_LOCKS, LOCK_CF, TXN_FILE_REF, UserMeta, WRITE_CF,
+    WriteBatch,
     dfs::{self, FileType},
+    shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table::{
-        InnerKey, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT, PessimisticAction, TxnChunkBuilder,
-        TxnCtx, TxnFile, TxnFileId,
+        ChecksumType, InnerKey, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT, PessimisticAction,
+        SnapVersion, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+        file::InMemFile,
+        sstable::{BlockCache, SsTable, builder::Builder},
+        table,
     },
     tests::{
         DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, TestEngine, generate_encryption_key, new_test_engine_opt,
         write_data,
     },
-    util::test_util::KeyBuilder,
+    util::{
+        InvalidatedPessimisticLockPropertyHelper, InvalidatedPessimisticLocks,
+        test_util::KeyBuilder,
+    },
 };
 
 #[rstest]
@@ -309,6 +325,101 @@ fn test_txn_file_multiple(
     verify_write(&engine, 100, 500, kb);
 }
 
+#[test]
+fn test_invalidated_pessimistic_locks_are_ignored_in_memtable() {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let kb = engine.key_builder();
+    let start_ts = 1000;
+
+    let mut wb = WriteBatch::new(1);
+    for i in 0..4 {
+        let key = kb.i_to_outer_key(i);
+        let lock = make_pessimistic_lock(kb.i_to_outer_key(0), kb.i_to_key(i), start_ts);
+        wb.put(LOCK_CF, &key, &lock, 0, &[], 0);
+    }
+    write_data(wb, &tx);
+
+    let mut invalidated_pessimistic_locks =
+        InvalidatedPessimisticLockPropertyHelper::from_property(None).unwrap();
+    invalidated_pessimistic_locks.insert_if_absent(start_ts, 0);
+    let mut wb = WriteBatch::new(1);
+    wb.set_property(
+        INVALIDATED_PESSIMISTIC_LOCKS,
+        &invalidated_pessimistic_locks.marshall(),
+    );
+    write_data(wb, &tx);
+
+    let shard = engine.get_shard(1).unwrap();
+    assert!(shard.get_data().has_invalidated_pessimistic_locks());
+    assert!(
+        shard
+            .get_data()
+            .get_invalidated_pessimistic_locks()
+            .contains(start_ts)
+    );
+
+    let snap = engine.get_snap_access(1).unwrap();
+    for i in 0..4 {
+        let key = kb.i_to_outer_key(i);
+        assert!(!snap.get(LOCK_CF, &key, 0).is_valid());
+    }
+    let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
+    it.rewind();
+    assert!(!it.valid());
+}
+
+#[test]
+fn test_major_compaction_cleans_invalidated_pessimistic_locks() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let shard = engine.get_shard(1).unwrap();
+    let kb = engine.key_builder();
+    let start_ts = 2000;
+
+    let mut lock_cf_builder = ShardCfBuilder::new(LOCK_CF);
+    lock_cf_builder.add_table(new_hidden_lock_cf_table(&engine, 11, 0, 8, start_ts), 2);
+
+    let mut invalidated_pessimistic_locks = InvalidatedPessimisticLocks::default();
+    invalidated_pessimistic_locks.insert(start_ts, 100);
+    let mut invalidated_pessimistic_locks_prop =
+        InvalidatedPessimisticLockPropertyHelper::from_property(None).unwrap();
+    invalidated_pessimistic_locks_prop.insert_if_absent(start_ts, 100);
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([
+        ShardCf::new(WRITE_CF),
+        lock_cf_builder.build(),
+        ShardCf::new(2),
+    ]);
+    builder.set_invalidated_pessimistic_locks(invalidated_pessimistic_locks);
+    builder.set_persisted_version(SnapVersion::new(100, 100));
+    shard.set_data(builder.build());
+    shard.set_property(
+        INVALIDATED_PESSIMISTIC_LOCKS,
+        &invalidated_pessimistic_locks_prop.marshall(),
+    );
+    shard.refresh_states();
+
+    let snap = engine.get_snap_access(1).unwrap();
+    for i in 0..8 {
+        let key = kb.i_to_outer_key(i);
+        assert!(!snap.get(LOCK_CF, &key, 0).is_valid());
+    }
+    let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
+    it.rewind();
+    assert!(!it.valid());
+
+    engine.trigger_compact(shard.id_ver());
+    let ok = wait_until(5, || {
+        let shard = engine.get_shard(1).unwrap();
+        shard.get_property(INVALIDATED_PESSIMISTIC_LOCKS).is_none()
+            && !shard.get_data().has_invalidated_pessimistic_locks()
+            && shard.get_stats().cfs[LOCK_CF].levels[1].entries == 0
+    });
+    assert!(ok, "wait hidden pessimistic lock cleanup timeout");
+}
+
 pub(crate) fn build_txn_chunk<OpF: Fn(usize) -> u8>(
     engine: &TestEngine,
     start: usize,
@@ -471,4 +582,66 @@ fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) 
         i += 1;
     }
     assert_eq!(i, end);
+}
+
+fn make_pessimistic_lock(primary: Vec<u8>, short_value: Vec<u8>, start_ts: u64) -> Vec<u8> {
+    let mut lock = txn_types::Lock::new(
+        txn_types::LockType::Put,
+        primary,
+        start_ts.into(),
+        3000,
+        Some(short_value),
+        0.into(),
+        100,
+        (start_ts + 1).into(),
+    );
+    lock.for_update_ts = (start_ts + 10).into();
+    lock.to_bytes()
+}
+
+fn new_hidden_lock_cf_table(
+    engine: &TestEngine,
+    id: u64,
+    begin: usize,
+    end: usize,
+    start_ts: u64,
+) -> SsTable {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+
+    let mut builder = Builder::new(id, block_size, comp_tp, comp_lvl, ChecksumType::Crc32, None);
+    builder.set_is_lock_cf();
+    for i in begin..end {
+        let inner_key = engine.key_builder.i_to_inner_key(i);
+        let lock = make_pessimistic_lock(
+            engine.key_builder.i_to_outer_key(0),
+            engine.key_builder.i_to_key(i),
+            start_ts,
+        );
+        let value = table::Value::new_with_meta_version(0, start_ts, 0, &lock);
+        builder.add(inner_key.as_ref(), &value, None).unwrap();
+    }
+    let mut data_buf = Vec::new();
+    builder.finish(0, &mut data_buf).unwrap();
+    let data = Bytes::from(data_buf);
+    let fs = engine.fs.as_ref();
+    let runtime = fs.get_runtime();
+    runtime
+        .block_on(fs.create(id, data.clone(), dfs::Options::default()))
+        .unwrap();
+    let f = InMemFile::new(id, data);
+    SsTable::new(Arc::new(f), BlockCache::None, None).unwrap()
+}
+
+fn wait_until(seconds: u64, f: impl Fn() -> bool) -> bool {
+    let begin = Instant::now();
+    let timeout = Duration::from_secs(seconds);
+    while begin.elapsed() < timeout {
+        if f() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
 }

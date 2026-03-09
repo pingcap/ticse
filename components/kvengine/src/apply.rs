@@ -850,6 +850,9 @@ impl EngineCore {
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(new_cfs);
         shard.set_data(builder.build());
+        shard.clear_invalidated_pessimistic_locks(
+            comp.get_gc_invalidated_pessimistic_lock_start_ts(),
+        );
         self.remove_dfs_files(shard, del_file_is_subrange);
         shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
     }

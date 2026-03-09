@@ -238,6 +238,8 @@ Some properties affect behavior and need special handling:
 - `TRIM_OVER_BOUND` triggers compaction trimming at range boundaries.
 - `MANUAL_MAJOR_COMPACTION` schedules a major compaction.
 - `TXN_FILE_REF` updates lock txn files and commit/rollback tracking.
+- `INVALIDATED_PESSIMISTIC_LOCKS` marks persisted pessimistic lock rows invalid by start_ts
+  until major compaction has physically removed them.
 
 Key behavior:
 
@@ -710,6 +712,8 @@ Why:
 - Major compaction merges all levels into a target level.
 - Can be triggered manually via property.
 - Used for aggressive GC and reclaiming dead versions.
+- Also clears hidden pessimistic lock markers after it drops matching lock-CF
+  rows, but only when no memtable at or below the marker flush barrier remains.
 
 ### 16.4 Tombstone-Based GC
 
@@ -921,6 +925,8 @@ Why:
 
 - Read path checks txn files for lock CF before memtables.
 - This ensures lock visibility is correct even when lock data is offloaded.
+- Read path also consults hidden pessimistic lock markers and ignores physical
+  lock rows whose `start_ts` has been hidden by txn-file prewrite cleanup.
 
 ## 22. Split, Prepare-Merge, Commit-Merge
 

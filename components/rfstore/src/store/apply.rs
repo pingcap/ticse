@@ -18,14 +18,12 @@ use cloud_encryption::EncryptionKey;
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PendingFileType,
-    PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta,
-    WRITE_CF, WriteBatch, encode_extra_txn_status_key, get_shard_property, mvcc,
-    table::{
-        BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnCtx, TxnFile, TxnFileId,
-        memtable::WriteBatchEntry,
-    },
-    util::PropertiesHelper,
+    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, INVALIDATED_PESSIMISTIC_LOCKS,
+    LOCK_CF, PendingFileType, PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
+    TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch, encode_extra_txn_status_key, get_shard_property,
+    mvcc,
+    table::{InnerKey, memtable::WriteBatchEntry},
+    util::{InvalidatedPessimisticLockPropertyHelper, PropertiesHelper},
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
@@ -786,35 +784,20 @@ impl Applier {
             if !txn_file_ref.get_chunk_ids().is_empty()
                 && lock_txn_file_opt.as_ref().is_none_or(|t| t.is_empty())
             {
-                let start = Instant::now_coarse();
                 let lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
                 if !lock.for_update_ts.is_zero() {
-                    let snap = engine
-                        .get_shard(self.region_id())
-                        .unwrap()
-                        .new_snap_access();
-                    let txn_chunk_manager = engine.get_txn_chunk_manager();
-                    // this is a pessimistic txn, need to delete the pessimistic locks in this write
-                    // batch.
-                    let mut txn_chunks = vec![];
-                    for &chunk_id in &txn_file_ref.chunk_ids {
-                        let txn_chunk = txn_chunk_manager.get(chunk_id).unwrap();
-                        txn_chunks.push(txn_chunk);
-                    }
-                    let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
-                    let id = TxnFileId::new(
-                        self.region_id(),
-                        txn_file_ref.shard_ver,
-                        txn_file_ref.start_ts,
+                    let mut invalidated_pessimistic_locks =
+                        InvalidatedPessimisticLockPropertyHelper::from_property(
+                            wb.get_property(INVALIDATED_PESSIMISTIC_LOCKS).cloned(),
+                        )
+                        .unwrap();
+                    invalidated_pessimistic_locks.insert_if_absent(txn_file_ref.start_ts, 0);
+                    let invalidated_pessimistic_locks_bin =
+                        invalidated_pessimistic_locks.marshall();
+                    wb.set_property(
+                        INVALIDATED_PESSIMISTIC_LOCKS,
+                        &invalidated_pessimistic_locks_bin,
                     );
-                    let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
-                    let mut checker = CollectPessimisticLockChecker::default();
-                    txn_file.iter_check_entries(snap.data_bound(), &mut checker);
-                    let dur = start.saturating_elapsed();
-                    info!("apply prepare txn_file, collect pessimistic locks"; "tag" => self.tag(), "count" => checker.locks.len(), "dur" => ?dur);
-                    for lock in checker.locks {
-                        wb.delete(LOCK_CF, &lock, 0);
-                    }
                 }
             }
             // try to update the primary key ttl
@@ -3004,22 +2987,6 @@ impl PausedApplyQueue {
     pub fn sort_and_dedup_paused_seqs(&mut self) {
         self.paused_sequences.sort();
         self.paused_sequences.dedup();
-    }
-}
-
-#[derive(Default)]
-struct CollectPessimisticLockChecker {
-    locks: Vec<Vec<u8>>,
-}
-
-#[maybe_async::async_trait]
-impl EntryChecker for CollectPessimisticLockChecker {
-    #[maybe_async]
-    async fn check(&mut self, _op: u8, action: u8, key: InnerKey<'_>) -> bool {
-        if action == PessimisticAction::DoCheck as u8 {
-            self.locks.push(key.to_vec());
-        }
-        true
     }
 }
 

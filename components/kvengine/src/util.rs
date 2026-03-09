@@ -11,7 +11,8 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
+    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, INVALIDATED_PESSIMISTIC_LOCKS, ShardMeta,
+    ShardTag, UserMeta,
     table::{SnapVersion, TxnFile},
 };
 
@@ -192,7 +193,7 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 
 /// Helper for merging or splitting properties.
 ///
-/// Currently only delete prefixes are handled.
+/// Currently delete prefixes and hidden pessimistic lock markers are handled.
 ///
 /// Splitting properties is necessary for the following scenarios:
 /// 1. `preprocess_pending_splits` (`build_split_pb`).
@@ -204,6 +205,7 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 ///    merging backup regions).
 pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
+    invalidated_pessimistic_locks: InvalidatedPessimisticLockPropertyHelper,
 
     /// Prefix of shard range, see `ShardRange::prefix()`.
     range_prefix: Vec<u8>,
@@ -217,19 +219,31 @@ impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
         Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
+            meta.get_property(INVALIDATED_PESSIMISTIC_LOCKS),
             meta.range.keyspace_id,
             meta.range.keyspace_prefix().to_owned(),
         )
     }
 
-    fn new(del_prefixes_bytes: Option<Bytes>, keyspace_id: u32, range_prefix: Vec<u8>) -> Self {
+    fn new(
+        del_prefixes_bytes: Option<Bytes>,
+        invalidated_pessimistic_locks_bytes: Option<Bytes>,
+        keyspace_id: u32,
+        range_prefix: Vec<u8>,
+    ) -> Self {
         let del_prefixes = if let Some(bs) = del_prefixes_bytes {
             DeletePrefixes::unmarshal(bs.chunk(), keyspace_id)
         } else {
             DeletePrefixes::new_with_keyspace_id(keyspace_id)
         };
+        let invalidated_pessimistic_locks =
+            InvalidatedPessimisticLockPropertyHelper::from_property(
+                invalidated_pessimistic_locks_bytes,
+            )
+            .unwrap();
         Self {
             del_prefixes,
+            invalidated_pessimistic_locks,
             range_prefix,
             rewrite_range_prefix: false,
         }
@@ -244,13 +258,19 @@ impl PropertiesHelper {
             other
                 .get_property(DEL_PREFIXES_KEY)
                 .map(|prop| prop.to_vec()),
+            other.get_property(INVALIDATED_PESSIMISTIC_LOCKS),
             other.range.keyspace_id,
         );
     }
 
     // TODO: pub fn merge_shard(..)
 
-    fn merge(&mut self, del_prefixes_bytes: Option<Vec<u8>>, keyspace_id: u32) {
+    fn merge(
+        &mut self,
+        del_prefixes_bytes: Option<Vec<u8>>,
+        invalidated_pessimistic_locks: Option<Bytes>,
+        keyspace_id: u32,
+    ) {
         // `self.del_prefixes.inner_key_off` & `inner_key_off` are not necessarily
         // equal.
         if let Some(bs) = del_prefixes_bytes {
@@ -263,6 +283,15 @@ impl PropertiesHelper {
             }
             self.del_prefixes.merge(&del_prefixes);
         }
+        if let Some(invalidated_pessimistic_locks) = invalidated_pessimistic_locks {
+            let locks =
+                InvalidatedPessimisticLocks::from_property(Some(invalidated_pessimistic_locks))
+                    .unwrap();
+            for (start_ts, flush_barrier) in locks.iter() {
+                self.invalidated_pessimistic_locks
+                    .insert_if_absent(start_ts, flush_barrier);
+            }
+        }
     }
 
     pub fn build_to_shard_meta(&self, meta: &mut ShardMeta) {
@@ -273,6 +302,13 @@ impl PropertiesHelper {
                 self.del_prefixes
             );
             meta.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
+        }
+        let invalidated_pessimistic_locks = self.invalidated_pessimistic_locks.marshall();
+        if !invalidated_pessimistic_locks.is_empty() {
+            meta.set_property(
+                INVALIDATED_PESSIMISTIC_LOCKS,
+                &invalidated_pessimistic_locks,
+            );
         }
     }
 
@@ -290,6 +326,13 @@ impl PropertiesHelper {
         if !split_del_prefixes.is_empty() {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
+        }
+        let invalidated_pessimistic_locks = self.invalidated_pessimistic_locks.marshall();
+        if !invalidated_pessimistic_locks.is_empty() {
+            props
+                .mut_keys()
+                .push(INVALIDATED_PESSIMISTIC_LOCKS.to_owned());
+            props.mut_values().push(invalidated_pessimistic_locks);
         }
     }
 }
@@ -411,6 +454,138 @@ impl TxnFileRefPropertyHelper {
     /// Iterate over the txn file refs.
     pub fn mut_txn_file_refs(&mut self) -> impl std::iter::Iterator<Item = &mut TxnFileRef> {
         self.txn_file_refs.txn_file_refs.iter_mut()
+    }
+}
+
+#[derive(Debug)]
+pub struct InvalidatedPessimisticLockPropertyHelper {
+    invalidated_pessimistic_locks: kvenginepb::InvalidatedPessimisticLocks,
+}
+
+impl InvalidatedPessimisticLockPropertyHelper {
+    pub fn from_property(data: Option<Bytes>) -> crate::Result<Self> {
+        let mut invalidated_pessimistic_locks = kvenginepb::InvalidatedPessimisticLocks::new();
+        if let Some(data) = data {
+            invalidated_pessimistic_locks
+                .merge_from_bytes(&data)
+                .map_err(|err| -> crate::Error {
+                    box_err!(
+                        "failed to unmarshal InvalidatedPessimisticLocks: {:?}, data: {}",
+                        err,
+                        &Value::value(&data)
+                    )
+                })?;
+        }
+        Ok(Self {
+            invalidated_pessimistic_locks,
+        })
+    }
+
+    pub fn marshall(&self) -> Vec<u8> {
+        self.invalidated_pessimistic_locks.write_to_bytes().unwrap()
+    }
+
+    pub fn insert_if_absent(&mut self, start_ts: u64, flush_barrier: u64) -> bool {
+        let mut locks = self.invalidated_pessimistic_locks.take_locks().into_vec();
+        if let Some(lock) = locks.iter_mut().find(|lock| lock.start_ts == start_ts) {
+            if lock.flush_barrier == 0 && flush_barrier != 0 {
+                lock.flush_barrier = flush_barrier;
+            }
+            self.invalidated_pessimistic_locks.set_locks(locks.into());
+            return false;
+        }
+
+        let mut lock = kvenginepb::InvalidatedPessimisticLock::new();
+        lock.set_start_ts(start_ts);
+        lock.set_flush_barrier(flush_barrier);
+        locks.push(lock);
+        self.invalidated_pessimistic_locks.set_locks(locks.into());
+        true
+    }
+
+    pub fn remove_start_tses(&mut self, start_tses: &[u64]) -> bool {
+        if start_tses.is_empty() {
+            return false;
+        }
+        let mut locks = self.invalidated_pessimistic_locks.take_locks().into_vec();
+        let original_len = locks.len();
+        locks.retain(|lock| !start_tses.contains(&lock.start_ts));
+        self.invalidated_pessimistic_locks.set_locks(locks.into());
+        original_len != self.invalidated_pessimistic_locks.get_locks().len()
+    }
+
+    pub fn into_invalidated_pessimistic_locks(self) -> InvalidatedPessimisticLocks {
+        let inner = self
+            .invalidated_pessimistic_locks
+            .locks
+            .into_iter()
+            .map(|lock| (lock.start_ts, lock.flush_barrier))
+            .collect();
+        InvalidatedPessimisticLocks { inner }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct InvalidatedPessimisticLocks {
+    inner: HashMap<u64 /* txn start_ts */, u64 /* flush_barrier */>,
+}
+
+impl fmt::Display for InvalidatedPessimisticLocks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let txns = self.inner.keys().take(5).collect::<Vec<_>>();
+        write!(f, "{{ len:{}, txns:{:?} }}", self.inner.len(), txns)
+    }
+}
+
+impl InvalidatedPessimisticLocks {
+    pub fn from_property(data: Option<Bytes>) -> crate::Result<Self> {
+        InvalidatedPessimisticLockPropertyHelper::from_property(data)
+            .map(Self::from_property_helper)
+    }
+
+    fn from_property_helper(helper: InvalidatedPessimisticLockPropertyHelper) -> Self {
+        helper.into_invalidated_pessimistic_locks()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline]
+    pub fn contains(&self, start_ts: u64) -> bool {
+        self.inner.contains_key(&start_ts)
+    }
+
+    #[inline]
+    pub fn flush_barrier(&self, start_ts: u64) -> Option<u64> {
+        self.inner.get(&start_ts).copied()
+    }
+
+    pub fn insert(&mut self, start_ts: u64, flush_barrier: u64) {
+        self.inner
+            .entry(start_ts)
+            .and_modify(|barrier| {
+                if *barrier == 0 && flush_barrier != 0 {
+                    *barrier = flush_barrier;
+                }
+            })
+            .or_insert(flush_barrier);
+    }
+
+    pub fn remove(&mut self, start_ts: u64) -> bool {
+        self.inner.remove(&start_ts).is_some()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.inner
+            .iter()
+            .map(|(&start_ts, &flush_barrier)| (start_ts, flush_barrier))
     }
 }
 
@@ -638,9 +813,10 @@ mod tests {
             .merge_prefix(b"x0101033")
             .merge_prefix(b"x0101066");
 
-        let mut helper = PropertiesHelper::new(Some(dp0.marshal().into()), 1, b"x000".to_vec());
+        let mut helper =
+            PropertiesHelper::new(Some(dp0.marshal().into()), None, 1, b"x000".to_vec());
         helper.set_rewrite_range_prefix(true);
-        helper.merge(Some(dp1.marshal()), 1);
+        helper.merge(Some(dp1.marshal()), None, 1);
         assert_eq!(
             helper.del_prefixes.prefixes,
             vec![
@@ -654,7 +830,7 @@ mod tests {
         let dp2 = DeletePrefixes::new_with_keyspace_id(1)
             .merge_prefix(b"x020101")
             .merge_prefix(b"x0201077");
-        helper.merge(Some(dp2.marshal()), 1);
+        helper.merge(Some(dp2.marshal()), None, 1);
         assert_eq!(
             helper.del_prefixes.prefixes,
             vec![
