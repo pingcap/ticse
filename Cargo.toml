@@ -59,6 +59,7 @@ byteorder = { workspace = true }
 bytes = { workspace = true }
 case_macros = { workspace = true }
 chrono = { workspace = true }
+causal_ts = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }

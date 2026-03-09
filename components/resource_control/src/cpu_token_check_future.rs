@@ -197,7 +197,7 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
                             // Allocation succeeded, return to executing
                             // Rate-limit log: always print in debug mode, otherwise every 5 seconds
                             let should_log =
-                                if this.token_handle.config.as_ref().map_or(false, |c| c.debug) {
+                                if this.token_handle.config.as_ref().is_some_and(|c| c.debug) {
                                     true
                                 } else {
                                     let mut last_log = this
@@ -283,7 +283,7 @@ impl<F: Future> Future for CpuTokenCheckFuture<F> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{atomic::AtomicU64, RwLock};
+    use std::sync::{RwLock, atomic::AtomicU64};
 
     use super::*;
     use crate::CpuTokenBucket;

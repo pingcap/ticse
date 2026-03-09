@@ -2,8 +2,8 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -14,14 +14,14 @@ use tikv_util::info;
 use crate::{
     cpu_config::CpuThrottleConfig,
     metrics::{
-        keyspace_label, remove_keyspace_label, CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT,
-        CPU_THROTTLE_BURST_TOKENS_USED, CPU_THROTTLE_FAIR_ALLOCATIONS,
-        CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE, CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY,
-        CPU_THROTTLE_GLOBAL_REFILL_RATE, CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE,
-        CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY, CPU_THROTTLE_KEYSPACE_DEBT_US,
-        CPU_THROTTLE_KEYSPACE_INFLIGHT_US, CPU_THROTTLE_KEYSPACE_REFILL_RATE,
-        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_TOKEN_RUNTIME_ALLOCATIONS,
-        CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM,
+        CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT, CPU_THROTTLE_BURST_TOKENS_USED,
+        CPU_THROTTLE_FAIR_ALLOCATIONS, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
+        CPU_THROTTLE_GLOBAL_BUCKET_CAPACITY, CPU_THROTTLE_GLOBAL_REFILL_RATE,
+        CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE, CPU_THROTTLE_KEYSPACE_BUCKET_CAPACITY,
+        CPU_THROTTLE_KEYSPACE_DEBT_US, CPU_THROTTLE_KEYSPACE_INFLIGHT_US,
+        CPU_THROTTLE_KEYSPACE_REFILL_RATE, CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS,
+        CPU_TOKEN_RUNTIME_ALLOCATIONS, CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label,
+        remove_keyspace_label,
     },
 };
 
@@ -875,10 +875,7 @@ impl CpuTokenHandle {
 
             if bucket.try_allocate(additional_us) {
                 // Keyspace allocation succeeded
-                let enforce_global = self
-                    .config
-                    .as_ref()
-                    .map_or(false, |c| c.enforce_global_limit);
+                let enforce_global = self.config.as_ref().is_some_and(|c| c.enforce_global_limit);
                 let mut global_tracked = false;
                 if enforce_global {
                     if !self.global_bucket.try_allocate(additional_us) {
@@ -955,7 +952,7 @@ impl CpuTokenHandle {
                         .store(old_global + additional_us, Ordering::Release);
 
                     // Log based on debug mode
-                    let should_log = if self.config.as_ref().map_or(false, |c| c.debug) {
+                    let should_log = if self.config.as_ref().is_some_and(|c| c.debug) {
                         true
                     } else {
                         let mut last_log = self.last_dynamic_burst_log.write().unwrap();
@@ -3029,7 +3026,7 @@ mod tests {
     /// succeed (total reserved 800 µs ≪ cap 9 999 µs).
     #[test]
     fn test_burst_global_concurrent_window_transition() {
-        use std::sync::{atomic::AtomicU64, Barrier};
+        use std::sync::{Barrier, atomic::AtomicU64};
 
         let interval_ms: u64 = 10;
         let tracker = Arc::new(BurstUsageTracker::new(interval_ms));

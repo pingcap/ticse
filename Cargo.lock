@@ -10581,6 +10581,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "case_macros",
+ "causal_ts",
  "chrono",
  "cloud_server",
  "codec",

@@ -3,8 +3,8 @@
 use std::{
     ops::{Add, Deref, Sub},
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, Ordering::Relaxed},
         Arc, RwLock,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -13,8 +13,8 @@ use dashmap::DashMap;
 use tikv_util::{deadline::DeadlineError, error, info};
 
 use crate::{
-    metrics::keyspace_label, AtomicDuration, AtomicTime, Config, CpuThrottleManager,
-    ServiceLimitFetcher, ThrottleError, TimeUnit, ACTIVE_KEYSPACE_READ_BYTES,
+    ACTIVE_KEYSPACE_READ_BYTES, AtomicDuration, AtomicTime, Config, CpuThrottleManager,
+    ServiceLimitFetcher, ThrottleError, TimeUnit, metrics::keyspace_label,
 };
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);

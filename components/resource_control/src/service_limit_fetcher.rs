@@ -3,8 +3,8 @@
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -21,9 +21,9 @@ use crate::{
     cpu_config::CpuThrottleConfig,
     cpu_throttle::CpuThrottleManager,
     metrics::{
-        keyspace_label, remove_keyspace_label, SERVICE_LIMIT_FETCH_DURATION,
-        SERVICE_LIMIT_FETCH_TOTAL, SERVICE_LIMIT_KEYSPACE_QUOTA_US, SERVICE_LIMIT_KEYSPACE_VALUE,
-        SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP,
+        SERVICE_LIMIT_FETCH_DURATION, SERVICE_LIMIT_FETCH_TOTAL, SERVICE_LIMIT_KEYSPACE_QUOTA_US,
+        SERVICE_LIMIT_KEYSPACE_VALUE, SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP, keyspace_label,
+        remove_keyspace_label,
     },
 };
 
@@ -313,7 +313,7 @@ impl ServiceLimitFetcher {
             self.pd_client.get_security_mgr(),
         )
         .ok()?;
-        client.set_retry_timeout(self.request_timeout);
+        client.set_timeout(self.request_timeout, self.request_timeout);
         Some(client)
     }
 
@@ -372,7 +372,7 @@ impl ServiceLimitFetcher {
                     state,
                 }))
             }
-            Err(err) => Err(err),
+            Err(err) => Err(Box::new(err)),
         }
     }
 

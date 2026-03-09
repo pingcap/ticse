@@ -40,11 +40,11 @@ use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
-    CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle, KeyspaceReadLimiter, Metric, ReadLimiter,
-    Resource, ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
     CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
     CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_TOKEN_RETRY_COUNT,
-    CPU_TOKEN_WAIT_DURATION_HISTOGRAM, REQUEST_WAIT_HISTOGRAM_VEC,
+    CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle,
+    KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
+    ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
     FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
@@ -1150,7 +1150,7 @@ impl<E: Engine> Endpoint<E> {
                 severity: Severity::Normal,
             }));
             if let Some(keyspace_read_limiter) = &keyspace_read_limiter {
-                keyspace_read_limiter.consume(processed_size)
+                keyspace_read_limiter.consume_bytes(processed_size)
             }
         }
         Ok(resp)

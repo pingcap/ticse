@@ -8,10 +8,10 @@ use std::{
 use tikv_util::{info, sys::SysQuota, warn};
 
 use crate::{
-    metrics::{keyspace_label, CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE},
+    ACTIVE_KEYSPACE_READ_BYTES, Config, CpuThrottleConfig, ReadLimiter, ResourceEvent, Severity,
+    SeverityThreshold, TransferLeaderLimiter,
+    metrics::{CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE, keyspace_label},
     usage::{KeyspaceInstantUsages, Usages},
-    Config, CpuThrottleConfig, ReadLimiter, ResourceEvent, Severity, SeverityThreshold,
-    TransferLeaderLimiter, ACTIVE_KEYSPACE_READ_BYTES,
 };
 
 #[async_trait::async_trait]

@@ -26,7 +26,7 @@ use rustls::{
     sign::{CertifiedKey, any_supported_type},
 };
 use rustls_pemfile::Item;
-use tikv_util::{Either, debug, error, time::Instant};
+use tikv_util::{Either, box_err, debug, error, time::Instant};
 
 use crate::{SecurityConfig, SecurityManager, metrics::HYPER_RELOAD_CERT_COUNTER};
 
