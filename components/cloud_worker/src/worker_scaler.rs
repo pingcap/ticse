@@ -959,7 +959,7 @@ impl WorkerScaler {
         }
         let pod = pod.unwrap();
         let ready = {
-            let worker_pod = locked_worker_pod.write().await;
+            let mut worker_pod = locked_worker_pod.write().await;
             worker_pod.init(task_id, &pod)
         };
         self.refresh_launch_metrics().await;
@@ -972,7 +972,7 @@ impl WorkerScaler {
             warn!("check svc {} err {:?}", svc_name, err);
             return;
         }
-        let mut worker_pod = locked_worker_pod.write().await;
+        let worker_pod = locked_worker_pod.write().await;
 
         // `canceled` flag will be set. We did not clean up the task
         // immediately, this way we can ensure that the pod can survive for
