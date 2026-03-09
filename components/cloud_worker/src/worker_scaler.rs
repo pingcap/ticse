@@ -302,18 +302,12 @@ impl WorkerPod {
     fn mark_waiting_capacity(&mut self) {
         let now = chrono::Utc::now().timestamp();
         self.launch_state = WorkerLaunchState::WaitingCapacity;
-        if self.created_at == 0 {
-            self.created_at = now;
-        }
         self.updated_at = now;
     }
 
     fn mark_waiting_pod_ready(&mut self, task_id: &str) {
         let now = chrono::Utc::now().timestamp();
         self.launch_state = WorkerLaunchState::WaitingPodReady;
-        if self.created_at == 0 {
-            self.created_at = now;
-        }
         self.updated_at = now;
         self.svc_name = new_worker_svc_name(task_id);
     }
@@ -326,9 +320,12 @@ impl WorkerPod {
                     if ready_condition.status == "True" {
                         if let Some(t) = &ready_condition.last_transition_time {
                             self.launch_state = WorkerLaunchState::Ready;
-                            self.created_at = self.created_at.max(t.0.timestamp());
-                            self.started_at = t.0.timestamp();
-                            self.updated_at = t.0.timestamp();
+                            let ready_at = t.0.timestamp();
+                            if self.created_at == 0 {
+                                self.created_at = ready_at;
+                            }
+                            self.started_at = ready_at;
+                            self.updated_at = ready_at;
                             self.svc_name = new_worker_svc_name(task_id);
                             return true;
                         }
@@ -1471,7 +1468,7 @@ mod tests {
         let mut worker_pod = WorkerPod::new(pod_name.clone());
         worker_pod.mark_waiting_capacity();
         assert_eq!(worker_pod.launch_state, WorkerLaunchState::WaitingCapacity);
-        assert!(worker_pod.created_at > 0);
+        assert_eq!(worker_pod.created_at, 0);
 
         let mut pod = Pod::default();
         pod.metadata.name = Some(pod_name);
@@ -1492,6 +1489,7 @@ mod tests {
         }]);
         assert!(worker_pod.init(task_id, &pod));
         assert_eq!(worker_pod.launch_state, WorkerLaunchState::Ready);
+        assert_eq!(worker_pod.created_at, now.timestamp());
         assert!(worker_pod.is_ready());
         assert!(!worker_pod.is_starting());
     }
