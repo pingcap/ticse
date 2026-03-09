@@ -2258,11 +2258,14 @@ impl StatusServer {
     /// Get `EncryptionMeta` for the given keyspace_id or region id.
     ///
     /// This endpoint is intended for other components (e.g. CDC) to fetch
-    /// encryption meta from TiKV for decrypting external data.
+    /// encryption meta from TiKV for encrypting or decrypting external data.
     ///
-    /// For keyspace requests, `latest_unstable=true` selects PD's
-    /// `next_file_id` (if any) according to the keyspace encryption rollout
-    /// state.
+    /// For keyspace requests, `latest_unstable` defaults to `false`, which
+    /// returns the old stable encryption config if a rollout is still in
+    /// progress. When `latest_unstable=true`, the latest pending-rollout meta
+    /// is returned even if it has not been rolled out to all regions in the
+    /// keyspace yet. For external components, sticking to the default is
+    /// usually the right choice.
     ///
     /// Response:
     /// - Default: protobuf (`application/protobuf`)
