@@ -23,6 +23,7 @@ use collections::{HashMap, HashMapExt, HashSet};
 use http::{Method, StatusCode, header::CONTENT_TYPE, request::Parts};
 use hyper::{Body, Response};
 use protobuf::Message;
+use serde::{Deserialize, Serialize};
 use spfresh::{
     DistanceMetric, VectorRef,
     childkey::ChildKey,
@@ -35,7 +36,7 @@ use spfresh::{
 };
 use spfreshpb::{VectorSearchRequest, VectorSearchResponse, VectorSearchRow, VectorSearchStats};
 use tikv_client::{KvPair, Timestamp, TimestampExt, TransactionOptions, Value};
-use tikv_util::{time::Instant, warn};
+use tikv_util::{config::ReadableDuration, time::Instant, warn};
 
 use crate::{
     common::{get_param, make_response},
@@ -62,9 +63,10 @@ const MAX_TOP_K: u32 = 1024;
 const MAX_QUERY_DIMS: usize = 4096;
 const MAX_REQUIRED_COLUMNS: usize = 256;
 const MAX_OVERSAMPLE_FACTOR: u32 = 16;
-const DEFAULT_BASE_BEAM_SIZE: u32 = 512;
-const MAX_KEYS_PER_BATCH: usize = 128;
-const SLOW_SEARCH_LOG_THRESHOLD: Duration = Duration::from_millis(200);
+const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR: u32 = 1;
+const DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE: u32 = 512;
+const DEFAULT_VECTOR_SEARCH_MAX_KEYS_PER_BATCH: usize = 128;
+const DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD: ReadableDuration = ReadableDuration::millis(200);
 
 const TIKV_RPC_RESULT_OK: &str = "ok";
 const TIKV_RPC_RESULT_ERR: &str = "err";
@@ -79,11 +81,87 @@ fn observe_tikv_client_rpc(op: &'static str, duration: Duration, result: &'stati
     spfresh::kv_txn_client::observe_tikv_client_rpc_for_stats(duration);
 }
 
+/// Configuration for the `/vector_search` API.
+///
+/// Requests may override `base_beam_size`; this config only provides the
+/// fallback when the request leaves that field unset.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct VectorSearchConfig {
+    /// Default oversample factor used when
+    /// `VectorSearchRequest.oversample_factor` is 0.
+    pub default_oversample_factor: u32,
+
+    /// Default search beam used when `VectorSearchRequest.base_beam_size` is 0.
+    pub default_base_beam_size: u32,
+
+    /// Slow-search log threshold for `/vector_search`.
+    pub slow_search_log_threshold: ReadableDuration,
+
+    /// Max row keys fetched in each batch_get during table lookup.
+    pub max_keys_per_batch: usize,
+}
+
+impl Default for VectorSearchConfig {
+    fn default() -> Self {
+        Self {
+            default_oversample_factor: DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR,
+            default_base_beam_size: DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE,
+            slow_search_log_threshold: DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD,
+            max_keys_per_batch: DEFAULT_VECTOR_SEARCH_MAX_KEYS_PER_BATCH,
+        }
+    }
+}
+
+impl VectorSearchConfig {
+    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.default_oversample_factor == 0 {
+            return Err("vector_search.default_oversample_factor must be > 0".into());
+        }
+        if self.default_oversample_factor > MAX_OVERSAMPLE_FACTOR {
+            return Err(format!(
+                "vector_search.default_oversample_factor must be <= {MAX_OVERSAMPLE_FACTOR}"
+            )
+            .into());
+        }
+        if self.default_base_beam_size == 0 {
+            return Err("vector_search.default_base_beam_size must be > 0".into());
+        }
+        if self.max_keys_per_batch == 0 {
+            return Err("vector_search.max_keys_per_batch must be > 0".into());
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn effective_base_beam_size(requested_base_beam_size: u32, default_base_beam_size: u32) -> u32 {
+    non_zero_or(requested_base_beam_size, default_base_beam_size)
+}
+
+#[inline]
+fn effective_oversample_factor(
+    requested_oversample_factor: u32,
+    default_oversample_factor: u32,
+) -> u32 {
+    non_zero_or(requested_oversample_factor, default_oversample_factor)
+}
+
+#[inline]
+fn should_log_slow_search(total_micros: u64, slow_search_log_threshold: Duration) -> bool {
+    total_micros >= duration_to_micros_u64(slow_search_log_threshold)
+}
+
 pub(crate) struct VectorSearchManager {
     cluster_id: u64,
     txn_client: tikv_client::TransactionClient,
     index_manager: IndexManager,
     worker_limiter: WorkerLimiter,
+    default_oversample_factor: u32,
+    default_base_beam_size: u32,
+    slow_search_log_threshold: Duration,
+    max_keys_per_batch: usize,
 }
 
 impl VectorSearchManager {
@@ -92,12 +170,20 @@ impl VectorSearchManager {
         txn_client: tikv_client::TransactionClient,
         index_manager: IndexManager,
         worker_limiter: WorkerLimiter,
+        default_oversample_factor: u32,
+        default_base_beam_size: u32,
+        slow_search_log_threshold: Duration,
+        max_keys_per_batch: usize,
     ) -> Self {
         Self {
             cluster_id,
             txn_client,
             index_manager,
             worker_limiter,
+            default_oversample_factor,
+            default_base_beam_size,
+            slow_search_log_threshold,
+            max_keys_per_batch,
         }
     }
 
@@ -151,7 +237,10 @@ impl VectorSearchManager {
             ));
         }
 
-        let oversample_factor = non_zero_or(req.get_oversample_factor(), 1);
+        let oversample_factor = effective_oversample_factor(
+            req.get_oversample_factor(),
+            self.default_oversample_factor,
+        );
         if oversample_factor > MAX_OVERSAMPLE_FACTOR {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -161,7 +250,8 @@ impl VectorSearchManager {
             ));
         }
 
-        let effective_beam = non_zero_or(req.get_base_beam_size(), DEFAULT_BASE_BEAM_SIZE);
+        let effective_beam =
+            effective_base_beam_size(req.get_base_beam_size(), self.default_base_beam_size);
 
         if req.required_columns.len() > MAX_REQUIRED_COLUMNS {
             return Err((
@@ -279,9 +369,12 @@ impl VectorSearchManager {
             .checked_mul(oversample_factor as usize)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "top_k overflow".to_string()))?;
 
+        let read_ts = Timestamp::from_version(req.get_start_ts());
+
         let search_start = Instant::now_coarse();
         let (candidates, search_stats) = search_candidates(
             active.kv_store.clone(),
+            read_ts.clone(),
             active.index.clone(),
             metric,
             query_vector,
@@ -296,14 +389,38 @@ impl VectorSearchManager {
             .with_label_values(&["search"])
             .observe(search_micros as f64);
 
+        let projection = RowProjection::from_required_columns(&req.required_columns)?;
+        if projection.is_none() {
+            let mut rows = Vec::with_capacity(top_k as usize);
+            for cand in candidates.iter().take(top_k as usize) {
+                let mut row = VectorSearchRow::new();
+                row.set_handle_bytes(cand.handle.to_vec());
+                row.set_distance(cand.distance);
+                rows.push(row);
+            }
+
+            let table_lookup_micros = 0;
+            stats.set_table_lookup_micros(table_lookup_micros);
+            SPFRESH_SEARCH_STAGE_MICROS
+                .with_label_values(&["table_lookup"])
+                .observe(table_lookup_micros as f64);
+
+            stats.set_partitions_scanned(search_stats.partition_count as u64);
+            stats.set_vectors_scanned(search_stats.vector_count as u64);
+            stats.set_table_lookup_keys(0);
+            stats.set_table_lookup_bytes(0);
+
+            let mut resp = VectorSearchResponse::new();
+            resp.set_rows(rows.into());
+            resp.set_stats(stats);
+            return Ok(resp);
+        }
+
         // Table lookup (MVCC snapshot at start_ts).
         let table_lookup_start = Instant::now_coarse();
-        let txn_start_ts = Timestamp::from_version(req.get_start_ts());
         let mut snapshot = self
             .txn_client
-            .snapshot(txn_start_ts, TransactionOptions::new_pessimistic());
-
-        let projection = RowProjection::from_required_columns(&req.required_columns)?;
+            .snapshot(read_ts, TransactionOptions::new_pessimistic());
 
         let row_prefix = encode_table_row_key_prefix(req.get_keyspace_id(), req.get_table_id());
         let mut rows = Vec::with_capacity(top_k as usize);
@@ -311,7 +428,7 @@ impl VectorSearchManager {
         let mut table_lookup_bytes = 0u64;
         let mut table_lookup_batch_get_calls = 0u64;
 
-        for batch in candidates.chunks(MAX_KEYS_PER_BATCH) {
+        for batch in candidates.chunks(self.max_keys_per_batch) {
             if rows.len() >= top_k as usize {
                 break;
             }
@@ -535,7 +652,8 @@ pub(crate) async fn handle_vector_search(
     let req_start_ts = req.get_start_ts();
     let req_top_k = req.get_top_k();
     let req_cols = req.required_columns.len();
-    let effective_beam = non_zero_or(req.get_base_beam_size(), DEFAULT_BASE_BEAM_SIZE);
+    let effective_beam =
+        effective_base_beam_size(req.get_base_beam_size(), manager.default_base_beam_size);
     let req_query_bytes = req.get_query_vector_f32_le().len();
     let req_query_dims = if req_query_bytes % 4 == 0 {
         Some(req_query_bytes / 4)
@@ -575,7 +693,7 @@ pub(crate) async fn handle_vector_search(
                         SPFRESH_TABLE_LOOKUP_BYTES_TOTAL.inc_by(s.get_table_lookup_bytes());
                     }
                     let total_micros = duration_to_micros_u64(start.saturating_elapsed());
-                    if total_micros >= duration_to_micros_u64(SLOW_SEARCH_LOG_THRESHOLD) {
+                    if should_log_slow_search(total_micros, manager.slow_search_log_threshold) {
                         let s = resp_pb.get_stats();
                         warn!(
                             "spfresh vector search slow";
@@ -730,6 +848,7 @@ struct Candidate {
 
 async fn search_candidates(
     store: Arc<KvStore>,
+    read_ts: Timestamp,
     index: Arc<spfresh::index::Index>,
     metric: DistanceMetric,
     query_vector: Vec<f32>,
@@ -738,38 +857,41 @@ async fn search_candidates(
 ) -> Result<(Vec<Candidate>, spfresh::search_set::SearchStats), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     store
-        .run_snapshot_transaction(Box::new(move |txn| {
-            let tx = tx;
-            let query_vector = query_vector;
-            Box::pin(async move {
-                let query_vec = VectorRef::from_f32(&query_vector);
-                let mut opts = SearchOptions::new(beam_size);
-                opts.allow_fixups = false; // TODO: fixups
-                let mut ctx = SearchContext::new(txn, metric, LEAF_LEVEL);
-                let mut set = SearchSet::new();
-                set.max_results = max_results;
-                set.max_extra_results = 0;
-                set.include_vectors = false;
-                set.return_original_vectors = false;
+        .run_snapshot_transaction_at(
+            read_ts,
+            Box::new(move |txn| {
+                let tx = tx;
+                let query_vector = query_vector;
+                Box::pin(async move {
+                    let query_vec = VectorRef::from_f32(&query_vector);
+                    let mut opts = SearchOptions::new(beam_size);
+                    opts.allow_fixups = false; // TODO: fixups
+                    let mut ctx = SearchContext::new(txn, metric, LEAF_LEVEL);
+                    let mut set = SearchSet::new();
+                    set.max_results = max_results;
+                    set.max_extra_results = 0;
+                    set.include_vectors = false;
+                    set.return_original_vectors = false;
 
-                index.search(&mut ctx, query_vec, &mut set, opts).await?;
+                    index.search(&mut ctx, query_vec, &mut set, opts).await?;
 
-                let stats = set.stats.clone();
-                let mut out = Vec::with_capacity(max_results);
-                for res in set.pop_results() {
-                    let ChildKey::VectorKey(handle) = res.child_key else {
-                        continue;
-                    };
-                    out.push(Candidate {
-                        handle,
-                        distance: res.query_distance as f32,
-                    });
-                }
-                // Ignore send errors (e.g. caller timed out).
-                let _ = tx.send((out, stats));
-                Ok(())
-            })
-        }))
+                    let stats = set.stats.clone();
+                    let mut out = Vec::with_capacity(max_results);
+                    for res in set.pop_results() {
+                        let ChildKey::VectorKey(handle) = res.child_key else {
+                            continue;
+                        };
+                        out.push(Candidate {
+                            handle,
+                            distance: res.query_distance as f32,
+                        });
+                    }
+                    // Ignore send errors (e.g. caller timed out).
+                    let _ = tx.send((out, stats));
+                    Ok(())
+                })
+            }),
+        )
         .await
         .map_err(|e| format!("spfresh search snapshot txn: {e}"))?;
 
@@ -872,6 +994,92 @@ mod tests {
         let b = f32::NAN.to_le_bytes();
         let err = decode_f32_le_bytes(&b, 1).err().unwrap();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_effective_base_beam_size_uses_worker_default_when_request_is_unset() {
+        assert_eq!(effective_base_beam_size(0, 321), 321);
+        assert_eq!(effective_base_beam_size(128, 321), 128);
+    }
+
+    #[test]
+    fn test_effective_oversample_factor_uses_worker_default_when_request_is_unset() {
+        assert_eq!(effective_oversample_factor(0, 3), 3);
+        assert_eq!(effective_oversample_factor(2, 3), 2);
+    }
+
+    #[test]
+    fn test_should_log_slow_search_uses_threshold() {
+        assert!(should_log_slow_search(200_000, Duration::from_millis(200)));
+        assert!(!should_log_slow_search(199_999, Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn test_vector_search_config_validate_rejects_zero_default_oversample_factor() {
+        let cfg = VectorSearchConfig {
+            default_oversample_factor: 0,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "vector_search.default_oversample_factor must be > 0"
+        );
+    }
+
+    #[test]
+    fn test_vector_search_config_validate_rejects_too_large_default_oversample_factor() {
+        let cfg = VectorSearchConfig {
+            default_oversample_factor: MAX_OVERSAMPLE_FACTOR + 1,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            format!("vector_search.default_oversample_factor must be <= {MAX_OVERSAMPLE_FACTOR}")
+        );
+    }
+
+    #[test]
+    fn test_vector_search_config_validate_rejects_zero_default_base_beam_size() {
+        let cfg = VectorSearchConfig {
+            default_base_beam_size: 0,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "vector_search.default_base_beam_size must be > 0"
+        );
+    }
+
+    #[test]
+    fn test_vector_search_config_validate_rejects_zero_max_keys_per_batch() {
+        let cfg = VectorSearchConfig {
+            max_keys_per_batch: 0,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "vector_search.max_keys_per_batch must be > 0"
+        );
+    }
+
+    #[test]
+    fn test_vector_search_config_default_preserves_legacy_defaults() {
+        assert_eq!(
+            VectorSearchConfig::default().default_oversample_factor,
+            DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR
+        );
+        assert_eq!(
+            VectorSearchConfig::default().default_base_beam_size,
+            DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE
+        );
+        assert_eq!(
+            VectorSearchConfig::default().slow_search_log_threshold,
+            DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD
+        );
+        assert_eq!(
+            VectorSearchConfig::default().max_keys_per_batch,
+            DEFAULT_VECTOR_SEARCH_MAX_KEYS_PER_BATCH
+        );
     }
 
     #[test]

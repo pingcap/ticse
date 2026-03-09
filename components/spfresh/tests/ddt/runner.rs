@@ -24,6 +24,7 @@ use spfresh::{
     childkey::ChildKey,
     index::{Context as IndexContext, Index, IndexOptions, SearchOptions},
     kv_client_mock::MockKvTxnClient,
+    kv_txn_client::KvTxnClientTrait,
     kvstore::KvStore,
     partition::{KeyBytes, ROOT_KEY},
     partition_meta::{
@@ -265,6 +266,7 @@ impl ParsedIndexArgs {
 
 struct TestIndexState {
     store: Arc<KvStore>,
+    client: MockKvTxnClient,
     index: Arc<Index>,
     rot: spfresh::rot::RandomOrthoTransformer,
     distance_metric: DistanceMetric,
@@ -348,6 +350,7 @@ impl TestIndexState {
 
         Ok(Self {
             store,
+            client: mock_client,
             index,
             rot,
             distance_metric: options.distance_metric,
@@ -394,14 +397,23 @@ impl TestIndexState {
     {
         let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
+        let read_ts = self
+            .client
+            .current_timestamp()
+            .await
+            .map_err(|e| anyhow!("current_timestamp failed: {e:?}"))?;
+
         self.store
-            .run_snapshot_transaction(Box::new(move |txn| {
-                Box::pin(async move {
-                    let result = f(txn).await?;
-                    let _ = tx.send(result);
-                    Ok(())
-                })
-            }))
+            .run_snapshot_transaction_at(
+                read_ts,
+                Box::new(move |txn| {
+                    Box::pin(async move {
+                        let result = f(txn).await?;
+                        let _ = tx.send(result);
+                        Ok(())
+                    })
+                }),
+            )
             .await
             .map_err(|e| anyhow!("snapshot transaction failed: {:?}", e))?;
 

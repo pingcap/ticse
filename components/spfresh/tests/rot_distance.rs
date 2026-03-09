@@ -14,6 +14,7 @@ use spfresh::{
     DistanceMetric, VectorRef,
     index::{Context as IndexContext, Index, IndexOptions, SearchOptions},
     kv_client_mock::MockKvTxnClient,
+    kv_txn_client::KvTxnClientTrait,
     kvstore::KvStore,
     partition::KeyBytes,
     partition_meta::LEAF_LEVEL,
@@ -30,6 +31,7 @@ const EPS: f64 = 1e-4;
 struct TestIndexHarness {
     index: Arc<Index>,
     store: Arc<KvStore>,
+    client: MockKvTxnClient,
 }
 
 fn default_index_options(rot_algorithm: RotAlgorithm, min: usize, max: usize) -> IndexOptions {
@@ -64,7 +66,11 @@ async fn new_test_index(
     let index = Index::new(store_for_index, dims, distance_metric, 42, options)
         .await
         .context("create index")?;
-    Ok(TestIndexHarness { index, store })
+    Ok(TestIndexHarness {
+        index,
+        store,
+        client,
+    })
 }
 
 async fn run_txn_typed<T>(
@@ -94,6 +100,7 @@ where
 }
 
 async fn run_snapshot_txn_typed<T>(
+    client: &MockKvTxnClient,
     store: Arc<KvStore>,
     f: impl for<'a> FnOnce(&'a mut dyn Txn) -> BoxFuture<'a, store_error::Result<T>> + Send + 'static,
 ) -> Result<T>
@@ -102,14 +109,22 @@ where
 {
     let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
+    let read_ts = client
+        .current_timestamp()
+        .await
+        .map_err(|e| anyhow!("current_timestamp failed: {e:?}"))?;
+
     store
-        .run_snapshot_transaction(Box::new(move |txn| {
-            Box::pin(async move {
-                let v = f(txn).await?;
-                let _ = tx.send(v);
-                Ok(())
-            })
-        }))
+        .run_snapshot_transaction_at(
+            read_ts,
+            Box::new(move |txn| {
+                Box::pin(async move {
+                    let v = f(txn).await?;
+                    let _ = tx.send(v);
+                    Ok(())
+                })
+            }),
+        )
         .await
         .map_err(|e| anyhow!("snapshot transaction failed: {e:?}"))?;
 
@@ -143,7 +158,7 @@ async fn search_top1_latest(
 ) -> Result<(KeyBytes, f64)> {
     let store = test_index.store.clone();
     let query = query.to_vec();
-    run_snapshot_txn_typed(store, {
+    run_snapshot_txn_typed(&test_index.client, store, {
         let index = test_index.index.clone();
         move |txn| {
             Box::pin(async move {

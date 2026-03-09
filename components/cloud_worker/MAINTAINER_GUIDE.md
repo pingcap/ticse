@@ -194,6 +194,7 @@ Important endpoints (high-level):
 - `/compact`: remote compaction entry point.
 - `/cdc/*`: CDC related requests delegated to replication worker.
 - `/load_data`: load data task management and ingestion.
+- `/vector_search`: vector index search + table lookup (SPFresh).
 - `/vector_load`: vector index bulk ingestion (SPFresh).
 - `/txn_chunk`: transaction chunk creation for file-based transactions.
 - `/api/v1/backups`: list backups for native BR.

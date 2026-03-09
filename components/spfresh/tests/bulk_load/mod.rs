@@ -14,6 +14,7 @@ use spfresh::{
     childkey::ChildKey,
     index::{Context as IndexContext, Index, IndexOptions, SearchOptions},
     kv_client_mock::MockKvTxnClient,
+    kv_txn_client::KvTxnClientTrait,
     kvstore::KvStore,
     partition::{KeyBytes, ROOT_KEY},
     partition_meta::{LEAF_LEVEL, PartitionKey, PartitionState},
@@ -38,6 +39,7 @@ struct LoadedIndexCase {
     dataset_id: BuiltinDataset,
     dataset: Dataset,
     keys: Vec<KeyBytes>,
+    client: MockKvTxnClient,
     store: Arc<KvStore>,
     index: Arc<Index>,
     max_partition_size: usize,
@@ -88,6 +90,7 @@ where
 }
 
 async fn run_snapshot_txn_typed<T>(
+    client: &MockKvTxnClient,
     store: Arc<KvStore>,
     f: impl for<'a> FnOnce(&'a mut dyn Txn) -> BoxFuture<'a, store_error::Result<T>> + Send + 'static,
 ) -> Result<T>
@@ -96,14 +99,19 @@ where
 {
     let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
+    let read_ts = client.current_timestamp().await?;
+
     store
-        .run_snapshot_transaction(Box::new(move |txn| {
-            Box::pin(async move {
-                let out = f(txn).await?;
-                let _ = tx.send(out);
-                Ok(())
-            })
-        }))
+        .run_snapshot_transaction_at(
+            read_ts,
+            Box::new(move |txn| {
+                Box::pin(async move {
+                    let out = f(txn).await?;
+                    let _ = tx.send(out);
+                    Ok(())
+                })
+            }),
+        )
         .await
         .context("snapshot transaction failed")?;
 
@@ -131,8 +139,9 @@ async fn load_index_case(case: DatasetCase) -> Result<LoadedIndexCase> {
     let dims = dataset.dims();
     let count = dataset.count();
 
+    let client = MockKvTxnClient::new();
     let store = Arc::new(
-        KvStore::new(Box::new(MockKvTxnClient::new()), 1, 1, 1, dims)
+        KvStore::new(Box::new(client.clone()), 1, 1, 1, dims)
             .await
             .context("create mock KvStore")?,
     );
@@ -184,6 +193,7 @@ async fn load_index_case(case: DatasetCase) -> Result<LoadedIndexCase> {
         dataset_id: case.id,
         dataset,
         keys,
+        client,
         store,
         index,
         max_partition_size: case.max_partition_size,
@@ -324,13 +334,15 @@ fn build_sampled_queries(
 }
 
 async fn search_topk(
+    client: &MockKvTxnClient,
     store: Arc<KvStore>,
     index: Arc<Index>,
     query: Vec<f32>,
     topk: usize,
     beam_size: usize,
 ) -> Result<Vec<KeyBytes>> {
-    let with_distances = search_topk_with_distances(store, index, query, topk, beam_size).await?;
+    let with_distances =
+        search_topk_with_distances(client, store, index, query, topk, beam_size).await?;
     Ok(with_distances
         .into_iter()
         .map(|(key, _distance)| key)
@@ -338,13 +350,14 @@ async fn search_topk(
 }
 
 async fn search_topk_with_distances(
+    client: &MockKvTxnClient,
     store: Arc<KvStore>,
     index: Arc<Index>,
     query: Vec<f32>,
     topk: usize,
     beam_size: usize,
 ) -> Result<Vec<(KeyBytes, f64)>> {
-    run_snapshot_txn_typed(store, move |txn| {
+    run_snapshot_txn_typed(client, store, move |txn| {
         Box::pin(async move {
             let mut ctx = IndexContext::new(txn, index.distance_metric(), LEAF_LEVEL);
             let mut search_set = SearchSet::new();
@@ -386,6 +399,7 @@ async fn run_concurrent_search_worker(
     worker_id: usize,
     dataset: Arc<Dataset>,
     keys: Arc<Vec<KeyBytes>>,
+    client: MockKvTxnClient,
     store: Arc<KvStore>,
     index: Arc<Index>,
     committed_count: Arc<AtomicUsize>,
@@ -409,9 +423,15 @@ async fn run_concurrent_search_worker(
         let topk = 16usize.min(committed_before);
         let beam_size = committed_before.max(64);
         let query_vector = dataset.vector_owned(query_idx);
-        let results =
-            search_topk_with_distances(store.clone(), index.clone(), query_vector, topk, beam_size)
-                .await?;
+        let results = search_topk_with_distances(
+            &client,
+            store.clone(),
+            index.clone(),
+            query_vector,
+            topk,
+            beam_size,
+        )
+        .await?;
 
         ensure!(
             !results.is_empty(),
@@ -493,6 +513,7 @@ async fn recall_for_beam(
     let mut total_hits = 0usize;
     for query in queries {
         let predicted = search_topk(
+            &case.client,
             case.store.clone(),
             case.index.clone(),
             query.vector.clone(),
@@ -616,6 +637,7 @@ async fn test_bulk_load_search_matches_bruteforce_with_large_beam() -> Result<()
 
         for query in sampled {
             let predicted = search_topk(
+                &loaded.client,
                 loaded.store.clone(),
                 loaded.index.clone(),
                 query.vector,
@@ -714,8 +736,9 @@ async fn test_bulk_load_concurrent_search_correctness_and_stability() -> Result<
             .collect::<Vec<_>>(),
     );
 
+    let client = MockKvTxnClient::new();
     let store = Arc::new(
-        KvStore::new(Box::new(MockKvTxnClient::new()), 1, 1, 1, dims)
+        KvStore::new(Box::new(client.clone()), 1, 1, 1, dims)
             .await
             .context("create mock KvStore")?,
     );
@@ -738,6 +761,7 @@ async fn test_bulk_load_concurrent_search_correctness_and_stability() -> Result<
             worker_id,
             dataset.clone(),
             keys.clone(),
+            client.clone(),
             store.clone(),
             index.clone(),
             committed_count.clone(),

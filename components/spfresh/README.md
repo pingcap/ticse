@@ -53,6 +53,7 @@ use spfresh::{
     fixup::processor::DEFAULT_MAX_FIXUPS,
     index::{Context as IndexContext, Index, IndexOptions, SearchOptions},
     kv_client_mock::MockKvTxnClient,
+    kv_txn_client::KvTxnClientTrait,
     kvstore::KvStore,
     partition_meta::LEAF_LEVEL,
     rot::RotAlgorithm,
@@ -62,7 +63,8 @@ use spfresh::{
 
 async fn demo() -> Result<()> {
     // `MockKvTxnClient` is an in-memory KV mock used by tests and examples.
-    let kv_store = Arc::new(KvStore::new(Box::new(MockKvTxnClient::new()), 1, 1, 1, 4).await?);
+    let client = MockKvTxnClient::new();
+    let kv_store = Arc::new(KvStore::new(Box::new(client.clone()), 1, 1, 1, 4).await?);
     let store_for_index: Arc<dyn Store> = kv_store.clone();
 
     let options = IndexOptions {
@@ -101,8 +103,9 @@ async fn demo() -> Result<()> {
         .await?;
 
     // Search in a snapshot transaction (read-only).
+    let read_ts = client.current_timestamp().await?;
     kv_store
-        .run_snapshot_transaction(Box::new({
+        .run_snapshot_transaction_at(read_ts, Box::new({
             let index = index.clone();
             move |txn| {
                 Box::pin(async move {

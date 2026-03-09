@@ -84,7 +84,7 @@ use crate::{
     remote_cop::RemoteCopServer,
     txn_chunk::TxnChunkHandler,
     vector_load::VectorLoadManager,
-    vector_search::VectorSearchManager,
+    vector_search::{VectorSearchConfig, VectorSearchManager},
     worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
         WriteSstLimiterConfig,
@@ -357,6 +357,10 @@ fn start_server_impl(
         vector_load_manager.txn_client(),
         vector_load_manager.index_manager(),
         coprocessor_limiter.clone(),
+        config.vector_search.default_oversample_factor,
+        config.vector_search.default_base_beam_size,
+        config.vector_search.slow_search_log_threshold.0,
+        config.vector_search.max_keys_per_batch,
     ));
 
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
@@ -928,6 +932,7 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
     pub vector_load: vector_load::VectorLoadConfig,
+    pub vector_search: VectorSearchConfig,
 
     /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
     /// ia.disk_cap > 0`.
@@ -974,6 +979,7 @@ impl Default for Config {
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
             vector_load: vector_load::VectorLoadConfig::default(),
+            vector_search: VectorSearchConfig::default(),
             ia: IaConfig::default(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
@@ -1031,6 +1037,7 @@ impl Config {
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
         self.vector_load.validate()?;
+        self.vector_search.validate()?;
         Ok(())
     }
 

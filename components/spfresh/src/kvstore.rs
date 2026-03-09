@@ -8,7 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tikv_client::{BoundRange, Key, TimestampExt, transaction::Mutation};
+use tikv_client::{BoundRange, Key, Timestamp, TimestampExt, transaction::Mutation};
 use tikv_util::codec::number::NumberEncoder;
 use tokio::sync::Mutex as TokioMutex;
 
@@ -567,18 +567,15 @@ impl KvStore {
         Ok((current_id + 1, new_max))
     }
 
-    /// Runs a read-only snapshot transaction at the current timestamp.
-    ///
-    /// SPFresh does not support historical MVCC reads for index data, so the
-    /// snapshot timestamp is always "now" (as of when the transaction starts).
+    /// Runs a read-only snapshot transaction at `read_ts`.
     ///
     /// The closure receives a [`Txn`] view backed by a snapshot transaction, so
     /// mutating operations (e.g. `add_to_partition`) will fail.
-    pub async fn run_snapshot_transaction(
+    pub async fn run_snapshot_transaction_at(
         &self,
+        read_ts: Timestamp,
         f: Box<crate::store::TxnRunner<'_>>,
     ) -> Result<()> {
-        let read_ts = self.client.current_timestamp().await?;
         let mut txn = self.client.begin_snapshot(read_ts).await?;
         // Snapshot transactions use process_cache for cross-txn caching,
         // but don't need txn_cache since each partition is visited once.
@@ -1683,32 +1680,6 @@ impl KvStore {
             )))
         })
     }
-
-    pub async fn run_snapshot_transaction_typed<T, F>(&self, f: F) -> Result<T>
-    where
-        F: for<'a> FnOnce(&'a mut dyn Txn) -> crate::store::BoxFuture<'a, Result<T>>
-            + Send
-            + 'static,
-        T: Send + 'static,
-    {
-        let (tx, rx) = tokio::sync::oneshot::channel::<T>();
-
-        self.run_snapshot_transaction(Box::new(move |txn| {
-            Box::pin(async move {
-                let result = f(txn).await?;
-                let _ = tx.send(result);
-                Ok(())
-            })
-        }))
-        .await?;
-
-        rx.await.map_err(|_| {
-            crate::store_error::Error::Other(Box::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "transaction did not return a result",
-            )))
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1852,31 +1823,38 @@ mod tests {
             .unwrap();
 
         let expected_key = second_child_key.clone();
-        let (count, top_child_key) = store
-            .run_snapshot_transaction_typed(move |txn| {
-                Box::pin(async move {
-                    let mut to_search = [PartitionToSearch {
-                        level: metadata.level,
-                        state_details: metadata.state_details.clone(),
-                        ..default_partition_to_search(p_key)
-                    }];
-                    let mut search_set = search_set_with_limit(10);
-                    let query = Vector::copy_from_f32(&[4.0, 5.0, 6.0]);
+        let read_ts = store.client.current_timestamp().await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        store
+            .run_snapshot_transaction_at(
+                read_ts,
+                Box::new(move |txn| {
+                    Box::pin(async move {
+                        let mut to_search = [PartitionToSearch {
+                            level: metadata.level,
+                            state_details: metadata.state_details,
+                            ..default_partition_to_search(p_key)
+                        }];
+                        let mut search_set = search_set_with_limit(10);
+                        let query = Vector::copy_from_f32(&[4.0, 5.0, 6.0]);
 
-                    txn.search_partitions(
-                        &mut to_search,
-                        query.as_ref(),
-                        &mut search_set,
-                        DistanceMetric::L2Squared,
-                    )
-                    .await?;
+                        txn.search_partitions(
+                            &mut to_search,
+                            query.as_ref(),
+                            &mut search_set,
+                            DistanceMetric::L2Squared,
+                        )
+                        .await?;
 
-                    let top_child_key = search_set.pop_best_result().map(|r| r.child_key);
-                    Ok((to_search[0].count, top_child_key))
-                })
-            })
+                        let top_child_key = search_set.pop_best_result().map(|r| r.child_key);
+                        let _ = tx.send((to_search[0].count, top_child_key));
+                        Ok(())
+                    })
+                }),
+            )
             .await
             .unwrap();
+        let (count, top_child_key) = rx.await.unwrap();
 
         assert_eq!(count, 2);
         assert_eq!(top_child_key, Some(expected_key));

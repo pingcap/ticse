@@ -256,9 +256,11 @@ Do not mix original-space and ROT-space vectors in the same partition payload.
 `KvStore` exposes two transaction runners:
 
 - `run_transaction`: pessimistic write transaction, with txn-local caching enabled and process-local caching disabled.
-- `run_snapshot_transaction`: read-only snapshot transaction at the **current** timestamp, with process-local caching enabled and txn-local caching disabled.
+- `run_snapshot_transaction_at`: read-only snapshot transaction at an explicit `read_ts`, with process-local caching enabled and txn-local caching disabled.
 
-This crate currently does not provide historical MVCC reads; snapshot reads are always "now".
+Snapshot reads can be executed at a caller-chosen MVCC timestamp (e.g. a statement `start_ts`).
+When using `PartitionCache`, entries are validated by `Hints.data_version`, so snapshot reads at
+older timestamps generally do not hit the process-local cache (but they remain correctness-safe).
 
 ### 8.2 Root creation
 
