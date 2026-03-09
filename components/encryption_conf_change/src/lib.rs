@@ -438,7 +438,6 @@ impl EncryptionConfChangeManager {
                 vendor: Some(vendor.to_owned()),
                 region: region.clone(),
                 endpoint: endpoint.clone(),
-                ..Default::default()
             };
             let encryption_json = serde_json::to_string(&encryption_cfg).map_err(|e| {
                 EncryptionConfChangeError::failed(format!(
