@@ -959,7 +959,7 @@ impl WorkerScaler {
         }
         let pod = pod.unwrap();
         let ready = {
-            let mut worker_pod = locked_worker_pod.write().await;
+            let worker_pod = locked_worker_pod.write().await;
             worker_pod.init(task_id, &pod)
         };
         self.refresh_launch_metrics().await;

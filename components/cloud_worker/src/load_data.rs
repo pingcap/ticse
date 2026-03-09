@@ -325,38 +325,6 @@ pub(crate) async fn handle_load_data(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::is_valid_task_id;
-
-    #[test]
-    fn test_task_id_validation() {
-        for task_id in [
-            "1-1701753296955293956-139-0",
-            "1-1701753296955293956-139--1",
-            "taskid-1-0",
-            "abc-DEF-123",
-        ] {
-            assert!(is_valid_task_id(task_id), "{task_id}");
-        }
-
-        for task_id in [
-            "",
-            "../task",
-            "/tmp/task",
-            "task/id",
-            "task?id",
-            "task#id",
-            "task id",
-            "task:id",
-            "task@id",
-            "task.id",
-        ] {
-            assert!(!is_valid_task_id(task_id), "{task_id}");
-        }
-    }
-}
-
 pub(crate) struct LoadDataManager {
     running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
     config: LoadDataConfig,
@@ -639,6 +607,44 @@ impl LoadDataManager {
         // clean up task in scaler
         if let Some(scaler) = &self.worker_scaler {
             scaler.delete_by_task_id_prefix(task_id_prefix).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_task_id;
+
+    #[test]
+    fn test_task_id_validation() {
+        for task_id in [
+            "1-1701753296955293956-139-0",
+            "1-1701753296955293956-139--1",
+            "taskid-1-0",
+            "abc-DEF-123",
+        ] {
+            assert!(
+                is_valid_task_id(task_id),
+                "expected valid task_id: {task_id}"
+            );
+        }
+
+        for task_id in [
+            "",
+            "../task",
+            "/tmp/task",
+            "task/id",
+            "task?id",
+            "task#id",
+            "task id",
+            "task:id",
+            "task@id",
+            "task.id",
+        ] {
+            assert!(
+                !is_valid_task_id(task_id),
+                "expected invalid task_id: {task_id}"
+            );
         }
     }
 }
