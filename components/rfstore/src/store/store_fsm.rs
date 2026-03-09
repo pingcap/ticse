@@ -329,7 +329,8 @@ impl RaftBatchSystem {
         // bound on the closure due to `CoprocessorHost` not being `Sync`.
         unsafe impl Sync for ApplyPoolCtx {}
 
-        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
+        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size
+            + store_ctx.cfg.apply_batch_system.low_priority_pool_size;
         // let max_apply_pool_size = get_max_apply_pool_size();
         let apply_pool_ctx = ApplyPoolCtx {
             engine: ctx.engines.kv.clone(),
