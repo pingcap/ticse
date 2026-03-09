@@ -1054,7 +1054,7 @@ impl<E: Engine> Endpoint<E> {
                 severity: Severity::Normal,
             }));
             if let Some(keyspace_read_limiter) = &keyspace_read_limiter {
-                keyspace_read_limiter.consume(processed_size)
+                keyspace_read_limiter.consume_bytes(processed_size)
             }
         }
         Ok(resp)

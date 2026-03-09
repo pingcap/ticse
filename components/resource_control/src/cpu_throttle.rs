@@ -875,10 +875,7 @@ impl CpuTokenHandle {
 
             if bucket.try_allocate(additional_us) {
                 // Keyspace allocation succeeded
-                let enforce_global = self
-                    .config
-                    .as_ref()
-                    .map_or(false, |c| c.enforce_global_limit);
+                let enforce_global = self.config.as_ref().is_some_and(|c| c.enforce_global_limit);
                 let mut global_tracked = false;
                 if enforce_global {
                     if !self.global_bucket.try_allocate(additional_us) {
@@ -955,7 +952,7 @@ impl CpuTokenHandle {
                         .store(old_global + additional_us, Ordering::Release);
 
                     // Log based on debug mode
-                    let should_log = if self.config.as_ref().map_or(false, |c| c.debug) {
+                    let should_log = if self.config.as_ref().is_some_and(|c| c.debug) {
                         true
                     } else {
                         let mut last_log = self.last_dynamic_burst_log.write().unwrap();

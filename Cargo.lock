@@ -10639,6 +10639,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "case_macros",
+ "causal_ts",
  "chrono",
  "codec",
  "collections",

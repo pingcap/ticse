@@ -313,7 +313,7 @@ impl ServiceLimitFetcher {
             self.pd_client.get_security_mgr(),
         )
         .ok()?;
-        client.set_retry_timeout(self.request_timeout);
+        client.set_timeout(self.request_timeout, self.request_timeout);
         Some(client)
     }
 
@@ -372,7 +372,7 @@ impl ServiceLimitFetcher {
                     state,
                 }))
             }
-            Err(err) => Err(err),
+            Err(err) => Err(Box::new(err)),
         }
     }
 

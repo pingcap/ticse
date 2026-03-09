@@ -399,7 +399,6 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
-        let resource_controller = Self::init_resource_controller(&config);
 
         let mut causal_ts_provider = None;
         // Currently, casual ts is only used in cdc.
