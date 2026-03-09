@@ -90,14 +90,19 @@ async fn get_encryption_meta_by_keyspace_id(
         })
         .await;
 
-        let mut treat_fallback_miss_as_unencrypted = false;
-        if let Some(selection) = match join {
+        let mut keyspace_not_found_in_pd = false;
+        let selection = match join {
             Ok(Ok(s)) => Some(s.select_meta_id(false)),
             Ok(Err(e)) if e.is_keyspace_not_found() => {
-                // Some test or legacy environments do not populate keyspace
-                // meta in PD. Fall back to the original shard-meta path and
-                // treat missing encryption meta as unencrypted.
-                treat_fallback_miss_as_unencrypted = true;
+                // This should typically only happen in test environments,
+                // where the mock PD may not populate keyspace meta. Fall back
+                // to the original shard-meta path.
+                warn!(
+                    "CMEK get-meta: keyspace not found in PD; this should typically only happen in tests, falling back to shard meta";
+                    "keyspace_id" => keyspace_id,
+                    "err" => ?e,
+                );
+                keyspace_not_found_in_pd = true;
                 None
             }
             Ok(Err(e)) => {
@@ -116,7 +121,8 @@ async fn get_encryption_meta_by_keyspace_id(
                 );
                 continue;
             }
-        } {
+        };
+        if let Some(selection) = selection {
             match selection {
                 KeyspaceEncryptionMetaId::Unencrypted => return Ok(None),
                 KeyspaceEncryptionMetaId::MetaFileId(current_file_id) => {
@@ -151,7 +157,7 @@ async fn get_encryption_meta_by_keyspace_id(
         match meta_bytes {
             Some(bytes) => return Ok(Some(bytes)),
             None => {
-                if treat_fallback_miss_as_unencrypted {
+                if keyspace_not_found_in_pd {
                     return Ok(None);
                 }
                 warn!(
