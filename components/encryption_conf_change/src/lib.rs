@@ -97,18 +97,67 @@ impl PdKeyspaceEncryptionStatus {
             self.meta_state.next_file_id,
             latest_unstable,
         ) {
-            // Encryption enabled but PD not ready.
+            // This only happens when a keyspace is created with CMEK enabled
+            // and has not gone through a key rotation yet.
+            // TODO: Backfill `current_file_id` later to eliminate this case.
             (0, 0, _) => UnavailableInPd,
-            // Stable view is still unencrypted.
+            // Stable view has not switched to an encryption meta yet, even if
+            // PD has already staged the first `next_file_id`.
             (0, _, false) => Unencrypted,
-            // Latest view wants the first encryption meta.
-            (0, next, true) => MetaFileId(next),
-            // No pending rotation.
-            (current, 0, _) => MetaFileId(current),
-            // Stable view always uses current.
-            (current, _, false) => MetaFileId(current),
-            // Latest view uses next when present.
-            (_, next, true) => MetaFileId(next),
+            // Latest view prefers the staged `next_file_id` when PD has one.
+            (_, next, true) if next != 0 => MetaFileId(next),
+            // Remaining cases always have `current_file_id != 0`, so both the
+            // stable view and latest-without-next fall back to `current`.
+            (current, ..) => MetaFileId(current),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pd_status(
+        enabled: bool,
+        current_file_id: u64,
+        next_file_id: u64,
+    ) -> PdKeyspaceEncryptionStatus {
+        let encryption_config = enabled.then(|| KeyspaceEncryptionConfig {
+            enabled: true,
+            ..Default::default()
+        });
+
+        PdKeyspaceEncryptionStatus {
+            keyspace_id: 1,
+            keyspace_name: "test".to_owned(),
+            encryption_config,
+            meta_state: PdEncryptionMetaState {
+                current_file_id,
+                next_file_id,
+            },
+        }
+    }
+
+    #[test]
+    fn test_select_meta_id() {
+        use KeyspaceEncryptionMetaId::*;
+
+        let cases = [
+            (false, 0, 0, false, Unencrypted),
+            (false, 10, 20, true, Unencrypted),
+            (true, 0, 0, false, UnavailableInPd),
+            (true, 0, 0, true, UnavailableInPd),
+            (true, 0, 20, false, Unencrypted),
+            (true, 0, 20, true, MetaFileId(20)),
+            (true, 10, 0, false, MetaFileId(10)),
+            (true, 10, 0, true, MetaFileId(10)),
+            (true, 10, 20, false, MetaFileId(10)),
+            (true, 10, 20, true, MetaFileId(20)),
+        ];
+
+        for (enabled, current_file_id, next_file_id, latest_unstable, expected) in cases {
+            let status = pd_status(enabled, current_file_id, next_file_id);
+            assert_eq!(status.select_meta_id(latest_unstable), expected);
         }
     }
 }
