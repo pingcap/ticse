@@ -834,7 +834,13 @@ fn execute_sync_meta(args: SyncMetaArgs) {
                 }
             };
 
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            match serde_json::to_string_pretty(&resp) {
+                Ok(json) => println!("{}", json),
+                Err(e) => {
+                    eprintln!("Failed to serialize remote sync response to JSON: {}", e);
+                    std::process::exit(1);
+                }
+            }
         }
     }
 }

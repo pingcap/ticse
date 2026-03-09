@@ -34,11 +34,11 @@ cdc = { workspace = true }
 chrono = "0.4"
 clap = "2.32"
 cloud_encryption = { workspace = true }
-encryption_conf_change = { path = "../encryption_conf_change" }
 collections = { path = "../collections" }
 concurrency_manager = { path = "../concurrency_manager", default-features = false }
 crossbeam = "0.8"
 encryption = { path = "../encryption", default-features = false }
+encryption_conf_change = { path = "../encryption_conf_change" }
 encryption_export = { path = "../encryption/export", default-features = false }
 engine_rocks = { path = "../engine_rocks", default-features = false }
 engine_traits = { path = "../engine_traits", default-features = false }
