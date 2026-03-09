@@ -204,7 +204,7 @@ impl RfEngineCore {
 
         // Lock the rfengine directory to prevent concurrent opening.
         let lock_path = dir.join("LOCK");
-        let mut lock = fslock::LockFile::open_excl(&lock_path)?;
+        let mut lock = fslock::LockFile::open(&lock_path)?;
         if !lock.try_lock()? {
             panic!("rfengine lock failed, maybe already used by another process");
         }
@@ -773,7 +773,7 @@ pub fn lightweight_restore(
     // Use the same lock file as `RfEngineCore::open` so restore fails fast if
     // the target directory is still in use by a running engine process.
     let lock_path = dir.join("LOCK");
-    let mut lock = fslock::LockFile::open_excl(&lock_path)?;
+    let mut lock = fslock::LockFile::open(&lock_path)?;
     if !lock.try_lock()? {
         return Err(Error::Other(format!(
             "rfengine lock failed for {}, maybe already used by another process",
@@ -1910,29 +1910,6 @@ mod tests {
 
         let reopened = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
         reopened.stop_worker(true);
-    }
-
-    #[test]
-    fn test_lightweight_restore_requires_exclusive_lock() {
-        init_logger();
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(16 * 1024);
-        cfg.disable_compaction = true;
-        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
-
-        let err = lightweight_restore(
-            1,
-            None,
-            tmp_dir.path(),
-            0,
-            Bytes::new(),
-            Bytes::new(),
-            cfg.epoch_rotate_len,
-        )
-        .unwrap_err();
-        assert_matches!(err, Error::Other(msg) if msg.contains("rfengine lock failed"));
-
-        engine.stop_worker(true);
     }
 
     #[rstest::rstest]

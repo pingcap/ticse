@@ -3620,7 +3620,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57eafdd0c16f57161105ae1b98a1238f97645f2f588438b2949c99a2af9616bf"
 dependencies = [
  "libc 0.2.174",
- "once_cell",
  "winapi 0.3.9",
 ]
 
