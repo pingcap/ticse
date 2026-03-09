@@ -625,7 +625,8 @@ mod tests {
         ] {
             assert!(
                 is_valid_task_id(task_id),
-                "expected valid task_id: {task_id}"
+                "expected valid task_id: {}",
+                task_id
             );
         }
 
@@ -643,7 +644,8 @@ mod tests {
         ] {
             assert!(
                 !is_valid_task_id(task_id),
-                "expected invalid task_id: {task_id}"
+                "expected invalid task_id: {}",
+                task_id
             );
         }
     }
