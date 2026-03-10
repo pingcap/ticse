@@ -2259,6 +2259,231 @@ impl StatusServer {
         }
     }
 
+    /// Get `EncryptionMeta` for the given keyspace_id or region id.
+    ///
+    /// This endpoint is intended for other components (e.g. CDC) to fetch
+    /// encryption meta from TiKV for encrypting or decrypting external data.
+    ///
+    /// For keyspace requests, `latest_unstable` defaults to `false`, which
+    /// returns the old stable encryption config if a rollout is still in
+    /// progress. When `latest_unstable=true`, the latest pending-rollout meta
+    /// is returned even if it has not been rolled out to all regions in the
+    /// keyspace yet. For external components, sticking to the default is
+    /// usually the right choice.
+    ///
+    /// Response:
+    /// - Default: protobuf (`application/protobuf`)
+    /// - If there is no encryption for the target: `204 No Content`
+    ///
+    /// GET /encryption/get-meta?keyspace_id=xxx
+    /// GET /encryption/get-meta?keyspace_id=xxx&latest_unstable=true
+    /// GET /encryption/get-meta?region_id=xxx
+    async fn handle_get_encryption_meta(
+        req: Request<Body>,
+        engine: &kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+    ) -> hyper::Result<Response<Body>> {
+        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+        let has_keyspace_id = query_pairs.contains_key("keyspace_id");
+        let has_region_id = query_pairs.contains_key("region_id");
+        if !has_keyspace_id && !has_region_id {
+            return Ok(bad_request_resp("keyspace_id or region_id not found"));
+        }
+        if has_keyspace_id && has_region_id {
+            return Ok(bad_request_resp(
+                "please specify either keyspace_id or region_id",
+            ));
+        }
+
+        if has_region_id {
+            let region_id = match get_uint_param(&query_pairs, "region_id") {
+                Some(region_id) => region_id,
+                None => return Ok(bad_request_resp("region_id not found")),
+            };
+
+            let shard = match engine.get_shard(region_id) {
+                Some(s) => s,
+                None => {
+                    return Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!("region {region_id} not found"),
+                    ));
+                }
+            };
+
+            let meta_bytes = match shard.get_property(ENCRYPTION_META_KEY) {
+                Some(b) => b,
+                None => {
+                    // No encryption for this region.
+                    return Ok(Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(Body::empty())
+                        .unwrap());
+                }
+            };
+
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                .body(meta_bytes.into())
+                .unwrap());
+        }
+
+        let keyspace_id = {
+            let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
+                Some(keyspace_id) => keyspace_id,
+                None => return Ok(bad_request_resp("keyspace_id not found")),
+            };
+            let Ok(keyspace_id) = keyspace_id.try_into() else {
+                return Ok(bad_request_resp("keyspace_id is too large"));
+            };
+            keyspace_id
+        };
+
+        let latest_unstable = if query_pairs.contains_key("latest_unstable") {
+            match get_bool_param(&query_pairs, "latest_unstable") {
+                Some(v) => v,
+                None => return Ok(bad_request_resp("invalid latest_unstable")),
+            }
+        } else {
+            false
+        };
+
+        let cached_keyspace_meta = engine
+            .get_encryption_key_manager()
+            .encryption_meta_by_keyspace(keyspace_id);
+
+        let keyspace_id_for_pd = keyspace_id;
+        let pd_status_task = tokio::task::spawn_blocking(move || {
+            let mgr = encryption_conf_change::EncryptionConfChangeManager::new(
+                pd_client,
+                OwnerCheckMode::Disabled,
+            );
+            mgr.load_keyspace_encryption_status_from_pd(keyspace_id_for_pd)
+        });
+
+        let pd_status = match pd_status_task.await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) if e.is_keyspace_not_found() => {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("keyspace_id {keyspace_id} not found in PD"),
+                ));
+            }
+            Ok(Err(e)) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load keyspace config from PD: {e}"),
+                ));
+            }
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load keyspace config from PD: {e}"),
+                ));
+            }
+        };
+
+        let selection = pd_status.select_meta_id(latest_unstable);
+
+        use encryption_conf_change::KeyspaceEncryptionMetaId;
+
+        match selection {
+            KeyspaceEncryptionMetaId::Unencrypted => Ok(Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Body::empty())
+                .unwrap()),
+            KeyspaceEncryptionMetaId::UnavailableInPd => {
+                let Some(meta) = cached_keyspace_meta else {
+                    return Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!(
+                            "keyspace_id {keyspace_id} encryption is enabled but unavailable in PD and no cached encryption meta found on this node"
+                        ),
+                    ));
+                };
+                let body = match meta.write_to_bytes() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        let msg = format!(
+                            "failed to serialize encryption meta for keyspace {keyspace_id}: {e}"
+                        );
+                        error!("{}", msg);
+                        return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+                    }
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                    .body(body.into())
+                    .unwrap())
+            }
+            KeyspaceEncryptionMetaId::MetaFileId(file_id) => {
+                let meta = if let Some(meta) = cached_keyspace_meta
+                    .as_ref()
+                    .filter(|meta| meta.get_current().get_file_id() == file_id)
+                {
+                    meta.clone()
+                } else {
+                    match encryption_conf_change::load_encryption_meta_from_dfs(
+                        engine.fs.clone(),
+                        file_id,
+                    )
+                    .await
+                    {
+                        Ok(meta) => meta,
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Dfs(
+                            kvengine::dfs::Error::NotExists(_),
+                        )) => {
+                            return Ok(make_response(
+                                StatusCode::NOT_FOUND,
+                                format!("encryption meta file_id {file_id} not found in DFS"),
+                            ));
+                        }
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Dfs(e)) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!(
+                                    "failed to read encryption meta file_id {file_id} from DFS: {e}"
+                                ),
+                            ));
+                        }
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Decode {
+                            source,
+                            ..
+                        }) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!(
+                                    "failed to parse encryption meta file_id {file_id}: {source}"
+                                ),
+                            ));
+                        }
+                    }
+                };
+
+                let body = match meta.write_to_bytes() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        let msg =
+                            format!("failed to serialize encryption meta file_id {file_id}: {e}");
+                        error!("{}", msg);
+                        return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+                    }
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                    .body(body.into())
+                    .unwrap())
+            }
+        }
+    }
+
     pub fn stop(self) {
         let _ = self.tx.send(());
         self.thread_pool.shutdown_timeout(Duration::from_secs(3));
@@ -2679,6 +2904,14 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
                                 Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
                             },
+                            (Method::GET, path) if path.starts_with("/encryption/get-meta") => {
+                                Self::handle_get_encryption_meta(
+                                    req,
+                                    &ctx.kvengine,
+                                    ctx.pd_client.clone(),
+                                )
+                                .await
+                            }
                             (Method::POST, path) if path.starts_with("/encryption/sync-latest") => {
                                 Self::sync_latest_encryption_meta(req, ctx.kvengine.clone(), ctx.router.clone()).await
                             },
