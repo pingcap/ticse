@@ -13,7 +13,7 @@ use kvengine::{
     dfs::{self, Dfs},
     get_shard_property,
     table::{
-        ChecksumType, InnerKey, PessimisticAction, TXN_FILE_FORMAT_V0, TXN_FILE_FORMAT_V1,
+        ChecksumType, InnerKey, PessimisticAction, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2,
         txn_file::TxnChunkBuilder,
     },
 };
@@ -29,21 +29,21 @@ use crate::{
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
-// the initial API version.
-const TXN_CHUNK_API_V0: u32 = 0;
-// version 1, change the entry format from (op, key, value) to (op,
+// the initial API version. Use the same value as `TXN_FILE_FORMAT` value.
+const TXN_CHUNK_API_V1: u32 = 1;
+// version 2, change the entry format from (op, key, value) to (op,
 // pessimistic_action(1byte), key, value); the extra 1 byte "pessimistic_action"
 // is used for pessimistic txn mutation.
-const TXN_CHUNK_API_V1: u32 = 1;
+const TXN_CHUNK_API_V2: u32 = 2;
 
 pub fn is_valid_txn_chunk_api_version(v: u32) -> bool {
-    matches!(v, TXN_CHUNK_API_V0 | TXN_CHUNK_API_V1)
+    matches!(v, TXN_CHUNK_API_V1 | TXN_CHUNK_API_V2)
 }
 
 fn api_version_to_txn_file_foramt_version(v: u32) -> u16 {
     match v {
-        TXN_CHUNK_API_V0 => TXN_FILE_FORMAT_V0,
         TXN_CHUNK_API_V1 => TXN_FILE_FORMAT_V1,
+        TXN_CHUNK_API_V2 => TXN_FILE_FORMAT_V2,
         _ => unreachable!(),
     }
 }
@@ -76,7 +76,7 @@ pub(crate) async fn handle_txn_chunk(
         }
         Some(keyspace_id) => keyspace_id,
     };
-    let api_version = get_param::<u32>(&query_pairs, "api_version").unwrap_or(TXN_CHUNK_API_V0);
+    let api_version = get_param::<u32>(&query_pairs, "api_version").unwrap_or(TXN_CHUNK_API_V1);
     if !is_valid_txn_chunk_api_version(api_version) {
         return Ok(make_response(
             StatusCode::BAD_REQUEST,
@@ -180,7 +180,7 @@ pub(crate) async fn create_txn_chunk(
         let key = &body_buf[..key_len];
         body_buf.advance(key_len);
         let op: u8 = body_buf.get_u8();
-        let pessimistic_action = if api_version >= TXN_CHUNK_API_V1 {
+        let pessimistic_action = if api_version >= TXN_CHUNK_API_V2 {
             let action = body_buf.get_u8();
             if let Err(e) = PessimisticAction::try_from(action) {
                 return Ok(make_response(StatusCode::BAD_REQUEST, e));
@@ -338,7 +338,7 @@ mod tests {
                 body,
                 &keyspace_info,
                 TARGET_BLOCK_SIZE_DEF,
-                super::TXN_CHUNK_API_V0,
+                super::TXN_CHUNK_API_V1,
             ))
             .unwrap();
         assert!(res.status().is_success());
@@ -357,7 +357,7 @@ mod tests {
         assert!(!chunk_data.is_empty());
         assert_eq!(
             txn_chunk_format_version(&chunk_data),
-            kvengine::table::TXN_FILE_FORMAT_V0
+            kvengine::table::TXN_FILE_FORMAT_V1
         );
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),
@@ -420,7 +420,7 @@ mod tests {
                 body,
                 &keyspace_info,
                 TARGET_BLOCK_SIZE_DEF,
-                super::TXN_CHUNK_API_V1,
+                super::TXN_CHUNK_API_V2,
             ))
             .unwrap();
         assert!(res.status().is_success());
@@ -439,7 +439,7 @@ mod tests {
         assert!(!chunk_data.is_empty());
         assert_eq!(
             txn_chunk_format_version(&chunk_data),
-            kvengine::table::TXN_FILE_FORMAT_V1
+            kvengine::table::TXN_FILE_FORMAT_V2
         );
         let txn_chunk = TxnChunk::new(
             Arc::new(InMemFile::new(155, chunk_data)),

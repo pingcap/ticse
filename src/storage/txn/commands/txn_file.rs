@@ -23,8 +23,8 @@ use crate::storage::{
     ProcessResult, TxnStatus,
     lock_manager::LockManager,
     mvcc::{
-        self, CloudReader, ErrorInner, MvccTxn, Result as MvccResult, TxnCommitRecord,
-        metrics::MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC,
+        self, CloudReader, Error as MvccError, ErrorInner, MvccTxn, Result as MvccResult,
+        TxnCommitRecord, metrics::MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC,
     },
     txn::{
         Command, Error, Lock, Result,
@@ -1470,8 +1470,9 @@ impl TxnFilePessimisticActionChecker {
         action: u8,
         key: InnerKey<'_>,
     ) -> MvccResult<()> {
-        // action is verified at generating the file.
-        let action = PessimisticAction::try_from(action).unwrap();
+        // We need to verify the action byte again in case the file is corrupted.
+        let action = PessimisticAction::try_from(action)
+            .map_err(|e| MvccError::from(ErrorInner::Other(e.into())))?;
         if let Some(lock) = self.reader.load_lock_with_raw_key(&key)? {
             self.check_lock(key, lock, action)?;
         } else if action == PessimisticAction::DoCheck {

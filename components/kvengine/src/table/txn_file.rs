@@ -28,10 +28,10 @@ const TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS: &str = "check_blks";
 const TXN_FILE_PROP_ENCRYPTION_VER: &str = "encryption_ver";
 
 // This is the initail txn_file format.
-pub const TXN_FILE_FORMAT_V0: u16 = 0;
+pub const TXN_FILE_FORMAT_V1: u16 = 1;
 // version 2, this version change add 1 byte "pessimistic_action" for each kv
 // entry after "op" field.
-pub const TXN_FILE_FORMAT_V1: u16 = 1;
+pub const TXN_FILE_FORMAT_V2: u16 = 2;
 const TXN_FILE_MAGIC: u32 = 2785588940;
 const U32_SIZE: usize = std::mem::size_of::<u32>();
 
@@ -395,12 +395,12 @@ impl TxnFile {
         }
     }
 
-    // `TXN_FILE_FORMAT_V0` only support optimistic txn as it does not include the
+    // `TXN_FILE_FORMAT_V1` only support optimistic txn as it does not include the
     // pessimistic action field.
     pub fn support_pessimistic_txn(&self) -> bool {
         self.chunks
             .iter()
-            .all(|chunk| chunk.footer.format_version >= TXN_FILE_FORMAT_V1)
+            .all(|chunk| chunk.footer.format_version >= TXN_FILE_FORMAT_V2)
     }
 }
 
@@ -848,7 +848,7 @@ impl TxnChunkInner {
         assert_eq!(footer.magic, TXN_FILE_MAGIC);
         assert!(matches!(
             footer.format_version,
-            TXN_FILE_FORMAT_V0 | TXN_FILE_FORMAT_V1
+            TXN_FILE_FORMAT_V1 | TXN_FILE_FORMAT_V2
         ));
         Ok(footer)
     }
@@ -1521,7 +1521,7 @@ impl TxnChunkBlockIterator {
             self.key_buf.extend_from_slice(diff_key);
             self.op = entry.get_u8();
             let mut pessimistic_action_len = 0;
-            if self.format_version >= TXN_FILE_FORMAT_V1 {
+            if self.format_version >= TXN_FILE_FORMAT_V2 {
                 self.pessimistic_action = entry.get_u8();
                 pessimistic_action_len = 1;
             }
@@ -1585,7 +1585,7 @@ impl TxnChunkBuilder {
             chunk_id,
             target_block_size,
             encryption_key,
-            TXN_FILE_FORMAT_V0,
+            TXN_FILE_FORMAT_V1,
         )
     }
 
@@ -1607,7 +1607,7 @@ impl TxnChunkBuilder {
 
     #[inline]
     fn store_pessimistic_action(&self) -> bool {
-        self.file_format_version >= TXN_FILE_FORMAT_V1
+        self.file_format_version >= TXN_FILE_FORMAT_V2
     }
 
     pub fn add_entry(
@@ -2104,7 +2104,7 @@ mod tests {
         GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
             BlockBitmap, ConstraintChecker, DataBound, InnerKey, Iterator, OP_DELETE, OP_LOCK,
-            OwnedInnerKey, PessimisticAction, SkipOpTxnFileIterator, TXN_FILE_FORMAT_V1, TxnCtx,
+            OwnedInnerKey, PessimisticAction, SkipOpTxnFileIterator, TXN_FILE_FORMAT_V2, TxnCtx,
             TxnFile, TxnFileId, TxnFileIterator,
             file::InMemFile,
             sstable::{BlockCache, test_util::get_test_value},
@@ -2339,7 +2339,7 @@ mod tests {
             id,
             target_block_size,
             enc_key.cloned(),
-            TXN_FILE_FORMAT_V1,
+            TXN_FILE_FORMAT_V2,
         );
         let kb = new_key_builder();
         for i in (start..end).step_by(2) {
