@@ -180,6 +180,55 @@ lazy_static! {
         "Bucketed histogram of remote dag estimate blocks",
         exponential_buckets(1.0, 2.0, 20).unwrap()
     ).unwrap();
+    pub static ref COPR_REMOTE_OFFLOAD_DECISION_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_offload_decision_total",
+        "Total number of remote offload decisions",
+        &["decision", "reason"]
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_coprocessor_remote_blocks_estimated_size_bytes",
+        "Bucketed histogram of estimated blocks size for remote offload",
+        exponential_buckets(1024.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_coprocessor_remote_blocks_threshold_size_bytes",
+        "Bucketed histogram of threshold blocks size for remote offload",
+        exponential_buckets(1024.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_coprocessor_remote_lazy_processed_size_bytes",
+        "Bucketed histogram of processed size for lazy remote pattern",
+        exponential_buckets(1024.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_coprocessor_remote_lazy_processed_duration_seconds",
+        "Bucketed histogram of processed duration for lazy remote pattern",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_coprocessor_remote_lazy_avg_size_bytes",
+        "Bucketed histogram of average processed size in lazy remote pattern stats",
+        exponential_buckets(1024.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_coprocessor_remote_lazy_avg_duration_seconds",
+        "Bucketed histogram of average processed duration in lazy remote pattern stats",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_coprocessor_remote_lazy_should_offload_total",
+            "Total number of lazy remote should_offload checks",
+            &["result"]
+        )
+        .unwrap();
     pub static ref COPR_REMOTE_PROCESSED_SIZE: IntCounter = register_int_counter!(
         "tikv_coprocessor_remote_processed_size",
         "Total size of remote coprocessor processed data",
