@@ -603,9 +603,11 @@ impl EngineCore {
             .then(|| {
                 let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
                 let runtime = self.fs.get_runtime();
-                runtime
-                    .block_on(self.load_schema_file(schema_file_id))
-                    .unwrap()
+                tikv_util::future::block_on_with_runtime(
+                    runtime,
+                    self.load_schema_file(schema_file_id),
+                )
+                .unwrap()
             });
         builder.set_schema(
             cs.get_schema_version(),

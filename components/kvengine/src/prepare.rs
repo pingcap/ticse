@@ -334,11 +334,10 @@ impl EngineCore {
                 // Set schema_file to None if schema file id is 0, no need to mark tombstone.
                 None
             } else {
-                Some(
-                    self.fs
-                        .get_runtime()
-                        .block_on(self.load_schema_file(schema_file_id))?,
-                )
+                Some(tikv_util::future::block_on_with_runtime(
+                    self.fs.get_runtime(),
+                    self.load_schema_file(schema_file_id),
+                )?)
             }
         } else {
             None
