@@ -27,7 +27,8 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, error, info, sys::thread::StdThreadBuildWrapper};
+use tikv_util::{debug, error, info, sys::thread::StdThreadBuildWrapper, warn};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     common::{get_param, make_response},
@@ -35,6 +36,36 @@ use crate::{
 };
 
 const LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
+
+fn make_redirect_response(worker_addr: String) -> Response<Body> {
+    Response::builder()
+        .header("Location", worker_addr)
+        .status(StatusCode::FOUND)
+        .body(Body::empty())
+        .unwrap()
+}
+
+struct InitTaskLockGuard<'a> {
+    task_id: String,
+    lock: Arc<Mutex<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
+    lock_map: &'a DashMap<String, Arc<Mutex<()>>>,
+}
+
+impl Drop for InitTaskLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+        }
+        if let Entry::Occupied(entry) = self.lock_map.entry(self.task_id.clone()) {
+            let current_lock = entry.get();
+            // `2` means only current request + hashmap entry are holding the lock.
+            if Arc::ptr_eq(current_lock, &self.lock) && Arc::strong_count(current_lock) == 2 {
+                entry.remove();
+            }
+        }
+    }
+}
 
 /// Remote load data worker API:
 ///
@@ -147,9 +178,11 @@ pub(crate) async fn handle_load_data(
                         .body(json.into())
                         .unwrap())
                 }
-            } else if manager.has_task(&task_id) {
-                Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
+                let _init_guard = manager.lock_task_init(&task_id).await;
+                if manager.has_task(&task_id) {
+                    return Ok(make_response(StatusCode::BAD_REQUEST, "task exists"));
+                }
                 let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
@@ -164,51 +197,57 @@ pub(crate) async fn handle_load_data(
                 }
                 info!("{} init task with data size {}", task_id, data_size);
 
-                if manager.worker_scaler.is_some() {
-                    let worker_scaler = manager.worker_scaler.as_ref().unwrap();
+                if let Some(worker_scaler) = &manager.worker_scaler {
                     let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
                     if let Some(addr) = worker_addr {
                         info!("{} get worker addr from cache: {}", task_id, addr);
-                        let resp = Response::builder()
-                            .header("Location", addr)
-                            .status(StatusCode::FOUND)
-                            .body(Body::empty())
-                            .unwrap();
-                        return Ok(resp);
+                        return Ok(make_redirect_response(addr));
                     }
-                }
-
-                let spawn_load_data_worker = manager.worker_scaler.is_some()
-                    && (data_size > manager.worker_scaler_conf.spawn_data_size.0
-                        || (manager.running_tasks.len()
-                            > manager.worker_scaler_conf.spawn_running_tasks
-                            && data_size != 0));
-                info!("current running tasks {}", manager.running_tasks.len());
-                if spawn_load_data_worker {
-                    let worker_scaler = manager.worker_scaler.as_ref().unwrap();
-                    let data_size_gb = data_size / 1024 / 1024 / 1024;
-                    let res = worker_scaler
-                        .create_worker(&task_id, data_size_gb as usize)
-                        .await;
-                    match res {
-                        Ok(()) => {
-                            let worker_addr = worker_scaler
-                                .get_worker_addr_by_task_id(&task_id)
-                                .await
-                                .unwrap();
-                            info!("{} get worker addr: {}", task_id, worker_addr);
-                            let resp = Response::builder()
-                                .header("Location", worker_addr)
-                                .status(StatusCode::FOUND)
-                                .body(Body::empty())
-                                .unwrap();
-                            return Ok(resp);
-                        }
-                        Err(err) => {
-                            return Ok(make_response(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("{:?}", err),
-                            ));
+                    let current_running_tasks = manager.running_tasks.len();
+                    let shared_pool_enabled = manager.worker_scaler_conf.shared_pool_enabled;
+                    let data_size_gb = (data_size / 1024 / 1024 / 1024) as usize;
+                    info!(
+                        "current running tasks {}, shared pool enabled {}",
+                        current_running_tasks, shared_pool_enabled
+                    );
+                    let spawn_dedicated_worker = data_size
+                        > manager.worker_scaler_conf.spawn_data_size.0
+                        || (!shared_pool_enabled
+                            && current_running_tasks
+                                > manager.worker_scaler_conf.spawn_running_tasks
+                            && data_size != 0);
+                    let assign_result = if spawn_dedicated_worker {
+                        Some(
+                            worker_scaler
+                                .assign_dedicated_worker(&task_id, data_size_gb)
+                                .await,
+                        )
+                    } else if shared_pool_enabled {
+                        Some(
+                            worker_scaler
+                                .assign_worker_with_fallback(&task_id, data_size_gb)
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(assign_result) = assign_result {
+                        match assign_result {
+                            Ok(worker_addr) => {
+                                if spawn_dedicated_worker {
+                                    info!("{} assigned dedicated worker {}", task_id, worker_addr);
+                                } else {
+                                    info!("{} assigned worker {}", task_id, worker_addr);
+                                }
+                                return Ok(make_redirect_response(worker_addr));
+                            }
+                            Err(err) => {
+                                warn!("{} assign worker failed: {:?}", task_id, err);
+                                return Ok(make_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("{:?}", err),
+                                ));
+                            }
                         }
                     }
                 }
@@ -287,6 +326,7 @@ pub(crate) async fn handle_load_data(
 
 pub(crate) struct LoadDataManager {
     running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
+    task_init_locks: DashMap<String, Arc<Mutex<()>>>,
     config: LoadDataConfig,
     ctx: LoadDataContext,
     worker_scaler: Option<WorkerScaler>,
@@ -313,10 +353,26 @@ impl LoadDataManager {
         };
         Self {
             running_tasks: Arc::new(DashMap::default()),
+            task_init_locks: DashMap::default(),
             config,
             ctx: context,
             worker_scaler,
             worker_scaler_conf,
+        }
+    }
+
+    async fn lock_task_init(&self, task_id: &str) -> InitTaskLockGuard<'_> {
+        let lock = self
+            .task_init_locks
+            .entry(task_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let guard = lock.clone().lock_owned().await;
+        InitTaskLockGuard {
+            task_id: task_id.to_string(),
+            lock,
+            guard: Some(guard),
+            lock_map: &self.task_init_locks,
         }
     }
 

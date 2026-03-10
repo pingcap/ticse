@@ -54,6 +54,10 @@ pub enum Error {
     FileCorrupted,
     #[error("k8s error {0}")]
     K8sError(String),
+    #[error("shared pool has no running pods")]
+    SharedPoolNoRunningPods,
+    #[error("shared worker pod is scaled down, please retry")]
+    SharedWorkerPodScaledDown,
     #[error("rfengine error {0}")]
     RfEngineError(#[from] rfengine::Error),
     #[error("Other error {0}")]
