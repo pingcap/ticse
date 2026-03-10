@@ -94,11 +94,13 @@ pub struct Config {
     /// Valid range: (0, 1].
     pub remote_coprocessor_congestion_threshold_factor: f64,
 
-    /// Whether force hotfix is enabled for congestion-aware offload.
-    pub remote_coprocessor_congestion_force_enabled: bool,
+    /// Whether bypass stage is enabled for congestion-aware offload.
+    #[serde(alias = "remote-coprocessor-congestion-force-enabled")]
+    pub remote_coprocessor_congestion_bypass_enabled: bool,
 
-    /// Read-pool schedule wait threshold to activate force hotfix.
-    pub remote_coprocessor_congestion_force_schedule_wait_threshold: ReadableDuration,
+    /// Read-pool schedule wait threshold to activate bypass stage.
+    #[serde(alias = "remote-coprocessor-congestion-force-schedule-wait-threshold")]
+    pub remote_coprocessor_congestion_bypass_schedule_wait_threshold: ReadableDuration,
 
     /// If enabled, flush large L0 file will split into multiple files.
     pub flush_split_l0: bool,
@@ -166,8 +168,8 @@ impl Default for Config {
                 30,
             ),
             remote_coprocessor_congestion_threshold_factor: 0.25,
-            remote_coprocessor_congestion_force_enabled: false,
-            remote_coprocessor_congestion_force_schedule_wait_threshold: ReadableDuration::millis(
+            remote_coprocessor_congestion_bypass_enabled: false,
+            remote_coprocessor_congestion_bypass_schedule_wait_threshold: ReadableDuration::millis(
                 60,
             ),
             flush_split_l0: true,
@@ -240,7 +242,7 @@ mod tests {
     #[test]
     fn test_validate_remote_coprocessor_congestion_threshold_factor() {
         let mut cfg = Config::default();
-        assert!(cfg.validate().is_ok());
+        cfg.validate().unwrap();
 
         cfg.remote_coprocessor_congestion_threshold_factor = 0.0;
         assert!(cfg.validate().is_err());
@@ -252,6 +254,6 @@ mod tests {
         assert!(cfg.validate().is_err());
 
         cfg.remote_coprocessor_congestion_threshold_factor = 1.0;
-        assert!(cfg.validate().is_ok());
+        cfg.validate().unwrap();
     }
 }

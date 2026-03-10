@@ -213,8 +213,8 @@ impl<E: Engine> Endpoint<E> {
         congestion_scale_enabled: bool,
         congestion_scale_schedule_wait_threshold: Duration,
         congestion_threshold_factor: f64,
-        congestion_force_enabled: bool,
-        congestion_force_schedule_wait_threshold: Duration,
+        congestion_bypass_enabled: bool,
+        congestion_bypass_schedule_wait_threshold: Duration,
     ) {
         let pool = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -233,8 +233,8 @@ impl<E: Engine> Endpoint<E> {
             congestion_scale_enabled,
             congestion_scale_schedule_wait_threshold,
             congestion_threshold_factor,
-            congestion_force_enabled,
-            congestion_force_schedule_wait_threshold,
+            congestion_bypass_enabled,
+            congestion_bypass_schedule_wait_threshold,
             self.security_mgr.clone(),
             pool.handle().clone(),
             self.status_addr.clone(),

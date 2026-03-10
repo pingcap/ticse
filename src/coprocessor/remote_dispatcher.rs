@@ -55,9 +55,9 @@ const OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE: &str = "lazy_should_offload_fals
 const OFFLOAD_REASON_INDEX_SMALL_PAGING_SKIP: &str = "index_small_paging_skip";
 const OFFLOAD_REASON_BLOCKS_TOO_SMALL: &str = "blocks_too_small";
 const OFFLOAD_REASON_SCALED_BY_CONGESTION: &str = "scaled_by_congestion";
-const OFFLOAD_REASON_FORCED_BY_CONGESTION: &str = "forced_by_congestion";
+const OFFLOAD_REASON_BYPASSED_BY_CONGESTION: &str = "bypassed_by_congestion";
 const OFFLOAD_CONGESTION_MODE_SCALE: &str = "scale";
-const OFFLOAD_CONGESTION_MODE_FORCE: &str = "force";
+const OFFLOAD_CONGESTION_MODE_BYPASS: &str = "bypass";
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -193,8 +193,8 @@ pub struct RemoteContextCore {
     pub congestion_scale_enabled: bool,
     pub congestion_scale_schedule_wait_threshold: Duration,
     pub congestion_threshold_factor: f64,
-    pub congestion_force_enabled: bool,
-    pub congestion_force_schedule_wait_threshold: Duration,
+    pub congestion_bypass_enabled: bool,
+    pub congestion_bypass_schedule_wait_threshold: Duration,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     status_addr: String,
@@ -228,8 +228,8 @@ impl RemoteContext {
         congestion_scale_enabled: bool,
         congestion_scale_schedule_wait_threshold: Duration,
         congestion_threshold_factor: f64,
-        congestion_force_enabled: bool,
-        congestion_force_schedule_wait_threshold: Duration,
+        congestion_bypass_enabled: bool,
+        congestion_bypass_schedule_wait_threshold: Duration,
         security_mgr: Arc<SecurityManager>,
         runtime: tokio::runtime::Handle,
         status_addr: String,
@@ -253,8 +253,8 @@ impl RemoteContext {
                 congestion_scale_enabled,
                 congestion_scale_schedule_wait_threshold,
                 congestion_threshold_factor,
-                congestion_force_enabled,
-                congestion_force_schedule_wait_threshold,
+                congestion_bypass_enabled,
+                congestion_bypass_schedule_wait_threshold,
                 cop_worker_provider,
                 runtime,
                 client,
@@ -472,15 +472,15 @@ fn apply_congestion_hotfix(
         should_offload = scaled_should_offload;
     }
 
-    if remote_ctx.congestion_force_enabled
-        && schedule_wait_time >= remote_ctx.congestion_force_schedule_wait_threshold
+    if remote_ctx.congestion_bypass_enabled
+        && schedule_wait_time >= remote_ctx.congestion_bypass_schedule_wait_threshold
     {
         if !should_offload {
             should_offload = true;
-            *offload_reason = OFFLOAD_REASON_FORCED_BY_CONGESTION;
+            *offload_reason = OFFLOAD_REASON_BYPASSED_BY_CONGESTION;
         }
         observe_remote_offload_congestion_decision(
-            OFFLOAD_CONGESTION_MODE_FORCE,
+            OFFLOAD_CONGESTION_MODE_BYPASS,
             if should_offload {
                 OFFLOAD_DECISION_OFFLOAD
             } else {
@@ -1150,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_congestion_hotfix_force_promote_to_offload() {
+    fn test_apply_congestion_hotfix_bypass_promote_to_offload() {
         let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
             false,
             Duration::from_millis(30),
@@ -1161,8 +1161,8 @@ mod tests {
             Duration::from_millis(2),
         );
         let mut reason = OFFLOAD_REASON_OFFLOAD;
-        let force_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
-            .with_label_values(&[OFFLOAD_CONGESTION_MODE_FORCE, OFFLOAD_DECISION_OFFLOAD])
+        let bypass_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_BYPASS, OFFLOAD_DECISION_OFFLOAD])
             .get();
         let should_offload = apply_congestion_hotfix(
             &remote_ctx,
@@ -1171,16 +1171,16 @@ mod tests {
             false,
             &mut reason,
         );
-        let force_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
-            .with_label_values(&[OFFLOAD_CONGESTION_MODE_FORCE, OFFLOAD_DECISION_OFFLOAD])
+        let bypass_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_BYPASS, OFFLOAD_DECISION_OFFLOAD])
             .get();
         assert!(should_offload);
-        assert_eq!(reason, OFFLOAD_REASON_FORCED_BY_CONGESTION);
-        assert!(force_after >= force_before + 1);
+        assert_eq!(reason, OFFLOAD_REASON_BYPASSED_BY_CONGESTION);
+        assert!(bypass_after >= bypass_before + 1);
     }
 
     #[test]
-    fn test_apply_congestion_hotfix_scale_and_force_both_enabled() {
+    fn test_apply_congestion_hotfix_scale_and_bypass_both_enabled() {
         let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
             true,
             Duration::from_millis(30),
@@ -1194,8 +1194,8 @@ mod tests {
         let scale_local_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
             .with_label_values(&[OFFLOAD_CONGESTION_MODE_SCALE, OFFLOAD_DECISION_LOCAL])
             .get();
-        let force_offload_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
-            .with_label_values(&[OFFLOAD_CONGESTION_MODE_FORCE, OFFLOAD_DECISION_OFFLOAD])
+        let bypass_offload_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_BYPASS, OFFLOAD_DECISION_OFFLOAD])
             .get();
 
         let should_offload = apply_congestion_hotfix(
@@ -1209,17 +1209,17 @@ mod tests {
         let scale_local_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
             .with_label_values(&[OFFLOAD_CONGESTION_MODE_SCALE, OFFLOAD_DECISION_LOCAL])
             .get();
-        let force_offload_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
-            .with_label_values(&[OFFLOAD_CONGESTION_MODE_FORCE, OFFLOAD_DECISION_OFFLOAD])
+        let bypass_offload_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_BYPASS, OFFLOAD_DECISION_OFFLOAD])
             .get();
         assert!(should_offload);
-        assert_eq!(reason, OFFLOAD_REASON_FORCED_BY_CONGESTION);
+        assert_eq!(reason, OFFLOAD_REASON_BYPASSED_BY_CONGESTION);
         assert!(scale_local_after >= scale_local_before + 1);
-        assert!(force_offload_after >= force_offload_before + 1);
+        assert!(bypass_offload_after >= bypass_offload_before + 1);
     }
 
     #[test]
-    fn test_apply_congestion_hotfix_force_keeps_scaled_reason_when_already_offload() {
+    fn test_apply_congestion_hotfix_bypass_keeps_scaled_reason_when_already_offload() {
         let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
             true,
             Duration::from_millis(30),
@@ -1245,8 +1245,8 @@ mod tests {
         scale_enabled: bool,
         scale_threshold: Duration,
         scale_factor: f64,
-        force_enabled: bool,
-        force_threshold: Duration,
+        bypass_enabled: bool,
+        bypass_threshold: Duration,
         processed_size: usize,
         processed_duration: Duration,
     ) -> (RemoteContext, String) {
@@ -1260,8 +1260,8 @@ mod tests {
             scale_enabled,
             scale_threshold,
             scale_factor,
-            force_enabled,
-            force_threshold,
+            bypass_enabled,
+            bypass_threshold,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             "".to_string(),
@@ -1271,6 +1271,293 @@ mod tests {
         remote_ctx.report_lazy_remote_pattern(pattern.clone(), processed_size, processed_duration);
         remote_ctx.report_lazy_remote_pattern(pattern.clone(), processed_size, processed_duration);
         (remote_ctx, pattern)
+    }
+
+    #[derive(Clone, Copy)]
+    enum CongestionBenchWorkload {
+        DenseHealthyNoCongestion,
+        DenseHeavyRequestBaseOffload,
+        SparseRangeMildNoControls,
+        SparseRangeMildScaleOnly,
+        SparseRangeBelowScaleThreshold,
+        SparseRangeBurstHeavyBaseOffload,
+        SparseRangeSevereBypassOnly,
+        SparseRangeSevereScaleThenBypassFallback,
+        SparseRangeSevereScaleWinsWithBypass,
+    }
+
+    impl CongestionBenchWorkload {
+        fn name(self) -> &'static str {
+            match self {
+                Self::DenseHealthyNoCongestion => "dense_healthy_no_congestion",
+                Self::DenseHeavyRequestBaseOffload => "dense_heavy_request_base_offload",
+                Self::SparseRangeMildNoControls => "sparse_range_mild_no_controls",
+                Self::SparseRangeMildScaleOnly => "sparse_range_mild_scale_only",
+                Self::SparseRangeBelowScaleThreshold => "sparse_range_below_scale_threshold",
+                Self::SparseRangeBurstHeavyBaseOffload => "sparse_range_burst_heavy_base_offload",
+                Self::SparseRangeSevereBypassOnly => "sparse_range_severe_bypass_only",
+                Self::SparseRangeSevereScaleThenBypassFallback => {
+                    "sparse_range_severe_scale_then_bypass_fallback"
+                }
+                Self::SparseRangeSevereScaleWinsWithBypass => {
+                    "sparse_range_severe_scale_wins_with_bypass"
+                }
+            }
+        }
+
+        fn profile(self) -> &'static str {
+            match self {
+                Self::DenseHealthyNoCongestion | Self::DenseHeavyRequestBaseOffload => "dense",
+                Self::SparseRangeMildNoControls
+                | Self::SparseRangeMildScaleOnly
+                | Self::SparseRangeBelowScaleThreshold
+                | Self::SparseRangeBurstHeavyBaseOffload
+                | Self::SparseRangeSevereBypassOnly
+                | Self::SparseRangeSevereScaleThenBypassFallback
+                | Self::SparseRangeSevereScaleWinsWithBypass => "sparse",
+            }
+        }
+
+        fn expected(self) -> (bool, &'static str) {
+            match self {
+                Self::DenseHealthyNoCongestion
+                | Self::SparseRangeMildNoControls
+                | Self::SparseRangeBelowScaleThreshold => {
+                    (false, OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE)
+                }
+                Self::DenseHeavyRequestBaseOffload | Self::SparseRangeBurstHeavyBaseOffload => {
+                    (true, OFFLOAD_REASON_OFFLOAD)
+                }
+                Self::SparseRangeMildScaleOnly | Self::SparseRangeSevereScaleWinsWithBypass => {
+                    (true, OFFLOAD_REASON_SCALED_BY_CONGESTION)
+                }
+                Self::SparseRangeSevereBypassOnly
+                | Self::SparseRangeSevereScaleThenBypassFallback => {
+                    (true, OFFLOAD_REASON_BYPASSED_BY_CONGESTION)
+                }
+            }
+        }
+
+        fn params(self) -> BenchWorkloadParams {
+            match self {
+                Self::DenseHealthyNoCongestion => BenchWorkloadParams {
+                    scale_enabled: false,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: false,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 20,
+                    processed_duration: Duration::from_millis(10),
+                    schedule_wait: Duration::from_millis(5),
+                },
+                Self::DenseHeavyRequestBaseOffload => BenchWorkloadParams {
+                    scale_enabled: false,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: false,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 40,
+                    processed_duration: Duration::from_millis(40),
+                    schedule_wait: Duration::from_millis(5),
+                },
+                Self::SparseRangeMildNoControls => BenchWorkloadParams {
+                    scale_enabled: false,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: false,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 20,
+                    processed_duration: Duration::from_millis(10),
+                    schedule_wait: Duration::from_millis(35),
+                },
+                Self::SparseRangeMildScaleOnly => BenchWorkloadParams {
+                    scale_enabled: true,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: false,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 20,
+                    processed_duration: Duration::from_millis(10),
+                    schedule_wait: Duration::from_millis(35),
+                },
+                Self::SparseRangeBelowScaleThreshold => BenchWorkloadParams {
+                    scale_enabled: true,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: false,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 20,
+                    processed_duration: Duration::from_millis(10),
+                    schedule_wait: Duration::from_millis(20),
+                },
+                Self::SparseRangeBurstHeavyBaseOffload => BenchWorkloadParams {
+                    scale_enabled: true,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: true,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 48,
+                    processed_duration: Duration::from_millis(35),
+                    schedule_wait: Duration::from_millis(20),
+                },
+                Self::SparseRangeSevereBypassOnly => BenchWorkloadParams {
+                    scale_enabled: false,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: true,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 5,
+                    processed_duration: Duration::from_millis(2),
+                    schedule_wait: Duration::from_millis(80),
+                },
+                Self::SparseRangeSevereScaleThenBypassFallback => BenchWorkloadParams {
+                    scale_enabled: true,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: true,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 5,
+                    processed_duration: Duration::from_millis(2),
+                    schedule_wait: Duration::from_millis(80),
+                },
+                Self::SparseRangeSevereScaleWinsWithBypass => BenchWorkloadParams {
+                    scale_enabled: true,
+                    scale_threshold: Duration::from_millis(30),
+                    scale_factor: 0.25,
+                    bypass_enabled: true,
+                    bypass_threshold: Duration::from_millis(60),
+                    processed_size: 20,
+                    processed_duration: Duration::from_millis(10),
+                    schedule_wait: Duration::from_millis(80),
+                },
+            }
+        }
+    }
+
+    struct BenchWorkloadParams {
+        scale_enabled: bool,
+        scale_threshold: Duration,
+        scale_factor: f64,
+        bypass_enabled: bool,
+        bypass_threshold: Duration,
+        processed_size: usize,
+        processed_duration: Duration,
+        schedule_wait: Duration,
+    }
+
+    #[test]
+    #[ignore = "manual benchmark; enable with CSE_RUN_COPR_CONGESTION_BENCH=1"]
+    fn benchmark_congestion_hotfix_workloads() {
+        const BENCH_FLAG: &str = "CSE_RUN_COPR_CONGESTION_BENCH";
+        if std::env::var(BENCH_FLAG).ok().as_deref() != Some("1") {
+            eprintln!("skip benchmark; run with {}=1 and --ignored", BENCH_FLAG);
+            return;
+        }
+
+        let iterations = std::env::var("CSE_COPR_CONGESTION_BENCH_ITERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(500_000);
+        let workloads = [
+            CongestionBenchWorkload::DenseHealthyNoCongestion,
+            CongestionBenchWorkload::DenseHeavyRequestBaseOffload,
+            CongestionBenchWorkload::SparseRangeMildNoControls,
+            CongestionBenchWorkload::SparseRangeMildScaleOnly,
+            CongestionBenchWorkload::SparseRangeBelowScaleThreshold,
+            CongestionBenchWorkload::SparseRangeBurstHeavyBaseOffload,
+            CongestionBenchWorkload::SparseRangeSevereBypassOnly,
+            CongestionBenchWorkload::SparseRangeSevereScaleThenBypassFallback,
+            CongestionBenchWorkload::SparseRangeSevereScaleWinsWithBypass,
+        ];
+
+        eprintln!("workload benchmark iterations={}", iterations);
+        eprintln!(
+            "{:<52} {:<8} {:>12} {:>10}",
+            "workload", "profile", "ns/op", "vs_base"
+        );
+        let mut base_ns_per_op = 0.0_f64;
+        for workload in workloads {
+            let elapsed = run_congestion_hotfix_workload(workload, iterations);
+            let ns_per_op = elapsed.as_nanos() as f64 / iterations as f64;
+            if matches!(workload, CongestionBenchWorkload::DenseHealthyNoCongestion) {
+                base_ns_per_op = ns_per_op;
+            }
+            let ratio = if base_ns_per_op > 0.0 {
+                format!("{:.3}x", ns_per_op / base_ns_per_op)
+            } else {
+                "-".to_string()
+            };
+            eprintln!(
+                "{:<52} {:<8} {:>12.2} {:>10}",
+                workload.name(),
+                workload.profile(),
+                ns_per_op,
+                ratio
+            );
+        }
+    }
+
+    fn initial_congestion_bench_reason(base_should_offload: bool) -> &'static str {
+        if base_should_offload {
+            OFFLOAD_REASON_OFFLOAD
+        } else {
+            OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE
+        }
+    }
+
+    fn run_congestion_hotfix_workload(
+        workload: CongestionBenchWorkload,
+        iterations: usize,
+    ) -> Duration {
+        let params = workload.params();
+        let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
+            params.scale_enabled,
+            params.scale_threshold,
+            params.scale_factor,
+            params.bypass_enabled,
+            params.bypass_threshold,
+            params.processed_size,
+            params.processed_duration,
+        );
+        let base_should_offload = remote_ctx.should_offload(&pattern);
+        let (expected_should_offload, expected_reason) = workload.expected();
+        let mut reason = initial_congestion_bench_reason(base_should_offload);
+        let single_run_should_offload = apply_congestion_hotfix(
+            &remote_ctx,
+            &pattern,
+            params.schedule_wait,
+            base_should_offload,
+            &mut reason,
+        );
+        assert_eq!(
+            single_run_should_offload,
+            expected_should_offload,
+            "unexpected offload decision in workload {}",
+            workload.name(),
+        );
+        assert_eq!(
+            reason,
+            expected_reason,
+            "unexpected offload reason in workload {}",
+            workload.name(),
+        );
+
+        let start = std::time::Instant::now();
+        let mut final_should_offload = false;
+        for _ in 0..iterations {
+            reason = initial_congestion_bench_reason(base_should_offload);
+            final_should_offload = apply_congestion_hotfix(
+                &remote_ctx,
+                &pattern,
+                params.schedule_wait,
+                base_should_offload,
+                &mut reason,
+            );
+            std::hint::black_box(final_should_offload);
+            std::hint::black_box(reason);
+        }
+        std::hint::black_box(final_should_offload);
+        start.elapsed()
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {

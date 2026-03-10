@@ -979,10 +979,10 @@ impl TikvServer {
                 .remote_coprocessor_congestion_threshold_factor,
             self.config
                 .kvengine
-                .remote_coprocessor_congestion_force_enabled,
+                .remote_coprocessor_congestion_bypass_enabled,
             self.config
                 .kvengine
-                .remote_coprocessor_congestion_force_schedule_wait_threshold
+                .remote_coprocessor_congestion_bypass_schedule_wait_threshold
                 .0,
         );
         copr.set_resource_controller(self.resource_controller.clone());
