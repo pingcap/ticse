@@ -48,6 +48,7 @@ use crate::{
     WRITE_CF,
     dfs::FileType,
     ia::{manager::IaManager, types::FileSegmentIdent},
+    next_async, next_version_async,
     table::{
         self, InnerKey,
         blobtable::blobtable::BlobTable,
@@ -2106,6 +2107,7 @@ fn build_prefixed_row_merge_iter(
     table_id: i64,
     iters: Vec<Box<dyn table::Iterator>>,
 ) -> Box<dyn table::Iterator> {
+    let is_always_sync = iters.iter().all(|iter| iter.is_cf_sync(WRITE_CF));
     let mut prefix = encode_row_key(table_id, 0);
     prefix.truncate(PREFIX_LEN);
     let iters: Vec<Box<dyn table::Iterator>> = iters
@@ -2114,7 +2116,11 @@ fn build_prefixed_row_merge_iter(
             Box::new(PrefixedRowIterator::new(prefix.clone(), iter)) as Box<dyn table::Iterator>
         })
         .collect();
-    Box::new(crate::table::AsyncMergeIterator::new(iters, false, false))
+    Box::new(crate::table::AsyncMergeIterator::new(
+        iters,
+        false,
+        is_always_sync,
+    ))
 }
 
 /// Merge multiple row iterators (typically from memtables / row SSTs) into a
@@ -2187,11 +2193,11 @@ impl ColumnarReader for RowMvccReader {
             while self.row_reader.iter.valid()
                 && self.row_reader.iter.value().version > self.read_ts
             {
-                if self.row_reader.iter.next_version_async().await {
+                if next_version_async!(self.row_reader.iter) {
                     continue;
                 }
                 // No more versions for this handle across all sources.
-                self.row_reader.iter.next_async().await;
+                next_async!(self.row_reader.iter);
             }
             if !self.row_reader.iter.valid() {
                 break;
@@ -2199,7 +2205,7 @@ impl ColumnarReader for RowMvccReader {
             if self.row_reader.iter.value().version > self.read_ts {
                 // A safety net: in case the iterator can't advance versions but
                 // also can't advance keys, avoid an infinite loop.
-                self.row_reader.iter.next_async().await;
+                next_async!(self.row_reader.iter);
                 continue;
             }
 
@@ -2213,7 +2219,7 @@ impl ColumnarReader for RowMvccReader {
             read_rows += 1;
 
             // Skip remaining versions of the same handle.
-            self.row_reader.iter.next_async().await;
+            next_async!(self.row_reader.iter);
         }
         Ok(read_rows)
     }
@@ -2366,7 +2372,7 @@ impl ColumnarFilterReader for RowToColumnarReader {
                         .await?;
                     read_row += 1;
                 }
-                self.row_reader.iter.next_async().await;
+                next_async!(self.row_reader.iter);
                 continue;
             }
 
@@ -2376,7 +2382,9 @@ impl ColumnarFilterReader for RowToColumnarReader {
                 .await?;
 
             read_row += 1;
-            self.row_reader.iter.next_all_version_async().await;
+            if !next_version_async!(self.row_reader.iter) {
+                next_async!(self.row_reader.iter);
+            }
         }
 
         let drained = self.drained || !self.row_reader.iter.valid();
