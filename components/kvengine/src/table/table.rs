@@ -547,6 +547,8 @@ pub enum Error {
     InvalidFileSize,
     #[error("Invalid magic number")]
     InvalidMagicNumber,
+    #[error("Invalid format version: expected {expected}, got {got}")]
+    InvalidFormatVersion { expected: u16, got: u16 },
     #[error("IO error: {0}")]
     Io(String),
     #[error("EOF")]

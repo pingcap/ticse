@@ -395,19 +395,25 @@ impl TxnChunkManagerCore {
     }
 
     fn is_corrupted_local_chunk_error(err: &Error) -> bool {
-        matches!(err, Error::TableError(table::Error::InvalidChecksum(_)))
+        matches!(
+            err,
+            Error::TableError(table::Error::InvalidChecksum(_))
+                | Error::TableError(table::Error::InvalidFileSize)
+                | Error::TableError(table::Error::InvalidMagicNumber)
+                | Error::TableError(table::Error::InvalidFormatVersion { .. })
+        )
     }
 
     fn remove_corrupted_local_chunk_file(&self, txn_chunk_id: u64, path: &PathBuf) {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => warn!(
-                "remove corrupted txn chunk file failed";
-                "id" => txn_chunk_id,
-                "path" => ?path,
-                "err" => ?err
-            ),
+        if let Err(err) = fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    "remove corrupted txn chunk file failed";
+                    "id" => txn_chunk_id,
+                    "path" => ?path,
+                    "err" => ?err
+                );
+            }
         }
     }
 

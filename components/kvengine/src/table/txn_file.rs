@@ -651,6 +651,11 @@ impl TxnChunkInner {
         let raw_idx_data = file.read(footer.index_offset as u64, idx_length as usize)?;
         let idx_data =
             Self::validate_and_trim_checksum(file.as_ref(), raw_idx_data, footer.checksum_type)?;
+        if idx_data.len() < 4 {
+            return Err(Error::InvalidChecksum(String::from(
+                "index data is too short",
+            )));
+        }
         let properties_length =
             file.size() as usize - footer.properties_offset as usize - TXN_FILE_CHUNK_FOOTER_SIZE;
         let raw_properties = file.read(footer.properties_offset as u64, properties_length)?;
@@ -711,8 +716,15 @@ impl TxnChunkInner {
         let mut footer = TxnChunkFooter::default();
         let footer_buf = file.read_footer(TxnChunk::footer_size())?;
         footer.unmarshal(&footer_buf);
-        assert_eq!(footer.magic, TXN_FILE_MAGIC);
-        assert_eq!(footer.format_version, TXN_FILE_FORMAT);
+        if footer.magic != TXN_FILE_MAGIC {
+            return Err(Error::InvalidMagicNumber);
+        }
+        if footer.format_version != TXN_FILE_FORMAT {
+            return Err(Error::InvalidFormatVersion {
+                expected: TXN_FILE_FORMAT,
+                got: footer.format_version,
+            });
+        }
         Ok(footer)
     }
 
@@ -817,6 +829,11 @@ impl TxnChunkInner {
             raw_hash_idx_data,
             self.footer.checksum_type,
         )?;
+        if hash_idx_data.len() < 4 {
+            return Err(Error::InvalidChecksum(String::from(
+                "hash index data is too short",
+            )));
+        }
         Ok(TxnChunkHashIndex::new(hash_idx_data))
     }
 }
