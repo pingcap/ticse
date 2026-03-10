@@ -1253,7 +1253,7 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::Iterator as StdIterator;
+    use std::{iter::Iterator as StdIterator, sync::Arc};
 
     use bytes::BytesMut;
     use futures::executor::block_on;
@@ -1314,6 +1314,43 @@ mod tests {
                 .await;
             assert!(v.is_empty())
         }
+    }
+
+    // `SsTableCore::keyspace_id` is used for legacy tables whose bloom filter is
+    // built on keyspace-prefixed (outer) keys. If it is set unexpectedly while
+    // the bloom is built on inner keys, we must not return a false negative on
+    // bloom miss (there is no fallback seek).
+    #[maybe_async::test]
+    async fn test_point_get_does_not_false_negative_when_keyspace_id_mismatched() {
+        let (mut t, kvs) = create_sst_table("key", 2000).await;
+        Arc::get_mut(&mut t.core).unwrap().keyspace_id = Some(42);
+
+        let filter = t.get_filter();
+        let mut key_and_hash = None;
+        for (k, _) in &kvs {
+            let inner_key = InnerKey::from_inner_buf(k.as_bytes());
+            let inner_hash = farmhash::fingerprint64(inner_key.deref());
+            let mut outer_hash = inner_hash;
+            t.maybe_update_key_hash(inner_key, &mut outer_hash);
+
+            if filter.contains(&inner_hash) && !filter.contains(&outer_hash) {
+                key_and_hash = Some((k.clone(), inner_hash));
+                break;
+            }
+        }
+        let (k, inner_hash) = key_and_hash.expect("expected at least one bloom-miss outer hash");
+
+        let mut owned_v = vec![];
+        let v = t
+            .get(
+                InnerKey::from_inner_buf(k.as_bytes()),
+                u64::MAX,
+                inner_hash,
+                &mut owned_v,
+                1,
+            )
+            .await;
+        assert!(!v.is_empty());
     }
 
     #[maybe_async::test]
