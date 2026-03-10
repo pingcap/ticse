@@ -492,7 +492,7 @@ mod tests {
 
         // T3
         std::thread::sleep(Duration::from_millis(500));
-        fs::remove_file(&filename_clone).unwrap();
+        fs::remove_file(filename_clone).unwrap();
 
         // T4
         fail::remove("rfengine::truncate_files::after_exists_check");
