@@ -17,6 +17,7 @@ use std::{
 
 use bitflags::bitflags;
 use bytes::Bytes;
+use cloud_encryption::current_data_key_from_encryption_meta_bytes;
 use collections::{HashMap, HashSet};
 use crossbeam::{atomic::AtomicCell, channel::TrySendError};
 use engine_traits::{
@@ -68,12 +69,16 @@ use time::{Duration as TimeDuration, Timespec};
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{TimeStamp, WriteBatchFlags};
 use uuid::Uuid;
+use api_version::{ApiV2, KeyMode, KvFormat};
 
 use super::{
     cmd_resp,
     local_metrics::RaftMetrics,
     metrics::*,
-    peer_storage::{write_peer_state, CheckApplyingSnapStatus, HandleReadyResult, PeerStorage},
+    peer_storage::{
+        maybe_persist_keyspace_encryption_meta_to_cf_raft, write_peer_state, CheckApplyingSnapStatus,
+        HandleReadyResult, PeerStorage,
+    },
     read_queue::{ReadIndexQueue, ReadIndexRequest},
     rlog::is_engine_meta_log,
     transport::Transport,
@@ -3195,15 +3200,144 @@ where
         write_peer_region_meta_version(preprocess_wb, self.region_id, new_ver).unwrap();
     }
 
+    fn encryption_meta_from_change_set(cs: &kvenginepb::ChangeSet) -> Option<Vec<u8>> {
+        if cs.has_snapshot() {
+            if let Some(v) = kvengine::get_shard_property(
+                kvengine::ENCRYPTION_META_KEY,
+                cs.get_snapshot().get_properties(),
+            ) {
+                return Some(v);
+            }
+        }
+        if cs.has_initial_flush() {
+            if let Some(v) = kvengine::get_shard_property(
+                kvengine::ENCRYPTION_META_KEY,
+                cs.get_initial_flush().get_properties(),
+            ) {
+                return Some(v);
+            }
+        }
+        if cs.has_restore_shard() {
+            if let Some(v) = kvengine::get_shard_property(
+                kvengine::ENCRYPTION_META_KEY,
+                cs.get_restore_shard().get_properties(),
+            ) {
+                return Some(v);
+            }
+        }
+        if cs.has_ingest_files() {
+            if let Some(v) = kvengine::get_shard_property(
+                kvengine::ENCRYPTION_META_KEY,
+                cs.get_ingest_files().get_properties(),
+            ) {
+                return Some(v);
+            }
+        }
+        if cs.has_flush() {
+            if let Some(v) = kvengine::get_shard_property(
+                kvengine::ENCRYPTION_META_KEY,
+                cs.get_flush().get_properties(),
+            ) {
+                return Some(v);
+            }
+        }
+        if !cs.get_property_key().is_empty()
+            && cs.get_property_key() == kvengine::ENCRYPTION_META_KEY
+        {
+            return Some(cs.get_property_value().to_vec());
+        }
+        None
+    }
+
+    fn resolve_keyspace_id_for_encryption_meta(&self, meta: &kvenginepb::EncryptionMeta) -> u32 {
+        let start_key = self.region().get_start_key();
+        (ApiV2::parse_key_mode(start_key) == KeyMode::Txn)
+            .then(|| ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(start_key)))
+            .filter(|id| *id != 0)
+            .unwrap_or_else(|| meta.get_keyspace_id())
+    }
+
     fn preprocess_change_set<T>(
         &mut self,
-        _ctx: &mut PollContext<EK, ER, T>,
-        _entry: &Entry,
+        ctx: &mut PollContext<EK, ER, T>,
+        entry: &Entry,
         req: &CustomRequest,
         preprocess_wb: &mut EK::WriteBatch,
     ) {
         let custom_log = CustomRaftLog::new_from_data(req.get_data());
         let cs = custom_log.get_change_set().unwrap();
+        if let Some(encryption_meta) = Self::encryption_meta_from_change_set(&cs) {
+            if !encryption_meta.is_empty() {
+                let mut meta = kvenginepb::EncryptionMeta::default();
+                if let Err(e) = meta.merge_from_bytes(&encryption_meta) {
+                    warn!(
+                        "{} [CMEK] failed to parse keyspace encryption meta in preprocess_change_set",
+                        self.tag;
+                        "region_id" => self.region_id,
+                        "err" => ?e,
+                    );
+                } else {
+                    let keyspace_id = self.resolve_keyspace_id_for_encryption_meta(&meta);
+
+                    // Append keyspace encryption meta with a monotonic file_id guard.
+                    let added_to_write_batch = match maybe_persist_keyspace_encryption_meta_to_cf_raft(
+                        &ctx.engines.kv,
+                        preprocess_wb,
+                        keyspace_id,
+                        &encryption_meta,
+                        self.region_id,
+                        entry.get_index(),
+                        "preprocess_change_set",
+                    ) {
+                        Ok(added) => added,
+                        Err(e) => {
+                            warn!(
+                                "{} [CMEK] failed to append keyspace encryption meta to writebatch in preprocess_change_set",
+                                self.tag;
+                                "region_id" => self.region_id,
+                                "keyspace_id" => keyspace_id,
+                                "log_index" => entry.get_index(),
+                                "err" => ?e,
+                            );
+                            false
+                        }
+                    };
+
+                    if let Some(encryption_key_manager) =
+                        ctx.engines.kv.get_nextgen_encryption_key_manager()
+                    {
+                        match current_data_key_from_encryption_meta_bytes(
+                            encryption_key_manager.clone(),
+                            &encryption_meta,
+                            Some(keyspace_id),
+                        ) {
+                            Ok(key) => {
+                                encryption_key_manager
+                                    .register_current_key_for_shard(self.region_id, key.clone());
+                                info!(
+                                    "{} [CMEK] registered next-gen encryption meta from changeset in preprocess_change_set",
+                                    self.tag;
+                                    "region_id" => self.region_id,
+                                    "keyspace_id" => keyspace_id,
+                                    "added_to_write_batch" => added_to_write_batch,
+                                    "encryption_header" => key.encryption_header(),
+                                );
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "{} [CMEK] failed to register next-gen encryption meta from changeset in preprocess_change_set",
+                                    self.tag;
+                                    "region_id" => self.region_id,
+                                    "keyspace_id" => keyspace_id,
+                                    "added_to_write_batch" => added_to_write_batch,
+                                    "err" => ?err,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // 1. If the peer is created and applying ingest files without snapshot, the
         // shard_ver will be 0, we set it when preprocessing the engine meta log.
         // 2. If the peer is created without the shard_ver meta key persisted, we set it

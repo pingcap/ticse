@@ -208,7 +208,12 @@ impl Shard {
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
         let encryption_key =
-            encryption_key_from_shard_properties(props, encryption_key_manager.clone(), master_key)
+            encryption_key_from_shard_properties(
+                props,
+                encryption_key_manager.clone(),
+                master_key,
+                (range.keyspace_id != 0).then_some(range.keyspace_id),
+            )
                 .map(|ek| {
                     encryption_key_manager
                         .register_current_key_for_shard(props.shard_id, ek.clone());
@@ -389,6 +394,7 @@ impl Shard {
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
+                None,
             )
         } else {
             None
@@ -2538,10 +2544,11 @@ pub fn encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
+    keyspace_id: Option<u32>,
 ) -> Option<EncryptionKey> {
     get_shard_property(ENCRYPTION_META_KEY, props)
         .map(|v| {
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v)
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v, keyspace_id)
                 .expect("failed to get key from ENCRYPTION_META_KEY")
         })
         .or_else(|| {

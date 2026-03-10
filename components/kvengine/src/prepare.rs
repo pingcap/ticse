@@ -14,6 +14,7 @@ use std::{
     },
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::mapref::entry::Entry;
@@ -172,10 +173,13 @@ impl EngineCore {
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
+            let keyspace_id =
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
             encryption_key = encryption_key_from_shard_properties(
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
+                (keyspace_id != 0).then_some(keyspace_id),
             );
 
             let sc = StorageClass::unmarshal(

@@ -234,10 +234,12 @@ impl CompactionClient {
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
+            let keyspace_id = req.keyspace_id();
             Some(
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
+                    (keyspace_id != 0).then_some(keyspace_id),
                 )
                 .unwrap(),
             )
@@ -2343,10 +2345,12 @@ pub async fn handle_remote_compaction(
             .unwrap());
     }
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
+        let keyspace_id = comp_req.keyspace_id();
         Some(
             current_data_key_from_encryption_meta_bytes(
                 encryption_key_manager,
                 &comp_req.exported_encryption_meta,
+                (keyspace_id != 0).then_some(keyspace_id),
             )
             .unwrap(),
         )

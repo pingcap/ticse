@@ -1265,7 +1265,17 @@ mod tests {
         index += ObserverIndex::PostApplyQuery as usize;
         assert_all!([&ob.called], &[index]);
 
-        host.on_role_change(&region, RoleChange::new(StateRole::Leader));
+        host.on_role_change(
+            &region,
+            RoleChange {
+                state: StateRole::Leader,
+                leader_id: raft::INVALID_ID,
+                prev_lead_transferee: raft::INVALID_ID,
+                vote: raft::INVALID_ID,
+                initialized: true,
+                peer_id: raft::INVALID_ID,
+            },
+        );
         index += ObserverIndex::OnRoleChange as usize;
         assert_all!([&ob.called], &[index]);
 
