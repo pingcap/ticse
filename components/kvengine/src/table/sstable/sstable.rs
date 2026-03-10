@@ -145,7 +145,8 @@ impl SsTable {
                 self.maybe_update_key_hash(key, &mut key_hash);
                 if key_hash == old_hash {
                     return table::Value::new();
-                } else if !filter.contains(&key_hash) {
+                }
+                if !filter.contains(&key_hash) {
                     return table::Value::new();
                 }
             }
