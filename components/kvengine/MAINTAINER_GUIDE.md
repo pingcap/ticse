@@ -152,6 +152,10 @@ Why:
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
+- Extra CF txn-status key writer defaults to legacy
+  `raw_key + BigEndian(start_ts.reverse_bits())`.
+- During format transition, readers must stay compatible with both legacy and
+  TiKV-style descending timestamp suffixes.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -790,6 +794,10 @@ Why:
   or when a manual major compaction is requested from row data.
 - Table ids to add or clear are computed from schema changes.
 - Schema file version is validated to avoid rebuilding with stale schema.
+- Row-version pruning by `safe_ts` is applied on the merged MVCC stream
+  before row decode in the row-to-columnar reader path, so versions older
+  than the first `version <= safe_ts` boundary (for the same handle, across
+  all inputs) are skipped instead of being schema-checked.
 
 Why:
 
@@ -1082,6 +1090,12 @@ Why:
 
 - DFS loading is bounded by a global semaphore.
 - Per-request concurrency also limits file load parallelism.
+- DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in
+  body streaming loops).
+  - The limiter is per-DFS-client-instance (shared by all callers using the same
+    `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
+    DFS clients are constructed.
+- Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
 

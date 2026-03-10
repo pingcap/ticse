@@ -6,7 +6,7 @@ use std::{
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
     ops::Deref,
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -21,6 +21,7 @@ use cloud_encryption::MasterKey;
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{DashMap, DashSet};
+use fail::fail_point;
 use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
@@ -74,6 +75,19 @@ impl Debug for Engine {
         let cnt = self.shards.len();
         let str = format!("num_shards: {}", cnt);
         f.write_str(&str)
+    }
+}
+
+impl Engine {
+    #[inline]
+    pub fn db_dirs(&self) -> &[PathBuf] {
+        &self.core.opts.local_dirs
+    }
+
+    // By default, the no WALs for KvEngine.
+    #[inline]
+    pub fn wal_dir(&self) -> Option<&Path> {
+        None
     }
 }
 
@@ -145,7 +159,7 @@ impl Engine {
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone(), meta_fd_cache.clone());
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
-        let dfs_load_limiter = DfsLoadLimiter::new(&config);
+        let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: papaya::HashMap::new(),
@@ -187,7 +201,7 @@ impl Engine {
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
-            available_space_bytes: AtomicU64::new(0),
+            available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
         };
@@ -342,7 +356,6 @@ impl Engine {
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
         info!("prepare concurrency {}", concurrency);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
-        let runtime = self.fs.get_runtime();
         let mut msg_count = 0;
 
         let mut prepare_meta = |meta: &ShardMeta| -> Result<()> {
@@ -364,7 +377,7 @@ impl Engine {
                 )?;
                 Ok(())
             };
-            runtime.spawn_blocking(move || {
+            spawn_anonymous_thread_with!(move || {
                 let _ = result_tx.send(tikv_util::init_task_local_sync(task));
             });
             if msg_count < concurrency {
@@ -458,8 +471,8 @@ pub struct EngineCore {
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
-    available_space_bytes: AtomicU64, // Set during store heartbeat.
-    worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    pub(crate) available_space_bytes: AtomicU64, // Set during store heartbeat.
+    pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl Drop for EngineCore {
@@ -638,6 +651,44 @@ impl EngineCore {
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
         let shards = self.shards.pin();
         shards.get(&id).cloned()
+    }
+
+    /// Get all levels' files metadata for a specific CF for testing.
+    /// Returns a vector indexed by level (1-based), each containing files:
+    /// (file_id, smallest_key, biggest_key). Index 0 is reserved for L0
+    /// (not used in current implementation), index 1 for L1, etc.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn get_cf_levels_files(
+        &self,
+        shard_id: u64,
+        cf: usize,
+    ) -> Vec<Vec<(u64, bytes::Bytes, bytes::Bytes)>> {
+        let shard = self.get_shard(shard_id).unwrap();
+        let shard_cf = &shard.data.rl().cfs[cf];
+        // Allocate space for all levels (levels are 1-indexed, so we need max_level + 1
+        // slots)
+        let max_level = shard_cf.levels.iter().map(|lh| lh.level).max().unwrap_or(0);
+        let mut levels_files = vec![vec![]; max_level + 1];
+
+        for level_handler in &shard_cf.levels {
+            let files: Vec<_> = level_handler
+                .tables
+                .iter()
+                .map(|tbl| {
+                    let smallest = tbl.smallest().to_vec();
+                    let biggest = tbl.biggest().to_vec();
+                    (
+                        tbl.id(),
+                        bytes::Bytes::from(smallest),
+                        bytes::Bytes::from(biggest),
+                    )
+                })
+                .collect();
+
+            levels_files[level_handler.level] = files;
+        }
+
+        levels_files
     }
 
     /// Iterate over shards.
@@ -868,7 +919,7 @@ impl EngineCore {
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
-                    let res = builder.finish(0, &mut buf);
+                    let res = builder.finish(0, &mut buf)?;
                     let level = meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
@@ -969,6 +1020,93 @@ impl EngineCore {
         self.send_compact_msg(CompactMsg::UnblockKeyspace);
     }
 
+    // Track pending (newly created) files from a changeset that have been
+    // preprocessed but not yet applied. This helps prevent mistakenly deleting
+    // files that are still being processed.
+    //
+    // Note: Some old files may also be tracked (e.g., files that are moved down
+    // during compaction), but it's harmless —— no correctness or performance
+    // affects.
+    pub fn track_unapplied_pending_files(
+        &self,
+        shard_id: u64,
+        seq: u64,
+        file_type: PendingFileType,
+        file_ids: &HashMap<u64, FileMeta>,
+    ) {
+        if file_ids.is_empty() {
+            return;
+        }
+
+        let Some(shard) = self.get_shard(shard_id) else {
+            // Shard may not exist due to concurrent operations (e.g., region split/merge/
+            // destroy happened after prepare_change_set started but before we reach here).
+            // This is safe to ignore - the subsequent apply_change_set will fail with
+            // ShardNotFound, which is the expected behavior for destroyed regions.
+            return;
+        };
+        let mut pending_files = shard.unapplied_pending_files.lock().unwrap();
+        pending_files.insert(
+            seq,
+            PendingFileInfo {
+                file_type,
+                file_ids: file_ids.keys().cloned().collect(),
+            },
+        );
+    }
+
+    // Similar to track_unapplied_pending_files, but used to track txn files.
+    pub fn track_unapplied_pending_files_txn_file(
+        &self,
+        shard_id: u64,
+        seq: u64,
+        file_type: PendingFileType,
+        file_ids: Vec<u64>,
+    ) {
+        if file_ids.is_empty() {
+            return;
+        }
+
+        let Some(shard) = self.get_shard(shard_id) else {
+            // Safe to ignore if shard doesn't exist. See track_unapplied_pending_files
+            // for detailed explanation.
+            return;
+        };
+        let mut pending_files = shard.unapplied_pending_files.lock().unwrap();
+        pending_files.insert(
+            seq,
+            PendingFileInfo {
+                file_type,
+                file_ids,
+            },
+        );
+    }
+
+    // Cleanup unapplied pending files
+    pub fn cleanup_unapplied_pending_files(
+        &self,
+        shard: &Shard,
+        seq: u64,
+        file_type: PendingFileType,
+    ) {
+        let mut pending_files = shard.unapplied_pending_files.lock().unwrap();
+        if pending_files.is_empty() {
+            return;
+        }
+        fail_point!("before_cleanup_unapplied_pending_files", |_| {});
+
+        pending_files.retain(|s, info| {
+            let keep = *s > seq || info.file_type != file_type;
+            if !keep {
+                debug!(
+                    "cleanup unapplied pending files: seq {} -> files: {:?}",
+                    s, info.file_ids
+                );
+            }
+            keep
+        });
+    }
+
     // meta_committed should be called when a change set is committed in the raft
     // group.
     // Return `None` when the shard is not found.
@@ -1034,6 +1172,15 @@ impl EngineCore {
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
         }
+    }
+
+    /// Get the compacting status of a shard.
+    /// Returns None if shard not found, otherwise returns the compacting
+    /// status.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
+        self.get_shard(shard_id)
+            .map(|shard| load_bool(&shard.compacting))
     }
 
     pub fn trigger_compact(&self, id_ver: IdVer) {

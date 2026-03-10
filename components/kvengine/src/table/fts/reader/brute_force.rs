@@ -342,7 +342,7 @@ mod tests {
         schema: &Schema,
         read_ts: u64,
     ) -> ColumnarMvccReader {
-        let table_reader = ColumnarTableReader::new(&file, schema.clone(), None, None);
+        let table_reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
         let readers: Vec<Box<dyn ColumnarReader>> = vec![Box::new(table_reader)];
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         ColumnarMvccReader::new(Box::new(merge_reader), schema, read_ts)

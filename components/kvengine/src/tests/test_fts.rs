@@ -3557,7 +3557,7 @@ fn test_fts_update_does_not_decrease_l0_snap_version() {
 }
 
 #[test]
-fn test_fts_incremental_update_priority_uses_columnar_l0_max_version() {
+fn test_fts_incremental_update_priority_snap_version_step_back() {
     ::test_util::init_log_for_test();
     let table_id = 70;
     let index_id = 1;
@@ -3610,7 +3610,7 @@ fn test_fts_incremental_update_priority_uses_columnar_l0_max_version() {
     let priority = shard.test_get_fts_incremental_update_priority().unwrap();
     match priority {
         CompactionPriority::FtsCreateL0 { snap_version, .. } => {
-            assert_eq!(snap_version, 100.into());
+            assert_eq!(snap_version, 200.into());
         }
         other => panic!("unexpected priority: {:?}", other),
     }

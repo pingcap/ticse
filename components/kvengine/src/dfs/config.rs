@@ -2,7 +2,7 @@
 
 use std::{env, error::Error, time::Duration};
 
-use tikv_util::config::ReadableDuration;
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -31,6 +31,13 @@ pub struct Config {
     /// Set to true during recovery for safety.
     pub read_only: bool,
 
+    /// Read throughput limit (bytes/sec) for DFS reads.
+    ///
+    /// Set to 0 to disable (unlimited).
+    ///
+    /// NOTE: Azure backend is not supported.
+    pub max_read_throughput: ReadableSize,
+
     pub conn_options: ConnOptions,
 
     pub azure: AzureConfig,
@@ -50,6 +57,7 @@ impl Default for Config {
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
             read_only: false,
+            max_read_throughput: ReadableSize(0),
             conn_options: ConnOptions::default(),
             azure: AzureConfig::default(),
         }
