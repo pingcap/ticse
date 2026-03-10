@@ -214,6 +214,7 @@ pub(crate) struct WalTargetFetcher {
     http_client: HttpClient,
 
     skip_store_addr_keywords: Vec<String>,
+    include_only_store_addr_keywords: Vec<String>,
 }
 
 impl WalTargetFetcher {
@@ -234,11 +235,13 @@ impl WalTargetFetcher {
             thread_pool.clone(),
             fs.clone(),
             config.skip_store_addr_keywords.clone(),
+            config.include_only_store_addr_keywords.clone(),
         ));
         let mut last_target_ts = init_target_ts;
         let mut skipped_stores = SkippedStores::new(
             pd,
             config.skip_store_addr_keywords.clone(),
+            config.include_only_store_addr_keywords.clone(),
             wal_config.min_target_time_span.0,
         );
         let join_handle = thread_pool.spawn(async move {
@@ -302,6 +305,7 @@ impl WalTargetFetcher {
         thread_pool: tokio::runtime::Handle,
         fs: Arc<dyn Dfs>,
         skip_store_addr_keywords: Vec<String>,
+        include_only_store_addr_keywords: Vec<String>,
     ) -> Self {
         let http_client = pd
             .get_security_mgr()
@@ -314,6 +318,7 @@ impl WalTargetFetcher {
             thread_pool,
             fs,
             skip_store_addr_keywords,
+            include_only_store_addr_keywords,
         }
     }
 
@@ -369,7 +374,11 @@ impl WalTargetFetcher {
 
     async fn fetch_from_rfengine(self: &Arc<Self>, last_target_ts: TimeStamp) -> Result<WalTarget> {
         let ori_stores = get_all_stores_except_tiflash_async(self.pd.as_ref(), true).await?;
-        let stores = filter_stores(&self.skip_store_addr_keywords, ori_stores);
+        let stores = filter_stores(
+            &self.skip_store_addr_keywords,
+            &self.include_only_store_addr_keywords,
+            ori_stores,
+        );
         let target_ts = self.pd.get_min_tso().await?;
 
         let mut errors = vec![];
@@ -627,45 +636,67 @@ impl FetchWalError {
 
 fn filter_stores(
     skip_store_addr_keywords: &[String],
+    include_only_store_addr_keywords: &[String],
     stores: Vec<metapb::Store>,
 ) -> Vec<metapb::Store> {
-    if skip_store_addr_keywords.is_empty() {
+    if skip_store_addr_keywords.is_empty() && include_only_store_addr_keywords.is_empty() {
         return stores;
     }
     stores
         .into_iter()
         .filter(|store| {
-            // Store address NOT contains ANY keyword.
-            !skip_store_addr_keywords
-                .iter()
-                .any(|keyword| store.get_address().contains(keyword))
+            !should_skip_store(
+                skip_store_addr_keywords,
+                include_only_store_addr_keywords,
+                store,
+            )
         })
         .collect()
 }
 
 fn get_skipped_stores(
     skip_store_addr_keywords: &[String],
+    include_only_store_addr_keywords: &[String],
     stores: &[metapb::Store],
 ) -> Option<HashSet<u64 /* store_id */>> {
-    if skip_store_addr_keywords.is_empty() {
+    if skip_store_addr_keywords.is_empty() && include_only_store_addr_keywords.is_empty() {
         return None;
     }
     let skipped_store = stores
         .iter()
         .filter_map(|store| {
-            // Store address contains ANY keyword.
-            skip_store_addr_keywords
-                .iter()
-                .any(|keyword| store.get_address().contains(keyword))
-                .then_some(store.id)
+            should_skip_store(
+                skip_store_addr_keywords,
+                include_only_store_addr_keywords,
+                store,
+            )
+            .then_some(store.id)
         })
         .collect::<HashSet<_>>();
     (!skipped_store.is_empty()).then_some(skipped_store)
 }
 
+fn should_skip_store(
+    skip_store_addr_keywords: &[String],
+    include_only_store_addr_keywords: &[String],
+    store: &metapb::Store,
+) -> bool {
+    if !include_only_store_addr_keywords.is_empty() {
+        return !store_addr_contains_keywords(store, include_only_store_addr_keywords);
+    }
+    store_addr_contains_keywords(store, skip_store_addr_keywords)
+}
+
+fn store_addr_contains_keywords(store: &metapb::Store, keywords: &[String]) -> bool {
+    keywords
+        .iter()
+        .any(|keyword| store.get_address().contains(keyword))
+}
+
 struct SkippedStores {
     pd: Arc<dyn PdClient>,
     skip_store_addr_keywords: Vec<String>,
+    include_only_store_addr_keywords: Vec<String>,
     refresh_interval: Duration,
 
     inner: Option<HashSet<u64 /* store_id */>>,
@@ -676,18 +707,22 @@ impl SkippedStores {
     fn new(
         pd: Arc<dyn PdClient>,
         skip_store_addr_keywords: Vec<String>,
+        include_only_store_addr_keywords: Vec<String>,
         refresh_interval: Duration,
     ) -> Self {
         Self {
             pd,
             skip_store_addr_keywords,
+            include_only_store_addr_keywords,
             refresh_interval,
             inner: None,
             update_time: None,
         }
     }
     async fn refresh(&mut self) -> Result<()> {
-        if self.skip_store_addr_keywords.is_empty() {
+        if self.skip_store_addr_keywords.is_empty()
+            && self.include_only_store_addr_keywords.is_empty()
+        {
             return Ok(());
         }
 
@@ -701,7 +736,11 @@ impl SkippedStores {
 
         // Includes tombstone stores.
         let ori_stores = get_all_stores_except_tiflash_async(self.pd.as_ref(), false).await?;
-        self.inner = get_skipped_stores(&self.skip_store_addr_keywords, &ori_stores);
+        self.inner = get_skipped_stores(
+            &self.skip_store_addr_keywords,
+            &self.include_only_store_addr_keywords,
+            &ori_stores,
+        );
         self.update_time = Some(now);
         trace!("SkippedStores refresh";
             "ori_stores" => ?ori_stores, "skipped_stores" => ?self.inner);
@@ -742,7 +781,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         let skip_keywords = vec!["poc".to_string(), "hot".to_string()];
-        let filtered_stores = filter_stores(&skip_keywords, stores.clone());
+        let filtered_stores = filter_stores(&skip_keywords, &[], stores.clone());
         let filtered_addrs: Vec<&str> = filtered_stores
             .iter()
             .map(|store| store.get_address())
@@ -750,8 +789,22 @@ mod tests {
         let expected_addrs = vec!["tikv-p0-tikv-0", "tikv-p1-tikv-0", "tikv-p2-tikv-0"];
         assert_eq!(filtered_addrs, expected_addrs);
 
-        let skipped_stores = get_skipped_stores(&skip_keywords, &stores).unwrap();
+        let skipped_stores = get_skipped_stores(&skip_keywords, &[], &stores).unwrap();
         assert_eq!(skipped_stores, HashSet::from_iter([2u64, 3, 4, 6, 7, 8]));
-        assert_eq!(get_skipped_stores(&["nothing".into()], &stores), None);
+        assert_eq!(get_skipped_stores(&["nothing".into()], &[], &stores), None);
+
+        let include_only_keywords = vec!["tikv-poc-p0".to_string()];
+        let filtered_stores = filter_stores(&skip_keywords, &include_only_keywords, stores.clone());
+        let filtered_addrs: Vec<&str> = filtered_stores
+            .iter()
+            .map(|store| store.get_address())
+            .collect();
+        assert_eq!(filtered_addrs, vec!["tikv-poc-p0-tikv-0"]);
+        let skipped_stores =
+            get_skipped_stores(&skip_keywords, &include_only_keywords, &stores).unwrap();
+        assert_eq!(
+            skipped_stores,
+            HashSet::from_iter([0u64, 1, 3, 4, 5, 6, 7, 8])
+        );
     }
 }
