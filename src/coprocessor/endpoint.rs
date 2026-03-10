@@ -210,6 +210,11 @@ impl<E: Engine> Endpoint<E> {
         remote_cop_min_blocks_size: usize,
         remote_cop_num_ranges: usize,
         cop_min_process_duration: Duration,
+        congestion_scale_enabled: bool,
+        congestion_scale_schedule_wait_threshold: Duration,
+        congestion_threshold_factor: f64,
+        congestion_force_enabled: bool,
+        congestion_force_schedule_wait_threshold: Duration,
     ) {
         let pool = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -225,6 +230,11 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_min_blocks_size,
             remote_cop_num_ranges,
             cop_min_process_duration,
+            congestion_scale_enabled,
+            congestion_scale_schedule_wait_threshold,
+            congestion_threshold_factor,
+            congestion_force_enabled,
+            congestion_force_schedule_wait_threshold,
             self.security_mgr.clone(),
             pool.handle().clone(),
             self.status_addr.clone(),
@@ -394,12 +404,18 @@ impl<E: Engine> Endpoint<E> {
                         0 => None,
                         i => Some(i),
                     };
+                    let mut schedule_wait_time = Duration::default();
+                    with_tls_tracker(|tracker| {
+                        schedule_wait_time =
+                            Duration::from_nanos(tracker.metrics.read_pool_schedule_wait_nanos);
+                    });
                     if let Some(handler) = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
                         &dag,
                         req_ctx,
                         remote_ctx,
                         paging_size,
+                        schedule_wait_time,
                     ) {
                         with_tls_tracker(|tracker| {
                             tracker.req_info.is_remote = true;

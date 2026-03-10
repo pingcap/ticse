@@ -967,6 +967,23 @@ impl TikvServer {
                 .kvengine
                 .remote_coprocessor_min_process_duration
                 .0,
+            self.config
+                .kvengine
+                .remote_coprocessor_congestion_scale_enabled,
+            self.config
+                .kvengine
+                .remote_coprocessor_congestion_scale_schedule_wait_threshold
+                .0,
+            self.config
+                .kvengine
+                .remote_coprocessor_congestion_threshold_factor,
+            self.config
+                .kvengine
+                .remote_coprocessor_congestion_force_enabled,
+            self.config
+                .kvengine
+                .remote_coprocessor_congestion_force_schedule_wait_threshold
+                .0,
         );
         copr.set_resource_controller(self.resource_controller.clone());
         let copr_config_manager = copr.config_manager();

@@ -84,6 +84,22 @@ pub struct Config {
     /// dynamically determines whether to run on remote or local.
     pub remote_coprocessor_min_process_duration: ReadableDuration,
 
+    /// Whether scale-threshold hotfix is enabled for congestion-aware offload.
+    pub remote_coprocessor_congestion_scale_enabled: bool,
+
+    /// Read-pool schedule wait threshold to activate scale-threshold hotfix.
+    pub remote_coprocessor_congestion_scale_schedule_wait_threshold: ReadableDuration,
+
+    /// Threshold scaling factor used by scale-threshold hotfix.
+    /// Valid range: (0, 1].
+    pub remote_coprocessor_congestion_threshold_factor: f64,
+
+    /// Whether force hotfix is enabled for congestion-aware offload.
+    pub remote_coprocessor_congestion_force_enabled: bool,
+
+    /// Read-pool schedule wait threshold to activate force hotfix.
+    pub remote_coprocessor_congestion_force_schedule_wait_threshold: ReadableDuration,
+
     /// If enabled, flush large L0 file will split into multiple files.
     pub flush_split_l0: bool,
     /// If enabled, major compaction will update inner key offset from 0 to 4.
@@ -145,6 +161,15 @@ impl Default for Config {
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_congestion_scale_enabled: false,
+            remote_coprocessor_congestion_scale_schedule_wait_threshold: ReadableDuration::millis(
+                30,
+            ),
+            remote_coprocessor_congestion_threshold_factor: 0.25,
+            remote_coprocessor_congestion_force_enabled: false,
+            remote_coprocessor_congestion_force_schedule_wait_threshold: ReadableDuration::millis(
+                60,
+            ),
             flush_split_l0: true,
             update_inner_key_offset: false,
             txn_file_worker_pool_size: None,
@@ -174,6 +199,15 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.remote_coprocessor_congestion_threshold_factor <= 0.0
+            || self.remote_coprocessor_congestion_threshold_factor > 1.0
+        {
+            return Err(format!(
+                "invalid remote coprocessor congestion threshold factor {}, expected (0, 1]",
+                self.remote_coprocessor_congestion_threshold_factor
+            )
+            .into());
+        }
         let mut keyspace_set = HashSet::new();
         for cfg in &self.per_keyspace_configs {
             if cfg.split_size_factor > 10.0 || cfg.split_size_factor < 0.1 {
@@ -196,5 +230,28 @@ impl Config {
             map.insert(cfg.keyspace, cfg.clone());
         }
         map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_remote_coprocessor_congestion_threshold_factor() {
+        let mut cfg = Config::default();
+        assert!(cfg.validate().is_ok());
+
+        cfg.remote_coprocessor_congestion_threshold_factor = 0.0;
+        assert!(cfg.validate().is_err());
+
+        cfg.remote_coprocessor_congestion_threshold_factor = -0.1;
+        assert!(cfg.validate().is_err());
+
+        cfg.remote_coprocessor_congestion_threshold_factor = 1.1;
+        assert!(cfg.validate().is_err());
+
+        cfg.remote_coprocessor_congestion_threshold_factor = 1.0;
+        assert!(cfg.validate().is_ok());
     }
 }

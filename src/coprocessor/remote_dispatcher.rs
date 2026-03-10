@@ -27,8 +27,8 @@ use crate::{
             COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM,
             COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM, COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM,
             COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM, COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM,
-            COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER, COPR_REMOTE_OFFLOAD_DECISION_COUNTER,
-            COPR_REMOTE_PROCESSED_SIZE,
+            COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER, COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER,
+            COPR_REMOTE_OFFLOAD_DECISION_COUNTER, COPR_REMOTE_PROCESSED_SIZE,
         },
         Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG,
     },
@@ -54,6 +54,10 @@ const OFFLOAD_REASON_NOT_LAZY_PATTERN: &str = "not_lazy_pattern";
 const OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE: &str = "lazy_should_offload_false";
 const OFFLOAD_REASON_INDEX_SMALL_PAGING_SKIP: &str = "index_small_paging_skip";
 const OFFLOAD_REASON_BLOCKS_TOO_SMALL: &str = "blocks_too_small";
+const OFFLOAD_REASON_SCALED_BY_CONGESTION: &str = "scaled_by_congestion";
+const OFFLOAD_REASON_FORCED_BY_CONGESTION: &str = "forced_by_congestion";
+const OFFLOAD_CONGESTION_MODE_SCALE: &str = "scale";
+const OFFLOAD_CONGESTION_MODE_FORCE: &str = "force";
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -186,6 +190,11 @@ pub struct RemoteContextCore {
     pub cop_min_blocks_size: usize,
     pub cop_num_ranges: usize,
     pub cop_min_process_duration: Duration,
+    pub congestion_scale_enabled: bool,
+    pub congestion_scale_schedule_wait_threshold: Duration,
+    pub congestion_threshold_factor: f64,
+    pub congestion_force_enabled: bool,
+    pub congestion_force_schedule_wait_threshold: Duration,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     status_addr: String,
@@ -216,6 +225,11 @@ impl RemoteContext {
         cop_min_blocks_size: usize,
         cop_num_ranges: usize,
         cop_min_process_duration: Duration,
+        congestion_scale_enabled: bool,
+        congestion_scale_schedule_wait_threshold: Duration,
+        congestion_threshold_factor: f64,
+        congestion_force_enabled: bool,
+        congestion_force_schedule_wait_threshold: Duration,
         security_mgr: Arc<SecurityManager>,
         runtime: tokio::runtime::Handle,
         status_addr: String,
@@ -236,6 +250,11 @@ impl RemoteContext {
                 cop_min_blocks_size,
                 cop_num_ranges,
                 cop_min_process_duration,
+                congestion_scale_enabled,
+                congestion_scale_schedule_wait_threshold,
+                congestion_threshold_factor,
+                congestion_force_enabled,
+                congestion_force_schedule_wait_threshold,
                 cop_worker_provider,
                 runtime,
                 client,
@@ -256,8 +275,21 @@ impl RemoteContext {
     }
 
     pub fn should_offload(&self, pattern: &str) -> bool {
+        self.should_offload_with_threshold(
+            pattern,
+            self.cop_min_blocks_size,
+            self.cop_min_process_duration,
+        )
+    }
+
+    pub fn should_offload_with_threshold(
+        &self,
+        pattern: &str,
+        threshold_size: usize,
+        threshold_duration: Duration,
+    ) -> bool {
         if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
-            stats.should_offload(self.cop_min_blocks_size, self.cop_min_process_duration)
+            stats.should_offload(threshold_size, threshold_duration)
         } else {
             false
         }
@@ -270,6 +302,7 @@ pub(crate) fn try_remote_dag_handler(
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
     paging_size: Option<u64>,
+    schedule_wait_time: Duration,
 ) -> Option<Box<dyn RequestHandler>> {
     let Some(remote_ctx) = remote_ctx else {
         observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_REMOTE_CTX);
@@ -304,10 +337,19 @@ pub(crate) fn try_remote_dag_handler(
         observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NOT_DAG);
         return None;
     }
+    let mut offload_reason = OFFLOAD_REASON_OFFLOAD;
     let lazy_remote_pattern = if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
         // Dag that extracts lazy remote pattern should be offloaded to remote
         // coprocessor based on actual execution cost.
-        if !remote_ctx.should_offload(lazy_remote_pattern) {
+        let mut should_offload = remote_ctx.should_offload(lazy_remote_pattern);
+        should_offload = apply_congestion_hotfix(
+            &remote_ctx,
+            lazy_remote_pattern,
+            schedule_wait_time,
+            should_offload,
+            &mut offload_reason,
+        );
+        if !should_offload {
             observe_remote_offload_decision(
                 OFFLOAD_DECISION_LOCAL,
                 OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE,
@@ -386,7 +428,7 @@ pub(crate) fn try_remote_dag_handler(
         )
         .into_boxed(),
     );
-    observe_remote_offload_decision(OFFLOAD_DECISION_OFFLOAD, OFFLOAD_REASON_OFFLOAD);
+    observe_remote_offload_decision(OFFLOAD_DECISION_OFFLOAD, offload_reason);
     handler
 }
 
@@ -395,10 +437,71 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
 }
 
+fn apply_congestion_hotfix(
+    remote_ctx: &RemoteContext,
+    lazy_remote_pattern: &str,
+    schedule_wait_time: Duration,
+    mut should_offload: bool,
+    offload_reason: &mut &'static str,
+) -> bool {
+    if remote_ctx.congestion_scale_enabled
+        && schedule_wait_time >= remote_ctx.congestion_scale_schedule_wait_threshold
+    {
+        let scaled_threshold_size = ((remote_ctx.cop_min_blocks_size as f64
+            * remote_ctx.congestion_threshold_factor)
+            .max(1.0)) as usize;
+        let scaled_threshold_duration = remote_ctx
+            .cop_min_process_duration
+            .mul_f64(remote_ctx.congestion_threshold_factor);
+        let scaled_should_offload = remote_ctx.should_offload_with_threshold(
+            lazy_remote_pattern,
+            scaled_threshold_size,
+            scaled_threshold_duration,
+        );
+        observe_remote_offload_congestion_decision(
+            OFFLOAD_CONGESTION_MODE_SCALE,
+            if scaled_should_offload {
+                OFFLOAD_DECISION_OFFLOAD
+            } else {
+                OFFLOAD_DECISION_LOCAL
+            },
+        );
+        if !should_offload && scaled_should_offload {
+            *offload_reason = OFFLOAD_REASON_SCALED_BY_CONGESTION;
+        }
+        should_offload = scaled_should_offload;
+    }
+
+    if remote_ctx.congestion_force_enabled
+        && schedule_wait_time >= remote_ctx.congestion_force_schedule_wait_threshold
+    {
+        if !should_offload {
+            should_offload = true;
+            *offload_reason = OFFLOAD_REASON_FORCED_BY_CONGESTION;
+        }
+        observe_remote_offload_congestion_decision(
+            OFFLOAD_CONGESTION_MODE_FORCE,
+            if should_offload {
+                OFFLOAD_DECISION_OFFLOAD
+            } else {
+                OFFLOAD_DECISION_LOCAL
+            },
+        );
+    }
+    should_offload
+}
+
 #[inline]
 fn observe_remote_offload_decision(decision: &str, reason: &str) {
     COPR_REMOTE_OFFLOAD_DECISION_COUNTER
         .with_label_values(&[decision, reason])
+        .inc();
+}
+
+#[inline]
+fn observe_remote_offload_congestion_decision(mode: &str, decision: &str) {
+    COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+        .with_label_values(&[mode, decision])
         .inc();
 }
 
@@ -807,6 +910,11 @@ mod tests {
             100,
             2,
             Duration::from_millis(10),
+            false,
+            Duration::from_millis(30),
+            0.25,
+            false,
+            Duration::from_millis(60),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             "".to_string(),
@@ -899,7 +1007,9 @@ mod tests {
             .get();
         let req_ctx = ReqContext::default_for_test();
         let dag = DagRequest::default();
-        assert!(try_remote_dag_handler(None, &dag, &req_ctx, None, None).is_none());
+        assert!(
+            try_remote_dag_handler(None, &dag, &req_ctx, None, None, Duration::default()).is_none()
+        );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_REMOTE_CTX])
             .get();
@@ -920,12 +1030,27 @@ mod tests {
             100,
             2,
             Duration::from_millis(10),
+            false,
+            Duration::from_millis(30),
+            0.25,
+            false,
+            Duration::from_millis(60),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             "".to_string(),
         )
         .unwrap();
-        assert!(try_remote_dag_handler(None, &dag, &req_ctx, Some(remote_ctx), None).is_none());
+        assert!(
+            try_remote_dag_handler(
+                None,
+                &dag,
+                &req_ctx,
+                Some(remote_ctx),
+                None,
+                Duration::default()
+            )
+            .is_none()
+        );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_SNAPSHOT])
             .get();
@@ -962,6 +1087,190 @@ mod tests {
         assert_eq!(true_after, true_before + 1);
         assert_eq!(avg_size_count_after, avg_size_count_before + 1);
         assert_eq!(avg_dur_count_after, avg_dur_count_before + 1);
+    }
+
+    #[test]
+    fn test_apply_congestion_hotfix_scale_not_triggered_below_threshold() {
+        let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
+            true,
+            Duration::from_millis(30),
+            0.25,
+            false,
+            Duration::from_millis(60),
+            20,
+            Duration::from_millis(10),
+        );
+        let mut reason = OFFLOAD_REASON_OFFLOAD;
+        let scale_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_SCALE, OFFLOAD_DECISION_LOCAL])
+            .get();
+        let should_offload = apply_congestion_hotfix(
+            &remote_ctx,
+            &pattern,
+            Duration::from_millis(29),
+            false,
+            &mut reason,
+        );
+        let scale_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_SCALE, OFFLOAD_DECISION_LOCAL])
+            .get();
+        assert!(!should_offload);
+        assert_eq!(reason, OFFLOAD_REASON_OFFLOAD);
+        assert_eq!(scale_after, scale_before);
+    }
+
+    #[test]
+    fn test_apply_congestion_hotfix_scale_promote_to_offload() {
+        let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
+            true,
+            Duration::from_millis(30),
+            0.25,
+            false,
+            Duration::from_millis(60),
+            20,
+            Duration::from_millis(10),
+        );
+        let mut reason = OFFLOAD_REASON_OFFLOAD;
+        let scale_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_SCALE, OFFLOAD_DECISION_OFFLOAD])
+            .get();
+        let should_offload = apply_congestion_hotfix(
+            &remote_ctx,
+            &pattern,
+            Duration::from_millis(30),
+            false,
+            &mut reason,
+        );
+        let scale_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_SCALE, OFFLOAD_DECISION_OFFLOAD])
+            .get();
+        assert!(should_offload);
+        assert_eq!(reason, OFFLOAD_REASON_SCALED_BY_CONGESTION);
+        assert!(scale_after >= scale_before + 1);
+    }
+
+    #[test]
+    fn test_apply_congestion_hotfix_force_promote_to_offload() {
+        let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
+            false,
+            Duration::from_millis(30),
+            0.25,
+            true,
+            Duration::from_millis(60),
+            5,
+            Duration::from_millis(2),
+        );
+        let mut reason = OFFLOAD_REASON_OFFLOAD;
+        let force_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_FORCE, OFFLOAD_DECISION_OFFLOAD])
+            .get();
+        let should_offload = apply_congestion_hotfix(
+            &remote_ctx,
+            &pattern,
+            Duration::from_millis(60),
+            false,
+            &mut reason,
+        );
+        let force_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_FORCE, OFFLOAD_DECISION_OFFLOAD])
+            .get();
+        assert!(should_offload);
+        assert_eq!(reason, OFFLOAD_REASON_FORCED_BY_CONGESTION);
+        assert!(force_after >= force_before + 1);
+    }
+
+    #[test]
+    fn test_apply_congestion_hotfix_scale_and_force_both_enabled() {
+        let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
+            true,
+            Duration::from_millis(30),
+            0.25,
+            true,
+            Duration::from_millis(60),
+            5,
+            Duration::from_millis(2),
+        );
+        let mut reason = OFFLOAD_REASON_OFFLOAD;
+        let scale_local_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_SCALE, OFFLOAD_DECISION_LOCAL])
+            .get();
+        let force_offload_before = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_FORCE, OFFLOAD_DECISION_OFFLOAD])
+            .get();
+
+        let should_offload = apply_congestion_hotfix(
+            &remote_ctx,
+            &pattern,
+            Duration::from_millis(60),
+            false,
+            &mut reason,
+        );
+
+        let scale_local_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_SCALE, OFFLOAD_DECISION_LOCAL])
+            .get();
+        let force_offload_after = COPR_REMOTE_OFFLOAD_CONGESTION_COUNTER
+            .with_label_values(&[OFFLOAD_CONGESTION_MODE_FORCE, OFFLOAD_DECISION_OFFLOAD])
+            .get();
+        assert!(should_offload);
+        assert_eq!(reason, OFFLOAD_REASON_FORCED_BY_CONGESTION);
+        assert!(scale_local_after >= scale_local_before + 1);
+        assert!(force_offload_after >= force_offload_before + 1);
+    }
+
+    #[test]
+    fn test_apply_congestion_hotfix_force_keeps_scaled_reason_when_already_offload() {
+        let (remote_ctx, pattern) = new_remote_ctx_for_congestion_test(
+            true,
+            Duration::from_millis(30),
+            0.25,
+            true,
+            Duration::from_millis(60),
+            20,
+            Duration::from_millis(10),
+        );
+        let mut reason = OFFLOAD_REASON_OFFLOAD;
+        let should_offload = apply_congestion_hotfix(
+            &remote_ctx,
+            &pattern,
+            Duration::from_millis(60),
+            false,
+            &mut reason,
+        );
+        assert!(should_offload);
+        assert_eq!(reason, OFFLOAD_REASON_SCALED_BY_CONGESTION);
+    }
+
+    fn new_remote_ctx_for_congestion_test(
+        scale_enabled: bool,
+        scale_threshold: Duration,
+        scale_factor: f64,
+        force_enabled: bool,
+        force_threshold: Duration,
+        processed_size: usize,
+        processed_duration: Duration,
+    ) -> (RemoteContext, String) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            2,
+            Duration::from_millis(30),
+            scale_enabled,
+            scale_threshold,
+            scale_factor,
+            force_enabled,
+            force_threshold,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let pattern = "k1t1c1".to_string();
+        remote_ctx.report_lazy_remote_pattern(pattern.clone(), processed_size, processed_duration);
+        remote_ctx.report_lazy_remote_pattern(pattern.clone(), processed_size, processed_duration);
+        (remote_ctx, pattern)
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
