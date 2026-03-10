@@ -1721,7 +1721,7 @@ impl MergedEngine {
             prepared_msgs: HashMap::default(),
             destroyed_regions: HashMap::default(),
         };
-        let updated_regions: Vec<u64> = self.updated_regions.drain().collect();
+        let updated_regions: HashSet<u64> = mem::take(&mut self.updated_regions);
         self.sync_merged_with_ctx(&mut ctx, updated_regions, synced_target_ts)
             .map_err(|e| {
                 debug!("sync_merged: clear context on error: {:?}", ctx; "err" => ?e);
@@ -1733,7 +1733,7 @@ impl MergedEngine {
     fn sync_merged_with_ctx(
         &mut self,
         ctx: &mut SyncRegionsContext<'_>,
-        updated_regions: Vec<u64>,
+        mut updated_regions: HashSet<u64>,
         synced_target_ts: Option<TimeStamp>,
     ) -> Result<()> {
         self.sync_merged_for_regions(ctx, &updated_regions)?;
@@ -1758,11 +1758,11 @@ impl MergedEngine {
     fn sync_merged_for_regions(
         &mut self,
         ctx: &mut SyncRegionsContext<'_>,
-        updated_regions: &[u64],
+        updated_regions: &HashSet<u64>,
     ) -> Result<()> {
         let merged_store_id = self.merged_store_id();
         info!("sync merged for regions {:?}", updated_regions; "store" => merged_store_id);
-        let mut update_queue = VecDeque::from(updated_regions.to_vec());
+        let mut update_queue = VecDeque::from_iter(updated_regions.iter().cloned());
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;
         let mut continuous_postpone_count = 0;
@@ -2126,7 +2126,11 @@ impl MergedEngine {
         }
     }
 
-    fn remove_dependents(&mut self, ctx: &mut SyncRegionsContext<'_>, updated_regions: &mut HashSet<u64>) {
+    fn remove_dependents(
+        &mut self,
+        ctx: &mut SyncRegionsContext<'_>,
+        updated_regions: &mut HashSet<u64>,
+    ) {
         for (parent_id, dependent_id) in mem::take(ctx.remove_dependents) {
             let dependent_len = self.raft.remove_dependent(parent_id, dependent_id);
             if dependent_len == 0 {
@@ -2154,7 +2158,7 @@ impl MergedEngine {
         progress.persist_progress.update(log_idx, affect_memtable);
     }
 
-    fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
+    fn update_progress_and_truncate(&mut self, regions: &HashSet<u64>, raft_wb: &mut WriteBatch) {
         for &region_id in regions {
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(self.merged_store_id(), IdVer::new(region_id, 0));

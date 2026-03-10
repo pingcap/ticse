@@ -190,17 +190,6 @@ impl Preprocessor {
             return Ok(());
         }
 
-        let stats = ctx.raft.get_peer_stats(region_id);
-        let states = ctx.raft.get_peer_all_states(region_id, false);
-        let truncated_state = rfstore::store::load_raft_truncated_state(ctx.raft, region_id);
-        info!("{} recover_txn_file_locks: [{}, {})", tag, low_idx, high_idx;
-            "stats" => ?stats,
-            "states" => ?states,
-            "truncated_state" => ?truncated_state,
-            "shard_meta" => ?shard_meta,
-            "progress" => ?progress,
-        );
-
         let raft = ctx.raft;
         let base_version = shard_meta.base_version;
         let peer_tag = tag.into();
