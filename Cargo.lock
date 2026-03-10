@@ -2902,12 +2902,16 @@ dependencies = [
  "kvengine",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
+ "log",
  "pd_client",
+ "prometheus",
  "protobuf 2.8.0",
  "security",
  "serde",
  "serde_json",
  "thiserror 1.0.44",
+ "tokio",
  "txn_types",
 ]
 

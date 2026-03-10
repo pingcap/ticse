@@ -821,13 +821,17 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     ///
     /// The config is a string map stored in PD keyspace meta.
     ///
+    /// This uses PD's JSON Merge Patch semantics:
+    /// - `Some(value)` sets / overwrites the config entry.
+    /// - `None` deletes the config entry.
+    ///
     /// Note: In real PD, updating config is done via PD HTTP API. The default
     /// `RpcClient` implementation uses HTTP, while mock/test PD may implement
     /// this method in-memory.
     fn patch_keyspace_config(
         &self,
         _keyspace_id: u32,
-        _config: HashMap<String, String>,
+        _config: HashMap<String, Option<String>>,
     ) -> PdFuture<()> {
         unimplemented!();
     }

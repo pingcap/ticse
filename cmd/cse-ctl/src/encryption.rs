@@ -1,15 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use api_version::ApiV2;
 use clap::{Args, Subcommand, ValueEnum};
 use encryption_conf_change::{
-    sync_region_encryption_meta, EncryptionConfChangeManager, EncryptionMetaGenMode,
-    GenMetaRequest, KeyspaceRegionScanner, PdEncryptionMetaState,
+    EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest, OwnerCheckMode,
+    StartRolloutJobRequest,
 };
 use hyper::Body;
 use kvengine::{dfs::Dfs, get_shard_property, ENCRYPTION_META_KEY};
@@ -135,6 +132,9 @@ pub struct SyncMetaArgs {
     /// The keyspace ID to sync encryption meta for.
     #[clap(long)]
     keyspace_id: u32,
+    /// Sync mode.
+    #[clap(long, value_enum, default_value = "local")]
+    mode: SyncMetaMode,
     /// Verbose output.
     #[clap(long)]
     verbose: bool,
@@ -150,6 +150,12 @@ pub struct StatusArgs {
     /// The keyspace ID to check status.
     #[clap(long)]
     keyspace_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum SyncMetaMode {
+    Local,
+    Remote,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -618,7 +624,7 @@ fn execute_status(args: StatusArgs) {
     ensure_non_system_keyspace(args.keyspace_id);
 
     let ctx = build_ctx(&args.config, &args.pd);
-    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone());
+    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
     let status = match mgr.load_keyspace_encryption_status_from_pd(args.keyspace_id) {
         Ok(status) => status,
         Err(e) => {
@@ -677,7 +683,6 @@ fn execute_gen_meta(args: GenMetaArgs) {
 
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.s3fs.get_runtime();
-    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone());
 
     let keyspace_id = args.keyspace_id;
     let mode = match build_gen_meta_mode(&args) {
@@ -690,6 +695,8 @@ fn execute_gen_meta(args: GenMetaArgs) {
     let mode_for_print = mode.clone();
     let mode_name = gen_meta_mode_name(&mode_for_print);
     println!("Generating new encryption meta with mode={}...", mode_name);
+
+    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
     let result = match runtime.block_on(async {
         mgr.handle_gen_meta(GenMetaRequest { keyspace_id, mode })
             .await
@@ -720,8 +727,10 @@ fn execute_gen_meta(args: GenMetaArgs) {
 
     if result.pd_updated {
         println!(
-            "Updated PD keyspace config: current_file_id={}, next_file_id={}",
-            result.pd_after.current_file_id, result.pd_after.next_file_id
+            "Updated PD keyspace config: current_file_id={}, next_file_id={}, owner_store_id={}",
+            result.pd_after.current_file_id,
+            result.pd_after.next_file_id,
+            result.owner_store_id.unwrap_or_default(),
         );
     }
 
@@ -738,143 +747,102 @@ fn execute_sync_meta(args: SyncMetaArgs) {
 
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.s3fs.get_runtime();
-    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone());
 
     let keyspace_id = args.keyspace_id;
     let verbose = args.verbose;
-    if verbose {
-        match get_keyspace_range(keyspace_id) {
-            Ok((ks_start_key, ks_end_key)) => {
-                println!(
-                    "Keyspace range: {:?} - {:?}",
-                    ks_start_key.as_encoded(),
-                    ks_end_key.as_encoded()
-                );
-            }
-            Err(e) => {
-                eprintln!("{}", e);
-                std::process::exit(1);
-            }
-        }
-    };
-
-    let pd_file_id_state = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
-        Ok(status) => status.meta_state,
-        Err(e) => {
-            eprintln!("Failed to load encryption meta file IDs from PD: {}", e);
-            std::process::exit(1);
-        }
-    };
-    if pd_file_id_state.next_file_id == 0 {
-        println!(
-            "No pending encryption meta rotation for keyspace {} (next_file_id is not set).",
-            keyspace_id
-        );
-        return;
-    }
-
-    println!(
-        "Syncing all regions from current_file_id={} to next_file_id={} in sequential mode...",
-        pd_file_id_state.current_file_id, pd_file_id_state.next_file_id
-    );
-    let (total_success, total_errors) = runtime.block_on(async {
-        let mut total_success: u64 = 0;
-        let mut total_errors: u64 = 0;
-        let mut scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
-
-        loop {
-            let region_info = match scanner.next_region_async(ctx.pd_client.as_ref()).await {
-                Ok(region_info) => region_info,
-                Err(e) => {
-                    eprintln!("{}", e);
-                    total_errors += 1;
-                    break;
-                }
-            };
-            let Some(region_info) = region_info else {
-                break;
-            };
-
-            let region_id = region_info.region.get_id();
-
-            let leader = match &region_info.leader {
-                Some(l) => Some(l.clone()),
-                None => {
-                    eprintln!("No leader for region {}", region_id);
-                    total_errors += 1;
-                    None
-                }
-            };
-            if let Some(leader) = leader {
-                let result = sync_region_encryption_meta(
-                    ctx.pd_client.as_ref(),
-                    ctx.security_mgr.as_ref(),
-                    &ctx.http_client,
-                    keyspace_id,
-                    region_id,
-                    leader.get_store_id(),
-                    pd_file_id_state.current_file_id,
-                    pd_file_id_state.next_file_id,
-                )
-                .await;
-                match result {
-                    Ok(resp) => {
-                        if resp.file_id != pd_file_id_state.next_file_id {
-                            eprintln!(
-                                "Failed to sync region {}: unexpected response file_id {}, expected {}",
-                                region_id, resp.file_id, pd_file_id_state.next_file_id
-                            );
-                            total_errors += 1;
-                        } else {
-                            if verbose || resp.synced {
-                                println!(
-                                    "Region {} synced: file_id={}, synced={}",
-                                    region_id, resp.file_id, resp.synced
-                                );
-                            }
-                            total_success += 1;
-                        }
+    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
+    match args.mode {
+        SyncMetaMode::Local => {
+            if verbose {
+                match get_keyspace_range(keyspace_id) {
+                    Ok((ks_start_key, ks_end_key)) => {
+                        println!(
+                            "Keyspace range: {:?} - {:?}",
+                            ks_start_key.as_encoded(),
+                            ks_end_key.as_encoded()
+                        );
                     }
                     Err(e) => {
-                        eprintln!("Failed to sync region {}: {}", region_id, e);
-                        total_errors += 1;
+                        eprintln!("{}", e);
+                        std::process::exit(1);
                     }
                 }
             }
+
+            let start_result = match runtime.block_on(async {
+                mgr.handle_start_rollout_job(StartRolloutJobRequest { keyspace_id })
+                    .await
+            }) {
+                Ok(result) => result,
+                Err(e) => {
+                    eprintln!("Failed to start encryption conf-change job: {}", e);
+                    std::process::exit(1);
+                }
+            };
+
+            let resp = start_result.response;
+            if !resp.started {
+                if resp.running {
+                    println!(
+                        "Encryption conf-change job is already running for keyspace {}.",
+                        keyspace_id
+                    );
+                } else {
+                    println!(
+                        "No pending encryption meta rotation for keyspace {} (next_file_id is not set).",
+                        keyspace_id
+                    );
+                }
+                return;
+            }
+
+            let Some(handle) = start_result.handle else {
+                eprintln!("Started encryption conf-change job but missing wait handle");
+                std::process::exit(1);
+            };
+
+            println!(
+                "Syncing all regions from current_file_id={} to next_file_id={} in sequential mode...",
+                resp.current_file_id, resp.next_file_id
+            );
+
+            let summary = match runtime.block_on(async { handle.wait().await }) {
+                Ok(summary) => summary,
+                Err(e) => {
+                    eprintln!("Sync failed: {}", e);
+                    std::process::exit(1);
+                }
+            };
+
+            println!(
+                "Sync completed: {} succeeded, {} failed",
+                summary.regions_success, summary.regions_failed
+            );
+            println!(
+                "Sync completed successfully. keyspace_id={}, current_file_id={}, next_file_id=0",
+                keyspace_id, resp.next_file_id
+            );
         }
+        SyncMetaMode::Remote => {
+            let resp = match runtime
+                .block_on(async { mgr.request_start_rollout_job_on_owner(keyspace_id).await })
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    eprintln!("Remote sync failed: {}", e);
+                    std::process::exit(1);
+                }
+            };
 
-        (total_success, total_errors)
-    });
-    println!(
-        "Sync completed: {} succeeded, {} failed",
-        total_success, total_errors
-    );
-
-    if total_errors > 0 {
-        eprintln!("Some regions failed to sync");
-        std::process::exit(1);
+            match serde_json::to_string_pretty(&resp) {
+                Ok(json) => println!("{}", json),
+                Err(e) => {
+                    eprintln!("Failed to serialize remote sync response to JSON: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
     }
-
-    let finalized_state = PdEncryptionMetaState {
-        current_file_id: pd_file_id_state.next_file_id,
-        next_file_id: 0,
-    };
-    let updated_state = match runtime.block_on(mgr.update_keyspace_config(
-        keyspace_id,
-        pd_file_id_state,
-        finalized_state,
-        HashMap::new(),
-    )) {
-        Ok(state) => state,
-        Err(e) => {
-            eprintln!("Failed to finalize PD keyspace file ID state: {}", e);
-            std::process::exit(1);
-        }
-    };
-    println!(
-        "Sync completed successfully. keyspace_id={}, current_file_id={}, next_file_id={}",
-        keyspace_id, updated_state.current_file_id, updated_state.next_file_id
-    );
 }
 
 #[cfg(test)]

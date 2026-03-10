@@ -26,6 +26,10 @@ use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
+use encryption_conf_change::{
+    CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
+    OwnerCheckMode, StartRolloutJobRequest,
+};
 use flate2::{write::GzEncoder, Compression};
 use futures::{
     compat::Compat01As03,
@@ -2355,7 +2359,10 @@ impl StatusServer {
 
         let keyspace_id_for_pd = keyspace_id;
         let pd_status_task = tokio::task::spawn_blocking(move || {
-            let mgr = encryption_conf_change::EncryptionConfChangeManager::new(pd_client);
+            let mgr = encryption_conf_change::EncryptionConfChangeManager::new(
+                pd_client,
+                OwnerCheckMode::Disabled,
+            );
             mgr.load_keyspace_encryption_status_from_pd(keyspace_id_for_pd)
         });
 
@@ -2681,6 +2688,22 @@ impl StatusServer {
         I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         C: ServerConnection,
     {
+        let owner_check = match load_store_ident(&self.rfengine) {
+            Some(ident) if ident.store_id != 0 => OwnerCheckMode::Enforced {
+                owner_store_id: ident.store_id,
+            },
+            Some(_) => {
+                warn!("encryption conf-change owner check disabled: store_id is 0");
+                OwnerCheckMode::Disabled
+            }
+            None => {
+                warn!("encryption conf-change owner check disabled: store ident not found");
+                OwnerCheckMode::Disabled
+            }
+        };
+        let encryption_conf_change_mgr =
+            EncryptionConfChangeManager::new(self.pd_client.clone(), owner_check);
+
         let ctx = Arc::new(StatusContext {
             s3fs_pool: self.s3fs_pool.clone().unwrap(),
             security_config: self.security_config.clone(),
@@ -2691,6 +2714,7 @@ impl StatusServer {
             concurrency_manager: self.concurrency_manager.clone(),
             dfs_file_read_semaphore: Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY),
             pd_client: self.pd_client.clone(),
+            encryption_conf_change_mgr,
         });
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -2863,6 +2887,20 @@ impl StatusServer {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, ctx.kvengine.clone(), data_dir).await
                             },
+                            (Method::POST, "/encryption/start_rollout_job") => {
+                                handle_encryption_start_rollout_job(
+                                    &ctx.encryption_conf_change_mgr,
+                                    req,
+                                )
+                                .await
+                            }
+                            (Method::POST, "/encryption/cancel_rollout_job") => {
+                                handle_encryption_cancel_rollout_job(
+                                    &ctx.encryption_conf_change_mgr,
+                                    req,
+                                )
+                                .await
+                            }
                             (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
                                 Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
                             },
@@ -2949,6 +2987,7 @@ struct StatusContext {
     concurrency_manager: ConcurrencyManager,
     dfs_file_read_semaphore: Semaphore,
     pd_client: Arc<dyn PdClient>,
+    encryption_conf_change_mgr: EncryptionConfChangeManager,
 }
 
 // To unify TLS/Plain connection usage in start_serve function
@@ -3186,6 +3225,96 @@ where
         .status(status_code)
         .body(message.into())
         .unwrap()
+}
+
+#[derive(Debug, serde::Serialize)]
+struct EncryptionConfChangeErrorResponse {
+    error: String,
+    message: String,
+}
+
+fn json_response<T: serde::Serialize>(status_code: StatusCode, value: &T) -> Response<Body> {
+    let body = match serde_json::to_vec(value) {
+        Ok(body) => body,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(format!(
+                    "failed to serialize json response: {}",
+                    e
+                )))
+                .unwrap();
+        }
+    };
+
+    Response::builder()
+        .status(status_code)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn handle_encryption_start_rollout_job(
+    mgr: &EncryptionConfChangeManager,
+    req: Request<Body>,
+) -> hyper::Result<Response<Body>> {
+    let body = hyper::body::to_bytes(req.into_body()).await?;
+    let start_req: StartRolloutJobRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &EncryptionConfChangeErrorResponse {
+                    error: "invalid_json".to_owned(),
+                    message: e.to_string(),
+                },
+            ));
+        }
+    };
+
+    match mgr.handle_start_rollout_job(start_req).await {
+        Ok(result) => Ok(json_response(StatusCode::OK, &result.response)),
+        Err(e) => Ok(conf_change_error_to_response(e)),
+    }
+}
+
+async fn handle_encryption_cancel_rollout_job(
+    mgr: &EncryptionConfChangeManager,
+    req: Request<Body>,
+) -> hyper::Result<Response<Body>> {
+    let body = hyper::body::to_bytes(req.into_body()).await?;
+    let cancel_req: CancelRolloutJobRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &EncryptionConfChangeErrorResponse {
+                    error: "invalid_json".to_owned(),
+                    message: e.to_string(),
+                },
+            ));
+        }
+    };
+
+    match mgr.handle_cancel_rollout_job(cancel_req).await {
+        Ok(resp) => Ok(json_response(StatusCode::OK, &resp)),
+        Err(e) => Ok(conf_change_error_to_response(e)),
+    }
+}
+
+fn conf_change_error_to_response(e: EncryptionConfChangeError) -> Response<Body> {
+    let (status_code, error) = match &e {
+        EncryptionConfChangeError::WrongOwner { .. } => (StatusCode::CONFLICT, "wrong_owner"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    json_response(
+        status_code,
+        &EncryptionConfChangeErrorResponse {
+            error: error.to_owned(),
+            message: e.to_string(),
+        },
+    )
 }
 
 /// Create a meta response with file metadata in JSON format.
