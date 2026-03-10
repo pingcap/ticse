@@ -1013,6 +1013,10 @@ impl<E: Engine> Endpoint<E> {
         let processed_size = storage_stats.processed_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
+        if tracker.req_ctx.lazy_remote_pattern.is_some() {
+            COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.observe(processed_size as f64);
+            COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.observe(processed_time.as_secs_f64());
+        }
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
