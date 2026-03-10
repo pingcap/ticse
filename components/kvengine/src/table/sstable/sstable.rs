@@ -261,7 +261,7 @@ impl SsTable {
             return Ok((vec![], 0));
         }
 
-        let idx = self.load_index();
+        let idx = self.try_load_index()?;
         let (first_block, exclusive_last_block) = idx.seek_overlap_blocks(data_bound);
         let start_off = idx.get_block_addr(first_block).curr_off as u64;
         let end_off = if exclusive_last_block < idx.num_blocks() {
@@ -426,16 +426,22 @@ impl SsTableCore {
         Index::new(idx_data)
     }
 
-    pub fn load_index(&self) -> Arc<Index> {
+    pub fn try_load_index(&self) -> Result<Arc<Index>> {
         self.idx
             .get(|| self.init_index(self.footer.index_offset, self.footer.index_len()))
-            .expect("load index")
+    }
+
+    pub fn load_index(&self) -> Arc<Index> {
+        self.try_load_index().expect("load index")
+    }
+
+    pub fn try_load_old_index(&self) -> Result<Arc<Index>> {
+        self.old_idx
+            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
-        self.old_idx
-            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
-            .expect("load old index")
+        self.try_load_old_index().expect("load old index")
     }
 
     pub fn expire_cache(&self, level: usize, file_ttl: u64) {
