@@ -49,9 +49,9 @@ impl BlobTable {
         let size = file.size();
         let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
-        let index_data = file.read(footer.index_offset as u64, footer.index_len())?;
+        let index_data = file.read_table_meta(footer.index_offset as u64, footer.index_len())?;
         let index = Index::new_for_blob(index_data)?;
-        let props_data = file.read(
+        let props_data = file.read_table_meta(
             footer.properties_offset as u64,
             footer.properties_len(size as usize),
         )?;
@@ -121,22 +121,16 @@ impl BlobTable {
         })
     }
 
-    pub fn get(
+    fn decode_blob_entry(
         &self,
         blob_ref: &BlobRef,
+        data: Bytes,
         decryption_buf: &mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<u8>> {
-        let data = self
-            .file
-            .as_ref()
-            .unwrap_or_else(|| panic!("file is not set"))
-            .read(
-                blob_ref.offset as u64,
-                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
-            )?;
-        let meta_slice = &data.chunk()[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &data.chunk()[BLOB_ENTRY_META_SIZE..];
+        let data_ref = data.as_ref();
+        let meta_slice = &data_ref[..BLOB_ENTRY_META_SIZE];
+        let mut data_slice = &data_ref[BLOB_ENTRY_META_SIZE..];
         verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice)?;
 
         if let Some(encryption_key) = &encryption_key {
@@ -163,6 +157,48 @@ impl BlobTable {
         } else {
             Ok(data_slice.to_vec())
         }
+    }
+
+    pub fn get_by_ref(
+        &self,
+        blob_ref: &BlobRef,
+        decryption_buf: &mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<u8>> {
+        let data = self
+            .file
+            .as_ref()
+            .unwrap_or_else(|| panic!("file is not set"))
+            .read(
+                blob_ref.offset as u64,
+                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
+            )?;
+        self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
+    }
+
+    pub async fn get_by_ref_async(
+        &self,
+        blob_ref: &BlobRef,
+        decryption_buf: &mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<u8>> {
+        let file = self
+            .file
+            .as_ref()
+            .unwrap_or_else(|| panic!("file is not set"));
+        let data = if file.is_sync() {
+            file.read(
+                blob_ref.offset as u64,
+                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
+            )?
+        } else {
+            file.read_async(
+                blob_ref.offset as u64,
+                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
+            )
+            .await?
+        };
+        self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
     }
 
     // If data is compressed and the caller want it to be decpressed, the buf will
@@ -518,7 +554,7 @@ mod tests {
         let mut decryption_buf = vec![];
         for td in test_data {
             let blob = table
-                .get(&td.blob_ref, &mut decryption_buf, encryption_key.clone())
+                .get_by_ref(&td.blob_ref, &mut decryption_buf, encryption_key.clone())
                 .unwrap();
             assert_eq!(td.blob.as_bytes(), blob);
         }
@@ -678,7 +714,9 @@ mod tests {
             let table = BlobTable::new(file).unwrap();
             let mut decryption_buf = vec![];
 
-            let decompressed = table.get(&blob_ref, &mut decryption_buf, None).unwrap();
+            let decompressed = table
+                .get_by_ref(&blob_ref, &mut decryption_buf, None)
+                .unwrap();
             assert_eq!(decompressed, test_data, "Data corrupted with {}", desc);
 
             // Record compressed size for comparison
@@ -783,7 +821,7 @@ mod tests {
             let table = BlobTable::new(file).unwrap();
             let mut decryption_buf = vec![];
 
-            let result = table.get(&blob_ref, &mut decryption_buf, None);
+            let result = table.get_by_ref(&blob_ref, &mut decryption_buf, None);
             assert!(
                 result.is_err(),
                 "Standard access: Should detect corrupted data"

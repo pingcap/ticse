@@ -380,6 +380,16 @@ impl TxnChunkManagerCore {
         }
     }
 
+    pub fn local_chunk_size(&self, chunk_id: u64) -> Result<u64> {
+        if self.local_paths.is_empty() {
+            return Err(Error::Other(box_err!("local_dirs is empty")));
+        }
+        let local_file_path = self.local_file_path(chunk_id).unwrap();
+        let meta =
+            fs::metadata(local_file_path).table_ctx(chunk_id, "local_chunk_size.metadata")?;
+        Ok(meta.len())
+    }
+
     pub fn all_chunks_exists(&self, chunk_ids: &[u64]) -> bool {
         let now = Instant::now_coarse();
         for chunk_id in chunk_ids {

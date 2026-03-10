@@ -32,6 +32,7 @@ pub struct Row {
 #[macro_export]
 macro_rules! next {
     ($expr:expr) => {{ $expr.next() }};
+    ($expr:expr, $args:expr) => {{ $expr.next_with_stats($args) }};
 }
 
 #[macro_export]
@@ -43,12 +44,20 @@ macro_rules! next_async {
             $expr.next_async().await
         }
     }};
+    ($expr:expr, $args:expr) => {{
+        if $expr.is_next_sync() {
+            $expr.next_with_stats($args)
+        } else {
+            $expr.next_with_stats_async($args).await
+        }
+    }};
 }
 
 // Do nothing extra but just to make `maybe_async` works.
 #[macro_export]
 macro_rules! next_version {
     ($expr:expr) => {{ $expr.next_version() }};
+    ($expr:expr, $args:expr) => {{ $expr.next_version_with_stats($args) }};
 }
 
 #[macro_export]
@@ -58,6 +67,13 @@ macro_rules! next_version_async {
             $expr.next_version()
         } else {
             $expr.next_version_async().await
+        }
+    }};
+    ($expr:expr, $args:expr) => {{
+        if $expr.is_next_version_sync() {
+            $expr.next_version_with_stats($args)
+        } else {
+            $expr.next_version_with_stats_async($args).await
         }
     }};
 }
@@ -71,6 +87,15 @@ pub trait Iterator: Send {
     #[maybe_async]
     fn next(&mut self);
 
+    // The same as `next`, but also record read statistics data automatically.
+    #[maybe_async]
+    fn next_with_stats(&mut self, stats: &mut IterStats) {
+        self.next().await;
+        if self.valid() {
+            stats.record_kv(self.key().len(), self.value().value_len());
+        }
+    }
+
     /// `is_next_sync` indicates that sync version of `next` can be used.
     fn is_next_sync(&self) -> bool {
         // TODO: remove default implementation.
@@ -83,6 +108,17 @@ pub trait Iterator: Send {
     // older version. The iterator is still valid and on the same key.
     #[maybe_async]
     fn next_version(&mut self) -> bool;
+
+    // The same as `next_version`, but also record read statistics data
+    // automatically.
+    #[maybe_async]
+    fn next_version_with_stats(&mut self, stats: &mut IterStats) -> bool {
+        let res = self.next_version().await;
+        if res && self.valid() {
+            stats.record_kv(self.key().len(), self.value().value_len());
+        }
+        res
+    }
 
     /// `is_next_version_sync` indicates that sync version of `next_version` can
     /// be used.
@@ -112,11 +148,11 @@ pub trait Iterator: Send {
     fn valid(&self) -> bool;
 
     #[maybe_async]
-    async fn seek_to_version(&mut self, version: u64) -> bool {
+    async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> bool {
         if version >= self.value().version {
             return true;
         }
-        while next_version!(self).await {
+        while next_version!(self, stats).await {
             if version >= self.value().version {
                 return true;
             }
@@ -161,6 +197,29 @@ pub trait Iterator: Send {
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         String::new()
+    }
+}
+
+/// `IterStats` contains internal read-operation statistics.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct IterStats {
+    /// Total MVCC key-value pairs visited.
+    pub keys: usize,
+    /// Total bytes of visited key-value pairs.
+    pub total_size: usize,
+}
+
+impl IterStats {
+    #[inline]
+    pub fn add(&mut self, other: &Self) {
+        self.keys += other.keys;
+        self.total_size += other.total_size;
+    }
+
+    #[inline]
+    pub fn record_kv(&mut self, key_len: usize, value_len: usize) {
+        self.keys += 1;
+        self.total_size += key_len + value_len;
     }
 }
 
@@ -282,7 +341,7 @@ pub struct Value {
     pub meta: u8,
     /// User defined opaque meta data,
     user_meta_len: u8,
-    /// Length of the data.
+    /// Length of the **value** part (does not include user_meta)
     len: u32,
     /// The row version
     pub version: u64,
@@ -345,6 +404,11 @@ impl Value {
     /// Encode the contents in buf.
     pub(crate) fn encode(&self, buf: &mut [u8]) {
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
+        if self.is_value_empty() {
+            return;
+        }
+        debug_assert!(!self.ptr.is_null(),);
+        // SAFETY: len > 0 and ptr is non-null; destination buffer is sized by caller.
         unsafe {
             let value_ptr = if self.blob_ptr.is_null() {
                 self.ptr.add(self.user_meta_len())
@@ -444,6 +508,19 @@ impl Value {
 
     #[inline(always)]
     pub fn user_meta(&self) -> &[u8] {
+        // We check with user_meta_len() instead of is_value_empty(), because there are
+        // cases (e.g., pessimistic lock kvs) where user_meta is non-empty
+        // but value itself is empty.
+        if self.user_meta_len() == 0 {
+            return &[];
+        }
+        // From https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html, it is an undefined
+        // behavior that the first parameter of slice::from_raw_parts is a null ptr, we
+        // use a debug_assert! to make this case testable. Without it, the code might
+        // passes the test because undefine behavior deos not always causing an
+        // error.
+        debug_assert!(!self.ptr.is_null());
+        // SAFETY: len > 0 and ptr is non-null and points to user_meta start.
         unsafe { slice::from_raw_parts::<u8>(self.ptr, self.user_meta_len()) }
     }
 
@@ -553,6 +630,12 @@ pub enum Error {
     CorruptedMetaPack(String),
     #[error("out of order, previous: {:?}, current: {:?}", .0, .1)]
     OutOfOrder(Vec<u8>, Vec<u8>),
+    #[error("old-version block too large: predicted {size} bytes exceeds limit {limit} bytes")]
+    OldVersionBlockTooLarge { size: usize, limit: usize },
+    #[error("lz4 compress bound failed for input {input_size} bytes")]
+    Lz4CompressBoundFailed { input_size: usize },
+    #[error("lz4 compression failed for input {input_size} bytes")]
+    Lz4CompressionFailed { input_size: usize },
     #[error("{0}")]
     Other(String),
 }
@@ -1168,6 +1251,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_next_version_with_stats_records_only_on_advance() {
+        struct DummyIter {
+            key: Vec<u8>,
+            versions: Vec<u64>,
+            idx: usize,
+        }
+
+        impl Iterator for DummyIter {
+            fn next(&mut self) {}
+
+            fn next_version(&mut self) -> bool {
+                if self.idx + 1 < self.versions.len() {
+                    self.idx += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            fn rewind(&mut self) {}
+
+            fn seek(&mut self, _: InnerKey<'_>) {}
+
+            fn key(&self) -> InnerKey<'_> {
+                InnerKey::from_inner_buf(&self.key)
+            }
+
+            fn value(&self) -> Value {
+                Value::new_with_version(b"v", self.versions[self.idx])
+            }
+
+            fn valid(&self) -> bool {
+                true
+            }
+        }
+
+        let mut iter = DummyIter {
+            key: b"k".to_vec(),
+            versions: vec![10, 5],
+            idx: 0,
+        };
+        let mut stats = IterStats::default();
+
+        assert!(iter.next_version_with_stats(&mut stats));
+        let stats_after_advance = stats;
+
+        assert!(!iter.next_version_with_stats(&mut stats));
+        assert_eq!(stats, stats_after_advance);
+    }
+
+    #[test]
     fn test_value_encode_after_fill_in_blob() {
         let version = 42;
         let user_meta = b"user_meta";
@@ -1241,7 +1375,6 @@ mod tests {
         assert_eq!(value.user_meta_len, 0); // User metadata length should be 0
         assert_eq!(value.len, 0); // Length should be 0
         assert_eq!(value.version, version); // Version should be the one provided
-        assert!(!value.ptr.is_null()); // Pointer must not be null
         assert!(value.blob_ptr.is_null()); // Blob pointer should be null
     }
 
@@ -1575,5 +1708,93 @@ mod tests {
 
         let owned_inner_key = OwnedInnerKey::new_end_key(bytes::Bytes::from(keyspace_end_key));
         assert_eq!(GLOBAL_SHARD_END_KEY, owned_inner_key.as_ref().deref());
+    }
+
+    #[test]
+    fn test_encode_ptr_cases() {
+        // Case 1: ptr is tombstone case, value_len == 0
+        let tombstone = Value::new_tombstone(123);
+        assert_eq!(tombstone.value_len(), 0);
+        let mut buf = vec![0; tombstone.encoded_size()];
+        tombstone.encode(&mut buf);
+        // Only preamble should be written: meta, user_meta_len=0, version
+        assert_eq!(buf[0], BIT_DELETE);
+        assert_eq!(buf[1], 0);
+        let ver =
+            LittleEndian::read_u64(&buf[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN]);
+        assert_eq!(ver, 123);
+
+        // Case 2: ptr is non-null, value_len > 0 → encode copies value bytes
+        let user_meta = b"m"; // 1 byte user meta
+        let val = b"abc";
+        let combined = [&user_meta[..], &val[..]].concat();
+        let v = Value::new_with_meta_version(0, 7, user_meta.len() as u8, combined.as_slice());
+        assert!(!v.ptr.is_null());
+        assert_eq!(v.value_len(), val.len());
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        // Compare with reference encoding
+        let expected = Value::encode_buf(0, user_meta, 7, val);
+        assert_eq!(buf, expected);
+
+        // Case 3: ptr is non-null, value_len == 0 → only preamble is written
+        let only_meta = b"meta";
+        let v = Value::new_with_meta_version(0, 9, only_meta.len() as u8, only_meta);
+        assert!(!v.ptr.is_null());
+        assert_eq!(v.value_len(), 0);
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        assert_eq!(
+            buf.len(),
+            VALUE_VERSION_OFF + VALUE_VERSION_LEN + only_meta.len()
+        );
+
+        // Case 4: ptr is null (Value::new()) → only preamble is written
+        let v = Value::new();
+        assert!(v.ptr.is_null());
+        assert_eq!(v.value_len(), 0);
+        assert_eq!(v.user_meta_len, 0);
+        assert_eq!(v.version, 0);
+        let mut buf = vec![0; v.encoded_size()];
+        v.encode(&mut buf);
+        // Only preamble should be written: meta=0, user_meta_len=0, version=0
+        assert_eq!(buf[0], 0); // meta should be 0 (no flags set)
+        assert_eq!(buf[1], 0); // user_meta_len should be 0
+        let ver =
+            LittleEndian::read_u64(&buf[VALUE_VERSION_OFF..VALUE_VERSION_OFF + VALUE_VERSION_LEN]);
+        assert_eq!(ver, 0); // version should be 0
+    }
+
+    #[test]
+    fn test_user_meta_ptr_cases() {
+        // Test case 1: user_meta_len is 0, ptr is null
+        let value = Value::new();
+        assert_eq!(value.user_meta_len(), 0);
+        // This should return an empty slice, not panic
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
+
+        // Test case 2: user_meta_len is 0, but ptr points to valid memory
+        let data = b"some_data";
+        let value = Value {
+            ptr: data.as_ptr(),
+            meta: 0,
+            user_meta_len: 0, // Length is 0
+            len: 0,
+            version: 1,
+            blob_ptr: std::ptr::null(),
+        };
+        assert_eq!(value.user_meta_len(), 0);
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
+
+        // Test case 3: user_meta_len is 0, ptr is tombstone case
+        let value = Value::new_tombstone(100);
+        assert_eq!(value.user_meta_len(), 0);
+        let user_meta = value.user_meta();
+        assert_eq!(user_meta.len(), 0);
+        assert_eq!(user_meta, &[] as &[u8]);
     }
 }

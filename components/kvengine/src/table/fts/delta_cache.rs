@@ -344,7 +344,7 @@ async fn build_delta_index(
                 Some(blob_tables),
                 false,
                 encryption_key,
-            ))
+            )?)
         }
         FtsDeltaInput::RowL0 { l0, .. } => {
             let Some(l0_write) = l0.get_cf(crate::WRITE_CF) else {
@@ -357,14 +357,14 @@ async fn build_delta_index(
                 Some(blob_tables),
                 false,
                 encryption_key,
-            ))
+            )?)
         }
         FtsDeltaInput::ColumnarL0 { file, .. } => Box::new(ColumnarTableReader::new(
             file,
             schema.clone(),
             None,
             encryption_key,
-        )),
+        )?),
     };
 
     reader.seek(&[]).await?;

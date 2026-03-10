@@ -20,11 +20,16 @@ use tikv_util::{
 
 use crate::table::{
     file::FileMmapGuard,
-    fts::{EPackedFileLp, HBlockAccessor, IntPk, PackedFileDataBlockAccessor},
+    fts::{
+        DedicatedMeta, EPackedFileLp, HBlockAccessor, IntPk, PackedFileDataBlockAccessor,
+        PackedMeta,
+    },
 };
 
 #[derive(Clone, PartialEq, Eq)]
 enum CacheKey {
+    DedicatedMeta { file_id: u64 },
+    PackedMeta { file_id: u64 },
     DedicatedHBlock { file_id: u64, block_idx: u64 },
     DedicatedIndex { file_id: u64 },
     PackedLp { file_id: u64, lp_key: Vec<u8> },
@@ -35,6 +40,8 @@ enum CacheKey {
 impl CacheKey {
     fn as_ref(&self) -> CacheKeyRef<'_> {
         match self {
+            CacheKey::DedicatedMeta { file_id } => CacheKeyRef::DedicatedMeta { file_id: *file_id },
+            CacheKey::PackedMeta { file_id } => CacheKeyRef::PackedMeta { file_id: *file_id },
             CacheKey::DedicatedHBlock { file_id, block_idx } => CacheKeyRef::DedicatedHBlock {
                 file_id: *file_id,
                 block_idx: *block_idx,
@@ -60,6 +67,8 @@ impl CacheKey {
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
 pub enum CacheKeyRef<'a> {
+    DedicatedMeta { file_id: u64 },
+    PackedMeta { file_id: u64 },
     DedicatedHBlock { file_id: u64, block_idx: u64 },
     DedicatedIndex { file_id: u64 },
     PackedLp { file_id: u64, lp_key: &'a [u8] },
@@ -70,6 +79,8 @@ pub enum CacheKeyRef<'a> {
 impl CacheKeyRef<'_> {
     fn to_owned(&self) -> CacheKey {
         match self {
+            CacheKeyRef::DedicatedMeta { file_id } => CacheKey::DedicatedMeta { file_id: *file_id },
+            CacheKeyRef::PackedMeta { file_id } => CacheKey::PackedMeta { file_id: *file_id },
             CacheKeyRef::DedicatedHBlock { file_id, block_idx } => CacheKey::DedicatedHBlock {
                 file_id: *file_id,
                 block_idx: *block_idx,
@@ -107,6 +118,12 @@ impl CacheKey {
     #[inline]
     fn value_weight(&self) -> u64 {
         match self {
+            // Approximate weight: we only count the wrapper object size and do
+            // not include heap-allocated protobuf payload inside `props`
+            // (for example repeated/bytes fields). This keeps weighing cheap,
+            // but may under-estimate actual memory usage.
+            Self::DedicatedMeta { .. } => size_of::<DedicatedMeta>() as u64,
+            Self::PackedMeta { .. } => size_of::<PackedMeta>() as u64,
             Self::DedicatedHBlock { .. } => size_of::<HBlockAccessor<IntPk>>() as u64,
             Self::DedicatedIndex { .. } => size_of::<ClaraIndexReader>() as u64,
             Self::PackedLp { .. } => size_of::<EPackedFileLp>() as u64,
