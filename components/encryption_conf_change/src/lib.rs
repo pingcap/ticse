@@ -5,7 +5,10 @@ use std::{collections::HashMap, sync::Arc};
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use hyper::{Body, Request, StatusCode, Uri};
+use kvengine::dfs;
+use kvenginepb::EncryptionMeta;
 use pd_client::{PdClient, RegionInfo};
+use protobuf::Message;
 use security::{HttpClient, SecurityManager};
 use serde::{Deserialize, Serialize};
 use txn_types::Key;
@@ -14,34 +17,33 @@ const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_c
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
-#[derive(Clone, Debug)]
-pub struct EncryptionConfChangeError {
-    msg: String,
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum EncryptionConfChangeError {
+    #[error("keyspace not found: {0}")]
+    KeyspaceNotFound(u32),
+    #[error("{0}")]
+    Failed(String),
 }
 
 impl EncryptionConfChangeError {
     pub fn new(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into() }
+        Self::Failed(msg.into())
+    }
+
+    pub fn is_keyspace_not_found(&self) -> bool {
+        matches!(self, Self::KeyspaceNotFound(_))
     }
 }
-
-impl std::fmt::Display for EncryptionConfChangeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.msg.fmt(f)
-    }
-}
-
-impl std::error::Error for EncryptionConfChangeError {}
 
 impl From<String> for EncryptionConfChangeError {
     fn from(msg: String) -> Self {
-        Self::new(msg)
+        Self::Failed(msg)
     }
 }
 
 impl From<&str> for EncryptionConfChangeError {
     fn from(msg: &str) -> Self {
-        Self::new(msg)
+        Self::Failed(msg.to_owned())
     }
 }
 
@@ -57,6 +59,139 @@ pub struct PdKeyspaceEncryptionStatus {
     pub keyspace_name: String,
     pub encryption_config: Option<KeyspaceEncryptionConfig>,
     pub meta_state: PdEncryptionMetaState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyspaceEncryptionMetaId {
+    /// Keyspace is not encrypted in the selected (stable/latest) view.
+    Unencrypted,
+    /// PD indicates the encryption meta can be fetched via DFS with this file
+    /// id.
+    MetaFileId(u64),
+    /// Encryption is enabled, but PD does not have a usable file id yet.
+    ///
+    /// Callers may choose to fall back to in-memory cached encryption meta.
+    UnavailableInPd,
+}
+
+impl PdKeyspaceEncryptionStatus {
+    /// Selects the encryption meta file id according to PD keyspace state.
+    ///
+    /// - `latest_unstable=false` returns the stable view (usually
+    ///   `current_file_id`)
+    /// - `latest_unstable=true` returns the latest view (uses `next_file_id` if
+    ///   set)
+    pub fn select_meta_id(&self, latest_unstable: bool) -> KeyspaceEncryptionMetaId {
+        use KeyspaceEncryptionMetaId::*;
+
+        let encryption_enabled = self
+            .encryption_config
+            .as_ref()
+            .map_or(false, |config| config.enabled);
+        if !encryption_enabled {
+            return Unencrypted;
+        }
+
+        match (
+            self.meta_state.current_file_id,
+            self.meta_state.next_file_id,
+            latest_unstable,
+        ) {
+            // This only happens when a keyspace is created with CMEK enabled
+            // and has not gone through a key rotation yet.
+            // TODO: Backfill `current_file_id` later to eliminate this case.
+            (0, 0, _) => UnavailableInPd,
+            // Stable view has not switched to an encryption meta yet, even if
+            // PD has already staged the first `next_file_id`.
+            (0, _, false) => Unencrypted,
+            // Latest view prefers the staged `next_file_id` when PD has one.
+            (_, next, true) if next != 0 => MetaFileId(next),
+            // Remaining cases always have `current_file_id != 0`, so both the
+            // stable view and latest-without-next fall back to `current`.
+            (current, ..) => MetaFileId(current),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pd_status(
+        enabled: bool,
+        current_file_id: u64,
+        next_file_id: u64,
+    ) -> PdKeyspaceEncryptionStatus {
+        let encryption_config = enabled.then(|| KeyspaceEncryptionConfig {
+            enabled: true,
+            ..Default::default()
+        });
+
+        PdKeyspaceEncryptionStatus {
+            keyspace_id: 1,
+            keyspace_name: "test".to_owned(),
+            encryption_config,
+            meta_state: PdEncryptionMetaState {
+                current_file_id,
+                next_file_id,
+            },
+        }
+    }
+
+    #[test]
+    fn test_select_meta_id() {
+        use KeyspaceEncryptionMetaId::*;
+
+        let cases = [
+            (false, 0, 0, false, Unencrypted),
+            (false, 10, 20, true, Unencrypted),
+            (true, 0, 0, false, UnavailableInPd),
+            (true, 0, 0, true, UnavailableInPd),
+            (true, 0, 20, false, Unencrypted),
+            (true, 0, 20, true, MetaFileId(20)),
+            (true, 10, 0, false, MetaFileId(10)),
+            (true, 10, 0, true, MetaFileId(10)),
+            (true, 10, 20, false, MetaFileId(10)),
+            (true, 10, 20, true, MetaFileId(20)),
+        ];
+
+        for (enabled, current_file_id, next_file_id, latest_unstable, expected) in cases {
+            let status = pd_status(enabled, current_file_id, next_file_id);
+            assert_eq!(status.select_meta_id(latest_unstable), expected);
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EncryptionMetaLoadError {
+    #[error("dfs error: {0}")]
+    Dfs(#[from] dfs::Error),
+    #[error("failed to decode encryption meta file_id {file_id}: {source}")]
+    Decode {
+        file_id: u64,
+        source: protobuf::ProtobufError,
+    },
+}
+
+pub async fn load_encryption_meta_from_dfs(
+    fs: Arc<dyn dfs::Dfs>,
+    meta_file_id: u64,
+) -> Result<Arc<EncryptionMeta>, EncryptionMetaLoadError> {
+    let mut opts = dfs::Options::default();
+    opts.file_type = dfs::FileType::EncryptionDict;
+
+    let meta_bytes = fs.read_file(meta_file_id, opts).await?;
+    let mut meta = EncryptionMeta::default();
+    meta.merge_from_bytes(&meta_bytes)
+        .map_err(|e| EncryptionMetaLoadError::Decode {
+            file_id: meta_file_id,
+            source: e,
+        })?;
+
+    // Intentionally do not validate `meta.keyspace_id` here, because after
+    // restore the cluster may reuse an existing encryption meta file for a
+    // different keyspace.
+    Ok(Arc::new(meta))
 }
 
 #[derive(Clone, Debug)]
@@ -386,14 +521,9 @@ impl EncryptionConfChangeManager {
 
         let meta = metas
             .pop()
-            .ok_or_else(|| format!("keyspace not found: {}", keyspace_id))?;
+            .ok_or(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id))?;
         if meta.get_id() != keyspace_id {
-            return Err(format!(
-                "keyspace not found: requested {}, got {}",
-                keyspace_id,
-                meta.get_id(),
-            )
-            .into());
+            return Err(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id));
         }
         Ok(meta)
     }
