@@ -14,7 +14,7 @@ use crate::{
     },
     shard::ShardData,
     table::{BoundedDataSet, DataBound, InnerKey},
-    IdVer, CF_LEVELS, COLUMNAR_LEVELS, EXTRA_CF, NUM_CFS, WRITE_CF,
+    IdVer, CF_LEVELS, CF_NAMES, COLUMNAR_LEVELS, EXTRA_CF, NUM_CFS, WRITE_CF,
 };
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -42,13 +42,18 @@ pub struct EngineStats {
     pub cf_level_files: Vec<Vec<usize>>, // [cf][level] = num_files
     pub cf_level_sizes: Vec<Vec<u64>>,   // [cf][level] = total_size
     pub index_size: u64,
+    pub cf_index_size: [u64; NUM_CFS],
     pub in_mem_index_size: u64,
     pub filter_size: u64,
+    pub cf_filter_size: [u64; NUM_CFS],
     pub in_mem_filter_size: u64,
     pub open_files: i64,
+    pub cf_open_files: [i64; NUM_CFS],
     pub max_ts: u64, // Use to check whether PiTR has completed.
     pub entries: usize,
+    pub cf_entries: [usize; NUM_CFS],
     pub old_entries: usize,
+    pub cf_old_entries: [usize; NUM_CFS],
     pub tombs: usize,
     pub kv_size: u64,
     pub txn_file_locks: usize,
@@ -161,15 +166,30 @@ impl super::Engine {
             engine_stats.partial_blob_count += shard.shared_blob_tables;
             engine_stats.partial_ln_count += shard.partial_tbls;
             engine_stats.index_size += shard.index_size;
+            for cf in 0..NUM_CFS {
+                engine_stats.cf_index_size[cf] += shard.cf_index_size[cf];
+            }
             engine_stats.in_mem_index_size += shard.in_mem_index_size;
             engine_stats.filter_size += shard.filter_size;
+            for cf in 0..NUM_CFS {
+                engine_stats.cf_filter_size[cf] += shard.cf_filter_size[cf];
+            }
             engine_stats.in_mem_filter_size += shard.in_mem_filter_size;
             engine_stats.max_ts = cmp::max(engine_stats.max_ts, shard.max_ts);
             engine_stats.entries += shard.entries;
+            for cf in 0..NUM_CFS {
+                engine_stats.cf_entries[cf] += shard.cf_entries[cf];
+            }
             engine_stats.old_entries += shard.old_entries;
+            for cf in 0..NUM_CFS {
+                engine_stats.cf_old_entries[cf] += shard.cf_old_entries[cf];
+            }
             engine_stats.tombs += shard.tombs;
             engine_stats.kv_size += shard.kv_size;
             engine_stats.open_files += shard.open_files;
+            for cf in 0..NUM_CFS {
+                engine_stats.cf_open_files[cf] += shard.cf_open_files[cf];
+            }
             for cf in 0..NUM_CFS {
                 let shard_cf_stat = &shard.cfs[cf];
                 for (level, level_stat) in shard_cf_stat.levels.iter().enumerate() {
@@ -189,7 +209,11 @@ impl super::Engine {
                 engine_stats.ia.add_ia_shard(shard);
             }
         }
-        ENGINE_OPEN_FILES.set(engine_stats.open_files);
+        for cf in 0..NUM_CFS {
+            ENGINE_OPEN_FILES
+                .with_label_values(&[CF_NAMES[cf]])
+                .set(engine_stats.cf_open_files[cf]);
+        }
         shard_stats.sort_by(|a, b| {
             let a_size = a.mem_table_size + a.l0_table_size;
             let b_size = b.mem_table_size + b.l0_table_size;
@@ -305,15 +329,20 @@ pub struct ShardStats {
     pub col_levels_stats: Vec<LevelStats>,
 
     pub index_size: u64,
+    pub cf_index_size: [u64; NUM_CFS],
     pub in_mem_index_size: u64,
     pub filter_size: u64,
+    pub cf_filter_size: [u64; NUM_CFS],
     pub in_mem_filter_size: u64,
     pub max_ts: u64,
     pub entries: usize,
+    pub cf_entries: [usize; NUM_CFS],
     pub old_entries: usize,
+    pub cf_old_entries: [usize; NUM_CFS],
     pub tombs: usize,
     pub kv_size: u64,
     pub open_files: i64,
+    pub cf_open_files: [i64; NUM_CFS],
     pub keyspace_prefix_tables: u32,
     pub base_version: u64,
     pub meta_sequence: u64,
@@ -530,15 +559,20 @@ impl super::Shard {
     pub fn get_stats(&self) -> ShardStats {
         let mut total_size = 0;
         let mut tbl_index_size = 0;
+        let mut cf_tbl_index_size = [0; NUM_CFS];
         let mut in_mem_tbl_index_size = 0;
         let mut tbl_filter_size = 0;
+        let mut cf_tbl_filter_size = [0; NUM_CFS];
         let mut in_mem_tbl_filter_size = 0;
         let mut max_ts = 0;
         let mut entries = 0;
+        let mut cf_entries = [0; NUM_CFS];
         let mut old_entries = 0;
+        let mut cf_old_entries = [0; NUM_CFS];
         let mut tombs = 0; // for WRITE_CF only
         let mut kv_size = 0; // for WRITE_CF only
         let mut open_files = 0;
+        let mut cf_open_files = [0; NUM_CFS];
         let data = self.get_data();
         let mem_table_count = data.mem_tbls.len();
         let mut mem_table_size = 0;
@@ -582,17 +616,22 @@ impl super::Shard {
             for cf in 0..NUM_CFS {
                 if let Some(cf_tbl) = l0_tbl.get_cf(cf) {
                     tbl_index_size += cf_tbl.index_size();
+                    cf_tbl_index_size[cf] += cf_tbl.index_size();
                     tbl_filter_size += cf_tbl.filter_size();
+                    cf_tbl_filter_size[cf] += cf_tbl.filter_size();
                     in_mem_tbl_filter_size += cf_tbl.in_mem_filter_size();
                     max_ts = max_ts_by_cf(max_ts, cf, cf_tbl.max_ts);
                     entries += cf_tbl.entries as usize;
+                    cf_entries[cf] += cf_tbl.entries as usize;
                     old_entries += cf_tbl.old_entries as usize;
+                    cf_old_entries[cf] += cf_tbl.old_entries as usize;
                     if cf == WRITE_CF {
                         tombs += cf_tbl.tombs as usize;
                         kv_size += cf_tbl.kv_size;
                         cf_tbl.expire_cache(0, self.opt.file_ttl);
                         if cf_tbl.has_open_file() {
                             open_files += 1;
+                            cf_open_files[cf] += 1;
                         }
                     }
                     if cf_tbl.keyspace_id.is_some() && !l0_keyspace_prefix_tables_counted {
@@ -623,6 +662,7 @@ impl super::Shard {
                     t.expire_cache(l.level, self.opt.file_ttl);
                     if t.has_open_file() {
                         open_files += 1;
+                        cf_open_files[cf] += 1;
                     }
                     if t.keyspace_id.is_some() {
                         keyspace_prefix_tables += 1;
@@ -630,11 +670,15 @@ impl super::Shard {
                     if shard_bound.contains_bound(t.data_bound()) {
                         level_stats.data_size += t.size();
                         level_stats.index_size += t.index_size();
+                        cf_tbl_index_size[cf] += t.index_size();
                         level_stats.in_mem_index_size += t.in_mem_index_size();
                         level_stats.filter_size += t.filter_size();
+                        cf_tbl_filter_size[cf] += t.filter_size();
                         level_stats.in_mem_filter_size += t.in_mem_filter_size();
                         level_stats.entries += t.entries as usize;
+                        cf_entries[cf] += t.entries as usize;
                         level_stats.old_entries += t.old_entries as usize;
+                        cf_old_entries[cf] += t.old_entries as usize;
                         if cf == WRITE_CF {
                             level_stats.tombs += t.tombs as usize;
                             level_stats.kv_size += t.kv_size;
@@ -643,9 +687,13 @@ impl super::Shard {
                     } else {
                         level_stats.data_size += t.size() / 2;
                         level_stats.index_size += t.index_size() / 2;
+                        cf_tbl_index_size[cf] += t.index_size() / 2;
                         level_stats.filter_size += t.filter_size() / 2;
+                        cf_tbl_filter_size[cf] += t.filter_size() / 2;
                         level_stats.entries += t.entries as usize / 2;
+                        cf_entries[cf] += t.entries as usize / 2;
                         level_stats.old_entries += t.old_entries as usize / 2;
+                        cf_old_entries[cf] += t.old_entries as usize / 2;
                         if cf == WRITE_CF {
                             level_stats.tombs += t.tombs as usize / 2;
                             level_stats.kv_size += t.kv_size / 2;
@@ -732,15 +780,20 @@ impl super::Shard {
             write_sequence: self.get_write_sequence(),
             total_size,
             index_size: tbl_index_size,
+            cf_index_size: cf_tbl_index_size,
             in_mem_index_size: in_mem_tbl_index_size,
             filter_size: tbl_filter_size,
+            cf_filter_size: cf_tbl_filter_size,
             in_mem_filter_size: in_mem_tbl_filter_size,
             max_ts,
             entries,
+            cf_entries,
             old_entries,
+            cf_old_entries,
             tombs,
             kv_size,
             open_files,
+            cf_open_files,
             keyspace_prefix_tables,
             partial_l0s,
             shared_blob_tables,
