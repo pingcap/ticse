@@ -1236,23 +1236,56 @@ impl ShardMeta {
     // Find the appropriate ingest level by checking from top level (0) down to
     // bottom level. Top-down approach: find the first level with overlap and
     // ingest at the previous level
-    pub fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
-        // Check each level from 0 to bottom level to find the first level with overlap
+    fn first_overlapping_ingest_level(&self, table_bound: DataBound<'_>) -> Option<(u8, u64)> {
         for level in 0..=WRITE_CF_BOTTOM_LEVEL as u8 {
-            let has_overlap = self
-                .files
-                .values()
-                .filter(|f| f.file_type == FileType::Sst && f.level == level)
-                .any(|file| table_bound.overlap_bound(file.data_bound()));
-
-            if has_overlap {
-                // Found first level with overlap, ingest at the previous level
-                return level.saturating_sub(1) as u32;
+            for (&file_id, file) in self.files.iter() {
+                if file.file_type == FileType::Sst
+                    && file.level == level
+                    && table_bound.overlap_bound(file.data_bound())
+                {
+                    return Some((level, file_id));
+                }
             }
         }
+        None
+    }
 
-        // No overlap found at any level, ingest at the bottom level
-        WRITE_CF_BOTTOM_LEVEL
+    pub fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
+        self.first_overlapping_ingest_level(table_bound)
+            .map(|(level, _)| level.saturating_sub(1) as u32)
+            .unwrap_or(WRITE_CF_BOTTOM_LEVEL)
+    }
+
+    // Legacy ingest builds plain SSTs for level 1+, so it cannot be rewritten to an
+    // L0 file after the fact. Recompute the level against the current shard meta
+    // and reject when the file should now fall back to L0.
+    pub fn update_legacy_ingest_levels(
+        &self,
+        ingest_files: &mut pb::IngestFiles,
+    ) -> Option<(u64, u64)> {
+        let mut target_levels = Vec::with_capacity(ingest_files.get_table_creates().len());
+        for ingest_file in ingest_files.get_table_creates() {
+            let (target_level, overlap_file_id) =
+                match self.first_overlapping_ingest_level(ingest_file.data_bound()) {
+                    Some((level, existed_file_id)) => {
+                        (level.saturating_sub(1) as u32, Some(existed_file_id))
+                    }
+                    None => (WRITE_CF_BOTTOM_LEVEL, None),
+                };
+            if target_level == 0 {
+                return Some((overlap_file_id.unwrap(), ingest_file.id));
+            }
+            target_levels.push(target_level);
+        }
+
+        for (ingest_file, target_level) in ingest_files
+            .mut_table_creates()
+            .iter_mut()
+            .zip(target_levels)
+        {
+            ingest_file.level = target_level;
+        }
+        None
     }
 
     pub(crate) fn data_version(&self) -> u64 {
@@ -2245,6 +2278,40 @@ mod tests {
             let overlap = meta.check_overlap_for_load_data(&ingest_files);
             assert_eq!(overlap, expected, "case {}", idx);
         }
+    }
+
+    #[test]
+    fn test_update_legacy_ingest_levels() {
+        let make_ingest_files = |level: u32| -> pb::IngestFiles {
+            let mut ingest_files = pb::IngestFiles::default();
+            ingest_files
+                .mut_table_creates()
+                .push(kvenginepb::TableCreate {
+                    id: 20,
+                    level,
+                    cf: WRITE_CF as i32,
+                    smallest: b"key150".to_vec(),
+                    biggest: b"key180".to_vec(),
+                    ..Default::default()
+                });
+            ingest_files
+        };
+
+        let meta = make_meta_with_files(&[(11, WRITE_CF as i32, 2, b"key100", b"key200")]);
+        let mut ingest_files = make_ingest_files(WRITE_CF_BOTTOM_LEVEL);
+        assert_eq!(meta.update_legacy_ingest_levels(&mut ingest_files), None);
+        assert_eq!(ingest_files.get_table_creates()[0].level, 1);
+
+        let meta = make_meta_with_files(&[(11, WRITE_CF as i32, 1, b"key100", b"key200")]);
+        let mut ingest_files = make_ingest_files(WRITE_CF_BOTTOM_LEVEL);
+        assert_eq!(
+            meta.update_legacy_ingest_levels(&mut ingest_files),
+            Some((11, 20))
+        );
+        assert_eq!(
+            ingest_files.get_table_creates()[0].level,
+            WRITE_CF_BOTTOM_LEVEL
+        );
     }
 
     #[test]

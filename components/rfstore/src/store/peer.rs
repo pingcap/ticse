@@ -2208,32 +2208,47 @@ impl<'a> PreprocessRef<'a> {
                 "region" => tag,
                 "seq" => cs.get_sequence(),
             );
-        } else if cs.has_ingest_files()
-            && kvengine::is_legacy_ingest(cs.get_ingest_files()).is_none()
-        {
-            // It is not necessary to check overlap for legacy ingest.
-            // See `Ingest::convert_sst` & `ShardMeta::get_ingest_level`.
-            if let Some((existed_file_id, ingest_file_id)) =
-                shard_meta.check_overlap_for_load_data(cs.get_ingest_files())
-            {
-                warn!(
-                    "shard meta is overlapped ingest files";
-                    "region" => tag,
-                    "existed_file_id" => existed_file_id,
-                    "ingest_file_id" => ingest_file_id,
-                );
-                return Err(Error::IngestOverlap {
-                    region_id,
-                    existed_file_id,
-                    ingest_file_id,
-                });
+        } else if cs.has_ingest_files() {
+            let ingest_files = cs.mut_ingest_files();
+            if kvengine::is_legacy_ingest(ingest_files).is_some() {
+                if let Some((existed_file_id, ingest_file_id)) =
+                    shard_meta.update_legacy_ingest_levels(ingest_files)
+                {
+                    warn!(
+                        "legacy ingest file now overlaps with lower level";
+                        "region" => tag,
+                        "existed_file_id" => existed_file_id,
+                        "ingest_file_id" => ingest_file_id,
+                    );
+                    return Err(Error::IngestOverlap {
+                        region_id,
+                        existed_file_id,
+                        ingest_file_id,
+                    });
+                }
+            } else {
+                if let Some((existed_file_id, ingest_file_id)) =
+                    shard_meta.check_overlap_for_load_data(ingest_files)
+                {
+                    warn!(
+                        "shard meta is overlapped ingest files";
+                        "region" => tag,
+                        "existed_file_id" => existed_file_id,
+                        "ingest_file_id" => ingest_file_id,
+                    );
+                    return Err(Error::IngestOverlap {
+                        region_id,
+                        existed_file_id,
+                        ingest_file_id,
+                    });
+                }
             }
 
             let encode_key = |key: &[u8]| {
                 let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
                 Key::from_raw(&outer_key).into_encoded()
             };
-            for file in cs.get_ingest_files().get_table_creates() {
+            for file in ingest_files.get_table_creates() {
                 debug!(
                     "check ingest file";
                     "keyspace_id" => ?shard_meta.range,

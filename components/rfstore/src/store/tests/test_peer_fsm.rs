@@ -729,7 +729,7 @@ fn test_validate_split_region() {
     }
 }
 
-use kvengine::table::columnar::build_schema_file;
+use kvengine::{table::columnar::build_schema_file, FileMeta, INGEST_ID_KEY, WRITE_CF};
 use rstest::rstest;
 use trace_event::types::TraceContext;
 
@@ -1368,6 +1368,140 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
+}
+
+fn make_legacy_ingest_change_set(
+    region_id: u64,
+    shard_ver: u64,
+    ingest_file_id: u64,
+    level: u32,
+    smallest: &[u8],
+    biggest: &[u8],
+) -> kvenginepb::ChangeSet {
+    let mut cs = kvengine::new_change_set(region_id, shard_ver);
+    let ingest_files = cs.mut_ingest_files();
+    ingest_files
+        .mut_properties()
+        .mut_keys()
+        .push(INGEST_ID_KEY.to_string());
+    ingest_files
+        .mut_properties()
+        .mut_values()
+        .push(b"legacy-ingest".to_vec());
+    ingest_files
+        .mut_table_creates()
+        .push(kvenginepb::TableCreate {
+            id: ingest_file_id,
+            level,
+            cf: WRITE_CF as i32,
+            smallest: smallest.to_vec(),
+            biggest: biggest.to_vec(),
+            ..Default::default()
+        });
+    cs
+}
+
+fn add_level_table(
+    shard_meta: &mut kvengine::ShardMeta,
+    file_id: u64,
+    level: u32,
+    smallest: &[u8],
+    biggest: &[u8],
+) {
+    let table = kvenginepb::TableCreate {
+        id: file_id,
+        level,
+        cf: WRITE_CF as i32,
+        smallest: smallest.to_vec(),
+        biggest: biggest.to_vec(),
+        ..Default::default()
+    };
+    shard_meta.add_file(file_id, FileMeta::from_table(&table));
+}
+
+#[test]
+fn test_preprocess_change_set_relevels_legacy_ingest_when_levels_stale() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    let region_id = fsm.peer.region().get_id();
+    let shard_meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    add_level_table(shard_meta, 11, 2, b"key100", b"key200");
+    let shard_ver = shard_meta.ver;
+
+    let cs = make_legacy_ingest_change_set(region_id, shard_ver, 20, 3, b"key150", b"key180");
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.set_change_set(&cs);
+    let custom_req = custom_builder.build();
+
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
+    entry.set_term(fsm.peer.term());
+
+    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+    {
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        preprocess_ref
+            .preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+            .unwrap();
+    }
+
+    let ingested = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .unwrap()
+        .all_files()
+        .get(&20)
+        .unwrap();
+    assert_eq!(ingested.get_level(), 1);
+}
+
+#[test]
+fn test_preprocess_change_set_rejects_legacy_ingest_that_now_requires_l0() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+
+    let region_id = fsm.peer.region().get_id();
+    let shard_meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    add_level_table(shard_meta, 11, 1, b"key100", b"key200");
+    let shard_ver = shard_meta.ver;
+
+    let cs = make_legacy_ingest_change_set(region_id, shard_ver, 20, 3, b"key150", b"key180");
+    let mut custom_builder = CustomBuilder::new();
+    custom_builder.set_change_set(&cs);
+    let custom_req = custom_builder.build();
+
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
+    entry.set_term(fsm.peer.term());
+
+    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+    {
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        let err = preprocess_ref
+            .preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::IngestOverlap {
+                region_id: err_region_id,
+                existed_file_id: 11,
+                ingest_file_id: 20,
+            } if err_region_id == region_id
+        ));
+    }
+
+    assert!(
+        !fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .all_files()
+            .contains_key(&20)
+    );
 }
 
 #[test]
