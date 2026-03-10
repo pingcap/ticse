@@ -310,8 +310,11 @@ impl<S: Snapshot> CloudStore<S> {
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();
-        statistics.write.processed_keys += 1;
-        statistics.processed_size += user_key.len() + item.value_len();
+        if item.value_len() > 0 {
+            statistics.write.processed_keys += 1;
+            statistics.processed_size += user_key.len() + item.value_len();
+        }
+        statistics.total_size += user_key.len() + item.value_len();
         Ok(item)
     }
 
@@ -846,9 +849,10 @@ impl CloudStoreScanner {
             let val = self.iter.val();
             self.stats.write.flow_stats.read_keys += 1;
             self.stats.write.flow_stats.read_bytes += key_len + val.len();
-            self.stats.write.processed_keys += 1;
-            self.stats.processed_size += key_len + val.len();
             if !val.is_empty() || self.output_delete {
+                // Tick processed_key because it's visible to user.
+                self.stats.write.processed_keys += 1;
+                self.stats.processed_size += key_len + val.len();
                 return Ok(Some((key, user_meta, val.to_vec())));
             }
             self.stats.write.next_tombstone += 1;
