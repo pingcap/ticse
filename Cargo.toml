@@ -109,6 +109,7 @@ log = { version = "0.4", features = [
 log_wrappers = { workspace = true }
 match-template = "0.0.1"
 maybe-async = { workspace = true, features = ["is_sync", "is_async"] }
+memory_profile = { workspace = true }
 memory_trace_macros = { workspace = true }
 mime = "0.3.13"
 more-asserts = "0.2"
@@ -265,6 +266,7 @@ members = [
     "components/kvenginepb",
     "components/load_data",
     "components/log_wrappers",
+    "components/memory_profile",
     "components/merged_engine",
     "components/native_br",
     "components/online_config",
@@ -353,6 +355,7 @@ lazy_cell = "=1.3.0"
 log_wrappers = { path = "components/log_wrappers" }
 maybe-async = { git = "https://github.com/pingyu/maybe-async-rs", branch = "cse" }
 memory_trace_macros = { path = "components/memory_trace_macros" }
+memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
