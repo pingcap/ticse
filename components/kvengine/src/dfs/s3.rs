@@ -934,9 +934,10 @@ impl S3FsCore {
             }
         }
         if cap > 0 && read_len != cap {
-            warn!("content length mismatch";
-                "content_length" => cap, "read_len" => read_len);
-            debug_assert!(false);
+            return Err(HttpDispatchError::new(format!(
+                "content length mismatch: expected {}, got {}",
+                cap, read_len
+            )));
         }
         Ok((writer, read_len, throttled))
     }
@@ -2253,6 +2254,122 @@ mod tests {
         s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let _ = fs::remove_file(local_file);
+    }
+
+    #[test]
+    fn test_parse_file_id() {
+        let s3fs = new_test_s3fs(b"abcdefgh");
+
+        let file_key = s3fs.file_key(random(), FileType::Sst);
+        assert_eq!(
+            format!("{}/{}", "prefix", s3fs.parse_sst_file_suffix(&file_key)),
+            file_key
+        );
+
+        for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
+            let file_key = s3fs.file_key(file_id, FileType::Sst);
+            assert_eq!(
+                s3fs.try_parse_sst_file_id(&file_key),
+                Some((file_id, FileType::Sst))
+            );
+            assert_eq!(
+                s3fs.try_parse_all_file_id(&file_key),
+                Some((file_id, FileType::Sst))
+            );
+        }
+
+        for file_type in [
+            FileType::Blob,
+            FileType::TxnChunk,
+            FileType::Schema,
+            FileType::Columnar,
+            FileType::VectorIndex,
+        ] {
+            for file_key in [
+                "".to_string(),
+                "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+                s3fs.file_key(42, file_type),
+            ] {
+                assert_eq!(s3fs.try_parse_sst_file_id(&file_key), None);
+            }
+
+            for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
+                let file_key = s3fs.file_key(file_id, file_type);
+                assert_eq!(
+                    s3fs.try_parse_other_file_id(&file_key),
+                    Some((file_id, file_type))
+                );
+                assert_eq!(
+                    s3fs.try_parse_all_file_id(&file_key),
+                    Some((file_id, file_type))
+                );
+            }
+        }
+
+        for file_key in [
+            "".to_string(),
+            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+            s3fs.file_key(42, FileType::Sst),
+        ] {
+            assert_eq!(s3fs.try_parse_other_file_id(&file_key), None);
+        }
+    }
+
+    // Prove that read_body_to_writer returns Ok with truncated data when
+    // the S3 response body is shorter than Content-Length. This is a bug:
+    // truncated responses should return Err, not silently succeed.
+    #[test]
+    fn test_s3_truncated_body_should_error() {
+        use crate::dfs::config::ConnOptions;
+
+        ::test_util::init_log_for_test();
+
+        let actual_body = "short";
+        let claimed_length = "100"; // Content-Length says 100, but body is only 5 bytes
+
+        // Build a mock that returns truncated GET response.
+        let s3c = rusoto_core::Client::new_with(
+            rusoto_mock::MockCredentialsProvider,
+            rusoto_mock::MultipleMockRequestDispatcher::new(vec![
+                rusoto_mock::MockRequestDispatcher::with_status(200) // GET: truncated
+                    .with_header(http::header::CONTENT_LENGTH.as_str(), claimed_length)
+                    .with_body(actual_body),
+            ]),
+        );
+        // Use max_retry_count = 0 to avoid retry sleeps in test.
+        let mut opts = ConnOptions::default();
+        opts.max_retry_count = 0;
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "".to_string(),
+            "local".to_string(),
+            "shard-db".to_string(),
+            "prefix".to_string(),
+            opts,
+        );
+        let s3fs = S3Fs {
+            core: Arc::new(core),
+        };
+
+        // Read directly via get_object — should fail because body is truncated.
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let fs = s3fs.clone();
+        s3fs.get_runtime().spawn(async move {
+            let result = fs
+                .get_object(
+                    "prefix/test".to_string(),
+                    "test.sst".to_string(),
+                    GetObjectOptions::default(),
+                )
+                .await;
+            tx.send(result).unwrap();
+        });
+        let result = rx.recv().unwrap();
+        assert!(
+            result.is_err(),
+            "expected error for truncated S3 body, but got Ok with {} bytes",
+            result.unwrap().len()
+        );
     }
 
     #[test]
