@@ -213,7 +213,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     #[inline(always)]
     pub fn take_statistics(&mut self) -> Statistics {
         if self.cloud_reader.is_some() {
-            return std::mem::take(&mut self.cloud_reader.as_mut().unwrap().statistics);
+            return self.cloud_reader.as_mut().unwrap().take_statistics();
         }
         std::mem::take(&mut self.reader.statistics)
     }
@@ -334,6 +334,10 @@ impl<S: EngineSnapshot> MvccReader<S> {
         };
         if val.is_some() {
             self.statistics.data.processed_keys += 1;
+            self.statistics.processed_size += key.len() + val.as_ref().unwrap().len();
+            self.statistics.total_size += key.len() + val.as_ref().unwrap().len();
+        } else {
+            self.statistics.total_size += key.len();
         }
         Ok(val)
     }
@@ -790,6 +794,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
                 None => cursor.seek_to_first(&mut self.statistics.write),
             };
             if !ok {
+                self.statistics.write.processed_keys += keys.len();
                 return Ok((keys, None));
             }
             if keys.len() >= limit {
