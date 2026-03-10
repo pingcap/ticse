@@ -143,7 +143,9 @@ impl SsTable {
             if !filter.contains(&key_hash) {
                 let old_hash = key_hash;
                 self.maybe_update_key_hash(key, &mut key_hash);
-                if key_hash == old_hash || !filter.contains(&key_hash) {
+                if key_hash == old_hash {
+                    return table::Value::new();
+                } else if !filter.contains(&key_hash) {
                     return table::Value::new();
                 }
             }
