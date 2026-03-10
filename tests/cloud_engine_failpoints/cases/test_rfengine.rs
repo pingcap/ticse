@@ -2,7 +2,6 @@
 
 use std::{
     fs,
-    io::Read,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -11,16 +10,15 @@ use std::{
     time::Duration,
 };
 
-use bytes::Buf;
 use kvengine::WRITE_CF;
 use pd_client::PdClient;
-use protobuf::Message;
 use rfengine::{RfEngine, RfEngineConfig, RFENGINE_DFS_WORKER_HEALTHY_GAUGE};
 use test_cloud_server::{
     alloc_node_id_vec, client::MutateOptions, must_wait, oss::prepare_dfs, ServerCluster,
 };
 use test_raftstore::configure_for_snapshot;
 use test_rfstore::{must_get_equal, new_node_cluster};
+use test_util::rfengine::{read_manifest_epoch, read_wal_header_epoch, read_wal_slot_epoch};
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableSize, info, store::find_peer};
 
@@ -330,7 +328,7 @@ fn test_stale_manifest_restart_is_not_repaired_by_raft() {
         skipped_epoch
     );
 
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let restart_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cluster.run_node(target_node_id).unwrap();
         println!("phase: restarted target node with stale manifest");
 
@@ -398,7 +396,8 @@ fn test_stale_manifest_restart_is_not_repaired_by_raft() {
             "raft local state should still remember probe index {} after the bad restart",
             probe_index
         );
-    })) {
+    }));
+    match restart_result {
         Ok(()) => {
             println!("phase: bad restart finished without test-thread panic");
         }
@@ -410,25 +409,6 @@ fn test_stale_manifest_restart_is_not_repaired_by_raft() {
     cluster.stop_node(leader_node_id);
     cluster.stop_node(healthy_follower_node_id);
     std::mem::forget(cluster);
-}
-
-fn read_manifest_epoch(path: &Path) -> u32 {
-    let file_data = fs::read(path).unwrap();
-    let mut file_data = file_data.as_slice();
-    let mut epoch = 0;
-    while file_data.len() > 8 {
-        let _checksum = file_data.get_u32_le();
-        let length = file_data.get_u32_le() as usize;
-        if file_data.len() < length {
-            break;
-        }
-        let change_set_data = &file_data[..length];
-        let mut change_set = rfenginepb::ChangeSet::new();
-        change_set.merge_from_bytes(change_set_data).unwrap();
-        epoch = change_set.epoch_id;
-        file_data = &file_data[length..];
-    }
-    epoch
 }
 
 fn read_wal_epochs(wal_dir: &Path) -> Vec<u32> {
@@ -445,21 +425,6 @@ fn read_wal_epochs(wal_dir: &Path) -> Vec<u32> {
         .collect::<Vec<_>>();
     epochs.sort_unstable();
     epochs
-}
-
-fn read_wal_slot_epoch(wal_dir: &Path, epoch_id: u32) -> Option<u32> {
-    let wal_path = wal_dir.join(format!("{}.wal", epoch_id % 4));
-    read_wal_header_epoch(&wal_path)
-}
-
-fn read_wal_header_epoch(path: &Path) -> Option<u32> {
-    let mut header = [0; 20];
-    let mut file = fs::File::open(path).ok()?;
-    file.read_exact(&mut header).ok()?;
-    let mut header = header.as_slice();
-    let _magic = header.get_u64_le();
-    let _version = header.get_u64_le();
-    Some(header.get_u32_le())
 }
 
 fn wait_for_region_key(
