@@ -575,31 +575,29 @@ impl Engine {
             let mut vector_indexes = old_data.vector_indexes.clone();
             if !self.opts.ignore_columnar_table_load {
                 for source_vec_index in source_snap.get_vector_indexes() {
-                    let mut source_vec_idx_files = Vec::with_capacity(source_vec_index.files.len());
-                    let mut missing_file_id = None;
-                    for source_vec_idx_file_id in source_vec_index.files.iter().map(|f| f.id) {
-                        if let Some(vec_idx_file) =
-                            source.vec_index_files.get(&source_vec_idx_file_id)
-                        {
-                            source_vec_idx_files.push(vec_idx_file.clone());
-                        } else {
-                            missing_file_id = Some(source_vec_idx_file_id);
-                            break;
+                    let files_result: std::result::Result<Vec<_>, u64> = source_vec_index
+                        .files
+                        .iter()
+                        .map(|f| source.vec_index_files.get(&f.id).cloned().ok_or(f.id))
+                        .collect();
+
+                    match files_result {
+                        Ok(files) => {
+                            for vec_idx_file in files {
+                                vector_indexes.add_index_file(vec_idx_file);
+                            }
                         }
-                    }
-                    if let Some(file_id) = missing_file_id {
-                        warn!("{} commit merge skips vector index with unloaded file", old_shard.tag();
-                            "file_id" => file_id,
-                            "table_id" => source_vec_index.get_table_id(),
-                            "index_id" => source_vec_index.get_index_id(),
-                            "col_id" => source_vec_index.get_col_id(),
-                            "source_shard_id" => source.shard_id,
-                            "source_shard_ver" => source.shard_ver,
-                            "source_sequence" => source.sequence);
-                        continue;
-                    }
-                    for vec_idx_file in source_vec_idx_files {
-                        vector_indexes.add_index_file(vec_idx_file);
+                        Err(file_id) => {
+                            warn!("{} commit merge skips vector index with unloaded file", old_shard.tag();
+                                "file_id" => file_id,
+                                "table_id" => source_vec_index.get_table_id(),
+                                "index_id" => source_vec_index.get_index_id(),
+                                "col_id" => source_vec_index.get_col_id(),
+                                "source_shard_id" => source.shard_id,
+                                "source_shard_ver" => source.shard_ver,
+                                "source_sequence" => source.sequence);
+                            continue;
+                        }
                     }
                 }
             }
