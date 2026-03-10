@@ -6,7 +6,7 @@ use std::{
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
     ops::Deref,
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -46,10 +46,10 @@ use crate::{
         file::FdCache,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
-        sstable::{BlockCache, MAGIC_NUMBER},
+        sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
-    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, parse_txn_chunk_id},
     util::{new_blob_create_pb, new_l0_create_pb, new_table_create_pb},
     value_cache::ValueCache,
     *,
@@ -75,6 +75,19 @@ impl Debug for Engine {
         let cnt = self.shards.len();
         let str = format!("num_shards: {}", cnt);
         f.write_str(&str)
+    }
+}
+
+impl Engine {
+    #[inline]
+    pub fn db_dirs(&self) -> &[PathBuf] {
+        &self.core.opts.local_dirs
+    }
+
+    // By default, the no WALs for KvEngine.
+    #[inline]
+    pub fn wal_dir(&self) -> Option<&Path> {
+        None
     }
 }
 
@@ -188,7 +201,7 @@ impl Engine {
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
-            available_space_bytes: AtomicU64::new(0),
+            available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
         };
@@ -339,8 +352,13 @@ impl Engine {
     // This method is used for merged_engine to prepare remote files on adding
     // keyspace.
     pub fn prepare_shards(&self, metas: &collections::HashMap<u64, ShardMeta>) -> Result<()> {
+        if metas.is_empty() {
+            return Ok(());
+        };
+
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
+        let concurrency = std::cmp::max(1, std::cmp::min(concurrency, metas.len()));
         info!("prepare concurrency {}", concurrency);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
         let mut msg_count = 0;
@@ -684,6 +702,12 @@ impl EngineCore {
         ids.into_iter().filter_map(move |iv| self.get_shard(iv.id))
     }
 
+    /// Returns the number of loaded shards.
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
     pub fn get_shard_with_ver(&self, shard_id: u64, shard_ver: u64) -> Result<Arc<Shard>> {
         let shard = self.get_shard(shard_id).ok_or(Error::ShardNotFound)?;
         if shard.ver != shard_ver {
@@ -906,7 +930,7 @@ impl EngineCore {
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
-                    let res = builder.finish(0, &mut buf);
+                    let res = builder.finish(0, &mut buf)?;
                     let level = meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
@@ -1406,6 +1430,69 @@ pub fn new_fts_packed_filename(file_id: u64) -> PathBuf {
 
 pub fn new_fts_dedicated_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}.ftsded", file_id))
+}
+
+/// Parse file_id from path by parsing the filename.
+///
+/// This function attempts to parse file_id from various file types:
+/// - SST files: `{file_id}.sst`
+/// - Columnar files: `{file_id}.col`
+/// - Schema files: `{file_id}.schema`
+/// - Vector index files: `{file_id}.vec`
+/// - Txn chunk files: `{file_id}.txn`
+/// - Tmp files: `{file_id}.tmp` or `{chunk_id}.{tmp_id}.tmp` (for txn chunks)
+///
+/// Returns None if the file_id cannot be parsed (e.g., for importer files).
+/// Importer files use a different format
+/// `{uuid}_{region_id}_{conf_ver}_{version}_{cf}.sst`
+///
+/// Note: For files created by kvengine, the format is guaranteed to be
+/// `{:016x}.{suffix}`, but this function gracefully handles unexpected files by
+/// returning None instead of panicking.
+pub fn parse_file_id_from_path(path: &std::path::Path) -> Option<u64> {
+    let filename = path.file_name()?.to_str()?;
+
+    // Try txn chunk parsing for .txn and .tmp files
+    if filename.ends_with(TXN_FILE_SUFFIX) || filename.ends_with(TEMP_FILE_SUFFIX) {
+        if let Some(id) = parse_txn_chunk_id(filename) {
+            return Some(id);
+        }
+    }
+
+    // Try SST-specific parser
+    if filename.ends_with(SST_FILE_SUFFIX) {
+        if let Ok(id) = parse_file_id(path) {
+            return Some(id);
+        }
+    }
+
+    // Try generic suffix parsing for remaining types
+    // Note: TEMP_FILE_SUFFIX is already handled above, so we don't include it here
+    [
+        COLUMNAR_FILE_SUFFIX,
+        VECTOR_INDEX_FILE_SUFFIX,
+        SCHEMA_FILE_SUFFIX,
+    ]
+    .iter()
+    .find(|&&suffix| filename.ends_with(suffix))
+    .and_then(|&suffix| parse_file_id_from_suffix(path, suffix))
+}
+
+/// Parse file id from file name with a given suffix.
+///
+/// Filename format: `{file_id}.{suffix}` where file_id is hex-encoded
+/// (typically 16 chars).
+///
+/// Returns None if the file_id cannot be parsed.
+fn parse_file_id_from_suffix(path: &std::path::Path, suffix: &str) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+
+    if !name.ends_with(suffix) {
+        return None;
+    }
+
+    let digit_part = &name[..name.len() - suffix.len()];
+    u64::from_str_radix(digit_part, 16).ok()
 }
 
 const FREE_MEM_RECV_TIMEOUT: Duration = Duration::from_secs(5);

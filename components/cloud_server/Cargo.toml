@@ -50,6 +50,7 @@ futures = { version = "0.3.15", features = ["async-await", "compat"] }
 futures-timer = "3.0"
 grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
 grpcio-health = { version = "0.10", default-features = false, features = ["protobuf-codec"] }
+health_controller = { workspace = true }
 hex = "0.4"
 hyper = { version = "0.14", features = ["full"] }
 hyper-rustls = "0.24.2"
@@ -114,6 +115,7 @@ tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hot
 tokio-util = "0.7"
 toml = "0.5"
 tonic = "0.9.2"
+trace_event = { workspace = true }
 tracker = { path = "../tracker" }
 txn_types = { path = "../txn_types", default-features = false }
 url = "2"

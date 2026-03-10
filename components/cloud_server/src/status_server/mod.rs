@@ -1551,8 +1551,8 @@ impl StatusServer {
     // Note: return 404 when no match region is found.
     async fn major_compact(
         req: Request<Body>,
-        rf: &RfEngine,
         router: &RaftRouter,
+        kvengine: &kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
         info!("major compact request: {:?}", req);
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
@@ -1584,44 +1584,50 @@ impl StatusServer {
                 Ok(region_id) => region_id,
                 Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
             };
-            let region_to_peers = rf.get_region_peer_map();
-            match region_to_peers.get(&region_id) {
-                Some(&peer_id) => {
-                    let cs = load_raft_engine_meta(rf, peer_id);
-                    if cs.is_none() {
-                        return Ok(not_found_resp(
-                            format!("region {} peer {} not exists", region_id, peer_id).as_str(),
-                        ));
-                    }
-                    vec![region_id]
-                }
-                None => {
-                    return Ok(not_found_resp(
-                        format!("region {} not exists", region_id).as_str(),
-                    ));
-                }
+            if kvengine.get_shard(region_id).is_none() {
+                return Ok(not_found_resp(
+                    format!("region {} not exists", region_id).as_str(),
+                ));
             }
+            vec![region_id]
         } else if let Some(keyspace_id) = keyspace_id {
             let keyspace_id = match u32::from_str(keyspace_id) {
                 Ok(keyspace_id) => keyspace_id,
                 Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
             };
-            let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            let Some(keyspace_shards) = kvengine.get_keyspace_shards(keyspace_id) else {
+                return Ok(not_found_resp(
+                    format!("keyspace {} not exists", keyspace_id).as_str(),
+                ));
+            };
+
             if let Some(table_id) = table_id {
                 let table_id = match u64::from_str(table_id) {
                     Ok(table_id) => table_id,
                     Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
                 };
-                prefix.put_u8(b't');
-                prefix.encode_i64(table_id as i64).unwrap();
-            }
-            if let Some(regions) = collect_prefix_regions(rf, &prefix) {
-                regions
-                    .into_iter()
-                    .map(|(_, region_id, ..)| region_id)
+                let mut table_key = Vec::new();
+                table_key.put_u8(b't');
+                table_key.encode_i64(table_id as i64).unwrap();
+                let table_end_key = next_key(&table_key);
+                let table_data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&table_key),
+                    InnerKey::from_inner_buf(&table_end_key),
+                    false,
+                );
+
+                keyspace_shards
+                    .iter()
+                    .map(|r| *r)
+                    .filter_map(|shard_id| kvengine.get_shard(shard_id))
+                    .filter(|shard| table_data_bound.overlap_bound(shard.data_bound()))
+                    .map(|shard| shard.id)
                     .collect::<Vec<_>>()
             } else {
-                return Ok(not_found_resp("collect none region with prefix"));
+                keyspace_shards
+                    .iter()
+                    .map(|shard_id| *shard_id)
+                    .collect::<Vec<_>>()
             }
         } else {
             return Ok(bad_request_resp("query parameters invalid"));
@@ -3046,7 +3052,7 @@ impl StatusServer {
                                 Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/major-compact") => {
-                                Self::major_compact(req, &ctx.rfengine, &ctx.router).await
+                                Self::major_compact(req, &ctx.router, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/flush") => {
                                 Self::flush(req, &ctx.router, &ctx.kvengine).await

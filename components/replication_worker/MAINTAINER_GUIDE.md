@@ -45,6 +45,25 @@
 ## Startup and recovery
 - `ReplicationWorker::new` bootstraps merged_engine and loads its keyspace
   states from the manifest.
+- When `replication_worker.lazy_load.enabled` is enabled, it initializes
+  merged_engine with `MergedEngineInitOpts { load_shards_mode: LoadShardsMode::Lazy { pinned_policy: Arc<dyn PinnedShardPolicy> } }`
+  so kvengine eagerly loads a bounded set of pinned shards (e.g. TiDB meta
+  shards) on startup while keeping the rest unloaded; non-pinned shards are
+  loaded on-demand when TiCDC registers regions.
+- In lazy shard mode, it also pins and loads TiDB meta shards (the `m` prefix)
+  per enabled keyspace so that TiCDC schema/meta reads via `kv_get`/`kv_scan`
+  do not depend on CDC `Register`.
+  - Pinned shard loads are event-driven:
+    - Topology changes are observed by a `CoprocessorHost` observer
+      (`PinnedRegionObserver`) which schedules loads only for pinned regions.
+    - `kv_get` / `kv_scan` schedule a best-effort pinned load when a meta read
+      observes a missing shard.
+      - For `kv_scan`, the request range is first clamped to the target
+        region bounds from rfengine before applying the pinned policy. This
+        avoids broad/empty scan ranges misclassifying non-meta regions.
+    - Failed pinned loads are not retried automatically; the next eligible
+      trigger (a future `kv_get` / `kv_scan` or a region change) will schedule a
+      new best-effort load attempt.
 - For each keyspace with persisted state, it recreates the keyspace service and
   starts reporting regions to the keyspace PD.
 - It starts a local GC runner that cleans up local files created by the merged
@@ -92,11 +111,17 @@
 ### Add keyspace flow (high level)
 - The scheduler receives `POST /cdc/keyspace` and sends `CdcMsg::AddKeyspace`.
 - The worker starts the keyspace service asynchronously on the runtime.
-- It validates that the keyspace TiCDC endpoint is ready before loading shards.
-- It pauses meta pack compaction to prevent prepared shard files from being
-  compacted mid-load.
-- It prepares shard metas twice to cover concurrent raft updates.
-- It loads shards into merged_engine and persists keyspace states.
+- It validates that the keyspace TiCDC endpoint is ready before finishing the
+  add flow.
+- In eager mode (default):
+  - It pauses meta pack compaction to prevent prepared shard files from being
+    compacted mid-load.
+  - It prepares shard metas twice to cover concurrent raft updates.
+  - It loads shards into merged_engine and persists keyspace states.
+- In lazy shard loading mode (`replication_worker.lazy_load.enabled = true`):
+  - It persists keyspace states and starts reporting regions without preparing
+    or loading kvengine shards for the full keyspace.
+  - Shards are materialized per-region on CDC register.
 - It starts a periodic region-report loop to rep-pd for that keyspace.
 - It registers the keyspace with the safepoint manager.
 
@@ -107,6 +132,9 @@
   load.
 - This avoids subtle holes where a shard exists in rfengine but not in
   kvengine, which would later break CDC reads and apply.
+- In lazy shard loading mode, this keyspace-wide preparation is intentionally
+  skipped to keep metadata/file prefetch bounded; shard metas are prepared on
+  demand for registered regions.
 
 ### Remove keyspace flow
 - The scheduler receives `DELETE /cdc/keyspace` and sends `CdcMsg::RemoveKeyspace`.
@@ -147,13 +175,19 @@
 
 ### Register state machine (per region, per request)
 - States: `Blocked`, `Initializing`, `Initialized`.
-- New requests are `Blocked` if `checkpoint_ts` is ahead of current resolved-ts.
+- New requests are `Blocked` if `checkpoint_ts` is ahead of the register gate
+  timestamp.
+- The register gate timestamp prefers merged_engine `safe_target_ts`; if it is
+  unavailable (region not synced), it falls back to resolver `resolved_ts`.
 - `Initializing` buffers events until the initial scan finishes.
 - `Initialized` sends events directly to the sink.
 - Each initialization is tagged by `InitId` so stale tasks can be ignored.
 
 ### Register flow in detail
-- Validate region existence and epoch using merged_engine shard metadata.
+- Validate region existence and epoch.
+  - Eager mode validates via the loaded kvengine shard metadata.
+  - Lazy mode validates via rfengine region state; if the kvengine shard is
+    missing, the request is queued and resumed after on-demand shard loading.
 - If the delegate exists but the region version does not match, fail fast with
   `EpochNotMatch` to force TiCDC to retry.
 - Decide whether to scan locks and whether to run incremental scan.
@@ -163,9 +197,44 @@
 - The incremental scan runs on the async runtime and respects a global
   semaphore to cap concurrency.
 
+### Lazy shard loading (on CDC register)
+- If `replication_worker.lazy_load.enabled = true` and the kvengine shard is
+  missing at register:
+  - The worker validates the region via rfengine and ensures the keyspace is
+    active.
+  - The request is recorded as pending and a per-region shard load is
+    scheduled (deduplicated by region).
+  - Shard prepare (remote file prefetch) runs in the background; load+recover
+    runs synchronously on the worker loop.
+  - If shard meta is still unavailable during prepare (`ShardMetaNotReady`),
+    the attempt is failed immediately and pending requests get retry-oriented
+    `server_is_busy`.
+    Tradeoff: this keeps worker-side control flow simple, but can increase
+    TiCDC register retry churn during temporary meta lag windows.
+  - Load concurrency, timeouts, and pending request counts are bounded by
+    config to keep the system stable under client retries and DFS issues.
+  - `tikv_cdc_rep_shard_load_total{result=*}` distinguishes `ok`, `timeout`,
+    `error`, `canceled`, and `destroyed` outcomes for better operability.
+- Internally, lazy-only runtime state (pinned policy, enabled keyspaces, shard
+  load semaphore, pending registers, and in-flight loads) is stored in a
+  worker mode enum (`Eager` vs `Lazy`) so eager mode does not maintain lazy
+  bookkeeping.
+- Separately from CDC register-driven loads, the worker also pins TiDB meta
+  shards per keyspace and schedules the same two-stage shard load so `kv_get`
+  / `kv_scan` can serve TiDB schema/meta reads even when most table shards
+  remain lazy.
+- Merge-source delegate cleanup is event-driven: merged_engine emits a
+  `RegionChangeEvent::Destroy` when `commit_merge` is accepted, and the worker
+  handles `CdcMsg::RegionDestroyed` to fail pending lazy registers and remove
+  stale delegates with `region_not_found`.
+
 ### Resuming blocked registrations
-- When resolved-ts advances past a blocked request's checkpoint_ts, the worker
-  resumes initialization using `CdcMsg::ResumeRegister`.
+- When merged_engine `safe_target_ts` advances past a blocked request's
+  `checkpoint_ts`, the worker resumes initialization using
+  `CdcMsg::ResumeRegister`.
+- Resume is evaluated in `send_resolved_ts`, so it is delayed if the region is
+  not synced/present in merged_engine or if lock scanning has not completed
+  (resolver is still `Pending`).
 - Resume uses the same snapshot version as the delegate to avoid mixing epochs.
 - The apply observer is flushed again before resume to avoid duplicate events.
 - If the connection is already closed, the resume is safely ignored.
@@ -217,9 +286,10 @@
 - The resolver must have completed lock scanning.
 
 ### send_resolved_ts flow
-- For each region delegate, the resolver advances using `last_update_ts`.
+- For each region delegate, the resolver advances using
+  `min(last_update_ts, safe_target_ts)`.
 - Resolved-ts is recorded in the request state, and only advanced forward.
-- Blocked requests are resumed once their `checkpoint_ts` is <= resolved-ts.
+- Blocked requests are resumed once their `checkpoint_ts` is <= `safe_target_ts`.
 - Resolved-ts events are grouped by `(ts, request)` so multiple regions can be
   sent in one message.
 - This grouping is a throughput optimization and preserves per-request ordering.
@@ -260,8 +330,10 @@
 
 ### Merge handling and delegate cleanup
 - `commit_merge` implies the source region is gone.
-- The worker sends a `region_not_found` error to all requests of the source
-  region and removes the delegate.
+- Source cleanup is driven by merged_engine destroy signals
+  (`CdcMsg::RegionDestroyed`), not by `AppliedAdmin`.
+- On `RegionDestroyed`, the worker sends `region_not_found` to source region
+  requests and removes the source delegate (and lazy pending-register state).
 - For the target region, an `epoch_not_match` error is sent to force TiCDC to
   re-register with the new epoch.
 
@@ -417,12 +489,26 @@
 - The store heartbeat is also periodically sent to keep the merged store alive.
 
 ## Read RPCs (kv_get / kv_scan)
-- The gRPC `Tikv` service reads from merged_engine snapshots.
-- It verifies region epoch using merged_engine shard metadata.
-- It prepends keyspace prefixes for internal reads and strips them for replies.
-- It does not resolve locks; callers must tolerate stale or locked data.
-- This is a deliberate simplification because replication_worker is not a full
-  transactional read path.
+- The gRPC `Tikv` service serves `kv_get`/`kv_scan` from the local kvengine
+  snapshot materialized by merged_engine.
+- It validates `context.region_id` and `context.region_epoch.version` against
+  loaded kvengine shard metadata and returns a retry-oriented `region_error`
+  when the shard is missing or stale.
+- Request keys/ranges are "inner" keys (without keyspace prefixes); the service
+  prepends keyspace prefixes based on the loaded shard and trims them from
+  reply keys.
+- For `kv_scan`, an empty `end_key` means "scan to this region's end" (not
+  "scan across regions").
+- `kv_scan` / `kv_scan_lock` clamp request ranges to shard bounds before
+  iterating storage so out-of-bound request keys cannot scan across shards.
+- **Consistency caveat:** these read RPCs query the local materialized state at
+  the requested `version`. Callers must not assume the results are consistent
+  with the CDC event stream unless they ensure the read ts is not ahead of the
+  worker's replication progress.
+- With `replication_worker.lazy_load.enabled = true`, reads require the target
+  shard to be loaded.
+  TiDB meta shards are pinned and loaded proactively so schema/meta reads work
+  without CDC `Register`, while non-meta shards remain lazy.
 
 ## Backpressure and resource control
 - CDC channels are memory-quotad to prevent unbounded buffering.
