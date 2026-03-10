@@ -2710,6 +2710,46 @@ pub mod tests {
         ))
     }
 
+    fn new_schema_two_columns_not_null(table_id: i64, common_handle: bool) -> Schema {
+        let handle_column = if common_handle {
+            new_common_handle_column_info()
+        } else {
+            new_int_handle_column_info()
+        };
+        let version_column = new_version_column_info();
+
+        let mut col_1 = new_column_info(1);
+        col_1.set_tp(FieldTypeTp::LongLong as i32);
+        let mut col_2 = new_column_info(2);
+        col_2.set_tp(FieldTypeTp::VarChar as i32);
+        col_2.set_collation(Utf8Mb4GeneralCi as i32);
+        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+
+        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
+        schema_buf_builder.columns(
+            handle_column,
+            version_column,
+            vec![col_1, col_2],
+            vec![],
+            // max_col_id
+            2,
+            vec![],
+            vec![],
+        );
+        Schema::new(schema_buf_builder.build())
+    }
+
+    fn encode_test_row(columns: Vec<Column>) -> Vec<u8> {
+        let mut buf = vec![];
+        buf.write_row(&mut EvalContext::default(), columns).unwrap();
+        buf
+    }
+
+    fn put_mvcc_row(wb: &mut WriteBatch, row_key: &[u8], txn_id: u64, version: u64, value: &[u8]) {
+        let meta = UserMeta::new(txn_id, version).to_array();
+        wb.put(InnerKey::from_inner_buf(row_key), 0, &meta, version, value);
+    }
+
     pub fn build_table(
         file_id: u64,
         schema: &Schema,
@@ -3432,25 +3472,7 @@ pub mod tests {
     fn test_decode_row_v2_null_in_not_null_column() {
         init_log_for_test();
         let table_id = 1;
-        let mut col_1 = new_column_info(1);
-        col_1.set_tp(FieldTypeTp::LongLong as i32);
-        let mut col_2 = new_column_info(2);
-        col_2.set_tp(FieldTypeTp::VarChar as i32);
-        col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-
-        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
-        schema_buf_builder.columns(
-            new_int_handle_column_info(),
-            new_version_column_info(),
-            vec![col_1, col_2],
-            vec![],
-            // max_col_id
-            2,
-            vec![],
-            vec![],
-        );
-        let schema = Schema::new(schema_buf_builder.build());
+        let schema = new_schema_two_columns_not_null(table_id, false);
 
         let iter = Box::new(crate::table::EmptyIterator);
         let row_tbl_reader =
@@ -3458,16 +3480,10 @@ pub mod tests {
         let mut block = Block::new(&schema);
         block.handles.push_value(&1_i64.to_le_bytes());
 
-        let mut row_val = vec![];
-        row_val
-            .write_row(
-                &mut EvalContext::default(),
-                vec![
-                    Column::new(1, Some(1_i64)),
-                    Column::new(2, Option::<Vec<u8>>::None),
-                ],
-            )
-            .unwrap();
+        let row_val = encode_test_row(vec![
+            Column::new(1, Some(1_i64)),
+            Column::new(2, Option::<Vec<u8>>::None),
+        ]);
 
         let err = row_tbl_reader
             .decode_row_columns_v2(&mut block, &row_val)
@@ -3482,25 +3498,7 @@ pub mod tests {
     fn test_decode_row_v1_null_in_not_null_column() {
         init_log_for_test();
         let table_id = 1;
-        let mut col_1 = new_column_info(1);
-        col_1.set_tp(FieldTypeTp::LongLong as i32);
-        let mut col_2 = new_column_info(2);
-        col_2.set_tp(FieldTypeTp::VarChar as i32);
-        col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-
-        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
-        schema_buf_builder.columns(
-            new_int_handle_column_info(),
-            new_version_column_info(),
-            vec![col_1, col_2],
-            vec![],
-            // max_col_id
-            2,
-            vec![],
-            vec![],
-        );
-        let schema = Schema::new(schema_buf_builder.build());
+        let schema = new_schema_two_columns_not_null(table_id, false);
 
         let iter = Box::new(crate::table::EmptyIterator);
         let row_tbl_reader =
@@ -3524,62 +3522,20 @@ pub mod tests {
     fn test_row_mvcc_reader_skips_older_versions_before_decode() {
         init_log_for_test();
         let table_id = 1;
-
-        let mut col_1 = new_column_info(1);
-        col_1.set_tp(FieldTypeTp::LongLong as i32);
-        let mut col_2 = new_column_info(2);
-        col_2.set_tp(FieldTypeTp::VarChar as i32);
-        col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-
-        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
-        schema_buf_builder.columns(
-            new_int_handle_column_info(),
-            new_version_column_info(),
-            vec![col_1, col_2],
-            vec![],
-            // max_col_id
-            2,
-            vec![],
-            vec![],
-        );
-        let schema = Schema::new(schema_buf_builder.build());
+        let schema = new_schema_two_columns_not_null(table_id, false);
 
         let row_key = encode_row_key(schema.table_id, 1);
-        let mut eval_ctx = EvalContext::default();
-
-        let mut latest_row = vec![];
-        latest_row
-            .write_row(
-                &mut eval_ctx,
-                vec![
-                    Column::new(1, Some(1_i64)),
-                    Column::new(2, Some(b"ok".to_vec())),
-                ],
-            )
-            .unwrap();
+        let latest_row = encode_test_row(vec![
+            Column::new(1, Some(1_i64)),
+            Column::new(2, Some(b"ok".to_vec())),
+        ]);
 
         // An older schema-incompatible version (missing a NOT NULL column).
-        let mut old_row_missing_not_null_col = vec![];
-        old_row_missing_not_null_col
-            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
-            .unwrap();
+        let old_row_missing_not_null_col = encode_test_row(vec![Column::new(1, Some(1_i64))]);
 
         let mut wb = WriteBatch::new();
-        wb.put(
-            InnerKey::from_inner_buf(&row_key),
-            0,
-            &UserMeta::new(99, 150).to_array(),
-            150,
-            &old_row_missing_not_null_col,
-        );
-        wb.put(
-            InnerKey::from_inner_buf(&row_key),
-            0,
-            &UserMeta::new(299, 300).to_array(),
-            300,
-            &latest_row,
-        );
+        put_mvcc_row(&mut wb, &row_key, 99, 150, &old_row_missing_not_null_col);
+        put_mvcc_row(&mut wb, &row_key, 299, 300, &latest_row);
         let cf_tbl = CfTable::new();
         cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
 
@@ -3618,88 +3574,60 @@ pub mod tests {
         assert_eq!(out.columns[1].get_value(0).unwrap(), b"ok");
     }
 
-    #[test]
-    fn test_row_to_columnar_safe_ts_prunes_globally_before_decode() {
+    #[rstest]
+    #[case::int_handle(false, 1_i64.to_le_bytes().to_vec())]
+    #[case::common_handle(true, b"h1".to_vec())]
+    fn test_row_to_columnar_safe_ts_prunes_globally_before_decode(
+        #[case] common_handle: bool,
+        #[case] handle: Vec<u8>,
+    ) {
         init_log_for_test();
         let table_id = 1;
-        let mut col_1 = new_column_info(1);
-        col_1.set_tp(FieldTypeTp::LongLong as i32);
-        let mut col_2 = new_column_info(2);
-        col_2.set_tp(FieldTypeTp::VarChar as i32);
-        col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
-        schema_buf_builder.columns(
-            new_int_handle_column_info(),
-            new_version_column_info(),
-            vec![col_1, col_2],
-            vec![],
-            // max_col_id
-            2,
-            vec![],
-            vec![],
-        );
-        let schema = Schema::new(schema_buf_builder.build());
-        let row_key = encode_row_key(schema.table_id, 1);
+        let schema = new_schema_two_columns_not_null(table_id, common_handle);
+        let row_key = if common_handle {
+            encode_common_handle_row_key(schema.table_id, handle.as_slice())
+        } else {
+            encode_row_key(schema.table_id, handle.as_slice().get_i64_le())
+        };
+        let safe_ts = 300_u64;
 
-        let mut eval_ctx = EvalContext::default();
-        let mut latest_row = vec![];
-        latest_row
-            .write_row(
-                &mut eval_ctx,
-                vec![
-                    Column::new(1, Some(1_i64)),
-                    Column::new(2, Some(b"ok".to_vec())),
-                ],
-            )
-            .unwrap();
-        let mut old_row_missing_not_null_col = vec![];
-        old_row_missing_not_null_col
-            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
-            .unwrap();
+        let latest_row = encode_test_row(vec![
+            Column::new(1, Some(1_i64)),
+            Column::new(2, Some(b"ok".to_vec())),
+        ]);
+        let old_row_missing_not_null_col = encode_test_row(vec![Column::new(1, Some(1_i64))]);
 
         let mut wb_a = WriteBatch::new();
-        wb_a.put(
-            InnerKey::from_inner_buf(&row_key),
-            0,
-            &UserMeta::new(199, 200).to_array(),
-            200,
-            &old_row_missing_not_null_col,
-        );
+        put_mvcc_row(&mut wb_a, &row_key, 199, 200, &old_row_missing_not_null_col);
         let cf_tbl_a = CfTable::new();
         cf_tbl_a
             .get_cf(WRITE_CF)
             .put_batch(&mut wb_a, None, WRITE_CF);
 
         let mut wb_b = WriteBatch::new();
-        wb_b.put(
-            InnerKey::from_inner_buf(&row_key),
-            0,
-            &UserMeta::new(299, 300).to_array(),
-            300,
-            &latest_row,
-        );
+        put_mvcc_row(&mut wb_b, &row_key, 299, 300, &latest_row);
         let cf_tbl_b = CfTable::new();
         cf_tbl_b
             .get_cf(WRITE_CF)
             .put_batch(&mut wb_b, None, WRITE_CF);
 
-        // Baseline: merge row readers + safe_ts prune after decode fails because source
-        // A attempts to decode a globally prunable old version first.
-        let iter_a = cf_tbl_a.get_cf(WRITE_CF).new_iterator(false);
-        let iter_b = cf_tbl_b.get_cf(WRITE_CF).new_iterator(false);
-        let reader_a =
-            ColumnarRowTableReader::new(schema.clone(), iter_a, None, true, None).unwrap();
-        let reader_b =
-            ColumnarRowTableReader::new(schema.clone(), iter_b, None, true, None).unwrap();
-        let merge_reader =
-            ColumnarMergeReader::new(schema.clone(), vec![Box::new(reader_a), Box::new(reader_b)]);
-        let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 0, &schema, 300);
-        let err = block_on(compact_reader.set_unbounded_handle_range()).unwrap_err();
-        match err {
-            table::Error::SchemaOutOfDate(_) => {}
-            other => panic!("unexpected error: {:?}", other),
+        if !common_handle {
+            // Baseline: merge row readers + safe_ts prune after decode fails because source
+            // A attempts to decode a globally prunable old version first.
+            let iter_a = cf_tbl_a.get_cf(WRITE_CF).new_iterator(false);
+            let iter_b = cf_tbl_b.get_cf(WRITE_CF).new_iterator(false);
+            let reader_a =
+                ColumnarRowTableReader::new(schema.clone(), iter_a, None, true, None).unwrap();
+            let reader_b =
+                ColumnarRowTableReader::new(schema.clone(), iter_b, None, true, None).unwrap();
+            let merge_reader = ColumnarMergeReader::new(
+                schema.clone(),
+                vec![Box::new(reader_a), Box::new(reader_b)],
+            );
+            let mut compact_reader =
+                ColumnarCompactReader::new(Box::new(merge_reader), 0, &schema, safe_ts);
+            let err = block_on(compact_reader.set_unbounded_handle_range()).unwrap_err();
+            assert!(matches!(err, table::Error::SchemaOutOfDate(_)));
         }
 
         // Fixed: global safe_ts pruning before decode skips source A's old version.
@@ -3711,7 +3639,7 @@ pub mod tests {
             None,
             true,
             None,
-            300,
+            safe_ts,
             0,
         )
         .unwrap();
@@ -3720,94 +3648,7 @@ pub mod tests {
         let read_rows = block_on(row_reader.read_block(&mut block, 16)).unwrap();
         assert_eq!(read_rows, 1);
         assert_eq!(block.length(), 1);
-        assert_eq!(block.versions.get_version(0), 300);
-        assert!(!block.versions.is_null(0));
-        assert_eq!(block.columns[1].get_value(0).unwrap(), b"ok");
-    }
-
-    #[test]
-    fn test_row_to_columnar_safe_ts_prunes_globally_before_decode_common_handle() {
-        init_log_for_test();
-        let table_id = 1;
-        let mut col_1 = new_column_info(1);
-        col_1.set_tp(FieldTypeTp::LongLong as i32);
-        let mut col_2 = new_column_info(2);
-        col_2.set_tp(FieldTypeTp::VarChar as i32);
-        col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
-        schema_buf_builder.columns(
-            new_common_handle_column_info(),
-            new_version_column_info(),
-            vec![col_1, col_2],
-            vec![],
-            // max_col_id
-            2,
-            vec![],
-            vec![],
-        );
-        let schema = Schema::new(schema_buf_builder.build());
-        let row_key = encode_common_handle_row_key(schema.table_id, b"h1");
-
-        let mut eval_ctx = EvalContext::default();
-        let mut latest_row = vec![];
-        latest_row
-            .write_row(
-                &mut eval_ctx,
-                vec![
-                    Column::new(1, Some(1_i64)),
-                    Column::new(2, Some(b"ok".to_vec())),
-                ],
-            )
-            .unwrap();
-        let mut old_row_missing_not_null_col = vec![];
-        old_row_missing_not_null_col
-            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
-            .unwrap();
-
-        let mut wb_a = WriteBatch::new();
-        wb_a.put(
-            InnerKey::from_inner_buf(&row_key),
-            0,
-            &UserMeta::new(199, 200).to_array(),
-            200,
-            &old_row_missing_not_null_col,
-        );
-        let cf_tbl_a = CfTable::new();
-        cf_tbl_a
-            .get_cf(WRITE_CF)
-            .put_batch(&mut wb_a, None, WRITE_CF);
-
-        let mut wb_b = WriteBatch::new();
-        wb_b.put(
-            InnerKey::from_inner_buf(&row_key),
-            0,
-            &UserMeta::new(299, 300).to_array(),
-            300,
-            &latest_row,
-        );
-        let cf_tbl_b = CfTable::new();
-        cf_tbl_b
-            .get_cf(WRITE_CF)
-            .put_batch(&mut wb_b, None, WRITE_CF);
-
-        let iter_a = cf_tbl_a.get_cf(WRITE_CF).new_iterator(false);
-        let iter_b = cf_tbl_b.get_cf(WRITE_CF).new_iterator(false);
-        let mut row_reader = RowToColumnarReader::new(
-            schema.clone(),
-            vec![iter_a, iter_b],
-            None,
-            true,
-            None,
-            300,
-            0,
-        )
-        .unwrap();
-        block_on(row_reader.set_unbounded_handle_range()).unwrap();
-        let mut block = Block::new(&schema);
-        let read_rows = block_on(row_reader.read_block(&mut block, 16)).unwrap();
-        assert_eq!(read_rows, 1);
-        assert_eq!(block.length(), 1);
+        assert_eq!(block.handles.get_value(0).unwrap(), handle.as_slice());
         assert_eq!(block.versions.get_version(0), 300);
         assert!(!block.versions.is_null(0));
         assert_eq!(block.columns[1].get_value(0).unwrap(), b"ok");
@@ -3817,70 +3658,25 @@ pub mod tests {
     fn test_row_to_columnar_safe_ts_drops_tombstone_boundary_at_level_2() {
         init_log_for_test();
         let table_id = 1;
-        let mut col_1 = new_column_info(1);
-        col_1.set_tp(FieldTypeTp::LongLong as i32);
-        let mut col_2 = new_column_info(2);
-        col_2.set_tp(FieldTypeTp::VarChar as i32);
-        col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
-        schema_buf_builder.columns(
-            new_int_handle_column_info(),
-            new_version_column_info(),
-            vec![col_1, col_2],
-            vec![],
-            // max_col_id
-            2,
-            vec![],
-            vec![],
-        );
-        let schema = Schema::new(schema_buf_builder.build());
+        let schema = new_schema_two_columns_not_null(table_id, false);
 
         let row_key_1 = encode_row_key(schema.table_id, 1);
         let row_key_2 = encode_row_key(schema.table_id, 2);
 
-        let mut eval_ctx = EvalContext::default();
-        let mut row_2 = vec![];
-        row_2
-            .write_row(
-                &mut eval_ctx,
-                vec![
-                    Column::new(1, Some(2_i64)),
-                    Column::new(2, Some(b"ok".to_vec())),
-                ],
-            )
-            .unwrap();
+        let row_2 = encode_test_row(vec![
+            Column::new(1, Some(2_i64)),
+            Column::new(2, Some(b"ok".to_vec())),
+        ]);
 
         // An older live version that is schema-incompatible. It must be pruned by the
         // tombstone boundary (safe_ts <= tombstone version) at level 2,
         // otherwise the reader would fail with `SchemaOutOfDate`.
-        let mut old_row_missing_not_null_col = vec![];
-        old_row_missing_not_null_col
-            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
-            .unwrap();
+        let old_row_missing_not_null_col = encode_test_row(vec![Column::new(1, Some(1_i64))]);
 
         let mut wb = WriteBatch::new();
-        wb.put(
-            InnerKey::from_inner_buf(&row_key_1),
-            0,
-            &UserMeta::new(99, 150).to_array(),
-            150,
-            &old_row_missing_not_null_col,
-        );
-        wb.put(
-            InnerKey::from_inner_buf(&row_key_1),
-            0,
-            &UserMeta::new(199, 200).to_array(),
-            200,
-            &[],
-        );
-        wb.put(
-            InnerKey::from_inner_buf(&row_key_2),
-            0,
-            &UserMeta::new(299, 300).to_array(),
-            300,
-            &row_2,
-        );
+        put_mvcc_row(&mut wb, &row_key_1, 99, 150, &old_row_missing_not_null_col);
+        put_mvcc_row(&mut wb, &row_key_1, 199, 200, &[]);
+        put_mvcc_row(&mut wb, &row_key_2, 299, 300, &row_2);
         let cf_tbl = CfTable::new();
         cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
 
@@ -3903,99 +3699,45 @@ pub mod tests {
     fn test_row_to_columnar_safe_ts_multi_handle_keeps_boundary_and_resets_state() {
         init_log_for_test();
         let table_id = 1;
-        let mut col_1 = new_column_info(1);
-        col_1.set_tp(FieldTypeTp::LongLong as i32);
-        let mut col_2 = new_column_info(2);
-        col_2.set_tp(FieldTypeTp::VarChar as i32);
-        col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        col_2.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-        let mut schema_buf_builder = SchemaBufBuilder::new(table_id);
-        schema_buf_builder.columns(
-            new_int_handle_column_info(),
-            new_version_column_info(),
-            vec![col_1, col_2],
-            vec![],
-            // max_col_id
-            2,
-            vec![],
-            vec![],
-        );
-        let schema = Schema::new(schema_buf_builder.build());
+        let schema = new_schema_two_columns_not_null(table_id, false);
 
         let row_key_1 = encode_row_key(schema.table_id, 1);
         let row_key_2 = encode_row_key(schema.table_id, 2);
 
-        let mut eval_ctx = EvalContext::default();
-        let mut h1_v400 = vec![];
-        h1_v400
-            .write_row(
-                &mut eval_ctx,
-                vec![
-                    Column::new(1, Some(1_i64)),
-                    Column::new(2, Some(b"h1v400".to_vec())),
-                ],
-            )
-            .unwrap();
-        let mut h1_v250 = vec![];
-        h1_v250
-            .write_row(
-                &mut eval_ctx,
-                vec![
-                    Column::new(1, Some(1_i64)),
-                    Column::new(2, Some(b"h1v250".to_vec())),
-                ],
-            )
-            .unwrap();
-        let mut h2_v500 = vec![];
-        h2_v500
-            .write_row(
-                &mut eval_ctx,
-                vec![
-                    Column::new(1, Some(2_i64)),
-                    Column::new(2, Some(b"h2v500".to_vec())),
-                ],
-            )
-            .unwrap();
-        let mut h2_v100 = vec![];
-        h2_v100
-            .write_row(
-                &mut eval_ctx,
-                vec![
-                    Column::new(1, Some(2_i64)),
-                    Column::new(2, Some(b"h2v100".to_vec())),
-                ],
-            )
-            .unwrap();
+        let h1_v400 = encode_test_row(vec![
+            Column::new(1, Some(1_i64)),
+            Column::new(2, Some(b"h1v400".to_vec())),
+        ]);
+        let h1_v250 = encode_test_row(vec![
+            Column::new(1, Some(1_i64)),
+            Column::new(2, Some(b"h1v250".to_vec())),
+        ]);
+        let h2_v500 = encode_test_row(vec![
+            Column::new(1, Some(2_i64)),
+            Column::new(2, Some(b"h2v500".to_vec())),
+        ]);
+        let h2_v100 = encode_test_row(vec![
+            Column::new(1, Some(2_i64)),
+            Column::new(2, Some(b"h2v100".to_vec())),
+        ]);
 
         // Schema-incompatible old versions (missing NOT NULL col2). They are globally
         // prunable because a more recent boundary `version <= safe_ts` exists
         // in another source.
-        let mut h1_v200_missing_not_null_col = vec![];
-        h1_v200_missing_not_null_col
-            .write_row(&mut eval_ctx, vec![Column::new(1, Some(1_i64))])
-            .unwrap();
-        let mut h2_v50_missing_not_null_col = vec![];
-        h2_v50_missing_not_null_col
-            .write_row(&mut eval_ctx, vec![Column::new(1, Some(2_i64))])
-            .unwrap();
+        let h1_v200_missing_not_null_col = encode_test_row(vec![Column::new(1, Some(1_i64))]);
+        let h2_v50_missing_not_null_col = encode_test_row(vec![Column::new(1, Some(2_i64))]);
 
         let safe_ts = 300;
 
         let mut wb_a = WriteBatch::new();
-        wb_a.put(
-            InnerKey::from_inner_buf(&row_key_1),
-            0,
-            &UserMeta::new(199, 200).to_array(),
+        put_mvcc_row(
+            &mut wb_a,
+            &row_key_1,
+            199,
             200,
             &h1_v200_missing_not_null_col,
         );
-        wb_a.put(
-            InnerKey::from_inner_buf(&row_key_2),
-            0,
-            &UserMeta::new(49, 50).to_array(),
-            50,
-            &h2_v50_missing_not_null_col,
-        );
+        put_mvcc_row(&mut wb_a, &row_key_2, 49, 50, &h2_v50_missing_not_null_col);
         let cf_tbl_a = CfTable::new();
         cf_tbl_a
             .get_cf(WRITE_CF)
@@ -4003,34 +3745,10 @@ pub mod tests {
 
         let mut wb_b = WriteBatch::new();
         // Insert versions in increasing order for each key.
-        wb_b.put(
-            InnerKey::from_inner_buf(&row_key_1),
-            0,
-            &UserMeta::new(249, 250).to_array(),
-            250,
-            &h1_v250,
-        );
-        wb_b.put(
-            InnerKey::from_inner_buf(&row_key_1),
-            0,
-            &UserMeta::new(399, 400).to_array(),
-            400,
-            &h1_v400,
-        );
-        wb_b.put(
-            InnerKey::from_inner_buf(&row_key_2),
-            0,
-            &UserMeta::new(99, 100).to_array(),
-            100,
-            &h2_v100,
-        );
-        wb_b.put(
-            InnerKey::from_inner_buf(&row_key_2),
-            0,
-            &UserMeta::new(499, 500).to_array(),
-            500,
-            &h2_v500,
-        );
+        put_mvcc_row(&mut wb_b, &row_key_1, 249, 250, &h1_v250);
+        put_mvcc_row(&mut wb_b, &row_key_1, 399, 400, &h1_v400);
+        put_mvcc_row(&mut wb_b, &row_key_2, 99, 100, &h2_v100);
+        put_mvcc_row(&mut wb_b, &row_key_2, 499, 500, &h2_v500);
         let cf_tbl_b = CfTable::new();
         cf_tbl_b
             .get_cf(WRITE_CF)
