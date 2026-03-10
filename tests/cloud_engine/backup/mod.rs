@@ -96,6 +96,7 @@ fn test_backup_and_import() {
     let mut cluster1 = ServerClusterBuilder::new(vec![node_id], update_conf)
         .pd(pd1)
         .build();
+    cluster1.wait_pd_region_count(1);
     // Backup file should be empty.
     let tmp = Builder::new().tempdir().unwrap();
     let mut client1 = cluster1.new_client();
@@ -109,7 +110,15 @@ fn test_backup_and_import() {
         backup_ts,
         &make_unique_dir(tmp.path()),
     );
-    assert!(resps0[0].get_files().is_empty(), "{:?}", resps0);
+    assert_eq!(
+        resps0
+            .iter()
+            .map(|resp| resp.get_files().len())
+            .sum::<usize>(),
+        0,
+        "{:?}",
+        resps0
+    );
 
     // 3 version for each key.
     let key_count = 2000;
@@ -136,7 +145,15 @@ fn test_backup_and_import() {
     );
     // Only leader can handle backup.
     assert!(!resps1.is_empty());
-    assert!(!resps1[0].get_files().is_empty());
+    assert!(
+        resps1
+            .iter()
+            .map(|resp| resp.get_files().len())
+            .sum::<usize>()
+            > 0,
+        "{:?}",
+        resps1
+    );
     cluster1.stop();
 
     // Use importer to restore backup files.
