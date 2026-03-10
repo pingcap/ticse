@@ -233,7 +233,7 @@ impl Preprocessor {
             fetch_low = fetch_high;
         }
 
-        debug!("{} Preprocessor.recover: [{}, {})", tag, low_idx, high_idx;
+        info!("{} Preprocessor.recover: [{}, {})", tag, low_idx, high_idx;
             "progress" => ?progress, "txn_file_log_idxes" => ?txn_file_log_idxes);
         Ok(())
     }

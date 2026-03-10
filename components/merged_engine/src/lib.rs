@@ -2176,7 +2176,7 @@ impl MergedEngine {
             let truncate_index = progress.data_persisted_log_index();
             let truncate_raft_log =
                 self.truncate_region_raft_log(tag, region_id, truncate_index, raft_wb);
-            debug!(
+            info!(
                 "{} update_progress_and_truncate: truncate entries <= {}, raft log <= {:?}",
                 tag, synced_index, truncate_raft_log;
                 "truncate_idx" => truncate_index,
