@@ -138,11 +138,14 @@ impl SsTable {
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
-        self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
             let filter = self.get_filter();
             if !filter.contains(&key_hash) {
-                return table::Value::new();
+                let old_hash = key_hash;
+                self.maybe_update_key_hash(key, &mut key_hash);
+                if key_hash == old_hash || !filter.contains(&key_hash) {
+                    return table::Value::new();
+                }
             }
         }
         let mut it = self.new_iterator(false, true);
