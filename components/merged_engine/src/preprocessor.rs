@@ -205,15 +205,18 @@ impl Preprocessor {
                 let log_index = entry.index;
                 let (affect_memtable, cmd) =
                     get_affect_memtable_for_recover_entry(entry, peer_tag, base_version);
-                if let Some(cmd) = cmd.as_ref()
-                    && let Some(custom) = rlog::get_custom_log(cmd)
-                    && custom.is_txn_file_ref()
+                progress.persist_progress.update(log_index, affect_memtable);
+
+                if let Some(cmd) = cmd
+                    && cmd.has_custom_request()
                 {
-                    if let Err(err) = preprocessor_ref.preprocess_txn_file_ref(
-                        ctx,
-                        entry,
-                        cmd.get_custom_request(),
-                    ) {
+                    let custom_req = cmd.get_custom_request();
+                    if !rlog::is_txn_file_ref(custom_req.get_data()) {
+                        continue;
+                    }
+                    if let Err(err) =
+                        preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req)
+                    {
                         warn!(
                             "{} recover_txn_file_locks: preprocess txn file ref failed", tag;
                             "log_idx" => entry.index,
@@ -226,14 +229,10 @@ impl Preprocessor {
                         txn_file_log_idxes.push(entry.index);
                     }
                 }
-                debug!("{} Preprocessor.recover: update persist progress", tag;
-                    "log_idx" => log_index, "affect_memtable" => ?affect_memtable);
-                progress.persist_progress.update(log_index, affect_memtable);
             }
             fetch_low = fetch_high;
         }
-
-        info!("{} Preprocessor.recover: [{}, {})", tag, low_idx, high_idx;
+        debug!("{} Preprocessor.recover: [{}, {})", tag, low_idx, high_idx;
             "progress" => ?progress, "txn_file_log_idxes" => ?txn_file_log_idxes);
         Ok(())
     }

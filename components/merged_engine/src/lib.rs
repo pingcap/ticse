@@ -1384,7 +1384,7 @@ impl MergedEngine {
                 }
             }
 
-            info!(
+            debug!(
                 "{} recover_from_merged_raft_engine", tag;
                 "region" => ?region_state,
                 "raft_state" => ?raft_state,
@@ -2176,7 +2176,7 @@ impl MergedEngine {
             let truncate_index = progress.data_persisted_log_index();
             let truncate_raft_log =
                 self.truncate_region_raft_log(tag, region_id, truncate_index, raft_wb);
-            info!(
+            debug!(
                 "{} update_progress_and_truncate: truncate entries <= {}, raft log <= {:?}",
                 tag, synced_index, truncate_raft_log;
                 "truncate_idx" => truncate_index,
