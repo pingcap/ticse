@@ -600,15 +600,17 @@ impl crate::store::Store for KvStore {
         // Write transactions deliberately do not use the process-local
         // partition cache. They must observe in-transaction mutations and keep
         // searches consistent with writes performed through this `Txn`.
-        // However, they benefit from txn_cache during batch_insert where
-        // multiple records may route through the same intermediate partitions.
+        //
+        // Txn-local partition caching is intentionally opt-in: it is most
+        // beneficial for `Index::batch_insert`, but can significantly increase
+        // memory usage for wide one-shot traversals (e.g. split fixups).
         let mut kv_txn = KvTxn::new(
             &mut *txn,
             &self.prefix,
             &self.empty_vec,
             None, // process_cache
             self.partition_cache_index_key,
-            true, // enable_txn_cache
+            false, // enable_txn_cache
         );
         let result = f(&mut kv_txn as &mut dyn Txn).await;
         match result {
@@ -968,7 +970,7 @@ impl crate::store::Store for KvStore {
                 .remove(&if_ready_key)
                 .ok_or(Error::PartitionNotFound(if_ready_key))?;
             let (current_level, mut current_state_details) = if if_ready_key == partition_key {
-                (ready_level, ready_state_details.clone())
+                (ready_level, ready_state_details)
             } else {
                 states
                     .remove(&partition_key)

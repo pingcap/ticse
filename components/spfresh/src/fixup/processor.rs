@@ -301,6 +301,10 @@ impl FixupProcessor {
         {
             let mut inner = self.inner.lock().await;
             inner.total_workers += to_spawn;
+            if to_spawn > 0 {
+                crate::metrics::SPFRESH_FIXUP_QUEUE_TOTAL_WORKERS
+                    .add(to_spawn.min(i64::MAX as usize) as i64);
+            }
         }
 
         for _ in 0..to_spawn {
@@ -339,6 +343,7 @@ impl FixupProcessor {
             error!("FixupProcessor total_workers underflow on worker exit");
         } else {
             inner.total_workers -= 1;
+            crate::metrics::SPFRESH_FIXUP_QUEUE_TOTAL_WORKERS.dec();
         }
     }
 
@@ -546,6 +551,8 @@ impl FixupProcessor {
                 return;
             }
 
+            crate::metrics::SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS.inc();
+
             let pending_len = inner.pending_fixups.len();
             let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
             (pending_len, cb_guard)
@@ -593,6 +600,8 @@ impl FixupProcessor {
                                     Ok(fixup) => {
                                         let mut inner = self.inner.lock().await;
                                         inner.running_workers += 1;
+                                        crate::metrics::SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS.dec();
+                                        crate::metrics::SPFRESH_FIXUP_QUEUE_RUNNING_WORKERS.inc();
                                         return Some(fixup);
                                     },
                                     Err(_) => {
@@ -614,6 +623,8 @@ impl FixupProcessor {
                                     Ok(fixup) => {
                                         let mut inner = self.inner.lock().await;
                                         inner.running_workers += 1;
+                                        crate::metrics::SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS.dec();
+                                        crate::metrics::SPFRESH_FIXUP_QUEUE_RUNNING_WORKERS.inc();
                                         return Some(fixup);
                                     },
                                     Err(_) => {
@@ -646,6 +657,7 @@ impl FixupProcessor {
                 );
             } else {
                 inner.running_workers -= 1;
+                crate::metrics::SPFRESH_FIXUP_QUEUE_RUNNING_WORKERS.dec();
             }
 
             if inner.pending_fixups.is_empty() {
@@ -685,6 +697,7 @@ impl FixupProcessor {
                 );
             } else {
                 inner.running_workers -= 1;
+                crate::metrics::SPFRESH_FIXUP_QUEUE_RUNNING_WORKERS.dec();
             }
 
             if inner.pending_fixups.is_empty() {
@@ -706,13 +719,19 @@ impl FixupProcessor {
     /// Drains any queued fixups from the channel and removes them from
     /// `pending_fixups`.
     fn discard_fixups_locked(&self, inner: &mut FixupProcessorInner) {
+        let mut drained = 0usize;
         while let Ok(fixup) = self.fixups_rx.try_recv() {
+            drained += 1;
             if let Some(key) = fixup.cached_key {
                 inner.pending_fixups.remove(&key);
             }
         }
         self.pending_fixups_len
             .store(inner.pending_fixups.len(), Ordering::Relaxed);
+        if drained > 0 {
+            crate::metrics::SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS
+                .sub(drained.min(i64::MAX as usize) as i64);
+        }
     }
 }
 

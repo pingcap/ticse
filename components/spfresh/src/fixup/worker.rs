@@ -124,8 +124,9 @@ pub fn map_store_error(err: store_error::Error) -> FixupError {
         store_error::Error::ConditionFailed(reason) => {
             match reason {
                 store_error::ConditionFailedReason::InvalidStateTransition {
-                    operation, ..
-                } if operation == "try_add_to_partition" => {
+                    operation: "try_add_to_partition",
+                    ..
+                } => {
                     // `try_add_to_partition` can transiently conflict with split steps
                     // (e.g. `DrainingForSplit`) and is safe to retry with backoff.
                     FixupError::RetryableAborted(reason)
@@ -137,45 +138,6 @@ pub fn map_store_error(err: store_error::Error) -> FixupError {
             FixupError::Aborted(format!("partition {partition_key} not found"))
         }
         _ => FixupError::StoreError(err),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::partition_meta::PartitionStateDetails;
-
-    #[test]
-    fn test_map_store_error_marks_try_add_to_partition_invalid_transition_retryable() {
-        let reason = store_error::ConditionFailedReason::InvalidStateTransition {
-            operation: "try_add_to_partition",
-            partition_key: 1,
-            expected_level: 1,
-            expected_state_details: PartitionStateDetails::default(),
-            current_level: 1,
-            current_state_details: PartitionStateDetails::default(),
-        };
-
-        let err = store_error::Error::ConditionFailed(reason);
-        assert!(matches!(
-            map_store_error(err),
-            FixupError::RetryableAborted(r) if r == reason
-        ));
-    }
-
-    #[test]
-    fn test_map_store_error_non_try_add_transition_is_not_retryable() {
-        let reason = store_error::ConditionFailedReason::InvalidStateTransition {
-            operation: "try_update_partition_metadata",
-            partition_key: 1,
-            expected_level: 1,
-            expected_state_details: PartitionStateDetails::default(),
-            current_level: 1,
-            current_state_details: PartitionStateDetails::default(),
-        };
-
-        let err = store_error::Error::ConditionFailed(reason);
-        assert!(matches!(map_store_error(err), FixupError::Aborted(_)));
     }
 }
 
@@ -322,5 +284,44 @@ impl Drop for FixupCleanupGuard {
         tokio::spawn(async move {
             fp.abandon_fixup(key).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::partition_meta::PartitionStateDetails;
+
+    #[test]
+    fn test_map_store_error_marks_try_add_to_partition_invalid_transition_retryable() {
+        let reason = store_error::ConditionFailedReason::InvalidStateTransition {
+            operation: "try_add_to_partition",
+            partition_key: 1,
+            expected_level: 1,
+            expected_state_details: PartitionStateDetails::default(),
+            current_level: 1,
+            current_state_details: PartitionStateDetails::default(),
+        };
+
+        let err = store_error::Error::ConditionFailed(reason);
+        assert!(matches!(
+            map_store_error(err),
+            FixupError::RetryableAborted(r) if r == reason
+        ));
+    }
+
+    #[test]
+    fn test_map_store_error_non_try_add_transition_is_not_retryable() {
+        let reason = store_error::ConditionFailedReason::InvalidStateTransition {
+            operation: "try_update_partition_metadata",
+            partition_key: 1,
+            expected_level: 1,
+            expected_state_details: PartitionStateDetails::default(),
+            current_level: 1,
+            current_state_details: PartitionStateDetails::default(),
+        };
+
+        let err = store_error::Error::ConditionFailed(reason);
+        assert!(matches!(map_store_error(err), FixupError::Aborted(_)));
     }
 }

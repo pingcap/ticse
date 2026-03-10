@@ -69,7 +69,8 @@ use crate::{
         VECTOR_LOAD_CHUNK_RECEIVED_TOTAL, VECTOR_LOAD_ERRORS_TOTAL,
         VECTOR_LOAD_FIXUP_PENDING_AFTER, VECTOR_LOAD_FIXUP_PENDING_BEFORE,
         VECTOR_LOAD_INFLIGHT_BYTES, VECTOR_LOAD_RECORDS_INSERTED_TOTAL, VECTOR_LOAD_TASK_TOTAL,
-        VECTOR_LOAD_TXN_RECORDS, VECTOR_LOAD_TXN_RETRIES_TOTAL, VECTOR_LOAD_TXN_SECONDS,
+        VECTOR_LOAD_TXN_RECORDS, VECTOR_LOAD_TXN_RETRIES_TOTAL, VECTOR_LOAD_TXN_RETRY_REASON_TOTAL,
+        VECTOR_LOAD_TXN_SECONDS,
     },
     spfresh_index_config::{
         IndexOptionsConfig, PersistedIndexConfig, build_spfresh_index_options,
@@ -833,7 +834,8 @@ impl VectorLoadManager {
             )
         })?;
 
-        self.index_manager
+        let active = self
+            .index_manager
             .get_or_init(
                 key,
                 IndexInitConfig {
@@ -845,7 +847,9 @@ impl VectorLoadManager {
                 },
             )
             .await
-            .map_err(map_index_manager_error)
+            .map_err(map_index_manager_error)?;
+        active.index.start_fixup_workers().await;
+        Ok(active)
     }
 
     async fn put_chunk(
@@ -1798,7 +1802,21 @@ async fn ingest_one_batch_with_retries(
                 let should_retry = should_retry_ingest_txn_error(&e);
                 if should_retry && attempts < MAX_INGEST_TXN_RETRIES {
                     VECTOR_LOAD_TXN_RETRIES_TOTAL.inc();
-                    if spfresh::store_error::is_insert_routing_error(&e) {
+                    let is_insert_routing = spfresh::store_error::is_insert_routing_error(&e);
+                    let reason = if is_insert_routing {
+                        "insert_routing"
+                    } else if spfresh::store_error::is_resolve_lock_error(&e) {
+                        "resolve_lock"
+                    } else if spfresh::store_error::is_pessimistic_retry_error(&e) {
+                        "pessimistic_retry"
+                    } else {
+                        "other"
+                    };
+                    VECTOR_LOAD_TXN_RETRY_REASON_TOTAL
+                        .with_label_values(&[reason])
+                        .inc();
+
+                    if is_insert_routing {
                         // The index is temporarily unable to accept inserts (e.g. all candidate
                         // partitions are draining/deleting during split storms). Pause briefly
                         // to let fixup workers make progress before retrying.

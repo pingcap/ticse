@@ -13,6 +13,7 @@
 //!   centroids).
 //! - `L2Squared`: no normalization.
 
+mod cache_eviction;
 /// Child key types used for routing (partitions) and payload vectors.
 pub mod childkey;
 /// Utilities for de-duplicating [`childkey::ChildKey`] values during search.

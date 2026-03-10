@@ -66,6 +66,15 @@ pub struct BatchRejectedPartition {
 /// that borrow the transaction can be safely moved between executor threads.
 #[async_trait]
 pub trait Txn: Send {
+    /// Enables the per-transaction decoded-partition cache.
+    ///
+    /// This is a performance optimization for operations that repeatedly
+    /// route/search through the same intermediate partitions within a single
+    /// transaction (for example [`crate::index::Index::batch_insert`]).
+    ///
+    /// Implementations may ignore this hint.
+    fn enable_txn_partition_cache(&mut self) {}
+
     /// Returns metadata for the given partition.
     /// If `for_update` is true, the store may perform locking.
     async fn get_partition_metadata(

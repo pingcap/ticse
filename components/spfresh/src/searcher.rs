@@ -185,7 +185,7 @@ impl Searcher {
         let root_state = ctx
             .temp_to_search
             .first()
-            .map(|to_search| to_search.state_details.clone())
+            .map(|to_search| to_search.state_details)
             .unwrap_or_default();
         if root_state.state != PartitionState::Ready {
             handle_non_ready_root(idx, ctx, search_set, root, &root_state, level).await?;

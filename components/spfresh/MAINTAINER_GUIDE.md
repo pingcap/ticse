@@ -255,7 +255,7 @@ Do not mix original-space and ROT-space vectors in the same partition payload.
 
 `KvStore` exposes two transaction runners:
 
-- `run_transaction`: pessimistic write transaction, with txn-local caching enabled and process-local caching disabled.
+- `run_transaction`: pessimistic write transaction, with process-local caching disabled. Txn-local partition caching is disabled by default and is enabled explicitly by bulk paths (e.g. `Index::batch_insert`).
 - `run_snapshot_transaction_at`: read-only snapshot transaction at an explicit `read_ts`, with process-local caching enabled and txn-local caching disabled.
 
 Snapshot reads can be executed at a caller-chosen MVCC timestamp (e.g. a statement `start_ts`).
@@ -269,12 +269,13 @@ Read-only fetches (`for_update=false`) of a missing root return `PartitionNotFou
 
 ### 8.3 Cache model
 
-`KvTxn` uses one of two strategies per transaction:
+`KvTxn` uses one of three strategies per transaction:
 
 - process cache (`PartitionCache`) for snapshot searches,
-- txn-local cache (`TxnPartitionCache`) for write paths.
+- txn-local cache (`TxnPartitionCache`) for bulk write routing within a single txn (e.g. `Index::batch_insert`),
+- no partition caching (default for other write transactions).
 
-They are intentionally not enabled together.
+Process and txn caches are intentionally not enabled together.
 
 Direct `KvStore` constructors do not install a process-local cache by default.
 When SPFresh is hosted in `tikv-worker`, one shared `PartitionCache` is owned

@@ -1013,7 +1013,7 @@ impl TestIndexState {
             let centroid_transformed = self.transform_centroid_vector(centroid_original)?;
             let centroid_vec = Vector::from(centroid_transformed);
 
-            let state_details = node.state_details.clone().unwrap_or_else(|| {
+            let state_details = node.state_details.unwrap_or_else(|| {
                 let mut d = PartitionStateDetails::default();
                 d.make_ready();
                 d

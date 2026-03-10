@@ -24,6 +24,30 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Number of fixups currently queued in the in-memory channel, aggregated
+    /// across all `spfresh` indexes in the process.
+    pub static ref SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS: IntGauge = register_int_gauge!(
+        "tikv_spfresh_fixup_queue_queued_fixups",
+        "Number of SPFresh fixups currently queued in the in-memory channel, aggregated across indexes."
+    )
+    .unwrap();
+
+    /// Number of background workers currently processing a fixup, aggregated
+    /// across all `spfresh` indexes in the process.
+    pub static ref SPFRESH_FIXUP_QUEUE_RUNNING_WORKERS: IntGauge = register_int_gauge!(
+        "tikv_spfresh_fixup_queue_running_workers",
+        "Number of SPFresh background workers currently processing a fixup, aggregated across indexes."
+    )
+    .unwrap();
+
+    /// Total number of background workers spawned, aggregated across all
+    /// `spfresh` indexes in the process.
+    pub static ref SPFRESH_FIXUP_QUEUE_TOTAL_WORKERS: IntGauge = register_int_gauge!(
+        "tikv_spfresh_fixup_queue_total_workers",
+        "Total number of SPFresh background workers spawned, aggregated across indexes."
+    )
+    .unwrap();
+
     /// Total number of successful split fixups in this process.
     pub static ref SPFRESH_SPLIT_FIXUP_SUCCESS_TOTAL: IntCounter = register_int_counter!(
         "tikv_spfresh_fixup_success_total",
@@ -44,6 +68,16 @@ lazy_static! {
         "tikv_spfresh_fixup_dropped_total",
         "Total number of dropped SPFresh fixups by reason.",
         &["reason"],
+    )
+    .unwrap();
+
+    /// Distribution of the source partition vector count observed at the start
+    /// of a split fixup, by whether the partition is a leaf and by its state.
+    pub static ref SPFRESH_SPLIT_FIXUP_START_VECTORS: HistogramVec = register_histogram_vec!(
+        "tikv_spfresh_split_fixup_start_vectors",
+        "Bucketed histogram of source partition vector count at the start of a split fixup, by leaf and state.",
+        &["leaf", "state"],
+        exponential_buckets(1.0, 2.0, 16).unwrap() // 1 ~ 32768
     )
     .unwrap();
 
@@ -184,6 +218,24 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Bucketed histogram of `Index::batch_insert` routing-phase duration, in
+    /// seconds.
+    pub static ref SPFRESH_BATCH_INSERT_ROUTE_DURATION_SECONDS: Histogram = register_histogram!(
+        "tikv_spfresh_batch_insert_route_duration_seconds",
+        "Bucketed histogram of spfresh Index::batch_insert routing-phase duration, in seconds.",
+        exponential_buckets(0.00005, 1.8, 26).unwrap() // 50us ~ 120s
+    )
+    .unwrap();
+
+    /// Bucketed histogram of `Index::batch_insert` write-phase duration, in
+    /// seconds.
+    pub static ref SPFRESH_BATCH_INSERT_WRITE_DURATION_SECONDS: Histogram = register_histogram!(
+        "tikv_spfresh_batch_insert_write_duration_seconds",
+        "Bucketed histogram of spfresh Index::batch_insert write-phase duration, in seconds.",
+        exponential_buckets(0.00005, 1.8, 26).unwrap() // 50us ~ 120s
+    )
+    .unwrap();
+
     /// Total number of records passed to `Index::batch_insert`, by result.
     pub static ref SPFRESH_BATCH_INSERT_RECORDS_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_spfresh_batch_insert_records_total",
@@ -206,6 +258,9 @@ lazy_static! {
 /// This is cheap to call multiple times. It does not reset any metric values.
 pub(crate) fn register() {
     let _ = SPFRESH_FIXUP_PENDING.get();
+    let _ = SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS.get();
+    let _ = SPFRESH_FIXUP_QUEUE_RUNNING_WORKERS.get();
+    let _ = SPFRESH_FIXUP_QUEUE_TOTAL_WORKERS.get();
     let _ = SPFRESH_SPLIT_FIXUP_SUCCESS_TOTAL.get();
     let _ = SPFRESH_FIXUP_ENQUEUE_OVERFLOW_TOTAL.get();
     let _ = SPFRESH_FIXUP_DROPPED_TOTAL
@@ -226,6 +281,13 @@ pub(crate) fn register() {
     let _ = SPFRESH_FIXUP_RETRY_TOTAL
         .with_label_values(&["split"])
         .get();
+
+    let _ = SPFRESH_SPLIT_FIXUP_START_VECTORS
+        .with_label_values(&["true", "ready"])
+        .get_sample_count();
+    let _ = SPFRESH_SPLIT_FIXUP_START_VECTORS
+        .with_label_values(&["false", "ready"])
+        .get_sample_count();
 
     for (typ, class) in [
         ("split", "store_error"),
@@ -288,6 +350,8 @@ pub(crate) fn register() {
     ] {
         let _ = SPFRESH_INDEX_OP_DURATION_SECONDS.with_label_values(&[op]);
     }
+    let _ = SPFRESH_BATCH_INSERT_ROUTE_DURATION_SECONDS.get_sample_count();
+    let _ = SPFRESH_BATCH_INSERT_WRITE_DURATION_SECONDS.get_sample_count();
     let _ = SPFRESH_BATCH_INSERT_RECORDS_TOTAL
         .with_label_values(&["ok"])
         .get();
@@ -346,5 +410,21 @@ pub(crate) fn option_result_label<T>(res: &crate::store_error::Result<Option<T>>
         Ok(Some(_)) => "ok",
         Ok(None) => "not_found",
         Err(_) => "err",
+    }
+}
+
+#[inline]
+pub(crate) fn partition_state_label(state: crate::partition_meta::PartitionState) -> &'static str {
+    use crate::partition_meta::PartitionState;
+
+    match state {
+        PartitionState::Missing => "missing",
+        PartitionState::Ready => "ready",
+        PartitionState::Splitting => "splitting",
+        PartitionState::Merging => "merging",
+        PartitionState::Updating => "updating",
+        PartitionState::DrainingForSplit => "draining_for_split",
+        PartitionState::AddingLevel => "adding_level",
+        PartitionState::DeletingForSplit => "deleting_for_split",
     }
 }

@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     convert::TryInto,
     sync::Arc,
 };
@@ -12,6 +12,7 @@ use tikv_client::{BoundRange, Key, TimestampExt, transaction::Mutation};
 
 use crate::{
     DistanceMetric, Vector, VectorRef,
+    cache_eviction::{QueueEvictAction, QueuesByLevel, evict_one_from_queue},
     childkey::ChildKey,
     encoding::{
         PartitionMetaItem, decode_partition_centroid_value, decode_partition_hints_value,
@@ -95,10 +96,9 @@ impl CachedPartitionKey {
     }
 }
 
-#[derive(Default)]
 struct TxnPartitionCache {
     // Root is always visited during search/routing, but a single operation may
-    // touch many other partitions. Keep root cached outside the LRU so it
+    // touch many other partitions. Keep root cached outside the main cache so it
     // cannot be evicted by a wide traversal.
     //
     // Root can be loaded with `exclude_leaf_vectors = true` during insert
@@ -106,8 +106,12 @@ struct TxnPartitionCache {
     // Keep both shapes independently.
     root_with_leaf_vectors: Option<Arc<Partition>>,
     root_without_leaf_vectors: Option<Arc<Partition>>,
-    entries: HashMap<CachedPartitionKey, Arc<Partition>>,
-    lru_order: VecDeque<CachedPartitionKey>,
+    // Non-root partitions are tracked in per-level FIFO queues (leaf to root)
+    // with a per-entry reference bit for second-chance eviction. The queues are
+    // intentionally approximate (stale keys, duplicates) and cleaned up lazily
+    // on eviction.
+    entries: HashMap<CachedPartitionKey, TxnPartitionCacheEntry>,
+    queues_by_level: QueuesByLevel<CachedPartitionKey>,
 }
 
 impl TxnPartitionCache {
@@ -119,11 +123,9 @@ impl TxnPartitionCache {
             };
         }
 
-        let partition = self.entries.get(&key).cloned();
-        if partition.is_some() {
-            self.touch(key);
-        }
-        partition
+        let entry = self.entries.get_mut(&key)?;
+        entry.referenced = true;
+        Some(entry.partition.clone())
     }
 
     fn insert(&mut self, key: CachedPartitionKey, partition: Arc<Partition>) {
@@ -139,21 +141,34 @@ impl TxnPartitionCache {
             return;
         }
 
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.entries.entry(key) {
-            entry.insert(partition);
-            self.touch(key);
-            return;
+        let level = partition.level();
+
+        match self.entries.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                let entry = occupied.get_mut();
+                let old_level = entry.level;
+                entry.partition = partition;
+                entry.level = level;
+                entry.referenced = true;
+                if old_level != level {
+                    self.queues_by_level.queue_for_level(level).push_back(key);
+                }
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(TxnPartitionCacheEntry {
+                    partition,
+                    level,
+                    referenced: true,
+                });
+                self.queues_by_level.queue_for_level(level).push_back(key);
+            }
         }
 
-        while self.entries.len() >= TXN_PARTITION_CACHE_CAPACITY {
-            let Some(oldest) = self.lru_order.pop_front() else {
+        while self.entries.len() > TXN_PARTITION_CACHE_CAPACITY {
+            if !self.evict_one() {
                 break;
-            };
-            self.entries.remove(&oldest);
+            }
         }
-
-        self.entries.insert(key, partition);
-        self.lru_order.push_back(key);
     }
 
     fn remove_partition(&mut self, partition_key: PartitionKey) {
@@ -167,32 +182,69 @@ impl TxnPartitionCache {
                 true => self.root_without_leaf_vectors = None,
                 false => self.root_with_leaf_vectors = None,
             }
-            // Be defensive: ensure the root never lives in the regular LRU map
+            // Be defensive: ensure the root never lives in the regular cache map
             // (e.g. if older code inserted it there).
             let _ = self.entries.remove(&key);
-            if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
-                self.lru_order.remove(pos);
-            }
             return;
         }
 
-        if self.entries.remove(&key).is_some() {
-            if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
-                self.lru_order.remove(pos);
+        let _ = self.entries.remove(&key);
+    }
+
+    fn evict_one(&mut self) -> bool {
+        for (level, queue) in self.queues_by_level.iter_mut() {
+            if Self::evict_from_queue(&mut self.entries, queue, level) {
+                return true;
             }
         }
+
+        false
     }
 
-    fn touch(&mut self, key: CachedPartitionKey) {
-        if key.partition_key == ROOT_KEY {
-            return;
-        }
+    // Queue entries are intentionally approximate: stale keys, duplicates, and
+    // entries whose level changed are cleaned up lazily on eviction.
+    fn evict_from_queue(
+        entries: &mut HashMap<CachedPartitionKey, TxnPartitionCacheEntry>,
+        queue: &mut VecDeque<CachedPartitionKey>,
+        expected_level: Level,
+    ) -> bool {
+        evict_one_from_queue(queue, |cache_key| {
+            let mut occupied = match entries.entry(cache_key) {
+                Entry::Occupied(occupied) => occupied,
+                Entry::Vacant(_) => return QueueEvictAction::Skip,
+            };
 
-        if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
-            self.lru_order.remove(pos);
-        }
-        self.lru_order.push_back(key);
+            {
+                let entry = occupied.get_mut();
+                if entry.level != expected_level {
+                    return QueueEvictAction::Skip;
+                }
+                if std::mem::replace(&mut entry.referenced, false) {
+                    return QueueEvictAction::Requeue;
+                }
+            }
+
+            let _ = occupied.remove_entry();
+            QueueEvictAction::Evicted
+        })
     }
+}
+
+impl Default for TxnPartitionCache {
+    fn default() -> Self {
+        Self {
+            root_with_leaf_vectors: None,
+            root_without_leaf_vectors: None,
+            entries: HashMap::with_capacity(TXN_PARTITION_CACHE_CAPACITY),
+            queues_by_level: QueuesByLevel::default(),
+        }
+    }
+}
+
+struct TxnPartitionCacheEntry {
+    partition: Arc<Partition>,
+    level: Level,
+    referenced: bool,
 }
 
 impl<'a> KvTxn<'a> {
@@ -229,6 +281,19 @@ impl<'a> KvTxn<'a> {
 
 #[async_trait]
 impl Txn for KvTxn<'_> {
+    fn enable_txn_partition_cache(&mut self) {
+        if self.process_cache.is_some() {
+            // `KvTxn` intentionally does not enable the txn cache when a
+            // process-local cache is present. Snapshot transactions are
+            // expected to rely on the process cache instead.
+            return;
+        }
+
+        if self.partition_cache.is_none() {
+            self.partition_cache = Some(TxnPartitionCache::default());
+        }
+    }
+
     async fn get_partition_metadata(
         &mut self,
         partition_key: PartitionKey,
@@ -772,7 +837,7 @@ impl KvTxn<'_> {
         state_details: &PartitionStateDetails,
     ) {
         self.partition_state_cache
-            .insert(partition_key, (level, state_details.clone()));
+            .insert(partition_key, (level, *state_details));
     }
 
     #[inline]
@@ -782,7 +847,7 @@ impl KvTxn<'_> {
     ) -> Option<(Level, PartitionStateDetails)> {
         self.partition_state_cache
             .get(&partition_key)
-            .map(|(level, details)| (*level, details.clone()))
+            .map(|(level, details)| (*level, *details))
     }
 
     fn decode_partition_state_value_and_cache(
@@ -1055,7 +1120,7 @@ impl KvTxn<'_> {
             })?;
 
         item.level = partition.metadata().level;
-        item.state_details = partition.metadata().state_details.clone();
+        item.state_details = partition.metadata().state_details;
         item.count = partition.count();
         Ok(())
     }
@@ -1433,9 +1498,9 @@ mod tests {
         create_ready_leaf_partition(store, partition_key, 3).await
     }
 
-    fn make_partition_for_cache() -> Arc<Partition> {
+    fn make_partition_for_cache(level: Level) -> Arc<Partition> {
         Arc::new(Partition::new(
-            PartitionMetadata::new_ready(LEAF_LEVEL, Vector::copy_from_f32(&[1.0])),
+            PartitionMetadata::new_ready(level, Vector::copy_from_f32(&[1.0])),
             Vec::new(),
             Vec::new(),
         ))
@@ -1447,15 +1512,15 @@ mod tests {
 
         cache.insert(
             CachedPartitionKey::new(ROOT_KEY, false /* exclude_leaf_vectors */),
-            make_partition_for_cache(),
+            make_partition_for_cache(LEAF_LEVEL),
         );
 
-        // Fill the LRU with non-root partitions.
+        // Fill the cache with non-root partitions.
         for i in 0..TXN_PARTITION_CACHE_CAPACITY {
             let pk = 2_u64 + i as u64;
             cache.insert(
                 CachedPartitionKey::new(pk, false /* exclude_leaf_vectors */),
-                make_partition_for_cache(),
+                make_partition_for_cache(LEAF_LEVEL),
             );
         }
 
@@ -1464,7 +1529,7 @@ mod tests {
         let pk_new = 2_u64 + TXN_PARTITION_CACHE_CAPACITY as u64;
         cache.insert(
             CachedPartitionKey::new(pk_new, false /* exclude_leaf_vectors */),
-            make_partition_for_cache(),
+            make_partition_for_cache(LEAF_LEVEL),
         );
 
         assert!(
@@ -1496,11 +1561,11 @@ mod tests {
 
         cache.insert(
             CachedPartitionKey::new(ROOT_KEY, false /* exclude_leaf_vectors */),
-            make_partition_for_cache(),
+            make_partition_for_cache(LEAF_LEVEL),
         );
         cache.insert(
             CachedPartitionKey::new(ROOT_KEY, true /* exclude_leaf_vectors */),
-            make_partition_for_cache(),
+            make_partition_for_cache(LEAF_LEVEL),
         );
 
         cache.remove_partition(ROOT_KEY);
@@ -1517,6 +1582,73 @@ mod tests {
                     ROOT_KEY, true // exclude_leaf_vectors
                 ))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_txn_partition_cache_lower_level_churn_does_not_evict_higher_level() {
+        let mut cache = TxnPartitionCache::default();
+        let high_level_key: PartitionKey = 2;
+        cache.insert(
+            CachedPartitionKey::new(high_level_key, false /* exclude_leaf_vectors */),
+            make_partition_for_cache(LEAF_LEVEL + 1),
+        );
+
+        // Overfill with leaf partitions: eviction should always prefer leaf
+        // entries over higher levels.
+        for i in 0..TXN_PARTITION_CACHE_CAPACITY {
+            let pk = 3_u64 + i as u64;
+            cache.insert(
+                CachedPartitionKey::new(pk, false /* exclude_leaf_vectors */),
+                make_partition_for_cache(LEAF_LEVEL),
+            );
+        }
+
+        assert!(
+            cache
+                .get(CachedPartitionKey::new(
+                    high_level_key,
+                    false // exclude_leaf_vectors
+                ))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(CachedPartitionKey::new(
+                    3, false // exclude_leaf_vectors
+                ))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_txn_partition_cache_level_change_skips_stale_queue_entry() {
+        let mut cache = TxnPartitionCache::default();
+        let partition_key: PartitionKey = 2;
+        cache.insert(
+            CachedPartitionKey::new(partition_key, false /* exclude_leaf_vectors */),
+            make_partition_for_cache(LEAF_LEVEL),
+        );
+        cache.insert(
+            CachedPartitionKey::new(partition_key, false /* exclude_leaf_vectors */),
+            make_partition_for_cache(LEAF_LEVEL + 1),
+        );
+
+        for i in 0..TXN_PARTITION_CACHE_CAPACITY {
+            let pk = 3_u64 + i as u64;
+            cache.insert(
+                CachedPartitionKey::new(pk, false /* exclude_leaf_vectors */),
+                make_partition_for_cache(LEAF_LEVEL),
+            );
+        }
+
+        assert!(
+            cache
+                .get(CachedPartitionKey::new(
+                    partition_key,
+                    false // exclude_leaf_vectors
+                ))
+                .is_some()
         );
     }
 
@@ -1820,7 +1952,7 @@ mod tests {
 
         let mut to_search = [PartitionToSearch {
             level: metadata.level,
-            state_details: metadata.state_details.clone(),
+            state_details: metadata.state_details,
             ..default_partition_to_search(p_key)
         }];
         let child_key_0_for_assert = child_keys[0].clone(); // Clone for assertion
@@ -1870,7 +2002,7 @@ mod tests {
 
         let mut to_search = [PartitionToSearch {
             level: metadata.level,
-            state_details: metadata.state_details.clone(),
+            state_details: metadata.state_details,
             ..default_partition_to_search(p_key)
         }];
 

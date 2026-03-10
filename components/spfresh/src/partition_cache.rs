@@ -20,6 +20,7 @@ use dashmap::{DashMap, mapref::entry::Entry};
 use tikv_util::sys::SysQuota;
 
 use crate::{
+    cache_eviction::{QueueEvictAction, QueuesByLevel, evict_one_from_queue},
     index_manager::IndexKey,
     partition::Partition,
     partition_meta::{Level, PartitionKey},
@@ -103,21 +104,10 @@ impl CacheEntry {
 struct EvictState {
     total_bytes: usize,
     total_entries: usize,
-    // Queue by level index. We intentionally use a `Vec` instead of a map
-    // because SPFresh tree height is small, so direct indexing is cheaper and
-    // simpler on the eviction hot path.
-    queues_by_level: Vec<VecDeque<PartitionCacheKey>>,
+    queues_by_level: QueuesByLevel<PartitionCacheKey>,
 }
 
 impl EvictState {
-    fn queue_for_level(&mut self, level: Level) -> &mut VecDeque<PartitionCacheKey> {
-        let index = level as usize;
-        if self.queues_by_level.len() <= index {
-            self.queues_by_level.resize_with(index + 1, VecDeque::new);
-        }
-        &mut self.queues_by_level[index]
-    }
-
     fn clear(&mut self) {
         self.total_bytes = 0;
         self.total_entries = 0;
@@ -247,7 +237,10 @@ impl PartitionCache {
                     .saturating_add(estimated_bytes);
 
                 if old_level != level {
-                    state.queue_for_level(level).push_back(cache_key);
+                    state
+                        .queues_by_level
+                        .queue_for_level(level)
+                        .push_back(cache_key);
                 }
             }
             Entry::Vacant(vacant) => {
@@ -259,7 +252,10 @@ impl PartitionCache {
                 ));
                 state.total_bytes = state.total_bytes.saturating_add(estimated_bytes);
                 state.total_entries = state.total_entries.saturating_add(1);
-                state.queue_for_level(level).push_back(cache_key);
+                state
+                    .queues_by_level
+                    .queue_for_level(level)
+                    .push_back(cache_key);
             }
         }
 
@@ -320,11 +316,11 @@ impl PartitionCache {
     }
 
     fn evict_one_locked(&self, state: &mut EvictState) -> bool {
-        for (level, queue) in state.queues_by_level.iter_mut().enumerate() {
+        for (level, queue) in state.queues_by_level.iter_mut() {
             if Self::evict_from_queue(
                 &self.entries,
                 queue,
-                level as Level,
+                level,
                 &mut state.total_bytes,
                 &mut state.total_entries,
             ) {
@@ -344,35 +340,28 @@ impl PartitionCache {
         total_bytes: &mut usize,
         total_entries: &mut usize,
     ) -> bool {
-        while let Some(cache_key) = queue.pop_front() {
+        evict_one_from_queue(queue, |cache_key| {
             let occupied = match entries.entry(cache_key) {
                 Entry::Occupied(occupied) => occupied,
-                Entry::Vacant(_) => continue,
+                Entry::Vacant(_) => return QueueEvictAction::Skip,
             };
 
             let decision = {
                 let entry = occupied.get();
                 if entry.level != expected_level {
-                    None
-                } else if entry.referenced.swap(false, Ordering::Relaxed) {
-                    queue.push_back(cache_key);
-                    None
-                } else {
-                    Some(entry.weight_bytes)
+                    return QueueEvictAction::Skip;
                 }
-            };
-
-            let Some(weight_bytes) = decision else {
-                continue;
+                if entry.referenced.swap(false, Ordering::Relaxed) {
+                    return QueueEvictAction::Requeue;
+                }
+                entry.weight_bytes
             };
 
             let _ = occupied.remove_entry();
-            *total_bytes = total_bytes.saturating_sub(weight_bytes);
+            *total_bytes = total_bytes.saturating_sub(decision);
             *total_entries = total_entries.saturating_sub(1);
-            return true;
-        }
-
-        false
+            QueueEvictAction::Evicted
+        })
     }
 
     fn update_metrics(

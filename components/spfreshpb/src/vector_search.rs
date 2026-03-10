@@ -561,10 +561,9 @@ pub struct VectorSearchRequest {
     pub top_k: u32,
     pub query_vector_f32_le: ::std::vec::Vec<u8>,
     pub required_columns: ::protobuf::RepeatedField<ColumnInfo>,
-    pub max_batches: u32,
     pub oversample_factor: u32,
-    pub debug: bool,
     pub base_beam_size: u32,
+    pub read_only: bool,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -707,22 +706,7 @@ impl VectorSearchRequest {
         ::std::mem::replace(&mut self.required_columns, ::protobuf::RepeatedField::new())
     }
 
-    // uint32 max_batches = 8;
-
-
-    pub fn get_max_batches(&self) -> u32 {
-        self.max_batches
-    }
-    pub fn clear_max_batches(&mut self) {
-        self.max_batches = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_max_batches(&mut self, v: u32) {
-        self.max_batches = v;
-    }
-
-    // uint32 oversample_factor = 9;
+    // uint32 oversample_factor = 8;
 
 
     pub fn get_oversample_factor(&self) -> u32 {
@@ -737,22 +721,7 @@ impl VectorSearchRequest {
         self.oversample_factor = v;
     }
 
-    // bool debug = 10;
-
-
-    pub fn get_debug(&self) -> bool {
-        self.debug
-    }
-    pub fn clear_debug(&mut self) {
-        self.debug = false;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_debug(&mut self, v: bool) {
-        self.debug = v;
-    }
-
-    // uint32 base_beam_size = 11;
+    // uint32 base_beam_size = 9;
 
 
     pub fn get_base_beam_size(&self) -> u32 {
@@ -765,6 +734,21 @@ impl VectorSearchRequest {
     // Param is passed by value, moved
     pub fn set_base_beam_size(&mut self, v: u32) {
         self.base_beam_size = v;
+    }
+
+    // bool read_only = 10;
+
+
+    pub fn get_read_only(&self) -> bool {
+        self.read_only
+    }
+    pub fn clear_read_only(&mut self) {
+        self.read_only = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_read_only(&mut self, v: bool) {
+        self.read_only = v;
     }
 }
 
@@ -828,28 +812,21 @@ impl ::protobuf::Message for VectorSearchRequest {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint32()?;
-                    self.max_batches = tmp;
+                    self.oversample_factor = tmp;
                 },
                 9 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint32()?;
-                    self.oversample_factor = tmp;
+                    self.base_beam_size = tmp;
                 },
                 10 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_bool()?;
-                    self.debug = tmp;
-                },
-                11 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint32()?;
-                    self.base_beam_size = tmp;
+                    self.read_only = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -885,17 +862,14 @@ impl ::protobuf::Message for VectorSearchRequest {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
-        if self.max_batches != 0 {
-            my_size += ::protobuf::rt::value_size(8, self.max_batches, ::protobuf::wire_format::WireTypeVarint);
-        }
         if self.oversample_factor != 0 {
-            my_size += ::protobuf::rt::value_size(9, self.oversample_factor, ::protobuf::wire_format::WireTypeVarint);
-        }
-        if self.debug != false {
-            my_size += 2;
+            my_size += ::protobuf::rt::value_size(8, self.oversample_factor, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.base_beam_size != 0 {
-            my_size += ::protobuf::rt::value_size(11, self.base_beam_size, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(9, self.base_beam_size, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.read_only != false {
+            my_size += 2;
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -926,17 +900,14 @@ impl ::protobuf::Message for VectorSearchRequest {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
-        if self.max_batches != 0 {
-            os.write_uint32(8, self.max_batches)?;
-        }
         if self.oversample_factor != 0 {
-            os.write_uint32(9, self.oversample_factor)?;
-        }
-        if self.debug != false {
-            os.write_bool(10, self.debug)?;
+            os.write_uint32(8, self.oversample_factor)?;
         }
         if self.base_beam_size != 0 {
-            os.write_uint32(11, self.base_beam_size)?;
+            os.write_uint32(9, self.base_beam_size)?;
+        }
+        if self.read_only != false {
+            os.write_bool(10, self.read_only)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1016,24 +987,19 @@ impl ::protobuf::Message for VectorSearchRequest {
                     |m: &mut VectorSearchRequest| { &mut m.required_columns },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
-                    "max_batches",
-                    |m: &VectorSearchRequest| { &m.max_batches },
-                    |m: &mut VectorSearchRequest| { &mut m.max_batches },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "oversample_factor",
                     |m: &VectorSearchRequest| { &m.oversample_factor },
                     |m: &mut VectorSearchRequest| { &mut m.oversample_factor },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
-                    "debug",
-                    |m: &VectorSearchRequest| { &m.debug },
-                    |m: &mut VectorSearchRequest| { &mut m.debug },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "base_beam_size",
                     |m: &VectorSearchRequest| { &m.base_beam_size },
                     |m: &mut VectorSearchRequest| { &mut m.base_beam_size },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "read_only",
+                    |m: &VectorSearchRequest| { &m.read_only },
+                    |m: &mut VectorSearchRequest| { &mut m.read_only },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<VectorSearchRequest>(
                     "VectorSearchRequest",
@@ -1064,10 +1030,9 @@ impl ::protobuf::Clear for VectorSearchRequest {
         self.top_k = 0;
         self.query_vector_f32_le.clear();
         self.required_columns.clear();
-        self.max_batches = 0;
         self.oversample_factor = 0;
-        self.debug = false;
         self.base_beam_size = 0;
+        self.read_only = false;
         self.unknown_fields.clear();
     }
 }
@@ -1084,10 +1049,9 @@ impl ::protobuf::PbPrint for VectorSearchRequest {
         ::protobuf::PbPrint::fmt(&self.top_k, "top_k", buf);
         ::protobuf::PbPrint::fmt(&self.query_vector_f32_le, "query_vector_f32_le", buf);
         ::protobuf::PbPrint::fmt(&self.required_columns, "required_columns", buf);
-        ::protobuf::PbPrint::fmt(&self.max_batches, "max_batches", buf);
         ::protobuf::PbPrint::fmt(&self.oversample_factor, "oversample_factor", buf);
-        ::protobuf::PbPrint::fmt(&self.debug, "debug", buf);
         ::protobuf::PbPrint::fmt(&self.base_beam_size, "base_beam_size", buf);
+        ::protobuf::PbPrint::fmt(&self.read_only, "read_only", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1105,10 +1069,9 @@ impl ::std::fmt::Debug for VectorSearchRequest {
         ::protobuf::PbPrint::fmt(&self.top_k, "top_k", &mut s);
         ::protobuf::PbPrint::fmt(&self.query_vector_f32_le, "query_vector_f32_le", &mut s);
         ::protobuf::PbPrint::fmt(&self.required_columns, "required_columns", &mut s);
-        ::protobuf::PbPrint::fmt(&self.max_batches, "max_batches", &mut s);
         ::protobuf::PbPrint::fmt(&self.oversample_factor, "oversample_factor", &mut s);
-        ::protobuf::PbPrint::fmt(&self.debug, "debug", &mut s);
         ::protobuf::PbPrint::fmt(&self.base_beam_size, "base_beam_size", &mut s);
+        ::protobuf::PbPrint::fmt(&self.read_only, "read_only", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -2188,28 +2151,28 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x04flag\x18\x06\x20\x01(\x05B\0\x12\x0f\n\x05elems\x18\x07\x20\x03(\tB\
     \0\x12\x15\n\x0bdefault_val\x18\x08\x20\x01(\x0cB\0\x12\x13\n\tpk_handle\
     \x18\x15\x20\x01(\x08B\0\x12\x0f\n\x05array\x18\x16\x20\x01(\x08B\0:\0\"\
-    \xa2\x02\n\x13VectorSearchRequest\x12\x15\n\x0bkeyspace_id\x18\x01\x20\
+    \x8f\x02\n\x13VectorSearchRequest\x12\x15\n\x0bkeyspace_id\x18\x01\x20\
     \x01(\rB\0\x12\x12\n\x08table_id\x18\x02\x20\x01(\x03B\0\x12\x12\n\x08in\
     dex_id\x18\x03\x20\x01(\x03B\0\x12\x12\n\x08start_ts\x18\x04\x20\x01(\
     \x04B\0\x12\x0f\n\x05top_k\x18\x05\x20\x01(\rB\0\x12\x1d\n\x13query_vect\
     or_f32_le\x18\x06\x20\x01(\x0cB\0\x12'\n\x10required_columns\x18\x07\x20\
-    \x03(\x0b2\x0b.ColumnInfoB\0\x12\x15\n\x0bmax_batches\x18\x08\x20\x01(\r\
-    B\0\x12\x1b\n\x11oversample_factor\x18\t\x20\x01(\rB\0\x12\x0f\n\x05debu\
-    g\x18\n\x20\x01(\x08B\0\x12\x18\n\x0ebase_beam_size\x18\x0b\x20\x01(\rB\
-    \0:\0\"_\n\x14VectorSearchResponse\x12\x20\n\x04rows\x18\x01\x20\x03(\
-    \x0b2\x10.VectorSearchRowB\0\x12#\n\x05stats\x18\x02\x20\x01(\x0b2\x12.V\
-    ectorSearchStatsB\0:\0\"X\n\x0fVectorSearchRow\x12\x16\n\x0chandle_bytes\
-    \x18\x01\x20\x01(\x0cB\0\x12\x12\n\x08distance\x18\x02\x20\x01(\x02B\0\
-    \x12\x17\n\rcolumn_values\x18\x03\x20\x03(\x0cB\0:\0\"\xd3\x02\n\x11Vect\
-    orSearchStats\x12\x1c\n\x12partitions_scanned\x18\x01\x20\x01(\x04B\0\
-    \x12\x19\n\x0fvectors_scanned\x18\x02\x20\x01(\x04B\0\x12\x1b\n\x11table\
-    _lookup_keys\x18\x03\x20\x01(\x04B\0\x12\x1c\n\x12table_lookup_bytes\x18\
-    \x04\x20\x01(\x04B\0\x12\x17\n\rpermit_micros\x18\x05\x20\x01(\x04B\0\
-    \x12\x17\n\rconfig_micros\x18\x06\x20\x01(\x04B\0\x12\x1b\n\x11index_ope\
-    n_micros\x18\x07\x20\x01(\x04B\0\x12\x17\n\rsearch_micros\x18\x08\x20\
-    \x01(\x04B\0\x12\x1d\n\x13table_lookup_micros\x18\t\x20\x01(\x04B\0\x12\
-    \x1f\n\x15tikv_client_rpc_count\x18\n\x20\x01(\x04B\0\x12\x20\n\x16tikv_\
-    client_rpc_micros\x18\x0b\x20\x01(\x04B\0:\0B\0b\x06proto3\
+    \x03(\x0b2\x0b.ColumnInfoB\0\x12\x1b\n\x11oversample_factor\x18\x08\x20\
+    \x01(\rB\0\x12\x18\n\x0ebase_beam_size\x18\t\x20\x01(\rB\0\x12\x13\n\tre\
+    ad_only\x18\n\x20\x01(\x08B\0:\0\"_\n\x14VectorSearchResponse\x12\x20\n\
+    \x04rows\x18\x01\x20\x03(\x0b2\x10.VectorSearchRowB\0\x12#\n\x05stats\
+    \x18\x02\x20\x01(\x0b2\x12.VectorSearchStatsB\0:\0\"X\n\x0fVectorSearchR\
+    ow\x12\x16\n\x0chandle_bytes\x18\x01\x20\x01(\x0cB\0\x12\x12\n\x08distan\
+    ce\x18\x02\x20\x01(\x02B\0\x12\x17\n\rcolumn_values\x18\x03\x20\x03(\x0c\
+    B\0:\0\"\xd3\x02\n\x11VectorSearchStats\x12\x1c\n\x12partitions_scanned\
+    \x18\x01\x20\x01(\x04B\0\x12\x19\n\x0fvectors_scanned\x18\x02\x20\x01(\
+    \x04B\0\x12\x1b\n\x11table_lookup_keys\x18\x03\x20\x01(\x04B\0\x12\x1c\n\
+    \x12table_lookup_bytes\x18\x04\x20\x01(\x04B\0\x12\x17\n\rpermit_micros\
+    \x18\x05\x20\x01(\x04B\0\x12\x17\n\rconfig_micros\x18\x06\x20\x01(\x04B\
+    \0\x12\x1b\n\x11index_open_micros\x18\x07\x20\x01(\x04B\0\x12\x17\n\rsea\
+    rch_micros\x18\x08\x20\x01(\x04B\0\x12\x1d\n\x13table_lookup_micros\x18\
+    \t\x20\x01(\x04B\0\x12\x1f\n\x15tikv_client_rpc_count\x18\n\x20\x01(\x04\
+    B\0\x12\x20\n\x16tikv_client_rpc_micros\x18\x0b\x20\x01(\x04B\0:\0B\0b\
+    \x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

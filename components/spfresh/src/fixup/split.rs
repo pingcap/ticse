@@ -13,7 +13,9 @@ use crate::{
     index::{Context, SearchOptions},
     kmeans::BalancedKmeans,
     partition::{Partition, ROOT_KEY},
-    partition_meta::{INVALID_KEY, Level, PartitionKey, PartitionMetadata, PartitionState},
+    partition_meta::{
+        INVALID_KEY, LEAF_LEVEL, Level, PartitionKey, PartitionMetadata, PartitionState,
+    },
     search_set::SearchSet,
     store::{MoveSourceBatch, PartitionMetadataToGet},
     store_error,
@@ -258,13 +260,25 @@ impl FixupWorker {
             return Ok(());
         }
 
+        let start_vector_count = partition.count();
+        crate::metrics::SPFRESH_SPLIT_FIXUP_START_VECTORS
+            .with_label_values(&[
+                if metadata.level == LEAF_LEVEL {
+                    "true"
+                } else {
+                    "false"
+                },
+                crate::metrics::partition_state_label(metadata.state_details.state),
+            ])
+            .observe(start_vector_count as f64);
+
         info!(
             "starting split fixup for partition {} (parent={}, level={}, state={}, vectors={})",
             partition_key,
             parent_partition_key,
             metadata.level,
             metadata.state_details,
-            partition.count(),
+            start_vector_count,
         );
 
         // State: Ready -> Splitting
@@ -284,7 +298,7 @@ impl FixupWorker {
 
             self.update_metadata(partition_key, &metadata, &expected)
                 .await?;
-            partition.metadata_mut().state_details = metadata.state_details.clone();
+            partition.metadata_mut().state_details = metadata.state_details;
 
             info!(
                 "splitting partition {} with {} vectors (parent={}, state={})",
@@ -362,7 +376,7 @@ impl FixupWorker {
                     .make_draining_for_split(left_partition_key, right_partition_key);
                 self.update_metadata(partition_key, &metadata, &expected)
                     .await?;
-                partition.metadata_mut().state_details = metadata.state_details.clone();
+                partition.metadata_mut().state_details = metadata.state_details;
 
                 // Reloads the partition, in case new vectors have been added to it while
                 // creating the target partitions. Now that the partition is in the
@@ -2469,7 +2483,7 @@ mod tests {
         .await;
 
         let source = ctx.index.store.try_get_partition(p_key).await.unwrap();
-        let state = source.metadata().state_details.clone();
+        let state = source.metadata().state_details;
         let targets = [state.target1, state.target2];
         assert!(targets[0] != INVALID_KEY && targets[1] != INVALID_KEY);
 

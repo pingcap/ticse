@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -368,6 +371,7 @@ pub struct Index {
     fixup_close_tx: watch::Sender<()>,
     fixup_close_rx: watch::Receiver<()>,
     fixups: Arc<FixupProcessor>,
+    fixup_workers_started: AtomicBool,
 }
 
 impl Drop for Index {
@@ -648,12 +652,8 @@ impl Index {
                 is_deterministic,
                 max_fixups,
             )),
+            fixup_workers_started: AtomicBool::new(false),
         });
-
-        index
-            .fixups
-            .start_workers(index.options.max_workers, index.fixup_close_rx.clone())
-            .await;
 
         Ok(index)
     }
@@ -784,6 +784,7 @@ impl Index {
         let start = Instant::now();
         let res: Result<()> = async {
             self.validate_query_dims(vec)?;
+            self.start_fixup_workers().await;
             self.setup_insert_context(ctx, LEAF_LEVEL);
             ctx.query
                 .init_for_insert(self.distance_metric, vec, &self.rot);
@@ -852,7 +853,9 @@ impl Index {
         let res: Result<()> = async {
             use std::collections::BTreeMap;
 
+            self.start_fixup_workers().await;
             self.setup_insert_context(ctx, LEAF_LEVEL);
+            ctx.txn.enable_txn_partition_cache();
 
             // Route all records first without acquiring metadata locks. This keeps lock
             // hold time short and lets the write phase lock *all* touched partition
@@ -863,39 +866,47 @@ impl Index {
             //
             // We store already-encoded vector values so we can avoid re-running ROT
             // + normalization a second time during the write phase.
-            let mut route_updater = BatchInsertRouteUpdater::new();
             let mut routed: BTreeMap<PartitionKey, RoutedPartitionBatch> = BTreeMap::new();
-            for (vec, key) in records {
-                record_count += 1;
-                self.validate_query_dims(vec.as_ref())?;
-                ctx.query
-                    .init_for_insert(self.distance_metric, vec.as_ref(), &self.rot);
+            {
+                let _route_timer =
+                    crate::metrics::SPFRESH_BATCH_INSERT_ROUTE_DURATION_SECONDS.start_timer();
+                let mut route_updater = BatchInsertRouteUpdater::new();
 
-                let result = self
-                    .search_for_update_helper(
-                        ctx,
-                        &mut route_updater,
-                        None,
-                        self.options.max_insert_attempts,
-                    )
-                    .await?
-                    .ok_or_else(|| {
-                        Error::Other(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            "insert failed to find a partition",
-                        )))
-                    })?;
-                let partition_key = result.child_key.to_partition_key()?;
-                let value = crate::encoding::encode_vector_value(ctx.query.transformed());
-                let entry = routed
-                    .entry(partition_key)
-                    .or_insert_with(|| RoutedPartitionBatch {
-                        parent_partition_key: result.parent_partition_key,
-                        records: Vec::new(),
-                    });
-                entry.records.push((ChildKey::VectorKey(key), value));
+                for (vec, key) in records {
+                    record_count += 1;
+                    self.validate_query_dims(vec.as_ref())?;
+                    ctx.query
+                        .init_for_insert(self.distance_metric, vec.as_ref(), &self.rot);
+
+                    let result = self
+                        .search_for_update_helper(
+                            ctx,
+                            &mut route_updater,
+                            None,
+                            self.options.max_insert_attempts,
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            Error::Other(Box::new(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                "insert failed to find a partition",
+                            )))
+                        })?;
+                    let partition_key = result.child_key.to_partition_key()?;
+                    let value = crate::encoding::encode_vector_value(ctx.query.transformed());
+                    let entry =
+                        routed
+                            .entry(partition_key)
+                            .or_insert_with(|| RoutedPartitionBatch {
+                                parent_partition_key: result.parent_partition_key,
+                                records: Vec::new(),
+                            });
+                    entry.records.push((ChildKey::VectorKey(key), value));
+                }
             }
 
+            let _write_timer =
+                crate::metrics::SPFRESH_BATCH_INSERT_WRITE_DURATION_SECONDS.start_timer();
             let level = ctx.level.saturating_sub(1);
             // The write phase can race with split/merge state transitions even if the
             // routing phase succeeded. Ensure we can always perform at least one
@@ -1209,6 +1220,7 @@ impl Index {
         let start = Instant::now();
         let res: Result<bool> = async {
             self.validate_query_dims(vec)?;
+            self.start_fixup_workers().await;
             self.setup_delete_context(ctx);
             ctx.query
                 .init_original(self.distance_metric, vec, &self.rot);
@@ -1256,6 +1268,9 @@ impl Index {
         let start = Instant::now();
         let res: Result<()> = async {
             self.validate_query_dims(vec)?;
+            if options.allow_fixups {
+                self.start_fixup_workers().await;
+            }
             self.setup_context(ctx, LEAF_LEVEL, options);
             ctx.query
                 .init_original(self.distance_metric, vec, &self.rot);
@@ -1285,6 +1300,7 @@ impl Index {
         let start = Instant::now();
         let res: Result<SearchResult> = async {
             self.validate_query_dims(vec)?;
+            self.start_fixup_workers().await;
             self.setup_insert_context(ctx, LEAF_LEVEL);
             ctx.query
                 .init_original(self.distance_metric, vec, &self.rot);
@@ -1357,6 +1373,7 @@ impl Index {
         let start = Instant::now();
         let res: Result<Option<SearchResult>> = async {
             self.validate_query_dims(vec)?;
+            self.start_fixup_workers().await;
             self.setup_delete_context(ctx);
             ctx.query
                 .init_original(self.distance_metric, vec, &self.rot);
@@ -1393,6 +1410,7 @@ impl Index {
     /// process_fixups waits until all pending fixups have been processed by
     /// background workers.
     pub async fn process_fixups(&self) {
+        self.start_fixup_workers().await;
         self.fixups.process(self.fixup_close_rx.clone()).await;
     }
 
@@ -1403,7 +1421,22 @@ impl Index {
         self.fixups.pending_count()
     }
 
-    /// force_split enqueues a split fixup.
+    /// Starts background fixup workers for this index instance.
+    ///
+    /// This is idempotent and is safe to call on hot paths. Read-only callers
+    /// that set `SearchOptions.allow_fixups=false` can skip calling this to
+    /// avoid spawning any background tasks.
+    pub async fn start_fixup_workers(&self) {
+        if self.fixup_workers_started.load(Ordering::Acquire) {
+            return;
+        }
+        self.fixups
+            .start_workers(self.options.max_workers, self.fixup_close_rx.clone())
+            .await;
+        self.fixup_workers_started.store(true, Ordering::Release);
+    }
+
+    /// add_split enqueues a split fixup.
     pub async fn add_split(
         &self,
         parent_partition_key: u64,
@@ -1415,7 +1448,7 @@ impl Index {
             .await;
     }
 
-    /// force_merge enqueues a merge fixup.
+    /// add_merge enqueues a merge fixup.
     pub async fn add_merge(
         &self,
         parent_partition_key: u64,
@@ -2039,6 +2072,10 @@ mod tests {
 
         #[async_trait]
         impl Txn for RejectOnceBatchWriteTxn<'_> {
+            fn enable_txn_partition_cache(&mut self) {
+                self.inner.enable_txn_partition_cache();
+            }
+
             async fn get_partition_metadata(
                 &mut self,
                 partition_key: PartitionKey,
@@ -2096,7 +2133,7 @@ mod tests {
                         partitions,
                         rejected: vec![crate::txn::BatchRejectedPartition {
                             partition_key: self.reject_partition_key,
-                            state_details: Some(self.reject_state_details.clone()),
+                            state_details: Some(self.reject_state_details),
                         }],
                     });
                 }
@@ -2184,7 +2221,6 @@ mod tests {
         store
             .run_transaction_typed({
                 let index = index.clone();
-                let reject_state = reject_state.clone();
                 let records = vec![
                     (Vector::copy_from_f32(&[0.1]), k1.clone()),
                     (Vector::copy_from_f32(&[0.2]), k2.clone()),

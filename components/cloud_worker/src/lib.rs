@@ -984,7 +984,7 @@ impl Default for Config {
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
-            spfresh_partition_cache_capacity: AbsoluteOrPercentSize::Percent(50.0),
+            spfresh_partition_cache_capacity: AbsoluteOrPercentSize::Percent(20.0),
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),

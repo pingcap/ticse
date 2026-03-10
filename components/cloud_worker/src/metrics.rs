@@ -237,6 +237,13 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref VECTOR_LOAD_TXN_RETRY_REASON_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_vector_load_txn_retry_reason_total",
+        "Total count of retried vector load transactions, by retry reason.",
+        &["reason"],
+    )
+    .unwrap();
+
     pub static ref VECTOR_LOAD_CHECKPOINT_WRITE_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "tikv_worker_vector_load_checkpoint_write_total",

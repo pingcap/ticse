@@ -331,6 +331,7 @@ impl VectorSearchManager {
         }
 
         let query_vector = decode_f32_le_bytes(&query_vector_f32_le, query_dims)?;
+        let allow_fixups = !req.get_read_only();
 
         let metric = parse_distance_metric(&cfg.distance_metric)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -380,6 +381,7 @@ impl VectorSearchManager {
             query_vector,
             max_results,
             effective_beam as usize,
+            allow_fixups,
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -854,6 +856,7 @@ async fn search_candidates(
     query_vector: Vec<f32>,
     max_results: usize,
     beam_size: usize,
+    allow_fixups: bool,
 ) -> Result<(Vec<Candidate>, spfresh::search_set::SearchStats), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     store
@@ -865,7 +868,7 @@ async fn search_candidates(
                 Box::pin(async move {
                     let query_vec = VectorRef::from_f32(&query_vector);
                     let mut opts = SearchOptions::new(beam_size);
-                    opts.allow_fixups = false; // TODO: fixups
+                    opts.allow_fixups = allow_fixups;
                     let mut ctx = SearchContext::new(txn, metric, LEAF_LEVEL);
                     let mut set = SearchSet::new();
                     set.max_results = max_results;
