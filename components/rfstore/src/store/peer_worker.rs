@@ -1154,66 +1154,67 @@ impl std::future::Future for ApplyFuture {
     type Output = ();
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let start = Instant::now_coarse();
 
-        let apply_ctx = APPLY_CTX_STATE.with_borrow_mut(|c| {
+        APPLY_CTX_STATE.with_borrow_mut(|c| {
             // SAFETY: this call is safe because we have already init the ApplyContext when
             // build the apply pool.
-            unsafe {
+            let apply_ctx = unsafe {
                 // NOTE: we can't directly use `c.assume_init_mut()` because the compile will
                 // argue the lifetime is not long enough for `apply_ctx`.
                 &mut *c.as_mut_ptr()
-            }
-        });
-        let mut count = 0;
-        let mut res = Poll::Ready(());
-        loop {
-            let mut batch = {
-                let mut pending_state = this.apply_task_state.lock().unwrap();
-                assert_eq!(pending_state.is_running, true);
-                match pending_state.pending_msgs.pop_front() {
-                    Some(t) => {
-                        // explicitly reschedule if this task runs for too long and there are still
-                        // pending tasks.
-                        if count > 0
-                            && start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION
-                        {
-                            let mut reschedule_fut = tokio::task::yield_now();
-                            if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
-                                pending_state.pending_msgs.push_front(t);
-                                drop(pending_state);
-                                res = Poll::Pending;
-                                break;
-                            }
-                        }
-                        t
-                    }
-                    None => {
-                        pending_state.is_running = false;
-                        break;
-                    }
-                }
             };
-            count += 1;
 
-            let mut applier = this.applier.lock().unwrap();
+            let start = Instant::now_coarse();
+            let mut count = 0;
+            let mut res = Poll::Ready(());
+            loop {
+                let mut batch = {
+                    let mut pending_state = this.apply_task_state.lock().unwrap();
+                    assert_eq!(pending_state.is_running, true);
+                    match pending_state.pending_msgs.pop_front() {
+                        Some(t) => {
+                            // explicitly reschedule if this task runs for too long and there are
+                            // still pending tasks.
+                            if count > 0
+                                && start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION
+                            {
+                                let mut reschedule_fut = tokio::task::yield_now();
+                                if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
+                                    pending_state.pending_msgs.push_front(t);
+                                    drop(pending_state);
+                                    res = Poll::Pending;
+                                    break;
+                                }
+                            }
+                            t
+                        }
+                        None => {
+                            pending_state.is_running = false;
+                            break;
+                        }
+                    }
+                };
+                count += 1;
 
-            MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Sub(batch.estimated_size));
-            let timer = Instant::now();
-            apply_ctx.apply_wait.observe(duration_to_sec(
-                timer.saturating_duration_since(batch.send_time),
-            ));
-            tikv_util::set_current_region(applier.region_id());
-            for msg in batch.msgs.drain(..) {
-                applier.handle_msg(apply_ctx, msg);
+                let mut applier = this.applier.lock().unwrap();
+
+                MEMTRACE_APPLY_INFLIGHT.trace(TraceEvent::Sub(batch.estimated_size));
+                let timer = Instant::now();
+                apply_ctx.apply_wait.observe(duration_to_sec(
+                    timer.saturating_duration_since(batch.send_time),
+                ));
+                tikv_util::set_current_region(applier.region_id());
+                for msg in batch.msgs.drain(..) {
+                    applier.handle_msg(apply_ctx, msg);
+                }
+
+                applier.update_memory_trace(&mut Default::default());
+                apply_ctx.maybe_flush_metrics();
             }
-
-            applier.update_memory_trace(&mut Default::default());
-            apply_ctx.maybe_flush_metrics();
-        }
-        let total_duration = start.saturating_elapsed_secs();
-        apply_ctx.fut_handle_batch_count.observe(count as f64);
-        apply_ctx.future_exec_dur.observe(total_duration);
-        res
+            let total_duration = start.saturating_elapsed_secs();
+            apply_ctx.fut_handle_batch_count.observe(count as f64);
+            apply_ctx.future_exec_dur.observe(total_duration);
+            res
+        })
     }
 }
