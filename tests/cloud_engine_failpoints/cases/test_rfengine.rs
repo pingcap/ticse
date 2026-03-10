@@ -2,18 +2,23 @@
 
 use std::{
     fs,
+    io::Read,
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
+use bytes::Buf;
 use pd_client::PdClient;
+use protobuf::Message;
 use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
 use test_cloud_server::{
     alloc_node_id_vec, client::MutateOptions, must_wait, oss::prepare_dfs, ServerCluster,
 };
-use test_rfstore::new_node_cluster;
+use test_rfstore::{must_get_equal, new_node_cluster};
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableSize, info, store::find_peer};
 
@@ -225,4 +230,163 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
     // Restart target node - should panic if rlog is lost
     cluster.stop_node(target_node_id);
     cluster.run_node(target_node_id).unwrap();
+}
+
+// This test builds the exact startup precondition behind the `wal_exists=false`
+// discussion:
+// 1. stop a follower and back up an older MANIFEST;
+// 2. restart it, append enough data to rotate WAL far beyond that MANIFEST;
+// 3. stop it again and restore the stale MANIFEST so `manifest_epoch + 1` no
+//    longer matches the WAL slot on disk;
+// 4. restart the follower and verify whether the cluster can repair it.
+//
+// The assertion we care about is cluster-level behavior after the bad local
+// startup: if restart succeeds, does Raft eventually catch the follower back
+// up?
+#[test]
+fn test_stale_manifest_restart_is_repaired_by_raft() {
+    let target_node_id = 1_u64;
+    let leader_node_id = 2_u64;
+    let write_count = 80_u64;
+
+    let mut cluster = new_node_cluster(0, 3);
+    cluster.cfg.raft_store.raft_log_gc_count_limit = Some(100_000);
+    cluster.cfg.raft_store.raft_log_gc_threshold = 200;
+    cluster.cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize::mb(20));
+    cluster.cfg.rfengine.target_file_size = ReadableSize::kb(1);
+    cluster.cfg.rfengine.rlog_soft_memory_limit = ReadableSize::kb(4);
+    cluster.run();
+
+    cluster.must_put(b"k0000", b"v0000");
+    let region = cluster.pd_client.get_region(b"k0000").unwrap();
+    let leader_peer = find_peer(&region, leader_node_id).cloned().unwrap();
+    let target_peer = find_peer(&region, target_node_id).cloned().unwrap();
+    cluster.must_transfer_leader(region.get_id(), leader_peer);
+
+    let target_dir = cluster.engine_dirs[&target_node_id].path().to_path_buf();
+    let manifest_path = target_dir.join("rfengine").join("MANIFEST");
+    let manifest_backup_path = target_dir.join("rfengine").join("MANIFEST.rollback");
+    let wal_dir = target_dir.join("wal");
+
+    cluster.stop_node(target_node_id);
+    fs::copy(&manifest_path, &manifest_backup_path).unwrap();
+    let backup_manifest_epoch = read_manifest_epoch(&manifest_backup_path);
+    cluster.run_node(target_node_id).unwrap();
+
+    for i in 1..=write_count {
+        let key = format!("catchup-k{:04}", i);
+        let value = format!("catchup-v{:04}", i).repeat(64);
+        cluster.must_put(key.as_bytes(), value.as_bytes());
+    }
+
+    let latest_key = format!("catchup-k{:04}", write_count).into_bytes();
+    let latest_value = format!("catchup-v{:04}", write_count)
+        .repeat(64)
+        .into_bytes();
+    must_get_equal(
+        &cluster.get_engine(target_node_id),
+        region.get_id(),
+        latest_key.as_slice(),
+        latest_value.as_slice(),
+    );
+
+    let expected_last_index = cluster
+        .raft_state(target_peer.get_id(), target_node_id)
+        .unwrap()
+        .get_last_index();
+    assert!(
+        expected_last_index > 0,
+        "target peer should have persisted some raft log before rollback"
+    );
+
+    cluster.stop_node(target_node_id);
+    fs::copy(&manifest_backup_path, &manifest_path).unwrap();
+
+    let skipped_epoch = backup_manifest_epoch + 1;
+    let wal_epochs = read_wal_epochs(&wal_dir);
+    assert!(
+        wal_epochs.iter().any(|epoch| *epoch > skipped_epoch),
+        "setup failed: no later WAL exists after manifest epoch {}: {:?}",
+        backup_manifest_epoch,
+        wal_epochs
+    );
+    assert_ne!(
+        read_wal_slot_epoch(&wal_dir, skipped_epoch),
+        Some(skipped_epoch),
+        "setup failed: WAL slot for epoch {} still points to the expected epoch, so wal_exists would not be false",
+        skipped_epoch
+    );
+
+    cluster.run_node(target_node_id).unwrap();
+
+    test_util::eventually(Duration::from_millis(100), Duration::from_secs(10), || {
+        cluster
+            .raft_state(target_peer.get_id(), target_node_id)
+            .map(|state| state.get_last_index() >= expected_last_index)
+            .unwrap_or(false)
+    });
+    must_get_equal(
+        &cluster.get_engine(target_node_id),
+        region.get_id(),
+        latest_key.as_slice(),
+        latest_value.as_slice(),
+    );
+
+    cluster.must_put(b"after-restart", b"after-restart");
+    must_get_equal(
+        &cluster.get_engine(target_node_id),
+        region.get_id(),
+        b"after-restart",
+        b"after-restart",
+    );
+}
+
+fn read_manifest_epoch(path: &Path) -> u32 {
+    let file_data = fs::read(path).unwrap();
+    let mut file_data = file_data.as_slice();
+    let mut epoch = 0;
+    while file_data.len() > 8 {
+        let _checksum = file_data.get_u32_le();
+        let length = file_data.get_u32_le() as usize;
+        if file_data.len() < length {
+            break;
+        }
+        let change_set_data = &file_data[..length];
+        let mut change_set = rfenginepb::ChangeSet::new();
+        change_set.merge_from_bytes(change_set_data).unwrap();
+        epoch = change_set.epoch_id;
+        file_data = &file_data[length..];
+    }
+    epoch
+}
+
+fn read_wal_epochs(wal_dir: &Path) -> Vec<u32> {
+    let mut epochs = fs::read_dir(wal_dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let file_name = entry.file_name();
+            if !file_name.to_string_lossy().ends_with(".wal") {
+                return None;
+            }
+            read_wal_header_epoch(entry.path().as_path())
+        })
+        .collect::<Vec<_>>();
+    epochs.sort_unstable();
+    epochs
+}
+
+fn read_wal_slot_epoch(wal_dir: &Path, epoch_id: u32) -> Option<u32> {
+    let wal_path = wal_dir.join(format!("{}.wal", epoch_id % 4));
+    read_wal_header_epoch(&wal_path)
+}
+
+fn read_wal_header_epoch(path: &Path) -> Option<u32> {
+    let mut header = [0; 20];
+    let mut file = fs::File::open(path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    let mut header = header.as_slice();
+    let _magic = header.get_u64_le();
+    let _version = header.get_u64_le();
+    Some(header.get_u32_le())
 }

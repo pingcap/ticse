@@ -138,11 +138,14 @@ impl SsTable {
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
-        self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
             let filter = self.get_filter();
             if !filter.contains(&key_hash) {
-                return table::Value::new();
+                let old_hash = key_hash;
+                self.maybe_update_key_hash(key, &mut key_hash);
+                if key_hash == old_hash || !filter.contains(&key_hash) {
+                    return table::Value::new();
+                }
             }
         }
         let mut it = self.new_iterator(false, true);
@@ -1253,7 +1256,7 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::Iterator as StdIterator;
+    use std::{iter::Iterator as StdIterator, sync::Arc};
 
     use bytes::BytesMut;
     use futures::executor::block_on;
@@ -1314,6 +1317,30 @@ mod tests {
                 .await;
             assert!(v.is_empty())
         }
+    }
+
+    // `SsTableCore::keyspace_id` is intended for legacy tables that built the bloom
+    // filter on outer keys with keyspace prefix. If it is set unexpectedly
+    // (e.g. mis-detection), the read path must not return a false negative
+    // purely due to bloom hashing mismatch.
+    #[maybe_async::test]
+    async fn test_point_get_with_unexpected_keyspace_id() {
+        let (mut t, _) = create_sst_table("key", 1000).await;
+        Arc::get_mut(&mut t.core).unwrap().keyspace_id = Some(42);
+
+        let k = get_test_key("key", 123);
+        let k_h = farmhash::fingerprint64(k.as_bytes());
+        let mut owned_v = vec![];
+        let v = t
+            .get(
+                InnerKey::from_inner_buf(k.as_bytes()),
+                u64::MAX,
+                k_h,
+                &mut owned_v,
+                1,
+            )
+            .await;
+        assert!(v.is_valid());
     }
 
     #[maybe_async::test]
