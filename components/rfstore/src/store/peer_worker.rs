@@ -807,6 +807,13 @@ impl IoWorker {
     }
 
     fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
+        if fail::has_failpoints() {
+            if let Some(Some(store_id)) = fail::eval("rfstore_before_save_on_store", |sid| sid) {
+                if store_id.parse::<u64>().ok() == Some(self.store_id) {
+                    return;
+                }
+            }
+        }
         fail_point!("rfstore_before_save_on_store_1", self.store_id == 1, |_| {});
 
         let now = StdInstant::now();

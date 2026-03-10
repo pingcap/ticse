@@ -3306,6 +3306,7 @@ impl Peer {
         } else {
             Some(req.get_admin_request().get_cmd_type())
         };
+        let is_restore_shard = Self::is_restore_shard_request(&req);
         let is_encryption_meta_change = Self::is_encryption_meta_change_request(&req);
         let is_urgent = is_request_urgent(&req);
 
@@ -3375,7 +3376,9 @@ impl Peer {
                         .post_propose(cmd_type, idx, self.term());
                 }
                 self.push_proposal(ctx, p);
-                if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
+                if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) || is_restore_shard {
+                    // restore_shard rewrites region/shard metadata and schedules a pending
+                    // raft-log truncation, so it must not apply ahead of local raft persistence.
                     self.disable_apply_unpersisted_log(idx);
                 }
                 true
@@ -3383,25 +3386,31 @@ impl Peer {
         }
     }
 
-    fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+    fn get_engine_meta_change_set(req: &RaftCmdRequest) -> Option<kvenginepb::ChangeSet> {
         if !req.has_custom_request() {
-            return false;
+            return None;
         }
         let custom_req = req.get_custom_request();
         let data = custom_req.get_data();
         if data.is_empty() || !rlog::is_engine_meta_log(data) {
-            return false;
+            return None;
         }
 
         let custom_log = CustomRaftLog::new_from_data(data);
         if custom_log.get_type() != CustomRaftLogType::EngineMeta {
-            return false;
+            return None;
         }
-        let cs = match custom_log.get_change_set() {
-            Ok(cs) => cs,
-            Err(_) => return false,
-        };
-        !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        custom_log.get_change_set().ok()
+    }
+
+    fn is_restore_shard_request(req: &RaftCmdRequest) -> bool {
+        Self::get_engine_meta_change_set(req).is_some_and(|cs| cs.has_restore_shard())
+    }
+
+    fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+        Self::get_engine_meta_change_set(req).is_some_and(|cs| {
+            !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        })
     }
 
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {
