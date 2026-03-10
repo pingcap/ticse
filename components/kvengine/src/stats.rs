@@ -160,27 +160,18 @@ impl super::Engine {
             engine_stats.partial_l0_count += shard.partial_l0s;
             engine_stats.partial_blob_count += shard.shared_blob_tables;
             engine_stats.partial_ln_count += shard.partial_tbls;
-            for cf in 0..NUM_CFS {
-                engine_stats.cf_index_size[cf] += shard.cf_index_size[cf];
-            }
             engine_stats.in_mem_index_size += shard.in_mem_index_size;
-            for cf in 0..NUM_CFS {
-                engine_stats.cf_filter_size[cf] += shard.cf_filter_size[cf];
-            }
             engine_stats.in_mem_filter_size += shard.in_mem_filter_size;
             engine_stats.max_ts = cmp::max(engine_stats.max_ts, shard.max_ts);
-            for cf in 0..NUM_CFS {
-                engine_stats.cf_entries[cf] += shard.cf_entries[cf];
-            }
-            for cf in 0..NUM_CFS {
-                engine_stats.cf_old_entries[cf] += shard.cf_old_entries[cf];
-            }
             engine_stats.tombs += shard.tombs;
             engine_stats.kv_size += shard.kv_size;
             for cf in 0..NUM_CFS {
+                engine_stats.cf_index_size[cf] += shard.cf_index_size[cf];
+                engine_stats.cf_filter_size[cf] += shard.cf_filter_size[cf];
+                engine_stats.cf_entries[cf] += shard.cf_entries[cf];
+                engine_stats.cf_old_entries[cf] += shard.cf_old_entries[cf];
                 engine_stats.cf_open_files[cf] += shard.cf_open_files[cf];
-            }
-            for cf in 0..NUM_CFS {
+
                 let shard_cf_stat = &shard.cfs[cf];
                 for (level, level_stat) in shard_cf_stat.levels.iter().enumerate() {
                     engine_stats.cf_level_files[cf][level] += level_stat.num_tables;
