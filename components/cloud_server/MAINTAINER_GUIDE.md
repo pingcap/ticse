@@ -147,8 +147,10 @@ Engine wrapper and request encoding.
 
 Status server.
 - `components/cloud_server/src/status_server/mod.rs`.
-- `components/cloud_server/src/status_server/profile.rs`.
 - `components/cloud_server/src/status_server/metrics.rs`.
+
+Heap profile utilities (shared component used by cloud_server and cloud_worker).
+- `components/memory_profile/src/lib.rs`.
 
 Entry points.
 - `cmd/tikv-server/src/main.rs` uses `cloud_server::TikvServer`.
@@ -265,6 +267,7 @@ Key steps in run order.
 - Start metrics flushing background task.
 - Bind and start the gRPC server.
 - Start status server if enabled.
+- Start memory profile auto-dump observer.
 - Start safe point watchers and metrics push (if configured).
 - Start the resource controller.
 
@@ -1081,6 +1084,7 @@ Key metric groups.
 - Async write and snapshot counters.
 - Status server request histograms.
 - Memory usage and load statistics.
+- Shared memory profile auto-dump counter with `component` + `action` labels.
 
 Where metrics come from.
 - server.rs records gRPC thread load and memory usage.
@@ -1090,7 +1094,6 @@ Where metrics come from.
 
 Startup info metrics.
 - SERVER_INFO_GAUGE_VEC records build version and startup timestamp.
-- MEMORY_USAGE_GAUGE is updated on a periodic timer.
 
 Logging practices.
 - Startup logs record key configuration and addresses.

@@ -1122,6 +1122,10 @@ impl MergedEngine {
                     continue;
                 };
                 debug_assert_eq!(shard_meta.range.keyspace_id, keyspace_id);
+                if peer_is_stale(&shard_meta, &region_peers_map) {
+                    info!("{} recover_from_backup: skip stale peer", tag; "origin" => %origin_tag);
+                    continue;
+                }
                 shard_meta.engine_id = merged_store_id;
 
                 let region_progress = region_progresses
@@ -2645,6 +2649,20 @@ pub fn peer_is_skippable(region_local_state: &RegionLocalState) -> bool {
     // keyspace.
     region_local_state.state == PeerState::Tombstone
         || !is_region_initialized(region_local_state.get_region())
+}
+
+// Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4319.
+fn peer_is_stale(
+    shard_meta: &ShardMeta,
+    region_peers_map: &StdHashMap<u64 /* region_id */, u64 /* peer_id */>,
+) -> bool {
+    if let Some(box parent) = &shard_meta.parent {
+        if parent.id != shard_meta.id && !region_peers_map.contains_key(&parent.id) {
+            warn!("{} peer is stale", shard_meta.tag(); "parent" => %parent.tag());
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

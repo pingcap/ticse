@@ -30,6 +30,7 @@ use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
 use kvengine::{KvEngineConfig, dfs::DFSConfig};
 use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
+use memory_profile::MemoryProfileAutoDumpConfig;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
@@ -2678,6 +2679,9 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     pub resource_control: ResourceControlConfig,
+
+    #[online_config(skip)]
+    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
 }
 
 impl Default for TikvConfig {
@@ -2725,6 +2729,7 @@ impl Default for TikvConfig {
             dfs: DFSConfig::default(),
             overload: OverloadConfig::default(),
             resource_control: ResourceControlConfig::default(),
+            memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
         }
     }
 }
@@ -2856,6 +2861,7 @@ impl TikvConfig {
         self.resolved_ts.validate()?;
         self.resource_metering.validate()?;
         self.quota.validate()?;
+        self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
 
         if self.storage.flow_control.enable {
@@ -4687,8 +4693,26 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_profile_auto_dump_config_validate() {
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.6;
+        cfg.memory_profile_auto_dump.rearm_usage_threshold = 0.6;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.6;
+        cfg.memory_profile_auto_dump.rearm_usage_threshold = 0.5;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
     fn test_validate_tikv_wal_config() {
-        let tmp_path = tempfile::Builder::new().tempdir().unwrap().into_path();
+        let tmp_dir = tempfile::Builder::new().tempdir().unwrap();
+        let tmp_path = tmp_dir.path().to_path_buf();
         macro_rules! tmp_path_string_generate {
             ($base:expr, $($sub:expr),+) => {{
                 let mut path: ::std::path::PathBuf = $base.clone();
