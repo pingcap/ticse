@@ -268,8 +268,12 @@ impl Manifest {
                     fail::fail_point!("rfengine::truncate_files::after_exists_check");
                     let region_id = peer_meta.region_id;
                     // Transient I/O errors (disk jitter, cloud storage timeout)
-                    // can make metadata() fail even though the file exists. Use
-                    // 0 as file_size for metrics and still proceed with deletion.
+                    // can make metadata() fail even though the file exists.
+                    // metadata() is only used for RFENGINE_RLOG_GC_SIZE
+                    // accounting, so this degrades metrics accuracy but does
+                    // not affect truncation correctness. remove_file() below is
+                    // the correctness-impacting operation, so keep this as a
+                    // warning and still proceed with deletion.
                     let file_size = fs::metadata(filename.as_path())
                         .map(|m| m.len())
                         .unwrap_or_else(|e| {
