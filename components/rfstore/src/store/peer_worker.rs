@@ -1158,11 +1158,7 @@ impl std::future::Future for ApplyFuture {
         APPLY_CTX_STATE.with_borrow_mut(|c| {
             // SAFETY: this call is safe because we have already init the ApplyContext when
             // build the apply pool.
-            let apply_ctx = unsafe {
-                // NOTE: we can't directly use `c.assume_init_mut()` because the compile will
-                // argue the lifetime is not long enough for `apply_ctx`.
-                &mut *c.as_mut_ptr()
-            };
+            let apply_ctx = unsafe { c.assume_init_mut() };
 
             let start = Instant::now_coarse();
             let mut count = 0;
