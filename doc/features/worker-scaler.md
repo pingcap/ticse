@@ -56,7 +56,7 @@ shared-idle-pod-expire-sec = 600
 - The `shared-pool-name` sets the StatefulSet and Service name for the shared pool.
 - The `shared-min-replicas` and `shared-max-replicas` bound the shared pool size.
 - The `shared-scale-up-tasks-per-pod` controls when a pod triggers shared pool scale-up.
-- The `shared-max-tasks-per-pod` is the hard cap for tasks per pod; pods at the cap stop accepting new tasks.
+- The `shared-max-tasks-per-pod` is the soft cap for concurrently running tasks per shared pod.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
 - The `shared-sts-config` provides a dedicated StatefulSet spec for `ldw-shared`; if omitted (or invalid), the scaler falls back to built-in shared defaults (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`, `storage-size-gb=64`, `worker-num=1`).
 
