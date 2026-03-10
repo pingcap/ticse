@@ -1391,11 +1391,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             res
         };
 
-        if let Ok(write_result) = write_result.as_ref() {
+        if let Ok(_) = write_result.as_ref() {
             // TODO: write bytes can be a bit inaccurate due to error requests or in-memory
             // pessimistic locks.
             sample.add_write_bytes(write_bytes);
-            info!("scheduler got write result"; "cid" => cid, "tag" => ?tag, "tracker" => ?tracker, "modifies" => ?write_result.to_be_write.modifies);
         } else {
             info!("scheduler got write error"; "cid" => cid, "tag" => ?tag, "tracker" => ?tracker, "err" => ?write_result.as_ref().err().unwrap());
         }
