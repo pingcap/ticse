@@ -1697,7 +1697,6 @@ impl TikvServer {
             );
         }
 
-        resource_controller.set_read_limiter(read_limiter.clone());
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
