@@ -187,13 +187,17 @@ impl TxnChunkManagerCore {
                         // encrypted files.
                         // As the number of encrypted files is expected to be small, this should be
                         // fine.
-                        let txn_chunk = match self.load_txn_chunk(txn_file_id, entry.path(), None) {
-                            Ok(txn_chunk) => txn_chunk,
-                            Err(Error::TableError(table::Error::NeedEncryptionKey { .. })) => {
-                                continue;
-                            }
-                            Err(err) => return Err(err),
-                        };
+                        let txn_chunk =
+                            match self.try_load_local_txn_chunk(txn_file_id, entry.path(), None) {
+                                Ok(Some(txn_chunk)) => txn_chunk,
+                                Ok(None) => continue,
+                                Err(Error::TableError(table::Error::NeedEncryptionKey {
+                                    ..
+                                })) => {
+                                    continue;
+                                }
+                                Err(err) => return Err(err),
+                            };
                         let files_entry = self.txn_chunks.entry(txn_file_id).or_default().clone();
                         let mut guard = block_on(files_entry.chunk_data.write());
                         *guard = Some(TxnChunkEntryData::new_with(txn_chunk, now))
@@ -222,10 +226,14 @@ impl TxnChunkManagerCore {
 
         if let Some(local_file_path) = self.local_file_path(txn_chunk_id) {
             if local_file_path.exists() {
-                let txn_chunk =
-                    self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?;
-                *guard = Some(TxnChunkEntryData::new(txn_chunk.clone()));
-                return Ok(txn_chunk);
+                if let Some(txn_chunk) = self.try_load_local_txn_chunk(
+                    txn_chunk_id,
+                    local_file_path,
+                    encryption_key.clone(),
+                )? {
+                    *guard = Some(TxnChunkEntryData::new(txn_chunk.clone()));
+                    return Ok(txn_chunk);
+                }
             }
         }
 
@@ -273,10 +281,14 @@ impl TxnChunkManagerCore {
 
             if let Some(local_file_path) = self.local_file_path(chunk_id) {
                 if local_file_path.exists() {
-                    let txn_chunk =
-                        self.load_txn_chunk(chunk_id, local_file_path, encryption_key.clone())?;
-                    *guard = Some(TxnChunkEntryData::new(txn_chunk));
-                    continue;
+                    if let Some(txn_chunk) = self.try_load_local_txn_chunk(
+                        chunk_id,
+                        local_file_path,
+                        encryption_key.clone(),
+                    )? {
+                        *guard = Some(TxnChunkEntryData::new(txn_chunk));
+                        continue;
+                    }
                 }
             }
 
@@ -325,6 +337,20 @@ impl TxnChunkManagerCore {
                     "txn_chunk_mgr.recv_chunk.write_tmp",
                     "txn_chunk_mgr.recv_chunk.rename",
                 )?;
+            } else if let Some(txn_chunk) = self.try_load_local_txn_chunk(
+                chunk_id,
+                local_file_path.clone(),
+                encryption_key.clone(),
+            )? {
+                *guard = Some(TxnChunkEntryData::new(txn_chunk));
+                return Ok(());
+            } else {
+                self.write_and_rename_tmp_to_txn_file(
+                    chunk_id,
+                    file_data.chunk(),
+                    "txn_chunk_mgr.recv_chunk.write_tmp",
+                    "txn_chunk_mgr.recv_chunk.rename",
+                )?;
             }
             self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?
         } else {
@@ -344,6 +370,45 @@ impl TxnChunkManagerCore {
         let file = LocalFile::open(txn_chunk_id, path.as_path(), false)?;
         let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?;
         Ok(txn_chunk)
+    }
+
+    fn try_load_local_txn_chunk(
+        &self,
+        txn_chunk_id: u64,
+        path: PathBuf,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Option<TxnChunk>> {
+        match self.load_txn_chunk(txn_chunk_id, path.clone(), encryption_key) {
+            Ok(txn_chunk) => Ok(Some(txn_chunk)),
+            Err(err) if Self::is_corrupted_local_chunk_error(&err) => {
+                warn!(
+                    "txn chunk local file corrupted, will reload from dfs";
+                    "id" => txn_chunk_id,
+                    "path" => ?path,
+                    "err" => ?err
+                );
+                self.remove_corrupted_local_chunk_file(txn_chunk_id, &path);
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn is_corrupted_local_chunk_error(err: &Error) -> bool {
+        matches!(err, Error::TableError(table::Error::InvalidChecksum(_)))
+    }
+
+    fn remove_corrupted_local_chunk_file(&self, txn_chunk_id: u64, path: &PathBuf) {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => warn!(
+                "remove corrupted txn chunk file failed";
+                "id" => txn_chunk_id,
+                "path" => ?path,
+                "err" => ?err
+            ),
+        }
     }
 
     pub fn write_local_chunk(&self, chunk_id: u64, file_data: Bytes) -> Result<()> {
@@ -619,13 +684,17 @@ async fn gc_single_txn_chunk(
 
 #[cfg(test)]
 mod tests {
+    use bytes::Buf;
     use rstest::rstest;
     use tempfile::TempDir;
 
     use super::*;
     use crate::{
         dfs::InMemFs,
-        table::{sstable::BlockCacheType, InnerKey, TxnChunkBuilder, OP_PUT},
+        table::{
+            sstable::BlockCacheType, txn_file::TXN_FILE_CHUNK_FOOTER_SIZE, InnerKey,
+            TxnChunkBuilder, OP_PUT,
+        },
     };
 
     #[rstest]
@@ -727,6 +796,109 @@ mod tests {
         mgr.get(1).unwrap();
     }
 
+    #[test]
+    fn test_prepare_recovers_from_corrupted_local_file() {
+        ::test_util::init_log_for_test();
+        let temp_dir = TempDir::new().unwrap();
+        let local_path = temp_dir.path().to_path_buf();
+
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let mgr = TxnChunkManager::new(
+            Some(local_path.clone()),
+            dfs.clone(),
+            BlockCache::None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let runtime = dfs.get_runtime();
+        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+
+        let chunk_id = 1;
+        let chunk = make_txn_chunk(chunk_id);
+        runtime
+            .block_on(dfs.create(chunk_id, chunk.clone().into(), opts))
+            .unwrap();
+
+        let local_chunk_path = mgr.local_file_path(chunk_id).unwrap();
+        fs::write(&local_chunk_path, corrupt_hash_index(chunk.clone())).unwrap();
+
+        let loaded = mgr.prepare(chunk_id, None).unwrap();
+        assert_eq!(loaded.id(), chunk_id);
+        assert!(mgr.get(chunk_id).is_some());
+        assert_eq!(fs::read(local_chunk_path).unwrap(), chunk);
+    }
+
+    #[test]
+    fn test_init_skips_corrupted_local_file_and_prepare_recovers() {
+        ::test_util::init_log_for_test();
+        let temp_dir = TempDir::new().unwrap();
+        let local_path = temp_dir.path().to_path_buf();
+
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let runtime = dfs.get_runtime();
+        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+
+        let chunk_id = 1;
+        let chunk = make_txn_chunk(chunk_id);
+        runtime
+            .block_on(dfs.create(chunk_id, chunk.clone().into(), opts))
+            .unwrap();
+
+        let local_chunk_path = local_path.join(format!("{chunk_id:016x}.txn"));
+        fs::write(&local_chunk_path, corrupt_hash_index(chunk.clone())).unwrap();
+
+        let mgr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TxnChunkManager::new(
+                Some(local_path.clone()),
+                dfs.clone(),
+                BlockCache::None,
+                with_pool_size(2),
+                TxnChunkManagerConfig::default(),
+            )
+        }))
+        .expect("TxnChunkManager::new should not panic on corrupted local txn chunk");
+
+        assert!(mgr.get(chunk_id).is_none());
+
+        let loaded = mgr.prepare(chunk_id, None).unwrap();
+        assert_eq!(loaded.id(), chunk_id);
+        assert_eq!(fs::read(local_chunk_path).unwrap(), chunk);
+    }
+
+    #[test]
+    fn test_prepare_returns_err_on_corrupted_remote_file() {
+        ::test_util::init_log_for_test();
+        let temp_dir = TempDir::new().unwrap();
+        let local_path = temp_dir.path().to_path_buf();
+
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let mgr = TxnChunkManager::new(
+            Some(local_path.clone()),
+            dfs.clone(),
+            BlockCache::None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let runtime = dfs.get_runtime();
+        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+
+        let chunk_id = 1;
+        let corrupted_chunk = corrupt_hash_index(make_txn_chunk(chunk_id));
+        runtime
+            .block_on(dfs.create(chunk_id, corrupted_chunk.into(), opts))
+            .unwrap();
+
+        let local_chunk_path = mgr.local_file_path(chunk_id).unwrap();
+        let err = mgr.prepare(chunk_id, None).unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::TableError(crate::table::Error::InvalidChecksum(_))
+        ));
+        assert!(mgr.get(chunk_id).is_none());
+        assert!(!local_chunk_path.exists());
+    }
+
     fn make_txn_chunk(chunk_id: u64) -> Vec<u8> {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
         for i in 0..100 {
@@ -740,5 +912,14 @@ mod tests {
         let mut buf = vec![];
         chunk_builder.finish(&mut buf);
         buf
+    }
+
+    fn corrupt_hash_index(mut chunk: Vec<u8>) -> Vec<u8> {
+        let footer_offset = chunk.len() - TXN_FILE_CHUNK_FOOTER_SIZE;
+        let mut footer = &chunk[footer_offset..];
+        let _index_offset = footer.get_u32_le();
+        let hash_index_offset = footer.get_u32_le() as usize;
+        chunk[hash_index_offset] ^= 0x1;
+        chunk
     }
 }
