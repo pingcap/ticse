@@ -507,12 +507,6 @@ pub struct MergedEngine {
     manifest: Manifest,
     region_progresses: HashMap<u64, RegionProgress>,
     updated_regions: HashSet<u64>,
-    /// Regions pending a one-time raft-log truncation sweep.
-    ///
-    /// This is used to catch up raft-log truncation for "cold" regions that no
-    /// longer receive WAL updates (and thus won't show up in `updated_regions`)
-    /// but may still have rlog files that are already safe to GC.
-    truncate_sweep_queue: VecDeque<u64>,
     raft: RfEngine,
     pub kv: kvengine::Engine,
     pub recover_handler: RecoverHandler,
@@ -562,7 +556,7 @@ impl MergedEngine {
         raft.set_engine_id(merged_store_id);
         let manifest_dir = ctx.local_dir.join("manifest");
         let mut manifest = box_try!(Manifest::open(&manifest_dir));
-        let (region_progresses, tombstone_regions) = if manifest.store_progresses.is_empty() {
+        let (mut region_progresses, tombstone_regions) = if manifest.store_progresses.is_empty() {
             let (region_progresses, store_progresses, backup_meta) =
                 box_try!(Self::recover_from_backup(&ctx, backup_meta, &raft));
             manifest.store_progresses = store_progresses;
@@ -594,6 +588,7 @@ impl MergedEngine {
         let mut pending_merge_states = HashMap::default();
         let mut preprocessors = HashMap::default();
         let mut cop_host = CoprocessorHost::default();
+        let mut updated_regions = HashSet::default();
         let region_info_accessor = RegionInfoAccessor::new(&mut cop_host);
         let mut recover_txn_file_locks_ctx =
             RecoverTxnFileLocksContext::new(merged_store_id, &raft);
