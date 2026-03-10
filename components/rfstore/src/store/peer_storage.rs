@@ -751,12 +751,20 @@ impl PeerStorage {
 
     pub fn write_raft_state(&mut self, ctx: &mut RaftContext) {
         debug!("{} write raft state {:?}", self.tag(), self.raft_state);
-        write_raft_state(
-            &mut ctx.raft_wb,
-            self.peer_id,
-            self.shard_meta.as_ref().unwrap(),
-            &self.raft_state,
-        );
+        if let Some(meta) = self.shard_meta.as_ref() {
+            write_raft_state(&mut ctx.raft_wb, self.peer_id, meta, &self.raft_state);
+        } else {
+            // For uninitialized peers, `shard_meta` is not available yet (it will be set
+            // after applying snapshot). Still persist raft state to avoid
+            // panicking and to keep raft state consistent with appended raft
+            // logs.
+            write_raft_state_by_region(
+                &mut ctx.raft_wb,
+                self.peer_id,
+                &self.region,
+                &self.raft_state,
+            );
+        }
     }
 
     fn restore_snapshot(&mut self, ready: &Ready, ctx: &mut RaftContext) -> Result<()> {
@@ -1062,6 +1070,53 @@ pub(crate) fn write_raft_state(
     // state.
     let key = raft_state_key(meta.ver);
     raft_wb.set_state(peer_id, meta.id, &key, &raft_state.marshal());
+}
+
+fn write_raft_state_by_region(
+    raft_wb: &mut rfengine::WriteBatch,
+    peer_id: u64,
+    region: &metapb::Region,
+    raft_state: &RaftState,
+) {
+    let key = raft_state_key(region.get_region_epoch().get_version());
+    raft_wb.set_state(peer_id, region.get_id(), &key, &raft_state.marshal());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_write_raft_state_by_region_without_shard_meta() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.target_file_size = tikv_util::config::ReadableSize(128 * 1024);
+        let raft = rfengine::RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+
+        let mut region = metapb::Region::default();
+        region.set_id(1);
+        let mut epoch = metapb::RegionEpoch::default();
+        epoch.set_version(42);
+        region.set_region_epoch(epoch);
+
+        let raft_state = RaftState {
+            last_index: 6,
+            vote: 0,
+            term: 7,
+            commit: 6,
+            last_preprocessed_index: 6,
+        };
+
+        let mut wb = rfengine::WriteBatch::new();
+        write_raft_state_by_region(&mut wb, 10, &region, &raft_state);
+        raft.write(wb).unwrap();
+
+        let key = raft_state_key(region.get_region_epoch().get_version());
+        let val = raft.get_state(10, key.chunk()).unwrap();
+        let mut persisted = RaftState::default();
+        persisted.unmarshal(&val);
+        assert_eq!(persisted, raft_state);
+    }
 }
 
 pub fn load_engine_meta(
