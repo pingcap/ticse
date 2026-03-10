@@ -108,6 +108,10 @@ impl BlobTable {
         })
     }
 
+    pub(crate) fn is_preloaded(&self) -> bool {
+        self.preloaded_data.is_some()
+    }
+
     pub fn get(
         &self,
         blob_ref: &BlobRef,
