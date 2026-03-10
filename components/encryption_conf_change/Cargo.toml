@@ -8,10 +8,14 @@ publish = false
 api_version = { workspace = true }
 cloud_encryption = { workspace = true }
 hyper = { workspace = true }
+kvengine = { workspace = true }
+kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 pd_client = { workspace = true }
+protobuf = { workspace = true }
 security = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 txn_types = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
