@@ -119,17 +119,13 @@ fn main() {
 
 impl Cli {
     fn tls_override_values(&self) -> Result<Option<(&str, &str, &str)>, &'static str> {
-        let any = self.ca_path.is_some() || self.cert_path.is_some() || self.key_path.is_some();
-        if !any {
-            return Ok(None);
-        }
-
         match (
             self.ca_path.as_deref(),
             self.cert_path.as_deref(),
             self.key_path.as_deref(),
         ) {
             (Some(ca), Some(cert), Some(key)) => Ok(Some((ca, cert, key))),
+            (None, None, None) => Ok(None),
             _ => Err("--ca-path, --cert-path, and --key-path must be set together"),
         }
     }
