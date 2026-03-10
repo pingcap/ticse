@@ -5,14 +5,12 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fmt::Debug,
     mem,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use crossbeam::channel::RecvTimeoutError;
+use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
 use raft_proto::eraftpb::MessageType;
@@ -31,7 +29,7 @@ use tikv_alloc::TraceEvent;
 use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
-    sys::thread::StdThreadBuildWrapper,
+    sys::{SysQuota, thread::StdThreadBuildWrapper},
     time::{Instant, duration_to_sec},
     warn,
 };
@@ -40,7 +38,8 @@ use super::*;
 use crate::{
     RaftRouter,
     store::metrics::{
-        IDLE_PEER_COUNT, STORE_PROC_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
+        IDLE_PEER_COUNT, STORE_PROC_MSGS_DURATION_HISTOGRAM,
+        STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
     },
@@ -109,6 +108,12 @@ impl PeerInbox {
         peer_fsm.peer.handle_raft_ready(ctx, None);
         let handle_ready_duration = handle_ready_start.saturating_elapsed();
         if !ctx.apply_msgs.msgs.is_empty() {
+            // Update the statistics of applied unpersisted logs.
+            let apply_ahead_delta = peer_fsm
+                .peer
+                .last_applying_idx
+                .saturating_sub(peer_fsm.peer.raft_group.raft.r.raft_log.persisted);
+            STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM.observe(apply_ahead_delta as f64);
             peer_fsm.may_change_apply_worker();
             let msgs = mem::take(&mut ctx.apply_msgs.msgs);
             let estimated_size = msgs.iter().map(|m| m.estimated_size()).sum();
@@ -207,7 +212,7 @@ pub(crate) struct RaftWorker {
     receiver: Receiver<(u64, Box<PeerMsg>)>,
     router: RaftRouter,
     apply_senders: Vec<Sender<Option<ApplyBatch>>>,
-    io_sender: Sender<Option<IoTask>>,
+    io_sender: Sender<Option<IoWorkerTask>>,
     last_tick: Instant,
     tick_seg_idx: usize,
     tick_millis: u64,
@@ -221,7 +226,7 @@ pub(crate) struct RaftWorker {
     // The cpu usage percent for sum of raft worker thread and aux threads.
     // It is updated by background threads and checked in raft thread to update active aux
     // worker count.
-    cpu_util: Arc<AtomicUsize>,
+    cpu_util: CpuUtilRef,
     active_aux_count: usize,
     idle_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -233,9 +238,9 @@ impl RaftWorker {
         ctx: StoreContext,
         receiver: Receiver<(u64, Box<PeerMsg>)>,
         router: RaftRouter,
-        io_sender: Sender<Option<IoTask>>,
+        io_sender: Sender<Option<IoWorkerTask>>,
         store_fsm: StoreFsm,
-        cpu_util: Arc<AtomicUsize>,
+        cpu_util: CpuUtilRef,
     ) -> (Self, Vec<Receiver<Option<ApplyBatch>>>) {
         let all_apply_pool_size = ctx.cfg.apply_batch_system.pool_size
             + ctx.cfg.apply_batch_system.low_priority_pool_size;
@@ -277,7 +282,8 @@ impl RaftWorker {
         let mut inboxes: Inboxes = Inboxes::new();
         let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         let store_id = self.ctx.store_id();
-        for i in 0..self.ctx.cfg.aux_worker_count {
+        let max_aux_worker_count = SysQuota::cpu_cores_quota().ceil() as usize;
+        for i in 0..max_aux_worker_count {
             let (mut aux_worker, aux_result_rx) = RaftAuxWorker::new(
                 self.ctx.global.clone(),
                 self.apply_senders.clone(),
@@ -289,7 +295,7 @@ impl RaftWorker {
             self.sent_aux_task.push(false);
             let props = tikv_util::thread_group::current_properties();
             let aux_handle = std::thread::Builder::new()
-                .name(format!("raft-aux-worker-{}", i + 1))
+                .name(format!("{}-{}", self.cpu_util.thread_prefix(), i + 1))
                 .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
                     aux_worker.run()
@@ -303,7 +309,7 @@ impl RaftWorker {
             RaftIdleWorker::new(idle_ctx, idle_receiver, self.apply_senders.clone());
         let props = tikv_util::thread_group::current_properties();
         let idle_handle = std::thread::Builder::new()
-            .name("raftstore_idle".to_string())
+            .name(format!("{}-idle", self.cpu_util.thread_prefix()))
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
                 idle_worker.run()
@@ -313,6 +319,8 @@ impl RaftWorker {
         self.idle_handle = Some(idle_handle);
         loop {
             let loop_start = tikv_util::time::Instant::now_coarse();
+
+            self.maybe_update_cfg();
             self.handle_store_msg();
             // Using global histograms is OK since this loop is single-threaded.
             // Consider switching to local histograms if parallelized.
@@ -374,6 +382,18 @@ impl RaftWorker {
             batch_end(&mut self.ctx, loop_start.saturating_elapsed());
             self.update_active_aux_count();
         }
+    }
+
+    fn maybe_update_cfg(&mut self) {
+        let new_cfg = if let Some(change) = self.ctx.cfg_tracker.any_new() {
+            change.clone()
+        } else {
+            return;
+        };
+        fail_point!("rfstore_raft_worker_update_cfg");
+        let max_batch_msg_limit = new_cfg.store_batch_system.max_batch_size();
+        self.max_batch_msg_limit = max_batch_msg_limit;
+        self.ctx.cfg = new_cfg;
     }
 
     fn try_send_aux_task(&mut self, inboxes: &mut Vec<PeerInbox>) {
@@ -620,7 +640,7 @@ impl RaftWorker {
         if cfg.aux_worker_count == 0 {
             return;
         }
-        let cpu_usage = self.cpu_util.load(Relaxed);
+        let cpu_usage = self.cpu_util.get_cpu_util();
         let origin_active_aux_count = self.active_aux_count;
         if cpu_usage < cfg.main_worker_max_util {
             self.active_aux_count = 0;
@@ -647,14 +667,14 @@ pub(crate) struct RaftAuxWorker {
     task_rx: Receiver<Vec<PeerInbox>>,
     result_tx: Sender<()>,
     apply_senders: Vec<Sender<Option<ApplyBatch>>>,
-    io_sender: Sender<Option<IoTask>>,
+    io_sender: Sender<Option<IoWorkerTask>>,
 }
 
 impl RaftAuxWorker {
     fn new(
         ctx: GlobalContext,
         apply_senders: Vec<Sender<Option<ApplyBatch>>>,
-        io_sender: Sender<Option<IoTask>>,
+        io_sender: Sender<Option<IoWorkerTask>>,
     ) -> (Self, Receiver<()>) {
         let ctx = RaftContext::new(ctx, WorkerType::Aux);
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
@@ -679,6 +699,7 @@ impl RaftAuxWorker {
             if inboxes.is_empty() {
                 return;
             }
+            self.ctx.maybe_refresh_raft_config();
             let process_start = tikv_util::time::Instant::now();
             for mut inbox in inboxes {
                 inbox.process(
@@ -749,7 +770,7 @@ impl ApplyWorker {
     }
 }
 
-fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoTask>>) {
+fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
     if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
         return;
     }
@@ -762,7 +783,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoTask>>) {
         readies,
         remove_dependents,
     };
-    io_sender.send(Some(io_task)).unwrap();
+    io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
 }
 
 fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
@@ -779,7 +800,7 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
 
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
-    receiver: Receiver<Option<IoTask>>,
+    receiver: Receiver<Option<IoWorkerTask>>,
     router: RaftRouter,
     trans: Box<dyn Transport>,
     wb: WriteBatch,
@@ -796,8 +817,14 @@ impl IoWorker {
         trans: Box<dyn Transport>,
         max_batch_size: usize,
         min_write_duration: Duration,
-    ) -> (Self, Sender<Option<IoTask>>) {
-        let (sender, receiver) = tikv_util::mpsc::bounded(1024);
+        io_notify_capacity: usize,
+    ) -> (Self, Sender<Option<IoWorkerTask>>) {
+        let (sender, receiver) = if io_notify_capacity == 0 {
+            // Represents that there is no limit for io notification channel.
+            tikv_util::mpsc::unbounded()
+        } else {
+            tikv_util::mpsc::bounded(io_notify_capacity)
+        };
         (
             Self {
                 engine,
@@ -813,32 +840,65 @@ impl IoWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        while let Ok(Some(task)) = self.receiver.recv() {
-            let len = self.receiver.len();
-            let mut tasks = Vec::with_capacity(len + 1);
+        while let Ok(Some(t)) = self.receiver.recv() {
+            match t {
+                IoWorkerTask::IoTask(io_task) => {
+                    let len = self.receiver.len();
+                    let mut tasks = Vec::with_capacity(len + 1);
 
-            let mut total_estimated_size = task.raft_wb.estimated_size();
-            tasks.push(task);
-            for _ in 0..len {
-                if total_estimated_size >= self.max_batch_size {
-                    break;
-                }
+                    let mut total_estimated_size: usize = io_task.raft_wb.estimated_size();
+                    tasks.push(io_task);
+                    for _ in 0..len {
+                        if total_estimated_size >= self.max_batch_size {
+                            break;
+                        }
 
-                let task = self.receiver.recv().unwrap();
-                if task.is_none() {
-                    return;
+                        let task = self.receiver.recv().unwrap();
+                        if task.is_none() {
+                            return;
+                        }
+                        match task.unwrap() {
+                            IoWorkerTask::IoTask(task) => {
+                                total_estimated_size += task.raft_wb.estimated_size();
+                                tasks.push(task);
+                            }
+                            IoWorkerTask::UpdateConfig {
+                                max_batch_size,
+                                min_write_duration,
+                            } => {
+                                self.update_config(max_batch_size, min_write_duration);
+                            }
+                        }
+                    }
+                    for task in &mut tasks {
+                        if !task.raft_wb.is_empty() {
+                            let wb = mem::take(&mut task.raft_wb);
+                            self.wb.merge_write_batch(wb);
+                        }
+                    }
+                    self.handle_tasks(tasks);
                 }
-                let task = task.unwrap();
-                total_estimated_size += task.raft_wb.estimated_size();
-                tasks.push(task);
-            }
-            for task in &mut tasks {
-                if !task.raft_wb.is_empty() {
-                    let wb = mem::take(&mut task.raft_wb);
-                    self.wb.merge_write_batch(wb);
+                IoWorkerTask::UpdateConfig {
+                    max_batch_size,
+                    min_write_duration,
+                } => {
+                    self.update_config(max_batch_size, min_write_duration);
                 }
             }
-            self.handle_tasks(tasks);
+        }
+    }
+
+    fn update_config(
+        &mut self,
+        max_batch_size: Option<usize>,
+        min_write_duration: Option<Duration>,
+    ) {
+        fail::fail_point!("rfstore_io_worker_update_cfg");
+        if let Some(batch_size) = max_batch_size {
+            self.max_batch_size = batch_size;
+        }
+        if let Some(dur) = min_write_duration {
+            self.min_write_duration = dur;
         }
     }
 

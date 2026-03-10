@@ -1,6 +1,6 @@
 [package]
 name = "tikv"
-version = "8.5.0"
+version = "8.5.4"
 authors = ["The TiKV Authors"]
 description = "A distributed transactional key-value database powered by Rust and Raft"
 license = "Apache-2.0"
@@ -86,6 +86,7 @@ fxhash = "0.2.1"
 getset = "0.1"
 grpcio = { workspace = true }
 grpcio-health = { workspace = true }
+health_controller = { workspace = true }
 hex = "0.4"
 http = "0"
 hyper = { version = "0.14", features = ["full"] }
@@ -108,6 +109,7 @@ log = { version = "0.4", features = [
 log_wrappers = { workspace = true }
 match-template = "0.0.1"
 maybe-async = { workspace = true, features = ["is_sync", "is_async"] }
+memory_profile = { workspace = true }
 memory_trace_macros = { workspace = true }
 mime = "0.3.13"
 more-asserts = "0.2"
@@ -177,6 +179,7 @@ tokio-metrics = "0.2"
 tokio-openssl = "0.6"
 tokio-timer = { workspace = true }
 toml = "0.5"
+trace_event = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
 url = "2"
@@ -263,6 +266,7 @@ members = [
     "components/kvenginepb",
     "components/load_data",
     "components/log_wrappers",
+    "components/memory_profile",
     "components/merged_engine",
     "components/native_br",
     "components/online_config",
@@ -300,6 +304,7 @@ members = [
     "components/tikv_kv",
     "components/tikv_util",
     "components/tipb_helper",
+    "components/trace_event",
     "components/tracker",
     "components/txn_types",
     "fuzz",
@@ -341,6 +346,7 @@ external_storage_export = { path = "components/external_storage/export" }
 file_system = { path = "components/file_system" }
 resource_control = { path = "components/resource_control" }
 gcp = { path = "components/cloud/gcp" }
+health_controller = { path = "components/health_controller" }
 into_other = { path = "components/into_other" }
 keys = { path = "components/keys" }
 kvengine = { path = "components/kvengine" }
@@ -349,6 +355,7 @@ lazy_cell = "=1.3.0"
 log_wrappers = { path = "components/log_wrappers" }
 maybe-async = { git = "https://github.com/pingyu/maybe-async-rs", branch = "cse" }
 memory_trace_macros = { path = "components/memory_trace_macros" }
+memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
@@ -394,6 +401,7 @@ tikv_alloc = { path = "components/tikv_alloc" }
 tikv_kv = { path = "components/tikv_kv", default-features = false }
 tikv_util = { path = "components/tikv_util" }
 tipb_helper = { path = "components/tipb_helper" }
+trace_event = { path = "components/trace_event" }
 tracker = { path = "components/tracker" }
 txn_types = { path = "components/txn_types" }
 # External libs

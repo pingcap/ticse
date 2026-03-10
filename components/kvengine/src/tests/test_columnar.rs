@@ -1257,7 +1257,7 @@ fn new_sst_table_for_columnar(
         builder.add(key.as_ref(), &val, None).unwrap();
     }
     let mut data_buf = Vec::new();
-    builder.finish(0, &mut data_buf);
+    builder.finish(0, &mut data_buf).unwrap();
     let data = Bytes::from(data_buf);
     let opts = dfs::Options::default();
     let runtime = fs.get_runtime();

@@ -371,7 +371,7 @@ impl AbsoluteOrPercentSize {
     pub fn as_disk_size(&self, path: &Path) -> std::io::Result<u64> {
         match self {
             Self::Abs(size) => Ok(size.0),
-            Self::Percent(_) => Ok(self.absolute(get_disk_capacity(path)?)),
+            Self::Percent(_) => Ok(self.absolute(get_capacity(path)?)),
         }
     }
 
@@ -1080,7 +1080,7 @@ mod check_data_dir {
 /dev/sdb /data1 ext4 rw,relatime,errors=remount-ro,data=ordered 0 0
 securityfs /sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime 0 0
 "#;
-            let mnt_file = format!("{}", tmp_dir.into_path().join("mnt.txt").display());
+            let mnt_file = format!("{}", tmp_dir.path().join("mnt.txt").display());
             create_file(&mnt_file, mninfo);
             let f = get_fs_info("/home/shirly/1111", &mnt_file).unwrap();
             assert_eq!(f.fsname, "/dev/sda4");
@@ -1325,7 +1325,7 @@ use std::collections::HashMap;
 
 use num_traits::Zero;
 
-use crate::sys::disk::{get_disk_capacity, get_disks_stats};
+use crate::sys::disk::{get_capacity, get_disks_stats};
 
 /// TomlLine use to parse one line content of a toml file
 #[derive(Debug)]
@@ -2120,11 +2120,11 @@ mod tests {
 
     #[test]
     fn test_get_file_count() {
-        let tmp_path = Builder::new()
+        let tmp_dir = Builder::new()
             .prefix("test-get-file-count")
             .tempdir()
-            .unwrap()
-            .into_path();
+            .unwrap();
+        let tmp_path = tmp_dir.path();
         let count = get_file_count(tmp_path.to_str().unwrap(), "txt").unwrap();
         assert_eq!(count, 0);
         let tmp_file = format!("{}", tmp_path.join("test-get-file-count.txt").display());
@@ -2142,11 +2142,11 @@ mod tests {
         // test invalid data_path
         check_data_dir_empty("/sys/invalid", "txt").unwrap();
         // test empty data_path
-        let tmp_path = Builder::new()
+        let tmp_dir = Builder::new()
             .prefix("test-get-file-count")
             .tempdir()
-            .unwrap()
-            .into_path();
+            .unwrap();
+        let tmp_path = tmp_dir.path();
         check_data_dir_empty(tmp_path.to_str().unwrap(), "txt").unwrap();
         // test non-empty data_path
         let tmp_file = format!("{}", tmp_path.join("test-get-file-count.txt").display());

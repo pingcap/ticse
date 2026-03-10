@@ -1248,7 +1248,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "clap 2.34.0",
- "env_logger",
+ "env_logger 0.9.0",
  "lazy_static",
  "lazycell",
  "log",
@@ -1508,7 +1508,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
@@ -1776,13 +1776,37 @@ checksum = "86447ad904c7fb335a790c9d7fe3d0d971dc523b8ccd1561a520de9a85302750"
 dependencies = [
  "atty",
  "bitflags 1.3.2",
- "clap_derive",
- "clap_lex",
+ "clap_derive 3.2.18",
+ "clap_lex 0.2.4",
  "indexmap 1.6.2",
  "once_cell",
  "strsim 0.10.0",
  "termcolor",
  "textwrap 0.15.1",
+]
+
+[[package]]
+name = "clap"
+version = "4.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "906f7fe1da4185b7a282b2bc90172a496f9def1aca4545fe7526810741591e14"
+dependencies = [
+ "clap_builder",
+ "clap_derive 4.1.14",
+ "once_cell",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "351f9ad9688141ed83dfd8f5fb998a06225ef444b48ff4dc43de6d409b7fd10b"
+dependencies = [
+ "bitflags 1.3.2",
+ "clap_lex 0.4.1",
+ "is-terminal",
+ "strsim 0.10.0",
+ "termcolor",
 ]
 
 [[package]]
@@ -1799,6 +1823,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_derive"
+version = "4.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81d7dc0031c3a59a04fc2ba395c8e2dd463cba1859275f065d225f6122221b45"
+dependencies = [
+ "heck 0.4.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.104",
+]
+
+[[package]]
 name = "clap_lex"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1806,6 +1842,12 @@ checksum = "2850f2f5a82cbf437dd5af4d49848fbdfc27c157c3d010345776f952765261c5"
 dependencies = [
  "os_str_bytes",
 ]
+
+[[package]]
+name = "clap_lex"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a2dd5a6fe8c6e3502f568a6353e5273bbb15193ad9a89e457b9970798efbea1"
 
 [[package]]
 name = "clara_fts"
@@ -1894,6 +1936,7 @@ dependencies = [
  "futures-timer",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "hyper",
  "hyper-rustls",
@@ -1906,6 +1949,7 @@ dependencies = [
  "libc 0.2.174",
  "log",
  "log_wrappers",
+ "memory_profile",
  "mime",
  "nix 0.24.3",
  "nom 7.1.3",
@@ -1958,6 +2002,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tonic 0.9.2",
+ "trace_event",
  "tracker",
  "txn_types",
  "url",
@@ -1998,6 +2043,7 @@ dependencies = [
  "lazy_static",
  "load_data",
  "log_wrappers",
+ "memory_profile",
  "native_br",
  "pd_client",
  "prometheus",
@@ -2098,7 +2144,7 @@ dependencies = [
  "lazy_static",
  "mockall",
  "online_config",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "rand 0.8.5",
@@ -2109,6 +2155,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tokio",
+ "trace_event",
  "tracker",
  "txn_types",
 ]
@@ -2698,7 +2745,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "lock_api",
  "once_cell",
- "parking_lot_core 0.9.10",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -2712,7 +2759,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "lock_api",
  "once_cell",
- "parking_lot_core 0.9.10",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -3155,6 +3202,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "env_filter"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a1c3cc8e57274ec99de65301228b537f1e4eedc1b8e0f9411c6caac8ae7308f"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "env_logger"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3165,6 +3221,16 @@ dependencies = [
  "log",
  "regex",
  "termcolor",
+]
+
+[[package]]
+name = "env_logger"
+version = "0.11.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2daee4ea451f429a58296525ddf28b45a3b64f1acf6587e2067437bb11e218d"
+dependencies = [
+ "env_filter",
+ "log",
 ]
 
 [[package]]
@@ -3440,7 +3506,7 @@ dependencies = [
  "maligned",
  "online_config",
  "openssl",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "prometheus",
  "prometheus-static-metric",
  "rand 0.8.5",
@@ -3584,12 +3650,6 @@ dependencies = [
  "rustix 0.38.44",
  "windows-sys 0.52.0",
 ]
-
-[[package]]
-name = "fs_extra"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsevent"
@@ -3904,6 +3964,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "getrandom"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+dependencies = [
+ "cfg-if 1.0.0",
+ "libc 0.2.174",
+ "r-efi",
+ "wasip2",
+]
+
+[[package]]
 name = "getset"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4069,6 +4141,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7249a3129cbc1ffccd74857f81464a323a152173cdb134e0fd81bc803b29facf"
 dependencies = [
  "hashbrown 0.11.2",
+]
+
+[[package]]
+name = "health_controller"
+version = "0.1.0"
+dependencies = [
+ "collections",
+ "grpcio-health",
+ "kvproto",
+ "lazy_static",
+ "ordered-float 2.10.0",
+ "parking_lot 0.12.5",
+ "prometheus",
+ "prometheus-static-metric",
+ "slog",
+ "slog-global",
+ "strum 0.27.2",
+ "strum_macros 0.27.2",
+ "tikv_util",
 ]
 
 [[package]]
@@ -4322,7 +4413,7 @@ dependencies = [
  "once_cell",
  "openssl",
  "openssl-sys",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "tokio",
  "tokio-openssl",
  "tower-layer",
@@ -4477,6 +4568,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "inferno"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d35223c50fdd26419a4ccea2c73be68bd2b29a3d7d6123ffe101c17f4c20a52a"
+dependencies = [
+ "ahash 0.8.11",
+ "clap 4.1.14",
+ "crossbeam-channel",
+ "crossbeam-utils 0.8.21",
+ "dashmap 6.1.0",
+ "env_logger 0.11.9",
+ "indexmap 2.10.0",
+ "itoa",
+ "log",
+ "num-format",
+ "once_cell",
+ "quick-xml 0.38.4",
+ "rgb",
+ "str_stack",
+]
+
+[[package]]
 name = "inotify"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4595,6 +4708,23 @@ name = "itoa"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "453ad9f582a441959e5f0d088b02ce04cfe8d51a8eaf077f12ac6d3e94164ca6"
+
+[[package]]
+name = "jemalloc_pprof"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a0d44c349cfe2654897fadcb9de4f0bfbf48288ec344f700b2bd59f152dd209"
+dependencies = [
+ "anyhow",
+ "libc 0.2.174",
+ "mappings",
+ "once_cell",
+ "pprof_util",
+ "tempfile",
+ "tikv-jemalloc-ctl",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "jieba-macros"
@@ -4815,7 +4945,7 @@ dependencies = [
  "json-patch",
  "k8s-openapi",
  "kube-client",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pin-project",
  "serde",
  "serde_json",
@@ -4889,7 +5019,7 @@ dependencies = [
  "nix 0.24.3",
  "num_cpus",
  "papaya",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "prometheus",
  "prometheus-static-metric",
  "proptest",
@@ -5117,7 +5247,7 @@ dependencies = [
 [[package]]
 name = "librocksdb_sys"
 version = "0.1.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#489433e1cbaba553500c5c9145bf7290f58d9e73"
+source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
 dependencies = [
  "bindgen 0.65.1",
  "bzip2-sys",
@@ -5136,7 +5266,7 @@ dependencies = [
 [[package]]
 name = "libtitan_sys"
 version = "0.0.1"
-source = "git+https://github.com/tikv/rust-rocksdb.git#489433e1cbaba553500c5c9145bf7290f58d9e73"
+source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
 dependencies = [
  "bzip2-sys",
  "cc",
@@ -5355,11 +5485,10 @@ dependencies = [
 
 [[package]]
 name = "lock_api"
-version = "0.4.12"
+version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07af8b9cdd281b7915f413fa73f29ebd5d55d0d3f0155584dade1ff18cea1b17"
+checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
- "autocfg",
  "scopeguard",
 ]
 
@@ -5420,6 +5549,19 @@ name = "maligned"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e88c3cbe8288f77f293e48a28b3232e3defd203a6d839fa7f68ea4329e83464"
+
+[[package]]
+name = "mappings"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bab1e61a4b76757edb59cd81fcaa7f3ba9018d43b527d9abfad877b4c6c60f2"
+dependencies = [
+ "anyhow",
+ "libc 0.2.174",
+ "once_cell",
+ "pprof_util",
+ "tracing",
+]
 
 [[package]]
 name = "match-template"
@@ -5537,6 +5679,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59accc507f1338036a0477ef61afdae33cde60840f4dfe481319ce3ad116ddf9"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "memory_profile"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "jemalloc_pprof",
+ "kvengine",
+ "lazy_static",
+ "prometheus",
+ "serde",
+ "slog",
+ "slog-global",
+ "tikv_util",
+ "tokio",
 ]
 
 [[package]]
@@ -5822,7 +5982,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "proptest",
@@ -6394,12 +6554,12 @@ dependencies = [
 
 [[package]]
 name = "parking_lot"
-version = "0.12.0"
+version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87f5ec2493a61ac0506c0f4199f99070cbe83857b0337006a30f3e6719b8ef58"
+checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
  "lock_api",
- "parking_lot_core 0.9.10",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -6418,15 +6578,15 @@ dependencies = [
 
 [[package]]
 name = "parking_lot_core"
-version = "0.9.10"
+version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e401f977ab385c9e4e3ab30627d6f26d00e2c73eef317493c4ec6d468726cf8"
+checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if 1.0.0",
  "libc 0.2.174",
  "redox_syscall 0.5.7",
  "smallvec",
- "windows-targets 0.52.6",
+ "windows-link",
 ]
 
 [[package]]
@@ -6765,18 +6925,33 @@ dependencies = [
  "backtrace",
  "cfg-if 1.0.0",
  "findshlibs",
- "inferno",
+ "inferno 0.11.21",
  "libc 0.2.174",
  "log",
  "nix 0.26.4",
  "once_cell",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "protobuf",
  "protobuf-codegen-pure",
  "smallvec",
  "symbolic-demangle",
  "tempfile",
  "thiserror 1.0.44",
+]
+
+[[package]]
+name = "pprof_util"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eea0cc524de808a6d98d192a3d99fe95617031ad4a52ec0a0f987ef4432e8fe1"
+dependencies = [
+ "anyhow",
+ "backtrace",
+ "flate2",
+ "inferno 0.12.4",
+ "num 0.4.0",
+ "paste",
+ "prost 0.14.3",
 ]
 
 [[package]]
@@ -6998,6 +7173,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2ea70524a2f82d518bce41317d0fae74151505651af45faf1ffbd6fd33f0568"
+dependencies = [
+ "bytes",
+ "prost-derive 0.14.3",
+]
+
+[[package]]
 name = "prost-build"
 version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7070,6 +7255,19 @@ name = "prost-derive"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
+dependencies = [
+ "anyhow",
+ "itertools 0.14.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.104",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27c6023962132f4b30eb4c172c91ce92d933da334c59c23cddee82358ddafb0b"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
@@ -7185,6 +7383,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.38.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quick_cache"
 version = "0.6.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7193,7 +7400,7 @@ dependencies = [
  "ahash 0.8.11",
  "equivalent",
  "hashbrown 0.15.4",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -7204,6 +7411,12 @@ checksum = "291ec9ab5efd934aaf503a6466c5d5251535d108ee747472c3977cc5acc868ef"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r-efi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "raft"
@@ -7269,7 +7482,7 @@ dependencies = [
  "ordered-float 2.10.0",
  "panic_hook",
  "papaya",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
@@ -7629,7 +7842,7 @@ dependencies = [
  "merged_engine",
  "native_br",
  "nix 0.24.3",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
@@ -7891,6 +8104,7 @@ dependencies = [
  "futures 0.3.28",
  "futures-util",
  "grpcio",
+ "health_controller",
  "keys",
  "kvengine",
  "kvenginepb",
@@ -7909,6 +8123,7 @@ dependencies = [
  "raftstore",
  "rand 0.8.5",
  "resource_control",
+ "resource_metering",
  "rfengine",
  "rstest",
  "schema",
@@ -7982,7 +8197,7 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 [[package]]
 name = "rocksdb"
 version = "0.3.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#489433e1cbaba553500c5c9145bf7290f58d9e73"
+source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
 dependencies = [
  "libc 0.2.174",
  "librocksdb_sys",
@@ -8758,7 +8973,7 @@ dependencies = [
  "futures-util",
  "log",
  "once_cell",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "scc",
  "serial_test_derive",
 ]
@@ -9186,6 +9401,7 @@ dependencies = [
  "engine_traits",
  "error_code",
  "external_storage_export",
+ "fail 0.5.0",
  "file_system",
  "futures 0.3.28",
  "futures-util",
@@ -9653,16 +9869,15 @@ dependencies = [
 
 [[package]]
 name = "tempfile"
-version = "3.3.0"
+version = "3.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cdb1ef4eaeeaddc8fbd371e5017057064af0911902ef36b39801f67cc6d79e4"
+checksum = "2d31c77bdf42a745371d260a26ca7163f1e0924b64afa0b688e61b5a9fa02f16"
 dependencies = [
- "cfg-if 1.0.0",
- "fastrand 1.8.0",
- "libc 0.2.174",
- "redox_syscall 0.2.11",
- "remove_dir_all",
- "winapi 0.3.9",
+ "fastrand 2.3.0",
+ "getrandom 0.3.4",
+ "once_cell",
+ "rustix 1.1.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9739,6 +9954,7 @@ dependencies = [
  "futures 0.3.28",
  "glob",
  "grpcio",
+ "health_controller",
  "hex 0.4.3",
  "hyper",
  "kvengine",
@@ -9749,7 +9965,7 @@ dependencies = [
  "log_wrappers",
  "native_br",
  "nix 0.24.3",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pd_client",
  "protobuf",
  "quick-xml 0.23.1",
@@ -9982,6 +10198,7 @@ dependencies = [
  "futures 0.3.28",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper",
@@ -10290,7 +10507,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "8.5.0"
+version = "8.5.4"
 dependencies = [
  "anyhow",
  "api_version",
@@ -10325,6 +10542,7 @@ dependencies = [
  "getset",
  "grpcio",
  "grpcio-health",
+ "health_controller",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper",
@@ -10345,6 +10563,7 @@ dependencies = [
  "log_wrappers",
  "match-template",
  "maybe-async",
+ "memory_profile",
  "memory_trace_macros",
  "mime",
  "more-asserts",
@@ -10358,7 +10577,7 @@ dependencies = [
  "overload_protector",
  "panic_hook",
  "papaya",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "paste",
  "pd_client",
  "pin-project",
@@ -10414,6 +10633,7 @@ dependencies = [
  "tokio-openssl",
  "tokio-timer",
  "toml",
+ "trace_event",
  "tracker",
  "txn_types",
  "url",
@@ -10453,9 +10673,9 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemalloc-ctl"
-version = "0.5.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e37706572f4b151dff7a0146e040804e9c26fe3a3118591112f05cf12a4216c1"
+checksum = "661f1f6a57b3a36dc9174a2c10f19513b4866816e13425d3e418b11cc37bc24c"
 dependencies = [
  "libc 0.2.174",
  "paste",
@@ -10464,20 +10684,19 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemalloc-sys"
-version = "0.5.0+5.3.0"
+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeab4310214fe0226df8bfeb893a291a58b19682e8a07e1e1d4483ad4200d315"
+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
 dependencies = [
  "cc",
- "fs_extra",
  "libc 0.2.174",
 ]
 
 [[package]]
 name = "tikv-jemallocator"
-version = "0.5.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20612db8a13a6c06d57ec83953694185a367e16945f66565e8028d2c0bd76979"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
 dependencies = [
  "libc 0.2.174",
  "tikv-jemalloc-sys",
@@ -10632,6 +10851,7 @@ dependencies = [
  "tokio-executor",
  "tokio-timer",
  "toml",
+ "trace_event",
  "tracker",
  "url",
  "utime",
@@ -10739,7 +10959,7 @@ dependencies = [
  "memchr",
  "mio 0.8.5",
  "num_cpus",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -11069,6 +11289,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6bc1c9ce2b5135ac7f93c72918fc37feb872bdc6a5533a8b85eb4b86bfdae52"
 
 [[package]]
+name = "trace_event"
+version = "0.1.0"
+dependencies = [
+ "arc-swap 1.7.1",
+ "bitflags 1.3.2",
+ "byteorder",
+ "hex 0.4.3",
+ "lazy_static",
+ "log_wrappers",
+ "parking_lot 0.12.5",
+ "slog",
+]
+
+[[package]]
 name = "tracing"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11160,14 +11394,14 @@ version = "0.0.1"
 dependencies = [
  "collections",
  "crossbeam-utils 0.8.21",
- "hex 0.4.3",
  "kvproto",
  "lazy_static",
- "parking_lot 0.12.0",
+ "parking_lot 0.12.5",
  "pin-project",
  "prometheus",
  "slab",
  "slog",
+ "trace_event",
 ]
 
 [[package]]
@@ -11238,6 +11472,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
+ "trace_event",
 ]
 
 [[package]]
@@ -11529,6 +11764,15 @@ name = "wasi"
 version = "0.11.0+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c8d87e72b64a3b4db28d11ce29237c246188f4f51057d65a7eab63b7987e423"
+
+[[package]]
+name = "wasip2"
+version = "1.0.2+wasi-0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9517f9239f02c069db75e65f174b3da828fe5f5b945c4dd26bd25d89c03ebcf5"
+dependencies = [
+ "wit-bindgen",
+]
 
 [[package]]
 name = "wasm-bindgen"
@@ -11954,6 +12198,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "wit-bindgen"
+version = "0.51.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7249219f66ced02969388cf2bb044a09756a083d0fab1e566056b04d9fbcaa5"
+
+[[package]]
 name = "ws2_32-sys"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12042,7 +12292,7 @@ dependencies = [
  "fail 0.5.0",
  "lazy_static",
  "num_cpus",
- "parking_lot_core 0.9.10",
+ "parking_lot_core 0.9.12",
  "prometheus",
  "rand 0.8.5",
 ]

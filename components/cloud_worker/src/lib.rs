@@ -29,6 +29,9 @@ use ::load_data::{
     metrics::LOAD_DATA_WRU_COST_COUNTER,
     task::{LoadDataConfig, ResourceGroupConfig},
 };
+use ::memory_profile::{
+    AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER, MemoryProfileAutoDumpConfig, spawn_auto_dump_observer,
+};
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
 use kvengine::{
@@ -64,7 +67,7 @@ use tikv_util::{
     quota_limiter::QuotaLimiter,
     shutdown_runtimes,
     sys::{
-        SysQuota, record_global_memory_usage,
+        SysQuota,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     time::Instant,
@@ -467,12 +470,11 @@ fn start_server_impl(
         info!("remote cop server started");
     }
 
-    thread_pool.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            record_global_memory_usage();
-        }
-    });
+    spawn_auto_dump_observer(
+        AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER,
+        ctx.config.memory_profile_auto_dump.clone(),
+        ctx.dfs.clone(),
+    );
 
     if !config.push_metrics_addr.is_empty() && !config.push_metrics_interval.is_zero() {
         run_prometheus_push(config.push_metrics_addr, config.push_metrics_interval.0);
@@ -900,6 +902,7 @@ pub struct Config {
     pub local_gc: LocalGcConfig,
     pub replication_worker: ReplicationWorkerConfig,
     pub memory: MemoryConfig,
+    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -945,6 +948,7 @@ impl Default for Config {
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
+            memory_profile_auto_dump: Default::default(),
         }
     }
 }
@@ -992,6 +996,7 @@ impl Config {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
+        self.memory_profile_auto_dump.validate()?;
         Ok(())
     }
 

@@ -73,6 +73,18 @@ impl Deref for RfEngine {
 }
 
 impl RfEngine {
+    #[inline]
+    pub fn db_dir(&self) -> Option<&Path> {
+        Some(&self.core.dir)
+    }
+
+    #[inline]
+    pub fn wal_dir(&self) -> Option<&Path> {
+        Some(self.core.wal_dir())
+    }
+}
+
+impl RfEngine {
     // NOTE: Pass `Some(dfs)` for usage of TiKV servers ONLY. Otherwise, it would
     // corrupt the WAL chunks in DFS.
     pub fn open(
@@ -138,7 +150,7 @@ pub struct RfEngineCore {
     pub(crate) in_mem_rlog_epoch_count: u32,
 
     /// DFS statistics collected by DFS worker.
-    pub(crate) dfs_statistics: Arc<DfsStatistic>,
+    pub(crate) dfs_statistics: Arc<DfsMeter>,
 
     _lock: fslock::LockFile, // hold lock to avoid release
 
@@ -191,11 +203,10 @@ impl RfEngineCore {
         )?;
 
         // Lock the rfengine directory to prevent concurrent opening.
-        let lock_path = dir.join("LOCK");
-        let mut lock = fslock::LockFile::open(&lock_path)?;
-        if !lock.try_lock()? {
-            panic!("rfengine lock failed, maybe already used by another process");
-        }
+        let lock = match try_acquire_lock_file(dir)? {
+            Some(lock) => lock,
+            None => panic!("{}", lock_conflict_message(dir)),
+        };
 
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
@@ -481,10 +492,13 @@ impl RfEngineCore {
                 let last_index = self.get_last_index(*peer_id);
                 let num_logs = match (truncated_index, last_index) {
                     (Some(TRUNCATE_ALL_INDEX), Some(_)) => 0,
-                    // truncated_index is initialized with 0, but the minimum raft
-                    // truncated index should be `RAFT_INIT_LOG_INDEX`.
-                    // `RAFT_INIT_LOG_INDEX`,
-                    (Some(t), Some(l)) => l - t.max(RAFT_INIT_LOG_INDEX),
+                    // `truncated_index` can be 0 (default/uninitialized), but
+                    // the effective minimum truncated index is
+                    // `RAFT_INIT_LOG_INDEX`. During startup/recovery a peer may
+                    // temporarily have `last_index < RAFT_INIT_LOG_INDEX`; use
+                    // `saturating_sub` to avoid underflow and treat it as 0
+                    // logs.
+                    (Some(t), Some(l)) => l.saturating_sub(t.max(RAFT_INIT_LOG_INDEX)),
                     // last_index is 0 means there is no raft logs,
                     _ => 0,
                 };
@@ -527,14 +541,8 @@ impl RfEngineCore {
         }
     }
 
-    pub fn take_dfs_stats(&self) -> EngineDfsStats {
-        let dfs = self.dfs_statistics.record_and_reset();
-        RFENGINE_DFS_UPLOAD_BYTES.inc_by(dfs.uploaded_bytes);
-        RFENGINE_DFS_REQUESTS.inc_by(dfs.request_count);
-        EngineDfsStats {
-            requests: dfs.request_count,
-            uploaded_bytes: dfs.uploaded_bytes,
-        }
+    pub fn dfs_stats(&self) -> &Arc<DfsMeter> {
+        &self.dfs_statistics
     }
 
     pub fn set_engine_id(&self, engine_id: u64) {
@@ -758,6 +766,19 @@ pub fn lightweight_restore(
 ) -> Result<u32> {
     let start_time = Instant::now_coarse();
 
+    if !dir.exists() {
+        create_dir_all(dir)?;
+    }
+    // Use the same lock file as `RfEngineCore::open` so restore fails fast if
+    // the target directory is still in use by a running engine process.
+    let _lock = match try_acquire_lock_file(dir)? {
+        Some(lock) => lock,
+        None => return Err(Error::Other(lock_conflict_message(dir))),
+    };
+
+    // Restore rewrites MANIFEST to the snapshot epoch. Delete stale WAL files
+    // first so modulo-reused names cannot keep old headers from previous runs.
+    clear_wal_files(dir)?;
     init_wal_files(dir, None, None, epoch_rotate_len)?;
 
     let mut snap_store_meta = StoreBackupMeta::default();
@@ -806,6 +827,41 @@ fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_i
                 || get_keyspace_id_from_peer(peer).is_some_and(|x| keyspace_ids_set.contains(&x))
         })
         .for_each(|peer| cs.mut_peers().push(peer));
+}
+
+fn clear_wal_files(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+
+    for entry in fs::read_dir(dir).with_ctx(|| format!("read dir {}", dir.display()))? {
+        let entry = entry.with_ctx(|| format!("read dir entry in {}", dir.display()))?;
+        if !entry
+            .file_type()
+            .with_ctx(|| format!("read file type {}", entry.path().display()))?
+            .is_file()
+        {
+            continue;
+        }
+
+        let path = entry.path();
+        // `lightweight_restore` is an offline procedure and should be run
+        // against a directory that is not concurrently used by an engine
+        // process. We delete only rfengine's numeric WAL slot files (e.g.
+        // `0.wal`, `1.wal`) to avoid surprising users by deleting unrelated
+        // `.wal` files that happen to live in the same directory.
+        if path.extension().is_none_or(|ext| ext != "wal") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if stem.is_empty() || !stem.as_bytes().iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        fs::remove_file(&path).with_ctx(|| format!("remove wal file {}", path.display()))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn init_wal_files(
@@ -1197,6 +1253,22 @@ impl Display for PeerTag {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{}", self.engine_id, self.region_id)
     }
+}
+
+fn lock_conflict_message(dir: &Path) -> String {
+    format!(
+        "rfengine lock failed for {}, maybe already used by another process",
+        dir.display()
+    )
+}
+
+fn try_acquire_lock_file(dir: &Path) -> Result<Option<fslock::LockFile>> {
+    let lock_path = dir.join("LOCK");
+    let mut lock = fslock::LockFile::open(&lock_path)?;
+    if !lock.try_lock()? {
+        return Ok(None);
+    }
+    Ok(Some(lock))
 }
 
 #[cfg(test)]
@@ -1793,6 +1865,62 @@ mod tests {
         )
         .unwrap();
         assert!(wal_secondary_dir.exists());
+    }
+
+    #[test]
+    fn test_lightweight_restore_clears_stale_wal_headers() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(16 * 1024);
+        cfg.disable_compaction = true;
+
+        // Create a stale WAL header for epoch 1.
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+        engine.stop_worker(true);
+        drop(engine);
+
+        // Restore to snapshot epoch 8 so startup expects WAL epoch 9, which maps
+        // to the same WAL file slot as epoch 1 when epoch_rotate_len is 4.
+        let mut snap_store_meta = StoreBackupMeta::default();
+        snap_store_meta.mut_manifest().set_epoch_id(8);
+        snap_store_meta.raft_meta_start_off = 0;
+        let snap_meta = Bytes::from(snap_store_meta.write_to_bytes().unwrap());
+
+        let mut snap_rlog_meta = StoreRaftLogBackupMeta::default();
+        snap_rlog_meta
+            .mut_header()
+            .set_compression_type(CompressionType::Lz4Compression.to());
+        let snap_rlog = Bytes::from(snap_rlog_meta.write_to_bytes().unwrap());
+
+        lightweight_restore(
+            1,
+            None,
+            tmp_dir.path(),
+            8,
+            snap_meta,
+            snap_rlog,
+            cfg.epoch_rotate_len,
+        )
+        .unwrap();
+
+        let wal_cnt = fs::read_dir(tmp_dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "wal") {
+                    return false;
+                }
+                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    return false;
+                };
+                !stem.is_empty() && stem.as_bytes().iter().all(|b| b.is_ascii_digit())
+            })
+            .count();
+        assert_eq!(wal_cnt, cfg.epoch_rotate_len);
+
+        let reopened = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
+        reopened.stop_worker(true);
     }
 
     #[rstest::rstest]

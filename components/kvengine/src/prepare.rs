@@ -854,6 +854,8 @@ impl EngineCore {
                     .table_ctx(id, "write_local_file.sync_tmp")?;
             }
         }
+
+        fail_point!("before_rename_tmp_to_sst");
         let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         let end_time = Instant::now_coarse();
