@@ -65,10 +65,7 @@ impl TryFrom<u8> for PessimisticAction {
             0 => Ok(SkipCheck),
             1 => Ok(DoCheck),
             2 => Ok(DoConstraintCheck),
-            _ => Err(format!(
-                "invalid pessimistic actoin value '{}', fallback to default do check",
-                value
-            )),
+            _ => Err(format!("invalid pessimistic action value '{}'", value)),
         }
     }
 }

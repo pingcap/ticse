@@ -5164,13 +5164,15 @@ async fn compact_for_cf(
 
             if !val.is_deleted() {
                 if let Some(start_tses) = &gc_invalidated_pessimistic_lock_start_tses {
-                    let lock = txn_types::Lock::parse(val.get_value()).unwrap_or_else(|err| {
-                        panic!(
+                    let lock = txn_types::Lock::parse(val.get_value()).map_err(|err| {
+                        Error::Other(format!(
                             "[{}] failed to parse lock during major compaction, key {:?}, err {:?}",
                             shard_id, key, err
-                        )
-                    });
-                    if start_tses.contains(&lock.ts.into_inner()) {
+                        ).into())
+                    })?;
+                    if lock.lock_type == txn_types::LockType::Pessimistic
+                        && start_tses.contains(&lock.ts.into_inner())
+                    {
                         iter.next_all_version();
                         continue;
                     }

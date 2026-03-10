@@ -586,7 +586,7 @@ fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) 
 
 fn make_pessimistic_lock(primary: Vec<u8>, short_value: Vec<u8>, start_ts: u64) -> Vec<u8> {
     let mut lock = txn_types::Lock::new(
-        txn_types::LockType::Put,
+        txn_types::LockType::Pessimistic,
         primary,
         start_ts.into(),
         3000,

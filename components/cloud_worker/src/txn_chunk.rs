@@ -40,7 +40,7 @@ pub fn is_valid_txn_chunk_api_version(v: u32) -> bool {
     matches!(v, TXN_CHUNK_API_V1 | TXN_CHUNK_API_V2)
 }
 
-fn api_version_to_txn_file_foramt_version(v: u32) -> u16 {
+fn api_version_to_txn_file_format_version(v: u32) -> u16 {
     match v {
         TXN_CHUNK_API_V1 => TXN_FILE_FORMAT_V1,
         TXN_CHUNK_API_V2 => TXN_FILE_FORMAT_V2,
@@ -168,7 +168,7 @@ pub(crate) async fn create_txn_chunk(
     if ChecksumType::Crc32.checksum(body_buf) != checksum {
         return Ok(make_response(StatusCode::BAD_REQUEST, "checksum mismatch"));
     }
-    let file_format = api_version_to_txn_file_foramt_version(api_version);
+    let file_format = api_version_to_txn_file_format_version(api_version);
     let mut txn_chunk_builder = TxnChunkBuilder::with_file_format(
         chunk_id,
         target_block_size,

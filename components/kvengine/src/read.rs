@@ -37,7 +37,7 @@ use tikv_util::{
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use tokio::runtime::Handle;
-use txn_types::Lock;
+use txn_types::{Lock, LockType};
 
 use crate::{
     context::{IaCtx, SnapCtx},
@@ -718,7 +718,7 @@ impl SnapAccessCore {
         {
             return false;
         }
-        let lock = Lock::parse(val.get_value()).unwrap_or_else(|err| {
+        let (lock_type, ts) = Lock::parse_type_and_ts(val.get_value()).unwrap_or_else(|err| {
             panic!(
                 "[{}] parse hidden pessimistic lock failed: {:?}, value {}",
                 self.tag,
@@ -726,9 +726,11 @@ impl SnapAccessCore {
                 LogValue::value(val.get_value()),
             )
         });
-        self.data
-            .invalidated_pessimistic_locks
-            .contains(lock.ts.into_inner())
+        lock.lock_type == LockType::Pessimistic
+            && self
+                .data
+                .invalidated_pessimistic_locks
+                .contains(lock.ts.into_inner())
     }
 
     #[maybe_async::both]
@@ -2366,16 +2368,18 @@ impl Iterator {
         {
             return false;
         }
-        let lock = Lock::parse(val.get_value()).unwrap_or_else(|err| {
+        let (lock_type, ts) = Lock::parse_type_and_ts(val.get_value()).unwrap_or_else(|err| {
             panic!(
                 "parse hidden pessimistic lock failed: {:?}, value {}",
                 err,
                 LogValue::value(val.get_value()),
             )
         });
-        self.data
-            .invalidated_pessimistic_locks
-            .contains(lock.ts.into_inner())
+        lock_type == LockType::Pessimistic
+            && self
+                .data
+                .invalidated_pessimistic_locks
+                .contains(ts.into_inner())
     }
 
     pub fn valid(&self) -> bool {
