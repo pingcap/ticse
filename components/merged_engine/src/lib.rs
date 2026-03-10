@@ -2165,7 +2165,10 @@ impl MergedEngine {
         for &region_id in regions {
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(self.merged_store_id(), IdVer::new(region_id, 0));
-            let progress = self.region_progresses.get_mut(&region_id).unwrap();
+            let Some(progress) = self.region_progresses.get_mut(&region_id) else {
+                warn!("{} update_progress_and_truncate: progress not found", tag);
+                continue;
+            };
             let synced_index = progress.synced_index;
             // We need to keep the not-synced logs for the next round.
             progress.entries.retain(|&index, _| index > synced_index);
