@@ -35,9 +35,9 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
         partial_ln_count,
         cf_level_files: cf_level_num_files,
         cf_level_sizes: cf_level_total_sizes,
-        cf_index_size,
+        cf_index_sizes,
         in_mem_index_size: _, // Exported by PdRunner::handle_store_heartbeat
-        cf_filter_size,
+        cf_filter_sizes,
         in_mem_filter_size: _, // Exported by PdRunner::handle_store_heartbeat
         cf_open_files,
         max_ts,
@@ -92,10 +92,10 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
     for cf in 0..NUM_CFS {
         ENGINE_INDEX_SIZE
             .with_label_values(&[CF_NAMES[cf]])
-            .set(cf_index_size[cf] as i64);
+            .set(cf_index_sizes[cf] as i64);
         ENGINE_FILTER_SIZE
             .with_label_values(&[CF_NAMES[cf]])
-            .set(cf_filter_size[cf] as i64);
+            .set(cf_filter_sizes[cf] as i64);
         ENGINE_OPEN_FILES
             .with_label_values(&[CF_NAMES[cf]])
             .set(cf_open_files[cf]);

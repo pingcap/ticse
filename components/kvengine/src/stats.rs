@@ -41,9 +41,9 @@ pub struct EngineStats {
     pub partial_ln_count: usize,
     pub cf_level_files: Vec<Vec<usize>>, // [cf][level] = num_files
     pub cf_level_sizes: Vec<Vec<u64>>,   // [cf][level] = total_size
-    pub cf_index_size: [u64; NUM_CFS],
+    pub cf_index_sizes: [u64; NUM_CFS],
     pub in_mem_index_size: u64,
-    pub cf_filter_size: [u64; NUM_CFS],
+    pub cf_filter_sizes: [u64; NUM_CFS],
     pub in_mem_filter_size: u64,
     pub cf_open_files: [i64; NUM_CFS],
     pub max_ts: u64, // Use to check whether PiTR has completed.
@@ -166,8 +166,8 @@ impl super::Engine {
             engine_stats.tombs += shard.tombs;
             engine_stats.kv_size += shard.kv_size;
             for cf in 0..NUM_CFS {
-                engine_stats.cf_index_size[cf] += shard.cf_index_size[cf];
-                engine_stats.cf_filter_size[cf] += shard.cf_filter_size[cf];
+                engine_stats.cf_index_sizes[cf] += shard.cf_index_sizes[cf];
+                engine_stats.cf_filter_sizes[cf] += shard.cf_filter_sizes[cf];
                 engine_stats.cf_entries[cf] += shard.cf_entries[cf];
                 engine_stats.cf_old_entries[cf] += shard.cf_old_entries[cf];
                 engine_stats.cf_open_files[cf] += shard.cf_open_files[cf];
@@ -309,9 +309,9 @@ pub struct ShardStats {
     pub cfs: Vec<CfStats>,
     pub col_levels_stats: Vec<LevelStats>,
 
-    pub cf_index_size: [u64; NUM_CFS],
+    pub cf_index_sizes: [u64; NUM_CFS],
     pub in_mem_index_size: u64,
-    pub cf_filter_size: [u64; NUM_CFS],
+    pub cf_filter_sizes: [u64; NUM_CFS],
     pub in_mem_filter_size: u64,
     pub max_ts: u64,
     pub cf_entries: [usize; NUM_CFS],
@@ -740,9 +740,9 @@ impl super::Shard {
             meta_sequence: self.get_meta_sequence(),
             write_sequence: self.get_write_sequence(),
             total_size,
-            cf_index_size: cf_tbl_index_size,
+            cf_index_sizes: cf_tbl_index_size,
             in_mem_index_size: in_mem_tbl_index_size,
-            cf_filter_size: cf_tbl_filter_size,
+            cf_filter_sizes: cf_tbl_filter_size,
             in_mem_filter_size: in_mem_tbl_filter_size,
             max_ts,
             cf_entries,
