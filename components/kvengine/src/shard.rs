@@ -2353,13 +2353,13 @@ impl LevelHandler {
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         match self.get_table(key) {
             Some(t) => {
                 self.get_in_table(key, version, key_hash, t, out_val_owner)
                     .await
             }
-            None => table::Value::new(),
+            None => Ok(table::Value::new()),
         }
     }
 
@@ -2371,7 +2371,7 @@ impl LevelHandler {
         key_hash: u64,
         tbl: &SsTable,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         tbl.get(key, version, key_hash, out_val_owner, self.level)
             .await
     }
@@ -2429,16 +2429,16 @@ impl LevelHandler {
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         if self.max_ts <= version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         if let Some(tbl) = self.get_table(key) {
             return tbl
                 .get_newer(key, version, key_hash, out_val_owner, self.level)
                 .await;
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     pub(crate) fn get_data_bound(&self) -> Option<DataBound<'_>> {

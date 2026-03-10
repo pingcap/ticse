@@ -57,6 +57,7 @@ const MEM_DATA_FORMAT_V2: u32 = 2;
 
 pub struct Item<'a> {
     val: table::Value,
+    err: Option<table::Error>,
     pub path: AccessPath,
     phantom: PhantomData<&'a i32>,
 
@@ -80,6 +81,7 @@ impl Item<'_> {
     fn new() -> Self {
         Self {
             val: table::Value::new(),
+            err: None,
             path: AccessPath::default(),
             phantom: Default::default(),
             owned_val: None,
@@ -91,6 +93,11 @@ impl Item<'_> {
     #[inline]
     pub fn exists(&self) -> bool {
         self.user_meta_len() > 0
+    }
+
+    #[inline]
+    pub fn error(&self) -> Option<&table::Error> {
+        self.err.as_ref()
     }
 }
 
@@ -601,7 +608,7 @@ impl SnapAccessCore {
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
-        item.val = self
+        match self
             .get_value(
                 cf,
                 inner_key,
@@ -610,7 +617,14 @@ impl SnapAccessCore {
                 item.owned_val.as_mut().unwrap(),
                 &self.data.lock_txn_files,
             )
-            .await;
+            .await
+        {
+            Ok(val) => item.val = val,
+            Err(err) => {
+                item.err = Some(err);
+                return item;
+            }
+        }
         if item.val.is_blob_ref() {
             item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
@@ -622,14 +636,17 @@ impl SnapAccessCore {
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
-        item.val = self.get_value(
+        match self.get_value(
             LOCK_CF,
             inner_key,
             u64::MAX,
             &mut item.path,
             item.owned_val.as_mut().unwrap(),
             &[],
-        );
+        ) {
+            Ok(val) => item.val = val,
+            Err(err) => item.err = Some(err),
+        }
         item
     }
 
@@ -642,7 +659,7 @@ impl SnapAccessCore {
         path: &mut AccessPath,
         out_val_owner: &mut Vec<u8>,
         with_lock_txn_files: &[TxnFile],
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         self.check_sync(cf).await;
         if cf == LOCK_CF {
             for txn_file in with_lock_txn_files {
@@ -651,7 +668,7 @@ impl SnapAccessCore {
                 }
                 let (_, val) = txn_file.get_value(inner_key, out_val_owner);
                 if val.is_valid() {
-                    return val;
+                    return Ok(val);
                 }
             }
         }
@@ -666,7 +683,7 @@ impl SnapAccessCore {
             };
             path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
         let key_hash = farmhash::fingerprint64(inner_key.deref());
@@ -675,10 +692,10 @@ impl SnapAccessCore {
                 if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
                     continue;
                 }
-                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
+                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0)?;
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
-                    return v;
+                    return Ok(v);
                 }
             }
         }
@@ -689,13 +706,13 @@ impl SnapAccessCore {
                 lh.get(inner_key, version, key_hash, out_val_owner).await
             } else {
                 lh.get(inner_key, version, key_hash, out_val_owner)
-            };
+            }?;
             path.ln += 1;
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     #[maybe_async::both]
@@ -952,7 +969,10 @@ impl SnapAccessCore {
             }
             let l0_cf = l0_cf.as_ref().unwrap();
             let mut owned_val = vec![];
-            let val = l0_cf.get(key, u64::MAX, key_hash, &mut owned_val, 0);
+            let val = match l0_cf.get(key, u64::MAX, key_hash, &mut owned_val, 0) {
+                Ok(val) => val,
+                Err(_) => return true,
+            };
             if val.is_valid() {
                 return !val.is_deleted();
             }
@@ -960,7 +980,10 @@ impl SnapAccessCore {
         for l in self.data.get_cf(cf).levels.as_slice() {
             if let Some(tbl) = l.get_table(key) {
                 let mut owned_val = vec![];
-                let val = tbl.get(key, u64::MAX, key_hash, &mut owned_val, l.level);
+                let val = match tbl.get(key, u64::MAX, key_hash, &mut owned_val, l.level) {
+                    Ok(val) => val,
+                    Err(_) => return true,
+                };
                 if val.is_valid() {
                     return !val.is_deleted();
                 }
@@ -1256,9 +1279,16 @@ impl SnapAccessCore {
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
-        item.val = self
+        match self
             .get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap())
-            .await;
+            .await
+        {
+            Ok(val) => item.val = val,
+            Err(err) => {
+                item.err = Some(err);
+                return item;
+            }
+        }
         if item.val.is_blob_ref() {
             item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
@@ -1273,21 +1303,21 @@ impl SnapAccessCore {
         inner_key: InnerKey<'_>,
         version: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         self.check_sync(cf).await;
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
             let v = tbl.get_newer(inner_key, version, out_val_owner);
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0);
+                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0)?;
                 if v.is_valid() {
-                    return v;
+                    return Ok(v);
                 }
             }
         }
@@ -1295,12 +1325,12 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             let v = lh
                 .get_newer(inner_key, version, key_hash, out_val_owner)
-                .await;
+                .await?;
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     #[maybe_async::both]
@@ -1389,14 +1419,16 @@ impl SnapAccessCore {
                 let mut val = vec![];
                 let txn_file_key = txn_file_iter.key();
                 let version = self.get_mem_table_version();
-                let lock_val = self.get_value(
-                    LOCK_CF,
-                    txn_file_key,
-                    version,
-                    &mut AccessPath::default(),
-                    &mut val,
-                    &other_lock_txn_files,
-                );
+                let lock_val = self
+                    .get_value(
+                        LOCK_CF,
+                        txn_file_key,
+                        version,
+                        &mut AccessPath::default(),
+                        &mut val,
+                        &other_lock_txn_files,
+                    )
+                    .unwrap_or_else(|err| panic!("failed to get conflict lock: {:?}", err));
                 if lock_val.is_valid() && !lock_val.is_deleted() {
                     let conflict_lock = Lock::parse(lock_val.get_value()).unwrap();
                     // Return outer key.
@@ -2045,7 +2077,8 @@ impl ConstraintChecker for TxnFileConstraintChecker<'_> {
     #[maybe_async]
     async fn check(&mut self, key: InnerKey<'_>) -> bool {
         self.item.path = AccessPath::default();
-        self.item.val = self
+        self.item.err = None;
+        self.item.val = match self
             .snap
             .get_value(
                 WRITE_CF,
@@ -2055,8 +2088,19 @@ impl ConstraintChecker for TxnFileConstraintChecker<'_> {
                 self.item.owned_val.as_mut().unwrap(),
                 &[],
             )
-            .await;
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                self.item.err = Some(err);
+                table::Value::new()
+            }
+        };
         // Blob value is not needed here.
+        if self.item.err.is_some() {
+            self.already_exist_key = Some(self.snap.data.to_outer_key(key));
+            return false;
+        }
 
         if self.item.value_len() > 0 {
             let outer_key = self.snap.data.to_outer_key(key);

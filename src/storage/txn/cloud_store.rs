@@ -248,6 +248,9 @@ impl<S: Snapshot> CloudStore<S> {
 
         let raw_key = user_key.to_raw()?;
         let item = snap.get(LOCK_CF, &raw_key, snap.get_mem_table_version());
+        if let Some(err) = item.error() {
+            return Err(err.clone().into());
+        }
         statistics.lock.get += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -274,6 +277,9 @@ impl<S: Snapshot> CloudStore<S> {
             return Ok(Item::default());
         }
         let item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+        if let Some(err) = item.error() {
+            return Err(err.clone().into());
+        }
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();
@@ -578,13 +584,16 @@ impl CloudDeltaScanner {
     }
 
     #[maybe_async::both]
-    async fn get_old_value(&self, key: &[u8], before_ts: u64) -> OldValue {
+    async fn get_old_value(&self, key: &[u8], before_ts: u64) -> Result<OldValue> {
         let item = self.snap.get(WRITE_CF, key, before_ts - 1).await;
+        if let Some(err) = item.error() {
+            return Err(Error::from_mvcc(err.clone()));
+        }
         let v = item.get_value();
         if v.is_empty() {
-            OldValue::None
+            Ok(OldValue::None)
         } else {
-            OldValue::value(v.to_vec())
+            Ok(OldValue::value(v.to_vec()))
         }
     }
 
@@ -620,7 +629,7 @@ impl CloudDeltaScanner {
                         // if `lock.key == write.key` => old value is `write.val`
                         old_value: self
                             .get_old_value(self.lock_iter.key(), lock_ts.into_inner())
-                            .await,
+                            .await?,
                     };
 
                     self.lock_iter.next().await;
@@ -666,7 +675,7 @@ impl CloudDeltaScanner {
                 let old_value = if !self.iter.valid() || self.iter.key() != self.current_raw_key {
                     let old_value = if self.filter_by_ts {
                         self.get_old_value(&self.current_raw_key, user_meta.commit_ts)
-                            .await
+                            .await?
                     } else {
                         OldValue::None
                     };

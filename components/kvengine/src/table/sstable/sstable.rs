@@ -133,33 +133,42 @@ impl SsTable {
         mut key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         // For small value on level 3, load the filter is not cost-effective.
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter();
+            let filter = self.get_filter()?;
             if !filter.contains(&key_hash) {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
         let mut it = self.new_iterator(false, true);
         it.seek(key).await;
-        if !it.valid() || key != it.key() {
-            return table::Value::new();
+        if !it.valid() {
+            if let Some(err) = it.error().clone() {
+                return Err(err);
+            }
+            return Ok(table::Value::new());
+        }
+        if key != it.key() {
+            return Ok(table::Value::new());
         }
         while it.value().version > version {
             if !next_version!(it).await {
-                return table::Value::new();
+                if let Some(err) = it.error().clone() {
+                    return Err(err);
+                }
+                return Ok(table::Value::new());
             }
         }
         // Reconstruct the value to avoid the lifetime issue.
         let val = it.value();
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
-        Value::decode(out_val_owner.as_slice())
+        Ok(Value::decode(out_val_owner.as_slice()))
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
@@ -218,17 +227,17 @@ impl SsTable {
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         if self.max_ts <= version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         let val = self
             .get(key, u64::MAX, key_hash, out_val_owner, level)
-            .await;
+            .await?;
         if val.version > version {
-            return val;
+            return Ok(val);
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     pub(crate) fn clone_smallest(&self) -> Bytes {
@@ -604,14 +613,12 @@ impl SsTableCore {
             .await
     }
 
-    fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.filter
-            .get(|| {
-                let filter_data = self.read_filter_data_from_file()?;
-                let filter = self.decode_filter(&filter_data)?;
-                Ok(filter)
-            })
-            .expect("load filter")
+    fn get_filter(&self) -> Result<Arc<BinaryFuse8>> {
+        self.filter.get(|| {
+            let filter_data = self.read_filter_data_from_file()?;
+            let filter = self.decode_filter(&filter_data)?;
+            Ok(filter)
+        })
     }
 
     fn read_filter_data_from_file(&self) -> Result<Bytes> {

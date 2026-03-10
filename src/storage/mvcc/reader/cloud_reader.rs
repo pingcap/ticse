@@ -641,6 +641,9 @@ impl CloudReader {
             .snapshot
             .get_newer(WRITE_CF, &raw_key, ts.into_inner())
             .await;
+        if let Some(err) = item.error() {
+            return Err(err.clone().into());
+        }
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
             let (commit_ts, write) = parse_write(&user_meta, item.get_value());

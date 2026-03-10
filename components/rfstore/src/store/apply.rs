@@ -575,6 +575,9 @@ impl Applier {
         }
         let mut snap = self.snap.clone().unwrap();
         let item = snap.get(mvcc::LOCK_CF, key, u64::MAX);
+        if let Some(err) = item.error() {
+            panic!("failed to get lock from snapshot {}: {:?}", region_id, err);
+        }
         if item.value_len() > 0 {
             return item.get_value().to_vec();
         }
@@ -584,6 +587,12 @@ impl Applier {
         // If the lock is txn file, the commit will be executed in exec_txn_file_ref.
         // So we don't need to read the txn files here.
         let item = snap.get_non_txn_file_lock(key);
+        if let Some(err) = item.error() {
+            panic!(
+                "failed to get non-txn-file lock from snapshot {}: {:?}",
+                region_id, err
+            );
+        }
         if item.value_len() > 0 {
             return item.get_value().to_vec();
         }
@@ -605,6 +614,9 @@ impl Applier {
             self.snap = Some(snap.clone());
         }
         let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
+        if let Some(err) = item.error() {
+            panic!("failed to get write from snapshot {}: {:?}", region_id, err);
+        }
         let old_commit_ts = if item.user_meta_len() == 0 {
             0
         } else {
