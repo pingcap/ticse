@@ -35,18 +35,13 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
         partial_ln_count,
         cf_level_files: cf_level_num_files,
         cf_level_sizes: cf_level_total_sizes,
-        index_size: _index_size,
         cf_index_size,
         in_mem_index_size: _, // Exported by PdRunner::handle_store_heartbeat
-        filter_size: _filter_size,
         cf_filter_size,
         in_mem_filter_size: _, // Exported by PdRunner::handle_store_heartbeat
-        open_files: _open_files,
         cf_open_files,
         max_ts,
-        entries: _entries,
         cf_entries,
-        old_entries: _old_entries,
         cf_old_entries,
         tombs,
         kv_size,
