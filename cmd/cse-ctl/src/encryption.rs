@@ -6,7 +6,7 @@ use api_version::ApiV2;
 use clap::{Args, Subcommand, ValueEnum};
 use encryption_conf_change::{
     EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest, OwnerCheckMode,
-    StartRolloutJobRequest,
+    PdKeyspaceEncryptionStatus, StartRolloutJobRequest,
 };
 use hyper::Body;
 use kvengine::{dfs::Dfs, get_shard_property, ENCRYPTION_META_KEY};
@@ -36,9 +36,6 @@ fn resolve_pd(config: &Path, pd: &str) -> String {
 
 fn build_ctx(config: &Path, pd: &str) -> CtlContext {
     let pd = resolve_pd(config, pd);
-    if !pd.is_empty() {
-        println!("Connecting to PD: {}", pd);
-    }
     let config = CommonConfig::from_args(config, &pd);
     config.create_context()
 }
@@ -450,6 +447,11 @@ fn print_error(message: &str) {
     eprintln!("{}", serde_json::to_string_pretty(&error_json).unwrap());
 }
 
+fn exit_with_error(message: &str) -> ! {
+    print_error(message);
+    std::process::exit(1);
+}
+
 fn print_json_format(
     region_id: u64,
     keyspace_id: Option<u32>,
@@ -459,6 +461,10 @@ fn print_json_format(
 ) {
     let output = build_json_output(region_id, keyspace_id, leader, store, encryption_meta);
     println!("{}", serde_json::to_string_pretty(&output).unwrap());
+}
+
+fn print_json(output: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(output).unwrap());
 }
 
 fn build_json_output(
@@ -525,6 +531,64 @@ fn build_json_output(
         None => {
             output["encrypted"] = serde_json::json!(false);
         }
+    }
+
+    output
+}
+
+fn build_status_output(status: PdKeyspaceEncryptionStatus) -> serde_json::Value {
+    let encryption_enabled = status
+        .encryption_config
+        .as_ref()
+        .map_or(false, |c| c.enabled);
+
+    serde_json::json!({
+        "keyspace_id": status.keyspace_id,
+        "keyspace_name": status.keyspace_name,
+        "encryption_enabled": encryption_enabled,
+        "meta_state": {
+            "current_file_id": status.meta_state.current_file_id,
+            "next_file_id": status.meta_state.next_file_id,
+        },
+        "encryption_meta_job_owner_store_id": status.encryption_meta_job_owner_store_id,
+        "encryption_config": status.encryption_config,
+    })
+}
+
+fn build_gen_meta_output(
+    mode: &EncryptionMetaGenMode,
+    result: encryption_conf_change::GenMetaResult,
+) -> serde_json::Value {
+    let mut output = serde_json::json!({
+        "keyspace_id": result.keyspace_id,
+        "mode": gen_meta_mode_name(mode),
+        "generated": {
+            "file_id": result.gen_meta.file_id,
+            "data_key_id": result.gen_meta.data_key_id,
+            "new_data_key_generated": result.gen_meta.new_data_key_generated,
+        },
+        "pd_updated": result.pd_updated,
+        "pd_after": {
+            "current_file_id": result.pd_after.current_file_id,
+            "next_file_id": result.pd_after.next_file_id,
+        },
+        "owner_store_id": result.owner_store_id,
+    });
+
+    if let EncryptionMetaGenMode::EnableCmek {
+        cmek_id,
+        vendor,
+        region,
+        endpoint,
+    } = mode
+    {
+        output["encryption_config"] = serde_json::json!({
+            "enabled": true,
+            "cmek_id": cmek_id,
+            "vendor": vendor,
+            "region": region,
+            "endpoint": endpoint,
+        });
     }
 
     output
@@ -603,8 +667,7 @@ fn gen_meta_mode_name(mode: &EncryptionMetaGenMode) -> &'static str {
 
 fn ensure_non_system_keyspace(keyspace_id: u32) {
     if keyspace_id == 0 {
-        eprintln!("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
-        std::process::exit(1);
+        exit_with_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
     }
 }
 
@@ -628,54 +691,14 @@ fn execute_status(args: StatusArgs) {
     let status = match mgr.load_keyspace_encryption_status_from_pd(args.keyspace_id) {
         Ok(status) => status,
         Err(e) => {
-            eprintln!(
+            exit_with_error(&format!(
                 "Failed to load keyspace {} from PD: {}",
                 args.keyspace_id, e
-            );
-            std::process::exit(1);
+            ));
         }
     };
 
-    println!("Keyspace ID: {}", status.keyspace_id);
-    println!("Keyspace Name: {}", status.keyspace_name);
-
-    let encryption_cfg = status.encryption_config;
-
-    println!(
-        "Encryption Enabled: {}",
-        encryption_cfg.as_ref().map_or(false, |c| c.enabled)
-    );
-
-    let file_id_state = status.meta_state;
-    if file_id_state.current_file_id == 0 {
-        println!("Encryption Meta File ID: (not set)");
-    } else {
-        println!("Encryption Meta File ID: {}", file_id_state.current_file_id);
-    }
-    if file_id_state.next_file_id == 0 {
-        println!("Encryption Meta Next File ID: (not set)");
-    } else {
-        println!(
-            "Encryption Meta Next File ID: {}",
-            file_id_state.next_file_id
-        );
-    }
-
-    if let Some(cfg) = &encryption_cfg {
-        println!("CMEK ID: {}", cfg.cmek_id.as_deref().unwrap_or("(not set)"));
-        println!(
-            "KMS Vendor: {}",
-            cfg.vendor.as_deref().unwrap_or("(not set)")
-        );
-        println!(
-            "KMS Region: {}",
-            cfg.region.as_deref().unwrap_or("(not set)")
-        );
-        println!(
-            "KMS Endpoint: {}",
-            cfg.endpoint.as_deref().unwrap_or("(not set)")
-        );
-    }
+    print_json(&build_status_output(status));
 }
 
 fn execute_gen_meta(args: GenMetaArgs) {
@@ -688,13 +711,11 @@ fn execute_gen_meta(args: GenMetaArgs) {
     let mode = match build_gen_meta_mode(&args) {
         Ok(mode) => mode,
         Err(e) => {
-            eprintln!("Invalid gen-meta arguments: {}", e);
-            std::process::exit(1);
+            exit_with_error(&format!("Invalid gen-meta arguments: {}", e));
         }
     };
     let mode_for_print = mode.clone();
     let mode_name = gen_meta_mode_name(&mode_for_print);
-    println!("Generating new encryption meta with mode={}...", mode_name);
 
     let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
     let result = match runtime.block_on(async {
@@ -703,43 +724,14 @@ fn execute_gen_meta(args: GenMetaArgs) {
     }) {
         Ok(result) => result,
         Err(e) => {
-            eprintln!(
+            exit_with_error(&format!(
                 "Failed to generate encryption meta with mode={}: {}",
                 mode_name, e
-            );
-            std::process::exit(1);
+            ));
         }
     };
 
-    let gen_resp = result.gen_meta;
-    println!(
-        "Generated encryption meta: file_id={}, data_key_id={}",
-        gen_resp.file_id, gen_resp.data_key_id
-    );
-
-    if gen_resp.new_data_key_generated == Some(false) {
-        println!(
-            "No new data key generated. Data key is still fresh (file_id: {})",
-            gen_resp.file_id
-        );
-        return;
-    }
-
-    if result.pd_updated {
-        println!(
-            "Updated PD keyspace config: current_file_id={}, next_file_id={}, owner_store_id={}",
-            result.pd_after.current_file_id,
-            result.pd_after.next_file_id,
-            result.owner_store_id.unwrap_or_default(),
-        );
-    }
-
-    if let EncryptionMetaGenMode::EnableCmek { cmek_id, .. } = &mode_for_print {
-        println!(
-            "Updated PD keyspace encryption config: enabled=true, cmek_id={}",
-            cmek_id
-        );
-    }
+    print_json(&build_gen_meta_output(&mode_for_print, result));
 }
 
 fn execute_sync_meta(args: SyncMetaArgs) {
