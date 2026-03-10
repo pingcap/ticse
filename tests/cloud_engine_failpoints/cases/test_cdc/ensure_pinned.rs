@@ -16,7 +16,7 @@ use pd_client::Config as PdConfig;
 use replication_worker::REP_SHARD_LOAD_TOTAL;
 use test_cloud_server::{
     ServerClusterBuilder, alloc_node_id_vec, keyspace::make_row_key, must_wait_result,
-    oss::prepare_dfs, ticdc::KeyspaceTestService,
+    oss::prepare_dfs, ticdc::KeyspaceTestService, try_wait,
 };
 use test_util::{alloc_port, init_log_for_test};
 use tikv::config::TikvConfig;
@@ -126,10 +126,11 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
 
     // Failpoints:
     // - Skip eager pinned loading on keyspace add so meta shards start unloaded.
-    // - Fail the first per-region load attempt to verify pinned retry.
+    // - Keep per-region load failing until this test removes the failpoint. This
+    //   keeps the "no automatic retry" phase deterministic.
     let _failpoints = FailpointGuard::new()
         .cfg("merged_engine::skip_load_pinned_shards", "1*return")
-        .cfg("merged_engine::load_region_shard_err", "1*return");
+        .cfg("merged_engine::load_region_shard_err", "return");
 
     // Add keyspace to replication worker.
     let keyspace_svc = KeyspaceTestService::new(
@@ -196,18 +197,10 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
         .mut_region_epoch()
         .set_conf_ver(meta_region.get_region_epoch().get_conf_ver());
 
-    // `kv_get` / `kv_scan` should trigger pinned shard loading when the shard is
-    // missing.
     let mut get_req = GetRequest::default();
     get_req.set_context(meta_ctx.clone());
     get_req.set_key(meta_key_inner.clone());
     get_req.set_version(committed_read_ts);
-    let get_resp = tikv.kv_get(&get_req).unwrap();
-    assert!(
-        get_resp.has_region_error() && get_resp.get_region_error().has_server_is_busy(),
-        "expected server_is_busy on missing pinned shard, got: {:?}",
-        get_resp
-    );
 
     let mut scan_req = ScanRequest::default();
     scan_req.set_context(meta_ctx.clone());
@@ -232,27 +225,32 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
     let baseline_error_loads = shard_load_total("error");
     let baseline_ok_loads = shard_load_total("ok");
 
-    // Wait until the first load attempt has actually failed. Without this sync,
-    // the second read may arrive before the failure and be deduplicated.
-    must_wait_result(
-        || {
-            let error_loads = shard_load_total("error");
-            if error_loads > baseline_error_loads {
-                Ok(())
-            } else {
-                Err(format!(
-                    "first load attempt has not failed yet, baseline={}, current={error_loads}",
-                    baseline_error_loads
-                ))
-            }
-        },
-        20,
-        || "wait first pinned shard load failure".into(),
+    // Keep re-triggering ensure_pinned load until at least one load attempt is
+    // observed as failed. The first trigger can race with region-info readiness.
+    let mut first_failure_observed = false;
+    for _ in 0..20 {
+        let get_resp = tikv.kv_get(&get_req).unwrap();
+        assert!(
+            get_resp.has_region_error() && get_resp.get_region_error().has_server_is_busy(),
+            "expected server_is_busy on missing pinned shard, got: {:?}",
+            get_resp
+        );
+        if try_wait(|| shard_load_total("error") > baseline_error_loads, 1) {
+            first_failure_observed = true;
+            break;
+        }
+    }
+    assert!(
+        first_failure_observed,
+        "first load attempt has not failed yet, baseline={}, current={}",
+        baseline_error_loads,
+        shard_load_total("error")
     );
 
     // Failed pinned loads should not retry in background. Keep polling with
     // `kv_scan_lock` (which never triggers pinned loading) and verify metrics
     // remain unchanged.
+    sleep(Duration::from_secs(1));
     let error_after_first_failure = shard_load_total("error");
     sleep(Duration::from_secs(1));
     let error_after_wait = shard_load_total("error");
@@ -273,6 +271,9 @@ fn test_replication_worker_ensure_pinned_shards_event_driven() {
         "expected region_not_found before explicit retry trigger, got: {:?}",
         scan_lock_resp
     );
+
+    // Allow the next explicit read trigger to succeed loading the pinned shard.
+    fail::remove("merged_engine::load_region_shard_err");
 
     // Trigger retry explicitly via a second read request.
     let scan_resp = tikv.kv_scan(&scan_req).unwrap();

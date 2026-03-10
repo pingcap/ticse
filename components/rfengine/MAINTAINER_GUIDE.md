@@ -670,10 +670,14 @@ This surfaces the fact that WAL chunks or snapshots may be incomplete.
 
 Restore steps:
 
-1) Recreate WAL files and write a new MANIFEST for the snapshot.
-2) Rebuild rlog files from the snapshot rlog object.
-3) Filter peers by keyspace if requested.
-4) Return the restored epoch to allow WAL replay.
+1) Acquire `dir/LOCK` and fail fast if the target directory is in use.
+2) Recreate WAL files and write a new MANIFEST for the snapshot.
+   - Existing local numeric WAL slot files (e.g. `0.wal`, `1.wal`) are removed
+     first so modulo-reused WAL slots cannot keep stale epoch headers across
+     repeated restore attempts.
+3) Rebuild rlog files from the snapshot rlog object.
+4) Filter peers by keyspace if requested.
+5) Return the restored epoch to allow WAL replay.
 
 WAL replay:
 
