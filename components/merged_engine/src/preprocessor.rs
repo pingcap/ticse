@@ -3,19 +3,19 @@
 use bytes::Buf;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvengine::{ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag};
-use kvproto::{metapb, raft_serverpb::MergeState};
+use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
 use rfengine::{RfEngine, WriteBatch};
 use rfstore::{
     errors::Error as RfStoreError,
     store::{
-        ApplyMsgs, Config, PreprocessContext, PreprocessRef, RAFT_INIT_LOG_TERM,
-        get_preprocess_cmd, rlog, state::RaftState,
+        AffectMemtable, ApplyMsgs, Config, PeerTag, PreprocessContext, PreprocessRef,
+        RAFT_INIT_LOG_TERM, get_preprocess_cmd, rlog, state::RaftState,
     },
 };
 use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, warn};
 
-use crate::{Error, Result};
+use crate::{Error, RegionProgress, Result};
 
 pub(crate) struct Preprocessor {
     preprocessed_index: u64,
@@ -147,10 +147,11 @@ impl Preprocessor {
         self.pending_merge_state.as_ref()
     }
 
-    pub(crate) fn recover_txn_file_locks(
+    // Recover persisted progress & txn file locks.
+    pub(crate) fn recover(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
-        synced_index: u64,
+        progress: &mut RegionProgress,
     ) -> Result<()> {
         const FETCH_BATCH: u64 = 1024;
 
@@ -161,16 +162,20 @@ impl Preprocessor {
         let tag = shard_meta.tag();
         let region_id = shard_meta.id;
         // Recover from parent (if there is, as merge target region).
-        let low_idx = shard_meta.data_persisted_log_index().saturating_add(1);
-        let high_idx = synced_index.saturating_add(1); // exclusive
+        let persisted_idx = shard_meta.data_persisted_log_index();
+        progress.persist_progress.reset(persisted_idx);
+        let low_idx = persisted_idx.saturating_add(1);
+        let high_idx = progress.synced_index.saturating_add(1); // exclusive
         if low_idx >= high_idx {
             return Ok(());
         }
 
         let raft = ctx.raft;
+        let base_version = shard_meta.base_version;
+        let peer_tag = tag.into();
         let mut entry_buf: Vec<Entry> =
             Vec::with_capacity((high_idx - low_idx).min(FETCH_BATCH) as usize);
-        let mut recover_log_idxes = Vec::new();
+        let mut txn_file_log_idxes = Vec::new();
         let mut fetch_low = low_idx;
         while fetch_low < high_idx {
             let fetch_high = fetch_low.saturating_add(FETCH_BATCH).min(high_idx);
@@ -197,37 +202,61 @@ impl Preprocessor {
                 box_err!(err)
             })?;
             for entry in &entry_buf {
-                let Some(cmd) = get_preprocess_cmd(entry) else {
-                    continue;
-                };
-                if !cmd.has_custom_request() {
-                    continue;
-                }
-                let custom_req = cmd.get_custom_request();
-                if !rlog::is_txn_file_ref(custom_req.get_data()) {
-                    continue;
-                }
-                if let Err(err) = preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req) {
-                    warn!(
-                        "{} recover_txn_file_locks: preprocess txn file ref failed", tag;
-                        "log_idx" => entry.index,
-                        "err" => ?err,
-                    );
-                    if !matches!(err, RfStoreError::EpochNotMatch(..)) {
-                        return Err(box_err!(err));
+                let log_index = entry.index;
+                let (affect_memtable, cmd) =
+                    get_affect_memtable_for_recover_entry(entry, peer_tag, base_version);
+                if let Some(cmd) = cmd.as_ref()
+                    && let Some(custom) = rlog::get_custom_log(cmd)
+                    && custom.is_txn_file_ref()
+                {
+                    if let Err(err) = preprocessor_ref.preprocess_txn_file_ref(
+                        ctx,
+                        entry,
+                        cmd.get_custom_request(),
+                    ) {
+                        warn!(
+                            "{} recover_txn_file_locks: preprocess txn file ref failed", tag;
+                            "log_idx" => entry.index,
+                            "err" => ?err,
+                        );
+                        if !matches!(err, RfStoreError::EpochNotMatch(..)) {
+                            return Err(box_err!(err));
+                        }
+                    } else {
+                        txn_file_log_idxes.push(entry.index);
                     }
-                } else {
-                    recover_log_idxes.push(entry.index);
                 }
+                debug!("{} Preprocessor.recover: update persist progress", tag;
+                    "log_idx" => log_index, "affect_memtable" => ?affect_memtable);
+                progress.persist_progress.update(log_index, affect_memtable);
             }
             fetch_low = fetch_high;
         }
-        if !recover_log_idxes.is_empty() {
-            debug!("{} recover_txn_file_locks: [{}, {})", tag, low_idx, high_idx;
-                "log_idx" => ?recover_log_idxes);
-        }
+
+        debug!("{} Preprocessor.recover: [{}, {})", tag, low_idx, high_idx;
+            "progress" => ?progress, "txn_file_log_idxes" => ?txn_file_log_idxes);
         Ok(())
     }
+}
+
+fn get_affect_memtable_for_recover_entry(
+    entry: &Entry,
+    peer_tag: PeerTag,
+    base_version: u64,
+) -> (AffectMemtable, Option<RaftCmdRequest>) {
+    if entry.get_entry_type() != raft_proto::eraftpb::EntryType::EntryNormal
+        || entry.get_data().is_empty()
+    {
+        return (AffectMemtable::None, None);
+    }
+    let Some(cmd) = get_preprocess_cmd(entry) else {
+        // Normal writes (no preprocess).
+        return (AffectMemtable::Write, None);
+    };
+    let affect_memtable = rlog::get_custom_log(&cmd)
+        .map(|custom| custom.is_affect_memtable(peer_tag, Some(base_version)))
+        .unwrap_or(AffectMemtable::None);
+    (affect_memtable, Some(cmd))
 }
 
 pub(crate) struct RecoverTxnFileLocksContext<'a> {
@@ -273,5 +302,111 @@ impl Drop for RecoverTxnFileLocksContext<'_> {
         debug_assert!(self.raft_wb.is_empty());
         debug_assert!(self.remove_dependents.is_empty());
         debug_assert!(self.apply_msgs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use kvenginepb::{ChangeSet, TxnFileRef};
+    use kvproto::raft_cmdpb::{AdminCmdType, AdminRequest, RaftCmdRequest};
+    use protobuf::Message;
+    use raft_proto::eraftpb::{Entry, EntryType};
+    use rfstore::store::{AffectMemtable, CustomBuilder, PeerTag, ProposalContext, RegionIdVer};
+
+    use super::get_affect_memtable_for_recover_entry;
+
+    fn build_preprocess_entry(cmd: &RaftCmdRequest) -> Entry {
+        let mut entry = Entry::default();
+        entry.set_entry_type(EntryType::EntryNormal);
+        entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+        entry.set_data(Bytes::from(cmd.write_to_bytes().unwrap()));
+        entry
+    }
+
+    #[test]
+    fn test_recovery_classification_matches_sync_path() {
+        let merged_store_id = 101;
+        let peer_tag = PeerTag::new(merged_store_id, RegionIdVer::new(7, 0));
+        let base_version = 1000;
+
+        let mut cases = Vec::new();
+
+        let mut conf_change = Entry::default();
+        conf_change.set_entry_type(EntryType::EntryConfChange);
+        conf_change.set_data(Bytes::from_static(b"conf-change"));
+        cases.push(("conf-change", conf_change));
+
+        let mut empty_normal = Entry::default();
+        empty_normal.set_entry_type(EntryType::EntryNormal);
+        cases.push(("empty-normal", empty_normal));
+
+        let mut plain_write = Entry::default();
+        plain_write.set_entry_type(EntryType::EntryNormal);
+        plain_write.set_data(Bytes::from_static(b"plain-write"));
+        cases.push(("plain-write", plain_write));
+
+        let mut admin_cmd = RaftCmdRequest::default();
+        let mut admin_req = AdminRequest::default();
+        admin_req.set_cmd_type(AdminCmdType::TransferLeader);
+        admin_cmd.set_admin_request(admin_req);
+        cases.push(("admin-request", build_preprocess_entry(&admin_cmd)));
+
+        let mut switch_memtable_builder = CustomBuilder::new();
+        switch_memtable_builder.set_switch_mem_table(128);
+        let mut switch_memtable_cmd = RaftCmdRequest::default();
+        switch_memtable_cmd.set_custom_request(switch_memtable_builder.build());
+        cases.push((
+            "custom-switch-memtable",
+            build_preprocess_entry(&switch_memtable_cmd),
+        ));
+
+        let mut txn_file_builder = CustomBuilder::new();
+        txn_file_builder.set_txn_file(&TxnFileRef::new());
+        let mut txn_file_cmd = RaftCmdRequest::default();
+        txn_file_cmd.set_custom_request(txn_file_builder.build());
+        cases.push(("custom-txn-file-ref", build_preprocess_entry(&txn_file_cmd)));
+
+        let mut change_set = ChangeSet::new();
+        change_set.mut_flush().set_version(base_version + 17);
+        let mut engine_meta_builder = CustomBuilder::new();
+        engine_meta_builder.set_change_set(&change_set);
+        let mut engine_meta_cmd = RaftCmdRequest::default();
+        engine_meta_cmd.set_custom_request(engine_meta_builder.build());
+        cases.push((
+            "custom-engine-meta-flush",
+            build_preprocess_entry(&engine_meta_cmd),
+        ));
+
+        for (name, entry) in cases {
+            let (recover_affect_memtable, _) =
+                get_affect_memtable_for_recover_entry(&entry, peer_tag, base_version);
+
+            let mut sync_entry = entry.clone();
+            let preprocess_cmd = crate::update_entry(&mut sync_entry, merged_store_id);
+            let sync_affect_memtable = crate::get_affect_memtable(
+                peer_tag,
+                sync_entry.get_data().is_empty(),
+                preprocess_cmd.as_ref(),
+                Some(base_version),
+            );
+
+            let same = match (&recover_affect_memtable, &sync_affect_memtable) {
+                (AffectMemtable::None, AffectMemtable::None)
+                | (AffectMemtable::Write, AffectMemtable::Write) => true,
+                (
+                    AffectMemtable::Persist { data_seq: left_seq },
+                    AffectMemtable::Persist {
+                        data_seq: right_seq,
+                    },
+                ) => left_seq == right_seq,
+                _ => false,
+            };
+            assert!(
+                same,
+                "classification mismatch for case: {}, recover: {:?}, sync: {:?}",
+                name, recover_affect_memtable, sync_affect_memtable,
+            );
+        }
     }
 }

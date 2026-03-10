@@ -611,12 +611,19 @@ impl MergedEngine {
                 pending_merge_states.insert(region_id, merge_state.clone());
             }
 
-            let progress = region_progresses.get(&region_id).unwrap_or_else(|| {
+            let progress = region_progresses.get_mut(&region_id).unwrap_or_else(|| {
                 panic!("{} no region progress", processor.tag());
             });
-            let synced_index = progress.synced_index;
             let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
-            box_try!(processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index));
+            box_try!(processor.recover(&mut recover_pre_ctx, progress));
+            if progress.data_persisted_log_index()
+                > raft
+                    .get_truncated_index(region_id)
+                    .unwrap_or(RAFT_INIT_LOG_INDEX)
+            {
+                // Trigger truncate raft logs.
+                updated_regions.insert(region_id);
+            }
 
             cop_host.on_region_changed(
                 processor.region(),
@@ -671,13 +678,11 @@ impl MergedEngine {
         let (store_sender, store_receiver) = mpsc::unbounded();
         let (peer_sender, peer_receiver) = mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
-        let truncate_sweep_queue: VecDeque<u64> = preprocessors.keys().copied().collect();
         Ok(Self {
             ctx,
             manifest,
             region_progresses,
-            updated_regions: HashSet::default(),
-            truncate_sweep_queue,
+            updated_regions,
             raft,
             kv,
             recover_handler,
@@ -1341,11 +1346,6 @@ impl MergedEngine {
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
             region_progress.update_commit_index(raft_state.get_commit());
             region_progress.synced_index = raft_state.get_last_preprocessed_index();
-            region_progress.persist_progress.reset(
-                merged_raft
-                    .get_truncated_index(region_id)
-                    .unwrap_or(RAFT_INIT_LOG_INDEX),
-            );
             if let Some(entries) = uncommitted_entries.get_region_entries(region_id) {
                 region_progress.entries = entries.clone();
             }
@@ -1380,7 +1380,7 @@ impl MergedEngine {
                 }
             }
 
-            debug!(
+            info!(
                 "{} recover_from_merged_raft_engine", tag;
                 "region" => ?region_state,
                 "raft_state" => ?raft_state,
@@ -1720,7 +1720,7 @@ impl MergedEngine {
             prepared_msgs: HashMap::default(),
             destroyed_regions: HashMap::default(),
         };
-        let updated_regions = mem::take(&mut self.updated_regions);
+        let updated_regions: HashSet<u64> = mem::take(&mut self.updated_regions);
         self.sync_merged_with_ctx(&mut ctx, updated_regions, synced_target_ts)
             .map_err(|e| {
                 debug!("sync_merged: clear context on error: {:?}", ctx; "err" => ?e);
@@ -1737,16 +1737,9 @@ impl MergedEngine {
     ) -> Result<()> {
         self.sync_merged_for_regions(ctx, &updated_regions)?;
         self.handle_prepared_msgs(ctx);
-
-        // Truncation is normally driven by `updated_regions`, but a parent region can
-        // become truncatable when its last dependent is removed even if the
-        // parent itself has no new WAL updates. Make sure we revisit such
-        // parents for truncation in the same sync cycle.
         self.remove_dependents(ctx, &mut updated_regions);
-
         self.update_progress_and_truncate(&updated_regions, ctx.raft_wb);
         self.destroy_regions(ctx);
-        self.truncate_sweep_raft_logs(ctx.raft_wb);
         if !ctx.raft_wb.is_empty() {
             try_force_stop_err!(self);
             self.raft.write(mem::take(ctx.raft_wb)).expect("raft write");
@@ -1768,7 +1761,7 @@ impl MergedEngine {
     ) -> Result<()> {
         let merged_store_id = self.merged_store_id();
         info!("sync merged for regions {:?}", updated_regions; "store" => merged_store_id);
-        let mut update_queue: VecDeque<u64> = updated_regions.iter().copied().collect();
+        let mut update_queue = VecDeque::from_iter(updated_regions.iter().cloned());
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;
         let mut continuous_postpone_count = 0;
@@ -2181,52 +2174,6 @@ impl MergedEngine {
                 tag, synced_index, truncate_raft_log;
                 "truncate_idx" => truncate_index,
             );
-        }
-    }
-
-    fn truncate_sweep_raft_logs(&mut self, raft_wb: &mut WriteBatch) {
-        const MAX_REGIONS_PER_ROUND: usize = 1024;
-        if self.truncate_sweep_queue.is_empty() {
-            return;
-        }
-
-        // Keep some headroom in `raft_wb` for normal writes/truncations in the same
-        // sync.
-        let size_budget = (self.ctx.config.raft_write_batch_size.0 as usize).saturating_mul(2) / 3;
-        let mut processed = 0;
-
-        while processed < MAX_REGIONS_PER_ROUND
-            && raft_wb.estimated_size() < size_budget
-            && let Some(region_id) = self.truncate_sweep_queue.pop_front()
-        {
-            if region_id == 0 {
-                continue;
-            }
-
-            let progress_persisted = match self.region_progresses.get(&region_id) {
-                Some(p) => p.data_persisted_log_index(),
-                None => continue,
-            };
-            if progress_persisted == TRUNCATE_ALL_INDEX {
-                continue;
-            }
-
-            // We need shard_meta to keep `data_sequence` and rfengine truncated index
-            // consistent.
-            let meta_persisted = match self
-                .preprocessors
-                .get_mut(&region_id)
-                .and_then(|p| p.mut_shard_meta())
-                .map(|m| m.data_persisted_log_index())
-            {
-                Some(idx) => idx,
-                None => continue,
-            };
-
-            let truncate_index = progress_persisted.max(meta_persisted);
-            let tag = self.get_region_tag(region_id, 0);
-            let _ = self.truncate_region_raft_log(tag, region_id, truncate_index, raft_wb);
-            processed += 1;
         }
     }
 
