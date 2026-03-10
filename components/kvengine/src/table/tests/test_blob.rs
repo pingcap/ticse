@@ -43,7 +43,9 @@ fn test_store_value_in_blob_table(
 ) -> BlobRef {
     assert!(v.value_len() > size_of::<BlobRef>() + v.user_meta_len());
     v.set_blob_ref();
-    blob_builder.add(InnerKey::from_inner_buf(k.as_bytes()), v)
+    blob_builder
+        .add(InnerKey::from_inner_buf(k.as_bytes()), v)
+        .unwrap()
 }
 
 #[cfg(test)]

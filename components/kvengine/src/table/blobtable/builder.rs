@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::BlobRef;
 use crate::table::{
-    ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Value, ZSTD_COMPRESSION,
+    ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, Value, ZSTD_COMPRESSION,
+    compression::{lz4_compress_append, zstd_compress_append},
     sstable::{PROP_KEY_ENCRYPTION_VER, key_diff_idx},
 };
 
@@ -228,12 +229,16 @@ impl BlobTableBuilder {
         self.table_meta_off = 0;
     }
 
+    /// Adds a blob record and returns its [`BlobRef`].
+    ///
+    /// Note: on error, the buffer content is unspecified/invalid.
+    /// Callers must reset (or drop) the builder before reusing it.
     pub fn add_blob(
         &mut self,
         inner_key: InnerKey<'_>,
         blob: &[u8],
         already_compressed: Option<ValueLength>,
-    ) -> BlobRef {
+    ) -> Result<BlobRef> {
         let key = inner_key.deref();
         assert!(blob.len() <= ValueLength::MAX as usize);
         assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::MAX as usize);
@@ -267,13 +272,12 @@ impl BlobTableBuilder {
                 NO_COMPRESSION => blob,
                 LZ4_COMPRESSION => {
                     self.compressed_buf.clear();
-                    let _ = Self::compress_lz4(blob, &mut self.compressed_buf);
+                    Self::compress_lz4(blob, &mut self.compressed_buf)?;
                     &self.compressed_buf
                 }
                 ZSTD_COMPRESSION => {
                     self.compressed_buf.clear();
-                    let _ =
-                        Self::compress_zstd(blob, self.compression_lvl, &mut self.compressed_buf);
+                    Self::compress_zstd(blob, self.compression_lvl, &mut self.compressed_buf)?;
                     &self.compressed_buf
                 }
                 _ => panic!("unexpected compression type {}", self.compression_tp),
@@ -293,57 +297,39 @@ impl BlobTableBuilder {
             &mut slice[begin_off + BLOB_ENTRY_LENGTH_OFFSET..],
             data_len as ValueLength,
         ); // put compressed length at the reserved place.
-        BlobRef::new(
+        Ok(BlobRef::new(
             self.fid,
             begin_off as BlobOffset,
             data_len as u32,
             original_len,
-        )
+        ))
     }
 
-    pub fn add(&mut self, key: InnerKey<'_>, value: &Value) -> BlobRef {
+    /// Convenience wrapper for adding `value.get_value()` as a blob record.
+    pub fn add(&mut self, key: InnerKey<'_>, value: &Value) -> Result<BlobRef> {
         self.add_blob(key, value.get_value(), None)
     }
 
-    fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> usize {
-        unsafe {
-            let uncompressed_len = uncompressed.len() as i32;
-            let compress_bound = lz4::liblz4::LZ4_compressBound(uncompressed_len);
-            let original_len = compressed_buf.len();
-            compressed_buf.resize(original_len + compress_bound as usize, 0);
-            let dst = &mut compressed_buf[original_len..];
-            let size = lz4::liblz4::LZ4_compress_default(
-                uncompressed.as_ptr() as *const libc::c_char,
-                dst.as_mut_ptr() as *mut libc::c_char,
-                uncompressed_len,
-                compress_bound,
-            ) as usize;
-            compressed_buf.set_len(original_len + size);
-            size
+    fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> Result<()> {
+        let origin_len = compressed_buf.len();
+        if let Err(e) = lz4_compress_append(uncompressed, compressed_buf) {
+            compressed_buf.truncate(origin_len);
+            return Err(e);
         }
+        Ok(())
     }
 
     fn compress_zstd(
         uncompressed: &[u8],
         compression_lvl: i32,
         compressed_buf: &mut Vec<u8>,
-    ) -> usize {
-        unsafe {
-            let uncompressed_len = uncompressed.len();
-            let compress_bound = zstd_sys::ZSTD_compressBound(uncompressed_len);
-            let original_len = compressed_buf.len();
-            compressed_buf.resize(original_len + compress_bound, 0);
-            let dst = &mut compressed_buf[original_len..];
-            let size = zstd_sys::ZSTD_compress(
-                dst.as_mut_ptr() as *mut libc::c_void,
-                compress_bound,
-                uncompressed.as_ptr() as *const libc::c_void,
-                uncompressed_len,
-                compression_lvl as libc::c_int,
-            );
-            compressed_buf.set_len(original_len + size);
-            size
+    ) -> Result<()> {
+        let origin_len = compressed_buf.len();
+        if let Err(e) = zstd_compress_append(uncompressed, compression_lvl, compressed_buf) {
+            compressed_buf.truncate(origin_len);
+            return Err(e);
         }
+        Ok(())
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
@@ -513,7 +499,9 @@ mod tests {
             let value_data = format!("value_data_for_key_{}_index_{}", key, i);
             let encoded = Value::encode_buf(0, &[0], 0, value_data.as_bytes());
             let value = Value::decode(encoded.as_slice());
-            builder.add(InnerKey::from_inner_buf(key.as_bytes()), &value);
+            builder
+                .add(InnerKey::from_inner_buf(key.as_bytes()), &value)
+                .unwrap();
         }
 
         let table_data = builder.finish();
@@ -615,8 +603,8 @@ mod tests {
         let small_key = InnerKey::from_inner_buf(b"aaa_key");
         let big_key = InnerKey::from_inner_buf(b"zzz_key");
 
-        builder.add(big_key, &value);
-        builder.add(small_key, &value);
+        builder.add(big_key, &value).unwrap();
+        builder.add(small_key, &value).unwrap();
 
         // Test getters
         assert_eq!(
