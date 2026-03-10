@@ -37,6 +37,7 @@ pd_client = { workspace = true }
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
 protobuf = "2.8"
+raft = { workspace = true }
 raftstore = { workspace = true }
 resolved_ts = { workspace = true }
 rfengine = { workspace = true }
@@ -68,6 +69,5 @@ url = "2"
 
 [dev-dependencies]
 kvengine = { workspace = true, features = ["testexport"] }
-raft = { workspace = true }
 rstest = "0.18"
 test_pd_client = { workspace = true }

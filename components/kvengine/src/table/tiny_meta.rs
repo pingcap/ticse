@@ -553,7 +553,7 @@ pub struct MetaPackConfig {
 impl Default for MetaPackConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             max_pending: 1_000_000, // 100MB as each meta is about 100 bytes.
             try_compact_threshold: ReadableSize::mb(1),
             compact_ratio: 4.0,
