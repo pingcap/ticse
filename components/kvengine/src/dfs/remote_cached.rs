@@ -4,7 +4,7 @@ use std::{convert::TryFrom, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::Uri;
+use http::{Error as HttpError, Uri};
 use security::HttpClient;
 use serde::Deserialize;
 use tokio::runtime::Runtime;
@@ -58,7 +58,7 @@ impl RemoteCachedDfs {
         now.saturating_sub(file_ts) > self.remote_cache_ttl.as_millis() as u64
     }
 
-    fn build_remote_cache_read_uri(&self, file_id: u64, opts: Options) -> Uri {
+    fn build_remote_cache_read_uri(&self, file_id: u64, opts: Options) -> Result<Uri, HttpError> {
         let end_off = opts
             .end_off
             .map(|end| format!("&end_off={}", end))
@@ -67,15 +67,13 @@ impl RemoteCachedDfs {
             "{}://{}/dfs/{}?file_type={}&start_off={}{}",
             self.scheme, self.remote_cache_addr, file_id, opts.file_type, opts.start_off, end_off
         ))
-        .unwrap()
     }
 
-    fn build_remote_cache_meta_uri(&self, file_id: u64, opts: Options) -> Uri {
+    fn build_remote_cache_meta_uri(&self, file_id: u64, opts: Options) -> Result<Uri, HttpError> {
         Uri::try_from(format!(
             "{}://{}/dfs/{}?file_type={}&meta=true",
             self.scheme, self.remote_cache_addr, file_id, opts.file_type
         ))
-        .unwrap()
     }
 
     async fn try_get_remote_cache_body(
@@ -132,7 +130,16 @@ impl RemoteCachedDfs {
         let end_off = match opts.end_off {
             Some(end_off) => end_off,
             None => {
-                let meta_uri = self.build_remote_cache_meta_uri(file_id, opts);
+                let meta_uri = match self.build_remote_cache_meta_uri(file_id, opts) {
+                    Ok(uri) => uri,
+                    Err(err) => {
+                        warn!("build cache meta uri failed";
+                            "file_id" => file_id,
+                            "err" => ?err,
+                        );
+                        return None;
+                    }
+                };
                 let body = self
                     .try_get_remote_cache_body(file_id, meta_uri, "meta")
                     .await?;
@@ -168,12 +175,18 @@ impl RemoteCachedDfs {
             debug!("cache expired"; "file_id" => file_id);
             return None;
         }
+        let data_uri = match self.build_remote_cache_read_uri(file_id, opts) {
+            Ok(uri) => uri,
+            Err(err) => {
+                warn!("build cache read uri failed";
+                    "file_id" => file_id,
+                    "err" => ?err,
+                );
+                return None;
+            }
+        };
         let body = self
-            .try_get_remote_cache_body(
-                file_id,
-                self.build_remote_cache_read_uri(file_id, opts),
-                "data",
-            )
+            .try_get_remote_cache_body(file_id, data_uri, "data")
             .await?;
         let expected_len = self
             .try_get_expected_remote_cache_len(file_id, opts)
