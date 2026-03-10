@@ -466,7 +466,20 @@ impl TxnChunk {
 
     fn get_value(&self, key: InnerKey<'_>) -> Option<TxnChunkIterator> {
         let key_hash = farmhash::fingerprint64(key.deref());
-        let hash_index = self.load_hash_index().unwrap();
+        let hash_index = match self.load_hash_index() {
+            Ok(hash_index) => hash_index,
+            Err(err) => {
+                warn!(
+                    "load txn chunk hash index failed, fallback to iterator seek";
+                    "file_id" => self.file.id(),
+                    "key" => ?key,
+                    "err" => ?err,
+                );
+                let mut iter = TxnChunkIterator::new(self.clone(), false);
+                iter.seek(key);
+                return (iter.valid() && iter.key() == key).then_some(iter);
+            }
+        };
         if let Some(key_addr) = hash_index.get_entry(key_hash) {
             let mut iter = TxnChunkIterator::new(self.clone(), false);
             iter.locate_key(key_addr);
@@ -816,8 +829,7 @@ impl TxnChunkInner {
             self.file.as_ref(),
             raw_hash_idx_data,
             self.footer.checksum_type,
-        )
-        .unwrap();
+        )?;
         Ok(TxnChunkHashIndex::new(hash_idx_data))
     }
 }
@@ -1830,23 +1842,30 @@ impl BlockBitmap {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, iter::Iterator as StdIterator, sync::Arc};
+    use std::{
+        collections::HashSet,
+        iter::Iterator as StdIterator,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use bstr::ByteSlice;
+    use bytes::Bytes;
     use cloud_encryption::EncryptionKey;
     use proptest::prelude::*;
     use rand::prelude::*;
     use rstest::rstest;
     use txn_types::LockType;
 
+    use super::{TxnChunkFooter, TXN_FILE_CHUNK_FOOTER_SIZE};
     use crate::{
         table::{
-            file::InMemFile,
+            file::{File, InMemFile, MmapData},
             sstable::{test_util::get_test_value, BlockCache},
             txn_file::{
                 TxnChunk, TxnChunkBuilder, TxnChunkIterator, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT,
             },
-            BlockBitmap, ConstraintChecker, DataBound, InnerKey, Iterator, OwnedInnerKey,
+            BlockBitmap, ConstraintChecker, DataBound, Error, InnerKey, Iterator, OwnedInnerKey,
             SkipOpTxnFileIterator, TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
         },
         tests::generate_encryption_key,
@@ -2050,13 +2069,49 @@ mod tests {
         }
     }
 
-    fn build_txn_chunk<F>(
+    #[test]
+    fn test_txn_chunk_corrupted_hash_index_returns_err() {
+        let mut chunk_data = build_txn_chunk_data(0, 100, 1, |_| OP_PUT, None);
+        let footer_offset = chunk_data.len() - TXN_FILE_CHUNK_FOOTER_SIZE;
+        let mut footer = TxnChunkFooter::default();
+        footer.unmarshal(&chunk_data[footer_offset..]);
+        chunk_data[footer.hash_index_offset as usize] ^= 0x1;
+
+        let chunk_file = Arc::new(InMemFile::new(1, chunk_data.into()));
+        let result = TxnChunk::new(chunk_file, BlockCache::None, None);
+
+        assert!(matches!(result, Err(Error::InvalidChecksum(_))));
+    }
+
+    #[test]
+    fn test_txn_chunk_get_value_falls_back_when_hash_index_reload_fails() {
+        let chunk_data = build_txn_chunk_data(0, 100, 1, |_| OP_PUT, None);
+        let footer_offset = chunk_data.len() - TXN_FILE_CHUNK_FOOTER_SIZE;
+        let mut footer = TxnChunkFooter::default();
+        footer.unmarshal(&chunk_data[footer_offset..]);
+        let hash_index_offset = footer.hash_index_offset as usize;
+
+        let chunk_file = Arc::new(CorruptibleFile::new(1, chunk_data));
+        let chunk = TxnChunk::new(chunk_file.clone(), BlockCache::None, None).unwrap();
+        chunk_file.corrupt(hash_index_offset);
+        std::thread::sleep(Duration::from_millis(1));
+        chunk.hash_index.expire(0);
+
+        let kb = new_key_builder();
+        let key = kb.i_to_inner_key(0);
+        let iter = chunk.get_value(key.as_ref()).unwrap();
+
+        assert_eq!(iter.key(), key.as_ref());
+        assert_eq!(iter.get_value(), get_test_value(0).as_bytes());
+    }
+
+    fn build_txn_chunk_data<F>(
         start: usize,
         end: usize,
         id: u64,
         op_fn: F,
         enc_key: Option<&EncryptionKey>,
-    ) -> TxnChunk
+    ) -> Vec<u8>
     where
         F: Fn(usize) -> u8,
     {
@@ -2070,8 +2125,70 @@ mod tests {
         }
         let mut chunk_data = vec![];
         chunk_builder.finish(&mut chunk_data);
+        chunk_data
+    }
+
+    fn build_txn_chunk<F>(
+        start: usize,
+        end: usize,
+        id: u64,
+        op_fn: F,
+        enc_key: Option<&EncryptionKey>,
+    ) -> TxnChunk
+    where
+        F: Fn(usize) -> u8,
+    {
+        let chunk_data = build_txn_chunk_data(start, end, id, op_fn, enc_key);
         let chunk_file = Arc::new(InMemFile::new(id, chunk_data.into()));
         TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap()
+    }
+
+    #[derive(Debug)]
+    struct CorruptibleFile {
+        id: u64,
+        data: Mutex<Vec<u8>>,
+    }
+
+    impl CorruptibleFile {
+        fn new(id: u64, data: Vec<u8>) -> Self {
+            Self {
+                id,
+                data: Mutex::new(data),
+            }
+        }
+
+        fn corrupt(&self, offset: usize) {
+            self.data.lock().unwrap()[offset] ^= 0x1;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl File for CorruptibleFile {
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        fn size(&self) -> u64 {
+            self.data.lock().unwrap().len() as u64
+        }
+
+        fn read(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
+            let off = off as usize;
+            let data = self.data.lock().unwrap();
+            Ok(Bytes::copy_from_slice(&data[off..off + length]))
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::table::Result<()> {
+            let offset = offset as usize;
+            let data = self.data.lock().unwrap();
+            buf.copy_from_slice(&data[offset..offset + buf.len()]);
+            Ok(())
+        }
+
+        fn mmap(&self) -> crate::table::Result<MmapData> {
+            let data = self.data.lock().unwrap();
+            Ok(MmapData::InMem(Bytes::copy_from_slice(&data)))
+        }
     }
 
     #[rstest]
