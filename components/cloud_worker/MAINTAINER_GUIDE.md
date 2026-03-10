@@ -124,7 +124,8 @@ Main steps (rough order):
 15. Start HTTP server and optional gRPC remote coprocessor server.
 16. Start schema manager if enabled.
 17. Optionally register remote compactor with all stores.
-18. Spawn a background task to record global memory usage.
+18. Spawn a background task to record global memory usage and optionally
+    auto-dump heap profiles to DFS when memory usage crosses threshold.
 19. Optionally start Prometheus push loop.
 
 Design rationale:
@@ -155,6 +156,16 @@ Key categories and why they exist:
 - **Resource control**
   - `thread_pool_size_factor` scales worker runtime threads.
   - `memory_upper_threshold` caps memory usage for snapshots and compaction.
+  - `memory_profile_auto_dump.usage_threshold` controls when heap profile
+    auto-dump is triggered (default 80%).
+  - Auto dump uploads two symbolized heap profile objects per dump:
+    pprof (`.heap.pprof`) and flamegraph SVG (`.heap.svg`).
+  - `memory_profile_auto_dump.rearm_usage_threshold` controls when auto-dump is
+    re-armed after one trigger (default 60%).
+  - `memory_profile_auto_dump.trigger_hold_duration` requires sustained high
+    usage before trigger (default 10s).
+  - `memory_profile_auto_dump.min_dump_interval` enforces cooldown between
+    two dumps (default 10m).
   - `worker_limiter` throttles concurrency globally and per keyspace.
 - **Subsystem toggles**
   - `schema_manager.enabled`, `replication_worker.enabled`,
@@ -995,6 +1006,13 @@ The worker has several loops:
 
 - Memory usage loop
   - Records global memory usage into metrics.
+  - Triggers one heap profile dump per high-water period and uploads it to
+    `diagnostics/memory-profile/` under DFS prefix, using a `cloud_worker-*`
+    object name prefix.
+  - Uploads one symbolized heap pprof object with `.heap.pprof` suffix.
+  - Uses hysteresis (`usage_threshold` and `rearm_usage_threshold`) and
+    cooldown (`min_dump_interval`) to avoid repeated dumps due to usage
+    fluctuation.
 
 - Prometheus push loop (optional)
   - Pushes select metrics to a pushgateway endpoint.
@@ -1054,6 +1072,7 @@ Key metric groups:
 - Worker scaler query failures.
 - Schema manager loop counts and errors.
 - Memory limiter current usage.
+- Shared memory profile auto-dump counter with `component` + `action` labels.
 
 Metrics are served at `/metrics` and can be pushed
 to a pushgateway if configured.
@@ -1078,6 +1097,8 @@ The worker exposes pprof endpoints:
 - `/debug/pprof/symbol`
 
 These are enabled by default in the HTTP server.
+Auto-dump decision, heap dump, and DFS upload key generation logic are shared
+in `components/memory_profile/src/lib.rs`.
 
 --------------------------------------------------------------------------
 ## Error Handling and Retry Semantics
