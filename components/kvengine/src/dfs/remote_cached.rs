@@ -63,17 +63,17 @@ impl RemoteCachedDfs {
             .end_off
             .map(|end| format!("&end_off={}", end))
             .unwrap_or_default();
-        Uri::try_from(format!(
+        Ok(Uri::try_from(format!(
             "{}://{}/dfs/{}?file_type={}&start_off={}{}",
             self.scheme, self.remote_cache_addr, file_id, opts.file_type, opts.start_off, end_off
-        ))
+        ))?)
     }
 
     fn build_remote_cache_meta_uri(&self, file_id: u64, opts: Options) -> Result<Uri, HttpError> {
-        Uri::try_from(format!(
+        Ok(Uri::try_from(format!(
             "{}://{}/dfs/{}?file_type={}&meta=true",
             self.scheme, self.remote_cache_addr, file_id, opts.file_type
-        ))
+        ))?)
     }
 
     async fn try_get_remote_cache_body(
