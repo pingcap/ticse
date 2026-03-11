@@ -330,7 +330,7 @@ impl EngineCore {
         }
         if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
-            if schema_file_id == 0 {
+            if schema_file_id != 0 {
                 ids.insert(schema_file_id, FileMeta::from_schema_meta());
             }
         };
