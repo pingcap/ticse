@@ -17,7 +17,7 @@ When you need exact struct fields, read the source under `components/rfstore/src
 - Internal data structures and caches
 - Raft ready pipeline
 - Persistence pipeline (rfengine and IO worker)
-- Apply pipeline (applier and apply workers)
+- Apply pipeline (applier and apply pool)
 - Preprocess pipeline (metadata and ordering)
 - Kvengine change set pipeline
 - Integration points with kvengine and rfengine
@@ -49,7 +49,7 @@ It uses `kvengine` for user data and shard metadata.
 Each rfstore region maps to exactly one kvengine shard.
 Each region is replicated by a Raft group of peers.
 A `Peer` is the local replica of a region in this store.
-A `PeerFsm` wraps a `Peer` plus ticker and apply worker selection.
+A `PeerFsm` wraps a `Peer` plus ticker and message handling.
 The store has one `RaftBatchSystem` which wires workers and routers.
 All messages flow through typed channels (`StoreMsg`, `PeerMsg`, `ApplyMsg`).
 The core execution pipeline is propose -> replicate -> persist -> apply -> post apply.
@@ -82,7 +82,7 @@ Start here if you are new to the code.
 - `components/rfstore/src/store/peer_fsm.rs` for peer message handling and proposals.
 - `components/rfstore/src/store/peer.rs` for core peer logic and raft ready handling.
 - `components/rfstore/src/store/peer_storage.rs` for raft storage and snapshot handling.
-- `components/rfstore/src/store/apply.rs` for apply worker logic and apply state machine.
+- `components/rfstore/src/store/apply.rs` for apply state machine (applier logic).
 - `components/rfstore/src/store/read.rs` for local read path and lease checks.
 - `components/rfstore/src/store/read_queue.rs` for read index queueing and retries.
 - `components/rfstore/src/store/msg.rs` for message types and callbacks.
@@ -181,11 +181,13 @@ Raft worker threads.
 - Raft workers handle `PeerMsg` and `StoreMsg`, then call `Peer::handle_raft_ready`.
 - Raft workers own the `RaftContext` and `StoreContext` lifetimes.
 
-Apply worker threads.
-- `ApplyWorker` threads run the state machine apply path.
-- Apply workers are split into leader and follower pools.
-- The apply pool sizes are configured by `Config::apply_pool_size` and `apply_follower_pool_size`.
-- Each peer chooses an apply worker index and may switch on role changes.
+Apply pool threads.
+- Apply runs on an async apply pool (`yatp_pool::FuturePool`) created by `RaftBatchSystem`.
+- Each region has a small apply queue (`ApplyTaskState`) and an `is_running` flag.
+- Raft workers enqueue `ApplyMsg` batches into the per-region queue.
+- A per-region `ApplyFuture` is spawned on demand and drains queued tasks.
+- `ApplyFuture` yields (reschedules) after a small time slice to improve fairness.
+- Apply pool size is configured via `Config::apply_batch_system.pool_size` and can be scaled online.
 
 IO worker thread.
 - `IoWorker` persists raft write batches to rfengine.
@@ -232,8 +234,9 @@ Tick segmentation.
 - Idle peers use a slower tick interval to reduce overhead.
 
 Apply batching.
-- `ApplyBatch` groups `ApplyMsg` for a single peer.
-- This reduces lock contention on the applier and peer FSM.
+- Apply work is queued per region as `ApplyTask` items (each holds a batch of `ApplyMsg`).
+- At most one `ApplyFuture` per region runs at a time and drains the per-region queue.
+- `ApplyFuture` uses explicit yielding to avoid a single region monopolizing apply threads.
 
 IO batching.
 - `IoWorker` merges multiple write batches into one persist call.
@@ -335,9 +338,7 @@ Key state objects inside a peer.
 - `SnapState` tracks snapshot application state (`Relax`, `Applying`, `ApplyAborted`).
 - `pending_merge_state` and `want_rollback_merge_peers` track merge progress.
 - `preprocessed_region` tracks metadata that has been preprocessed but not yet applied.
-- `apply_worker_idx` selects the apply worker for this peer.
-- `leader_apply_worker_idx` and `follower_apply_worker_idx` keep leader and follower pools separate.
-- `applying_cnt` prevents switching apply workers while apply is in flight.
+- `ApplyTaskState` queues pending apply tasks for the region and tracks whether an `ApplyFuture` is running.
 
 Why `preprocessed_region` exists.
 - Apply is async and can lag behind the raft loop.
@@ -429,15 +430,16 @@ Why persistence is split.
 - IO batching improves throughput and reduces sync overhead.
 - The `Persisted` callback synchronizes raft state transitions.
 
-## Apply pipeline (applier and apply workers)
+## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
-It runs in apply workers to avoid blocking the raft loop.
+It runs on an async apply pool to avoid blocking the raft loop.
 
-Apply worker loop.
-- Each `ApplyWorker` receives an `ApplyBatch`.
-- The batch contains multiple `ApplyMsg` for a single peer.
-- The worker calls `Applier::handle_msg` for each message.
-- Apply latencies are recorded via local histograms.
+Apply execution model.
+- Raft workers build `ApplyMsg` batches per region and enqueue them to `ApplyTaskState`.
+- A region spawns at most one `ApplyFuture` at a time; the future drains the queued tasks.
+- Each apply pool thread owns a thread-local `ApplyContext` used by futures running on that thread.
+- `ApplyFuture` may reschedule/yield after a short time slice when more tasks remain.
+- Apply latencies are recorded via per-thread local histograms and periodically flushed.
 
 Apply message types (non exhaustive).
 - `Apply` holds committed raft entries and proposals.
@@ -919,7 +921,8 @@ Raft timing and elections.
 - `renew_leader_lease_advance_duration` controls early renewal.
 
 Worker pools and batching.
-- `apply_pool_size` and `apply_follower_pool_size` control apply parallelism.
+- `apply_batch_system.pool_size` controls apply pool parallelism.
+- `apply_batch_system.low_priority_pool_size` is currently not used by the apply pool model.
 - `aux_worker_count` enables extra raft workers under CPU load.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
@@ -955,6 +958,8 @@ Key rfstore specific metrics.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
 - `rfstore_idle_peers_count` tracks idle peers.
 - `rfstore_lock_cache_len` and `rfstore_lock_cache_capacity` monitor lock cache.
+- `tikv_rfstore_apply_running_duration_secs` tracks apply future running time per poll round.
+- `tikv_rfstore_apply_handle_msgs_batch_number` tracks how many apply batches one poll round handles.
 
 Slow log signals.
 - `SLOW_LOG_DURATION` is used for raft ready and apply path warnings.
@@ -979,7 +984,7 @@ Write request (normal, leader).
 - A `Proposal` is queued with callbacks and propose time.
 - Raft replicates the entry and eventually commits it.
 - `Peer::handle_raft_ready` preprocesses committed entries.
-- `ApplyMsg::Apply` is sent to the apply worker.
+- `ApplyMsg::Apply` is enqueued to the region apply queue and executed on the apply pool.
 - The applier writes KV data via kvengine write batch.
 - `MsgApplyResult` is sent back to raft worker.
 - `Peer::post_apply` updates apply state and read delegate.
@@ -1004,7 +1009,7 @@ Engine change set (flush or compaction).
 - Store FSM sends `StoreMsg::GenerateEngineChangeSet` to the peer.
 - Peer proposes a custom log with the change set.
 - Preprocess applies the change set to `ShardMeta` and writes meta diff.
-- `ApplyMsg::PrepareChangeSet` is sent to apply worker.
+- `ApplyMsg::PrepareChangeSet` is enqueued and executed on the apply pool.
 - Background prepare finishes and returns `PeerMsg::PrepareChangeSetResult`.
 - `ApplyMsg::ApplyChangeSet` applies the change set in kvengine.
 - Apply resumes any paused raft entry processing.
@@ -1060,7 +1065,7 @@ Split rejected or delayed.
 Write latency spikes.
 - Inspect IO worker batch size and write duration logs.
 - Check `io_worker_min_write_duration` for intentional throttling.
-- Look for apply worker backlog or paused apply queues.
+- Look for apply pool saturation, per-region apply queue growth, or paused apply queues.
 
 Unexpected region destruction.
 - Look for stale raft messages or tombstone handling.
