@@ -1303,7 +1303,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .expect("point get should succeed");
             assert!(!v.is_empty())
         }
         for i in 8000..10000 {
@@ -1318,7 +1319,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .expect("point get should succeed");
             assert!(v.is_empty())
         }
     }
@@ -1564,7 +1566,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .expect("versioned get should succeed");
             if !val.is_empty() {
                 assert!(val.version <= ver);
             }

@@ -971,7 +971,13 @@ impl SnapAccessCore {
             let mut owned_val = vec![];
             let val = match l0_cf.get(key, u64::MAX, key_hash, &mut owned_val, 0) {
                 Ok(val) => val,
-                Err(_) => return true,
+                Err(err) => {
+                    warn!(
+                        "{} contains_in_older_table failed to get value from L0: {:?}",
+                        self.tag, err
+                    );
+                    return true;
+                }
             };
             if val.is_valid() {
                 return !val.is_deleted();
@@ -982,7 +988,13 @@ impl SnapAccessCore {
                 let mut owned_val = vec![];
                 let val = match tbl.get(key, u64::MAX, key_hash, &mut owned_val, l.level) {
                     Ok(val) => val,
-                    Err(_) => return true,
+                    Err(err) => {
+                        warn!(
+                            "{} contains_in_older_table failed to get value from L{}: {:?}",
+                            self.tag, l.level, err
+                        );
+                        return true;
+                    }
                 };
                 if val.is_valid() {
                     return !val.is_deleted();
