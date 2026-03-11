@@ -11,6 +11,7 @@ use std::{
 };
 
 use collections::HashSet;
+#[cfg(feature = "failpoints")]
 use engine_traits::error_injection;
 use fail::fail_point;
 use kvengine::{
