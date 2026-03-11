@@ -22,7 +22,7 @@ fn test_set_block_returns_error_on_io_failure() {
         )
         .unwrap();
     let mut buf = Vec::with_capacity(builder.estimated_size());
-    builder.finish(0, &mut buf);
+    builder.finish(0, &mut buf).unwrap();
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let sst_path = tmp_dir.path().join("test.sst");

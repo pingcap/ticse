@@ -1585,11 +1585,11 @@ mod tests {
             }
             other => panic!("unexpected error: {:?}", other),
         }
-	    }
+    }
 
-	    #[test]
-	    fn test_builder_add_out_of_order() {
-	        let mut builder = create_test_builder();
+    #[test]
+    fn test_builder_add_out_of_order() {
+        let mut builder = create_test_builder();
 
         let raw_key = b"test_key_1".to_vec();
         let key = InnerKey::from_inner_buf(&raw_key);
