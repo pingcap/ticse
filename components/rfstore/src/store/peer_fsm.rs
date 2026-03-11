@@ -16,7 +16,7 @@ use itertools::Itertools;
 use kvengine::{
     table::{columnar::SchemaFile, DataBound, InnerKey},
     table_id::is_table_boundary_key,
-    CheckMergeResult, IdVer, Shard, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION,
+    CheckMergeResult, IdVer, Shard, DEL_PREFIXES_KEY, ENCRYPTION_META_KEY, MANUAL_MAJOR_COMPACTION,
     MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE, TERM_KEY,
     WRITE_CF_BOTTOM_LEVEL,
 };
@@ -208,6 +208,21 @@ impl<'a> DerefMut for PeerMsgHandler<'a> {
 impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn new(fsm: &'a mut PeerFsm, ctx: &'a mut RaftContext) -> PeerMsgHandler<'a> {
         PeerMsgHandler { fsm, ctx }
+    }
+
+    fn is_rotation_encryption_meta_request(msg: &RaftCmdRequest) -> bool {
+        if !msg.has_custom_request() || msg.get_custom_request().get_data().is_empty() {
+            return false;
+        }
+
+        let custom_log = CustomRaftLog::new_from_data(msg.get_custom_request().get_data());
+        if custom_log.get_type() != CustomRaftLogType::EngineMeta {
+            return false;
+        }
+
+        custom_log
+            .get_change_set()
+            .is_ok_and(|cs| cs.get_property_key() == ENCRYPTION_META_KEY)
     }
 
     #[allow(clippy::vec_box)]
@@ -1344,7 +1359,23 @@ impl<'a> PeerMsgHandler<'a> {
             return Err(e);
         }
 
-        match _util::check_region_epoch(msg, self.fsm.peer.region(), true) {
+        let epoch_check = if Self::is_rotation_encryption_meta_request(msg) {
+            if !msg.get_header().has_region_epoch() {
+                Err(Error::Other(box_err!("missing epoch!")))
+            } else {
+                _util::compare_region_epoch(
+                    msg.get_header().get_region_epoch(),
+                    self.fsm.peer.region(),
+                    true,
+                    true,
+                    true,
+                )
+            }
+        } else {
+            _util::check_region_epoch(msg, self.fsm.peer.region(), true)
+        };
+
+        match epoch_check {
             Err(Error::EpochNotMatch(m, new_regions)) => {
                 // Attach the region which might be split from the current region. But it
                 // doesn't matter if the region is not split from the current

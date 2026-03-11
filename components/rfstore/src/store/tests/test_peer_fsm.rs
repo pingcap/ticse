@@ -372,12 +372,12 @@ impl tikv_util::worker::Runnable for TestPdRunner {
     }
 }
 
-fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
+fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCmdRequest {
     let region_id = fsm.peer.region().get_id();
     let ver = fsm.peer.get_store().shard_meta.as_ref().unwrap().ver;
 
     let mut cs = kvengine::new_change_set(region_id, ver);
-    cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
+    cs.set_property_key(property_key.to_string());
     cs.set_property_value(vec![1, 2, 3]);
 
     let mut req = RaftCmdRequest::default();
@@ -391,6 +391,45 @@ fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
     custom_builder.set_change_set(&cs);
     req.set_custom_request(custom_builder.build());
     req
+}
+
+fn build_encryption_meta_change_request(fsm: &PeerFsm) -> RaftCmdRequest {
+    build_engine_meta_change_request(fsm, kvengine::ENCRYPTION_META_KEY)
+}
+
+#[test]
+fn test_rotation_encryption_meta_request_checks_conf_ver() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    let mut req = build_encryption_meta_change_request(&fsm);
+    let current_conf_ver = req.get_header().get_region_epoch().get_conf_ver();
+    req.mut_header()
+        .mut_region_epoch()
+        .set_conf_ver(current_conf_ver + 1);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        handler.pre_propose_raft_command(&req).unwrap_err(),
+        Error::EpochNotMatch(_, _)
+    ));
+}
+
+#[test]
+fn test_non_rotation_engine_meta_request_keeps_default_epoch_behavior() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    let mut req = build_engine_meta_change_request(&fsm, "test-non-encryption-meta");
+    let current_conf_ver = req.get_header().get_region_epoch().get_conf_ver();
+    req.mut_header()
+        .mut_region_epoch()
+        .set_conf_ver(current_conf_ver + 1);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    assert!(handler.pre_propose_raft_command(&req).is_ok());
 }
 
 #[test]

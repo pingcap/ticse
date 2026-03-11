@@ -32,6 +32,7 @@ use crate::metrics::ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE;
 pub const DEFAULT_SYNC_LATEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_START_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_GEN_META_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_SCAN_KEY_RETRY_LIMIT: usize = 16;
 
 const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
@@ -156,6 +157,7 @@ impl EncryptionConfChangeError {
 #[derive(Debug)]
 pub enum EncryptionSyncError {
     Canceled,
+    Retryable(String),
     Failed(String),
 }
 
@@ -163,6 +165,7 @@ impl fmt::Display for EncryptionSyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EncryptionSyncError::Canceled => write!(f, "canceled"),
+            EncryptionSyncError::Retryable(msg) => write!(f, "{}", msg),
             EncryptionSyncError::Failed(msg) => write!(f, "{}", msg),
         }
     }
@@ -171,6 +174,10 @@ impl fmt::Display for EncryptionSyncError {
 impl StdError for EncryptionSyncError {}
 
 impl EncryptionSyncError {
+    fn retryable(msg: impl Into<String>) -> Self {
+        EncryptionSyncError::Retryable(msg.into())
+    }
+
     fn failed(msg: impl Into<String>) -> Self {
         EncryptionSyncError::Failed(msg.into())
     }
@@ -1000,10 +1007,9 @@ impl EncryptionConfChangeManager {
             match &outcome {
                 Ok(summary) => {
                     info!(
-                        "[CMEK] encryption conf-change job finished: keyspace_id={}, regions_success={}, regions_failed={}, elapsed_ms={}",
+                        "[CMEK] encryption conf-change job finished: keyspace_id={}, regions_success={}, elapsed_ms={}",
                         keyspace_id,
                         summary.regions_success,
-                        summary.regions_failed,
                         elapsed.as_millis() as u64
                     );
                 }
@@ -1105,13 +1111,15 @@ impl EncryptionConfChangeManager {
         let next_file_id = meta_state.next_file_id;
 
         let mut summary = RolloutJobSummary::default();
-        let mut first_failure: Option<(u64, String)> = None;
         let mut scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
         let sync_start = Instant::now();
-        let mut regions_total: u64 = 0;
+        let mut scan_key_retry_count = 0usize;
 
-        while let Some(region_info) = scanner.next_region_async(pd_client.as_ref()).await? {
-            regions_total += 1;
+        loop {
+            let checkpoint = scanner.checkpoint();
+            let Some(region_info) = scanner.next_region_async(pd_client.as_ref()).await? else {
+                break;
+            };
             if *cancel_rx.borrow() {
                 return Err(EncryptionConfChangeError::Canceled);
             }
@@ -1120,9 +1128,13 @@ impl EncryptionConfChangeManager {
             let leader = match region_info.leader.as_ref() {
                 Some(leader) => leader,
                 None => {
-                    summary.regions_failed += 1;
-                    if first_failure.is_none() {
-                        first_failure = Some((region_id, "no leader in PD region info".to_owned()));
+                    scan_key_retry_count += 1;
+                    scanner.rewind(checkpoint);
+                    if scan_key_retry_count > DEFAULT_SCAN_KEY_RETRY_LIMIT {
+                        return Err(EncryptionConfChangeError::failed(format!(
+                            "failed to sync region at scan_key after {} retries: region_id={}, err=no leader in PD region info",
+                            DEFAULT_SCAN_KEY_RETRY_LIMIT, region_id
+                        )));
                     }
                     continue;
                 }
@@ -1137,49 +1149,50 @@ impl EncryptionConfChangeManager {
                 leader_store_id: leader.get_store_id(),
                 current_file_id,
                 next_file_id,
+                expected_region_version: region_info.region.get_region_epoch().get_version(),
+                expected_region_conf_ver: region_info.region.get_region_epoch().get_conf_ver(),
                 timeout: DEFAULT_SYNC_LATEST_TIMEOUT,
                 cancel_rx: Some(cancel_rx.clone()),
             })
             .await
             {
-                Ok(_) => summary.regions_success += 1,
+                Ok(_) => {
+                    scan_key_retry_count = 0;
+                    summary.regions_success += 1;
+                }
                 Err(EncryptionSyncError::Canceled) => {
                     return Err(EncryptionConfChangeError::Canceled);
                 }
-                Err(EncryptionSyncError::Failed(msg)) => {
-                    summary.regions_failed += 1;
-                    if first_failure.is_none() {
-                        first_failure = Some((region_id, msg));
+                Err(EncryptionSyncError::Retryable(msg)) => {
+                    scan_key_retry_count += 1;
+                    scanner.rewind(checkpoint);
+                    if scan_key_retry_count > DEFAULT_SCAN_KEY_RETRY_LIMIT {
+                        return Err(EncryptionConfChangeError::failed(format!(
+                            "failed to sync region at scan_key after {} retries: region_id={}, err={}",
+                            DEFAULT_SCAN_KEY_RETRY_LIMIT, region_id, msg
+                        )));
                     }
+                }
+                Err(EncryptionSyncError::Failed(msg)) => {
+                    return Err(EncryptionConfChangeError::failed(format!(
+                        "failed to sync region {}: {}",
+                        region_id, msg
+                    )));
                 }
             }
         }
 
         info!(
-            "[CMEK] encryption conf-change job sync finished: keyspace_id={}, current_file_id={}, next_file_id={}, regions_total={}, regions_success={}, regions_failed={}, elapsed_ms={}",
+            "[CMEK] encryption conf-change job sync finished: keyspace_id={}, current_file_id={}, next_file_id={}, regions_success={}, elapsed_ms={}",
             keyspace_id,
             current_file_id,
             next_file_id,
-            regions_total,
             summary.regions_success,
-            summary.regions_failed,
             sync_start.elapsed().as_millis() as u64
         );
 
         if *cancel_rx.borrow() {
             return Err(EncryptionConfChangeError::Canceled);
-        }
-
-        if summary.regions_failed > 0 {
-            let detail = first_failure
-                .map(|(region_id, msg)| {
-                    format!(" (first failure: region_id={}, err={})", region_id, msg)
-                })
-                .unwrap_or_default();
-            return Err(EncryptionConfChangeError::failed(format!(
-                "{} regions failed to sync{}",
-                summary.regions_failed, detail
-            )));
         }
 
         let final_check = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
@@ -1426,6 +1439,8 @@ pub struct EncryptionMetaSyncLatestRequest {
     pub region_id: u64,
     pub current_file_id: u64,
     pub next_file_id: u64,
+    pub expected_region_version: u64,
+    pub expected_region_conf_ver: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1445,6 +1460,8 @@ pub struct SyncRegionEncryptionMetaRequest<'a> {
     pub current_file_id: u64,
     pub next_file_id: u64,
     pub timeout: Duration,
+    pub expected_region_version: u64,
+    pub expected_region_conf_ver: u64,
     pub cancel_rx: Option<watch::Receiver<bool>>,
 }
 
@@ -1460,87 +1477,64 @@ pub async fn sync_region_encryption_meta(
         region_id: req.region_id,
         current_file_id: req.current_file_id,
         next_file_id: req.next_file_id,
+        expected_region_version: req.expected_region_version,
+        expected_region_conf_ver: req.expected_region_conf_ver,
     };
     let body_bytes = serde_json::to_vec(&req_body)
         .map_err(|e| EncryptionSyncError::failed(format!("failed to serialize request: {}", e)))?;
 
-    const MAX_ATTEMPTS: usize = 3;
-    let mut store_id = req.leader_store_id;
-
-    for attempt in 0..MAX_ATTEMPTS {
-        if let Some(rx) = req.cancel_rx.as_ref() {
-            if *rx.borrow() {
-                return Err(EncryptionSyncError::Canceled);
-            }
+    if let Some(rx) = req.cancel_rx.as_ref() {
+        if *rx.borrow() {
+            return Err(EncryptionSyncError::Canceled);
         }
+    }
 
-        let store = req
-            .pd_client
-            .get_store_async(store_id)
-            .await
-            .map_err(|e| EncryptionSyncError::failed(format!("failed to get store: {}", e)))?;
+    let store = req
+        .pd_client
+        .get_store_async(req.leader_store_id)
+        .await
+        .map_err(|e| EncryptionSyncError::failed(format!("failed to get store: {}", e)))?;
 
-        let uri = build_uri(
-            req.security_mgr,
-            store.get_status_address(),
-            "/encryption/sync-latest",
-        )
-        .map_err(|e| EncryptionSyncError::failed(e.to_string()))?;
+    let uri = build_uri(
+        req.security_mgr,
+        store.get_status_address(),
+        "/encryption/sync-latest",
+    )
+    .map_err(|e| EncryptionSyncError::failed(e.to_string()))?;
 
-        let http_req = Request::post(uri)
-            .header(hyper::header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body_bytes.clone()))
-            .map_err(|e| EncryptionSyncError::failed(format!("failed to build request: {}", e)))?;
+    let http_req = Request::post(uri)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body_bytes.clone()))
+        .map_err(|e| EncryptionSyncError::failed(format!("failed to build request: {}", e)))?;
 
-        let resp = tokio::time::timeout(req.timeout, req.http_client.request(http_req))
-            .await
-            .map_err(|_| EncryptionSyncError::failed("request timeout".to_owned()))?
-            .map_err(|e| EncryptionSyncError::failed(format!("request failed: {}", e)))?;
+    let resp = tokio::time::timeout(req.timeout, req.http_client.request(http_req))
+        .await
+        .map_err(|_| EncryptionSyncError::failed("request timeout".to_owned()))?
+        .map_err(|e| EncryptionSyncError::failed(format!("request failed: {}", e)))?;
 
-        let status = resp.status();
-        let body = hyper::body::to_bytes(resp.into_body())
-            .await
-            .map_err(|e| EncryptionSyncError::failed(format!("failed to read response: {}", e)))?;
+    let status = resp.status();
+    let body = hyper::body::to_bytes(resp.into_body())
+        .await
+        .map_err(|e| EncryptionSyncError::failed(format!("failed to read response: {}", e)))?;
 
-        if status.is_success() {
-            return serde_json::from_slice(&body).map_err(|e| {
-                EncryptionSyncError::failed(format!("failed to parse response: {}", e))
-            });
-        }
+    if status.is_success() {
+        return serde_json::from_slice(&body)
+            .map_err(|e| EncryptionSyncError::failed(format!("failed to parse response: {}", e)));
+    }
 
-        // Retry on conflicts / not found, which are commonly caused by leader changes.
-        if (status == StatusCode::CONFLICT || status == StatusCode::NOT_FOUND)
-            && attempt + 1 < MAX_ATTEMPTS
-        {
-            let leader = req
-                .pd_client
-                .get_region_leader_by_id(req.region_id)
-                .await
-                .map_err(|e| {
-                    EncryptionSyncError::failed(format!("failed to get region leader: {}", e))
-                })?;
-            let (_, leader_peer) = leader.ok_or_else(|| {
-                EncryptionSyncError::failed(format!("region {} not found in PD", req.region_id))
-            })?;
-            store_id = leader_peer.get_store_id();
-            continue;
-        }
-
-        if status == StatusCode::CONFLICT {
-            return Err(EncryptionSyncError::failed(format!(
-                "conflict (leader may have changed): {}",
-                String::from_utf8_lossy(&body)
-            )));
-        }
-
-        return Err(EncryptionSyncError::failed(format!(
+    if status == StatusCode::CONFLICT || status == StatusCode::NOT_FOUND {
+        return Err(EncryptionSyncError::retryable(format!(
             "encryption/sync-latest failed ({}): {}",
             status,
             String::from_utf8_lossy(&body)
         )));
     }
 
-    Err(EncryptionSyncError::failed("unreachable"))
+    Err(EncryptionSyncError::failed(format!(
+        "encryption/sync-latest failed ({}): {}",
+        status,
+        String::from_utf8_lossy(&body)
+    )))
 }
 
 pub struct KeyspaceRegionScanner {
@@ -1599,6 +1593,15 @@ impl KeyspaceRegionScanner {
 
         self.current_key = region_end;
         Ok(Some(region_info))
+    }
+
+    pub fn checkpoint(&self) -> Vec<u8> {
+        self.current_key.clone()
+    }
+
+    pub fn rewind(&mut self, checkpoint: Vec<u8>) {
+        self.current_key = checkpoint;
+        self.finished = false;
     }
 }
 
@@ -1832,6 +1835,19 @@ mod tests {
             assert!(jobs.contains_key(&keyspace_id));
             assert_eq!(jobs.get(&keyspace_id).unwrap().job_id, 2);
         });
+    }
+
+    #[test]
+    fn test_keyspace_region_scanner_rewind_restores_scan_key_and_finished_state() {
+        let mut scanner = KeyspaceRegionScanner::for_keyspace(9);
+        let checkpoint = scanner.checkpoint();
+
+        scanner.current_key = b"advanced".to_vec();
+        scanner.finished = true;
+        scanner.rewind(checkpoint.clone());
+
+        assert_eq!(scanner.current_key, checkpoint);
+        assert!(!scanner.finished);
     }
 
     #[test]
