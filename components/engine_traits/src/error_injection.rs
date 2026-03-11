@@ -294,7 +294,7 @@ macro_rules! inject_io_error_return {
 /// 1. Per-failpoint rate (if configured via `set_failpoint_rate()`)
 /// 2. Thread-level default rate (from `init_thread()` or background config)
 pub fn should_inject(name: &str) -> bool {
-    if !DETERMINISTIC_ENABLED.load(Ordering::Relaxed) {
+    if !DETERMINISTIC_ENABLED.load(Ordering::Acquire) {
         return true;
     }
 
@@ -312,18 +312,18 @@ pub fn should_inject(name: &str) -> bool {
             // Fallback lazy initialization for threads not using spawn_wrapper().
             // Most background threads are already initialized via thread-start hook,
             // but this covers edge cases like threads spawned by third-party libraries.
-            if !BACKGROUND_THREAD_CONFIGURED.load(Ordering::Relaxed) {
+            if !BACKGROUND_THREAD_CONFIGURED.load(Ordering::Acquire) {
                 return false;
             }
             let error_rate =
-                f64::from_bits(BACKGROUND_THREAD_ERROR_RATE_BITS.load(Ordering::Relaxed));
+                f64::from_bits(BACKGROUND_THREAD_ERROR_RATE_BITS.load(Ordering::Acquire));
             if error_rate <= 0.0 && fp_rate.is_none() {
                 return false;
             }
             // Use fallback seed directly (no thread-name hashing) for simplicity.
             // This is rare - most threads go through the hook path.
             *state = Some(ThreadState {
-                rng: StdRng::seed_from_u64(BACKGROUND_THREAD_FALLBACK_SEED.load(Ordering::Relaxed)),
+                rng: StdRng::seed_from_u64(BACKGROUND_THREAD_FALLBACK_SEED.load(Ordering::Acquire)),
                 error_rate,
             });
         }

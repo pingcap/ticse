@@ -2586,6 +2586,8 @@ impl ClusterClient {
             tag,
             store_id_errors
         ))
+    }
+
     pub fn kv_batch_get(&mut self, keys: &[Vec<u8>], ts: u64) -> Result<Vec<Option<Vec<u8>>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
