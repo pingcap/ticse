@@ -2011,7 +2011,8 @@ impl RegionShardStats {
             if stats.total_size != first_stats.total_size
                 || stats.mem_table_count != first_stats.mem_table_count
                 || stats.mem_table_size != first_stats.mem_table_size
-                || stats.entries != first_stats.entries
+                || stats.cf_entries.iter().sum::<usize>()
+                    != first_stats.cf_entries.iter().sum::<usize>()
                 || stats.l0_table_count != first_stats.l0_table_count
                 || stats.ver != first_stats.ver
             {
