@@ -172,6 +172,7 @@ impl Preprocessor {
 
         let raft = ctx.raft;
         let base_version = shard_meta.base_version;
+        let shard_ver = shard_meta.ver;
         let peer_tag = tag.into();
         let mut entry_buf: Vec<Entry> =
             Vec::with_capacity((high_idx - low_idx).min(FETCH_BATCH) as usize);
@@ -204,7 +205,7 @@ impl Preprocessor {
             for entry in &entry_buf {
                 let log_index = entry.index;
                 let (affect_memtable, cmd) =
-                    get_affect_memtable_for_recover_entry(entry, peer_tag, base_version);
+                    get_affect_memtable_for_recover_entry(entry, peer_tag, base_version, shard_ver);
                 progress.persist_progress.update(log_index, affect_memtable);
 
                 if let Some(cmd) = cmd
@@ -242,6 +243,7 @@ fn get_affect_memtable_for_recover_entry(
     entry: &Entry,
     peer_tag: PeerTag,
     base_version: u64,
+    shard_ver: u64,
 ) -> (AffectMemtable, Option<RaftCmdRequest>) {
     if entry.get_entry_type() != raft_proto::eraftpb::EntryType::EntryNormal
         || entry.get_data().is_empty()
@@ -252,9 +254,10 @@ fn get_affect_memtable_for_recover_entry(
         // Normal writes (no preprocess).
         return (AffectMemtable::Write, None);
     };
-    let affect_memtable = rlog::get_custom_log(&cmd)
-        .map(|custom| custom.is_affect_memtable(peer_tag, Some(base_version)))
-        .unwrap_or(AffectMemtable::None);
+    let Some(custom) = rlog::get_custom_log(&cmd) else {
+        return (AffectMemtable::None, Some(cmd));
+    };
+    let affect_memtable = custom.is_affect_memtable(peer_tag, Some(base_version), Some(shard_ver));
     (affect_memtable, Some(cmd))
 }
 
@@ -328,6 +331,7 @@ mod tests {
         let merged_store_id = 101;
         let peer_tag = PeerTag::new(merged_store_id, RegionIdVer::new(7, 0));
         let base_version = 1000;
+        let shard_ver = 7;
 
         let mut cases = Vec::new();
 
@@ -367,6 +371,7 @@ mod tests {
         cases.push(("custom-txn-file-ref", build_preprocess_entry(&txn_file_cmd)));
 
         let mut change_set = ChangeSet::new();
+        change_set.set_shard_ver(shard_ver);
         change_set.mut_flush().set_version(base_version + 17);
         let mut engine_meta_builder = CustomBuilder::new();
         engine_meta_builder.set_change_set(&change_set);
@@ -379,7 +384,7 @@ mod tests {
 
         for (name, entry) in cases {
             let (recover_affect_memtable, _) =
-                get_affect_memtable_for_recover_entry(&entry, peer_tag, base_version);
+                get_affect_memtable_for_recover_entry(&entry, peer_tag, base_version, shard_ver);
 
             let mut sync_entry = entry.clone();
             let preprocess_cmd = crate::update_entry(&mut sync_entry, merged_store_id);
@@ -407,5 +412,26 @@ mod tests {
                 name, recover_affect_memtable, sync_affect_memtable,
             );
         }
+
+        let mut mismatch_cs = ChangeSet::new();
+        mismatch_cs.set_shard_ver(shard_ver + 1);
+        mismatch_cs.mut_flush().set_version(base_version + 17);
+        let mut mismatch_builder = CustomBuilder::new();
+        mismatch_builder.set_change_set(&mismatch_cs);
+        let mut mismatch_cmd = RaftCmdRequest::default();
+        mismatch_cmd.set_custom_request(mismatch_builder.build());
+        let mismatch_entry = build_preprocess_entry(&mismatch_cmd);
+
+        let (affect_memtable, _) = get_affect_memtable_for_recover_entry(
+            &mismatch_entry,
+            peer_tag,
+            base_version,
+            shard_ver,
+        );
+        assert!(
+            matches!(affect_memtable, AffectMemtable::None),
+            "mismatched shard version should be skipped in recover, got: {:?}",
+            affect_memtable
+        );
     }
 }

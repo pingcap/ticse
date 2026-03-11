@@ -1953,6 +1953,7 @@ impl MergedEngine {
             Self::update_persist_progress(
                 tag,
                 progress,
+                preprocessed_ok,
                 entry_is_empty,
                 preprocess_cmd.as_ref(),
                 log_index,
@@ -2151,13 +2152,18 @@ impl MergedEngine {
     fn update_persist_progress(
         tag: PeerTag,
         progress: &mut RegionProgress,
+        preprocessed_ok: bool,
         entry_is_empty: bool,
         cmd: Option<&RaftCmdRequest>,
         log_idx: u64,
         base_version: Option<u64>,
     ) {
         debug_assert_eq!(progress.synced_index, log_idx);
-        let affect_memtable = get_affect_memtable(tag, entry_is_empty, cmd, base_version);
+        let affect_memtable = if preprocessed_ok {
+            get_affect_memtable(tag, entry_is_empty, cmd, base_version)
+        } else {
+            AffectMemtable::None
+        };
         progress.persist_progress.update(log_idx, affect_memtable);
     }
 
@@ -2484,7 +2490,7 @@ fn get_affect_memtable(
         // Admin requests.
         return AffectMemtable::None;
     };
-    custom.is_affect_memtable(tag, base_version)
+    custom.is_affect_memtable(tag, base_version, None)
 }
 
 // merged region meta has a single peer with id same as region id.
