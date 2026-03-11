@@ -148,9 +148,9 @@ impl SsTable {
         let mut it = self.new_iterator(false, true);
         it.seek(key).await;
         if !it.valid() {
-            if let Some(err) = it.error().clone() {
-                if err != table::Error::Eof {
-                    return Err(err);
+            if let Some(err) = it.error() {
+                if !matches!(err, table::Error::Eof) {
+                    return Err(err.clone());
                 }
             }
             return Ok(table::Value::new());
@@ -160,9 +160,9 @@ impl SsTable {
         }
         while it.value().version > version {
             if !next_version!(it).await {
-                if let Some(err) = it.error().clone() {
-                    if err != table::Error::Eof {
-                        return Err(err);
+                if let Some(err) = it.error() {
+                    if !matches!(err, table::Error::Eof) {
+                        return Err(err.clone());
                     }
                 }
                 return Ok(table::Value::new());
