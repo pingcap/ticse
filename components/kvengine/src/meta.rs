@@ -617,7 +617,12 @@ impl ShardMeta {
                 // For load data.
                 let is_empty = self.dedup_ingest_files_of_load_data(ingest_files);
                 if is_empty {
-                    info!("{} skip duplicated ingest files", self.tag(),);
+                    info!(
+                        "{} skip duplicated ingest files",
+                        self.tag();
+                        "meta_seq" => self.seq,
+                        "meta_data_sequence" => self.data_sequence,
+                    );
                     return true;
                 }
             }
@@ -707,6 +712,28 @@ impl ShardMeta {
     // shards and one of which has not been ingested.
     fn dedup_ingest_files_of_load_data(&self, ingest_files: &mut pb::IngestFiles) -> bool /* is_empty */
     {
+        let before_l0_file_count = ingest_files.get_l0_creates().len();
+        let before_ln_file_count = ingest_files.get_table_creates().len();
+        let before_blob_file_count = ingest_files.get_blob_creates().len();
+        let before_sample_l0_ids = ingest_files
+            .get_l0_creates()
+            .iter()
+            .take(8)
+            .map(|file| file.id)
+            .collect::<Vec<_>>();
+        let before_sample_ln_ids = ingest_files
+            .get_table_creates()
+            .iter()
+            .take(8)
+            .map(|file| file.id)
+            .collect::<Vec<_>>();
+        let before_sample_blob_ids = ingest_files
+            .get_blob_creates()
+            .iter()
+            .take(8)
+            .map(|file| file.id)
+            .collect::<Vec<_>>();
+
         let l0_files = ingest_files
             .take_l0_creates()
             .into_iter()
@@ -730,9 +757,56 @@ impl ShardMeta {
             .into();
         ingest_files.set_blob_creates(blob_files);
 
-        ingest_files.get_l0_creates().is_empty()
-            && ingest_files.get_table_creates().is_empty()
-            && ingest_files.get_blob_creates().is_empty()
+        let after_l0_file_count = ingest_files.get_l0_creates().len();
+        let after_ln_file_count = ingest_files.get_table_creates().len();
+        let after_blob_file_count = ingest_files.get_blob_creates().len();
+        let is_empty =
+            after_l0_file_count == 0 && after_ln_file_count == 0 && after_blob_file_count == 0;
+        if before_l0_file_count != after_l0_file_count
+            || before_ln_file_count != after_ln_file_count
+            || before_blob_file_count != after_blob_file_count
+        {
+            let after_sample_l0_ids = ingest_files
+                .get_l0_creates()
+                .iter()
+                .take(8)
+                .map(|file| file.id)
+                .collect::<Vec<_>>();
+            let after_sample_ln_ids = ingest_files
+                .get_table_creates()
+                .iter()
+                .take(8)
+                .map(|file| file.id)
+                .collect::<Vec<_>>();
+            let after_sample_blob_ids = ingest_files
+                .get_blob_creates()
+                .iter()
+                .take(8)
+                .map(|file| file.id)
+                .collect::<Vec<_>>();
+            info!(
+                "{} dedup ingest_files for load data",
+                self.tag();
+                "meta_seq" => self.seq,
+                "meta_data_sequence" => self.data_sequence,
+                "all_files_count" => self.files.len(),
+                "before_l0_file_count" => before_l0_file_count,
+                "before_ln_file_count" => before_ln_file_count,
+                "before_blob_file_count" => before_blob_file_count,
+                "after_l0_file_count" => after_l0_file_count,
+                "after_ln_file_count" => after_ln_file_count,
+                "after_blob_file_count" => after_blob_file_count,
+                "before_sample_l0_ids" => ?before_sample_l0_ids,
+                "before_sample_ln_ids" => ?before_sample_ln_ids,
+                "before_sample_blob_ids" => ?before_sample_blob_ids,
+                "after_sample_l0_ids" => ?after_sample_l0_ids,
+                "after_sample_ln_ids" => ?after_sample_ln_ids,
+                "after_sample_blob_ids" => ?after_sample_blob_ids,
+                "is_empty" => is_empty,
+            );
+        }
+
+        is_empty
     }
 
     pub fn check_overlap_for_load_data(

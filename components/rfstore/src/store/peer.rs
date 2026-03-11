@@ -2210,6 +2210,31 @@ impl PreprocessRef<'_> {
         let tag = self.tag();
         let opt_parent_id = self.parent_id();
         let shard_meta = self.shard_meta();
+        let is_ingest_files = cs.has_ingest_files();
+        let ingest_file_counts = |change_set: &kvenginepb::ChangeSet| {
+            let ingest_files = change_set.get_ingest_files();
+            (
+                ingest_files.get_l0_creates().len(),
+                ingest_files.get_table_creates().len(),
+                ingest_files.get_blob_creates().len(),
+            )
+        };
+        if is_ingest_files {
+            let (l0_file_count, ln_file_count, blob_file_count) = ingest_file_counts(&cs);
+            info!(
+                "start preprocess ingest change set";
+                "region" => tag,
+                "peer_id" => peer_id,
+                "is_leader" => self.is_leader,
+                "sequence" => cs.get_sequence(),
+                "shard_ver" => cs.get_shard_ver(),
+                "meta_seq" => shard_meta.seq,
+                "meta_data_sequence" => shard_meta.data_sequence,
+                "l0_file_count" => l0_file_count,
+                "ln_file_count" => ln_file_count,
+                "blob_file_count" => blob_file_count,
+            );
+        }
         let mut rejected = false;
         let mut err: Option<Error> = None;
         if shard_meta.ver != cs.get_shard_ver() {
@@ -2224,6 +2249,7 @@ impl PreprocessRef<'_> {
             warn!(
                 "shard meta not match";
                 "region" => tag,
+                "seq" => cs.get_sequence(),
                 "shard_meta_ver" => shard_meta.ver,
                 "version" => cs.get_shard_ver(),
             );
@@ -2232,11 +2258,23 @@ impl PreprocessRef<'_> {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
             rejected = true;
-            warn!(
-                "shard meta is duplicated change set";
-                "region" => tag,
-                "seq" => cs.get_sequence(),
-            );
+            if is_ingest_files {
+                let (l0_file_count, ln_file_count, blob_file_count) = ingest_file_counts(&cs);
+                warn!(
+                    "shard meta is duplicated ingest change set";
+                    "region" => tag,
+                    "seq" => cs.get_sequence(),
+                    "l0_file_count" => l0_file_count,
+                    "ln_file_count" => ln_file_count,
+                    "blob_file_count" => blob_file_count,
+                );
+            } else {
+                warn!(
+                    "shard meta is duplicated change set";
+                    "region" => tag,
+                    "seq" => cs.get_sequence(),
+                );
+            }
         } else if cs.has_ingest_files()
             && kvengine::is_legacy_ingest(cs.get_ingest_files()).is_none()
         {
@@ -2248,6 +2286,7 @@ impl PreprocessRef<'_> {
                 warn!(
                     "shard meta is overlapped ingest files";
                     "region" => tag,
+                    "seq" => cs.get_sequence(),
                     "existed_file_id" => existed_file_id,
                     "ingest_file_id" => ingest_file_id,
                 );
@@ -2299,6 +2338,17 @@ impl PreprocessRef<'_> {
             kv.meta_committed(&cs, rejected);
         }
         if rejected {
+            if is_ingest_files {
+                let (l0_file_count, ln_file_count, blob_file_count) = ingest_file_counts(&cs);
+                warn!(
+                    "reject preprocess ingest change set";
+                    "region" => tag,
+                    "seq" => cs.get_sequence(),
+                    "l0_file_count" => l0_file_count,
+                    "ln_file_count" => ln_file_count,
+                    "blob_file_count" => blob_file_count,
+                );
+            }
             if let Some(err) = err {
                 return Err(err);
             }
@@ -2309,6 +2359,20 @@ impl PreprocessRef<'_> {
         }
         let shard_meta = self.mut_shard_meta();
         shard_meta.apply_change_set(&cs);
+        if cs.has_ingest_files() {
+            let ingest_files = cs.get_ingest_files();
+            info!(
+                "shard meta applied ingest change set";
+                "region" => tag,
+                "seq" => cs.get_sequence(),
+                "meta_seq" => shard_meta.seq,
+                "meta_data_sequence" => shard_meta.data_sequence,
+                "meta_file_count" => shard_meta.all_files().len(),
+                "l0_file_count" => ingest_files.get_l0_creates().len(),
+                "ln_file_count" => ingest_files.get_table_creates().len(),
+                "blob_file_count" => ingest_files.get_blob_creates().len(),
+            );
+        }
         info!(
             "shard meta apply change set {:?}", &cs;
             "region" => tag,

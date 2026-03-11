@@ -1574,16 +1574,49 @@ impl Applier {
 
     fn handle_apply_change_set(&mut self, ctx: &mut ApplyContext, cs: ChangeSet) {
         let change_set_tp = ChangeSetType::from_change_set(&cs.change_set);
+        let ingest_info = cs.change_set.has_ingest_files().then(|| {
+            let ingest_files = cs.change_set.get_ingest_files();
+            (
+                cs.sequence,
+                ingest_files.get_l0_creates().len(),
+                ingest_files.get_table_creates().len(),
+                ingest_files.get_blob_creates().len(),
+            )
+        });
+        if let Some((sequence, l0_file_count, ln_file_count, blob_file_count)) = ingest_info {
+            info!(
+                "{} receive prepared ingest_files change set",
+                self.tag();
+                "sequence" => sequence,
+                "scheduled_front" => ?self.scheduled_change_sets.front(),
+                "l0_file_count" => l0_file_count,
+                "ln_file_count" => ln_file_count,
+                "blob_file_count" => blob_file_count,
+            );
+        }
         if !self
             .scheduled_change_sets
             .iter()
             .any(|&(seq, cs_tp)| seq == cs.sequence && cs_tp == change_set_tp)
         {
-            info!(
-                "{} discard outdated change set {:?}",
-                self.tag(),
-                &cs.change_set
-            );
+            if let Some((sequence, l0_file_count, ln_file_count, blob_file_count)) = ingest_info {
+                warn!(
+                    "{} discard outdated ingest_files change set {:?}",
+                    self.tag(),
+                    &cs.change_set;
+                    "sequence" => sequence,
+                    "scheduled_change_sets_len" => self.scheduled_change_sets.len(),
+                    "l0_file_count" => l0_file_count,
+                    "ln_file_count" => ln_file_count,
+                    "blob_file_count" => blob_file_count,
+                );
+            } else {
+                info!(
+                    "{} discard outdated change set {:?}",
+                    self.tag(),
+                    &cs.change_set
+                );
+            }
             return;
         }
         self.prepared_change_sets.insert(cs.sequence, cs);
@@ -1596,6 +1629,17 @@ impl Applier {
             let seq = cs.sequence;
             let label = change_set_label(&cs.change_set);
             let cs_pb = cs.change_set.clone();
+            if cs_pb.has_ingest_files() {
+                let ingest_files = cs_pb.get_ingest_files();
+                info!(
+                    "{} apply prepared ingest_files change set",
+                    self.tag();
+                    "sequence" => seq,
+                    "l0_file_count" => ingest_files.get_l0_creates().len(),
+                    "ln_file_count" => ingest_files.get_table_creates().len(),
+                    "blob_file_count" => ingest_files.get_blob_creates().len(),
+                );
+            }
             let result = if cs.has_snapshot() {
                 PEER_WRITE_CMD_COUNTER.ingest_shard.inc();
                 // The lock may already committed in the snapshot.
@@ -1609,7 +1653,16 @@ impl Applier {
             };
 
             match result {
-                Ok(()) => self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results),
+                Ok(()) => {
+                    if cs_pb.has_ingest_files() {
+                        info!(
+                            "{} applied ingest_files change set to kvengine",
+                            self.tag();
+                            "sequence" => seq,
+                        );
+                    }
+                    self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results)
+                }
                 Err(err) => warn!(
                     "{} failed to apply change set to kvengine, err {:?}, change set {:?}",
                     self.tag(),
@@ -1764,6 +1817,15 @@ impl Applier {
         prepare_type: FilePrepareType,
     ) {
         if cs.has_ingest_files() {
+            let ingest_files = cs.get_ingest_files();
+            info!(
+                "{} schedule prepare ingest_files change set",
+                self.tag();
+                "sequence" => cs.sequence,
+                "l0_file_count" => ingest_files.get_l0_creates().len(),
+                "ln_file_count" => ingest_files.get_table_creates().len(),
+                "blob_file_count" => ingest_files.get_blob_creates().len(),
+            );
             self.paused_apply_queue
                 .pause(cs.sequence, &format!("{} ingest", self.tag()));
         } else if cs.has_restore_shard() {

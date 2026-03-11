@@ -1115,12 +1115,36 @@ impl EngineCore {
 
     fn apply_ingest_files(&self, shard: &Shard, cs: &ChangeSet) -> Result<()> {
         let ingest_files = cs.get_ingest_files();
+        let l0_file_count = ingest_files.get_l0_creates().len();
+        let ln_file_count = ingest_files.get_table_creates().len();
+        let blob_file_count = ingest_files.get_blob_creates().len();
+        info!(
+            "{} apply ingest_files",
+            shard.tag();
+            "sequence" => cs.sequence,
+            "shard_ver" => cs.shard_ver,
+            "meta_seq" => shard.get_meta_sequence(),
+            "write_sequence" => shard.get_write_sequence(),
+            "l0_file_count" => l0_file_count,
+            "ln_file_count" => ln_file_count,
+            "blob_file_count" => blob_file_count,
+        );
         if let (Some(ingest_id), Some(old_ingest_id)) = (
             get_shard_property(INGEST_ID_KEY, ingest_files.get_properties()),
             shard.get_property(INGEST_ID_KEY),
         ) {
             if old_ingest_id.chunk() == ingest_id.as_slice() {
                 // skip duplicated ingest files.
+                info!(
+                    "{} skip apply ingest_files because ingest_id is duplicated",
+                    shard.tag();
+                    "sequence" => cs.sequence,
+                    "ingest_id_len" => ingest_id.len(),
+                    "old_ingest_id_len" => old_ingest_id.chunk().len(),
+                    "l0_file_count" => l0_file_count,
+                    "ln_file_count" => ln_file_count,
+                    "blob_file_count" => blob_file_count,
+                );
                 return Ok(());
             }
         }
@@ -1164,12 +1188,24 @@ impl EngineCore {
         // Ingest changes persisted tables without touching memtables; advance the
         // persisted version and write sequence to invalidate read caches.
         let new_persisted_version = SnapVersion::new(shard.get_base_version(), cs.sequence);
-        builder.set_persisted_version(old_persisted_version.max(new_persisted_version));
+        let persisted_version_to_set = old_persisted_version.max(new_persisted_version);
+        builder.set_persisted_version(persisted_version_to_set);
         shard.set_data(builder.build());
         let write_seq = shard.get_write_sequence();
         if cs.sequence > write_seq {
             store_u64(&shard.write_sequence, cs.sequence);
         }
+        info!(
+            "{} apply ingest_files finished",
+            shard.tag();
+            "sequence" => cs.sequence,
+            "old_persisted_version" => ?old_persisted_version,
+            "target_persisted_version" => ?persisted_version_to_set,
+            "new_write_sequence" => shard.get_write_sequence(),
+            "l0_file_count" => l0_file_count,
+            "ln_file_count" => ln_file_count,
+            "blob_file_count" => blob_file_count,
+        );
         Ok(())
     }
 

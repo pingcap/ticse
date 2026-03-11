@@ -2012,7 +2012,28 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     pub(crate) fn on_ingest_files(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
+        let ingest_files = cs.get_ingest_files();
+        let l0_file_count = ingest_files.get_l0_creates().len();
+        let ln_file_count = ingest_files.get_table_creates().len();
+        let blob_file_count = ingest_files.get_blob_creates().len();
+        info!(
+            "{} receive ingest_files request",
+            self.peer.tag();
+            "shard_ver" => cs.get_shard_ver(),
+            "region_ver" => self.region().get_region_epoch().get_version(),
+            "l0_file_count" => l0_file_count,
+            "ln_file_count" => ln_file_count,
+            "blob_file_count" => blob_file_count,
+        );
         if !self.peer.is_leader() {
+            warn!(
+                "{} reject ingest_files: not leader",
+                self.peer.tag();
+                "leader_id" => self.peer.leader_id(),
+                "l0_file_count" => l0_file_count,
+                "ln_file_count" => ln_file_count,
+                "blob_file_count" => blob_file_count,
+            );
             let mut resp = RaftCmdResponse::default();
             let header = resp.mut_header();
             let error = header.mut_error();
@@ -2028,6 +2049,13 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if !self.get_peer().get_store().initial_flushed() {
+            warn!(
+                "{} reject ingest_files: region not initialized",
+                self.peer.tag();
+                "l0_file_count" => l0_file_count,
+                "ln_file_count" => ln_file_count,
+                "blob_file_count" => blob_file_count,
+            );
             let mut resp = RaftCmdResponse::default();
             let not_initialized = resp.mut_header().mut_error().mut_region_not_initialized();
             not_initialized.set_region_id(self.region_id());
@@ -2035,6 +2063,15 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if cs.get_shard_ver() != self.region().get_region_epoch().get_version() {
+            warn!(
+                "{} reject ingest_files: shard version not match",
+                self.peer.tag();
+                "request_shard_ver" => cs.get_shard_ver(),
+                "region_ver" => self.region().get_region_epoch().get_version(),
+                "l0_file_count" => l0_file_count,
+                "ln_file_count" => ln_file_count,
+                "blob_file_count" => blob_file_count,
+            );
             let mut resp = RaftCmdResponse::default();
             let regions = resp
                 .mut_header()
@@ -2060,6 +2097,14 @@ impl<'a> PeerMsgHandler<'a> {
             if ingest_level == 0 {
                 // Level 0 has a different format, so we can't ingest to level 0.
                 // TODO: maybe compact level 0 files to a bottom level.
+                warn!(
+                    "{} reject ingest_files: overlap with existing level-0 files",
+                    self.peer.tag();
+                    "file_id" => table_create.get_id(),
+                    "l0_file_count" => l0_file_count,
+                    "ln_file_count" => ln_file_count,
+                    "blob_file_count" => blob_file_count,
+                );
                 let mut resp = RaftCmdResponse::default();
                 resp.mut_header().mut_error().set_message(format!(
                     "ingest files {} overlap with existing files, can't ingest to level 0",
@@ -2076,6 +2121,14 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
+        info!(
+            "{} propose ingest_files change set",
+            self.peer.tag();
+            "shard_ver" => cs.get_shard_ver(),
+            "l0_file_count" => l0_file_count,
+            "ln_file_count" => ln_file_count,
+            "blob_file_count" => blob_file_count,
+        );
         self.propose_raft_command(cmd, callback, None);
     }
 
@@ -2238,6 +2291,17 @@ impl<'a> PeerMsgHandler<'a> {
         res: kvengine::Result<kvengine::ChangeSet>,
         peer_id: u64,
     ) {
+        let prepared_ingest_info = res.as_ref().ok().and_then(|cs| {
+            cs.has_ingest_files().then(|| {
+                let ingest = cs.get_ingest_files();
+                (
+                    cs.sequence,
+                    ingest.get_l0_creates().len(),
+                    ingest.get_table_creates().len(),
+                    ingest.get_blob_creates().len(),
+                )
+            })
+        });
         if res.is_err() {
             // TODO(x): properly handle this error.
             panic!(
@@ -2246,16 +2310,57 @@ impl<'a> PeerMsgHandler<'a> {
                 res.unwrap_err()
             );
         }
+        if let Some((sequence, l0_file_count, ln_file_count, blob_file_count)) =
+            prepared_ingest_info
+        {
+            info!(
+                "{} prepared ingest_files change set",
+                self.peer.tag();
+                "sequence" => sequence,
+                "prepare_peer_id" => peer_id,
+                "current_peer_id" => self.peer_id(),
+                "l0_file_count" => l0_file_count,
+                "ln_file_count" => ln_file_count,
+                "blob_file_count" => blob_file_count,
+            );
+        }
         // If peer_msg is from a stale peer, ignore it. prepare_change_set in kvengine
         // will be return empty change set if old peer has be destroyed.
         if peer_id != self.peer_id() {
-            warn!(
-                "{} peer id not match {} != {}, skip on_prepared_change_set",
-                self.peer.tag(),
-                peer_id,
-                self.peer_id()
-            );
+            if let Some((sequence, l0_file_count, ln_file_count, blob_file_count)) =
+                prepared_ingest_info
+            {
+                warn!(
+                    "{} peer id not match {} != {}, skip on_prepared_change_set",
+                    self.peer.tag(),
+                    peer_id,
+                    self.peer_id();
+                    "sequence" => sequence,
+                    "l0_file_count" => l0_file_count,
+                    "ln_file_count" => ln_file_count,
+                    "blob_file_count" => blob_file_count,
+                );
+            } else {
+                warn!(
+                    "{} peer id not match {} != {}, skip on_prepared_change_set",
+                    self.peer.tag(),
+                    peer_id,
+                    self.peer_id()
+                );
+            }
             return;
+        }
+        if let Some((sequence, l0_file_count, ln_file_count, blob_file_count)) =
+            prepared_ingest_info
+        {
+            info!(
+                "{} enqueue prepared ingest_files to applier",
+                self.peer.tag();
+                "sequence" => sequence,
+                "l0_file_count" => l0_file_count,
+                "ln_file_count" => ln_file_count,
+                "blob_file_count" => blob_file_count,
+            );
         }
         self.ctx
             .apply_msgs
@@ -2430,6 +2535,19 @@ impl<'a> PeerMsgHandler<'a> {
                 // change set raft logs are less frequent, we can always truncate it.
                 let truncate_change_set_logs = shard.get_write_sequence() > persisted_log_idx;
                 if truncate_no_kv_logs || truncate_change_set_logs {
+                    info!(
+                        "{} advance shard data sequence during raft-log-gc",
+                        self.peer.tag();
+                        "persisted_log_idx" => persisted_log_idx,
+                        "to_truncate_idx" => to_truncate_idx,
+                        "applied_idx" => applied_idx,
+                        "last_idx" => last_idx,
+                        "replicated_idx" => replicated_idx,
+                        "size_limit_index" => size_limit_index,
+                        "shard_write_sequence" => shard.get_write_sequence(),
+                        "truncate_no_kv_logs" => truncate_no_kv_logs,
+                        "truncate_change_set_logs" => truncate_change_set_logs,
+                    );
                     // Advance the data sequence to to_truncate_idx.
                     let store = self.peer.mut_store();
                     let term = store.term(to_truncate_idx).unwrap();
