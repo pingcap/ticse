@@ -363,12 +363,3 @@ fn parse_pending_records(data: &[u8], keys: &mut HashSet<Vec<u8>>) -> usize {
     }
     last_good
 }
-
-/// Clear all pending files in the directory.
-pub fn clear_pending_dir(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}

@@ -158,7 +158,7 @@ use std::{
 use anyhow::{Context, Result};
 use cluster::StressCluster;
 use config::StressConfig;
-use oracle::{clear_pending_dir, PendingTracker, RefStore};
+use oracle::{PendingTracker, RefStore};
 use report::{
     collect_failpoint_hit_stats, dir_size_bytes, read_worker_report, write_test_report,
     DiskUsageStats,
@@ -166,24 +166,6 @@ use report::{
 use validator::{validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
-
-/// Check if running under cargo nextest.
-///
-/// Stress test does not support nextest due to its complex process model.
-/// Use `cargo test` instead.
-fn is_nextest() -> bool {
-    std::env::var("NEXTEST").is_ok() || std::env::var("NEXTEST_RUN_ID").is_ok()
-}
-
-/// Reject nextest and panic with helpful message.
-fn reject_nextest() {
-    if is_nextest() {
-        panic!(
-            "\n\nStress test does not support cargo nextest.\n\
-             Please use: cargo test -p tests test_stress -- --nocapture\n\n"
-        );
-    }
-}
 
 /// Inject inconsistencies for validation testing.
 ///
@@ -810,7 +792,7 @@ fn spawn_worker(args: &[String], base_dir: &std::path::Path) -> Result<Child> {
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&worker_log)
+        .open(worker_log)
         .context("failed to open worker log")?;
     let log_file_clone = log_file.try_clone().context("failed to clone worker log")?;
     cmd.stdout(log_file).stderr(log_file_clone);
@@ -835,7 +817,7 @@ fn init_control_log(config: &StressConfig) -> Result<()> {
     if std::env::var("LOG_FILE").is_err() {
         std::fs::create_dir_all(&config.base_dir)?;
         let log_path = config.base_dir.join("control_process.log");
-        std::env::set_var("LOG_FILE", &log_path);
+        std::env::set_var("LOG_FILE", log_path);
         std::env::set_var("LOG_APPEND", "1");
     }
     test_util::init_log_for_test();

@@ -94,17 +94,6 @@ pub fn parse_user_key_num(key: &[u8]) -> Option<u64> {
     num_str.parse().ok()
 }
 
-pub fn parse_ingest_key_num(key: &[u8]) -> Option<(u32, u64)> {
-    let prefix = ApiV2::get_keyspace_prefix(key)?;
-    let user_key = &key[prefix.len()..];
-    let user_str = std::str::from_utf8(user_key).ok()?;
-    let num_str = user_str.strip_prefix(INGEST_KEY_PREFIX)?;
-    let (thread_str, key_str) = num_str.split_once('_')?;
-    let thread_id = thread_str.parse::<u32>().ok()?;
-    let key_num = key_str.parse::<u64>().ok()?;
-    Some((thread_id, key_num))
-}
-
 pub fn make_ingest_key(thread_id: u32, key_num: u64) -> Vec<u8> {
     let mut key = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
     key.extend_from_slice(
@@ -501,15 +490,6 @@ impl WorkloadGenerator {
 /// Minimum value size (must hold at least value_base).
 pub const MIN_VALUE_SIZE: usize = 4;
 
-/// Maximum factor for value size calculation.
-const VALUE_SIZE_MAX_FACTOR: u32 = 3;
-
-/// Generate a deterministic value from value_base.
-pub fn generate_value(value_base: u32, value_size_mult: usize) -> Vec<u8> {
-    let size = calculate_value_size(value_base, value_size_mult);
-    generate_value_with_size(value_base, size)
-}
-
 /// Generate a deterministic value with explicit size.
 pub fn generate_value_with_size(value_base: u32, size: usize) -> Vec<u8> {
     assert!(
@@ -528,14 +508,6 @@ pub fn generate_value_with_size(value_base: u32, size: usize) -> Vec<u8> {
     value
 }
 
-/// Calculate the value size for a given value_base.
-#[inline]
-pub fn calculate_value_size(value_base: u32, value_size_mult: usize) -> usize {
-    let factor = (value_base % VALUE_SIZE_MAX_FACTOR) + 1;
-    let size = (factor as usize) * value_size_mult;
-    size.max(MIN_VALUE_SIZE)
-}
-
 /// Extract value_base from a value.
 pub fn get_value_base(value: &[u8]) -> Option<u32> {
     if value.len() < MIN_VALUE_SIZE {
@@ -543,88 +515,6 @@ pub fn get_value_base(value: &[u8]) -> Option<u32> {
     }
     Some(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
 }
-
-/// Verify that a value matches its embedded value_base.
-pub fn verify_value(value: &[u8]) -> bool {
-    let value_base = match get_value_base(value) {
-        Some(vb) => vb,
-        None => return false,
-    };
-
-    for i in 4..value.len() {
-        let expected = (value_base ^ (i as u32)) as u8;
-        if value[i] != expected {
-            return false;
-        }
-    }
-
-    true
-}
-
-/// Verify value and return details on failure.
-pub fn verify_value_detailed(value: &[u8]) -> Result<u32, ValueVerifyError> {
-    if value.len() < MIN_VALUE_SIZE {
-        return Err(ValueVerifyError::TooShort {
-            len: value.len(),
-            min: MIN_VALUE_SIZE,
-        });
-    }
-
-    let value_base = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
-
-    for i in 4..value.len() {
-        let expected = (value_base ^ (i as u32)) as u8;
-        if value[i] != expected {
-            return Err(ValueVerifyError::Mismatch {
-                value_base,
-                offset: i,
-                expected,
-                actual: value[i],
-            });
-        }
-    }
-
-    Ok(value_base)
-}
-
-/// Error details for value verification failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ValueVerifyError {
-    TooShort {
-        len: usize,
-        min: usize,
-    },
-    Mismatch {
-        value_base: u32,
-        offset: usize,
-        expected: u8,
-        actual: u8,
-    },
-}
-
-impl std::fmt::Display for ValueVerifyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooShort { len, min } => {
-                write!(f, "value too short: {} bytes (min {})", len, min)
-            }
-            Self::Mismatch {
-                value_base,
-                offset,
-                expected,
-                actual,
-            } => {
-                write!(
-                    f,
-                    "value mismatch at offset {}: expected 0x{:02x}, got 0x{:02x} (value_base={})",
-                    offset, expected, actual, value_base
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for ValueVerifyError {}
 
 // =============================================================================
 // SST Ingest Helpers
