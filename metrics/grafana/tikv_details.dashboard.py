@@ -3040,6 +3040,21 @@ def UnifiedReadPool() -> RowPanel:
         ]
     )
 
+    # Row 4: EXTRA_CF scan iterations
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="EXTRA CF Scan Iterations",
+                description="Histogram of iterations needed to scan EXTRA_CF for conflict detection",
+                yaxes=yaxes(
+                    left_format=UNITS.NONE_FORMAT, right_format=UNITS.OPS_PER_SEC
+                ),
+                metric="tikv_storage_extra_cf_scan_iterations",
+                hide_p9999=True,
+            ),
+        ]
+    )
+
     return layout.row_panel
 
 
@@ -5693,17 +5708,17 @@ def KvEngine() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "kv_engine_index_size_bytes",
-                            by_labels=[],  # override default by instance.
+                            by_labels=["cf"],
                         ),
-                        legend_format="index",
+                        legend_format="{{cf}}-index",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_sum(
                             "kv_engine_filter_size_bytes",
-                            by_labels=[],  # override default by instance.
+                            by_labels=["cf"],
                         ),
-                        legend_format="filter",
+                        legend_format="{{cf}}-filter",
                         additional_groupby=True,
                     ),
                 ],
@@ -5720,17 +5735,17 @@ def KvEngine() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "kv_engine_entries",
-                            by_labels=[],  # override default by instance.
+                            by_labels=["cf"],
                         ),
-                        legend_format="entries",
+                        legend_format="{{cf}}-entries",
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_sum(
                             "kv_engine_old_entries",
-                            by_labels=[],  # override default by instance.
+                            by_labels=["cf"],
                         ),
-                        legend_format="old_entries",
+                        legend_format="{{cf}}-old_entries",
                         additional_groupby=True,
                     ),
                     target(
@@ -5738,7 +5753,7 @@ def KvEngine() -> RowPanel:
                             "kv_engine_tombstones",
                             by_labels=[],  # override default by instance.
                         ),
-                        legend_format="tombstones",
+                        legend_format="write-tombstones",
                         additional_groupby=True,
                     ),
                 ],
@@ -5764,6 +5779,25 @@ def KvEngine() -> RowPanel:
                         hide=True,
                         legend_format="{{rank}}-{{instance}}",
                         additional_groupby=False,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Open Files Count",
+                description="The count of opened table files in KV Engine",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_open_files",
+                            by_labels=["cf"],
+                        ),
+                        legend_format="{{cf}}",
+                        additional_groupby=True,
                     ),
                 ],
             ),
