@@ -441,6 +441,7 @@ impl SnapAccessCore {
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
             all_versions,
+            keep_delete: false,
             reversed,
             read_ts,
             key,
@@ -484,6 +485,7 @@ impl SnapAccessCore {
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
             all_versions,
+            keep_delete: false,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
             key,
@@ -514,6 +516,7 @@ impl SnapAccessCore {
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
             all_versions,
+            keep_delete: true,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
             key,
@@ -541,6 +544,7 @@ impl SnapAccessCore {
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
             all_versions: true,
+            keep_delete: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
             key,
@@ -1242,6 +1246,7 @@ impl SnapAccessCore {
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
             all_versions,
+            keep_delete: true,
             reversed: false,
             read_ts: start_ts,
             key,
@@ -2295,6 +2300,7 @@ impl SnapAccessCore {
 
 pub struct Iterator {
     all_versions: bool,
+    keep_delete: bool,
     reversed: bool,
     read_ts: u64,
     pub(crate) key: BytesMut,
@@ -2358,7 +2364,7 @@ impl Iterator {
         if self.all_versions
             && self.valid()
             && next_version!(self.inner, &mut self.iter_stats).await
-            && !self.inner.value().is_deleted()
+            && (self.keep_delete || !self.inner.value().is_deleted())
         {
             self.update_item();
             self.maybe_resolve_blob_ref().await;
@@ -2429,7 +2435,7 @@ impl Iterator {
                 next!(self.inner, &mut self.iter_stats).await;
                 continue;
             }
-            if self.inner.value().is_deleted() {
+            if !self.keep_delete && self.inner.value().is_deleted() {
                 next!(self.inner, &mut self.iter_stats).await;
                 continue;
             }
@@ -3939,6 +3945,117 @@ mod tests {
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);
             verify_mem_tables(remote_snap.data.mem_tbls.as_slice(), &ref_store_in_ranges, &inner_ranges)?;
         }
+    }
+
+    #[test]
+    fn test_serde_mem_tables_keep_visible_delete() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+
+        let engine_id = 1;
+        let shard_id = 1;
+        let shard_ver = 10;
+
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
+        let master_key = MasterKey::new(&[1u8; 32]);
+
+        let mut wb = crate::table::memtable::WriteBatch::new();
+        let tombstone_key = kb.i_to_inner_key(1);
+        wb.put(
+            tombstone_key.as_ref(),
+            0,
+            &UserMeta::new(1, 100).to_array(),
+            100,
+            b"v100",
+        );
+        wb.put(
+            tombstone_key.as_ref(),
+            0,
+            &UserMeta::new(2, 200).to_array(),
+            200,
+            &[],
+        );
+        let mem_tbl = CfTable::new();
+        mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+
+        let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        let range = ShardRange::new(&outer_start, &outer_end);
+        let inner_key_off = KEYSPACE_PREFIX_LEN;
+        let opt = Arc::new(crate::options::Options::default());
+        let shard = Shard::new(
+            engine_id,
+            &kvenginepb::Properties {
+                shard_id,
+                ..Default::default()
+            },
+            shard_ver,
+            range,
+            inner_key_off,
+            opt,
+            &master_key,
+        );
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![mem_tbl]);
+        shard.set_data(builder.build());
+        let snap_access = shard.new_snap_access();
+
+        let outer_ranges = vec![(
+            Bytes::from(kb.i_to_outer_key(0)),
+            Bytes::from(kb.i_to_outer_key(MAX_I)),
+        )];
+        let mem_bin = snap_access.build_mem_data(&outer_ranges, 250);
+        let format_ver = mem_bin.as_slice().get_u32_le();
+        assert_eq!(format_ver, MEM_DATA_FORMAT_V2);
+
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key,
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::Disabled,
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+        };
+        let mut snap_pb = kvenginepb::Snapshot::default();
+        snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(shard_id);
+        cs.set_shard_ver(shard_ver);
+        cs.set_snapshot(snap_pb);
+        let snap_bin = cs.write_to_bytes().unwrap();
+        let mem_limiter = MemoryLimiter::new(u64::MAX, None);
+        let remote_snap = block_on(SnapAccess::construct_snapshot(
+            "test",
+            &snap_ctx,
+            &mem_bin,
+            &snap_bin,
+            mem_limiter,
+        ))
+        .unwrap()
+        .0;
+
+        let mut mem_iter = remote_snap.new_memtable_iterator(WRITE_CF, false, false, Some(250));
+        mem_iter.seek(&kb.i_to_outer_key(1));
+        assert!(mem_iter.valid());
+        assert_eq!(mem_iter.key(), &kb.i_to_key(1));
+        assert_eq!(mem_iter.version(), 200);
+        assert!(mem_iter.val().is_empty());
     }
 
     #[derive(Debug, Clone)]
