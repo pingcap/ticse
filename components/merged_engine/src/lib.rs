@@ -4,6 +4,7 @@
 
 mod error;
 mod manifest;
+mod metrics;
 mod preprocessor;
 mod util;
 
@@ -88,6 +89,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     manifest::{Manifest, UncommittedEntries},
+    metrics::*,
     preprocessor::{Preprocessor, RecoverTxnFileLocksContext},
     util::RegionPersistProgress,
 };
@@ -1764,7 +1766,8 @@ impl MergedEngine {
         updated_regions: &HashSet<u64>,
     ) -> Result<()> {
         let merged_store_id = self.merged_store_id();
-        info!("sync merged for regions {:?}", updated_regions; "store" => merged_store_id);
+        info!("sync merged for regions {}", updated_regions.len(); "store" => merged_store_id);
+        SYNC_REGIONS_COUNTER.inc_by(updated_regions.len() as u64);
         let mut update_queue = VecDeque::from_iter(updated_regions.iter().cloned());
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;

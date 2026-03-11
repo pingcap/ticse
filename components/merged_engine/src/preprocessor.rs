@@ -193,7 +193,7 @@ impl Preprocessor {
                 let stats = raft.get_peer_stats(region_id);
                 let truncated_state = rfstore::store::load_raft_truncated_state(raft, region_id);
                 error!(
-                    "{} recover_txn_file_locks: fetch raft entries failed", tag;
+                    "{} Preprocessor.recover: fetch raft entries failed", tag;
                     "low" => fetch_low,
                     "high" => fetch_high,
                     "stats" => ?stats,
@@ -219,7 +219,7 @@ impl Preprocessor {
                         preprocessor_ref.preprocess_txn_file_ref(ctx, entry, custom_req)
                     {
                         warn!(
-                            "{} recover_txn_file_locks: preprocess txn file ref failed", tag;
+                            "{} Preprocessor.recover: preprocess txn file ref failed", tag;
                             "log_idx" => entry.index,
                             "err" => ?err,
                         );
