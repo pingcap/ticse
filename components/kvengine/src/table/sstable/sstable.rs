@@ -149,7 +149,9 @@ impl SsTable {
         it.seek(key).await;
         if !it.valid() {
             if let Some(err) = it.error().clone() {
-                return Err(err);
+                if err != table::Error::Eof {
+                    return Err(err);
+                }
             }
             return Ok(table::Value::new());
         }
@@ -159,7 +161,9 @@ impl SsTable {
         while it.value().version > version {
             if !next_version!(it).await {
                 if let Some(err) = it.error().clone() {
-                    return Err(err);
+                    if err != table::Error::Eof {
+                        return Err(err);
+                    }
                 }
                 return Ok(table::Value::new());
             }
