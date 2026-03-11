@@ -590,6 +590,7 @@ where
         reporter.report_store_infos(cpu_usages, read_io_rates, write_io_rates);
     }
 
+    #[allow(dead_code)] // called in the commit that wires up the split pipeline
     pub fn load_base_split(
         auto_split_controller: &mut AutoSplitController,
         read_stats_receiver: &Receiver<ReadStats>,
