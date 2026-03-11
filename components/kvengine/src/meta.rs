@@ -840,7 +840,9 @@ impl ShardMeta {
             self.add_file(l0.id, FileMeta::from_l0_table(l0));
             new_l0s.push(l0.id);
         }
-        if self.schema.is_valid() && !self.columnar_table_ids.is_empty() {
+        if !self.columnar_table_ids.is_empty() {
+            // Persist the same invariant as live ShardData: a temporary schema-file gap
+            // must not drop pending row L0s while columnar state is still active.
             self.unconverted_l0s.extend_from_slice(&new_l0s);
         }
         let new_data_seq = flush.get_version() - self.base_version;
@@ -1144,21 +1146,22 @@ impl ShardMeta {
             if is_whole_keyspace_range(&new_shard.range.outer_start, &new_shard.range.outer_end) {
                 continue;
             }
+            let has_columnar_tables = !new_shard.columnar_table_ids.is_empty();
             let new_shard_bound = new_shard.range.data_bound();
             for (fid, fm) in &old.files {
-                if new_shard_bound.overlap_bound(fm.data_bound()) {
-                    if fm.get_level() == 0
-                        && new_shard.schema.is_valid()
-                        && old.unconverted_l0s.contains(fid)
-                        && !new_shard.columnar_table_ids.is_empty()
-                    {
-                        new_shard.unconverted_l0s.push(*fid);
-                    }
-                    if fm.is_columnar_file() && new_shard.columnar_table_ids.is_empty() {
-                        continue;
-                    }
-                    new_shard.files.insert(*fid, fm.clone());
+                if !new_shard_bound.overlap_bound(fm.data_bound()) {
+                    continue;
                 }
+
+                if has_columnar_tables && fm.get_level() == 0 && old.unconverted_l0s.contains(fid) {
+                    new_shard.unconverted_l0s.push(*fid);
+                }
+
+                if fm.is_columnar_file() && !has_columnar_tables {
+                    continue;
+                }
+
+                new_shard.files.insert(*fid, fm.clone());
             }
             for vec_idx in &old.vector_indexes {
                 if !new_shard.columnar_table_ids.contains(&vec_idx.table_id) {
@@ -3464,6 +3467,86 @@ mod tests {
             }),
             "right shard should only keep files from target table"
         );
+    }
+
+    #[test]
+    fn test_meta_split_preserves_unconverted_l0s_when_schema_invalid_but_columnar_active() {
+        ::test_util::init_log_for_test();
+
+        let keyspace_id = 1;
+        let table_id = 70;
+        let mut parent = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 20);
+        parent.schema.clear(0);
+        assert!(
+            !parent.schema.is_valid(),
+            "test requires invalid schema meta to emulate schema-file gap"
+        );
+        parent.columnar_table_ids.push(table_id + 1);
+
+        let left_l0_id = 9000;
+        let right_l0_id = 9001;
+        let untracked_l0_id = 9002;
+        parent.unconverted_l0s = vec![left_l0_id, right_l0_id];
+
+        let left_smallest = outer_row_key(keyspace_id, table_id, 0);
+        let left_biggest = outer_row_key(keyspace_id, table_id, 40);
+        let mut left_l0 = kvenginepb::L0Create::new();
+        left_l0.set_id(left_l0_id);
+        left_l0.set_smallest(left_smallest.clone());
+        left_l0.set_biggest(left_biggest.clone());
+        left_l0.set_size(1024);
+        parent.add_file(left_l0_id, FileMeta::from_l0_table(&left_l0));
+
+        let right_smallest = outer_row_key(keyspace_id, table_id, 60);
+        let right_biggest = outer_row_key(keyspace_id, table_id, 95);
+        let mut right_l0 = kvenginepb::L0Create::new();
+        right_l0.set_id(right_l0_id);
+        right_l0.set_smallest(right_smallest.clone());
+        right_l0.set_biggest(right_biggest.clone());
+        right_l0.set_size(1024);
+        parent.add_file(right_l0_id, FileMeta::from_l0_table(&right_l0));
+
+        let untracked_smallest = outer_row_key(keyspace_id, table_id, 10);
+        let untracked_biggest = outer_row_key(keyspace_id, table_id, 20);
+        let mut untracked_l0 = kvenginepb::L0Create::new();
+        untracked_l0.set_id(untracked_l0_id);
+        untracked_l0.set_smallest(untracked_smallest.clone());
+        untracked_l0.set_biggest(untracked_biggest.clone());
+        untracked_l0.set_size(1024);
+        parent.add_file(untracked_l0_id, FileMeta::from_l0_table(&untracked_l0));
+
+        let split_key = outer_row_key(keyspace_id, table_id, 50);
+        let mut split = kvenginepb::Split::new();
+        split.mut_keys().push(split_key.clone());
+        let mut left_props = kvenginepb::Properties::new();
+        left_props.set_shard_id(parent.id + 1);
+        split.mut_new_shards().push(left_props);
+        let mut right_props = kvenginepb::Properties::new();
+        right_props.set_shard_id(parent.id);
+        split.mut_new_shards().push(right_props);
+
+        let new_shards = parent.apply_split(&split, 500, 400);
+        assert_eq!(new_shards.len(), 2);
+
+        let mut left = None;
+        let mut right = None;
+        let parent_start = parent.range.outer_start.clone();
+        for shard in &new_shards {
+            if shard.range.outer_start.as_ref() == parent_start.as_ref() {
+                left = Some(shard);
+            } else if shard.range.outer_start.as_ref() == split_key.as_slice() {
+                right = Some(shard);
+            }
+        }
+        let left = left.expect("left shard should exist");
+        let right = right.expect("right shard should exist");
+
+        assert!(!left.schema.is_valid());
+        assert!(!right.schema.is_valid());
+        assert!(!left.columnar_table_ids.is_empty());
+        assert!(!right.columnar_table_ids.is_empty());
+        assert_eq!(left.unconverted_l0s, vec![left_l0_id]);
+        assert_eq!(right.unconverted_l0s, vec![right_l0_id]);
     }
 
     fn new_shard_meta_for_range(
