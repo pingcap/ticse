@@ -3968,24 +3968,22 @@ mod tests {
         );
         let master_key = MasterKey::new(&[1u8; 32]);
 
-        let mut wb = crate::table::memtable::WriteBatch::new();
         let tombstone_key = kb.i_to_inner_key(1);
-        wb.put(
-            tombstone_key.as_ref(),
-            0,
-            &UserMeta::new(1, 100).to_array(),
-            100,
-            b"v100",
-        );
-        wb.put(
-            tombstone_key.as_ref(),
-            0,
-            &UserMeta::new(2, 200).to_array(),
-            200,
-            &[],
-        );
-        let mem_tbl = CfTable::new();
-        mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        let old_mem_tbl = CfTable::new();
+        let new_mem_tbl = CfTable::new();
+        {
+            let mut wb = crate::table::memtable::WriteBatch::new();
+            wb.put(
+                tombstone_key.as_ref(),
+                0,
+                &UserMeta::new(1, 100).to_array(),
+                100,
+                b"v100",
+            );
+            old_mem_tbl
+                .get_cf(WRITE_CF)
+                .put_batch(&mut wb, None, WRITE_CF);
+        }
 
         let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
         let range = ShardRange::new(&outer_start, &outer_end);
@@ -4004,9 +4002,24 @@ mod tests {
             &master_key,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
-        builder.set_mem_tbls(vec![mem_tbl]);
+        builder.set_mem_tbls(vec![new_mem_tbl.clone(), old_mem_tbl.clone()]);
         shard.set_data(builder.build());
         let snap_access = shard.new_snap_access();
+        {
+            let mut wb = crate::table::memtable::WriteBatch::new();
+            // Exercise `keep_delete`: deleted records should not be dropped when exporting
+            // partial memtable data for remote reads.
+            wb.put(
+                tombstone_key.as_ref(),
+                crate::table::BIT_DELETE,
+                &UserMeta::new(2, 200).to_array(),
+                200,
+                &[],
+            );
+            new_mem_tbl
+                .get_cf(WRITE_CF)
+                .put_batch(&mut wb, Some(&snap_access), WRITE_CF);
+        }
 
         let outer_ranges = vec![(
             Bytes::from(kb.i_to_outer_key(0)),
@@ -4055,6 +4068,7 @@ mod tests {
         assert!(mem_iter.valid());
         assert_eq!(mem_iter.key(), &kb.i_to_key(1));
         assert_eq!(mem_iter.version(), 200);
+        assert_eq!(mem_iter.user_meta(), &UserMeta::new(2, 200).to_array());
         assert!(mem_iter.val().is_empty());
     }
 

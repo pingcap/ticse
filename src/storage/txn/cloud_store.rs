@@ -686,8 +686,35 @@ impl CloudDeltaScanner {
             if self.iter.valid() {
                 let iter_key = self.iter.key();
                 let key_len = iter_key.len();
+                let user_meta_buf = self.iter.user_meta();
+                if user_meta_buf.len() != kvengine::USER_META_SIZE
+                    || user_meta_buf[0] != kvengine::USER_META_FORMAT_V1
+                {
+                    debug!("delta scanner skip non-mvcc write record";
+                        "key" => log_wrappers::Value::key(iter_key),
+                        "meta" => self.iter.meta(),
+                        "version" => self.iter.version(),
+                        "user_meta_len" => user_meta_buf.len(),
+                    );
+                    // Skip the entire key. For example, LSM tombstones may appear in the delta
+                    // iterator but cannot be represented as MVCC commit entries.
+                    let cur_key = self.current_raw_key.clone();
+                    loop {
+                        self.iter.next().await;
+                        if !self.iter.valid() {
+                            self.current_raw_key.truncate(0);
+                            break;
+                        }
+                        if self.iter.key() != cur_key.as_slice() {
+                            self.current_raw_key.truncate(0);
+                            self.current_raw_key.extend_from_slice(self.iter.key());
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let user_meta = UserMeta::from_slice(user_meta_buf);
                 let key = Key::from_raw(iter_key);
-                let user_meta = UserMeta::from_slice(self.iter.user_meta());
 
                 if user_meta.commit_ts <= self.start_ts {
                     debug!("delta scanner get a commit record less than start_ts";
