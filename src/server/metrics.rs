@@ -281,6 +281,14 @@ lazy_static! {
             &["source"]
         )
         .unwrap();
+    pub static ref GRPC_COMPRESSION_TYPE_FOR_MSG: IntGauge = register_int_gauge!(
+        "tikv_grpc_compression_type_for_msg",
+        "Grpc compression type for sendind/recving msgs",
+    ).unwrap();
+    pub static ref GRPC_COMPRESSION_TYPE_FOR_RAFT: IntGauge = register_int_gauge!(
+        "tikv_grpc_compression_type_for_raft",
+        "Grpc compression type for raft logs replication",
+    ).unwrap();
 }
 
 lazy_static! {
@@ -447,8 +455,6 @@ lazy_static! {
         &["name"]
     )
     .unwrap();
-    pub static ref MEMORY_USAGE_GAUGE: IntGauge =
-        register_int_gauge!("tikv_server_memory_usage", "Memory usage for the instance").unwrap();
     pub static ref RAFT_APPEND_REJECTS: IntCounter = register_int_counter!(
         "tikv_server_raft_append_rejects",
         "Count for rejected Raft append messages"
