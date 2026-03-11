@@ -7558,6 +7558,7 @@ mod tests {
                 "l0_tables": [],
                 "ln_tables": {{}},
                 "blob_tables": [],
+                "gc_invalidated_pessimistic_lock_start_tses": [],
                 "sst_config": {},
                 "bt_config": null
             }} }} }}"#,

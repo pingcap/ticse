@@ -408,8 +408,8 @@ impl Lock {
             return Err(Error::from(ErrorInner::BadFormatLock));
         }
         let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
-        bytes::skip_compact_bytes(b)?;
-        let ts = number::decode_var_u64(b)?.into();
+        bytes::skip_compact_bytes(&mut b)?;
+        let ts = number::decode_var_u64(&mut b)?.into();
         Ok((lock_type, ts))
     }
 

@@ -726,11 +726,11 @@ impl SnapAccessCore {
                 LogValue::value(val.get_value()),
             )
         });
-        lock.lock_type == LockType::Pessimistic
+        lock_type == LockType::Pessimistic
             && self
                 .data
                 .invalidated_pessimistic_locks
-                .contains(lock.ts.into_inner())
+                .contains(ts.into_inner())
     }
 
     #[maybe_async::both]
