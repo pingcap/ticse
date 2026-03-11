@@ -94,9 +94,33 @@ use crate::{
 /// execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 
+// Minimum interval between warning logs about additional CPU token checks.
+const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
+// Last warning log timestamp used to rate-limit warning log emission.
+static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
+
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
+
+#[inline]
+fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
+    let mut last = LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.load(Ordering::Relaxed);
+    loop {
+        if now_secs.saturating_sub(last) < ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS {
+            return false;
+        }
+        match LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.compare_exchange_weak(
+            last,
+            now_secs,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => last = current,
+        }
+    }
+}
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -700,6 +724,7 @@ impl<E: Engine> Endpoint<E> {
         if let Some(ref limiter) = read_limiter
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
+            && limiter.is_cpu_throttle_enabled()
         {
             let keyspace_id = tracker.req_ctx.context.keyspace_id;
             limiter.register_keyspace_for_service_limit(keyspace_id);
@@ -918,13 +943,16 @@ impl<E: Engine> Endpoint<E> {
             if cpu_elapsed_us > handle.allocated() {
                 let additional_us = cpu_elapsed_us - handle.allocated();
                 if !handle.allocate_more(additional_us) {
-                    tikv_util::warn!(
-                        "[CPU throttle] Failed to allocate additional CPU tokens after execution";
-                        "keyspace_id" => tracker.req_ctx.context.keyspace_id,
-                        "allocated_us" => handle.allocated(),
-                        "actual_us" => cpu_elapsed_us,
-                        "additional_needed_us" => additional_us,
-                    );
+                    let now_secs = Instant::now_coarse().second().max(0) as u64;
+                    if should_log_additional_cpu_token_warn(now_secs) {
+                        tikv_util::warn!(
+                            "[CPU throttle] Failed to allocate additional CPU tokens after execution";
+                            "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+                            "allocated_us" => handle.allocated(),
+                            "actual_us" => cpu_elapsed_us,
+                            "additional_needed_us" => additional_us,
+                        );
+                    }
                 }
             }
         }
@@ -1059,14 +1087,18 @@ impl<E: Engine> Endpoint<E> {
                 )
             })
             .unwrap_or_default();
-        let (resource_publisher, keyspace_read_limiter) = if resource_enabled {
-            let keyspace_read_limiter = self
-                .read_limiter
+        let (resource_publisher, read_limiter, keyspace_read_limiter) = if resource_enabled {
+            let read_limiter = self.read_limiter.clone();
+            let keyspace_read_limiter = read_limiter
                 .as_ref()
                 .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id));
-            (self.resource_publisher.clone(), keyspace_read_limiter)
+            (
+                self.resource_publisher.clone(),
+                read_limiter,
+                keyspace_read_limiter,
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let remote_ctx = self.remote_ctx.clone();
         let res = self
@@ -1078,7 +1110,7 @@ impl<E: Engine> Endpoint<E> {
                     handler_builder,
                     remote_ctx,
                     resource_publisher,
-                    self.read_limiter.clone(),
+                    read_limiter,
                     keyspace_read_limiter,
                     resource_dry_run,
                     resource_debug,
@@ -1312,6 +1344,7 @@ impl<E: Engine> Endpoint<E> {
 
             let mut handler = handler_builder(snapshot, &tracker.req_ctx)?;
 
+            tracker.on_slow_down();
             tracker.on_begin_all_items();
 
             loop {
@@ -1836,7 +1869,12 @@ macro_rules! make_error_response_common {
             }
             Error::CpuThrottled(_) => {
                 $tag = "cpu_throttled";
-                $resp.set_other_error($e.to_string());
+                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+                server_is_busy_err.set_reason($e.to_string());
+                let mut errorpb = errorpb::Error::default();
+                errorpb.set_message($e.to_string());
+                errorpb.set_server_is_busy(server_is_busy_err);
+                $resp.set_region_error(errorpb);
             }
             Error::Other(_) => {
                 $tag = "other";
@@ -1913,7 +1951,12 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::CpuThrottled(_) => {
             tag = "cpu_throttled";
-            resp.set_other_error(e.to_string());
+            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+            server_is_busy_err.set_reason(e.to_string());
+            let mut errorpb = errorpb::Error::default();
+            errorpb.set_message(e.to_string());
+            errorpb.set_server_is_busy(server_is_busy_err);
+            resp.set_region_error(errorpb);
         }
         Error::Other(_) => {
             tag = "other";
@@ -3234,6 +3277,48 @@ mod tests {
         assert_eq!(
             region_err.get_message(),
             "Coprocessor task terminated due to exceeding the deadline"
+        );
+    }
+
+    #[test]
+    fn test_make_error_response_cpu_throttled() {
+        let msg = "[CPU throttle] Keyspace 1 request timeout during CPU token allocation";
+        let resp = make_error_response(Error::CpuThrottled(msg.to_string()));
+        let region_err = resp.get_region_error();
+        assert!(region_err.has_server_is_busy());
+        assert!(
+            region_err
+                .get_server_is_busy()
+                .reason
+                .contains("CPU throttled"),
+            "reason should contain CPU throttle info, got: {}",
+            region_err.get_server_is_busy().reason
+        );
+        assert!(
+            region_err.get_message().contains(msg),
+            "message should contain original error, got: {}",
+            region_err.get_message()
+        );
+    }
+
+    #[test]
+    fn test_make_error_delegate_response_cpu_throttled() {
+        let msg = "[CPU throttle] Request timeout waiting for CPU tokens";
+        let resp = make_error_delegate_response(Error::CpuThrottled(msg.to_string()));
+        let region_err = resp.get_region_error();
+        assert!(region_err.has_server_is_busy());
+        assert!(
+            region_err
+                .get_server_is_busy()
+                .reason
+                .contains("CPU throttled"),
+            "reason should contain CPU throttle info, got: {}",
+            region_err.get_server_is_busy().reason
+        );
+        assert!(
+            region_err.get_message().contains(msg),
+            "message should contain original error, got: {}",
+            region_err.get_message()
         );
     }
 

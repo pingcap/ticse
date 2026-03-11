@@ -1,47 +1,178 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+mod metrics;
+
+use std::{
+    collections::HashMap,
+    error::Error as StdError,
+    fmt,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
 
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use hyper::{Body, Request, StatusCode, Uri};
+use kvengine::dfs;
+use kvenginepb::EncryptionMeta;
+use kvproto::metapb::StoreState;
+use log::{error, info};
 use pd_client::{PdClient, RegionInfo};
+use protobuf::Message;
 use security::{HttpClient, SecurityManager};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use txn_types::Key;
+
+use crate::metrics::ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE;
+
+pub const DEFAULT_SYNC_LATEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_REMOTE_START_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_REMOTE_GEN_META_TIMEOUT: Duration = Duration::from_secs(30);
 
 const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
+const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
+    "encryption_meta_job_owner_store_id";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
+/// Controls whether this store should enforce the "rollout job owner" recorded
+/// in PD keyspace config.
+///
+/// `Disabled` is typically used by tools/clients: they may start the job on the
+/// owner store via HTTP, and don't need to prove they are the owner.
+///
+/// `Enforced` is used on TiKV status servers: it rejects starting/canceling
+/// jobs on a non-owner store to avoid duplicate work and conflicting updates.
 #[derive(Clone, Debug)]
-pub struct EncryptionConfChangeError {
-    msg: String,
+pub enum OwnerCheckMode {
+    Disabled,
+    Enforced { owner_store_id: u64 },
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StartRolloutJobRequest {
+    pub keyspace_id: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CancelRolloutJobRequest {
+    pub keyspace_id: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StartRolloutJobResponse {
+    pub keyspace_id: u32,
+    pub started: bool,
+    pub running: bool,
+    pub current_file_id: u64,
+    pub next_file_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CancelRolloutJobResponse {
+    pub keyspace_id: u32,
+    pub canceled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenMetaRequest {
+    pub keyspace_id: u32,
+    pub mode: EncryptionMetaGenMode,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenMetaResult {
+    pub keyspace_id: u32,
+    pub pd_before: PdEncryptionMetaState,
+    pub pd_after: PdEncryptionMetaState,
+    pub owner_store_id: Option<u64>,
+    pub gen_meta: EncryptionMetaGenResponse,
+    pub pd_updated: bool,
+}
+
+#[derive(Debug)]
+struct KeyspaceFirstRegion {
+    region_id: u64,
+    store_status_addr: String,
+    // Leader store ID for the first region.
+    store_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct RolloutJobSummary {
+    pub regions_success: u64,
+    pub regions_failed: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum EncryptionConfChangeError {
+    Canceled,
+    KeyspaceNotFound(u32),
+    WrongOwner {
+        expected_owner_store_id: u64,
+        pd_owner_store_id: u64,
+    },
+    Failed(String),
+}
+
+impl fmt::Display for EncryptionConfChangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncryptionConfChangeError::Canceled => write!(f, "canceled"),
+            EncryptionConfChangeError::KeyspaceNotFound(keyspace_id) => {
+                write!(f, "keyspace not found: {}", keyspace_id)
+            }
+            EncryptionConfChangeError::WrongOwner {
+                expected_owner_store_id,
+                pd_owner_store_id,
+            } => write!(
+                f,
+                "wrong owner: expected store_id {}, PD has store_id {}",
+                expected_owner_store_id, pd_owner_store_id
+            ),
+            EncryptionConfChangeError::Failed(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+impl StdError for EncryptionConfChangeError {}
 
 impl EncryptionConfChangeError {
-    pub fn new(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into() }
+    fn failed(msg: impl Into<String>) -> Self {
+        EncryptionConfChangeError::Failed(msg.into())
+    }
+
+    pub fn is_keyspace_not_found(&self) -> bool {
+        matches!(self, Self::KeyspaceNotFound(_))
     }
 }
 
-impl std::fmt::Display for EncryptionConfChangeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.msg.fmt(f)
+#[derive(Debug)]
+pub enum EncryptionSyncError {
+    Canceled,
+    Failed(String),
+}
+
+impl fmt::Display for EncryptionSyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncryptionSyncError::Canceled => write!(f, "canceled"),
+            EncryptionSyncError::Failed(msg) => write!(f, "{}", msg),
+        }
     }
 }
 
-impl std::error::Error for EncryptionConfChangeError {}
+impl StdError for EncryptionSyncError {}
 
-impl From<String> for EncryptionConfChangeError {
-    fn from(msg: String) -> Self {
-        Self::new(msg)
-    }
-}
-
-impl From<&str> for EncryptionConfChangeError {
-    fn from(msg: &str) -> Self {
-        Self::new(msg)
+impl EncryptionSyncError {
+    fn failed(msg: impl Into<String>) -> Self {
+        EncryptionSyncError::Failed(msg.into())
     }
 }
 
@@ -57,35 +188,141 @@ pub struct PdKeyspaceEncryptionStatus {
     pub keyspace_name: String,
     pub encryption_config: Option<KeyspaceEncryptionConfig>,
     pub meta_state: PdEncryptionMetaState,
+    pub encryption_meta_job_owner_store_id: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
-pub struct GenMetaRequest {
-    pub keyspace_id: u32,
-    pub mode: EncryptionMetaGenMode,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyspaceEncryptionMetaId {
+    /// Keyspace is not encrypted in the selected (stable/latest) view.
+    Unencrypted,
+    /// PD indicates the encryption meta can be fetched via DFS with this file
+    /// id.
+    MetaFileId(u64),
+    /// Encryption is enabled, but PD does not have a usable file id yet.
+    ///
+    /// Callers may choose to fall back to in-memory cached encryption meta.
+    UnavailableInPd,
 }
 
-#[derive(Clone, Debug)]
-pub struct GenMetaResult {
-    pub gen_meta: EncryptionMetaGenResponse,
-    pub pd_before: PdEncryptionMetaState,
-    pub pd_after: PdEncryptionMetaState,
-    pub pd_updated: bool,
+impl PdKeyspaceEncryptionStatus {
+    /// Selects the encryption meta file id according to PD keyspace state.
+    ///
+    /// - `latest_unstable=false` returns the stable view (usually
+    ///   `current_file_id`)
+    /// - `latest_unstable=true` returns the latest view (uses `next_file_id` if
+    ///   set)
+    pub fn select_meta_id(&self, latest_unstable: bool) -> KeyspaceEncryptionMetaId {
+        use KeyspaceEncryptionMetaId::*;
+
+        let encryption_enabled = self
+            .encryption_config
+            .as_ref()
+            .map_or(false, |config| config.enabled);
+        if !encryption_enabled {
+            return Unencrypted;
+        }
+
+        match (
+            self.meta_state.current_file_id,
+            self.meta_state.next_file_id,
+            latest_unstable,
+        ) {
+            // This only happens when a keyspace is created with CMEK enabled
+            // and has not gone through a key rotation yet.
+            // TODO: Backfill `current_file_id` later to eliminate this case.
+            (0, 0, _) => UnavailableInPd,
+            // Stable view has not switched to an encryption meta yet, even if
+            // PD has already staged the first `next_file_id`.
+            (0, _, false) => Unencrypted,
+            // Latest view prefers the staged `next_file_id` when PD has one.
+            (_, next, true) if next != 0 => MetaFileId(next),
+            // Remaining cases always have `current_file_id != 0`, so both the
+            // stable view and latest-without-next fall back to `current`.
+            (current, ..) => MetaFileId(current),
+        }
+    }
 }
 
-#[derive(Debug)]
-struct GenMetaTarget {
-    region_id: u64,
-    store_status_addr: String,
+#[derive(Debug, thiserror::Error)]
+pub enum EncryptionMetaLoadError {
+    #[error("dfs error: {0}")]
+    Dfs(#[from] dfs::Error),
+    #[error("failed to decode encryption meta file_id {file_id}: {source}")]
+    Decode {
+        file_id: u64,
+        source: protobuf::ProtobufError,
+    },
 }
 
+pub async fn load_encryption_meta_from_dfs(
+    fs: Arc<dyn dfs::Dfs>,
+    meta_file_id: u64,
+) -> Result<Arc<EncryptionMeta>, EncryptionMetaLoadError> {
+    let mut opts = dfs::Options::default();
+    opts.file_type = dfs::FileType::EncryptionDict;
+
+    let meta_bytes = fs.read_file(meta_file_id, opts).await?;
+    let mut meta = EncryptionMeta::default();
+    meta.merge_from_bytes(&meta_bytes)
+        .map_err(|e| EncryptionMetaLoadError::Decode {
+            file_id: meta_file_id,
+            source: e,
+        })?;
+
+    // Keep this permissive: after restore, a cluster may intentionally reuse an
+    // existing encryption meta file for a different keyspace.
+    Ok(Arc::new(meta))
+}
+
+#[derive(Clone)]
 pub struct EncryptionConfChangeManager {
+    inner: Arc<EncryptionConfChangeManagerInner>,
+}
+
+struct EncryptionConfChangeManagerInner {
+    owner_check: OwnerCheckMode,
     pd_client: Arc<dyn PdClient>,
+    jobs: Mutex<HashMap<u32, RunningJob>>,
+    next_job_id: AtomicU64,
+}
+
+#[derive(Clone, Debug)]
+enum JobStatus {
+    Running,
+    Finished(Result<RolloutJobSummary, EncryptionConfChangeError>),
+}
+
+struct RunningJob {
+    job_id: u64,
+    cancel_tx: watch::Sender<bool>,
+    status_rx: watch::Receiver<JobStatus>,
+}
+
+pub struct StartRolloutJobResult {
+    pub response: StartRolloutJobResponse,
+    pub handle: Option<RolloutJobHandle>,
+}
+
+pub struct RolloutJobHandle {
+    status_rx: watch::Receiver<JobStatus>,
+}
+
+impl RolloutJobHandle {
+    pub async fn wait(self) -> Result<RolloutJobSummary, EncryptionConfChangeError> {
+        wait_job_finished(self.status_rx).await
+    }
 }
 
 impl EncryptionConfChangeManager {
-    pub fn new(pd_client: Arc<dyn PdClient>) -> Self {
-        Self { pd_client }
+    pub fn new(pd_client: Arc<dyn PdClient>, owner_check: OwnerCheckMode) -> Self {
+        Self {
+            inner: Arc::new(EncryptionConfChangeManagerInner {
+                owner_check,
+                pd_client,
+                jobs: Mutex::new(HashMap::new()),
+                next_job_id: AtomicU64::new(1),
+            }),
+        }
     }
 
     pub fn load_keyspace_encryption_status_from_pd(
@@ -99,10 +336,12 @@ impl EncryptionConfChangeManager {
             k.starts_with("encryption_meta_")
                 && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID
                 && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID
+                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID
         }) {
-            return Err(
-                format!("invalid legacy key in PD keyspace config: {}", invalid_key).into(),
-            );
+            return Err(EncryptionConfChangeError::failed(format!(
+                "invalid legacy key in PD keyspace config: {}",
+                invalid_key
+            )));
         }
 
         let current_file_id =
@@ -120,6 +359,10 @@ impl EncryptionConfChangeManager {
             .get(KEYSPACE_CONFIG_ENCRYPTION)
             .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
 
+        let encryption_meta_job_owner_store_id =
+            parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID)?
+                .filter(|id| *id != 0);
+
         Ok(PdKeyspaceEncryptionStatus {
             keyspace_id: meta.get_id(),
             keyspace_name: meta.get_name().to_owned(),
@@ -128,6 +371,7 @@ impl EncryptionConfChangeManager {
                 current_file_id,
                 next_file_id,
             },
+            encryption_meta_job_owner_store_id,
         })
     }
 
@@ -136,74 +380,82 @@ impl EncryptionConfChangeManager {
         keyspace_id: u32,
         mode: &EncryptionMetaGenMode,
     ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
-        let pd_state = self
+        let before = self
             .load_keyspace_encryption_status_from_pd(keyspace_id)?
             .meta_state;
-        if pd_state.next_file_id != 0 {
-            return Err(format!(
-                "Precheck failed: keyspace {} already has a pending rotation: current_file_id={}, next_file_id={}",
-                keyspace_id, pd_state.current_file_id, pd_state.next_file_id
-            )
-            .into());
+        if before.next_file_id != 0 {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "keyspace {} already has a pending conf change: current_file_id={}, next_file_id={}",
+                keyspace_id, before.current_file_id, before.next_file_id
+            )));
         }
+
         if matches!(mode, EncryptionMetaGenMode::RotateDataKey { .. })
-            && pd_state.current_file_id == 0
+            && before.current_file_id == 0
         {
-            return Err(format!(
-                "Precheck failed: keyspace {} has no current encryption meta (PD current_file_id=0). Use --mode enable-cmek first.",
+            return Err(EncryptionConfChangeError::failed(format!(
+                "keyspace {} has no current encryption meta (PD current_file_id=0); use enable-cmek first",
                 keyspace_id
-            )
-            .into());
+            )));
         }
-        Ok(pd_state)
+
+        Ok(before)
     }
 
     fn build_pd_http_client(
         &self,
-    ) -> Result<(Arc<SecurityManager>, HttpClient), EncryptionConfChangeError> {
-        let security_mgr = self.pd_client.get_security_mgr();
+    ) -> Result<(Arc<dyn PdClient>, Arc<SecurityManager>, HttpClient), EncryptionConfChangeError>
+    {
+        let pd_client = self.inner.pd_client.clone();
+        let security_mgr = pd_client.get_security_mgr();
         let http_client = security_mgr
             .http_client(hyper::Client::builder())
             .map_err(|e| {
-                EncryptionConfChangeError::new(format!("failed to build http client: {}", e))
+                EncryptionConfChangeError::failed(format!("failed to build http client: {}", e))
             })?;
-        Ok((security_mgr, http_client))
+        Ok((pd_client, security_mgr, http_client))
     }
 
-    async fn resolve_gen_meta_target(
+    /// Resolves the first region in the keyspace together with its leader
+    /// store metadata.
+    async fn resolve_first_region_of_keyspace(
         &self,
         pd_client: &dyn PdClient,
         keyspace_id: u32,
-    ) -> Result<GenMetaTarget, EncryptionConfChangeError> {
+    ) -> Result<KeyspaceFirstRegion, EncryptionConfChangeError> {
         let ks_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let encoded_start_key = Key::from_raw(&ks_start_key).into_encoded();
-        let first_region_info = pd_client
-            .get_region_info_async(&encoded_start_key)
-            .await
-            .map_err(|e| {
-                EncryptionConfChangeError::new(format!("Failed to get first region: {}", e))
-            })?;
+        let first_region_info = pd_client.get_region_info(&encoded_start_key).map_err(|e| {
+            EncryptionConfChangeError::failed(format!("failed to get first region: {}", e))
+        })?;
 
         let region_id = first_region_info.region.get_id();
-        let leader = first_region_info
-            .leader
-            .as_ref()
-            .ok_or_else(|| format!("No leader found for first region {}", region_id))?;
+        let leader = first_region_info.leader.as_ref().ok_or_else(|| {
+            EncryptionConfChangeError::failed(format!(
+                "no leader found for first region {}",
+                region_id
+            ))
+        })?;
+        let leader_store_id = leader.get_store_id();
         let leader_store = pd_client
-            .get_store_async(leader.get_store_id())
+            .get_store_async(leader_store_id)
             .await
             .map_err(|e| {
-                EncryptionConfChangeError::new(format!("Failed to get leader store: {}", e))
+                EncryptionConfChangeError::failed(format!("get_store_async failed: {}", e))
             })?;
 
         let store_status_addr = leader_store.get_status_address().to_owned();
         if store_status_addr.is_empty() {
-            return Err(format!("store {} has empty status address", leader.get_store_id()).into());
+            return Err(EncryptionConfChangeError::failed(format!(
+                "store {} has empty status address",
+                leader_store_id
+            )));
         }
 
-        Ok(GenMetaTarget {
+        Ok(KeyspaceFirstRegion {
             region_id,
             store_status_addr,
+            store_id: leader_store_id,
         })
     }
 
@@ -231,35 +483,42 @@ impl EncryptionConfChangeManager {
         &self,
         keyspace_id: u32,
         pd_before: PdEncryptionMetaState,
+        owner_store_id: u64,
         mode: &EncryptionMetaGenMode,
         gen_resp: EncryptionMetaGenResponse,
     ) -> Result<GenMetaResult, EncryptionConfChangeError> {
+        // Persist the generated file ID into PD keyspace config as `next_file_id`, and
+        // record `owner_store_id` so subsequent rollout requests can be routed
+        // to a single owner.
         if gen_resp.file_id == 0 {
-            return Err("Invalid generated file_id=0".into());
+            return Err(EncryptionConfChangeError::failed(
+                "invalid generated file_id=0".to_owned(),
+            ));
         }
 
         if gen_resp.new_data_key_generated == Some(false) {
             if gen_resp.file_id != pd_before.current_file_id {
-                return Err(format!(
-                    "Unexpected generated file_id={} when rotation is skipped; expected current_file_id={}",
+                return Err(EncryptionConfChangeError::failed(format!(
+                    "unexpected generated file_id={} when rotation is skipped; expected current_file_id={}",
                     gen_resp.file_id, pd_before.current_file_id
-                )
-                .into());
+                )));
             }
+
             return Ok(GenMetaResult {
-                gen_meta: gen_resp,
+                keyspace_id,
                 pd_before,
                 pd_after: pd_before,
+                owner_store_id: None,
+                gen_meta: gen_resp,
                 pd_updated: false,
             });
         }
 
         if gen_resp.file_id <= pd_before.current_file_id {
-            return Err(format!(
-                "Invalid generated file_id={}: must be greater than PD current_file_id={}",
+            return Err(EncryptionConfChangeError::failed(format!(
+                "invalid generated file_id={}: must be greater than PD current_file_id={}",
                 gen_resp.file_id, pd_before.current_file_id
-            )
-            .into());
+            )));
         }
 
         let target_state = PdEncryptionMetaState {
@@ -268,6 +527,11 @@ impl EncryptionConfChangeManager {
         };
 
         let mut extra_config = HashMap::new();
+        extra_config.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
+            Some(owner_store_id.to_string()),
+        );
+
         if let EncryptionMetaGenMode::EnableCmek {
             cmek_id,
             vendor,
@@ -282,18 +546,25 @@ impl EncryptionConfChangeManager {
                 region: region.clone(),
                 endpoint: endpoint.clone(),
             };
-            let encryption_json = serde_json::to_string(&encryption_cfg)
-                .map_err(|e| EncryptionConfChangeError::new(format!("Serialize failed: {}", e)))?;
-            extra_config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_owned(), encryption_json);
+            let encryption_json = serde_json::to_string(&encryption_cfg).map_err(|e| {
+                EncryptionConfChangeError::failed(format!(
+                    "failed to serialize encryption config: {}",
+                    e
+                ))
+            })?;
+            extra_config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_owned(), Some(encryption_json));
         }
 
         let pd_after = self
             .update_keyspace_config(keyspace_id, pd_before, target_state, extra_config)
             .await?;
+
         Ok(GenMetaResult {
-            gen_meta: gen_resp,
+            keyspace_id,
             pd_before,
             pd_after,
+            owner_store_id: Some(owner_store_id),
+            gen_meta: gen_resp,
             pd_updated: true,
         })
     }
@@ -302,26 +573,39 @@ impl EncryptionConfChangeManager {
         &self,
         req: GenMetaRequest,
     ) -> Result<GenMetaResult, EncryptionConfChangeError> {
+        // Orchestrates a gen-meta operation:
+        // 1) precheck PD state (no pending `next_file_id`, etc)
+        // 2) resolve a target TiKV store to generate meta on (anchor region leader)
+        // 3) request gen-meta from that store's status endpoint
+        // 4) update PD keyspace config (file IDs, owner store id, and optional
+        //    encryption config)
         let GenMetaRequest { keyspace_id, mode } = req;
 
         let pd_before = self.load_pd_state_for_gen_meta(keyspace_id, &mode)?;
-        let (security_mgr, http_client) = self.build_pd_http_client()?;
-        let target = self
-            .resolve_gen_meta_target(self.pd_client.as_ref(), keyspace_id)
+
+        let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
+        let first_region = self
+            .resolve_first_region_of_keyspace(pd_client.as_ref(), keyspace_id)
             .await?;
         let gen_resp = self
             .request_gen_meta(
                 security_mgr.as_ref(),
                 &http_client,
-                &target.store_status_addr,
+                &first_region.store_status_addr,
                 keyspace_id,
-                target.region_id,
+                first_region.region_id,
                 &mode,
             )
             .await?;
 
-        self.apply_gen_meta_to_pd(keyspace_id, pd_before, &mode, gen_resp)
-            .await
+        self.apply_gen_meta_to_pd(
+            keyspace_id,
+            pd_before,
+            first_region.store_id,
+            &mode,
+            gen_resp,
+        )
+        .await
     }
 
     pub async fn update_keyspace_config(
@@ -329,8 +613,14 @@ impl EncryptionConfChangeManager {
         keyspace_id: u32,
         expected: PdEncryptionMetaState,
         target: PdEncryptionMetaState,
-        extra_config: HashMap<String, String>,
+        extra_config: HashMap<String, Option<String>>,
     ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
+        // Updating PD keyspace config is not an atomic transaction, so we implement a
+        // best-effort compare-and-verify flow:
+        // 1) verify current PD state matches `expected`
+        // 2) patch config with `target` + `extra_config` (where `None` means clearing a
+        //    key)
+        // 3) reload and verify PD state matches `target`
         let expected = validate_ids(expected)?;
         let target = validate_ids(target)?;
 
@@ -338,38 +628,37 @@ impl EncryptionConfChangeManager {
             .load_keyspace_encryption_status_from_pd(keyspace_id)?
             .meta_state;
         if current != expected {
-            return Err(format!(
+            return Err(EncryptionConfChangeError::failed(format!(
                 "PD encryption meta file ID state changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
                 expected.current_file_id,
                 expected.next_file_id,
                 current.current_file_id,
                 current.next_file_id
-            )
-            .into());
+            )));
         }
 
         let mut config = build_ids_config(target);
         config.extend(extra_config);
 
-        self.pd_client
+        self.inner
+            .pd_client
             .patch_keyspace_config(keyspace_id, config)
             .await
             .map_err(|e| {
-                EncryptionConfChangeError::new(format!("patch_keyspace_config failed: {}", e))
+                EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
             })?;
 
         let updated = self
             .load_keyspace_encryption_status_from_pd(keyspace_id)?
             .meta_state;
         if updated != target {
-            return Err(format!(
+            return Err(EncryptionConfChangeError::failed(format!(
                 "PD encryption meta file ID state verification failed after update: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
                 target.current_file_id,
                 target.next_file_id,
                 updated.current_file_id,
                 updated.next_file_id
-            )
-            .into());
+            )));
         }
 
         Ok(updated)
@@ -380,22 +669,508 @@ impl EncryptionConfChangeManager {
         keyspace_id: u32,
     ) -> Result<kvproto::keyspacepb::KeyspaceMeta, EncryptionConfChangeError> {
         let mut metas = self
+            .inner
             .pd_client
             .get_all_keyspaces(Some(keyspace_id), Some(1))
-            .map_err(|e| EncryptionConfChangeError::new(e.to_string()))?;
+            .map_err(|e| {
+                EncryptionConfChangeError::failed(format!("get_all_keyspaces failed: {}", e))
+            })?;
 
         let meta = metas
             .pop()
-            .ok_or_else(|| format!("keyspace not found: {}", keyspace_id))?;
+            .ok_or(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id))?;
         if meta.get_id() != keyspace_id {
-            return Err(format!(
-                "keyspace not found: requested {}, got {}",
-                keyspace_id,
-                meta.get_id(),
-            )
-            .into());
+            return Err(EncryptionConfChangeError::KeyspaceNotFound(keyspace_id));
         }
         Ok(meta)
+    }
+
+    /// Starts a rollout job on the owner store recorded in PD.
+    ///
+    /// This is a client-side helper: it resolves the owner store ID from PD and
+    /// sends an HTTP request to that store's status server endpoint
+    /// (`/encryption/start_rollout_job`). The actual job is executed on the
+    /// owner store.
+    pub async fn request_start_rollout_job_on_owner(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<StartRolloutJobResponse, EncryptionConfChangeError> {
+        let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
+        let expected_state = status.meta_state;
+        if expected_state.next_file_id == 0 {
+            return Ok(StartRolloutJobResponse {
+                keyspace_id,
+                started: false,
+                running: false,
+                current_file_id: expected_state.current_file_id,
+                next_file_id: expected_state.next_file_id,
+                note: Some("no_pending_conf_change".to_owned()),
+            });
+        }
+
+        let owner_store_id = status.encryption_meta_job_owner_store_id.unwrap_or(0);
+        if owner_store_id == 0 {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "PD keyspace config missing {}",
+                KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID
+            )));
+        }
+
+        let pd_client = self.inner.pd_client.clone();
+        let security_mgr = pd_client.get_security_mgr();
+        let http_client = security_mgr
+            .http_client(hyper::Client::builder())
+            .map_err(|e| {
+                EncryptionConfChangeError::failed(format!("failed to build http client: {}", e))
+            })?;
+
+        // The owner store is persisted to PD during gen-meta so that the cloud
+        // control plane can trigger a rollout asynchronously without scanning
+        // all regions itself. If the owner becomes unavailable before sync,
+        // remote execution can be blocked until owner recovers.
+        //
+        // To mitigate this, we opportunistically re-select the owner from the
+        // keyspace anchor region leader when PD marks the previous owner as
+        // non-up (or missing status address), and update PD config accordingly.
+        let store = pd_client
+            .get_store_async(owner_store_id)
+            .await
+            .map_err(|e| {
+                EncryptionConfChangeError::failed(format!(
+                    "get_store_async failed: store_id={}, err={}",
+                    owner_store_id, e
+                ))
+            })?;
+        let mut target_store_id = owner_store_id;
+        let mut store_status_addr = store.get_status_address().to_owned();
+
+        if store.get_state() != StoreState::Up || store_status_addr.is_empty() {
+            let first_region = self
+                .resolve_first_region_of_keyspace(pd_client.as_ref(), keyspace_id)
+                .await?;
+            if first_region.store_id != owner_store_id {
+                let mut extra_config = HashMap::new();
+                extra_config.insert(
+                    KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
+                    Some(first_region.store_id.to_string()),
+                );
+                self.update_keyspace_config(
+                    keyspace_id,
+                    expected_state,
+                    expected_state,
+                    extra_config,
+                )
+                .await?;
+            }
+            target_store_id = first_region.store_id;
+            store_status_addr = first_region.store_status_addr;
+        }
+        if store_status_addr.is_empty() {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "store {} has empty status address",
+                target_store_id
+            )));
+        }
+
+        let uri = build_uri(
+            security_mgr.as_ref(),
+            store_status_addr.as_str(),
+            "/encryption/start_rollout_job",
+        )?;
+        let body_bytes =
+            serde_json::to_vec(&StartRolloutJobRequest { keyspace_id }).map_err(|e| {
+                EncryptionConfChangeError::failed(format!("failed to serialize request: {}", e))
+            })?;
+        let req = Request::post(uri)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_bytes))
+            .map_err(|e| {
+                EncryptionConfChangeError::failed(format!("failed to build request: {}", e))
+            })?;
+
+        let resp = tokio::time::timeout(
+            DEFAULT_REMOTE_START_ROLLOUT_TIMEOUT,
+            http_client.request(req),
+        )
+        .await
+        .map_err(|_| EncryptionConfChangeError::failed("request timeout".to_owned()))?
+        .map_err(|e| EncryptionConfChangeError::failed(format!("request failed: {}", e)))?;
+        let status = resp.status();
+        let body = hyper::body::to_bytes(resp.into_body()).await.map_err(|e| {
+            EncryptionConfChangeError::failed(format!("failed to read response body: {}", e))
+        })?;
+
+        if !status.is_success() {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "encryption/start_rollout_job failed ({}): {}",
+                status,
+                String::from_utf8_lossy(&body)
+            )));
+        }
+
+        serde_json::from_slice(&body).map_err(|e| {
+            EncryptionConfChangeError::failed(format!(
+                "failed to parse start-rollout response: {}, body={}",
+                e,
+                String::from_utf8_lossy(&body)
+            ))
+        })
+    }
+
+    /// Starts a local rollout job if needed.
+    ///
+    /// This is the TiKV-side entrypoint used by the status server endpoint
+    /// (`/encryption/start_rollout_job`). The job itself runs asynchronously
+    /// and performs HTTP requests to other TiKV status endpoints via
+    /// `/encryption/sync-latest` to sync region encryption meta, then finalizes
+    /// PD state.
+    pub async fn handle_start_rollout_job(
+        &self,
+        req: StartRolloutJobRequest,
+    ) -> Result<StartRolloutJobResult, EncryptionConfChangeError> {
+        let keyspace_id = req.keyspace_id;
+
+        let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
+        let meta_state = status.meta_state;
+
+        if meta_state.next_file_id == 0 {
+            return Ok(StartRolloutJobResult {
+                response: StartRolloutJobResponse {
+                    keyspace_id,
+                    started: false,
+                    running: false,
+                    current_file_id: meta_state.current_file_id,
+                    next_file_id: meta_state.next_file_id,
+                    note: Some("no_pending_conf_change".to_owned()),
+                },
+                handle: None,
+            });
+        }
+
+        self.check_owner(&status)?;
+
+        {
+            let job_guard = self.inner.jobs.lock().unwrap();
+            if job_guard.contains_key(&keyspace_id) {
+                return Ok(StartRolloutJobResult {
+                    response: StartRolloutJobResponse {
+                        keyspace_id,
+                        started: false,
+                        running: true,
+                        current_file_id: meta_state.current_file_id,
+                        next_file_id: meta_state.next_file_id,
+                        note: Some("already_running".to_owned()),
+                    },
+                    handle: None,
+                });
+            }
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (status_tx, status_rx) = watch::channel::<JobStatus>(JobStatus::Running);
+        let handle = RolloutJobHandle {
+            status_rx: status_rx.clone(),
+        };
+        let job_id = self.inner.next_job_id.fetch_add(1, Ordering::Relaxed);
+
+        {
+            let mut job_guard = self.inner.jobs.lock().unwrap();
+            if job_guard.contains_key(&keyspace_id) {
+                return Ok(StartRolloutJobResult {
+                    response: StartRolloutJobResponse {
+                        keyspace_id,
+                        started: false,
+                        running: true,
+                        current_file_id: meta_state.current_file_id,
+                        next_file_id: meta_state.next_file_id,
+                        note: Some("already_running".to_owned()),
+                    },
+                    handle: None,
+                });
+            }
+            job_guard.insert(
+                keyspace_id,
+                RunningJob {
+                    job_id,
+                    cancel_tx,
+                    status_rx,
+                },
+            );
+            ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE.set(job_guard.len() as i64);
+        }
+
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let job_start = Instant::now();
+            let outcome = mgr.do_rollout(keyspace_id, meta_state, cancel_rx).await;
+            let elapsed = job_start.elapsed();
+
+            match &outcome {
+                Ok(summary) => {
+                    info!(
+                        "[CMEK] encryption conf-change job finished: keyspace_id={}, regions_success={}, regions_failed={}, elapsed_ms={}",
+                        keyspace_id,
+                        summary.regions_success,
+                        summary.regions_failed,
+                        elapsed.as_millis() as u64
+                    );
+                }
+                Err(EncryptionConfChangeError::Canceled) => {
+                    info!(
+                        "[CMEK] encryption conf-change job canceled: keyspace_id={}, elapsed_ms={}",
+                        keyspace_id,
+                        elapsed.as_millis() as u64
+                    );
+                }
+                Err(e) => {
+                    error!(
+                        "[CMEK] encryption conf-change job failed: keyspace_id={}, elapsed_ms={}, err={}",
+                        keyspace_id,
+                        elapsed.as_millis() as u64,
+                        e
+                    );
+                }
+            }
+
+            let _ = status_tx.send(JobStatus::Finished(outcome));
+            mgr.remove_job_if_match(keyspace_id, job_id);
+        });
+
+        Ok(StartRolloutJobResult {
+            response: StartRolloutJobResponse {
+                keyspace_id,
+                started: true,
+                running: true,
+                current_file_id: meta_state.current_file_id,
+                next_file_id: meta_state.next_file_id,
+                note: None,
+            },
+            handle: Some(handle),
+        })
+    }
+
+    fn check_owner(
+        &self,
+        status: &PdKeyspaceEncryptionStatus,
+    ) -> Result<(), EncryptionConfChangeError> {
+        let OwnerCheckMode::Enforced { owner_store_id } = &self.inner.owner_check else {
+            return Ok(());
+        };
+
+        let Some(pd_owner_store_id) = status.encryption_meta_job_owner_store_id else {
+            return Ok(());
+        };
+        if pd_owner_store_id == 0 || pd_owner_store_id == *owner_store_id {
+            return Ok(());
+        }
+
+        Err(EncryptionConfChangeError::WrongOwner {
+            expected_owner_store_id: *owner_store_id,
+            pd_owner_store_id,
+        })
+    }
+
+    /// Performs the actual rollout procedure for a keyspace.
+    ///
+    /// This scans all regions in the keyspace via PD, and for each region sends
+    /// an HTTP request to the region leader's status endpoint
+    /// (`/encryption/sync-latest`) to ensure the latest encryption meta is
+    /// applied. After all regions succeed, it finalizes PD keyspace config by
+    /// advancing `current_file_id` and clearing `next_file_id`.
+    async fn do_rollout(
+        &self,
+        keyspace_id: u32,
+        meta_state: PdEncryptionMetaState,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<RolloutJobSummary, EncryptionConfChangeError> {
+        if *cancel_rx.borrow() {
+            return Err(EncryptionConfChangeError::Canceled);
+        }
+
+        let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
+        if status.meta_state != meta_state {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "PD keyspace config changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
+                meta_state.current_file_id,
+                meta_state.next_file_id,
+                status.meta_state.current_file_id,
+                status.meta_state.next_file_id
+            )));
+        }
+        if meta_state.next_file_id == 0 {
+            return Ok(RolloutJobSummary::default());
+        }
+
+        let pd_client = self.inner.pd_client.clone();
+        let security_mgr = pd_client.get_security_mgr();
+        let http_client = security_mgr
+            .http_client(hyper::Client::builder())
+            .map_err(|e| {
+                EncryptionConfChangeError::failed(format!("failed to build http client: {}", e))
+            })?;
+
+        let current_file_id = meta_state.current_file_id;
+        let next_file_id = meta_state.next_file_id;
+
+        let mut summary = RolloutJobSummary::default();
+        let mut first_failure: Option<(u64, String)> = None;
+        let mut scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
+        let sync_start = Instant::now();
+        let mut regions_total: u64 = 0;
+
+        while let Some(region_info) = scanner.next_region_async(pd_client.as_ref()).await? {
+            regions_total += 1;
+            if *cancel_rx.borrow() {
+                return Err(EncryptionConfChangeError::Canceled);
+            }
+
+            let region_id = region_info.region.get_id();
+            let leader = match region_info.leader.as_ref() {
+                Some(leader) => leader,
+                None => {
+                    summary.regions_failed += 1;
+                    if first_failure.is_none() {
+                        first_failure = Some((region_id, "no leader in PD region info".to_owned()));
+                    }
+                    continue;
+                }
+            };
+
+            match sync_region_encryption_meta(
+                pd_client.as_ref(),
+                security_mgr.as_ref(),
+                &http_client,
+                keyspace_id,
+                region_id,
+                leader.get_store_id(),
+                current_file_id,
+                next_file_id,
+                DEFAULT_SYNC_LATEST_TIMEOUT,
+                Some(cancel_rx.clone()),
+            )
+            .await
+            {
+                Ok(_) => summary.regions_success += 1,
+                Err(EncryptionSyncError::Canceled) => {
+                    return Err(EncryptionConfChangeError::Canceled);
+                }
+                Err(EncryptionSyncError::Failed(msg)) => {
+                    summary.regions_failed += 1;
+                    if first_failure.is_none() {
+                        first_failure = Some((region_id, msg));
+                    }
+                }
+            }
+        }
+
+        info!(
+            "[CMEK] encryption conf-change job sync finished: keyspace_id={}, current_file_id={}, next_file_id={}, regions_total={}, regions_success={}, regions_failed={}, elapsed_ms={}",
+            keyspace_id,
+            current_file_id,
+            next_file_id,
+            regions_total,
+            summary.regions_success,
+            summary.regions_failed,
+            sync_start.elapsed().as_millis() as u64
+        );
+
+        if *cancel_rx.borrow() {
+            return Err(EncryptionConfChangeError::Canceled);
+        }
+
+        if summary.regions_failed > 0 {
+            let detail = first_failure
+                .map(|(region_id, msg)| {
+                    format!(" (first failure: region_id={}, err={})", region_id, msg)
+                })
+                .unwrap_or_default();
+            return Err(EncryptionConfChangeError::failed(format!(
+                "{} regions failed to sync{}",
+                summary.regions_failed, detail
+            )));
+        }
+
+        let final_check = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
+        if final_check.meta_state != meta_state {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "PD keyspace config changed concurrently before finalize: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
+                meta_state.current_file_id,
+                meta_state.next_file_id,
+                final_check.meta_state.current_file_id,
+                final_check.meta_state.next_file_id
+            )));
+        }
+
+        let mut config = HashMap::new();
+        config.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+            Some(next_file_id.to_string()),
+        );
+        config.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
+            None,
+        );
+        config.insert(
+            KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
+            None,
+        );
+
+        pd_client
+            .patch_keyspace_config(keyspace_id, config)
+            .await
+            .map_err(|e| {
+                EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
+            })?;
+
+        let final_state = self
+            .load_keyspace_encryption_status_from_pd(keyspace_id)?
+            .meta_state;
+        if final_state.current_file_id != next_file_id || final_state.next_file_id != 0 {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "PD keyspace config verification failed after finalize: expected current_file_id={}, next_file_id=0, actual current_file_id={}, next_file_id={}",
+                next_file_id, final_state.current_file_id, final_state.next_file_id
+            )));
+        }
+
+        Ok(summary)
+    }
+
+    /// Cancels a local rollout job (if any) and waits for it to stop.
+    pub async fn handle_cancel_rollout_job(
+        &self,
+        req: CancelRolloutJobRequest,
+    ) -> Result<CancelRolloutJobResponse, EncryptionConfChangeError> {
+        let keyspace_id = req.keyspace_id;
+        let (job_id, status_rx) = {
+            let job_guard = self.inner.jobs.lock().unwrap();
+            let Some(job) = job_guard.get(&keyspace_id) else {
+                return Ok(CancelRolloutJobResponse {
+                    keyspace_id,
+                    canceled: false,
+                });
+            };
+            let _ = job.cancel_tx.send(true);
+            (job.job_id, job.status_rx.clone())
+        };
+
+        let _ = wait_job_finished(status_rx).await;
+        self.remove_job_if_match(keyspace_id, job_id);
+
+        Ok(CancelRolloutJobResponse {
+            keyspace_id,
+            canceled: true,
+        })
+    }
+
+    fn remove_job_if_match(&self, keyspace_id: u32, job_id: u64) {
+        let mut job_guard = self.inner.jobs.lock().unwrap();
+        let should_remove = job_guard
+            .get(&keyspace_id)
+            .is_some_and(|job| job.job_id == job_id);
+        if should_remove {
+            job_guard.remove(&keyspace_id);
+            ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE.set(job_guard.len() as i64);
+        }
     }
 }
 
@@ -403,24 +1178,27 @@ fn validate_ids(
     state: PdEncryptionMetaState,
 ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
     if state.next_file_id != 0 && state.next_file_id <= state.current_file_id {
-        return Err(format!(
-            "invalid encryption meta file ID state: next_file_id must be 0 or > current_file_id; got current_file_id={}, next_file_id={}",
+        return Err(EncryptionConfChangeError::failed(format!(
+            "invalid encryption meta file ID state: current_file_id={}, next_file_id={}",
             state.current_file_id, state.next_file_id
-        )
-        .into());
+        )));
     }
     Ok(state)
 }
 
-fn build_ids_config(state: PdEncryptionMetaState) -> HashMap<String, String> {
+fn build_ids_config(state: PdEncryptionMetaState) -> HashMap<String, Option<String>> {
     let mut config = HashMap::new();
     config.insert(
         KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_string(),
-        state.current_file_id.to_string(),
+        Some(state.current_file_id.to_string()),
     );
     config.insert(
         KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_string(),
-        state.next_file_id.to_string(),
+        if state.next_file_id == 0 {
+            None
+        } else {
+            Some(state.next_file_id.to_string())
+        },
     );
     config
 }
@@ -432,11 +1210,11 @@ fn parse_keyspace_config_u64(
     let Some(value) = config.get(key) else {
         return Ok(None);
     };
+    if value.is_empty() {
+        return Ok(None);
+    }
     let parsed = value.parse::<u64>().map_err(|e| {
-        EncryptionConfChangeError::new(format!(
-            "invalid {} in PD keyspace config: value={:?}, err={}",
-            key, value, e
-        ))
+        EncryptionConfChangeError::failed(format!("failed to parse {}={}: {}", key, value, e))
     })?;
     Ok(Some(parsed))
 }
@@ -448,12 +1226,14 @@ fn build_uri(
 ) -> Result<Uri, EncryptionConfChangeError> {
     let addr = normalize_addr(addr);
     if addr.is_empty() {
-        return Err("empty http address".into());
+        return Err(EncryptionConfChangeError::failed(
+            "empty http address".to_owned(),
+        ));
     }
     let path = path.trim_start_matches('/');
     security_mgr
         .build_uri(format!("{}/{}", addr, path))
-        .map_err(|e| EncryptionConfChangeError::new(e.to_string()))
+        .map_err(|e| EncryptionConfChangeError::failed(e.to_string()))
 }
 
 fn normalize_addr(addr: &str) -> String {
@@ -504,40 +1284,48 @@ pub async fn generate_encryption_meta(
     region_id: u64,
     mode: EncryptionMetaGenMode,
 ) -> Result<EncryptionMetaGenResponse, EncryptionConfChangeError> {
-    let uri = build_uri(security_mgr, store_status_addr, "/encryption/gen-meta")?;
-
-    let req_body = EncryptionMetaGenRequest {
+    let gen_req = EncryptionMetaGenRequest {
         keyspace_id,
         region_id,
-        mode: mode.clone(),
+        mode,
     };
-    let body_bytes = serde_json::to_vec(&req_body)
-        .map_err(|e| EncryptionConfChangeError::new(format!("Serialize failed: {}", e)))?;
-
-    let req = Request::post(uri)
+    let body_bytes = serde_json::to_vec(&gen_req).map_err(|e| {
+        EncryptionConfChangeError::failed(format!("failed to serialize gen-meta request: {}", e))
+    })?;
+    let uri = build_uri(security_mgr, store_status_addr, "/encryption/gen-meta")?;
+    let http_req = Request::post(uri)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
         .body(Body::from(body_bytes))
-        .map_err(|e| EncryptionConfChangeError::new(format!("Failed to build request: {}", e)))?;
+        .map_err(|e| {
+            EncryptionConfChangeError::failed(format!("failed to build request: {}", e))
+        })?;
 
-    let resp = http_client
-        .request(req)
-        .await
-        .map_err(|e| EncryptionConfChangeError::new(format!("Request failed: {}", e)))?;
-
+    let resp = tokio::time::timeout(
+        DEFAULT_REMOTE_GEN_META_TIMEOUT,
+        http_client.request(http_req),
+    )
+    .await
+    .map_err(|_| EncryptionConfChangeError::failed("request timeout".to_owned()))?
+    .map_err(|e| EncryptionConfChangeError::failed(format!("request failed: {}", e)))?;
     let status = resp.status();
-    let body = hyper::body::to_bytes(resp.into_body())
-        .await
-        .map_err(|e| EncryptionConfChangeError::new(format!("Failed to read response: {}", e)))?;
-
+    let body = hyper::body::to_bytes(resp.into_body()).await.map_err(|e| {
+        EncryptionConfChangeError::failed(format!("failed to read response body: {}", e))
+    })?;
     if !status.is_success() {
-        return Err(format!(
-            "encryption/gen-meta failed: {}",
+        return Err(EncryptionConfChangeError::failed(format!(
+            "encryption/gen-meta failed ({}): {}",
+            status,
             String::from_utf8_lossy(&body)
-        )
-        .into());
+        )));
     }
 
-    serde_json::from_slice(&body)
-        .map_err(|e| EncryptionConfChangeError::new(format!("Failed to parse response: {}", e)))
+    serde_json::from_slice(&body).map_err(|e| {
+        EncryptionConfChangeError::failed(format!(
+            "failed to parse gen-meta response: {}, body={}",
+            e,
+            String::from_utf8_lossy(&body)
+        ))
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -555,6 +1343,10 @@ pub struct EncryptionMetaSyncLatestResponse {
     pub synced: bool,
 }
 
+/// Sends an HTTP request to a region leader store to sync encryption meta to
+/// the latest file ID.
+///
+/// This calls the target store's status endpoint (`/encryption/sync-latest`).
 pub async fn sync_region_encryption_meta(
     pd_client: &dyn PdClient,
     security_mgr: &SecurityManager,
@@ -564,7 +1356,9 @@ pub async fn sync_region_encryption_meta(
     leader_store_id: u64,
     current_file_id: u64,
     next_file_id: u64,
-) -> Result<EncryptionMetaSyncLatestResponse, EncryptionConfChangeError> {
+    timeout: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<EncryptionMetaSyncLatestResponse, EncryptionSyncError> {
     let req_body = EncryptionMetaSyncLatestRequest {
         keyspace_id,
         region_id,
@@ -572,42 +1366,48 @@ pub async fn sync_region_encryption_meta(
         next_file_id,
     };
     let body_bytes = serde_json::to_vec(&req_body)
-        .map_err(|e| EncryptionConfChangeError::new(format!("Serialize failed: {}", e)))?;
+        .map_err(|e| EncryptionSyncError::failed(format!("failed to serialize request: {}", e)))?;
 
     const MAX_ATTEMPTS: usize = 3;
     let mut store_id = leader_store_id;
 
     for attempt in 0..MAX_ATTEMPTS {
+        if let Some(rx) = cancel_rx.as_ref() {
+            if *rx.borrow() {
+                return Err(EncryptionSyncError::Canceled);
+            }
+        }
+
         let store = pd_client
             .get_store_async(store_id)
             .await
-            .map_err(|e| EncryptionConfChangeError::new(format!("Failed to get store: {}", e)))?;
+            .map_err(|e| EncryptionSyncError::failed(format!("failed to get store: {}", e)))?;
 
         let uri = build_uri(
             security_mgr,
             store.get_status_address(),
             "/encryption/sync-latest",
-        )?;
+        )
+        .map_err(|e| EncryptionSyncError::failed(e.to_string()))?;
 
         let req = Request::post(uri)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(Body::from(body_bytes.clone()))
-            .map_err(|e| {
-                EncryptionConfChangeError::new(format!("Failed to build request: {}", e))
-            })?;
+            .map_err(|e| EncryptionSyncError::failed(format!("failed to build request: {}", e)))?;
 
-        let resp = http_client
-            .request(req)
+        let resp = tokio::time::timeout(timeout, http_client.request(req))
             .await
-            .map_err(|e| EncryptionConfChangeError::new(format!("Request failed: {}", e)))?;
+            .map_err(|_| EncryptionSyncError::failed("request timeout".to_owned()))?
+            .map_err(|e| EncryptionSyncError::failed(format!("request failed: {}", e)))?;
 
         let status = resp.status();
-        let body = hyper::body::to_bytes(resp.into_body()).await.map_err(|e| {
-            EncryptionConfChangeError::new(format!("Failed to read response: {}", e))
-        })?;
+        let body = hyper::body::to_bytes(resp.into_body())
+            .await
+            .map_err(|e| EncryptionSyncError::failed(format!("failed to read response: {}", e)))?;
 
         if status.is_success() {
             return serde_json::from_slice(&body).map_err(|e| {
-                EncryptionConfChangeError::new(format!("Failed to parse response: {}", e))
+                EncryptionSyncError::failed(format!("failed to parse response: {}", e))
             });
         }
 
@@ -619,31 +1419,30 @@ pub async fn sync_region_encryption_meta(
                 .get_region_leader_by_id(region_id)
                 .await
                 .map_err(|e| {
-                    EncryptionConfChangeError::new(format!("Failed to get region leader: {}", e))
+                    EncryptionSyncError::failed(format!("failed to get region leader: {}", e))
                 })?;
-            let (_, leader_peer) =
-                leader.ok_or_else(|| format!("Region {} not found in PD", region_id))?;
+            let (_, leader_peer) = leader.ok_or_else(|| {
+                EncryptionSyncError::failed(format!("region {} not found in PD", region_id))
+            })?;
             store_id = leader_peer.get_store_id();
             continue;
         }
 
         if status == StatusCode::CONFLICT {
-            return Err(format!(
-                "Conflict (leader may have changed): {}",
+            return Err(EncryptionSyncError::failed(format!(
+                "conflict (leader may have changed): {}",
                 String::from_utf8_lossy(&body)
-            )
-            .into());
+            )));
         }
 
-        return Err(format!(
+        return Err(EncryptionSyncError::failed(format!(
             "encryption/sync-latest failed ({}): {}",
             status,
             String::from_utf8_lossy(&body)
-        )
-        .into());
+        )));
     }
 
-    Err("unreachable".into())
+    Err(EncryptionSyncError::failed("unreachable"))
 }
 
 pub struct KeyspaceRegionScanner {
@@ -680,7 +1479,7 @@ impl KeyspaceRegionScanner {
             .get_region_info_async(&current_key)
             .await
             .map_err(|e| {
-                EncryptionConfChangeError::new(format!("Failed to get region info: {}", e))
+                EncryptionConfChangeError::failed(format!("failed to get region info: {}", e))
             })?;
 
         let region_id = region_info.region.get_id();
@@ -694,14 +1493,301 @@ impl KeyspaceRegionScanner {
         }
 
         if region_end == self.current_key {
-            return Err(format!(
-                "Region {} end key does not advance scan progress",
+            return Err(EncryptionConfChangeError::failed(format!(
+                "region {} end key does not advance scan progress",
                 region_id
-            )
-            .into());
+            )));
         }
 
         self.current_key = region_end;
         Ok(Some(region_info))
+    }
+}
+
+async fn wait_job_finished(
+    mut status_rx: watch::Receiver<JobStatus>,
+) -> Result<RolloutJobSummary, EncryptionConfChangeError> {
+    loop {
+        match status_rx.borrow().clone() {
+            JobStatus::Running => {}
+            JobStatus::Finished(res) => return res,
+        }
+
+        if status_rx.changed().await.is_err() {
+            return Err(EncryptionConfChangeError::failed(
+                "job status channel closed unexpectedly".to_owned(),
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pd_client::PdClient;
+    use security::GetSecurityManager;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct DummyPdClient;
+
+    impl GetSecurityManager for DummyPdClient {}
+
+    impl PdClient for DummyPdClient {}
+
+    struct KeyspaceMetaPdClient {
+        keyspace_id: u32,
+        current_file_id: u64,
+        next_file_id: u64,
+    }
+
+    impl GetSecurityManager for KeyspaceMetaPdClient {}
+
+    impl PdClient for KeyspaceMetaPdClient {
+        fn get_all_keyspaces(
+            &self,
+            _start_id: Option<u32>,
+            _limit: Option<u32>,
+        ) -> pd_client::Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+            let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
+            meta.set_id(self.keyspace_id);
+            meta.set_name(format!("test_{}", self.keyspace_id));
+            meta.mut_config().insert(
+                KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+                self.current_file_id.to_string(),
+            );
+            meta.mut_config().insert(
+                KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
+                self.next_file_id.to_string(),
+            );
+            Ok(vec![meta])
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_select_meta_id() {
+        use KeyspaceEncryptionMetaId::*;
+
+        let cases = [
+            (false, 0, 0, false, Unencrypted),
+            (false, 10, 20, true, Unencrypted),
+            (true, 0, 0, false, UnavailableInPd),
+            (true, 0, 0, true, UnavailableInPd),
+            (true, 0, 20, false, Unencrypted),
+            (true, 0, 20, true, MetaFileId(20)),
+            (true, 10, 0, false, MetaFileId(10)),
+            (true, 10, 0, true, MetaFileId(10)),
+            (true, 10, 20, false, MetaFileId(10)),
+            (true, 10, 20, true, MetaFileId(20)),
+        ];
+
+        for (enabled, current_file_id, next_file_id, latest_unstable, expected) in cases {
+            let status = PdKeyspaceEncryptionStatus {
+                keyspace_id: 1,
+                keyspace_name: "test".to_owned(),
+                encryption_config: enabled.then(|| KeyspaceEncryptionConfig {
+                    enabled: true,
+                    ..Default::default()
+                }),
+                meta_state: PdEncryptionMetaState {
+                    current_file_id,
+                    next_file_id,
+                },
+                encryption_meta_job_owner_store_id: None,
+            };
+            assert_eq!(status.select_meta_id(latest_unstable), expected);
+        }
+    }
+
+    #[test]
+    fn test_owner_check_enforced_rejects_wrong_owner() {
+        let pd_client: Arc<dyn PdClient> = Arc::new(DummyPdClient);
+        let mgr = EncryptionConfChangeManager::new(
+            pd_client,
+            OwnerCheckMode::Enforced { owner_store_id: 7 },
+        );
+        let status = PdKeyspaceEncryptionStatus {
+            keyspace_id: 7,
+            keyspace_name: "test".to_owned(),
+            encryption_config: None,
+            meta_state: PdEncryptionMetaState {
+                current_file_id: 10,
+                next_file_id: 11,
+            },
+            encryption_meta_job_owner_store_id: Some(42),
+        };
+
+        match mgr.check_owner(&status) {
+            Ok(_) => panic!("expected WrongOwner error"),
+            Err(EncryptionConfChangeError::WrongOwner {
+                expected_owner_store_id,
+                pd_owner_store_id,
+            }) => {
+                assert_eq!(expected_owner_store_id, 7);
+                assert_eq!(pd_owner_store_id, 42);
+            }
+            Err(e) => panic!("unexpected error: {}", e),
+        }
+    }
+
+    #[test]
+    fn test_remove_job_if_match_only_removes_same_job() {
+        let pd_client: Arc<dyn PdClient> = Arc::new(DummyPdClient);
+        let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (_status_tx, status_rx) = watch::channel::<JobStatus>(JobStatus::Running);
+        {
+            let mut jobs = mgr.inner.jobs.lock().unwrap();
+            jobs.insert(
+                1,
+                RunningJob {
+                    job_id: 2,
+                    cancel_tx,
+                    status_rx,
+                },
+            );
+        }
+
+        // Wrong job id should not remove.
+        mgr.remove_job_if_match(1, 1);
+        {
+            let jobs = mgr.inner.jobs.lock().unwrap();
+            assert!(jobs.contains_key(&1));
+            assert_eq!(jobs.get(&1).unwrap().job_id, 2);
+        }
+
+        // Correct job id should remove.
+        mgr.remove_job_if_match(1, 2);
+        {
+            let jobs = mgr.inner.jobs.lock().unwrap();
+            assert!(!jobs.contains_key(&1));
+        }
+    }
+
+    #[test]
+    fn test_handle_cancel_rollout_job_does_not_remove_new_job() {
+        let rt = runtime();
+        rt.block_on(async {
+            let pd_client: Arc<dyn PdClient> = Arc::new(DummyPdClient);
+            let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+            let keyspace_id = 42;
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            let (status_tx, status_rx) = watch::channel::<JobStatus>(JobStatus::Running);
+            {
+                let mut jobs = mgr.inner.jobs.lock().unwrap();
+                jobs.insert(
+                    keyspace_id,
+                    RunningJob {
+                        job_id: 1,
+                        cancel_tx,
+                        status_rx,
+                    },
+                );
+            }
+
+            let mgr2 = mgr.clone();
+            let cancel_task = tokio::spawn(async move {
+                mgr2.handle_cancel_rollout_job(CancelRolloutJobRequest { keyspace_id })
+                    .await
+                    .unwrap()
+            });
+
+            // Wait until cancel signal is observed, ensuring the cancel path is in
+            // progress.
+            loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                cancel_rx.changed().await.unwrap();
+            }
+
+            // Simulate a new job starting before the cancel handler removes from the map.
+            let (cancel_tx2, _cancel_rx2) = watch::channel(false);
+            let (_status_tx2, status_rx2) = watch::channel::<JobStatus>(JobStatus::Running);
+            {
+                let mut jobs = mgr.inner.jobs.lock().unwrap();
+                jobs.insert(
+                    keyspace_id,
+                    RunningJob {
+                        job_id: 2,
+                        cancel_tx: cancel_tx2,
+                        status_rx: status_rx2,
+                    },
+                );
+            }
+
+            let _ = status_tx.send(JobStatus::Finished(Err(
+                EncryptionConfChangeError::Canceled,
+            )));
+            let _ = cancel_task.await.unwrap();
+
+            let jobs = mgr.inner.jobs.lock().unwrap();
+            assert!(jobs.contains_key(&keyspace_id));
+            assert_eq!(jobs.get(&keyspace_id).unwrap().job_id, 2);
+        });
+    }
+
+    #[test]
+    fn test_handle_start_rollout_job_returns_already_running() {
+        let rt = runtime();
+        rt.block_on(async {
+            let pd_client: Arc<dyn PdClient> = Arc::new(KeyspaceMetaPdClient {
+                keyspace_id: 7,
+                current_file_id: 100,
+                next_file_id: 200,
+            });
+            let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+            let (cancel_tx, _cancel_rx) = watch::channel(false);
+            let (_status_tx, status_rx) = watch::channel::<JobStatus>(JobStatus::Running);
+            {
+                let mut jobs = mgr.inner.jobs.lock().unwrap();
+                jobs.insert(
+                    7,
+                    RunningJob {
+                        job_id: 999,
+                        cancel_tx,
+                        status_rx,
+                    },
+                );
+            }
+
+            let result = mgr
+                .handle_start_rollout_job(StartRolloutJobRequest { keyspace_id: 7 })
+                .await
+                .unwrap();
+            assert!(!result.response.started);
+            assert!(result.response.running);
+            assert_eq!(result.response.note.as_deref(), Some("already_running"));
+            assert!(result.handle.is_none());
+        });
+    }
+
+    #[test]
+    fn test_wait_job_finished_returns_result() {
+        let rt = runtime();
+        rt.block_on(async {
+            let (status_tx, status_rx) = watch::channel::<JobStatus>(JobStatus::Running);
+            let wait_task = tokio::spawn(async move { wait_job_finished(status_rx).await });
+
+            let summary = RolloutJobSummary {
+                regions_success: 1,
+                regions_failed: 2,
+            };
+            let _ = status_tx.send(JobStatus::Finished(Ok(summary)));
+
+            let res = wait_task.await.unwrap().unwrap();
+            assert_eq!(res.regions_success, 1);
+            assert_eq!(res.regions_failed, 2);
+        });
     }
 }

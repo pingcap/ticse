@@ -683,6 +683,12 @@ impl EncryptionKeyManager {
         entry.get_data_key(key_ref.data_key_id)
     }
 
+    pub fn encryption_meta_by_keyspace(&self, keyspace_id: u32) -> Option<Arc<EncryptionMeta>> {
+        self.keyspace_to_encryption_entry
+            .get(&keyspace_id)
+            .map(|entry| entry.value().encryption_meta())
+    }
+
     /// Deregisters the encryption key associated with a shard.
     pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
         self.shard_to_current_key.remove(&shard_id);
@@ -710,7 +716,10 @@ impl EncryptionKeyManager {
 
         if let Some(entry) = self.keyspace_to_encryption_entry.get(&keyspace_id) {
             let data_key_id = {
-                let meta = entry.meta.read().unwrap();
+                let meta = entry
+                    .meta
+                    .read()
+                    .expect("RwLock on encryption meta is poisoned");
                 meta.get_current().data_key_id
             };
             let data_key = entry.get_data_key(data_key_id)?;
@@ -799,12 +808,22 @@ impl KeyspaceEncryptionEntry {
     }
 
     pub fn update_meta_if_newer(&self, incoming: &kvenginepb::EncryptionMeta) {
-        let mut g = self.meta.write().unwrap();
+        let mut g = self
+            .meta
+            .write()
+            .expect("RwLock on encryption meta is poisoned");
         let old_file_id = g.current.as_ref().map(|e| e.file_id).unwrap_or(0);
         let new_file_id = incoming.current.as_ref().map(|e| e.file_id).unwrap_or(0);
         if new_file_id > old_file_id {
             *g = Arc::new(incoming.clone());
         }
+    }
+
+    fn encryption_meta(&self) -> Arc<EncryptionMeta> {
+        self.meta
+            .read()
+            .expect("RwLock on encryption meta is poisoned")
+            .clone()
     }
 
     /// Retrieves or decrypts the data key from metadata and caches it.
@@ -816,7 +835,10 @@ impl KeyspaceEncryptionEntry {
         defer!({
             ENCRYPTION_KEY_GET_DURATION.observe(start.saturating_elapsed().as_secs_f64());
         });
-        let m = self.meta.read().unwrap();
+        let m = self
+            .meta
+            .read()
+            .expect("RwLock on encryption meta is poisoned");
         let data_key = m
             .data_keys
             .get(&data_key_id)
@@ -988,6 +1010,9 @@ mod tests {
         let k =
             current_data_key_from_encryption_meta_bytes(mgr.clone(), &m.write_to_bytes().unwrap())
                 .expect("failed to get current key");
+        let meta = mgr.encryption_meta_by_keyspace(keyspace_id).unwrap();
+        assert_eq!(meta.get_keyspace_id(), keyspace_id);
+        assert_eq!(meta.get_master_key().get_vendor(), config.vendor);
         assert_eq!(k.core.plain_text, data_key2.core.plain_text);
 
         // Test fetching data key by keyspace.
