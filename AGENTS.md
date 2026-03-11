@@ -76,6 +76,48 @@ For non-refactor tasks:
   - Typical data size: 1TB+
 - Reduce unnecessary allocations, copies, and data structure conversions.
 
+### Performance Review Checklist (Hot Paths)
+
+When updating or reviewing performance-sensitive code (e.g. RPC/read paths, search, scheduling, background workers), explicitly check the items below and keep the common-case fast path simple.
+
+1. **RPC**
+   - Avoid N+1 patterns; prefer batching (`batch_get`/range scans) and deduplicate keys.
+   - Do not fetch metadata/values you won't use; minimize keys/bytes transferred.
+   - If behavior changes, include a before/after note based on metrics, logs, or a focused benchmark.
+
+2. **IO**
+   - Avoid large scans; ensure tight bounds, correct limits, and early exits.
+   - Prefer cache-friendly access patterns; avoid re-reading the same data in a single request.
+
+3. **CPU**
+   - Hoist invariant computations out of inner loops; reduce branches on hot loops.
+   - Consider SIMD/vectorized libraries where it meaningfully reduces latency.
+
+4. **Memory usage**
+   - Avoid per-item allocations; pre-allocate and reuse scratch buffers where possible.
+   - Do not clone large vectors/byte buffers unless required; prefer borrowing or zero-copy representations.
+
+5. **Async & concurrency**
+   - Parallelize independent async work only when it reduces tail latency, and always cap concurrency (semaphore/budget) to avoid overload.
+   - Never hold locks across `.await`; avoid blocking calls on async runtimes.
+
+6. **Locks & contention**
+   - Minimize lock scope and frequency; avoid global/shared locks on hot paths.
+   - Use deterministic lock ordering for multi-key operations; avoid introducing new deadlock edges.
+
+7. **Memory copies**
+   - Reduce encode/decode churn and unnecessary conversions; prefer reuse and zero-copy when safe.
+
+8. **Cache friendliness**
+   - Keep hot data contiguous; separate hot/cold fields; avoid pointer chasing.
+   - Ensure caches have explicit budgets and predictable invalidation behavior.
+
+9. **False sharing**
+   - Avoid frequent writes to shared cache lines (atomics/mutex-protected counters) in hot loops; batch/shard when possible.
+   - Consider padding or per-thread structures for highly contended fields.
+
+Other angles to consider when relevant: backpressure/limits, retry/backoff behavior, observability (cheap metrics), and failure-mode performance (timeouts, partial results).
+
 ## Tips
 
 - Many integration tests spin up in-process clusters and an object-store mock; keep files/ports under temp dirs.
