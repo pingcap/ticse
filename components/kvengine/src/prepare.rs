@@ -525,6 +525,12 @@ impl EngineCore {
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
                 )?;
+                if fm.file_type == FileType::Schema {
+                    if let Some(schema_file) = cs.schema_file.as_ref() {
+                        debug_assert_eq!(schema_file.get_file_id(), id);
+                        self.schema_files.insert(id, schema_file.clone());
+                    }
+                }
                 continue;
             }
 

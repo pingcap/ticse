@@ -598,14 +598,13 @@ impl EngineCore {
             prepare_type,
         );
         // schema_file_id may be 0 after the columnar removed.
-        let schema_file = (cs.get_snapshot().has_schema_meta()
-            && cs.get_snapshot().get_schema_meta().get_file_id() != 0)
-            .then(|| {
-                // if schema_file_id is not 0, the the change_set must have been prepared,
-                // so it's safe to get the schema file from self.schema_files directly.
-                let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
-                self.schema_files.get(&schema_file_id).unwrap().clone()
-            });
+        let schema_file = cs.get_schema_file();
+        if let Some(schema_file) = schema_file.as_ref() {
+            debug_assert_ne!(schema_file.get_file_id(), 0);
+            // `schema_files` is used as a cache during preparation.
+            self.schema_files
+                .insert(schema_file.get_file_id(), schema_file.clone());
+        }
         builder.set_schema(
             cs.get_schema_version(),
             cs.get_restore_version(),

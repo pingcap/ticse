@@ -1554,10 +1554,11 @@ impl ShardMeta {
         }
         // Put schema file to the changeset to trigger load schema file.
         if self.schema.file_id() > 0 {
-            let update_schema_file = cs.mut_update_schema_meta();
-            update_schema_file.file_id = self.schema.file_id();
-            update_schema_file.version = self.schema.file_ver();
-            update_schema_file.restore_version = self.schema.restore_ver();
+            let mut schema_meta = SchemaMeta::new();
+            schema_meta.file_id = self.schema.file_id();
+            schema_meta.version = self.schema.file_ver();
+            schema_meta.restore_version = self.schema.restore_ver();
+            snap.set_schema_meta(schema_meta);
         }
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
