@@ -20,7 +20,7 @@ use kvengine::dfs;
 use kvenginepb::EncryptionMeta;
 use kvproto::metapb::StoreState;
 use log::{error, info};
-use pd_client::{PdClient, RegionInfo};
+use pd_client::{Error as PdError, PdClient, RegionInfo};
 use protobuf::Message;
 use security::{HttpClient, SecurityManager};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ pub const DEFAULT_SYNC_LATEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_START_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_GEN_META_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SCAN_KEY_RETRY_LIMIT: usize = 16;
+const DEFAULT_SCAN_KEY_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
@@ -1117,7 +1118,27 @@ impl EncryptionConfChangeManager {
 
         loop {
             let checkpoint = scanner.checkpoint();
-            let Some(region_info) = scanner.next_region_async(pd_client.as_ref()).await? else {
+            let Some(region_info) = (match scanner.next_region_async(pd_client.as_ref()).await {
+                Ok(region_info) => region_info,
+                Err(EncryptionSyncError::Retryable(msg)) => {
+                    scan_key_retry_count += 1;
+                    scanner.rewind(checkpoint);
+                    if scan_key_retry_count > DEFAULT_SCAN_KEY_RETRY_LIMIT {
+                        return Err(EncryptionConfChangeError::failed(format!(
+                            "failed to sync region at scan_key after {} retries: err={}",
+                            DEFAULT_SCAN_KEY_RETRY_LIMIT, msg
+                        )));
+                    }
+                    wait_scan_key_retry_delay(&cancel_rx).await?;
+                    continue;
+                }
+                Err(EncryptionSyncError::Failed(msg)) => {
+                    return Err(EncryptionConfChangeError::failed(msg));
+                }
+                Err(EncryptionSyncError::Canceled) => {
+                    return Err(EncryptionConfChangeError::Canceled);
+                }
+            }) else {
                 break;
             };
             if *cancel_rx.borrow() {
@@ -1136,6 +1157,7 @@ impl EncryptionConfChangeManager {
                             DEFAULT_SCAN_KEY_RETRY_LIMIT, region_id
                         )));
                     }
+                    wait_scan_key_retry_delay(&cancel_rx).await?;
                     continue;
                 }
             };
@@ -1172,6 +1194,7 @@ impl EncryptionConfChangeManager {
                             DEFAULT_SCAN_KEY_RETRY_LIMIT, region_id, msg
                         )));
                     }
+                    wait_scan_key_retry_delay(&cancel_rx).await?;
                 }
                 Err(EncryptionSyncError::Failed(msg)) => {
                     return Err(EncryptionConfChangeError::failed(format!(
@@ -1493,7 +1516,7 @@ pub async fn sync_region_encryption_meta(
         .pd_client
         .get_store_async(req.leader_store_id)
         .await
-        .map_err(|e| EncryptionSyncError::failed(format!("failed to get store: {}", e)))?;
+        .map_err(|e| EncryptionSyncError::retryable(format!("failed to get store: {}", e)))?;
 
     let uri = build_uri(
         req.security_mgr,
@@ -1509,13 +1532,13 @@ pub async fn sync_region_encryption_meta(
 
     let resp = tokio::time::timeout(req.timeout, req.http_client.request(http_req))
         .await
-        .map_err(|_| EncryptionSyncError::failed("request timeout".to_owned()))?
-        .map_err(|e| EncryptionSyncError::failed(format!("request failed: {}", e)))?;
+        .map_err(|_| EncryptionSyncError::retryable("request timeout".to_owned()))?
+        .map_err(|e| EncryptionSyncError::retryable(format!("request failed: {}", e)))?;
 
     let status = resp.status();
     let body = hyper::body::to_bytes(resp.into_body())
         .await
-        .map_err(|e| EncryptionSyncError::failed(format!("failed to read response: {}", e)))?;
+        .map_err(|e| EncryptionSyncError::retryable(format!("failed to read response: {}", e)))?;
 
     if status.is_success() {
         return serde_json::from_slice(&body)
@@ -1557,7 +1580,7 @@ impl KeyspaceRegionScanner {
     pub async fn next_region_async(
         &mut self,
         pd_client: &dyn PdClient,
-    ) -> Result<Option<RegionInfo>, EncryptionConfChangeError> {
+    ) -> Result<Option<RegionInfo>, EncryptionSyncError> {
         if self.finished
             || self.current_key.is_empty()
             || self.current_key.as_slice() >= self.end_key.as_slice()
@@ -1570,8 +1593,14 @@ impl KeyspaceRegionScanner {
         let region_info = pd_client
             .get_region_info_async(&current_key)
             .await
-            .map_err(|e| {
-                EncryptionConfChangeError::failed(format!("failed to get region info: {}", e))
+            .map_err(|e| match e {
+                // PD may have a transient range gap while split heartbeats arrive
+                // one-by-one. Retry from the same scan key instead of failing the job.
+                PdError::RegionNotFound(_) => EncryptionSyncError::retryable(format!(
+                    "failed to get region info at scan_key {:?}: {}",
+                    current_key, e
+                )),
+                _ => EncryptionSyncError::failed(format!("failed to get region info: {}", e)),
             })?;
 
         let region_id = region_info.region.get_id();
@@ -1585,7 +1614,7 @@ impl KeyspaceRegionScanner {
         }
 
         if region_end == self.current_key {
-            return Err(EncryptionConfChangeError::failed(format!(
+            return Err(EncryptionSyncError::failed(format!(
                 "region {} end key does not advance scan progress",
                 region_id
             )));
@@ -1602,6 +1631,23 @@ impl KeyspaceRegionScanner {
     pub fn rewind(&mut self, checkpoint: Vec<u8>) {
         self.current_key = checkpoint;
         self.finished = false;
+    }
+}
+
+async fn wait_scan_key_retry_delay(
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(), EncryptionConfChangeError> {
+    if *cancel_rx.borrow() {
+        return Err(EncryptionConfChangeError::Canceled);
+    }
+
+    let mut cancel_rx = cancel_rx.clone();
+    tokio::select! {
+        _ = tokio::time::sleep(DEFAULT_SCAN_KEY_RETRY_DELAY) => Ok(()),
+        changed = cancel_rx.changed() => match changed {
+            Ok(()) if *cancel_rx.borrow() => Err(EncryptionConfChangeError::Canceled),
+            Ok(()) | Err(_) => Ok(()),
+        },
     }
 }
 

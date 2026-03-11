@@ -429,7 +429,7 @@ fn test_non_rotation_engine_meta_request_keeps_default_epoch_behavior() {
         .set_conf_ver(current_conf_ver + 1);
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    assert!(handler.pre_propose_raft_command(&req).is_ok());
+    handler.pre_propose_raft_command(&req).unwrap();
 }
 
 #[test]
