@@ -636,7 +636,7 @@ fn load_epoch_offset(wal_dir: &Path, manifest_epoch: u32) -> Result<(u32, u64)> 
         epoch_id += 1;
     }
     let mut iter = WalIterator::new(wal_dir, epoch_id)?;
-    iter.iterate_batch(|_, _| {})?;
+    iter.iterate_batch_with_corruption_truncation(wal_dir, |_, _| {})?;
     Ok((epoch_id, iter.offset))
 }
 
@@ -1004,5 +1004,65 @@ mod tests {
         let err = res.unwrap_err();
         assert!(matches!(err, Error::MaxBatchSizeExceeded));
         assert_eq!(tikv_util::get_current_region(), largest_region);
+    }
+
+    fn corrupt_wal_tail(wal_dir: &std::path::Path, epoch: u32, wal_name: &str) {
+        let filename = wal_file_name(wal_dir, epoch);
+        let mut it = WalIterator::new(wal_dir, epoch).unwrap();
+        it.iterate_batch(|_, _| {}).unwrap();
+        let write_offset = it.offset - 4096 + BATCH_HEADER_SIZE as u64;
+        info!(
+            "write corrupted data to {} wal offset: {} at epoch: {}",
+            wal_name, write_offset, epoch
+        );
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(filename)
+            .unwrap();
+        file.write_all_at(&[0u8; 10], write_offset).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn test_load_secondary_corruption() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let wal_size = 128 * 1024_usize;
+        let dir_path = tmp_dir.path();
+        let sync_wal_path = dir_path.join("wal-sync");
+        let wal_secondary_path = dir_path.join("wal-secondary");
+        let mut cfg = Config::new(wal_size);
+        cfg.wal_sync_dir = sync_wal_path.to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = wal_secondary_path.to_str().unwrap().to_owned();
+
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        prepare_rfengine(&engine);
+        engine.stop_worker(true);
+
+        let epoch = {
+            let writer = engine.writer.lock().unwrap();
+            writer.get_epoch_id()
+        };
+        let mut sync_it = WalIterator::new(&sync_wal_path, epoch).unwrap();
+        sync_it.iterate_batch(|_, _| {}).unwrap();
+        let expected_sync_offset = sync_it.offset;
+        corrupt_wal_tail(&wal_secondary_path, epoch, "secondary");
+
+        // RfEngine should recover from the last corrupted secondary wal tail.
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        assert_eq!(engine.peers.len(), 10);
+        let recovered_epoch = {
+            let writer = engine.writer.lock().unwrap();
+            writer.get_epoch_id()
+        };
+        assert_eq!(recovered_epoch, epoch);
+
+        let mut sync_it = WalIterator::new(&sync_wal_path, recovered_epoch).unwrap();
+        sync_it.iterate_batch(|_, _| {}).unwrap();
+        let mut secondary_it = WalIterator::new(&wal_secondary_path, recovered_epoch).unwrap();
+        secondary_it.iterate_batch(|_, _| {}).unwrap();
+        assert_eq!(sync_it.offset, expected_sync_offset);
+        assert_eq!(secondary_it.offset, expected_sync_offset);
+        engine.stop_worker(false);
     }
 }

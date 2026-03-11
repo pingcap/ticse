@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod common;
+mod encryption;
 mod error;
 mod load_data;
 pub mod local_gc;
@@ -173,6 +174,8 @@ fn start_server(
     running_ctl: &RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>) {
+    apply_redact_info_log(&config.security);
+
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_config.prefix,
@@ -443,6 +446,11 @@ fn start_server(
     }
 
     (ServerFuture::new(server, cop_server_opt), ctx)
+}
+
+fn apply_redact_info_log(security: &SecurityConfig) {
+    let redact_info_log = security.redact_info_log.unwrap_or(false);
+    log_wrappers::set_redact_info_log(redact_info_log);
 }
 
 fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duration) {
@@ -858,7 +866,14 @@ impl Default for Config {
             register: false,
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
-            cop_cache_size: ReadableSize::gb(1),
+            // CacheFs is the only large resident memory consumer on cop worker.
+            // Default to 50% system memory since there is no disk I/O (no page
+            // cache needed), leaving the rest for runtime and safety margin.
+            // Note: moka cache can temporarily exceed this limit because
+            // evicted entries may still be referenced (held by Arc) until
+            // in-flight requests finish. The 50% headroom covers this
+            // overshoot plus tokio/gRPC runtime overhead.
+            cop_cache_size: ReadableSize(SysQuota::memory_limit_in_bytes() / 2),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
@@ -939,5 +954,45 @@ impl Config {
         self.is_remote_cop_enabled()
             && !self.data_dir.is_empty()
             && (!self.ia.mem_cap.is_zero() && !self.ia.disk_cap.is_zero())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_redact_info_log() {
+        let key = b"\xAB \xCD";
+
+        let mut security = SecurityConfig::default();
+        security.redact_info_log = None;
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "AB20CD");
+
+        security.redact_info_log = Some(true);
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "?");
+
+        security.redact_info_log = Some(false);
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "AB20CD");
+
+        // Reset for other tests.
+        log_wrappers::set_redact_info_log(false);
+    }
+
+    #[test]
+    fn test_cop_cache_size_default() {
+        let cfg = Config::default();
+        let total_mem = SysQuota::memory_limit_in_bytes();
+        assert_eq!(cfg.cop_cache_size, ReadableSize(total_mem / 2));
+    }
+
+    #[test]
+    fn test_cop_cache_size_override() {
+        let toml = r#"cop-cache-size = "1GiB""#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.cop_cache_size, ReadableSize::gb(1));
     }
 }

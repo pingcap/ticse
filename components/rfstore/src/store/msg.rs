@@ -194,6 +194,11 @@ pub enum StoreMsg {
         store_id: u64,
     },
     GenerateEngineChangeSet(kvenginepb::ChangeSet),
+    ProposeEngineChangeSet {
+        region_id: u64,
+        cs: kvenginepb::ChangeSet,
+        callback: Callback,
+    },
     RaftMessage(kvproto::raft_serverpb::RaftMessage),
     SnapshotReady(u64),
     GetRegionsInRange {
@@ -247,6 +252,12 @@ impl StoreMsg {
                 shard_id: cs.shard_id,
                 shard_ver: cs.shard_ver,
             },
+            StoreMsg::ProposeEngineChangeSet { region_id, cs, .. } => {
+                StoreMsgDebug::ProposeEngineChangeSet {
+                    region_id: *region_id,
+                    shard_ver: cs.shard_ver,
+                }
+            }
             StoreMsg::RaftMessage(msg) => StoreMsgDebug::RaftMessage {
                 region_id: msg.region_id,
                 from_peer: msg.get_from_peer().id,
@@ -311,6 +322,10 @@ pub(crate) enum StoreMsgDebug {
     },
     GenerateEngineChangeSet {
         shard_id: u64,
+        shard_ver: u64,
+    },
+    ProposeEngineChangeSet {
+        region_id: u64,
         shard_ver: u64,
     },
     RaftMessage {

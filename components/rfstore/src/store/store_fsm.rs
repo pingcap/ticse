@@ -52,7 +52,7 @@ use raftstore::{
         local_metrics::{RaftMetrics, TimeTracker},
         metrics::RaftEventDurationType,
         util::{self, is_initial_msg, is_region_initialized},
-        RegionReadProgressRegistry,
+        LocksStatus, RegionReadProgressRegistry,
     },
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
@@ -1159,6 +1159,14 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs) => self.on_generate_engine_meta_change(cs),
+            StoreMsg::ProposeEngineChangeSet {
+                region_id,
+                cs,
+                callback,
+            } => {
+                tikv_util::set_current_region_thread_local(region_id);
+                self.on_propose_engine_change_set(region_id, cs, callback);
+            }
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
                 self.on_raft_message(msg)
@@ -1731,6 +1739,56 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx.global.router.send(id, peer_msg);
     }
 
+    fn on_propose_engine_change_set(
+        &mut self,
+        region_id: u64,
+        change_set: kvenginepb::ChangeSet,
+        callback: Callback,
+    ) {
+        if change_set.get_property_key() == kvengine::ENCRYPTION_META_KEY
+            && change_set.get_property_value().is_empty()
+        {
+            let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
+            resp.mut_header().mut_error().set_message(format!(
+                "region {} empty encryption meta is invalid",
+                region_id
+            ));
+            callback.invoke_with_response(resp);
+            return;
+        }
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => {
+                let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
+                resp.mut_header().mut_error().set_message(format!(
+                    "region {} not found when proposing engine change set",
+                    region_id
+                ));
+                callback.invoke_with_response(resp);
+                return;
+            }
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        let peer_meta = peer_fsm.peer.peer.clone();
+        let region_epoch = peer_fsm.peer.region().get_region_epoch().clone();
+        let term = peer_fsm.peer.term();
+
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(region_id);
+        req.mut_header().set_peer(peer_meta);
+        req.mut_header().set_region_epoch(region_epoch);
+        req.mut_header().set_term(term);
+
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&change_set);
+        req.set_custom_request(custom_builder.build());
+
+        let raft_ctx = &mut self.ctx.raft_ctx;
+        let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
+        handler.propose_raft_command(req, TraceContext::default(), callback, None);
+    }
+
     /// If target peer doesn't exist, create it.
     ///
     /// return false to indicate that target peer is in invalid state or
@@ -1846,6 +1904,23 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
+
+        // Distribute in-memory pessimistic locks to new split regions.
+        // This must happen before creating new peers so the locks are properly
+        // distributed. The derived region keeps locks in its key range, while
+        // new regions get their respective locks.
+        let region_locks = {
+            let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+            // Update version for the derived region to ensure readers using old epoch
+            // will fail with EpochNotMatch.
+            pessimistic_locks.version = derived.get_region_epoch().get_version();
+            // Group locks by their key ranges and distribute to new regions.
+            // Locks that belong to the derived region stay in the original map.
+            pessimistic_locks.group_by_regions(&regions, &derived)
+        };
+
+        fail_point!("on_split_invalidate_locks");
+
         self.ctx.store_meta.lock().unwrap().set_region(
             derived,
             &mut peer_fsm.peer,
@@ -1884,8 +1959,8 @@ impl<'a> StoreMsgHandler<'a> {
         }
 
         let mut new_peers = vec![];
-        for new_region in regions {
-            let new_peer_id = get_peer_id_by_store_id(&new_region, self.store.id).unwrap();
+        for (new_region, locks) in regions.iter().zip(region_locks) {
+            let new_peer_id = get_peer_id_by_store_id(new_region, self.store.id).unwrap();
             let new_region_id = new_region.get_id();
 
             if new_region_id == region_id {
@@ -1897,7 +1972,7 @@ impl<'a> StoreMsgHandler<'a> {
                 let pending_snap = peer_fsm.peer.has_pending_snapshot();
                 let initialized = peer_fsm.peer.is_initialized();
                 let pending_remove = peer_fsm.peer.pending_remove;
-                let peer_id_changed = !region_has_peer(&new_region, peer_fsm.peer_id());
+                let peer_id_changed = !region_has_peer(new_region, peer_fsm.peer_id());
                 if pending_snap || initialized || pending_remove || peer_id_changed {
                     // We already received the snapshot, the snapshot must be newer than the newly
                     // split one, we should keep the newer peer.
@@ -1932,7 +2007,7 @@ impl<'a> StoreMsgHandler<'a> {
                 self.ctx.store_id(),
                 &self.ctx.cfg,
                 self.ctx.global.engines.clone(),
-                &new_region,
+                new_region,
                 self.ctx.global.read_scheduler.clone(),
             ) {
                 Ok(new_peer) => new_peer,
@@ -1956,12 +2031,15 @@ impl<'a> StoreMsgHandler<'a> {
             new_peer.peer.need_campaign = is_leader;
 
             if is_leader {
+                // Transfer in-memory pessimistic locks to the new peer.
+                // The locks were grouped by `group_by_regions` earlier.
+                *new_peer.peer.txn_ext.pessimistic_locks.write() = locks;
                 // The new peer is likely to become leader, send a heartbeat immediately to
                 // reduce client query miss.
                 new_peer.peer.heartbeat_pd(self.ctx);
             }
             self.ctx.global.coprocessor_host.on_region_changed(
-                &new_region,
+                new_region,
                 RegionChangeEvent::Create,
                 new_peer.peer.get_role(),
             );
@@ -2373,6 +2451,20 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::RestoreShard { cs } => {
                         self.on_restore_shard_result(cs);
                     }
+                    ExecResult::TransferLeader { term } => {
+                        // The new leader has applied the TransferLeader command.
+                        // Send ack message back to the old leader with the context
+                        // to signal that it's safe to proceed with the transfer.
+                        // The message will be sent when handle_raft_ready is called below.
+                        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+                        // Verify term hasn't changed since the command was proposed
+                        if term == peer_fsm.peer.term() {
+                            peer_fsm.peer.ack_transfer_leader_msg();
+                        }
+                    }
+                    ExecResult::SyncEncryptionMeta { region_id } => {
+                        self.on_sync_encryption_meta_result(region_id);
+                    }
                 }
             }
             {
@@ -2422,6 +2514,15 @@ impl<'a> StoreMsgHandler<'a> {
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, TraceContext::default(), cb, Some(&mut *store_meta));
+        // If the fence is satisfied, clear it after we attempt PrepareMerge.
+        // Even if prechecks fail, don't leave the region stuck rejecting proposals.
+        let applied_index = peer_fsm.peer.get_store().applied_index();
+        if peer_fsm.peer.prepare_merge_fence > 0
+            && applied_index >= peer_fsm.peer.prepare_merge_fence
+        {
+            peer_fsm.peer.prepare_merge_fence = 0;
+            peer_fsm.peer.pending_prepare_merge = None;
+        }
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {
@@ -2565,6 +2666,20 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "commit_index" => commit,
             );
+            // Clear merge fence on rollback - this is critical to avoid liveness issues.
+            // The fence was set when PrepareMerge started but now the merge is being
+            // rolled back, so we must clear it to allow new proposals.
+            peer_fsm.peer.prepare_merge_fence = 0;
+            peer_fsm.peer.pending_prepare_merge = None;
+
+            // Reset in-memory pessimistic lock status after rollback merge.
+            // The locks were set to MergingRegion status before PrepareMerge.
+            {
+                let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+                if pessimistic_locks.status == LocksStatus::MergingRegion {
+                    pessimistic_locks.status = LocksStatus::Normal;
+                }
+            }
             peer_fsm.peer.heartbeat_pd(self.ctx);
         }
     }
@@ -2599,6 +2714,15 @@ impl<'a> StoreMsgHandler<'a> {
             tag, region
         );
 
+        {
+            let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+            pessimistic_locks.clear();
+            info!(
+                "clear in-memory pessimistic locks in on_restore_shard_result, region {:?}",
+                region
+            );
+        }
+
         let is_leader = peer_fsm.peer.is_leader();
         self.ctx.store_meta.lock().unwrap().set_region(
             region,
@@ -2615,6 +2739,22 @@ impl<'a> StoreMsgHandler<'a> {
                 peer_fsm.peer_id(),
             );
         }
+    }
+
+    fn on_sync_encryption_meta_result(&mut self, region_id: u64) {
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => return,
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        // Reload encryption_key from peer's store
+        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+
+        info!(
+            "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",
+            peer_fsm.peer.tag(),
+        );
     }
 }
 

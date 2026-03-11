@@ -144,7 +144,7 @@ pub struct S3FsCore {
     region: Region,
     bucket: String,
     prefix: String,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
     virtual_host: bool,
     // `rusoto` uses https by default, but cse uses http as default protocol.
     // this marker indicates the original endpoint has no protocol hence http should be used.
@@ -242,7 +242,7 @@ impl S3FsCore {
             region,
             bucket,
             prefix,
-            runtime,
+            runtime: Some(runtime),
             virtual_host,
             use_http,
             removed_files_to_ia: AtomicBool::new(false),
@@ -416,6 +416,17 @@ impl S3FsCore {
         Some((file_id, file_type))
     }
 
+    /// Check if HTTP status code is retryable.
+    /// Alibaba Cloud OSS retryable errors:
+    /// - 429 Too Many Requests: QPS limit exceeded
+    /// - 500 Internal Server Error: service busy or internal error
+    /// - 503 Service Unavailable: bandwidth limit or QPS limit
+    /// The 500 and 503 errors are covered by `is_server_error()`.
+    /// Ref: https://www.alibabacloud.com/help/zh/oss/support/429-error
+    fn is_retryable_status(status: StatusCode) -> bool {
+        status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+    }
+
     fn is_err_retryable<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
         match rustoto_err {
             RusotoError::Service(_) => true,
@@ -424,7 +435,7 @@ impl S3FsCore {
             RusotoError::Credentials(cred) => cred.message.contains("Timeout"),
             RusotoError::Validation(_) => false,
             RusotoError::ParseError(_) => false,
-            RusotoError::Unknown(resp) => resp.status.is_server_error(),
+            RusotoError::Unknown(resp) => Self::is_retryable_status(resp.status),
             RusotoError::Blocking => false,
         }
     }
@@ -1160,7 +1171,7 @@ impl S3FsCore {
                 }
             }
             if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
-                if retry_cnt < MAX_RETRY_COUNT {
+                if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
                     KVENGINE_DFS_RETRY_COUNTER
                         .copy
                         .get(MetricsFileType::from(file_type))
@@ -1173,14 +1184,13 @@ impl S3FsCore {
                     );
                     tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                     continue;
-                } else {
-                    let err_msg = format!(
-                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                        target_key, source_key, MAX_RETRY_COUNT, err,
-                    );
-                    error!("{}", err_msg);
-                    return Err(dfs::Error::S3(err_msg));
                 }
+                let err_msg = format!(
+                    "failed to copy file {} from {}, err {:?}",
+                    target_key, source_key, err,
+                );
+                error!("{}", err_msg);
+                return Err(dfs::Error::S3(err_msg));
             }
 
             let duration = start_time.saturating_elapsed();
@@ -1247,6 +1257,14 @@ impl S3FsCore {
             "vec"
         } else {
             "unknown"
+        }
+    }
+}
+
+impl Drop for S3FsCore {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            std::thread::spawn(move || drop(runtime));
         }
     }
 }
@@ -1439,7 +1457,7 @@ impl Dfs for S3Fs {
     }
 
     fn get_runtime(&self) -> &Runtime {
-        &self.runtime
+        self.runtime.as_deref().unwrap()
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
@@ -1775,7 +1793,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_exists_before);
+        s3fs.get_runtime().spawn(f_exists_before);
         assert!(!rx_exists_before.recv().unwrap());
 
         // Test size before create - should return error
@@ -1791,7 +1809,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_size_before);
+        s3fs.get_runtime().spawn(f_size_before);
         assert!(rx_size_before.recv().unwrap());
 
         let fs = s3fs.clone();
@@ -1812,7 +1830,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_create);
+        s3fs.get_runtime().spawn(f_create);
         assert!(rx.recv().unwrap());
 
         // Test exists after create
@@ -1829,7 +1847,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_exists_after);
+        s3fs.get_runtime().spawn(f_exists_after);
         assert!(rx_exists_after.recv().unwrap());
 
         // Test size after create
@@ -1846,7 +1864,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_size_after);
+        s3fs.get_runtime().spawn(f_size_after);
         let (success, size) = rx_size_after.recv().unwrap();
         assert!(success);
         assert_eq!(size, expected_size);
@@ -1870,7 +1888,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let data = std::fs::read(&local_file).unwrap();
         assert_eq!(&data, &file_data);
@@ -1885,7 +1903,7 @@ mod tests {
             fs.remove(file_id, None, Options::default()).await;
             tx.send(true).unwrap();
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let _ = fs::remove_file(local_file);
     }
@@ -1914,7 +1932,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let fs = s3fs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -1934,7 +1952,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let data = std::fs::read(&local_file).unwrap();
         assert_eq!(&data, &file_data);
@@ -1949,7 +1967,7 @@ mod tests {
             fs.remove(1234, None, opts).await;
             tx.send(true).unwrap();
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let _ = fs::remove_file(local_file);
     }
@@ -2026,5 +2044,39 @@ mod tests {
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
         );
+    }
+
+    fn make_unknown_error<T>(status: StatusCode) -> RusotoError<T> {
+        RusotoError::Unknown(BufferedHttpResponse {
+            status,
+            body: bytes::Bytes::new(),
+            headers: Default::default(),
+        })
+    }
+
+    #[test]
+    fn test_is_err_retryable_too_many_requests() {
+        let s3fs = new_test_s3fs(b"test");
+
+        // HTTP 429 (Too Many Requests) should be retryable.
+        let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::TOO_MANY_REQUESTS);
+        assert!(s3fs.is_err_retryable(&err));
+
+        // HTTP 500 (Internal Server Error) should be retryable.
+        let err =
+            make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(s3fs.is_err_retryable(&err));
+
+        // HTTP 503 (Service Unavailable) should be retryable.
+        let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::SERVICE_UNAVAILABLE);
+        assert!(s3fs.is_err_retryable(&err));
+
+        // HTTP 404 (Not Found) should NOT be retryable.
+        let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::NOT_FOUND);
+        assert!(!s3fs.is_err_retryable(&err));
+
+        // HTTP 400 (Bad Request) should NOT be retryable.
+        let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::BAD_REQUEST);
+        assert!(!s3fs.is_err_retryable(&err));
     }
 }

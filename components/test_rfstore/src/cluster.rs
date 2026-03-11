@@ -34,8 +34,8 @@ use rfstore::{
         load_raft_truncated_state, prepare_bootstrap_cluster,
         state::{RaftApplyState, RaftState, RaftTruncatedState},
         transport::CasualRouter,
-        Callback, CasualMessage, Engines, RaftBatchSystem, StoreMeta, StoreMsg, WriteResponse,
-        INIT_EPOCH_CONF_VER, INIT_EPOCH_VER, PENDING_MSG_CAP,
+        Callback, CasualMessage, Engines, RaftBatchSystem, RegionSnapshot, StoreMeta, StoreMsg,
+        WriteResponse, INIT_EPOCH_CONF_VER, INIT_EPOCH_VER, PENDING_MSG_CAP,
     },
     Error, Result,
 };
@@ -46,7 +46,7 @@ use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::{
     is_error_response, new_admin_request, new_change_peer_request, new_change_peer_v2_request,
     new_get_cf_cmd, new_prepare_merge, new_region_detail_cmd, new_region_leader_cmd, new_request,
-    new_status_request, new_store, new_transfer_leader_cmd, sleep_ms, Config,
+    new_snap_cmd, new_status_request, new_store, new_transfer_leader_cmd, sleep_ms, Config,
 };
 use tikv::config::TikvConfig;
 use tikv_util::{
@@ -1751,6 +1751,40 @@ impl<T: Simulator> Cluster<T> {
         ctx.set_peer(leader);
         ctx.set_region_epoch(epoch);
         ctx
+    }
+
+    pub fn must_get_snapshot_of_region(&mut self, region_id: u64) -> RegionSnapshot {
+        let mut try_snapshot = || -> Option<RegionSnapshot> {
+            let leader = self.leader_of_region(region_id)?;
+            let store_id = leader.store_id;
+            let epoch = self.get_region_epoch(region_id);
+
+            let mut req = new_request(region_id, epoch, vec![new_snap_cmd()], false);
+            req.header.as_mut().unwrap().peer = Some(leader).into();
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.sim.write().unwrap().async_read(
+                store_id,
+                None,
+                req,
+                Callback::read(Box::new(move |resp| tx.send(resp).unwrap())),
+            );
+
+            let resp = rx.recv().unwrap();
+            assert!(
+                !resp.response.get_header().has_error(),
+                "unexpected error response: {:?}",
+                resp.response
+            );
+            Some(resp.snapshot.unwrap())
+        };
+        for _ in 0..10 {
+            if let Some(snapshot) = try_snapshot() {
+                return snapshot;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        panic!("failed to get snapshot of region {}", region_id);
     }
 }
 

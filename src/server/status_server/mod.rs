@@ -75,6 +75,7 @@ static MISSING_NAME: &[u8] = b"Missing param name";
 static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
+const STATUS_SERVER_TLS_SESSION_ID_CONTEXT: &[u8] = b"tikv-status-server";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -716,6 +717,7 @@ fn tls_acceptor(security_config: &SecurityConfig) -> Result<SslAcceptor> {
     acceptor.set_ca_file(&security_config.ca_path)?;
     acceptor.set_certificate_chain_file(&security_config.cert_path)?;
     acceptor.set_private_key_file(&security_config.key_path, SslFiletype::PEM)?;
+    acceptor.set_session_id_context(STATUS_SERVER_TLS_SESSION_ID_CONTEXT)?;
     if !security_config.cert_allowed_cn.is_empty() {
         acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
     }
