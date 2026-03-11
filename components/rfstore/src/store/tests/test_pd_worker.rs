@@ -15,6 +15,7 @@ use futures::executor::block_on;
 use health_controller::HealthController;
 use kvproto::pdpb::RegionHeartbeatResponse;
 use pd_client::{Error, PdClient, PdFuture};
+use raftstore::store::AutoSplitController;
 use security::GetSecurityManager;
 use tempfile::TempDir;
 use tikv_util::{box_err, time::Instant};
@@ -59,6 +60,7 @@ impl TestPdRunnerSuite {
             pd_client,
             router,
             pd_worker.scheduler(),
+            AutoSplitController::default(),
             ConcurrencyManager::new(1.into()),
             yatp_pool.remote().clone(),
             engine.kv.clone(),

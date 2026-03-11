@@ -9561,6 +9561,7 @@ dependencies = [
  "rand 0.8.5",
  "regex",
  "reqwest",
+ "resource_metering",
  "rfengine",
  "rfstore",
  "rstest",

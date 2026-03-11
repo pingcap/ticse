@@ -11,7 +11,10 @@ use health_controller::HealthController;
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
-use raftstore::coprocessor::CoprocessorHost;
+use raftstore::{
+    coprocessor::CoprocessorHost,
+    store::{AutoSplitController, SplitConfigManager},
+};
 use rfstore::store::{config_manager::RfstoreConfigManager, RaftBatchSystem, StoreMeta};
 use security::SecurityManager;
 use sst_importer::SstImporter;
@@ -70,6 +73,14 @@ fn test_rfstore_online_config() {
     };
     let bg_worker = WorkerBuilder::new("background").thread_count(1).create();
 
+    let split_config_manager = SplitConfigManager::new(Arc::new(VersionTrack::new(cfg.tikv.split)));
+    let auto_split_controller = AutoSplitController::new(
+        split_config_manager,
+        cfg.tikv.server.grpc_concurrency,
+        cfg.tikv.readpool.unified.max_thread_count,
+        None,
+    );
+
     system
         .spawn(
             store,
@@ -82,6 +93,8 @@ fn test_rfstore_online_config() {
             coprocessor_host,
             importer,
             HealthController::default(),
+            auto_split_controller,
+            resource_metering::CollectorRegHandle::new_for_test(),
             cm,
         )
         .unwrap();

@@ -11,7 +11,10 @@ use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
-use raftstore::coprocessor::CoprocessorHost;
+use raftstore::{
+    coprocessor::CoprocessorHost,
+    store::{AutoSplitController, SplitConfigManager},
+};
 use rfstore::{
     router::{LocalReadRouter, RaftStoreRouter},
     store::{
@@ -25,6 +28,7 @@ use test_pd_client::TestPdClient;
 use test_raftstore::Config;
 use tikv_util::{
     box_err,
+    config::VersionTrack,
     time::ThreadReadId,
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
@@ -151,6 +155,15 @@ impl Simulator for NodeCluster {
             router.clone(),
         );
 
+        let split_config_manager =
+            SplitConfigManager::new(Arc::new(VersionTrack::new(cfg.tikv.split)));
+        let auto_split_controller = AutoSplitController::new(
+            split_config_manager,
+            cfg.tikv.server.grpc_concurrency,
+            cfg.tikv.readpool.unified.max_thread_count,
+            None,
+        );
+
         node.start(
             engines,
             Box::new(simulate_trans.clone()),
@@ -159,6 +172,8 @@ impl Simulator for NodeCluster {
             coprocessor_host,
             importer,
             HealthController::default(),
+            auto_split_controller,
+            resource_metering::CollectorRegHandle::new_for_test(),
             cm,
         )?;
         assert!(node_id == 0 || node_id == node.id());

@@ -497,7 +497,10 @@ where
 
     // Collecting thread information and obtaining qps informations.
     // They run together in the same thread by taking module at different intervals.
-    pub fn start(&mut self) -> Result<(), std::io::Error> {
+    pub fn start(
+        &mut self,
+        mut auto_split_controller: AutoSplitController,
+    ) -> Result<(), std::io::Error> {
         if self.collect_tick_interval
             < cmp::min(
                 get_minimal_inspect_tick_interval(
@@ -517,7 +520,7 @@ where
         let collect_store_infos_interval = self
             .collect_store_infos_interval
             .div_duration_f64(tick_interval) as u64;
-        let _load_base_split_check_interval = self
+        let load_base_split_check_interval = self
             .load_base_split_check_interval
             .div_duration_f64(tick_interval) as u64;
         let update_raftdisk_latency_stats_interval =
@@ -533,11 +536,11 @@ where
         let (timer_tx, timer_rx) = mpsc::channel();
         self.timer = Some(timer_tx);
 
-        let (read_stats_sender, _read_stats_receiver) =
+        let (read_stats_sender, read_stats_receiver) =
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
         self.read_stats_sender = Some(read_stats_sender);
 
-        let (cpu_stats_sender, _cpu_stats_receiver) =
+        let (cpu_stats_sender, cpu_stats_receiver) =
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
         self.cpu_stats_sender = Some(cpu_stats_sender);
 
@@ -555,12 +558,22 @@ where
                 // Create different `ThreadInfoStatistics` for different purposes to
                 // make sure the record won't be disturbed.
                 let mut collect_store_infos_thread_stats = ThreadInfoStatistics::new();
+                let mut load_base_split_thread_stats = ThreadInfoStatistics::new();
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     timer_rx.recv_timeout(tick_interval)
                 {
                     if is_enable_tick(timer_cnt, collect_store_infos_interval) {
                         StatsMonitor::collect_store_infos(
                             &mut collect_store_infos_thread_stats,
+                            &reporter,
+                        );
+                    }
+                    if is_enable_tick(timer_cnt, load_base_split_check_interval) {
+                        StatsMonitor::load_base_split(
+                            &mut auto_split_controller,
+                            &read_stats_receiver,
+                            &cpu_stats_receiver,
+                            &mut load_base_split_thread_stats,
                             &reporter,
                         );
                     }
@@ -590,7 +603,6 @@ where
         reporter.report_store_infos(cpu_usages, read_io_rates, write_io_rates);
     }
 
-    #[allow(dead_code)] // called in the commit that wires up the split pipeline
     pub fn load_base_split(
         auto_split_controller: &mut AutoSplitController,
         read_stats_receiver: &Receiver<ReadStats>,
@@ -907,6 +919,7 @@ impl PdRunner {
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
         scheduler: Scheduler<PdTask>,
+        auto_split_controller: AutoSplitController,
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
@@ -928,7 +941,7 @@ impl PdRunner {
             cfg.inspect_network_interval.0,
             WrappedScheduler(scheduler.clone()),
         );
-        if let Err(e) = stats_monitor.start() {
+        if let Err(e) = stats_monitor.start(auto_split_controller) {
             error!("failed to start stats collector, error = {:?}", e);
         }
 
@@ -2094,10 +2107,6 @@ impl Runnable for PdRunner {
         }
 
         match task {
-            PdTask::AutoSplit { .. } => {
-                // Handler wired up in a subsequent commit.
-            }
-
             PdTask::AskBatchSplit {
                 region,
                 split_keys,
@@ -2118,6 +2127,54 @@ impl Runnable for PdRunner {
                 self.remote.clone(),
                 self.kv.fs.clone(),
             ),
+
+            PdTask::AutoSplit { split_infos } => {
+                let pd_client = self.pd_client.clone();
+                let store_id = self.store_id;
+                let router = self.router.clone();
+                let scheduler = self.scheduler.clone();
+                let remote = self.remote.clone();
+                let dfs = self.kv.fs.clone();
+                let f = async move {
+                    for split_info in split_infos {
+                        if let Ok(Some(region)) =
+                            pd_client.get_region_by_id(split_info.region_id).await
+                        {
+                            // Try to split the region with the given split key.
+                            if let Some(split_key) = split_info.split_key {
+                                Self::handle_ask_batch_split(
+                                    PeerTag::new(store_id, RegionIdVer::from_region(&region)),
+                                    router.clone(),
+                                    scheduler.clone(),
+                                    pd_client.clone(),
+                                    region,
+                                    vec![split_key],
+                                    split_info.peer,
+                                    true,
+                                    Callback::None,
+                                    String::from("auto_split"),
+                                    remote.clone(),
+                                    dfs.clone(),
+                                );
+                            // Try to split the region on half within the given
+                            // key range if there is no `split_key` been given.
+                            } else if split_info.start_key.is_some() && split_info.end_key.is_some()
+                            {
+                                let region_id = region.get_id();
+                                let msg = CasualMessage::HalfSplitRegion {
+                                    region_epoch: region.get_region_epoch().clone(),
+                                    start_key: split_info.start_key.clone(),
+                                    end_key: split_info.end_key.clone(),
+                                    policy: pdpb::CheckPolicy::Scan,
+                                    source: "auto_split",
+                                };
+                                router.send(region_id, PeerMsg::CasualMessage(msg));
+                            }
+                        }
+                    }
+                };
+                self.remote.spawn(f);
+            }
 
             PdTask::Heartbeat(hb_task) => {
                 tikv_util::set_current_region(hb_task.region.id);

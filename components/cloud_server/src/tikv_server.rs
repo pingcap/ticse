@@ -58,7 +58,7 @@ use raftstore::{
         BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
         RawConsistencyCheckObserver,
     },
-    store::TxnExt,
+    store::{AutoSplitController, SplitConfigManager, TxnExt},
     RegionInfoAccessor,
 };
 use resource_control::{
@@ -816,7 +816,7 @@ impl TikvServer {
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
                 self.config.resource_metering.clone(),
-                collector_reg_handle,
+                collector_reg_handle.clone(),
             );
         self.to_stop.push(reporter_worker);
         let (address_change_notifier, single_target_worker) = resource_metering::init_single_target(
@@ -1020,6 +1020,20 @@ impl TikvServer {
         }
         let importer = Arc::new(importer);
 
+        let split_config_manager =
+            SplitConfigManager::new(Arc::new(VersionTrack::new(self.config.split.clone())));
+        cfg_controller.register(
+            tikv::config::Module::Split,
+            Box::new(split_config_manager.clone()),
+        );
+
+        let auto_split_controller = AutoSplitController::new(
+            split_config_manager,
+            self.config.server.grpc_concurrency,
+            self.config.readpool.unified.max_thread_count,
+            None,
+        );
+
         // `ConsistencyCheckObserver` must be registered before `Node::start`.
         let safe_point = Arc::new(AtomicU64::new(0));
         let observer = match self.config.coprocessor.consistency_check_method {
@@ -1052,6 +1066,8 @@ impl TikvServer {
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
             health_controller,
+            auto_split_controller,
+            collector_reg_handle,
             self.concurrency_manager.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));

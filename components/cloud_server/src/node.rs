@@ -14,7 +14,7 @@ use pd_client::{Error as PdError, PdClient, INVALID_ID};
 use protobuf::Message;
 use raftstore::{
     coprocessor::dispatcher::CoprocessorHost,
-    store::{initial_region, FlowStatsReporter},
+    store::{initial_region, AutoSplitController, FlowStatsReporter},
 };
 use resource_metering::ResourceTagFactory;
 use rfstore::{
@@ -168,6 +168,8 @@ impl Node {
         coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: resource_metering::CollectorRegHandle,
         concurrency_manager: ConcurrencyManager,
     ) -> Result<()> {
         let store_id = self.id();
@@ -199,6 +201,8 @@ impl Node {
             coprocessor_host,
             importer,
             health_controller,
+            auto_split_controller,
+            collector_reg_handle,
             concurrency_manager,
         )?;
 
@@ -373,6 +377,8 @@ impl Node {
         coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: resource_metering::CollectorRegHandle,
         concurrency_manager: ConcurrencyManager,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
@@ -396,6 +402,8 @@ impl Node {
             coprocessor_host,
             importer,
             health_controller,
+            auto_split_controller,
+            collector_reg_handle,
             concurrency_manager,
         )?;
         Ok(())

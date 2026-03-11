@@ -52,7 +52,7 @@ use raftstore::{
         local_metrics::{RaftMetrics, TimeTracker},
         metrics::RaftEventDurationType,
         util::{self, is_initial_msg, is_region_initialized},
-        LocksStatus, RegionReadProgressRegistry,
+        AutoSplitController, LocksStatus, RegionReadProgressRegistry,
     },
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
@@ -150,6 +150,8 @@ impl RaftBatchSystem {
         mut coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: resource_metering::CollectorRegHandle,
         concurrency_manager: ConcurrencyManager,
     ) -> Result<()> {
         assert!(self.workers.is_none());
@@ -284,12 +286,23 @@ impl RaftBatchSystem {
             pd_client,
             self.router.clone(),
             workers.pd_worker.scheduler(),
+            auto_split_controller,
             concurrency_manager,
             workers.pd_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
             health_controller,
         );
+
+        // Register the PD worker as a CPU collector for load-based split
+        let pd_scheduler = workers.pd_worker.scheduler();
+        let _collector_guard = collector_reg_handle.register(
+            Box::new(crate::store::worker::WrappedScheduler(pd_scheduler)),
+            false, // not an observer
+        );
+        // TODO: Store the guard to prevent it from being dropped
+        std::mem::forget(_collector_guard);
+
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
 
