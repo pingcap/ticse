@@ -95,6 +95,15 @@ impl AzureFsCore {
             .build()
             .unwrap();
 
+        // Azure cross-region latency is much higher than same-region S3 (~1s vs
+        // <10ms). Increase dispatch_timeout to 30s to avoid spurious timeouts
+        // under concurrent flush load.
+        let mut conn_options = conn_options;
+        let min_azure_dispatch_timeout = Duration::from_secs(30);
+        if conn_options.dispatch_timeout.0 < min_azure_dispatch_timeout {
+            conn_options.dispatch_timeout.0 = min_azure_dispatch_timeout;
+        }
+
         let retry_options = Self::retry_options(&conn_options);
         let container_client = Self::build_container_client(&azure, &retry_options)?;
         if prefix.is_empty() {
