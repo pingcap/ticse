@@ -7,7 +7,7 @@ use test_cloud_server::{
     client::ClusterTxnClient,
     keyspace::{ClusterKeyspaceClient, KeyspaceManager, make_row_key},
 };
-use tikv_util::{info, time::Instant};
+use tikv_util::{info, time::Instant, warn};
 
 use crate::{DROP_TABLE_COUNTER, TABLE_COUNTER};
 
@@ -75,6 +75,12 @@ pub(crate) async fn pick_and_run_pending_destroy_range(
     let _guard = lock.mutex_lock().await;
 
     let tasks = keyspace_manager.pick_destroy_range_tasks(keyspace_id, gc_safepoint);
+    if tasks.is_empty() {
+        return Ok(());
+    }
+
+    let mut first_err: Option<crate::Error> = None;
+    let mut failed_tasks = Vec::new();
     for task in tasks {
         {
             let keyspace = keyspace_manager.get_keyspace_meta(keyspace_id).unwrap();
@@ -96,9 +102,25 @@ pub(crate) async fn pick_and_run_pending_destroy_range(
             "keyspace_id" => keyspace_id,
             "task" => ?task,
             "gc_safepoint" => gc_safepoint);
-        client
+        if let Err(err) = client
             .kv_unsafe_destroy_range(&start_key, &end_key, Duration::from_secs(30))
-            .await?;
+            .await
+        {
+            warn!("pick_and_run_pending_destroy_range: kv_unsafe_destroy_range failed, will retry later";
+                "keyspace_id" => keyspace_id,
+                "task" => ?task,
+                "gc_safepoint" => gc_safepoint,
+                "err" => ?err);
+            if first_err.is_none() {
+                first_err = Some(Box::new(err));
+            }
+            failed_tasks.push(task);
+        }
+    }
+
+    if !failed_tasks.is_empty() {
+        keyspace_manager.requeue_destroy_range_tasks(keyspace_id, failed_tasks);
+        return Err(first_err.unwrap());
     }
     Ok(())
 }
