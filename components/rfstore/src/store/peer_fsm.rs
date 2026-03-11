@@ -9,7 +9,7 @@ use std::{
     u64,
 };
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use itertools::Itertools;
@@ -307,10 +307,18 @@ impl<'a> PeerMsgHandler<'a> {
             }
             CasualMessage::HalfSplitRegion {
                 region_epoch,
+                start_key,
+                end_key,
                 policy,
                 source,
             } => {
-                self.on_schedule_half_split_region(region_epoch, policy, source);
+                self.on_schedule_half_split_region(
+                    region_epoch,
+                    start_key,
+                    end_key,
+                    policy,
+                    source,
+                );
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -1488,13 +1496,17 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn on_schedule_half_split_region(
         &mut self,
         region_epoch: RegionEpoch,
+        start_key: Option<Vec<u8>>,
+        end_key: Option<Vec<u8>>,
         policy: CheckPolicy,
         source: &str,
     ) {
+        let is_key_range = start_key.is_some() && end_key.is_some();
         info!(
             "on half split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
+            "is_key_range" => is_key_range,
             "policy" => ?policy,
             "source" => source,
         );
@@ -1504,6 +1516,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "not leader, skip";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
+                "is_key_range" => is_key_range,
             );
             return;
         }
@@ -1514,6 +1527,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "receive a stale halfsplit message";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
+                "is_key_range" => is_key_range,
             );
             return;
         }
@@ -1540,11 +1554,15 @@ impl<'a> PeerMsgHandler<'a> {
             );
             // The split key comes from the bucket key, which is the encoded key.
             self.schedule_ask_split(vec![split_key]);
+        } else if is_key_range {
+            // No bucket key available but a hotspot range was given — scan it.
+            self.split_by_key_range(start_key.unwrap(), end_key.unwrap());
         } else {
             warn!(
                 "no need to schedule, split key not found";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
+                "is_key_range" => is_key_range,
             );
         }
     }
@@ -1675,6 +1693,72 @@ impl<'a> PeerMsgHandler<'a> {
         }
         info!("region {} split by iterate", self.peer.tag());
         self.schedule_ask_split(keys);
+    }
+
+    /// Scan WRITE_CF in [start_key, end_key) and propose the midpoint key as a
+    /// split point.  start_key and end_key are outer (ApiV2) keys as received
+    /// from CasualMessage::HalfSplitRegion — pass them directly to set_range.
+    fn split_by_key_range(&mut self, start_key: Vec<u8>, end_key: Vec<u8>) {
+        let region_id = self.region_id();
+        let shard = match self.ctx.global.engines.kv.get_shard(region_id) {
+            Some(s) => s,
+            None => {
+                warn!(
+                    "shard not found, skip key-range half split";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "is_key_range" => true,
+                );
+                return;
+            }
+        };
+        let snap = shard.new_snap_access();
+        // new_iterator args: cf=WRITE_CF, reversed=false, all_versions=false,
+        // read_ts=None (defaults to u64::MAX when managed_ts==0), fill_cache=true.
+
+        // Pass 1: count keys in range (O(1) memory).
+        let mut iter = snap.new_iterator(0, false, false, None, true);
+        iter.set_range(Bytes::from(start_key.clone()), Bytes::from(end_key.clone()));
+        let mut total = 0usize;
+        while iter.valid() {
+            total += 1;
+            iter.next();
+        }
+
+        if total < 2 {
+            warn!(
+                "no need to schedule, split key not found";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "is_key_range" => true,
+                "range_key_count" => total,
+            );
+            return;
+        }
+
+        // Pass 2: seek forward to the midpoint key.
+        let target = total / 2;
+        let mut iter = snap.new_iterator(0, false, false, None, true);
+        iter.set_range(Bytes::from(start_key), Bytes::from(end_key));
+        let mut i = 0usize;
+        while iter.valid() {
+            if i == target {
+                // Encode as TxnKey so on_prepare_split_region can decode it with
+                // Key::from_encoded_slice(k).into_raw() — same as split_by_iterate.
+                let split_key = Key::from_raw(iter.key()).into_encoded();
+                info!(
+                    "schedule ask split from key range";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "split_key" => log_wrappers::hex_encode(&split_key),
+                    "range_key_count" => total,
+                );
+                self.schedule_ask_split(vec![split_key]);
+                return;
+            }
+            i += 1;
+            iter.next();
+        }
     }
 
     // For idle regions, we need tick to trigger switch mem-table and shrink

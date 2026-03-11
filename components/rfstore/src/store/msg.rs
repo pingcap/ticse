@@ -716,6 +716,8 @@ pub enum CasualMessage {
     /// Half split the target region.
     HalfSplitRegion {
         region_epoch: metapb::RegionEpoch,
+        start_key: Option<Vec<u8>>,
+        end_key: Option<Vec<u8>>,
         policy: pdpb::CheckPolicy,
         source: &'static str,
     },

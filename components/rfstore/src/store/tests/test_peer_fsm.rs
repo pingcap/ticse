@@ -417,6 +417,8 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
         );
@@ -438,6 +440,8 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
         );
@@ -455,6 +459,8 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
         );
@@ -485,6 +491,8 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
         );
@@ -633,6 +641,110 @@ fn test_reject_merge_when_pending_encryption_meta_change() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.check_merge_proposal(&req, None).unwrap();
     }
+}
+
+#[test]
+fn test_half_split_region_key_range() {
+    test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(TestPdRunner { sender: tx }));
+
+    let region = fsm.peer.region().clone();
+    fsm.peer.raft_group.raft.state = Leader;
+
+    // Seed 20 keys into the WRITE_CF of the region's shard so the midpoint
+    // finder has something to iterate over.
+    {
+        use kvengine::{mvcc::WRITE_CF, WriteBatch};
+        use txn_types::Key;
+
+        let shard_id = region.get_id();
+        let shard = raft_ctx
+            .global
+            .engines
+            .kv
+            .get_shard(shard_id)
+            .expect("shard must exist");
+
+        let mut wb = WriteBatch::default();
+        wb.reset(shard_id);
+        for i in 0..20u8 {
+            // Build an outer key: Key::from_raw converts the raw user key to
+            // TxnKey-encoded memcomparable form.  We pass version = i+1
+            // (must be non-zero for managed CF).
+            let raw = format!("split_test_key_{:02}", i).into_bytes();
+            let outer = Key::from_raw(&raw).into_encoded();
+            wb.put(WRITE_CF, &outer, b"v", 0, &[], (i + 1) as u64);
+        }
+        drop(shard);
+        raft_ctx.global.engines.kv.write(&mut wb, b"");
+    }
+
+    // Build key-range bounds that cover all 20 keys.
+    let start_key = {
+        use txn_types::Key;
+        Key::from_raw(b"split_test_key_00").into_encoded()
+    };
+    let end_key = {
+        use txn_types::Key;
+        Key::from_raw(b"split_test_key_99").into_encoded()
+    };
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        Some(start_key),
+        Some(end_key),
+        CheckPolicy::Scan,
+        "auto_split",
+    );
+
+    wait_for_task_completion(&pd_scheduler);
+    assert_eq!(
+        rx.len(),
+        1,
+        "expected a split task to be scheduled for the key-range path"
+    );
+}
+
+#[test]
+fn test_half_split_region_key_range_empty() {
+    test_util::init_log_for_test();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler.clone()),
+    });
+
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(TestPdRunner { sender: tx }));
+
+    let region = fsm.peer.region().clone();
+    fsm.peer.raft_group.raft.state = Leader;
+
+    // No data written — shard is empty.
+    let start_key = txn_types::Key::from_raw(b"z_no_data_start").into_encoded();
+    let end_key = txn_types::Key::from_raw(b"z_no_data_end").into_encoded();
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.on_schedule_half_split_region(
+        region.get_region_epoch().clone(),
+        Some(start_key),
+        Some(end_key),
+        CheckPolicy::Scan,
+        "auto_split",
+    );
+
+    wait_for_task_completion(&pd_scheduler);
+    assert_eq!(rx.len(), 0, "empty range must not schedule a split task");
 }
 
 #[test]
