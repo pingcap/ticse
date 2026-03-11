@@ -328,19 +328,11 @@ impl EngineCore {
                 schema_meta = Some(snap.get_schema_meta());
             }
         }
-        let schema_file = if let Some(schema_meta) = schema_meta {
+        if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
             if schema_file_id == 0 {
-                // Set schema_file to None if schema file id is 0, no need to mark tombstone.
-                None
-            } else {
-                Some(tikv_util::future::block_on_with_runtime(
-                    self.fs.get_runtime(),
-                    self.load_schema_file(schema_file_id),
-                )?)
+                ids.insert(schema_file_id, FileMeta::from_schema_meta());
             }
-        } else {
-            None
         };
 
         let tag = ShardTag::new(self.get_engine_id(), IdVer::from_change_set(&cs));
@@ -403,7 +395,6 @@ impl EngineCore {
                 "encryption_key" => ?encryption_key,
             );
         }
-        cs.schema_file = schema_file;
 
         (|| {
             fail_point!("after_load_local_files", cs.flush.is_some(), |_| {});
