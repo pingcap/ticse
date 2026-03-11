@@ -2433,6 +2433,10 @@ impl ClusterClient {
         expected_start_ts: impl Into<TimeStamp>,
         expected_lock_type: LockType,
     ) -> kvrpcpb::MvccLock {
+        // When pipelined pessimistic lock is enabled, the lock may not be visible in
+        // `LOCK_CF` immediately after `kv_pessimistic_lock` returns.
+        // Retry a bit to avoid flaky tests.
+        let expected_start_ts = expected_start_ts.into().into_inner();
         let expected_lock_type = match expected_lock_type {
             LockType::Put => kvrpcpb::Op::Put,
             LockType::Lock => kvrpcpb::Op::Lock,
@@ -2440,37 +2444,45 @@ impl ClusterClient {
             LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
         };
 
-        let mut mvcc_info = self
-            .kv_get_mvcc_by_key(key)
-            .expect("Get MVCC info failed")
-            .expect("MVCC info not found for locked key");
-        assert!(
-            mvcc_info.has_lock(),
-            "Key {:?} should be locked but is not",
-            key
+        let start_time = Instant::now_coarse();
+        let timeout = Duration::from_secs(3);
+        let mut last_mvcc_info: Option<kvrpcpb::MvccInfo> = None;
+        let mut last_lock: Option<kvrpcpb::MvccLock> = None;
+        while start_time.saturating_elapsed() < timeout {
+            let mvcc_info = self.kv_get_mvcc_by_key(key).expect("Get MVCC info failed");
+            match mvcc_info {
+                Some(mut mvcc_info) => {
+                    if !mvcc_info.has_lock() {
+                        last_mvcc_info = Some(mvcc_info);
+                        last_lock = None;
+                        sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    let lock_info = mvcc_info.take_lock();
+                    let ok = lock_info.get_start_ts() == expected_start_ts
+                        && lock_info.get_primary() == primary_key
+                        && lock_info.get_type() == expected_lock_type;
+                    if ok {
+                        return lock_info;
+                    }
+
+                    // It may observe a stale lock before the expected lock becomes visible.
+                    last_lock = Some(lock_info);
+                    last_mvcc_info = Some(mvcc_info);
+                    sleep(Duration::from_millis(10));
+                }
+                None => {
+                    last_mvcc_info = None;
+                    last_lock = None;
+                    sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        panic!(
+            "Key {:?} should be locked with start_ts {}, primary {:?}, type {:?}, but got lock {:?}, mvcc_info {:?}",
+            key, expected_start_ts, primary_key, expected_lock_type, last_lock, last_mvcc_info,
         );
-        let lock_info = mvcc_info.take_lock();
-        assert_eq!(
-            lock_info.get_start_ts(),
-            expected_start_ts.into().into_inner(),
-            "Lock start_ts mismatch for key {:?}, lock: {:?}",
-            key,
-            lock_info,
-        );
-        assert_eq!(
-            lock_info.get_primary(),
-            primary_key,
-            "Lock primary mismatch for key {:?}, lock: {:?}",
-            key,
-            lock_info,
-        );
-        assert_eq!(
-            lock_info.get_type(),
-            expected_lock_type,
-            "Lock type mismatch for key {:?}",
-            key
-        );
-        lock_info
     }
 }
 
