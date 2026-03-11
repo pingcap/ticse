@@ -221,22 +221,6 @@ pub fn try_poll<T>(mut f: impl Future<Output = T>) -> Option<T> {
     }
 }
 
-/// Block on `future` using `runtime`.
-///
-/// `tokio::runtime::Runtime::block_on` panics if called from within another
-/// Tokio runtime. This helper keeps the blocking semantics by using
-/// `tokio::task::block_in_place` when a Tokio runtime context is present.
-pub fn block_on_with_runtime<F: std::future::Future>(
-    runtime: &tokio::runtime::Runtime,
-    future: F,
-) -> F::Output {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::block_in_place(|| runtime.block_on(future))
-    } else {
-        runtime.block_on(future)
-    }
-}
-
 // Run a future with a timeout on the current thread. Returns Err if times out.
 #[allow(clippy::result_unit_err)]
 pub fn block_on_timeout<F>(fut: F, dur: std::time::Duration) -> Result<F::Output, ()>

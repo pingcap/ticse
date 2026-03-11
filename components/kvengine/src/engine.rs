@@ -601,13 +601,10 @@ impl EngineCore {
         let schema_file = (cs.get_snapshot().has_schema_meta()
             && cs.get_snapshot().get_schema_meta().get_file_id() != 0)
             .then(|| {
+                // if schema_file_id is not 0, the the change_set must have been prepared,
+                // so it's safe to get the schema file from self.schema_files directly.
                 let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
-                let runtime = self.fs.get_runtime();
-                tikv_util::future::block_on_with_runtime(
-                    runtime,
-                    self.load_schema_file(schema_file_id),
-                )
-                .unwrap()
+                self.schema_files.get(&schema_file_id).unwrap().clone()
             });
         builder.set_schema(
             cs.get_schema_version(),
