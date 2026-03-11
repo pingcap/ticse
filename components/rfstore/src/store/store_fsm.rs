@@ -545,11 +545,10 @@ impl RaftBatchSystem {
                     engines.kv.opts.max_mem_table_size,
                 );
                 let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
-                let kv_size = engines.kv.size();
+                let kv_size = kv_engine_stats.total_data_size;
                 let raft_size = engines
                     .raft
                     .get_engine_stats().disk_size;
-                // TODO: consider all the data types of the kv engine and raft engine when calculating the used size.
                 let used_size = kv_size + raft_size;
                 // Check the disk usage and update the disk usage status.
                 if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
