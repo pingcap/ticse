@@ -615,11 +615,7 @@ impl MergedEngine {
             });
             let synced_index = progress.synced_index;
             let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
-            box_try!(processor.recover_txn_file_locks(
-                &mut recover_pre_ctx,
-                synced_index,
-                progress
-            ));
+            box_try!(processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index));
 
             cop_host.on_region_changed(
                 processor.region(),
@@ -1386,7 +1382,7 @@ impl MergedEngine {
                 }
             }
 
-            info!(
+            debug!(
                 "{} recover_from_merged_raft_engine", tag;
                 "region" => ?region_state,
                 "raft_state" => ?raft_state,
