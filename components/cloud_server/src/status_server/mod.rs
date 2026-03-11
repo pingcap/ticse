@@ -171,7 +171,7 @@ struct SyncRegionByIdRequest {
     pub debug: bool,
 }
 
-use encryption_meta::{parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode};
+use encryption_meta::{parse_existing_meta, DeriveResult, EncryptionMetaGenMode};
 pub use encryption_meta::{EncryptionMetaGenRequest, EncryptionMetaGenResponse};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1779,11 +1779,7 @@ impl StatusServer {
 
         let existing_meta_bytes = shard.get_property(ENCRYPTION_META_KEY);
 
-        let existing_meta = match parse_and_validate_meta(
-            existing_meta_bytes,
-            request.keyspace_id,
-            true, // allow keyspace_id mismatch for restore compatibility
-        ) {
+        let existing_meta = match parse_existing_meta(existing_meta_bytes) {
             Ok(meta) => meta,
             Err(e) => {
                 return Ok(make_response(e.status_code(), e.to_string()));

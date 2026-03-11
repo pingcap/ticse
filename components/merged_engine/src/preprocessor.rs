@@ -38,11 +38,13 @@ impl Preprocessor {
             .unwrap_or_else(|| {
                 panic!("failed to load engine meta for region {}", region_id);
             });
+        let keyspace_id = (shard_meta.range.keyspace_id > 0 && shard_meta.inner_key_off == 0)
+            .then_some(shard_meta.range.keyspace_id);
         let encryption_key = encryption_key_from_shard_properties(
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,
-            Some(shard_meta.range.keyspace_id),
+            keyspace_id,
         );
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);

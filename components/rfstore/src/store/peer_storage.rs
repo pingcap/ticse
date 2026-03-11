@@ -853,11 +853,13 @@ impl PeerStorage {
 
     pub(crate) fn get_encryption_key(&self) -> Option<EncryptionKey> {
         let meta = self.shard_meta.as_ref()?;
+        let keyspace_id = (meta.range.keyspace_id > 0 && meta.inner_key_off == 0)
+            .then_some(meta.range.keyspace_id);
         encryption_key_from_shard_properties(
             &meta.get_properties_pb(),
             self.engines.kv.get_encryption_key_manager(),
             &self.engines.kv.get_master_key(),
-            Some(meta.range.keyspace_id),
+            keyspace_id,
         )
     }
 

@@ -243,7 +243,7 @@ impl CompactionClient {
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
-                    Some(req.keyspace_id()),
+                    req.prepend_keyspace_id(),
                 )
                 .unwrap(),
             )
@@ -414,7 +414,7 @@ impl CompactionRequest {
         if self.inner_key_off > 0 {
             return None;
         }
-        ApiV2::get_u32_keyspace_id_by_key(&self.outer_start)
+        ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).filter(|keyspace_id| *keyspace_id > 0)
     }
 
     pub fn keyspace_id(&self) -> u32 {
@@ -2449,7 +2449,7 @@ pub async fn handle_remote_compaction(
             current_data_key_from_encryption_meta_bytes(
                 encryption_key_manager,
                 &comp_req.exported_encryption_meta,
-                Some(comp_req.keyspace_id()),
+                comp_req.prepend_keyspace_id(),
             )
             .unwrap(),
         )

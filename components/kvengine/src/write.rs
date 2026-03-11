@@ -305,7 +305,7 @@ impl Engine {
                         match current_data_key_from_encryption_meta_bytes(
                             self.encryption_key_manager.clone(),
                             v.chunk(),
-                            Some(shard.range.keyspace_id),
+                            data.prepend_keyspace_id(),
                         ) {
                             Ok(key) => {
                                 shard.set_encryption_key(Some(key.clone()));

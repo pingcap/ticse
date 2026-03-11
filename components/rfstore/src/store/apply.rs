@@ -19,6 +19,7 @@ use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc,
+    snapshot_prepend_keyspace_id,
     table::{memtable::WriteBatchEntry, InnerKey},
     util::PropertiesHelper,
     ChangeSet, Engine, PendingFileType, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
@@ -55,6 +56,7 @@ use raftstore::{
     },
 };
 use rand::Rng;
+use rfengine::get_region_keyspace_id_u32;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     box_err, debug, error, info,
@@ -851,13 +853,11 @@ impl Applier {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
-                                let raw_start = raw_start_key(&self.region);
-                                let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start)
-                                    .unwrap_or_default();
                                 self.encryption_key = current_data_key_from_encryption_meta_bytes(
                                     ctx.engine.get_encryption_key_manager(),
                                     cs.get_property_value(),
-                                    Some(keyspace_id),
+                                    get_region_keyspace_id_u32(&self.region)
+                                        .filter(|keyspace_id| *keyspace_id > 0),
                                 )
                                 .ok();
                                 info!(
@@ -1284,13 +1284,11 @@ impl Applier {
             .iter()
             .find(|s| s.get_shard_id() == self.region_id())
         {
-            let raw_start = raw_start_key(&self.region);
-            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
             encryption_key_from_shard_properties(
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
-                Some(keyspace_id),
+                get_region_keyspace_id_u32(&self.region).filter(|keyspace_id| *keyspace_id > 0),
             )
         } else {
             None
@@ -1675,13 +1673,11 @@ impl Applier {
             // Applier encryption_key may be updated after branching with encryption
             // enabled.
             let snap = cs.get_restore_shard();
-            let keyspace_id =
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
             self.encryption_key = encryption_key_from_shard_properties(
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
-                Some(keyspace_id),
+                snapshot_prepend_keyspace_id(snap),
             );
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
