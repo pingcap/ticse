@@ -82,8 +82,5 @@ fn test_new_iterator_returns_error_on_index_io_failure() {
     }));
     fail::remove("local_file_read_io_error");
 
-    assert!(
-        result.is_ok(),
-        "new_iterator should not panic on index I/O error"
-    );
+    result.expect("new_iterator should not panic on index I/O error");
 }

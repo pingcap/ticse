@@ -836,6 +836,9 @@ mod tests {
 
     #[test]
     fn test_new_iterator_returns_error_on_index_io_failure() {
+        if !fail::has_failpoints() {
+            return;
+        }
         let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
         let key = b"key00";
         let value_buf = Value::encode_buf(0, &[0], 0, key);
