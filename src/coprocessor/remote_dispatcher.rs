@@ -663,19 +663,17 @@ impl RemotePatternStats {
     }
 
     fn should_offload(&self, threshold_size: usize, threshold_dur: Duration) -> bool {
-        if self.process_stats.len() < 2 {
-            COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-                .with_label_values(&["false"])
-                .inc();
-            return false;
-        }
-        let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
-        let avg_size = sum_size / self.process_stats.len();
-        let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
-        let avg_duration = sum_duration / self.process_stats.len() as u32;
-        COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.observe(avg_size as f64);
-        COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.observe(avg_duration.as_secs_f64());
-        let should_offload = avg_size > threshold_size || avg_duration > threshold_dur;
+        let should_offload = if self.process_stats.len() < 2 {
+            false
+        } else {
+            let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
+            let avg_size = sum_size / self.process_stats.len();
+            let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
+            let avg_duration = sum_duration / self.process_stats.len() as u32;
+            COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.observe(avg_size as f64);
+            COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.observe(avg_duration.as_secs_f64());
+            avg_size > threshold_size || avg_duration > threshold_dur
+        };
         COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
             .with_label_values(&[if should_offload { "true" } else { "false" }])
             .inc();
