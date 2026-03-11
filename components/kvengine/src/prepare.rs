@@ -331,7 +331,12 @@ impl EngineCore {
         if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
             if schema_file_id != 0 {
-                ids.insert(schema_file_id, FileMeta::from_schema_meta());
+                // schema file is already loaded.
+                if let Some(file) = self.schema_files.get(&schema_file_id) {
+                    cs.schema_file = Some(file.value().clone());
+                } else {
+                    ids.insert(schema_file_id, FileMeta::from_schema_meta());
+                }
             }
         };
 
@@ -661,6 +666,10 @@ impl EngineCore {
                     Arc::new(f) as _
                 })?,
         };
+        if fm.file_type == FileType::Schema {
+            let schema_file = SchemaFile::open(file.clone())?;
+            self.schema_files.insert(id, schema_file);
+        }
         cs.add_file(
             file.id(),
             file,

@@ -1552,6 +1552,13 @@ impl ShardMeta {
                 FileType::FtsDedicatedFile => {} // handled separately.
             }
         }
+        // Put schema file to the changeset to trigger load schema file.
+        if self.schema.file_id() > 0 {
+            let update_schema_file = cs.mut_update_schema_meta();
+            update_schema_file.file_id = self.schema.file_id();
+            update_schema_file.version = self.schema.file_ver();
+            update_schema_file.restore_version = self.schema.restore_ver();
+        }
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
             cs.set_parent(parent.to_change_set());
