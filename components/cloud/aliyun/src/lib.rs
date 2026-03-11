@@ -398,6 +398,21 @@ pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, Credentials
 const ALIYUN_KMS_VERSION: &str = "2016-01-20";
 const ALIYUN_KMS_DATA_KEY_SPEC: &str = "AES_256";
 
+fn build_aliyun_kms_uri(region: &str, signed_query: &str) -> Result<String, CredentialsError> {
+    if !region
+        .split('-')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(CredentialsError::new(format!(
+            "invalid aliyun kms region: {region}"
+        )));
+    }
+    Ok(format!(
+        "https://kms.{}.aliyuncs.com/?{}",
+        region, signed_query
+    ))
+}
+
 pub async fn generate_data_key(
     key_id: &str,
     region: &str,
@@ -445,7 +460,7 @@ async fn generate_data_key_with_credential(
     ];
 
     let signed_query = build_signed_query("GET", &params, cred);
-    let uri = format!("https://kms.{}.aliyuncs.com/?{}", region, signed_query);
+    let uri = build_aliyun_kms_uri(region, &signed_query)?;
 
     let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
     let request = hyper::Request::get(uri)
@@ -494,7 +509,7 @@ async fn decrypt_key_with_credential(
         ("Version", "2016-01-20"),
     ];
     let singed_query = build_signed_query("GET", &params, cred);
-    let uri = format!("https://kms.{}.aliyuncs.com/?{}", region, singed_query);
+    let uri = build_aliyun_kms_uri(region, &singed_query)?;
     let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
     let request = hyper::Request::get(uri).body(hyper::Body::empty()).unwrap();
     let resp = client.request(request).await?;
@@ -536,7 +551,9 @@ fn build_signed_query_with_timestamp(
     all_params.push(("Format", "JSON"));
     all_params.push(("SignatureMethod", "HMAC-SHA1"));
     all_params.push(("SignatureVersion", "1.0"));
-    all_params.push(("SecurityToken", cred.token().as_ref().unwrap()));
+    if let Some(token) = cred.token().as_ref() {
+        all_params.push(("SecurityToken", token));
+    }
     all_params.sort_by(|a, b| a.0.cmp(b.0));
     let canonical_query = build_query(&all_params);
     let string_to_sign = format!("{}&%2F&{}", method, percent_encode(&canonical_query));
@@ -615,6 +632,52 @@ mod tests {
         assert_eq!(
             query,
             "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SecurityToken=TOKENEXAMPLE&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=ROdlqmvSpSULNPsvOEBPy7EBhDQ%3D"
+        );
+    }
+
+    #[test]
+    fn test_build_signed_query_without_security_token() {
+        let cred = AwsCredentials::new(
+            "AKIDEXAMPLE".to_owned(),
+            "SECRETEXAMPLE".to_owned(),
+            None,
+            None,
+        );
+        let params = [
+            ("Action", "GenerateDataKey"),
+            ("KeyId", "test/key"),
+            ("KeySpec", ALIYUN_KMS_DATA_KEY_SPEC),
+            ("Version", ALIYUN_KMS_VERSION),
+        ];
+
+        let query =
+            build_signed_query_with_timestamp("GET", &params, &cred, "2017-02-10T10:10:10Z");
+        assert_eq!(
+            query,
+            "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=0baQIMlZQK0aHAeO%2Be3UisRXQOc%3D"
+        );
+    }
+
+    #[test]
+    fn test_build_aliyun_kms_uri_rejects_invalid_region() {
+        for region in [
+            "",
+            "-ap-southeast-1",
+            "ap-southeast-1-",
+            "ap--southeast-1",
+            "evil.com?",
+            "cn/hangzhou",
+        ] {
+            build_aliyun_kms_uri(region, "Action=GenerateDataKey").unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_build_aliyun_kms_uri_accepts_valid_region() {
+        let uri = build_aliyun_kms_uri("ap-southeast-1", "Action=GenerateDataKey").unwrap();
+        assert_eq!(
+            uri,
+            "https://kms.ap-southeast-1.aliyuncs.com/?Action=GenerateDataKey"
         );
     }
 
