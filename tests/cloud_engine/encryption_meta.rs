@@ -14,7 +14,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::{alloc_node_id_vec, oss::prepare_dfs, try_wait, ServerClusterBuilder};
 use tikv::config::TikvConfig;
-use tikv_util::info;
+use tikv_util::{info, time::Instant};
 use tokio::runtime::Runtime;
 
 use crate::{create_keyspace_meta, new_security_config};
@@ -834,7 +834,220 @@ fn test_conf_change_manager_first_rotate_backfills_pd_current_and_rolls_out() {
         ok,
         "Shard encryption meta should be rolled out to the new file_id"
     );
+    drop(cluster);
+    oss.graceful_shutdown();
+}
 
+#[test]
+fn test_sync_latest_encryption_meta_switch_cmek() {
+    test_util::init_log_for_test();
+
+    let keyspace_id = 1u32;
+    let encryption_context =
+        std::collections::BTreeMap::from([("ExternalId".to_owned(), "customer-42".to_owned())]);
+    let (_base_dir, mut oss, dfs_config) = prepare_dfs("test_sync_latest_encryption_meta_switch");
+    let nodes = alloc_node_id_vec(1);
+    let dfs_config_clone = dfs_config.clone();
+
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config_clone.clone();
+        conf.security = new_security_config();
+    })
+    .pd_server_cnt(1)
+    .build();
+
+    let node_id = nodes[0];
+    let status_addr = cluster.status_addr(node_id);
+    let pd_client = cluster.get_pd_client();
+
+    let encryption_cfg = KeyspaceEncryptionConfig {
+        enabled: true,
+        cmek_id: Some("random".into()),
+        vendor: Some("test".into()),
+        encryption_context: encryption_context.clone(),
+        ..Default::default()
+    };
+    pd_client
+        .set_keyspace_encryption(keyspace_id, encryption_cfg)
+        .unwrap();
+
+    let mut client = cluster.new_client();
+    client.split_keyspaces(keyspace_id..keyspace_id + 1);
+    cluster.wait_pd_region_count(3);
+
+    let region_id = {
+        let ok = try_wait(
+            || {
+                let kvengine = cluster.get_kvengine(node_id);
+                let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+                let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
+                if let Ok(region) = pd_client.get_region(&encoded_key) {
+                    if let Some(shard) = kvengine.get_shard(region.get_id()) {
+                        return shard.get_property(kvengine::ENCRYPTION_META_KEY).is_some();
+                    }
+                }
+                false
+            },
+            30,
+        );
+        assert!(ok, "Shard should have encryption meta");
+        get_region_id_for_keyspace(pd_client.as_ref(), keyspace_id)
+    };
+
+    let keyspace_prefix = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut key_before = keyspace_prefix.clone();
+    key_before.extend_from_slice(b"before-switch");
+    client.put_kv(0..1, |_| key_before.clone(), |_| b"value-before".to_vec());
+    let (before_val, _) = client.must_get_key(&key_before, Instant::now());
+    assert_eq!(before_val, b"value-before");
+
+    let (current_file_id, current_data_key_id, current_created_at) = {
+        let kvengine = cluster.get_kvengine(node_id);
+        let shard = kvengine.get_shard(region_id).unwrap();
+        let meta_bytes = shard
+            .get_property(kvengine::ENCRYPTION_META_KEY)
+            .expect("Shard should have encryption meta");
+        let mut meta = EncryptionMeta::default();
+        meta.merge_from_bytes(&meta_bytes)
+            .expect("Failed to parse shard encryption meta");
+        (
+            meta.get_current().get_file_id(),
+            meta.get_current().get_data_key_id(),
+            meta.get_current().get_created_at(),
+        )
+    };
+
+    let http_client: Client<HttpConnector> = Client::new();
+    let runtime = Runtime::new().unwrap();
+
+    let gen_url = format!("http://{}/encryption/gen-meta", status_addr);
+    let gen_body = serde_json::json!({
+        "keyspace_id": keyspace_id,
+        "region_id": region_id,
+        "mode": "switch_cmek",
+        "cmek_id": "random-2",
+        "vendor": "test",
+        "region": "us-east-1",
+        "endpoint": "test-endpoint-2"
+    });
+
+    let gen_resp = runtime.block_on(async {
+        let req = Request::post(&gen_url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(gen_body.to_string()))
+            .unwrap();
+        http_client.request(req).await.unwrap()
+    });
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+
+    let gen_body_bytes = runtime
+        .block_on(hyper::body::to_bytes(gen_resp.into_body()))
+        .unwrap();
+    let gen_response: serde_json::Value = serde_json::from_slice(&gen_body_bytes).unwrap();
+    let next_file_id = gen_response["file_id"].as_u64().unwrap();
+    assert!(gen_response.get("data_key_id").is_none());
+    assert!(gen_response.get("new_data_key_generated").is_none());
+
+    let s3_fs = kvengine::dfs::S3Fs::new(
+        dfs_config.prefix.clone(),
+        dfs_config.s3_endpoint.clone(),
+        dfs_config.s3_key_id.clone(),
+        dfs_config.s3_secret_key.clone(),
+        dfs_config.s3_region.clone(),
+        dfs_config.s3_bucket.clone(),
+    );
+    let mut opts = Options::default();
+    opts.file_type = FileType::EncryptionDict;
+    let new_meta_bytes: Bytes = s3_fs
+        .get_runtime()
+        .block_on(s3_fs.read_file(next_file_id, opts))
+        .expect("Failed to read new encryption meta from S3");
+    let mut new_meta = EncryptionMeta::default();
+    new_meta.merge_from_bytes(&new_meta_bytes).unwrap();
+    assert_eq!(new_meta.get_current().get_file_id(), next_file_id);
+    assert_eq!(
+        new_meta.get_current().get_data_key_id(),
+        current_data_key_id
+    );
+    assert_eq!(new_meta.get_current().get_created_at(), current_created_at);
+    assert_eq!(
+        cloud_encryption::master_key_encryption_context(new_meta.get_master_key()),
+        encryption_context
+    );
+    assert_eq!(new_meta.get_master_key().get_cmek_id(), "random-2");
+    assert_eq!(new_meta.get_master_key().get_region(), "us-east-1");
+    assert_eq!(new_meta.get_master_key().get_endpoint(), "test-endpoint-2");
+
+    let sync_url = format!("http://{}/encryption/sync-latest", status_addr);
+    let region = get_region_for_keyspace(pd_client.as_ref(), keyspace_id);
+    let sync_body = serde_json::json!({
+        "keyspace_id": keyspace_id,
+        "region_id": region_id,
+        "current_file_id": current_file_id,
+        "next_file_id": next_file_id,
+        "expected_region_version": region.get_region_epoch().get_version(),
+        "expected_region_conf_ver": region.get_region_epoch().get_conf_ver(),
+    });
+    let sync_resp = runtime.block_on(async {
+        let req = Request::post(&sync_url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(sync_body.to_string()))
+            .unwrap();
+        http_client.request(req).await.unwrap()
+    });
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+
+    let sync_body_bytes = runtime
+        .block_on(hyper::body::to_bytes(sync_resp.into_body()))
+        .unwrap();
+    let sync_response: serde_json::Value = serde_json::from_slice(&sync_body_bytes).unwrap();
+    assert_eq!(sync_response["file_id"].as_u64().unwrap(), next_file_id);
+    assert_eq!(
+        sync_response["data_key_id"].as_u64().unwrap(),
+        current_data_key_id as u64
+    );
+    assert!(sync_response["synced"].as_bool().unwrap());
+
+    let ok = try_wait(
+        || {
+            let kvengine = cluster.get_kvengine(node_id);
+            let Some(shard) = kvengine.get_shard(region_id) else {
+                return false;
+            };
+            let Some(meta_bytes) = shard.get_property(kvengine::ENCRYPTION_META_KEY) else {
+                return false;
+            };
+            let mut meta = EncryptionMeta::default();
+            if meta.merge_from_bytes(&meta_bytes).is_err() {
+                return false;
+            }
+            meta.get_current().get_file_id() == next_file_id
+        },
+        30,
+    );
+    assert!(ok, "Shard encryption meta should be updated after sync");
+
+    let kvengine = cluster.get_kvengine(node_id);
+    let shard = kvengine.get_shard(region_id).unwrap();
+    let synced_meta_bytes = shard
+        .get_property(kvengine::ENCRYPTION_META_KEY)
+        .expect("Shard should have encryption meta after sync");
+    assert_eq!(synced_meta_bytes.as_ref(), new_meta_bytes.as_ref());
+    let encryption_key = shard
+        .get_encryption_key()
+        .expect("Shard should have encryption key after sync");
+    assert_eq!(encryption_key.get_key_id(), current_data_key_id);
+
+    let (before_val_after_switch, _) = client.must_get_key(&key_before, Instant::now());
+    assert_eq!(before_val_after_switch, b"value-before");
+
+    let mut key_after = keyspace_prefix.clone();
+    key_after.extend_from_slice(b"after-switch");
+    client.put_kv(0..1, |_| key_after.clone(), |_| b"value-after".to_vec());
+    let (after_val, _) = client.must_get_key(&key_after, Instant::now());
+    assert_eq!(after_val, b"value-after");
+
+    drop(s3_fs);
     drop(cluster);
     oss.graceful_shutdown();
 }
