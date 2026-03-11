@@ -45,6 +45,7 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
         old_entries,
         tombs,
         kv_size,
+        total_data_size: _,
         txn_file_locks,
         columnar_levels,
         vector_indexes,

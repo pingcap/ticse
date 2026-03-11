@@ -20,7 +20,7 @@ use tikv_util::{debug, error, info};
 use crate::{
     Error,
     kv::{DuplicateEntry, SstMeta},
-    metrics::LOAD_DATA_TASK_STATE,
+    metrics::{LOAD_DATA_TASK_STATE, set_running_tasks_gauge},
     task::{LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, TaskContext},
 };
 
@@ -31,7 +31,7 @@ pub const CHECKPOINT_TMP_FILE_SUFFIX: &str = ".tmp";
 pub const CANCELLED_TASK_EXPIRE_SEC: i64 = 3 * 60 * 60; // 3h
 pub const FINISHED_TASK_EXPIRE_SEC: i64 = 3 * 60; // 3m
 pub const IDLE_TASK_EXPIRE_SEC: i64 = 3 * 24 * 60 * 60; // 3d
-pub const CLEANUP_INTERVAL_SEC: u64 = 60; // 1m
+pub const CLEANUP_INTERVAL_SEC: u64 = 15; // 15s
 
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -565,6 +565,7 @@ impl LoadDataCleanupWorker {
                     self.tracing_task_states.remove(task_id);
                 }
             }
+            set_running_tasks_gauge(self.running_tasks.len());
             std::thread::sleep(interval);
         }
     }

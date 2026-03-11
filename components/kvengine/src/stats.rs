@@ -56,6 +56,9 @@ pub struct EngineStats {
     pub old_entries: usize,
     pub tombs: usize,
     pub kv_size: u64,
+    /// Total size of all data, including SST files, blobs, columnar files,
+    /// vector indexes, and FTS files.
+    pub total_data_size: u64,
     pub txn_file_locks: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
     pub fts_levels: Vec<FtsLevelStats>,
@@ -179,12 +182,14 @@ impl super::Engine {
             engine_stats.old_entries += shard.old_entries;
             engine_stats.tombs += shard.tombs;
             engine_stats.kv_size += shard.kv_size;
+            engine_stats.total_data_size += shard.l0_table_size;
             let mut shard_file_count = shard.l0_table_count;
             for cf in 0..NUM_CFS {
                 let shard_cf_stat = &shard.cfs[cf];
                 for (level, level_stat) in shard_cf_stat.levels.iter().enumerate() {
                     engine_stats.cf_level_files[cf][level] += level_stat.num_tables;
                     engine_stats.cf_level_sizes[cf][level] += level_stat.data_size;
+                    engine_stats.total_data_size += level_stat.data_size;
                     shard_file_count += level_stat.num_tables;
                 }
             }
@@ -195,6 +200,7 @@ impl super::Engine {
                 engine_col_level.num_files += col_level.num_files;
                 engine_col_level.data_size += col_level.data_size;
                 engine_col_level.data_kv_size += col_level.data_kv_size;
+                engine_stats.total_data_size += col_level.data_size;
             }
             for (i, fts_level) in shard.fts_levels.iter().enumerate() {
                 let engine_fts_level = &mut engine_stats.fts_levels[i];
@@ -202,10 +208,12 @@ impl super::Engine {
                 engine_fts_level.num_files += fts_level.num_files;
                 engine_fts_level.data_size += fts_level.data_size;
                 engine_fts_level.pk_total += fts_level.pk_total;
+                engine_stats.total_data_size += fts_level.data_size;
             }
             engine_stats.vector_indexes.data_size += shard.vector_indexes.data_size;
             engine_stats.vector_indexes.num_files += shard.vector_indexes.num_files;
             shard_file_count += shard.vector_indexes.num_files;
+            engine_stats.total_data_size += shard.vector_indexes.data_size;
             engine_stats.tops.collect(shard, shard_file_count);
             engine_stats.ia.merge(&shard.ia);
         }
