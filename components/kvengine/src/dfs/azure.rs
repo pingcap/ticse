@@ -925,6 +925,10 @@ impl Dfs for AzureFs {
     fn get_prefix(&self) -> String {
         self.prefix.clone()
     }
+
+    fn get_storage_name(&self) -> String {
+        self.container_client.container_name().to_string()
+    }
 }
 
 fn is_status_code(err: &(dyn std::error::Error + 'static), status: StatusCode) -> bool {
