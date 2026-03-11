@@ -42,9 +42,8 @@ message VectorSearchRequest {
   // If zero, the server uses its default base beam size.
   uint32 base_beam_size = 9;
 
-  // read_only disables background fixups (split/merge) triggered by search
-  // observations. When enabled, the server must not enqueue fixups and should
-  // avoid starting any background fixup workers.
+  // read_only not only disables insert/delete but also disables background
+  // fixups (split/merge) triggered by search observations.
   bool read_only = 10;
 }
 

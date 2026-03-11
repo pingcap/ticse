@@ -17,7 +17,6 @@ use std::{
 };
 
 use dashmap::{DashMap, mapref::entry::Entry};
-use tikv_util::sys::SysQuota;
 
 use crate::{
     cache_eviction::{QueueEvictAction, QueuesByLevel, evict_one_from_queue},
@@ -27,7 +26,7 @@ use crate::{
 };
 
 /// Configuration for the process-local partition cache.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PartitionCacheConfig {
     /// Whether the cache is enabled.
     pub enabled: bool,
@@ -36,24 +35,12 @@ pub struct PartitionCacheConfig {
 }
 
 impl PartitionCacheConfig {
-    const DEFAULT_MEMORY_FRACTION_DIVISOR: u64 = 2;
-
     /// Builds a cache config from an explicit byte budget.
     pub fn from_max_bytes(max_bytes: u64) -> Self {
         Self {
             enabled: max_bytes > 0,
             max_bytes: max_bytes.min(usize::MAX as u64) as usize,
         }
-    }
-
-    fn default_max_bytes_from_memory_limit() -> u64 {
-        SysQuota::memory_limit_in_bytes() / Self::DEFAULT_MEMORY_FRACTION_DIVISOR
-    }
-}
-
-impl Default for PartitionCacheConfig {
-    fn default() -> Self {
-        Self::from_max_bytes(Self::default_max_bytes_from_memory_limit())
     }
 }
 
@@ -161,6 +148,21 @@ impl PartitionCache {
         self.cfg.enabled && self.cfg.max_bytes > 0
     }
 
+    #[inline]
+    pub(crate) fn contains(
+        &self,
+        index_key: IndexKey,
+        partition_key: PartitionKey,
+        exclude_leaf_vectors: bool,
+    ) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+
+        let cache_key = PartitionCacheKey::new(index_key, partition_key, exclude_leaf_vectors);
+        self.entries.contains_key(&cache_key)
+    }
+
     pub(crate) fn get(
         &self,
         index_key: IndexKey,
@@ -185,7 +187,28 @@ impl PartitionCache {
             return None;
         }
 
-        entry.referenced.store(true, Ordering::Relaxed);
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(entry.partition.clone())
+    }
+
+    pub(crate) fn get_unvalidated(
+        &self,
+        index_key: IndexKey,
+        partition_key: PartitionKey,
+        exclude_leaf_vectors: bool,
+    ) -> Option<Arc<Partition>> {
+        if !self.is_enabled() {
+            return None;
+        }
+
+        let cache_key = PartitionCacheKey::new(index_key, partition_key, exclude_leaf_vectors);
+        let entry = self.entries.get(&cache_key)?;
+
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
         Some(entry.partition.clone())
     }
 
@@ -451,17 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn test_partition_cache_config_default_uses_half_memory_limit() {
-        let cfg = PartitionCacheConfig::default();
-
-        assert!(cfg.enabled);
-        assert_eq!(
-            cfg.max_bytes,
-            (SysQuota::memory_limit_in_bytes() / 2).min(usize::MAX as u64) as usize
-        );
-    }
-
-    #[test]
     fn test_partition_cache_config_keeps_explicit_max_bytes() {
         let cfg = PartitionCacheConfig::from_max_bytes(1234);
 
@@ -528,6 +540,34 @@ mod tests {
     }
 
     #[test]
+    fn test_contains_matches_inserted_entry() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 16,
+        });
+        let partition_key: PartitionKey = 7;
+
+        assert!(!cache.contains(index_key(3), partition_key, false));
+        cache.insert(
+            index_key(3),
+            partition_key,
+            false,
+            1,
+            make_leaf_partition(),
+            6,
+        );
+        assert!(cache.contains(index_key(3), partition_key, false));
+        assert!(
+            !cache.contains(index_key(4), partition_key, false),
+            "index identity must be part of the cache key"
+        );
+        assert!(
+            !cache.contains(index_key(3), partition_key, true),
+            "exclude_leaf_vectors must be part of the cache key"
+        );
+    }
+
+    #[test]
     fn test_older_snapshot_miss_does_not_evict_newer_entry() {
         let cache = PartitionCache::new(PartitionCacheConfig {
             enabled: true,
@@ -546,6 +586,24 @@ mod tests {
 
         assert!(cache.get(index_key(3), partition_key, false, 1).is_none());
         assert!(cache.get(index_key(3), partition_key, false, 2).is_some());
+    }
+
+    #[test]
+    fn test_get_unvalidated_ignores_data_version() {
+        let cache = PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 16,
+        });
+        let partition_key: PartitionKey = 7;
+        let partition = make_leaf_partition();
+
+        cache.insert(index_key(3), partition_key, false, 2, partition.clone(), 6);
+
+        assert!(cache.get(index_key(3), partition_key, false, 1).is_none());
+        let found = cache
+            .get_unvalidated(index_key(3), partition_key, false)
+            .expect("expected cached partition");
+        assert!(Arc::ptr_eq(&found, &partition));
     }
 
     #[test]

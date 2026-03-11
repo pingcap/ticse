@@ -39,7 +39,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
-use bytes::{Buf, BufMut};
+use bytes::{Buf, BufMut, Bytes};
 use tidb_query_datatype::codec::table::{
     ID_LEN, INDEX_PREFIX_SEP, SEP_LEN, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
 };
@@ -306,6 +306,27 @@ pub fn decode_vector_value(data: &[u8]) -> anyhow::Result<Vector> {
     Ok(Vector::from(f32_data))
 }
 
+/// Decodes a vector value from owned bytes.
+///
+/// This fast path avoids copying in the common case by retaining the original
+/// `Vec<u8>` backing store and viewing it as `&[f32]` when alignment permits.
+pub fn decode_vector_value_owned(data: Vec<u8>) -> anyhow::Result<Vector> {
+    if data.len() % std::mem::size_of::<f32>() != 0 {
+        anyhow::bail!(
+            "vector value length {} not divisible by {}",
+            data.len(),
+            std::mem::size_of::<f32>()
+        );
+    }
+
+    let bytes = Bytes::from(data);
+    if bytemuck::try_cast_slice::<u8, f32>(bytes.as_ref()).is_ok() {
+        return Ok(Vector::from_aligned_f32_bytes(bytes));
+    }
+
+    decode_vector_value(bytes.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -319,6 +340,22 @@ mod tests {
         let encoded = encode_vector_value(vector);
         let decoded = decode_vector_value(&encoded).expect("decode should succeed");
         assert_eq!(vector.data(), decoded.as_ref().data());
+    }
+
+    #[test]
+    fn test_vector_value_owned_decode_reuses_buffer_when_aligned() {
+        let vector = VectorRef::from_f32(&[1.5, 2.5, 3.5]);
+        let encoded = encode_vector_value(vector);
+        let ptr = encoded.as_ptr();
+        let aligned = (ptr as usize) % std::mem::align_of::<f32>() == 0;
+
+        let decoded = decode_vector_value_owned(encoded).expect("decode should succeed");
+        assert_eq!(vector.data(), decoded.as_ref().data());
+
+        assert_eq!(decoded.is_bytes_backed_for_test(), aligned);
+        if aligned {
+            assert_eq!(decoded.bytes_ptr_for_test(), Some(ptr));
+        }
     }
 
     #[test]

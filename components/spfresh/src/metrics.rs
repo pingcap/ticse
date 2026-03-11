@@ -7,11 +7,6 @@
 //! (summed across all in-process indexes). This keeps gauges correct without
 //! needing per-index labels in the `spfresh` public API.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicI64, Ordering},
-};
-
 use lazy_static::lazy_static;
 use prometheus::*;
 
@@ -317,6 +312,11 @@ pub(crate) fn register() {
         .with_label_values(&["false"])
         .get();
     let _ = SPFRESH_PARTITION_CACHE_EVICT_TOTAL.get();
+    let _ = SPFRESH_PARTITION_CACHE_INVALIDATE_TOTAL
+        .with_label_values(&["stale_version"])
+        .get();
+    let _ = SPFRESH_PARTITION_CACHE_HINT_BATCH_GET_TOTAL.get();
+    let _ = SPFRESH_PARTITION_CACHE_HINT_KEYS_TOTAL.get();
     let _ = SPFRESH_PARTITION_CACHE_BYTES.get();
     let _ = SPFRESH_PARTITION_CACHE_ENTRIES.get();
 
@@ -359,32 +359,6 @@ pub(crate) fn register() {
         .with_label_values(&["err"])
         .get();
     let _ = SPFRESH_BATCH_INSERT_RETRY_TOTAL.get();
-}
-
-/// Installs metric observers on the given index instance.
-///
-/// `spfresh` supports multiple logical indexes per TiKV process, so per-index
-/// pending counts are aggregated into a single process-wide gauge by applying
-/// the delta from each index callback.
-pub(crate) fn install_for_index(index: &crate::index::Index) {
-    register();
-
-    let last_pending = Arc::new(AtomicI64::new(0));
-    index.on_pending_splits_merges({
-        let last_pending = last_pending.clone();
-        move |pending| {
-            let pending = pending.min(i64::MAX as usize) as i64;
-            let prev = last_pending.swap(pending, Ordering::Relaxed);
-            let delta = pending - prev;
-            if delta != 0 {
-                SPFRESH_FIXUP_PENDING.add(delta);
-            }
-        }
-    });
-
-    index.on_successful_split(|| {
-        SPFRESH_SPLIT_FIXUP_SUCCESS_TOTAL.inc();
-    });
 }
 
 #[inline]

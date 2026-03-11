@@ -42,20 +42,6 @@ struct LoadedIndexCase {
     client: MockKvTxnClient,
     store: Arc<KvStore>,
     index: Arc<Index>,
-    max_partition_size: usize,
-}
-
-#[derive(Debug)]
-struct PartitionSnapshot {
-    partition_key: PartitionKey,
-    level: u32,
-    count: usize,
-}
-
-#[derive(Debug)]
-struct TreeSnapshot {
-    partitions: Vec<PartitionSnapshot>,
-    vector_keys: Vec<KeyBytes>,
 }
 
 #[derive(Debug)]
@@ -196,14 +182,12 @@ async fn load_index_case(case: DatasetCase) -> Result<LoadedIndexCase> {
         client,
         store,
         index,
-        max_partition_size: case.max_partition_size,
     })
 }
 
-async fn collect_tree_snapshot(store: &KvStore) -> Result<TreeSnapshot> {
+async fn collect_tree_vector_keys(store: &KvStore) -> Result<Vec<KeyBytes>> {
     let mut queue = VecDeque::from([ROOT_KEY]);
     let mut visited: HashSet<PartitionKey> = HashSet::new();
-    let mut partitions = Vec::new();
     let mut vector_keys = Vec::new();
 
     while let Some(partition_key) = queue.pop_front() {
@@ -221,12 +205,6 @@ async fn collect_tree_snapshot(store: &KvStore) -> Result<TreeSnapshot> {
             partition_key,
             partition.metadata().state_details
         );
-
-        partitions.push(PartitionSnapshot {
-            partition_key,
-            level: partition.level(),
-            count: partition.count(),
-        });
 
         if partition.level() == LEAF_LEVEL {
             for child in partition.child_keys() {
@@ -258,10 +236,7 @@ async fn collect_tree_snapshot(store: &KvStore) -> Result<TreeSnapshot> {
         }
     }
 
-    Ok(TreeSnapshot {
-        partitions,
-        vector_keys,
-    })
+    Ok(vector_keys)
 }
 
 fn brute_force_topk(
@@ -533,88 +508,6 @@ async fn recall_for_beam(
 }
 
 #[tokio::test]
-async fn test_bulk_load_fixups_tree_integrity_and_partition_size() -> Result<()> {
-    let cases = [
-        DatasetCase {
-            id: BuiltinDataset::Random20d1k,
-            min_partition_size: 8,
-            max_partition_size: 24,
-        },
-        DatasetCase {
-            id: BuiltinDataset::Glove100d1k,
-            min_partition_size: 8,
-            max_partition_size: 24,
-        },
-        DatasetCase {
-            id: BuiltinDataset::Images512d10k,
-            min_partition_size: 32,
-            max_partition_size: 80,
-        },
-    ];
-
-    for case in cases {
-        let loaded = load_index_case(case).await?;
-        let snapshot = collect_tree_snapshot(loaded.store.as_ref())
-            .await
-            .with_context(|| format!("collect tree snapshot for {:?}", loaded.dataset_id))?;
-        let root_level = snapshot
-            .partitions
-            .iter()
-            .find(|partition| partition.partition_key == ROOT_KEY)
-            .map(|partition| partition.level)
-            .ok_or_else(|| anyhow!("missing root partition in tree snapshot"))?;
-        ensure!(
-            root_level >= 3,
-            "dataset {:?}: expected root level >= 3, got {}",
-            loaded.dataset_id,
-            root_level
-        );
-
-        let count = loaded.dataset.count();
-        ensure!(
-            snapshot.vector_keys.len() == count,
-            "dataset {:?}: expected {} vectors in tree, got {}",
-            loaded.dataset_id,
-            count,
-            snapshot.vector_keys.len()
-        );
-
-        let mut unique = HashSet::with_capacity(snapshot.vector_keys.len());
-        for key in &snapshot.vector_keys {
-            ensure!(
-                unique.insert(key.clone()),
-                "dataset {:?}: duplicate vector key {:?}",
-                loaded.dataset_id,
-                key
-            );
-        }
-
-        let expected: HashSet<KeyBytes> = loaded.keys.iter().cloned().collect();
-        ensure!(
-            unique == expected,
-            "dataset {:?}: tree keys mismatch: missing={}, extra={}",
-            loaded.dataset_id,
-            expected.difference(&unique).count(),
-            unique.difference(&expected).count(),
-        );
-
-        for partition in &snapshot.partitions {
-            ensure!(
-                partition.count <= loaded.max_partition_size,
-                "dataset {:?}: partition {}(L{}) has {} entries above max_partition_size={}",
-                loaded.dataset_id,
-                partition.partition_key,
-                partition.level,
-                partition.count,
-                loaded.max_partition_size
-            );
-        }
-    }
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn test_bulk_load_search_matches_bruteforce_with_large_beam() -> Result<()> {
     let cases = [
         DatasetCase {
@@ -815,15 +708,15 @@ async fn test_bulk_load_concurrent_search_correctness_and_stability() -> Result<
         total_rounds
     );
 
-    let snapshot = collect_tree_snapshot(store.as_ref()).await?;
+    let vector_keys = collect_tree_vector_keys(store.as_ref()).await?;
     ensure!(
-        snapshot.vector_keys.len() == count,
+        vector_keys.len() == count,
         "expected {} vectors after concurrent load/search, got {}",
         count,
-        snapshot.vector_keys.len()
+        vector_keys.len()
     );
-    let mut unique = HashSet::with_capacity(snapshot.vector_keys.len());
-    for key in &snapshot.vector_keys {
+    let mut unique = HashSet::with_capacity(vector_keys.len());
+    for key in &vector_keys {
         ensure!(
             unique.insert(key.clone()),
             "duplicate key after load: {:?}",

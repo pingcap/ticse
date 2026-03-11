@@ -304,67 +304,87 @@ impl VectorSearchManager {
             .with_label_values(&["permit"])
             .observe(permit_micros as f64);
 
-        // Load persisted index config (must exist).
-        let config_start = Instant::now_coarse();
-        let (cfg_value, cfg) = self
-            .load_persisted_index_config(
-                req.get_keyspace_id(),
-                req.get_table_id(),
-                req.get_index_id(),
-            )
-            .await?;
+        let index_key = IndexKey {
+            keyspace_id: req.get_keyspace_id(),
+            table_id: req.get_table_id(),
+            index_id: req.get_index_id(),
+        };
 
-        if cfg.dims == 0 {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "invalid index config: dims must be > 0".to_string(),
-            ));
-        }
-        if cfg.dims != query_dims {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "query dims mismatch: expected {}, got {}",
-                    cfg.dims, query_dims
-                ),
-            ));
-        }
+        // Hot path: if the index is already loaded in-process, avoid re-reading
+        // and parsing the persisted JSON config on every request. This can be
+        // a significant overhead under high concurrency.
+        let loaded_start = Instant::now_coarse();
+        let loaded = self.index_manager.get_loaded(index_key).await;
 
-        let query_vector = decode_f32_le_bytes(&query_vector_f32_le, query_dims)?;
-        let allow_fixups = !req.get_read_only();
+        let (active, metric, query_vector, read_only) = if let Some(active) = loaded {
+            let index_open_micros = duration_to_micros_u64(loaded_start.saturating_elapsed());
+            stats.set_index_open_micros(index_open_micros);
+            SPFRESH_SEARCH_STAGE_MICROS
+                .with_label_values(&["index_open_hit"])
+                .observe(index_open_micros as f64);
 
-        let metric = parse_distance_metric(&cfg.distance_metric)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let options = build_spfresh_index_options(&cfg.index_options)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let config_micros = duration_to_micros_u64(config_start.saturating_elapsed());
-        stats.set_config_micros(config_micros);
-        SPFRESH_SEARCH_STAGE_MICROS
-            .with_label_values(&["config"])
-            .observe(config_micros as f64);
+            let config_start = Instant::now_coarse();
+            validate_dims(active.index.dims(), query_dims)?;
 
-        let open_index_start = Instant::now_coarse();
-        let active = self
-            .open_index(
-                IndexKey {
-                    keyspace_id: req.get_keyspace_id(),
-                    table_id: req.get_table_id(),
-                    index_id: req.get_index_id(),
-                },
-                IndexInitConfig {
-                    dims: cfg.dims,
-                    distance_metric: metric,
-                    seed: cfg.seed,
-                    options,
-                    index_config_value: cfg_value,
-                },
-            )
-            .await?;
-        let index_open_micros = duration_to_micros_u64(open_index_start.saturating_elapsed());
-        stats.set_index_open_micros(index_open_micros);
-        SPFRESH_SEARCH_STAGE_MICROS
-            .with_label_values(&["index_open"])
-            .observe(index_open_micros as f64);
+            let query_vector = decode_f32_le_bytes(&query_vector_f32_le, query_dims)?;
+            let read_only = req.get_read_only();
+            let metric = active.index.distance_metric();
+
+            let config_micros = duration_to_micros_u64(config_start.saturating_elapsed());
+            stats.set_config_micros(config_micros);
+            SPFRESH_SEARCH_STAGE_MICROS
+                .with_label_values(&["config"])
+                .observe(config_micros as f64);
+
+            (active, metric, query_vector, read_only)
+        } else {
+            // Cold path: load persisted index config (must exist) and open the
+            // index in read-only mode.
+            let config_start = Instant::now_coarse();
+            let (cfg_value, cfg) = self
+                .load_persisted_index_config(
+                    index_key.keyspace_id,
+                    index_key.table_id,
+                    index_key.index_id,
+                )
+                .await?;
+
+            validate_dims(cfg.dims, query_dims)?;
+
+            let query_vector = decode_f32_le_bytes(&query_vector_f32_le, query_dims)?;
+            let read_only = req.get_read_only();
+
+            let metric = parse_distance_metric(&cfg.distance_metric)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let options = build_spfresh_index_options(&cfg.index_options)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let config_micros = duration_to_micros_u64(config_start.saturating_elapsed());
+            stats.set_config_micros(config_micros);
+            SPFRESH_SEARCH_STAGE_MICROS
+                .with_label_values(&["config"])
+                .observe(config_micros as f64);
+
+            let open_index_start = Instant::now_coarse();
+            let active = self
+                .open_index(
+                    index_key,
+                    IndexInitConfig {
+                        dims: cfg.dims,
+                        distance_metric: metric,
+                        seed: cfg.seed,
+                        options,
+                        index_config_value: cfg_value,
+                    },
+                )
+                .await?;
+            let index_open_micros = duration_to_micros_u64(open_index_start.saturating_elapsed());
+            stats.set_index_open_micros(index_open_micros);
+            SPFRESH_SEARCH_STAGE_MICROS
+                .with_label_values(&["index_open_miss"])
+                .observe(index_open_micros as f64);
+
+            (active, metric, query_vector, read_only)
+        };
 
         let max_results = (top_k as usize)
             .checked_mul(oversample_factor as usize)
@@ -381,7 +401,7 @@ impl VectorSearchManager {
             query_vector,
             max_results,
             effective_beam as usize,
-            allow_fixups,
+            read_only,
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -812,6 +832,25 @@ fn parse_query_dims(bytes: &[u8]) -> Result<usize, (StatusCode, String)> {
     Ok(bytes.len() / 4)
 }
 
+fn validate_dims(expected_dims: usize, query_dims: usize) -> Result<(), (StatusCode, String)> {
+    if expected_dims == 0 {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid index: dims must be > 0".to_string(),
+        ));
+    }
+    if expected_dims != query_dims {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "query dims mismatch: expected {}, got {}",
+                expected_dims, query_dims
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn decode_f32_le_bytes(bytes: &[u8], dims: usize) -> Result<Vec<f32>, (StatusCode, String)> {
     if dims == 0 {
         return Err((
@@ -856,7 +895,7 @@ async fn search_candidates(
     query_vector: Vec<f32>,
     max_results: usize,
     beam_size: usize,
-    allow_fixups: bool,
+    read_only: bool,
 ) -> Result<(Vec<Candidate>, spfresh::search_set::SearchStats), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     store
@@ -866,9 +905,15 @@ async fn search_candidates(
                 let tx = tx;
                 let query_vector = query_vector;
                 Box::pin(async move {
+                    if read_only {
+                        // Skipping `Hints` version validation avoids an extra TiKV `batch_get`
+                        // on the hot path when read only.
+                        txn.set_search_process_cache_validation(false);
+                    }
+
                     let query_vec = VectorRef::from_f32(&query_vector);
                     let mut opts = SearchOptions::new(beam_size);
-                    opts.allow_fixups = allow_fixups;
+                    opts.allow_fixups = !read_only;
                     let mut ctx = SearchContext::new(txn, metric, LEAF_LEVEL);
                     let mut set = SearchSet::new();
                     set.max_results = max_results;

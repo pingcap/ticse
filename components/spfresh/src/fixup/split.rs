@@ -551,9 +551,7 @@ impl FixupWorker {
             )
             .await?;
 
-            if let Some(cb) = &self.fp.on_successful_split.get() {
-                cb();
-            }
+            self.fp.record_successful_split_fixup();
         }
 
         if metadata.state_details.state == PartitionState::AddingLevel {
@@ -567,9 +565,7 @@ impl FixupWorker {
             self.update_metadata(partition_key, &metadata, &expected)
                 .await?;
 
-            if let Some(cb) = &self.fp.on_successful_split.get() {
-                cb();
-            }
+            self.fp.record_successful_split_fixup();
         }
 
         Ok(())
@@ -1226,9 +1222,7 @@ impl FixupWorker {
         {
             Ok(()) => {}
             Err(store_error::Error::ConditionFailed(reason)) => {
-                return Err(FixupError::Aborted(format!(
-                    "partition metadata was updated concurrently: {reason}"
-                )));
+                return Err(FixupError::RetryableAborted(reason));
             }
             Err(e) => return Err(map_store_error(e)),
         }
@@ -2748,7 +2742,7 @@ mod tests {
         next.state_details.make_draining_for_split(123, 456);
         let res = ctx.worker.update_metadata(p_key, &next, &expected).await;
         assert!(
-            matches!(res, Err(FixupError::Aborted(_))),
+            matches!(res, Err(FixupError::RetryableAborted(_))),
             "unexpected split result: {:?}",
             res
         );

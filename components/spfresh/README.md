@@ -112,13 +112,20 @@ async fn demo() -> Result<()> {
                     let mut ctx = IndexContext::new(txn, index.distance_metric(), LEAF_LEVEL);
                     let mut set = SearchSet::new();
                     set.max_results = 5;
+                    set.include_vectors = false;
+                    set.return_original_vectors = false;
 
                     index
                         .search(
                             &mut ctx,
                             VectorRef::from_f32(&[1.0, 2.0, 3.0, 4.0]),
                             &mut set,
-                            SearchOptions::new(32),
+                            {
+                                let mut opts = SearchOptions::new(32);
+                                // Read-only search should avoid enqueuing fixups on the hot path.
+                                opts.allow_fixups = false;
+                                opts
+                            },
                         )
                         .await?;
 
@@ -137,7 +144,8 @@ async fn demo() -> Result<()> {
 ## Important Runtime Notes
 
 - `SearchSet::max_results` defaults to `0`; set it explicitly before calling `pop_results()`.
-- `SearchOptions::allow_fixups` defaults to `true`. Disable it only for special flows/tests.
+- `SearchSet::include_vectors` defaults to `true`. Set `include_vectors=false` (and typically `return_original_vectors=false`) when callers only need keys + distances.
+- `SearchOptions::allow_fixups` defaults to `true`. For latency-sensitive read-only searches, set it to `false` to avoid enqueuing fixups on the hot path.
 - `IndexOptions` does not implement `Default`; provide all fields.
 - `Index::new` fills only a subset of zero values:
   - `min_partition_size`, `max_partition_size`, `base_beam_size`

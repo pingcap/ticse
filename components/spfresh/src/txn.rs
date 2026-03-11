@@ -75,6 +75,19 @@ pub trait Txn: Send {
     /// Implementations may ignore this hint.
     fn enable_txn_partition_cache(&mut self) {}
 
+    /// Controls whether snapshot searches validate process-local
+    /// partition-cache hits via `PartitionMetaItem::Hints`
+    /// (`Hints.data_version`).
+    ///
+    /// When disabled (`validate=false`), cached partitions are used directly
+    /// (if present) without reading hints for version validation. This is only
+    /// correctness-safe when the index is guaranteed immutable for the
+    /// lifetime of this transaction (for example, an offline read-only
+    /// benchmark with no concurrent writers).
+    ///
+    /// Implementations may ignore this hint.
+    fn set_search_process_cache_validation(&mut self, _validate: bool) {}
+
     /// Returns metadata for the given partition.
     /// If `for_update` is true, the store may perform locking.
     async fn get_partition_metadata(

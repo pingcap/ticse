@@ -3,8 +3,8 @@
 use std::{
     collections::HashSet,
     sync::{
-        Arc, OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -104,11 +104,6 @@ pub struct FixupProcessor {
     /// generator should be used by the fixup processor. This is useful in
     /// testing.
     pub(crate) seed: u64,
-    /// `on_successful_split` is called when a partition is split without error.
-    pub(crate) on_successful_split: OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    /// `on_pending_splits_merges` is called when a split or merge fixup is
-    /// added or removed to/from the queue.
-    pub(crate) on_pending_splits_merges: OnceLock<Arc<dyn Fn(usize) + Send + Sync>>,
 
     // These fields can be accessed on any task.
     /// `fixups_tx` is an ordered list of fixups to process.
@@ -126,20 +121,24 @@ pub struct FixupProcessor {
     /// under-report under contention.
     pending_fixups_len: AtomicUsize,
 
+    /// Number of successful split fixups completed by this processor's index.
+    ///
+    /// This is maintained per index instance so tests can assert split behavior
+    /// without relying on process-wide Prometheus counters (which are shared
+    /// across concurrently running tests).
+    split_fixup_success_total: AtomicU64,
+
+    /// Last value used to update `SPFRESH_FIXUP_PENDING` via per-processor
+    /// deltas, keeping the exported gauge as a process-wide aggregate without
+    /// per-index labels.
+    pending_fixups_metric_last: AtomicI64,
+
     /// `inner` contains fields that must be protected by a mutex.
     inner: Mutex<FixupProcessorInner>,
 
     /// Notifies the worker manager that new fixups are available or worker
     /// configuration has changed.
     worker_notify: Notify,
-
-    /// Serializes `on_pending_splits_merges` callback invocations and preserves
-    /// their order relative to `pending_fixups` mutations.
-    ///
-    /// This lock is acquired while holding `inner` and held for the duration of
-    /// the callback, so the callback must be fast and must not block on any
-    /// fixup-processor methods that require `inner`.
-    pending_cb_lock: std::sync::Mutex<()>,
 }
 
 struct FixupProcessorInner {
@@ -204,20 +203,21 @@ impl FixupProcessor {
         });
 
         let pending_fixups_len = AtomicUsize::new(0);
+        let split_fixup_success_total = AtomicU64::new(0);
+        let pending_fixups_metric_last = AtomicI64::new(0);
 
         FixupProcessor {
             shutdown,
             index,
             seed,
-            on_successful_split: OnceLock::new(),
-            on_pending_splits_merges: OnceLock::new(),
             fixups_tx,
             fixups_rx,
             max_fixups,
             pending_fixups_len,
+            split_fixup_success_total,
+            pending_fixups_metric_last,
             inner,
             worker_notify: Notify::new(),
-            pending_cb_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -359,6 +359,16 @@ impl FixupProcessor {
         self.pending_fixups_len.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn split_fixup_success_count(&self) -> u64 {
+        self.split_fixup_success_total.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_successful_split_fixup(&self) {
+        self.split_fixup_success_total
+            .fetch_add(1, Ordering::Relaxed);
+        crate::metrics::SPFRESH_SPLIT_FIXUP_SUCCESS_TOTAL.inc();
+    }
+
     fn queue_state_locked(&self, inner: &FixupProcessorInner) -> FixupQueueState {
         FixupQueueState {
             max_fixups: self.max_fixups,
@@ -387,31 +397,15 @@ impl FixupProcessor {
     }
 
     #[inline]
-    fn lock_pending_cb_guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        match self.pending_cb_lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                let guard = poisoned.into_inner();
-                self.pending_cb_lock.clear_poison();
-                guard
-            }
+    fn update_pending_fixups_metric(&self, pending_len: usize) {
+        let pending_len = pending_len.min(i64::MAX as usize) as i64;
+        let prev = self
+            .pending_fixups_metric_last
+            .swap(pending_len, Ordering::Relaxed);
+        let delta = pending_len - prev;
+        if delta != 0 {
+            crate::metrics::SPFRESH_FIXUP_PENDING.add(delta);
         }
-    }
-
-    /// `on_successful_split` sets a callback function that's invoked when a
-    /// partition is split without error.
-    pub fn on_successful_split(&self, f: impl Fn() + Send + Sync + 'static) {
-        let _ = self.on_successful_split.set(Arc::new(f));
-    }
-
-    /// `on_pending_splits_merges` sets a callback function that's invoked when
-    /// the number of pending split/merge fixups changes.
-    ///
-    /// This is used for metrics/observability and in tests. The callback must
-    /// be fast and non-blocking; it may run on hot paths that enqueue or retire
-    /// fixups.
-    pub fn on_pending_splits_merges(&self, f: impl Fn(usize) + Send + Sync + 'static) {
-        let _ = self.on_pending_splits_merges.set(Arc::new(f));
     }
 
     /// `add_split` enqueues a split fixup.
@@ -450,34 +444,35 @@ impl FixupProcessor {
 
     /// `process` waits until all pending fixups have been processed.
     pub async fn process(&self, mut close_rx: tokio::sync::watch::Receiver<()>) {
-        let fixups_done = {
-            let mut inner = self.inner.lock().await;
-            if inner.pending_fixups.is_empty() {
-                return;
-            }
-            let fixups_done = inner
-                .fixups_done
-                .get_or_insert_with(|| Arc::new(Notify::new()))
-                .clone();
+        loop {
+            let fixups_done = {
+                let mut inner = self.inner.lock().await;
+                if inner.pending_fixups.is_empty() {
+                    return;
+                }
+                let fixups_done = inner
+                    .fixups_done
+                    .get_or_insert_with(|| Arc::new(Notify::new()))
+                    .clone();
 
-            if let Some(s) = inner.suspended.clone() {
-                s.notify_waiters();
-                inner.suspended = Some(Arc::new(Notify::new()));
+                if let Some(s) = inner.suspended.clone() {
+                    s.notify_waiters();
+                    inner.suspended = Some(Arc::new(Notify::new()));
+                };
+                fixups_done
             };
-            fixups_done
-        };
 
-        tokio::select! {
-            _ = fixups_done.notified() => {},
-            _ = self.shutdown.cancelled() => {},
-            _ = close_rx.changed() => {},
+            tokio::select! {
+                _ = fixups_done.notified() => {},
+                _ = self.shutdown.cancelled() => return,
+                _ = close_rx.changed() => return,
+            }
         }
     }
 
     /// `discard` pops all unprocessed fixups from the queue.
     pub async fn discard(&self) {
-        let cb = self.on_pending_splits_merges.get().cloned();
-        let (pending_len, _cb_guard) = {
+        let pending_len = {
             let mut inner = self.inner.lock().await;
             self.discard_fixups_locked(&mut inner);
             if inner.pending_fixups.is_empty() {
@@ -485,13 +480,9 @@ impl FixupProcessor {
                     done.notify_waiters();
                 }
             }
-            let pending_len = inner.pending_fixups.len();
-            let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
-            (pending_len, cb_guard)
+            inner.pending_fixups.len()
         };
-        if let Some(cb) = cb {
-            cb(pending_len);
-        }
+        self.update_pending_fixups_metric(pending_len);
 
         self.worker_notify.notify_one();
     }
@@ -504,8 +495,7 @@ impl FixupProcessor {
             return;
         }
 
-        let cb = self.on_pending_splits_merges.get().cloned();
-        let (pending_len, _cb_guard) = {
+        let pending_len = {
             let mut inner = self.inner.lock().await;
 
             // Check whether fixup limit has been reached.
@@ -553,14 +543,10 @@ impl FixupProcessor {
 
             crate::metrics::SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS.inc();
 
-            let pending_len = inner.pending_fixups.len();
-            let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
-            (pending_len, cb_guard)
+            inner.pending_fixups.len()
         };
 
-        if let Some(cb) = cb {
-            cb(pending_len);
-        }
+        self.update_pending_fixups_metric(pending_len);
 
         self.worker_notify.notify_one();
     }
@@ -641,8 +627,7 @@ impl FixupProcessor {
 
     /// Marks `to_remove` as completed and updates internal accounting.
     pub async fn remove_fixup(&self, to_remove: Fixup) {
-        let cb = self.on_pending_splits_merges.get().cloned();
-        let (pending_len, _cb_guard) = {
+        let pending_len = {
             let mut inner = self.inner.lock().await;
             if let Some(key) = &to_remove.cached_key {
                 inner.pending_fixups.remove(key);
@@ -666,14 +651,9 @@ impl FixupProcessor {
                 }
             }
 
-            let pending_len = inner.pending_fixups.len();
-            let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
-            (pending_len, cb_guard)
+            inner.pending_fixups.len()
         };
-
-        if let Some(cb) = cb {
-            cb(pending_len);
-        }
+        self.update_pending_fixups_metric(pending_len);
     }
 
     /// Removes a fixup from the pending set without completing it.
@@ -683,8 +663,7 @@ impl FixupProcessor {
     /// accounting must be updated to avoid permanently blocking `process()` and
     /// deduplicating future fixups for the same key.
     pub(crate) async fn abandon_fixup(&self, key: FixupKey) {
-        let cb = self.on_pending_splits_merges.get().cloned();
-        let (pending_len, _cb_guard) = {
+        let pending_len = {
             let mut inner = self.inner.lock().await;
             inner.pending_fixups.remove(&key);
             self.pending_fixups_len
@@ -706,14 +685,9 @@ impl FixupProcessor {
                 }
             }
 
-            let pending_len = inner.pending_fixups.len();
-            let cb_guard = cb.as_ref().map(|_| self.lock_pending_cb_guard());
-            (pending_len, cb_guard)
+            inner.pending_fixups.len()
         };
-
-        if let Some(cb) = cb {
-            cb(pending_len);
-        }
+        self.update_pending_fixups_metric(pending_len);
     }
 
     /// Drains any queued fixups from the channel and removes them from
@@ -735,10 +709,19 @@ impl FixupProcessor {
     }
 }
 
+impl Drop for FixupProcessor {
+    fn drop(&mut self) {
+        let last = self.pending_fixups_metric_last.swap(0, Ordering::Relaxed);
+        if last != 0 {
+            crate::metrics::SPFRESH_FIXUP_PENDING.add(-last);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::{AtomicBool, AtomicI32, Ordering},
+        sync::atomic::{AtomicI32, Ordering},
         time::Duration,
     };
 
@@ -827,42 +810,6 @@ mod tests {
             .expect("next_fixup should return on shutdown")
             .unwrap();
         assert!(next.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_pending_callback_lock_poisoning_does_not_cascade() {
-        let shutdown = CancellationToken::new();
-        let index = new_test_index().await;
-        let fp = Arc::new(FixupProcessor::new(
-            shutdown,
-            Arc::downgrade(&index),
-            SEED,
-            index.options.is_deterministic,
-            index.options.max_fixups,
-        ));
-
-        let panicked = Arc::new(AtomicBool::new(false));
-        let panicked_clone = panicked.clone();
-        fp.on_pending_splits_merges(move |_| {
-            if !panicked_clone.swap(true, Ordering::Relaxed) {
-                panic!("poison on_pending_splits_merges callback");
-            }
-        });
-
-        let fp_clone = fp.clone();
-        let first = tokio::spawn(async move {
-            fp_clone.add_split(1, 2, false).await;
-        })
-        .await;
-        assert!(first.is_err());
-        assert!(first.unwrap_err().is_panic());
-
-        let fp_clone = fp.clone();
-        tokio::spawn(async move {
-            fp_clone.add_split(1, 3, false).await;
-        })
-        .await
-        .expect("second add_split should not panic");
     }
 
     #[tokio::test]

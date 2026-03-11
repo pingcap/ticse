@@ -7,7 +7,7 @@ use crate::{
     childkey::ChildKey,
     partition_meta::{Level, PartitionKey, PartitionMetadata},
     search_set::{SearchResult, SearchSet},
-    vector::measure_distance,
+    vector::{cosine_distance_unit, dot, l2_squared, measure_distance},
 };
 
 /// RootKey is the well-known identifier for the root partition. All non-root
@@ -242,39 +242,118 @@ impl Partition {
         let centroid = self.metadata.centroid.as_ref();
 
         // Calculate distances for all vectors in the partition.
-        for (vector, child_key) in self.vectors.iter().zip(self.child_keys.iter()) {
-            if let Some(ref match_key) = match_key {
-                match child_key {
-                    ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
-                    _ => continue,
+        match distance_metric {
+            DistanceMetric::L2Squared => {
+                for (vector, child_key) in self.vectors.iter().zip(self.child_keys.iter()) {
+                    if let Some(ref match_key) = match_key {
+                        match child_key {
+                            ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
+                            _ => continue,
+                        }
+                    }
+
+                    let vector_ref = vector.as_ref();
+                    let query_distance = l2_squared(query_vector, vector_ref);
+
+                    // Calculate centroid distance if needed.
+                    let centroid_distance = if include_centroid_distances {
+                        l2_squared(centroid, vector_ref)
+                    } else {
+                        0.0
+                    };
+
+                    // Create search result.
+                    let result = SearchResult {
+                        query_distance,
+                        error_bound: 0.0, // No error bound without quantization
+                        centroid_distance,
+                        parent_partition_key: partition_key,
+                        child_key: child_key.clone(),
+                        vector: if include_vectors {
+                            Some(vector.clone())
+                        } else {
+                            None
+                        },
+                    };
+
+                    // Add to search set
+                    search_set.add(result);
                 }
             }
+            DistanceMetric::InnerProduct => {
+                for (vector, child_key) in self.vectors.iter().zip(self.child_keys.iter()) {
+                    if let Some(ref match_key) = match_key {
+                        match child_key {
+                            ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
+                            _ => continue,
+                        }
+                    }
 
-            let query_distance = measure_distance(distance_metric, query_vector, vector.as_ref());
+                    let vector_ref = vector.as_ref();
+                    let query_distance = -dot(query_vector, vector_ref);
 
-            // Calculate centroid distance if needed.
-            let centroid_distance = if include_centroid_distances {
-                measure_distance(distance_metric, centroid, vector.as_ref())
-            } else {
-                0.0
-            };
+                    // Calculate centroid distance if needed.
+                    let centroid_distance = if include_centroid_distances {
+                        -dot(centroid, vector_ref)
+                    } else {
+                        0.0
+                    };
 
-            // Create search result.
-            let result = SearchResult {
-                query_distance,
-                error_bound: 0.0, // No error bound without quantization
-                centroid_distance,
-                parent_partition_key: partition_key,
-                child_key: child_key.clone(),
-                vector: if include_vectors {
-                    Some(vector.clone())
-                } else {
-                    None
-                },
-            };
+                    // Create search result.
+                    let result = SearchResult {
+                        query_distance,
+                        error_bound: 0.0, // No error bound without quantization
+                        centroid_distance,
+                        parent_partition_key: partition_key,
+                        child_key: child_key.clone(),
+                        vector: if include_vectors {
+                            Some(vector.clone())
+                        } else {
+                            None
+                        },
+                    };
 
-            // Add to search set
-            search_set.add(result);
+                    // Add to search set
+                    search_set.add(result);
+                }
+            }
+            DistanceMetric::Cosine => {
+                for (vector, child_key) in self.vectors.iter().zip(self.child_keys.iter()) {
+                    if let Some(ref match_key) = match_key {
+                        match child_key {
+                            ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
+                            _ => continue,
+                        }
+                    }
+
+                    let vector_ref = vector.as_ref();
+                    let query_distance = cosine_distance_unit(query_vector, vector_ref);
+
+                    // Calculate centroid distance if needed.
+                    let centroid_distance = if include_centroid_distances {
+                        measure_distance(DistanceMetric::Cosine, centroid, vector_ref)
+                    } else {
+                        0.0
+                    };
+
+                    // Create search result.
+                    let result = SearchResult {
+                        query_distance,
+                        error_bound: 0.0, // No error bound without quantization
+                        centroid_distance,
+                        parent_partition_key: partition_key,
+                        child_key: child_key.clone(),
+                        vector: if include_vectors {
+                            Some(vector.clone())
+                        } else {
+                            None
+                        },
+                    };
+
+                    // Add to search set
+                    search_set.add(result);
+                }
+            }
         }
 
         Ok(count)

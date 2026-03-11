@@ -106,6 +106,14 @@ Vector entries live under the same index prefix:
   - Key: `[index_prefix][partition_key][level][primary_key_bytes]`
   - Value: encoded `f32` bytes (vector in storage/ROT space)
 
+Read-path decoding notes:
+
+- When loading partitions via `scan`, `encoding::decode_vector_value_owned` may retain the raw value
+  buffer and store vectors as bytes-backed `Vector` values when alignment permits. This avoids an
+  extra `Vec<f32>` allocation and memcpy in cache-miss / warmup paths.
+- If callers need to mutate a decoded vector, `Vector::as_mut_slice` will materialize the bytes-backed
+  representation into an owned `Vec<f32>`.
+
 ## 4. State machine and fixups
 
 ### 4.1 Partition states in active use
@@ -238,9 +246,12 @@ All persisted vectors are in transformed (ROT) space.
 
 Normalization behavior:
 
-- `Cosine`: transformed query and insert vectors are normalized.
+- `Cosine`: transformed query and insert vectors are normalized; routing centroids are stored as unit vectors.
 - `InnerProduct`: routing centroids are normalized (spherical routing), leaf vectors are not globally normalized by default.
 - `L2Squared`: no normalization.
+
+For spherical metrics (`Cosine` and `InnerProduct`), note that `PartitionMetadata.centroid` is a mean centroid
+and is not guaranteed to be unit-normalized; only routing centroids stored inside partitions are normalized.
 
 Do not mix original-space and ROT-space vectors in the same partition payload.
 
@@ -287,8 +298,9 @@ and total capacity comes from worker config.
 The current process cache implementation is intentionally read-optimized:
 
 - entries live in a concurrent `DashMap`,
-- `get` only performs map lookup, `Hints.data_version` validation, and flips a
-  per-entry reference bit,
+- `get` only performs map lookup, `Hints.data_version` validation, and sets a
+  per-entry reference bit (only on false->true transitions to reduce write
+  contention),
 - insertion/eviction serializes on a small mutex-protected state block,
 - eviction uses per-level second-chance FIFO queues, scanned from low level to
   high level, so partitions closer to the root are protected more strongly.
@@ -301,8 +313,11 @@ Cache-hit validation additionally checks:
 
 - `Hints.data_version`.
 
-Snapshot-cache lookups still batch-read `Hints` for version validation before a
-cache hit can be confirmed.
+Snapshot-cache lookups batch-read `Hints` for version validation only when an
+in-memory cache entry exists for that partition key (unless a caller explicitly
+disables validation for read-only, immutable-index workloads via
+`Txn::set_search_process_cache_validation(false)`). Cold-cache misses fetch
+`State+Centroid+Hints` together before scanning vectors.
 
 `Hints.data_version` is set to the transaction start timestamp version when writing hints, and is bumped on:
 
@@ -327,14 +342,12 @@ It is not an exact source of truth.
 - `get_or_init`: may initialize missing index-config value.
 - `get_or_load`: read-only loading path; validates existing config and returns `IndexNotFound` if config is missing.
 
-Both paths validate index config consistency and install metrics callbacks on load.
+Both paths validate index config consistency and ensure `spfresh` metrics are registered on load.
 
 ## 10. Observability and debugging
 
 Useful hooks:
 
-- `Index::on_successful_split`
-- `Index::on_pending_splits_merges`
 - `FixupProcessor::pending_count`
 - `FixupProcessor::queue_state`
 

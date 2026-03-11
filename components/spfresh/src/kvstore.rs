@@ -17,7 +17,7 @@ use crate::{
     childkey::ChildKey,
     encoding::{
         PartitionMetaItem, decode_partition_centroid_value, decode_partition_hints_value,
-        decode_partition_state_value, decode_vector_value, encode_end_vector_key,
+        decode_partition_state_value, decode_vector_value_owned, encode_end_vector_key,
         encode_index_key_prefix, encode_index_metadata_key, encode_partition_centroid_value,
         encode_partition_hints_value, encode_partition_meta_item_key, encode_partition_state_value,
         encode_start_vector_key, encode_vector_key, encode_vector_value,
@@ -790,7 +790,7 @@ impl crate::store::Store for KvStore {
                     ChildKey::VectorKey(key_suffix)
                 };
 
-                let vector = decode_vector_value(&value).map_err(|e| {
+                let vector = decode_vector_value_owned(value).map_err(|e| {
                     Error::Other(Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!("failed to decode vector: {}", e),

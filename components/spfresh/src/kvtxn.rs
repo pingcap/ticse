@@ -16,7 +16,7 @@ use crate::{
     childkey::ChildKey,
     encoding::{
         PartitionMetaItem, decode_partition_centroid_value, decode_partition_hints_value,
-        decode_partition_state_value, decode_vector_value, encode_end_vector_key,
+        decode_partition_state_value, decode_vector_value_owned, encode_end_vector_key,
         encode_partition_centroid_value, encode_partition_hints_value,
         encode_partition_meta_item_key, encode_partition_state_value, encode_prefix_vector_key,
         encode_start_vector_key, encode_vector_key, encode_vector_value,
@@ -53,6 +53,13 @@ pub struct KvTxn<'a> {
     pub empty_vec: &'a Vector,
     process_cache: Option<Arc<PartitionCache>>,
     process_cache_index_key: IndexKey,
+    /// Whether snapshot searches should validate process-local cache hits via
+    /// `PartitionMetaItem::Hints` (`Hints.data_version`).
+    ///
+    /// When disabled, cached partitions are used directly without reading
+    /// hints. This is only correctness-safe when the index is guaranteed
+    /// immutable for the lifetime of this transaction.
+    validate_process_cache_data_version: bool,
     /// Per-transaction cache for decoded partition state (`level` +
     /// `state_details`) read under a metadata lock.
     ///
@@ -266,6 +273,7 @@ impl<'a> KvTxn<'a> {
             empty_vec,
             process_cache,
             process_cache_index_key,
+            validate_process_cache_data_version: true,
             partition_state_cache: HashMap::new(),
             partition_cache: if enable_txn_cache {
                 Some(TxnPartitionCache::default())
@@ -292,6 +300,10 @@ impl Txn for KvTxn<'_> {
         if self.partition_cache.is_none() {
             self.partition_cache = Some(TxnPartitionCache::default());
         }
+    }
+
+    fn set_search_process_cache_validation(&mut self, validate: bool) {
+        self.validate_process_cache_data_version = validate;
     }
 
     async fn get_partition_metadata(
@@ -974,41 +986,83 @@ impl KvTxn<'_> {
         search_set: &mut SearchSet,
         distance_metric: DistanceMetric,
     ) -> Result<(), Error> {
-        // 1) Batch-read hints (data_version) and consult the process-local cache.
-        let mut partition_keys: Vec<PartitionKey> = to_search.iter().map(|item| item.key).collect();
-        partition_keys.sort_unstable();
-        partition_keys.dedup();
-        let data_versions_by_partition = self
-            .batch_get_partition_data_versions(&partition_keys)
-            .await?;
-
         // Keep process-cache hits in memory for the remainder of this call.
         let mut cached_partitions: HashMap<CachedPartitionKey, Arc<Partition>> =
             HashMap::with_capacity(to_search.len());
 
-        for item in to_search.iter() {
-            let cache_key = CachedPartitionKey::new(item.key, item.exclude_leaf_vectors);
-            if cached_partitions.contains_key(&cache_key) {
-                continue;
+        let mut data_versions_by_partition = if self.validate_process_cache_data_version {
+            // 1) Batch-read hints (data_version) only for partitions that may hit the
+            //    process-local cache.
+            let mut hint_keys = Vec::with_capacity(to_search.len());
+            for item in to_search.iter() {
+                if cache.contains(
+                    self.process_cache_index_key,
+                    item.key,
+                    item.exclude_leaf_vectors,
+                ) {
+                    hint_keys.push(item.key);
+                }
+            }
+            hint_keys.sort_unstable();
+            hint_keys.dedup();
+
+            let data_versions_by_partition =
+                self.batch_get_partition_data_versions(&hint_keys).await?;
+
+            for item in to_search.iter() {
+                let cache_key = CachedPartitionKey::new(item.key, item.exclude_leaf_vectors);
+                let Entry::Vacant(entry) = cached_partitions.entry(cache_key) else {
+                    continue;
+                };
+
+                let Some(&data_version) = data_versions_by_partition.get(&item.key) else {
+                    // Missing hints: treat as cache-miss and proceed with load.
+                    continue;
+                };
+
+                if let Some(partition) = cache.get(
+                    self.process_cache_index_key,
+                    item.key,
+                    item.exclude_leaf_vectors,
+                    data_version,
+                ) {
+                    crate::metrics::SPFRESH_PARTITION_CACHE_HIT_TOTAL
+                        .with_label_values(&[level_is_leaf_label(partition.level())])
+                        .inc();
+                    entry.insert(partition);
+                }
             }
 
-            let Some(&data_version) = data_versions_by_partition.get(&item.key) else {
-                // Missing hints: treat as cache-miss and proceed with load.
-                continue;
-            };
+            data_versions_by_partition
+        } else {
+            // Read-only fast path: trust warmed process-cache entries and avoid
+            // version validation reads (`PartitionMetaItem::Hints`).
+            for item in to_search.iter() {
+                let cache_key = CachedPartitionKey::new(item.key, item.exclude_leaf_vectors);
+                let Entry::Vacant(entry) = cached_partitions.entry(cache_key) else {
+                    continue;
+                };
 
-            if let Some(partition) = cache.get(
-                self.process_cache_index_key,
-                item.key,
-                item.exclude_leaf_vectors,
-                data_version,
-            ) {
-                crate::metrics::SPFRESH_PARTITION_CACHE_HIT_TOTAL
-                    .with_label_values(&[level_is_leaf_label(partition.level())])
-                    .inc();
-                cached_partitions.insert(cache_key, partition);
+                if let Some(partition) = cache.get_unvalidated(
+                    self.process_cache_index_key,
+                    item.key,
+                    item.exclude_leaf_vectors,
+                ) {
+                    crate::metrics::SPFRESH_PARTITION_CACHE_HIT_TOTAL
+                        .with_label_values(&[level_is_leaf_label(partition.level())])
+                        .inc();
+                    entry.insert(partition);
+                }
             }
-        }
+
+            HashMap::new()
+        };
+
+        // When validation is disabled and the warmed process cache satisfies the entire
+        // request, `data_versions_by_partition` stays empty. This is expected:
+        // data versions are only needed for (a) validated process-cache hits
+        // and (b) inserting freshly loaded partitions back into the process
+        // cache on misses.
 
         // 2) Load missing partitions from TiKV (state+centroid + scan) and insert into
         //    caches.
@@ -1019,7 +1073,25 @@ impl KvTxn<'_> {
                 to_load.push(item.clone());
             }
         }
-        let mut metadatas_by_partition = self.batch_get_partition_metadatas(&to_load).await?;
+        let mut to_load_partition_keys: Vec<PartitionKey> =
+            to_load.iter().map(|item| item.key).collect();
+        to_load_partition_keys.sort_unstable();
+        to_load_partition_keys.dedup();
+
+        let mut to_load_hint_keys = Vec::new();
+        for partition_key in to_load_partition_keys.iter().copied() {
+            if !data_versions_by_partition.contains_key(&partition_key) {
+                to_load_hint_keys.push(partition_key);
+            }
+        }
+
+        let (mut metadatas_by_partition, loaded_data_versions_by_partition) = self
+            .batch_get_partition_metadatas_with_optional_hints(
+                &to_load_partition_keys,
+                &to_load_hint_keys,
+            )
+            .await?;
+        data_versions_by_partition.extend(loaded_data_versions_by_partition);
 
         for item in to_search.iter_mut() {
             let partition_key = item.key;
@@ -1267,8 +1339,9 @@ impl KvTxn<'_> {
                 ChildKey::VectorKey(key_suffix)
             };
 
-            estimated_bytes = estimated_bytes.saturating_add(value.len());
-            let vector = decode_vector_value(&value).map_err(|e| {
+            let value_len = value.len();
+            estimated_bytes = estimated_bytes.saturating_add(value_len);
+            let vector = decode_vector_value_owned(value).map_err(|e| {
                 Error::Other(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("failed to decode vector: {}", e),
@@ -1285,21 +1358,29 @@ impl KvTxn<'_> {
         ))
     }
 
-    async fn batch_get_partition_metadatas(
+    async fn batch_get_partition_metadatas_with_optional_hints(
         &mut self,
-        to_search: &[PartitionToSearch],
-    ) -> Result<HashMap<PartitionKey, PartitionMetadata>, Error> {
-        if to_search.is_empty() {
-            return Ok(HashMap::new());
+        partition_keys: &[PartitionKey],
+        hint_keys: &[PartitionKey],
+    ) -> Result<
+        (
+            HashMap<PartitionKey, PartitionMetadata>,
+            HashMap<PartitionKey, u64>,
+        ),
+        Error,
+    > {
+        if partition_keys.is_empty() {
+            return Ok((HashMap::new(), HashMap::new()));
         }
         self.partition_metadata_batch_get_count += 1;
 
-        let mut partition_keys: Vec<PartitionKey> = to_search.iter().map(|item| item.key).collect();
-        partition_keys.sort_unstable();
-        partition_keys.dedup();
-
-        let mut keys = Vec::with_capacity(partition_keys.len().saturating_mul(2));
-        for partition_key in &partition_keys {
+        let mut keys = Vec::with_capacity(
+            partition_keys
+                .len()
+                .saturating_mul(2)
+                .saturating_add(hint_keys.len()),
+        );
+        for partition_key in partition_keys {
             keys.push(
                 encode_partition_meta_item_key(
                     self.prefix,
@@ -1317,10 +1398,21 @@ impl KvTxn<'_> {
                 .into(),
             );
         }
+        for partition_key in hint_keys {
+            keys.push(
+                encode_partition_meta_item_key(
+                    self.prefix,
+                    *partition_key,
+                    PartitionMetaItem::Hints,
+                )
+                .into(),
+            );
+        }
 
         let found = self.txn.batch_get(keys).await?;
         let mut states_by_partition = HashMap::with_capacity(partition_keys.len());
         let mut centroids_by_partition = HashMap::with_capacity(partition_keys.len());
+        let mut data_versions_by_partition = HashMap::with_capacity(hint_keys.len());
 
         for tikv_client::KvPair(key, value) in found {
             let key_bytes: &[u8] = (&key).into();
@@ -1347,6 +1439,16 @@ impl KvTxn<'_> {
                 }
                 x if x == PartitionMetaItem::Centroid as u8 => {
                     centroids_by_partition.insert(partition_key, value);
+                }
+                x if x == PartitionMetaItem::Hints as u8 => {
+                    let (data_version, _count_hint) = decode_partition_hints_value(&value)
+                        .map_err(|e| {
+                            invalid_partition_metadata_error(format!(
+                                "failed to decode partition hints: {}",
+                                e
+                            ))
+                        })?;
+                    data_versions_by_partition.insert(partition_key, data_version);
                 }
                 _ => {}
             }
@@ -1394,6 +1496,24 @@ impl KvTxn<'_> {
             )));
         }
 
+        Ok((metadatas_by_partition, data_versions_by_partition))
+    }
+
+    async fn batch_get_partition_metadatas(
+        &mut self,
+        to_search: &[PartitionToSearch],
+    ) -> Result<HashMap<PartitionKey, PartitionMetadata>, Error> {
+        if to_search.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut partition_keys: Vec<PartitionKey> = to_search.iter().map(|item| item.key).collect();
+        partition_keys.sort_unstable();
+        partition_keys.dedup();
+
+        let (metadatas_by_partition, _data_versions_by_partition) = self
+            .batch_get_partition_metadatas_with_optional_hints(&partition_keys, &[])
+            .await?;
         Ok(metadatas_by_partition)
     }
 
@@ -2239,7 +2359,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kv_txn_1.partition_metadata_batch_get_count_for_test(), 1);
-        assert_eq!(kv_txn_1.partition_hints_batch_get_count_for_test(), 1);
+        assert_eq!(kv_txn_1.partition_hints_batch_get_count_for_test(), 0);
         assert_eq!(kv_txn_1.partition_scan_count_for_test(), 1);
         assert_eq!(to_search_1[0].count, 2);
 
@@ -2273,6 +2393,100 @@ mod tests {
         // snapshot transaction, but still validates cached entries via hints.
         assert_eq!(kv_txn_2.partition_metadata_batch_get_count_for_test(), 0);
         assert_eq!(kv_txn_2.partition_hints_batch_get_count_for_test(), 1);
+        assert_eq!(kv_txn_2.partition_scan_count_for_test(), 0);
+        assert_eq!(to_search_2[0].count, 2);
+    }
+
+    #[tokio::test]
+    async fn test_search_can_skip_process_cache_hint_validation() {
+        let client = MockKvTxnClient::new();
+        let store = KvStore::new(Box::new(client.clone()), 1, 1, 1, 3)
+            .await
+            .unwrap();
+        let p_key = 1;
+        let metadata = create_ready_partition(&store, p_key).await;
+
+        let vectors = [
+            Vector::copy_from_f32(&[1.0, 2.0, 3.0]),
+            Vector::copy_from_f32(&[3.0, 4.0, 5.0]),
+        ];
+        let child_keys = [
+            ChildKey::VectorKey(Bytes::from(vec![1])),
+            ChildKey::VectorKey(Bytes::from(vec![2])),
+        ];
+        store
+            .try_add_to_partition(p_key, &vectors, &child_keys, &metadata)
+            .await
+            .unwrap();
+
+        let prefix = crate::encoding::encode_index_key_prefix(1, 1, 1);
+        let empty_vec = Vector::zeros(3);
+        let process_cache = Arc::new(PartitionCache::new(PartitionCacheConfig {
+            enabled: true,
+            max_bytes: 1024 * 1024,
+        }));
+
+        let snapshot_ts = Timestamp::from_version(10_000);
+        let query_vector = Vector::copy_from_f32(&[1.1, 2.1, 3.1]);
+
+        // Populate the cache.
+        let mut snapshot1 = client.begin_snapshot(snapshot_ts.clone()).await.unwrap();
+        let mut kv_txn_1 = KvTxn::new(
+            &mut *snapshot1,
+            &prefix,
+            &empty_vec,
+            Some(process_cache.clone()),
+            IndexKey {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
+            false,
+        );
+        let mut search_set_1 = search_set_with_limit(10);
+        let mut to_search_1 = [default_partition_to_search(p_key)];
+        kv_txn_1
+            .search_partitions(
+                &mut to_search_1,
+                query_vector.as_ref(),
+                &mut search_set_1,
+                crate::DistanceMetric::L2Squared,
+            )
+            .await
+            .unwrap();
+        assert_eq!(kv_txn_1.partition_scan_count_for_test(), 1);
+
+        // A second snapshot transaction can reuse the cache without validating
+        // via hints when explicitly requested.
+        let mut snapshot2 = client.begin_snapshot(snapshot_ts).await.unwrap();
+        let mut kv_txn_2 = KvTxn::new(
+            &mut *snapshot2,
+            &prefix,
+            &empty_vec,
+            Some(process_cache.clone()),
+            IndexKey {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
+            false,
+        );
+        kv_txn_2.set_search_process_cache_validation(false);
+
+        let mut search_set_2 = search_set_with_limit(10);
+        let mut to_search_2 = [default_partition_to_search(p_key)];
+        kv_txn_2
+            .search_partitions(
+                &mut to_search_2,
+                query_vector.as_ref(),
+                &mut search_set_2,
+                crate::DistanceMetric::L2Squared,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(kv_txn_2.partition_metadata_batch_get_count_for_test(), 0);
+        assert_eq!(kv_txn_2.partition_hints_batch_get_count_for_test(), 0);
         assert_eq!(kv_txn_2.partition_scan_count_for_test(), 0);
         assert_eq!(to_search_2[0].count, 2);
     }

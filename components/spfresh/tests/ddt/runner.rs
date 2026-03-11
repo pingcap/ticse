@@ -10,10 +10,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -280,8 +277,6 @@ struct TestIndexState {
     // deterministic accuracy checks we sometimes need exact distances. Keep the
     // original vectors here keyed by their primary key bytes.
     vectors: HashMap<KeyBytes, Vec<f32>>,
-    successful_splits: Arc<AtomicUsize>,
-    pending_fixups: Arc<AtomicUsize>,
 }
 
 impl TestIndexState {
@@ -327,21 +322,6 @@ impl TestIndexState {
         .await
         .context("failed to init Index")?;
 
-        let successful_splits = Arc::new(AtomicUsize::new(0));
-        let pending_fixups = Arc::new(AtomicUsize::new(0));
-        index.on_successful_split({
-            let successful_splits = successful_splits.clone();
-            move || {
-                successful_splits.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        index.on_pending_splits_merges({
-            let pending_fixups = pending_fixups.clone();
-            move |n| {
-                pending_fixups.store(n, Ordering::Relaxed);
-            }
-        });
-
         let rot = spfresh::rot::RandomOrthoTransformer::new(
             options.rot_algorithm,
             options.dims,
@@ -360,8 +340,6 @@ impl TestIndexState {
             discard_fixups: false,
             skip_fixups: false,
             vectors: HashMap::new(),
-            successful_splits,
-            pending_fixups,
         })
     }
 
@@ -644,6 +622,8 @@ impl TestIndexState {
 
                         let mut set = SearchSet::new();
                         set.max_results = max_results;
+                        set.include_vectors = false;
+                        set.return_original_vectors = false;
 
                         let opts = SearchOptions::new(beam_size);
                         index
@@ -893,8 +873,8 @@ impl TestIndexState {
     async fn cmd_metrics(&self, _case: &DdtCase) -> Result<String> {
         Ok(format!(
             "{} successful splits\n{} pending splits/merges\n",
-            self.successful_splits.load(Ordering::Relaxed),
-            self.pending_fixups.load(Ordering::Relaxed)
+            self.index.split_fixup_success_count(),
+            self.index.pending_fixup_count(),
         ))
     }
 

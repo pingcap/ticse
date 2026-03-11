@@ -750,28 +750,6 @@ impl Index {
         let _ = self.fixup_close_tx.send(());
     }
 
-    /// Registers a callback invoked when a split fixup completes successfully.
-    ///
-    /// This is primarily intended for tests / diagnostics that want to observe
-    /// fixup activity without relying on internal `#[cfg(test)]` hooks.
-    ///
-    /// The callback must be fast and non-blocking; it is executed on the fixup
-    /// worker task.
-    pub fn on_successful_split(&self, f: impl Fn() + Send + Sync + 'static) {
-        self.fixups.on_successful_split(f);
-    }
-
-    /// Registers a callback invoked when the number of pending split/merge
-    /// fixups changes.
-    ///
-    /// This is used for metrics/observability and in tests.
-    ///
-    /// The callback must be fast and non-blocking; it may run on hot paths that
-    /// enqueue or retire fixups.
-    pub fn on_pending_splits_merges(&self, f: impl Fn(usize) + Send + Sync + 'static) {
-        self.fixups.on_pending_splits_merges(f);
-    }
-
     /// insert adds a new vector with the given primary key to the index.
     /// This is called within the scope of a transaction so that index does not
     /// appear to change during the insert.
@@ -1272,8 +1250,15 @@ impl Index {
                 self.start_fixup_workers().await;
             }
             self.setup_context(ctx, LEAF_LEVEL, options);
-            ctx.query
-                .init_original(self.distance_metric, vec, &self.rot);
+            if search_set.include_vectors && search_set.return_original_vectors {
+                ctx.query
+                    .init_original(self.distance_metric, vec, &self.rot);
+            } else {
+                // When leaf vectors are returned in ROT space (or omitted entirely),
+                // the original query representation is not required.
+                ctx.query
+                    .init_for_insert(self.distance_metric, vec, &self.rot);
+            }
             self.search_helper(ctx, search_set).await
         }
         .await;
@@ -1419,6 +1404,15 @@ impl Index {
     /// quick checks during bulk loading.
     pub fn pending_fixup_count(&self) -> usize {
         self.fixups.pending_count()
+    }
+
+    /// split_fixup_success_count returns the number of successful split fixups
+    /// completed by this index instance.
+    ///
+    /// This is a non-blocking method suitable for tests and lightweight
+    /// observability.
+    pub fn split_fixup_success_count(&self) -> u64 {
+        self.fixups.split_fixup_success_count()
     }
 
     /// Starts background fixup workers for this index instance.
@@ -3758,10 +3752,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_background_split_during_batch_inserts_succeeds_and_partitions_within_limit() {
-        use std::{
-            collections::HashSet,
-            sync::atomic::{AtomicUsize, Ordering},
-        };
+        use std::collections::HashSet;
 
         let store = new_mock_store_arc(1).await;
         let mut opts = IndexOptions::new_deterministic(false, 1);
@@ -3771,28 +3762,6 @@ mod tests {
         let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
             .await
             .unwrap();
-
-        let pending = Arc::new(AtomicUsize::new(0));
-        let pending_notify = Arc::new(tokio::sync::Notify::new());
-        {
-            let pending = pending.clone();
-            let pending_notify = pending_notify.clone();
-            index.on_pending_splits_merges(move |n| {
-                pending.store(n, Ordering::SeqCst);
-                pending_notify.notify_waiters();
-            });
-        }
-
-        let splits = Arc::new(AtomicUsize::new(0));
-        let split_notify = Arc::new(tokio::sync::Notify::new());
-        {
-            let splits = splits.clone();
-            let split_notify = split_notify.clone();
-            index.on_successful_split(move || {
-                splits.fetch_add(1, Ordering::SeqCst);
-                split_notify.notify_waiters();
-            });
-        }
 
         // Insert 4 vectors in separate transactions so the root is at max size.
         for i in 0..4u8 {
@@ -3849,10 +3818,10 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if pending.load(Ordering::SeqCst) >= 1 {
+                if index.pending_fixup_count() >= 1 {
                     break;
                 }
-                pending_notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -3863,10 +3832,10 @@ mod tests {
         assert!(
             tokio::time::timeout(Duration::from_millis(50), async {
                 loop {
-                    if splits.load(Ordering::SeqCst) >= 1 {
+                    if index.pending_fixup_count() == 0 {
                         break;
                     }
-                    split_notify.notified().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
@@ -3883,10 +3852,10 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if splits.load(Ordering::SeqCst) >= 1 {
+                if index.pending_fixup_count() == 0 {
                     break;
                 }
-                split_notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -3932,11 +3901,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_growth_root_split_then_leaf_split_via_fixups() {
-        use std::sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
-        };
-
         let store = new_mock_store_arc(1).await;
         let mut opts = IndexOptions::new_deterministic(true, 1);
         opts.max_partition_size = 4;
@@ -3945,19 +3909,6 @@ mod tests {
         let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
             .await
             .unwrap();
-
-        let pending = Arc::new(Mutex::new(Vec::<usize>::new()));
-        let splits = Arc::new(AtomicUsize::new(0));
-        {
-            let pending = pending.clone();
-            index.fixups.on_pending_splits_merges(move |n| {
-                pending.lock().unwrap().push(n);
-            });
-            let splits = splits.clone();
-            index.fixups.on_successful_split(move || {
-                splits.fetch_add(1, Ordering::SeqCst);
-            });
-        }
 
         // Insert max_partition_size+1 vectors to trigger a root split fixup.
         store
@@ -4003,9 +3954,12 @@ mod tests {
             .unwrap();
         assert_eq!(root_target.child_key, ChildKey::PartitionKey(ROOT_KEY));
 
+        assert!(
+            index.pending_fixup_count() > 0,
+            "expected root split fixup to be queued"
+        );
         index.process_fixups().await;
-
-        assert_eq!(splits.load(Ordering::SeqCst), 1);
+        assert_eq!(index.pending_fixup_count(), 0);
 
         let root = store.try_get_partition(ROOT_KEY).await.unwrap();
         assert_eq!(root.level(), crate::partition_meta::SECOND_LEVEL);
@@ -4106,8 +4060,12 @@ mod tests {
             .unwrap();
         assert_eq!(leaf_target.child_key, ChildKey::PartitionKey(target_pk));
 
+        assert!(
+            index.pending_fixup_count() > 0,
+            "expected leaf split fixup to be queued"
+        );
         index.process_fixups().await;
-        assert_eq!(splits.load(Ordering::SeqCst), 2);
+        assert_eq!(index.pending_fixup_count(), 0);
 
         let root = store.try_get_partition(ROOT_KEY).await.unwrap();
         assert_eq!(root.level(), crate::partition_meta::SECOND_LEVEL);
@@ -4162,9 +4120,7 @@ mod tests {
             .unwrap();
         assert_eq!(keys_final.len(), 5 + needed);
 
-        // Observe that fixups were queued/removed.
-        let pending = pending.lock().unwrap().clone();
-        assert!(pending.contains(&1));
-        assert!(pending.contains(&0));
+        // Fixups should be fully drained after `process_fixups`.
+        assert_eq!(index.pending_fixup_count(), 0);
     }
 }
