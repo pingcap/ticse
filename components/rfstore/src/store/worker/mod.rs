@@ -14,7 +14,7 @@ pub use self::{
     gc::{GcRunner, GcTask},
     pd::{
         build_encryption_meta, prepare_and_persist_encryption_metas, FlowStatsReporter,
-        HeartbeatTask, PdRunner, PdTask,
+        HeartbeatTask, PdRunner, PdTask, WrappedScheduler,
     },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},

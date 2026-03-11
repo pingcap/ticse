@@ -47,7 +47,7 @@ pub use self::{
     fsm::{check_sst_for_ingestion, DestroyPeerJob, RaftRouter, StoreInfo},
     hibernate_state::{GroupState, HibernateState},
     memory::*,
-    metrics::RAFT_ENTRY_FETCHES_VEC,
+    metrics::{LOAD_BASE_SPLIT_DURATION_HISTOGRAM, RAFT_ENTRY_FETCHES_VEC, READ_QPS_TOPN},
     msg::{
         Callback, CasualMessage, ExtCallback, InspectedRaftMessage, MergeResultKind, PeerMsg,
         PeerTick, RaftCmdExtraOpts, RaftCommand, ReadCallback, ReadResponse, SignificantMsg,
@@ -79,8 +79,9 @@ pub use self::{
         metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS, AutoSplitController, Bucket,
         BucketRange, CachedReadDelegate, CheckLeaderRunner, CheckLeaderTask, FlowStatistics,
         FlowStatsReporter, KeyEntry, LocalReadContext, LocalReader, LocalReaderCore, PdTask,
-        ReadDelegate, ReadExecutor, ReadExecutorProvider, ReadProgress, ReadStats,
-        RefreshConfigTask, RegionTask, SplitCheckRunner, SplitCheckTask, SplitConfig,
-        SplitConfigManager, StoreMetaDelegate, TrackVer, WriteStats,
+        ReadDelegate, ReadExecutor, ReadExecutorProvider, ReadProgress, ReadStats, Recorder,
+        RefreshConfigTask, RegionInfo, RegionTask, SplitCheckRunner, SplitCheckTask, SplitConfig,
+        SplitConfigChange, SplitConfigManager, SplitInfo, StoreMetaDelegate, TrackVer, WriteStats,
+        TOP_N,
     },
 };

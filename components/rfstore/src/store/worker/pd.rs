@@ -7,8 +7,7 @@ use std::{
     mem,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc,
-        mpsc::{Sender, SyncSender},
+        mpsc::{self, Receiver, Sender, SyncSender},
         Arc,
     },
     thread::JoinHandle,
@@ -48,7 +47,12 @@ use pd_client::{
 use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use raft::{eraftpb::ConfChangeType, StateRole};
-use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
+use raftstore::store::{
+    metrics::{LOAD_BASE_SPLIT_DURATION_HISTOGRAM, READ_QPS_TOPN},
+    util,
+    util::ConfChangeKind,
+    AutoSplitController, ReadStats, SplitInfo, TxnExt, WriteStats, TOP_N,
+};
 use resource_metering::{Collector, RawRecords};
 use schema::schema::StorageClass;
 use tikv_util::{
@@ -61,7 +65,7 @@ use tikv_util::{
     timer::GLOBAL_TIMER_HANDLE,
     topn::TopN,
     warn,
-    worker::{Runnable, Scheduler},
+    worker::{IsScheduler, Runnable, ScheduleError, Scheduler},
     Either, GLOBAL_SERVER_READINESS,
 };
 use trace_event::types::TraceContext;
@@ -128,6 +132,9 @@ pub enum PdTask {
         // If true, right Region derives origin region_id.
         right_derive: bool,
         callback: Callback,
+    },
+    AutoSplit {
+        split_infos: Vec<SplitInfo>,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -204,6 +211,9 @@ impl Display for PdTask {
                 region.get_id(),
                 KeysInfoFormatter(split_keys.iter())
             ),
+            PdTask::AutoSplit { ref split_infos } => {
+                write!(f, "auto split split regions, num is {}", split_infos.len())
+            }
             PdTask::Heartbeat(ref hb_task) => write!(
                 f,
                 "heartbeat for region {:?}, leader {}, replication status {:?}, bucket stat {:?}",
@@ -375,11 +385,17 @@ fn convert_record_pairs(m: HashMap<String, u64>) -> RecordPairVec {
 }
 
 #[derive(Clone)]
-pub struct WrappedScheduler(Scheduler<PdTask>);
+pub struct WrappedScheduler(pub Scheduler<PdTask>);
 
 impl Collector for WrappedScheduler {
     fn collect(&self, records: Arc<RawRecords>) {
         self.0.schedule(PdTask::RegionCpuRecords(records)).ok();
+    }
+}
+
+impl IsScheduler<PdTask> for WrappedScheduler {
+    fn schedule(&self, task: PdTask) -> Result<(), ScheduleError<PdTask>> {
+        self.0.schedule(task)
     }
 }
 
@@ -428,7 +444,7 @@ impl StoreStatsReporter for WrappedScheduler {
 
 pub struct StatsMonitor<T>
 where
-    T: StoreStatsReporter,
+    T: StoreStatsReporter + IsScheduler<PdTask>,
 {
     reporter: T,
     handle: Option<JoinHandle<()>>,
@@ -445,7 +461,7 @@ where
 
 impl<T> StatsMonitor<T>
 where
-    T: StoreStatsReporter,
+    T: StoreStatsReporter + IsScheduler<PdTask>,
 {
     pub fn new(
         interval: Duration,
@@ -572,6 +588,45 @@ where
         let write_io_rates = convert_record_pairs(thread_stats.get_write_io_rates());
 
         reporter.report_store_infos(cpu_usages, read_io_rates, write_io_rates);
+    }
+
+    pub fn load_base_split(
+        auto_split_controller: &mut AutoSplitController,
+        read_stats_receiver: &Receiver<ReadStats>,
+        cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
+        thread_stats: &mut ThreadInfoStatistics,
+        reporter: &T,
+    ) {
+        let start_time = TiInstant::now();
+        let mut read_stats_vec = vec![];
+        while let Ok(read_stats) = read_stats_receiver.try_recv() {
+            read_stats_vec.push(read_stats);
+        }
+        let mut cpu_stats_vec = vec![];
+        while let Ok(cpu_stats) = cpu_stats_receiver.try_recv() {
+            cpu_stats_vec.push(cpu_stats);
+        }
+        thread_stats.record();
+        let (top_qps, split_infos) =
+            auto_split_controller.flush(read_stats_vec, cpu_stats_vec, thread_stats);
+        auto_split_controller.clear();
+        let task = PdTask::AutoSplit { split_infos };
+        if let Err(e) = reporter.schedule(task) {
+            error!(
+                "failed to send split infos to pd worker";
+                "err" => ?e,
+            );
+        }
+        for i in 0..TOP_N {
+            if i < top_qps.len() {
+                READ_QPS_TOPN
+                    .with_label_values(&[&i.to_string()])
+                    .set(top_qps[i] as f64);
+            } else {
+                READ_QPS_TOPN.with_label_values(&[&i.to_string()]).set(0.0);
+            }
+        }
+        LOAD_BASE_SPLIT_DURATION_HISTOGRAM.observe(start_time.saturating_elapsed_secs());
     }
 
     pub fn stop(&mut self) {
@@ -2036,6 +2091,10 @@ impl Runnable for PdRunner {
         }
 
         match task {
+            PdTask::AutoSplit { .. } => {
+                // Handler wired up in a subsequent commit.
+            }
+
             PdTask::AskBatchSplit {
                 region,
                 split_keys,

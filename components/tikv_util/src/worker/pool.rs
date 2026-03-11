@@ -115,6 +115,20 @@ enum Msg<T: Display + Send> {
     Timeout,
 }
 
+pub trait IsScheduler<Task> {
+    /// Schedules a task to run.
+    ///
+    /// If the worker is stopped or number pending tasks exceeds capacity, an
+    /// error will return.
+    fn schedule(&self, task: Task) -> Result<(), ScheduleError<Task>>;
+}
+
+impl<T: Display + Send> IsScheduler<T> for Scheduler<T> {
+    fn schedule(&self, task: T) -> Result<(), ScheduleError<T>> {
+        self.schedule(task)
+    }
+}
+
 /// Scheduler provides interface to schedule task to underlying workers.
 pub struct Scheduler<T: Display + Send> {
     counter: Arc<AtomicUsize>,

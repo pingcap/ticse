@@ -44,5 +44,8 @@ pub use self::{
         Bucket, BucketRange, KeyEntry, Runner as SplitCheckRunner, Task as SplitCheckTask,
     },
     split_config::{SplitConfig, SplitConfigManager},
-    split_controller::{AutoSplitController, ReadStats, SplitConfigChange, WriteStats},
+    split_controller::{
+        AutoSplitController, ReadStats, Recorder, RegionInfo, SplitConfigChange, SplitInfo,
+        WriteStats, TOP_N,
+    },
 };
