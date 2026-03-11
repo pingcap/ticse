@@ -29,6 +29,7 @@ use std::{env, fs::OpenOptions, io, sync::LazyLock};
 
 use backup::{execute_show_backup_list, ShowBackupListArgs};
 use clap::{Args, Parser, Subcommand};
+use encryption::{execute_encryption_command, EncryptionCommand};
 use native_br::common::step_to_stdout;
 use region::{execute_region_command, RegionCommand};
 use slog::Drain;
@@ -38,7 +39,6 @@ use crate::{
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
-    encryption::{execute_encryption, EncryptionArgs},
     http::HttpArgs,
     mvcc::{execute_mvcc, MvccArgs},
     pack_backup::{execute_pack_backup, PackBackupArgs},
@@ -110,8 +110,8 @@ fn main() {
         Region(region_cmd) => {
             execute_region_command(region_cmd);
         }
-        Encryption(args) => {
-            execute_encryption(args);
+        Encryption(encryption_cmd) => {
+            execute_encryption_command(encryption_cmd);
         }
     }
 }
@@ -194,8 +194,8 @@ pub enum Commands {
     Test(TestArgs),
     /// Region related commands.
     Region(RegionCommand),
-    /// Show encryption status for regions or keyspaces.
-    Encryption(EncryptionArgs),
+    /// Encryption key management commands.
+    Encryption(EncryptionCommand),
 }
 
 #[derive(Args)]

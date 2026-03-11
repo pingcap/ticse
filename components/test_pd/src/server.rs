@@ -522,11 +522,27 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
 
     fn report_buckets(
         &mut self,
-        _: RpcContext<'_>,
-        _: RequestStream<kvproto::pdpb::ReportBucketsRequest>,
-        _: ClientStreamingSink<kvproto::pdpb::ReportBucketsResponse>,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<kvproto::pdpb::ReportBucketsRequest>,
+        sink: ClientStreamingSink<kvproto::pdpb::ReportBucketsResponse>,
     ) {
-        unimplemented!()
+        ctx.spawn(async move {
+            let res = stream
+                .map_err(PdError::from)
+                .try_for_each(|_| future::ok(()))
+                .await;
+            match res {
+                Ok(()) => {
+                    let resp = kvproto::pdpb::ReportBucketsResponse::default();
+                    let _ = sink.success(resp).await;
+                }
+                Err(err) => {
+                    let status =
+                        RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{:?}", err));
+                    let _ = sink.fail(status).await;
+                }
+            }
+        });
     }
 
     fn report_min_resolved_ts(

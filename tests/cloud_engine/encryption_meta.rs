@@ -471,12 +471,6 @@ fn test_sync_latest_encryption_meta_api() {
 }
 
 /// Test enabling CMEK for a previously unencrypted keyspace.
-///
-/// This test validates:
-/// 1. The keyspace region initially has no ENCRYPTION_META_KEY
-/// 2. `/encryption/gen-meta` with `enable_cmek` creates a new meta in S3
-/// 3. `/encryption/sync-latest` with `current_file_id=0` updates shard
-///    properties
 #[test]
 fn test_sync_latest_encryption_meta_initial_enable_cmek() {
     test_util::init_log_for_test();

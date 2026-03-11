@@ -516,6 +516,40 @@ impl ServerCluster {
         );
     }
 
+    pub fn wait_keys_split(&self, key1: &[u8], key2: &[u8]) {
+        for _ in 0..10 {
+            let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
+            let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
+            if r1.id != r2.id {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "key {} and {} expected to be split into different regions but didn't. all regions: {:?}",
+            Value::key(key1),
+            Value::key(key2),
+            self.pd_client.get_all_regions()
+        );
+    }
+
+    pub fn wait_keys_merged(&self, key1: &[u8], key2: &[u8]) {
+        for _ in 0..100 {
+            let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
+            let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
+            if r1.id == r2.id {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "key {} and {} expected to be merged into the same region but didn't. all regions: {:?}",
+            Value::key(key1),
+            Value::key(key2),
+            self.pd_client.get_all_regions()
+        );
+    }
+
     pub fn evict_peer(&mut self, peer_id: u64) {
         let (peer_state, old_store_id) = self
             .servers
@@ -1175,6 +1209,44 @@ impl ServerCluster {
             .and_then(|s| s.get_causal_ts_provider())
     }
 
+    /// Get the current leader of a region.
+    pub fn leader_of_region(&self, region_id: u64) -> Option<Peer> {
+        block_on(self.pd_client.get_region_leader_by_id(region_id))
+            .ok()
+            .flatten()
+            .map(|(_, leader)| leader)
+    }
+
+    /// Transfer leader to the specified peer.
+    pub fn transfer_leader(&self, region_id: u64, peer: Peer) {
+        self.pd_client
+            .transfer_leader(region_id, peer.clone(), vec![]);
+        self.pd_client.region_leader_must_be(region_id, peer);
+    }
+
+    /// Wait until the specified peer becomes the leader of the region.
+    pub fn wait_leader(&self, region_id: u64, peer: Peer, timeout: Duration) -> bool {
+        try_wait(
+            || {
+                self.leader_of_region(region_id)
+                    .map_or(false, |leader| leader.get_id() == peer.get_id())
+            },
+            timeout.as_secs() as usize,
+        )
+    }
+
+    /// Get a peer that is not the current leader.
+    pub fn get_other_peer(&self, region_id: u64) -> Option<Peer> {
+        let (region, leader) = block_on(self.pd_client.get_region_leader_by_id(region_id))
+            .ok()
+            .flatten()?;
+        region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() != leader.get_id())
+            .cloned()
+    }
+
     pub fn create_object_cache_randomly(&self) -> Option<ObjectCache> {
         use rand::prelude::*;
         let factor = *[0, 4, 32, 128].choose(&mut thread_rng()).unwrap();
@@ -1210,10 +1282,30 @@ impl ServerCluster {
                                                                * tolerance. */
                 store_cache_ttl: ReadableDuration::secs(5),
             };
-            let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime)
+            let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime, 0)
                 .expect("create ThroughputLimiter failed");
             Arc::new(limiter)
         })
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl ServerCluster {
+    /// Get TxnExt for a region from the leader node.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<raftstore::store::TxnExt>> {
+        // Find the leader store
+        let leader = self.leader_of_region(region_id)?;
+        let store_id = leader.get_store_id();
+
+        // Find the server for this store
+        let server = self
+            .servers
+            .values()
+            .find(|s| s.get_store_id() == store_id)?;
+
+        // Get TxnExt from the server
+        server.get_txn_ext(region_id)
     }
 }
 
