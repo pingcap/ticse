@@ -263,6 +263,17 @@ impl KeyspaceManagerCore {
             .extract_if(.., |task| task.ts < gc_safepoint)
             .collect()
     }
+
+    pub fn requeue_destroy_range_tasks(&self, keyspace_id: u32, tasks: Vec<DestroyRangeTask>) {
+        if tasks.is_empty() {
+            return;
+        }
+        self.keyspaces
+            .get_mut(&keyspace_id)
+            .unwrap()
+            .pending_destroy_range
+            .extend(tasks);
+    }
 }
 
 pub struct CreateKeyspaceOptions {
