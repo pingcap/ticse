@@ -117,6 +117,19 @@ pub struct AccessDetails {
     pub ln_file_id: Option<u64>,
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub struct ExtraCfPrunedIterStats {
+    pub candidate_memtables: usize,
+    pub candidate_l0s: usize,
+    pub candidate_stables: usize,
+    pub pruned_memtables_by_max_ts: usize,
+    pub pruned_l0s_by_max_ts: usize,
+    pub pruned_stables_by_max_ts: usize,
+    pub surviving_memtables: usize,
+    pub surviving_l0s: usize,
+    pub surviving_stables: usize,
+}
+
 #[derive(Clone)]
 pub struct SnapAccess {
     pub core: Arc<SnapAccessCore>,
@@ -850,6 +863,75 @@ impl SnapAccessCore {
             iters.push(Box::new(ConcatIterator::new(lh.clone(), false, true)));
         }
         Box::new(AsyncMergeIterator::new(iters, false, false))
+    }
+
+    pub fn build_pruned_extra_cf_iters(
+        &self,
+        raw_key: &[u8],
+        threshold: u64,
+        fill_cache: bool,
+        stats: &mut ExtraCfPrunedIterStats,
+    ) -> Vec<Box<dyn table::Iterator>> {
+        self.check_sync(EXTRA_CF);
+
+        let prefix_bound = ExtraCfPrefixBound::new(raw_key);
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+
+        for mem_tbl in &self.data.mem_tbls {
+            let extra = mem_tbl.get_cf(EXTRA_CF);
+            if extra.is_empty() {
+                continue;
+            }
+            stats.candidate_memtables += 1;
+            if extra.data_max_ts() <= threshold {
+                stats.pruned_memtables_by_max_ts += 1;
+                continue;
+            }
+            stats.surviving_memtables += 1;
+            iters.push(extra.new_iterator(false));
+        }
+
+        for l0 in &self.data.l0_tbls {
+            let Some(tbl) = l0.get_cf(EXTRA_CF) else {
+                continue;
+            };
+            if !tbl.data_bound().overlap_bound(prefix_bound.as_data_bound()) {
+                continue;
+            }
+            stats.candidate_l0s += 1;
+            if tbl.max_ts <= threshold {
+                stats.pruned_l0s_by_max_ts += 1;
+                continue;
+            }
+            stats.surviving_l0s += 1;
+            iters.push(tbl.new_iterator(false, fill_cache));
+        }
+
+        let stable_level = self.data.get_cf(EXTRA_CF).get_level(1);
+        let (left, right) = prefix_bound
+            .as_data_bound()
+            .get_overlap_data_sets(&stable_level.tables);
+        let mut stable_tables = Vec::with_capacity(right.saturating_sub(left));
+        for tbl in &stable_level.tables[left..right] {
+            stats.candidate_stables += 1;
+            if tbl.max_ts <= threshold {
+                stats.pruned_stables_by_max_ts += 1;
+                continue;
+            }
+            stats.surviving_stables += 1;
+            stable_tables.push(tbl.clone());
+        }
+        match stable_tables.len() {
+            0 => {}
+            1 => iters.push(stable_tables.pop().unwrap().new_iterator(false, fill_cache)),
+            _ => iters.push(Box::new(ConcatIterator::new_with_tables(
+                stable_tables,
+                false,
+                fill_cache,
+            ))),
+        }
+
+        iters
     }
 
     pub fn iter_tables(&self, cf: usize, mut f: impl FnMut(TableRef<'_>)) {
@@ -1738,6 +1820,26 @@ impl SnapAccessCore {
 
     #[inline]
     async fn check_sync_async(&self, _: usize) {}
+}
+
+struct ExtraCfPrefixBound {
+    lower: OwnedInnerKey,
+    upper: OwnedInnerKey,
+}
+
+impl ExtraCfPrefixBound {
+    fn new(raw_key: &[u8]) -> Self {
+        let lower = OwnedInnerKey::new(Bytes::copy_from_slice(raw_key));
+        let mut upper_buf = Vec::with_capacity(raw_key.len() + U64_SIZE);
+        upper_buf.extend_from_slice(raw_key);
+        upper_buf.resize(raw_key.len() + U64_SIZE, 0xFF);
+        let upper = OwnedInnerKey::new(Bytes::from(upper_buf));
+        Self { lower, upper }
+    }
+
+    fn as_data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.lower.as_ref(), self.upper.as_ref(), true)
+    }
 }
 
 pub struct Iterator {

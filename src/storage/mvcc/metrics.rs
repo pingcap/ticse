@@ -40,6 +40,12 @@ make_static_metric! {
         txn_file,
     }
 
+    pub label_enum ExtraCfDatasetSource {
+        memtable,
+        l0,
+        stable,
+    }
+
     pub struct MvccConflictCounterVec: IntCounter {
         "type" => MvccConflictKind,
     }
@@ -65,6 +71,10 @@ make_static_metric! {
 
     pub struct MvccCommitRejectByBackupTsCounterVec: IntCounter {
         "type" => CommitCommandKind,
+    }
+
+    pub struct ExtraCfDatasetCounterVec: IntCounter {
+        "source" => ExtraCfDatasetSource,
     }
 }
 
@@ -131,6 +141,39 @@ lazy_static! {
     pub static ref EXTRA_CF_SCAN_ITERATIONS: Histogram = register_histogram!(
         "tikv_storage_extra_cf_scan_iterations",
         "Histogram of iterations needed to scan EXTRA_CF for conflict detection",
+        exponential_buckets(1.0, 2.0, 25).unwrap()
+    )
+    .unwrap();
+    pub static ref EXTRA_CF_CANDIDATE_DATASETS_COUNTER: ExtraCfDatasetCounterVec = {
+        register_static_int_counter_vec!(
+            ExtraCfDatasetCounterVec,
+            "tikv_storage_extra_cf_candidate_datasets_total",
+            "Total number of EXTRA_CF candidate datasets before max_ts pruning",
+            &["source"]
+        )
+        .unwrap()
+    };
+    pub static ref EXTRA_CF_PRUNED_DATASETS_COUNTER: ExtraCfDatasetCounterVec = {
+        register_static_int_counter_vec!(
+            ExtraCfDatasetCounterVec,
+            "tikv_storage_extra_cf_pruned_datasets_total",
+            "Total number of EXTRA_CF datasets pruned by max_ts",
+            &["source"]
+        )
+        .unwrap()
+    };
+    pub static ref EXTRA_CF_SCANNED_DATASETS_COUNTER: ExtraCfDatasetCounterVec = {
+        register_static_int_counter_vec!(
+            ExtraCfDatasetCounterVec,
+            "tikv_storage_extra_cf_scanned_datasets_total",
+            "Total number of EXTRA_CF datasets that survived pruning and were scanned",
+            &["source"]
+        )
+        .unwrap()
+    };
+    pub static ref EXTRA_CF_SCAN_ITERATIONS_AFTER_PRUNE: Histogram = register_histogram!(
+        "tikv_storage_extra_cf_scan_iterations_after_prune",
+        "Histogram of EXTRA_CF scan iterations after dataset pruning",
         exponential_buckets(1.0, 2.0, 25).unwrap()
     )
     .unwrap();

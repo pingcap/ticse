@@ -1,16 +1,26 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
 use bytes::Bytes;
-use kvengine::{UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
+use kvengine::{
+    table::{self, InnerKey},
+    UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF,
+};
 use kvproto::errorpb::{self, EpochNotMatch, StaleCommand};
 use raftstore::store::TxnExt;
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::{
     kv::Error as KvError,
-    mvcc::{metrics::EXTRA_CF_SCAN_ITERATIONS, Result, TxnCommitRecord},
+    mvcc::{
+        metrics::{
+            EXTRA_CF_CANDIDATE_DATASETS_COUNTER, EXTRA_CF_PRUNED_DATASETS_COUNTER,
+            EXTRA_CF_SCANNED_DATASETS_COUNTER, EXTRA_CF_SCAN_ITERATIONS,
+            EXTRA_CF_SCAN_ITERATIONS_AFTER_PRUNE,
+        },
+        Result, TxnCommitRecord,
+    },
 };
 
 // context for scanning in-memory pessimistic locks.
@@ -55,8 +65,6 @@ pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
     fill_cache: bool,
     pub statistics: tikv_kv::Statistics,
-    /// Cached EXTRA_CF iterator for reuse across multiple conflict checks
-    cached_extra_cf_iter: Option<kvengine::read::Iterator>,
 }
 
 impl CloudReader {
@@ -65,8 +73,45 @@ impl CloudReader {
             snapshot,
             fill_cache,
             statistics: tikv_kv::Statistics::default(),
-            cached_extra_cf_iter: None,
         }
+    }
+
+    fn observe_extra_cf_pruned_iter_stats(stats: &kvengine::read::ExtraCfPrunedIterStats) {
+        EXTRA_CF_CANDIDATE_DATASETS_COUNTER
+            .memtable
+            .inc_by(stats.candidate_memtables as u64);
+        EXTRA_CF_CANDIDATE_DATASETS_COUNTER
+            .l0
+            .inc_by(stats.candidate_l0s as u64);
+        EXTRA_CF_CANDIDATE_DATASETS_COUNTER
+            .stable
+            .inc_by(stats.candidate_stables as u64);
+
+        EXTRA_CF_PRUNED_DATASETS_COUNTER
+            .memtable
+            .inc_by(stats.pruned_memtables_by_max_ts as u64);
+        EXTRA_CF_PRUNED_DATASETS_COUNTER
+            .l0
+            .inc_by(stats.pruned_l0s_by_max_ts as u64);
+        EXTRA_CF_PRUNED_DATASETS_COUNTER
+            .stable
+            .inc_by(stats.pruned_stables_by_max_ts as u64);
+
+        EXTRA_CF_SCANNED_DATASETS_COUNTER
+            .memtable
+            .inc_by(stats.surviving_memtables as u64);
+        EXTRA_CF_SCANNED_DATASETS_COUNTER
+            .l0
+            .inc_by(stats.surviving_l0s as u64);
+        EXTRA_CF_SCANNED_DATASETS_COUNTER
+            .stable
+            .inc_by(stats.surviving_stables as u64);
+    }
+
+    fn observe_extra_cf_scan_iterations(iterations: usize) {
+        let iterations = iterations as f64;
+        EXTRA_CF_SCAN_ITERATIONS.observe(iterations);
+        EXTRA_CF_SCAN_ITERATIONS_AFTER_PRUNE.observe(iterations);
     }
 
     fn get_commit_by_item(
@@ -226,7 +271,7 @@ impl CloudReader {
         }
 
         let user_meta = UserMeta::from_slice(item.user_meta());
-        Ok(Some(user_meta))
+        Ok(user_meta.is_rollback().then_some(user_meta))
     }
 
     /// Scan EXTRA_CF for write conflicts.
@@ -237,14 +282,34 @@ impl CloudReader {
         start_ts: Option<TimeStamp>,
         max_allowed_write: Option<TimeStamp>,
     ) -> Result<Option<UserMeta>> {
-        let raw_key = key.to_raw()?;
+        if let Some(start_ts) = start_ts
+            && let Some(user_meta) = self.check_self_rollback(key, start_ts)?
+        {
+            return Ok(Some(user_meta));
+        }
 
-        // Try to reuse cached iterator, otherwise create new one
-        let mut extra_iter = self.cached_extra_cf_iter.take().unwrap_or_else(|| {
-            self.snapshot
-                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache)
-        });
-        extra_iter.seek(&raw_key);
+        let Some(threshold) = max_allowed_write else {
+            return Ok(None);
+        };
+
+        let raw_key = key.to_raw()?;
+        let raw_inner_key = InnerKey::from_outer_key(&raw_key);
+        let mut prune_stats = kvengine::read::ExtraCfPrunedIterStats::default();
+        let iters = self.snapshot.build_pruned_extra_cf_iters(
+            &raw_key,
+            threshold.into_inner(),
+            self.fill_cache,
+            &mut prune_stats,
+        );
+        Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
+
+        if iters.is_empty() {
+            Self::observe_extra_cf_scan_iterations(0);
+            return Ok(None);
+        }
+
+        let mut extra_iter = table::new_merge_iterator(iters, false);
+        extra_iter.seek(raw_inner_key);
 
         let mut iterations = 0usize;
         // Raw keys can interleave in the EXTRA CF.
@@ -253,50 +318,35 @@ impl CloudReader {
         // property that all TiDB keys are mem-comparable, i.e. their order won't change
         // when appending a ts. In other words, no key can be a prefix of
         // another key.
-        while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
+        while extra_iter.valid() && extra_iter.key().starts_with(raw_inner_key.deref()) {
             // Protective check: find a key prefixed by raw_key with wrong
             // length (implies possible interleaving)
-            if extra_iter.key().len() != raw_key.len() + 8 {
+            if extra_iter.key().len() != raw_inner_key.len() + 8 {
                 error!(
                     "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
-                    raw_key.len(),
-                    raw_key.len() + 8,
+                    raw_inner_key.len(),
+                    raw_inner_key.len() + 8,
                     extra_iter.key().len(),
                     log_wrappers::Value::key(raw_key.as_slice()),
-                    log_wrappers::Value::value(extra_iter.key())
+                    log_wrappers::Value::value(&extra_iter.key())
                 );
             }
 
-            let um = UserMeta::from_slice(extra_iter.user_meta());
-            let record_start_ts = TimeStamp::new(um.start_ts);
-            iterations += 1;
-
-            // Priority 1: Check for self-rollback (exact match)
-            // Note: Self-rollback does not necessarily precede newer writes
-            if let Some(target_start_ts) = start_ts
-                && um.is_rollback()
-                && record_start_ts == target_start_ts
-            {
-                EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-                // Cache iterator for potential reuse
-                self.cached_extra_cf_iter = Some(extra_iter);
-                return Ok(Some(um));
+            if extra_iter.value().is_deleted() {
+                extra_iter.next();
+                continue;
             }
 
-            // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)
-            if let Some(threshold) = max_allowed_write {
-                if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
-                    EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-                    // Cache iterator for potential reuse
-                    self.cached_extra_cf_iter = Some(extra_iter);
-                    return Ok(Some(um));
-                }
+            let um = UserMeta::from_slice(extra_iter.value().user_meta());
+            iterations += 1;
+
+            if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
+                Self::observe_extra_cf_scan_iterations(iterations);
+                return Ok(Some(um));
             }
             extra_iter.next();
         }
-        EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-        // Cache iterator for potential reuse
-        self.cached_extra_cf_iter = Some(extra_iter);
+        Self::observe_extra_cf_scan_iterations(iterations);
         Ok(None)
     }
 
