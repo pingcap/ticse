@@ -2420,7 +2420,7 @@ mod tests {
     #[cfg(feature = "failpoints")]
     impl Drop for FailpointGuard {
         fn drop(&mut self) {
-            let _ = fail::remove(self.0);
+            fail::remove(self.0);
         }
     }
 
