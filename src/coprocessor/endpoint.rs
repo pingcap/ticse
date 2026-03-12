@@ -40,9 +40,9 @@ use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
     CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
     CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_TOKEN_RETRY_COUNT,
-    CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle,
-    KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
-    ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
+    CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle, Metric,
+    ReadLimiter, Resource, ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity,
+    ThrottleError,
 };
 use resource_metering::{
     FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
@@ -645,7 +645,6 @@ impl<E: Engine> Endpoint<E> {
         tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         read_limiter: Option<ReadLimiter>,
-        keyspace_read_limiter: Option<KeyspaceReadLimiter>,
         resource_dry_run: bool,
         resource_debug: bool,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
@@ -714,28 +713,6 @@ impl<E: Engine> Endpoint<E> {
                 "is_remote" => is_remote,
                 "deadline_remaining" => ?deadline_remaining,
             );
-        }
-        if let Some(keyspace_read_limiter) = &keyspace_read_limiter
-            && !is_remote
-            && matches!(request_type, RequestType::CoprocessorDag)
-        {
-            let wait_time = if resource_dry_run {
-                keyspace_read_limiter.take_wait_time()
-            } else {
-                keyspace_read_limiter.wait().await
-            };
-            REQUEST_WAIT_HISTOGRAM_VEC
-                .with_label_values(&["read"])
-                .observe(wait_time.as_secs_f64());
-            if resource_debug && !wait_time.is_zero() {
-                let keyspace_id = tracker.req_ctx.context.keyspace_id;
-                let region_id = tracker.req_ctx.context.region_id;
-                let task_id = tracker.req_ctx.context.task_id;
-                info!(
-                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
-                    keyspace_id, region_id, task_id, resource_dry_run, wait_time
-                );
-            }
         }
 
         // Step 1: Try to allocate CPU tokens with wait-retry logic
@@ -1079,9 +1056,6 @@ impl<E: Engine> Endpoint<E> {
                 },
                 severity: Severity::Normal,
             }));
-            if let Some(keyspace_read_limiter) = &keyspace_read_limiter {
-                keyspace_read_limiter.consume_bytes(processed_size)
-            }
         }
         Ok(resp)
     }
@@ -1096,7 +1070,6 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
         let req_ctx = r.req_ctx;
         let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         let key_ranges = req_ctx
             .ranges
@@ -1121,18 +1094,11 @@ impl<E: Engine> Endpoint<E> {
                 )
             })
             .unwrap_or_default();
-        let (resource_publisher, read_limiter, keyspace_read_limiter) = if resource_enabled {
+        let (resource_publisher, read_limiter) = if resource_enabled {
             let read_limiter = self.read_limiter.clone();
-            let keyspace_read_limiter = read_limiter
-                .as_ref()
-                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id));
-            (
-                self.resource_publisher.clone(),
-                read_limiter,
-                keyspace_read_limiter,
-            )
+            (self.resource_publisher.clone(), read_limiter)
         } else {
-            (None, None, None)
+            (None, None)
         };
         let tracker_token = get_tls_tracker_token();
         let res = self
@@ -1146,7 +1112,6 @@ impl<E: Engine> Endpoint<E> {
                     tracker_token,
                     resource_publisher,
                     read_limiter,
-                    keyspace_read_limiter,
                     resource_dry_run,
                     resource_debug,
                 )
