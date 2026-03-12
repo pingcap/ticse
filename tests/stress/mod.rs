@@ -358,9 +358,8 @@ fn verify_failpoint_hits(config: &StressConfig) -> Result<()> {
 /// Seed architecture:
 /// - init_seed: Root seed (user-specified or timestamp-derived)
 /// - workload_seed = init_seed (constant across all iterations)
-/// - iter_param_seed: Derived from init_seed RNG (varies per iteration)
 pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> {
-    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use rand::Rng;
 
     config.validate()?;
     config.auto_adjust_blackbox();
@@ -381,9 +380,6 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
     // workload_seed is constant = init_seed
     config.workload_seed = init_seed;
 
-    // RNG for deriving per-iteration param seeds
-    let mut param_rng = StdRng::seed_from_u64(init_seed);
-
     let start = Instant::now();
     let mut stats = StressTestStats::new();
     let mut crash_rng = rand::thread_rng();
@@ -397,15 +393,11 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
     );
 
     while start.elapsed() < config.duration {
-        // Derive per-iteration param seed and randomize Level 4 parameters
-        let iter_param_seed = param_rng.gen::<u64>();
         let mut iter_config = config.clone();
-        iter_config.randomize_params(iter_param_seed);
 
         info!(
             "Iteration starting";
             "iteration" => stats.iteration_count,
-            "iter_param_seed" => iter_param_seed,
             "iter_workload_seed" => init_seed,
             "enable_blob" => iter_config.enable_blob,
             "value_size" => format!("{}-{}", iter_config.value_size_min, iter_config.value_size_max),
@@ -417,7 +409,6 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         append_iteration_record(
             &config.base_dir,
             stats.iteration_count,
-            iter_param_seed,
             init_seed,
             &iter_config,
         );
@@ -642,7 +633,6 @@ fn build_iteration_args(config: &StressConfig) -> Vec<String> {
 fn append_iteration_record(
     data_dir: &std::path::Path,
     iteration: u32,
-    iter_param_seed: u64,
     init_seed: u64,
     config: &StressConfig,
 ) {
@@ -651,7 +641,6 @@ fn append_iteration_record(
     let iterations_file = data_dir.join("iterations.jsonl");
     let record = serde_json::json!({
         "iteration": iteration,
-        "iter_param_seed": iter_param_seed,
         "iter_workload_seed": init_seed,
         "enable_blob": config.enable_blob,
         "value_size_min": config.value_size_min,

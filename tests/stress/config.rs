@@ -125,7 +125,7 @@ pub struct StressConfig {
     /// Zipf exponent (zipf distribution only).
     pub zipf_exponent: f64,
 
-    /// Enable blob table (randomized per iteration by iter_param_seed).
+    /// Enable blob table.
     pub enable_blob: bool,
 
     /// Minimum value size in bytes (per operation).
@@ -248,7 +248,6 @@ pub struct StressConfig {
     ///
     /// This is the root seed that derives all other seeds:
     /// - workload_seed = init_seed (fixed across iterations)
-    /// - iter_param_seed = RNG derived from init_seed (varies per iteration)
     ///
     /// If None, auto-generated from timestamp at test start.
     pub init_seed: Option<u64>,
@@ -805,43 +804,6 @@ impl StressConfig {
         }
 
         config
-    }
-
-    /// Randomize test parameters using the given param_seed.
-    ///
-    /// Called by control process before spawning each iteration's worker.
-    /// This provides parameter diversity across iterations while keeping
-    /// workload_seed constant for reproducible operation sequences.
-    ///
-    /// Parameters randomized (Level 4):
-    /// - enable_blob (50% true/false)
-    /// - value_size_min/max
-    /// - write_batch_min/max
-    /// - key_distribution (70% uniform, 15% hot, 15% zipf)
-    pub fn randomize_params(&mut self, param_seed: u64) {
-        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
-        let mut rng = StdRng::seed_from_u64(param_seed);
-
-        // Enable blob: 50% chance
-        self.enable_blob = rng.gen_bool(0.5);
-
-        // Value size: choose from common sizes
-        let sizes = [64usize, 128, 256, 512, 1024];
-        self.value_size_min = *sizes.choose(&mut rng).unwrap();
-        self.value_size_max = self.value_size_min * rng.gen_range(1..=4);
-
-        // Batch size
-        self.write_batch_min = rng.gen_range(10..50);
-        self.write_batch_max = self.write_batch_min + rng.gen_range(10..50);
-
-        // Key distribution (conservative: mostly uniform)
-        self.key_distribution = if rng.gen_bool(0.7) {
-            KeyDistribution::Uniform
-        } else if rng.gen_bool(0.5) {
-            KeyDistribution::Hot
-        } else {
-            KeyDistribution::Zipf
-        };
     }
 
     /// Build a reproduction command string for logging.
