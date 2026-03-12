@@ -238,11 +238,6 @@ impl<'a> CustomRaftLog<'a> {
         match self.get_type() {
             CustomRaftLogType::EngineMeta => {
                 let cs = self.get_change_set().unwrap();
-                // Shard `base_version` may be rebased when shard version changes (split/merge/
-                // restore). For a stale changeset with a different `shard_ver`, its SnapVersion
-                // (e.g. flush.version) is not comparable to the current `base_version`, so we
-                // must skip memtable classification to avoid false "snap_ver < base_ver"
-                // assertions during recovery.
                 if let Some(expected_shard_ver) = expected_shard_ver
                     && cs.get_shard_ver() != expected_shard_ver
                 {
