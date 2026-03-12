@@ -12,7 +12,8 @@ use std::{
 
 use async_trait::async_trait;
 use azure_core::{
-    ClientOptions, Error as AzureError, ExponentialRetryOptions, RetryOptions,
+    ClientOptions, Context, Error as AzureError, ExponentialRetryOptions, Policy, PolicyResult,
+    Request, RetryOptions,
     error::ErrorKind,
     prelude::{Delimiter, MaxResults, Prefix, Range},
 };
@@ -40,6 +41,33 @@ const DEVELOPMENT_STORAGE_CONNECTION_STRING: &str = "UseDevelopmentStorage=true"
 const TAG_DELETED_KEY: &str = "deleted";
 const MAX_DELAY_DURATION: Duration = Duration::from_secs(600);
 const AZURE_CLIENT_ID_ENV: &str = "AZURE_CLIENT_ID";
+const AZURE_START_FROM_QUERY_KEY: &str = "startFrom";
+const AZURE_START_FROM_API_VERSION: &str = "2023-05-03";
+
+#[derive(Clone, Debug)]
+struct AzureListStartFrom(String);
+
+#[derive(Clone, Debug, Default)]
+struct AzureListStartFromPolicy;
+
+#[async_trait]
+impl Policy for AzureListStartFromPolicy {
+    async fn send(
+        &self,
+        ctx: &Context,
+        request: &mut Request,
+        next: &[Arc<dyn Policy>],
+    ) -> PolicyResult {
+        if let Some(start_from) = ctx.get::<AzureListStartFrom>() {
+            request
+                .url_mut()
+                .query_pairs_mut()
+                .append_pair(AZURE_START_FROM_QUERY_KEY, &start_from.0);
+            request.insert_header(azure_core::headers::VERSION, AZURE_START_FROM_API_VERSION);
+        }
+        next[0].send(ctx, request, &next[1..]).await
+    }
+}
 
 #[derive(Clone)]
 pub struct AzureFs {
@@ -131,7 +159,11 @@ impl AzureFsCore {
     }
 
     fn client_options(retry_options: &RetryOptions) -> ClientOptions {
-        ClientOptions::default().retry(retry_options.clone())
+        let mut client_options = ClientOptions::default().retry(retry_options.clone());
+        client_options
+            .per_call_policies_mut()
+            .push(Arc::new(AzureListStartFromPolicy));
+        client_options
     }
 
     fn build_container_client(
@@ -743,7 +775,11 @@ impl Dfs for AzureFs {
                 builder = builder.max_results(MaxResults::new(max_results));
             }
         }
-        let mut stream = builder.into_stream();
+        let mut context = Context::new();
+        if let Some(start_from) = &start_from {
+            context.insert(AzureListStartFrom(start_from.clone()));
+        }
+        let mut stream = builder.context(context).into_stream();
         let response = match self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
                 stream.next().await.transpose()
