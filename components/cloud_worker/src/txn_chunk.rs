@@ -184,6 +184,7 @@ impl TxnChunkHandler {
             ctx.pd.clone(),
             ctx.s3fs.clone(),
             ctx.encryption_key_manager.clone(),
+            &ctx.master_key,
         )
         .await?;
 

@@ -4,22 +4,23 @@ use std::{sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use cloud_encryption::{
-    current_data_key_from_encryption_meta_bytes, EncryptionKey, EncryptionKeyManager,
+    current_data_key_from_encryption_meta_bytes, EncryptionKey, EncryptionKeyManager, MasterKey,
+    KEY_TYPE_AES_256_CTR_LEGACY,
 };
 use dashmap::DashMap;
 use encryption_conf_change::KeyspaceEncryptionMetaId;
 use kvengine::{
     dfs::{Dfs, FileType, Options},
-    get_shard_property, ENCRYPTION_META_KEY,
+    encryption_key_from_shard_properties,
 };
 use lazy_static::lazy_static;
 use load_data::dispatcher::get_shard_meta;
 use pd_client::PdClient;
-use tikv_util::{box_err, info, time::Instant, warn};
+use tikv_util::{box_err, info, warn};
 
 use crate::error::{Error, Result};
 
-const GET_ENCRYPTION_META_TIMEOUT: Duration = Duration::from_secs(60);
+const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 const KEYSPACE_INFO_CACHE_TTL: Duration = Duration::from_secs(3 * 60 * 60);
 
 #[derive(Clone, Debug)]
@@ -39,6 +40,9 @@ lazy_static! {
         DashMap::new();
 }
 
+// NOTE: This cache is only for next-gen keyspace encryption
+// (`ENCRYPTION_META_KEY` / PD file-id based lookup). Legacy encryption keys
+// (`ENCRYPTION_KEY`) are per-shard and are not cached.
 fn get_cached_keyspace_encryption_info(keyspace_id: u32) -> Option<KeyspaceEncryptionInfo> {
     let Some(entry) = KEYSPACE_ENCRYPTION_INFO_CACHE.get(&keyspace_id) else {
         return None;
@@ -63,114 +67,100 @@ fn set_cached_keyspace_encryption_info(keyspace_id: u32, info: KeyspaceEncryptio
 
 async fn get_encryption_meta_by_keyspace_id(
     pd_client: Arc<dyn PdClient>,
-    dfs: Arc<dyn Dfs>,
     keyspace_id: u32,
-) -> Result<Option<Vec<u8>>> {
-    let keyspace_start = ApiV2::get_txn_keyspace_range(keyspace_id).0;
+) -> Result<KeyspaceEncryptionMetaId> {
+    let pd_client_for_status = pd_client;
+    let join = tokio::task::spawn_blocking(move || {
+        let mgr = encryption_conf_change::EncryptionConfChangeManager::new(
+            pd_client_for_status,
+            encryption_conf_change::OwnerCheckMode::Disabled,
+        );
+        mgr.load_keyspace_encryption_status_from_pd(keyspace_id)
+    })
+    .await;
 
-    let start_time = Instant::now_coarse();
-    let mut retry = 0;
-    loop {
-        if start_time.saturating_elapsed() >= GET_ENCRYPTION_META_TIMEOUT {
-            return Err(Error::Other(box_err!(
-                "CMEK get-meta timed out, keyspace_id={}",
+    match join {
+        Ok(Ok(status)) => Ok(status.select_meta_id(false)),
+        Ok(Err(e)) if e.is_keyspace_not_found() => {
+            // Some test or legacy environments do not populate keyspace meta in
+            // PD. Fall back to the original shard-meta path and treat missing
+            // encryption meta as unencrypted.
+            Ok(KeyspaceEncryptionMetaId::UnavailableInPd)
+        }
+        Ok(Err(e)) => Err(Error::Other(box_err!(
+            "CMEK get-meta: load_keyspace_encryption_status_from_pd failed, keyspace_id={}: {:?}",
+            keyspace_id,
+            e
+        ))),
+        Err(e) => Err(Error::Other(box_err!(
+            "CMEK get-meta: load_keyspace_encryption_status_from_pd join failed, keyspace_id={}: {:?}",
+            keyspace_id,
+            e
+        ))),
+    }
+}
+
+async fn load_encryption_key_from_shard_meta(
+    keyspace_id: u32,
+    pd_client: Arc<dyn PdClient>,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
+) -> Result<Option<EncryptionKey>> {
+    // Fetch encryption info from TiKV's status server API.
+    let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let shard_meta = get_shard_meta(pd_client, &keyspace_start, GET_SHARD_META_TIMEOUT)
+        .await
+        .map_err(|err| {
+            Error::Other(box_err!(
+                "get shard meta failed: {:?}, keyspace_id: {}",
+                err,
                 keyspace_id
-            )));
-        }
-        if retry > 0 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        retry += 1;
+            ))
+        })?;
+    let snapshot = shard_meta.get_snapshot();
 
-        let pd_client_for_status = pd_client.clone();
-        let join = tokio::task::spawn_blocking(move || {
-            let mgr = encryption_conf_change::EncryptionConfChangeManager::new(
-                pd_client_for_status,
-                encryption_conf_change::OwnerCheckMode::Disabled,
+    if snapshot.outer_start < keyspace_start || keyspace_end < snapshot.outer_end {
+        // Would happen if the keyspace has not been created or has been merged.
+        warn!("load_encryption_key_for_keyspace: keyspace range mismatch"; "keyspace_id" => keyspace_id, "snapshot" => ?snapshot);
+        return Err(box_err!("keyspace range mismatch"));
+    }
+
+    let encryption_key = encryption_key_from_shard_properties(
+        snapshot.get_properties(),
+        encryption_key_manager,
+        legacy_master_key,
+    );
+
+    match encryption_key.as_ref() {
+        None => {
+            set_cached_keyspace_encryption_info(keyspace_id, KeyspaceEncryptionInfo::Unencrypted);
+            info!(
+                "CMEK config not found for keyspace";
+                "keyspace_id" => keyspace_id,
             );
-            mgr.load_keyspace_encryption_status_from_pd(keyspace_id)
-        })
-        .await;
-
-        let mut keyspace_not_found_in_pd = false;
-        let selection = match join {
-            Ok(Ok(s)) => Some(s.select_meta_id(false)),
-            Ok(Err(e)) if e.is_keyspace_not_found() => {
-                // This should typically only happen in test environments,
-                // where the mock PD may not populate keyspace meta. Fall back
-                // to the original shard-meta path.
-                warn!(
-                    "CMEK get-meta: keyspace not found in PD; this should typically only happen in tests, falling back to shard meta";
-                    "keyspace_id" => keyspace_id,
-                    "err" => ?e,
-                );
-                keyspace_not_found_in_pd = true;
-                None
-            }
-            Ok(Err(e)) => {
-                warn!(
-                    "CMEK get-meta: load_keyspace_encryption_status_from_pd failed";
-                    "keyspace_id" => keyspace_id,
-                    "err" => ?e,
-                );
-                continue;
-            }
-            Err(e) => {
-                warn!(
-                    "CMEK get-meta: load_keyspace_encryption_status_from_pd join failed";
-                    "keyspace_id" => keyspace_id,
-                    "err" => ?e,
-                );
-                continue;
-            }
-        };
-        if let Some(selection) = selection {
-            match selection {
-                KeyspaceEncryptionMetaId::Unencrypted => return Ok(None),
-                KeyspaceEncryptionMetaId::MetaFileId(current_file_id) => {
-                    let opts = Options::default().with_type(FileType::EncryptionDict);
-                    let meta_bytes = match dfs.read_file(current_file_id, opts).await {
-                        Ok(bytes) => bytes.to_vec(),
-                        Err(e) => {
-                            warn!(
-                                "CMEK get-meta: read encryption meta from DFS failed";
-                                "keyspace_id" => keyspace_id,
-                                "current_file_id" => current_file_id,
-                                "err" => ?e,
-                            );
-                            continue;
-                        }
-                    };
-                    return Ok(Some(meta_bytes));
-                }
-                KeyspaceEncryptionMetaId::UnavailableInPd => {}
-            }
         }
-
-        let remaining = GET_ENCRYPTION_META_TIMEOUT
-            .checked_sub(start_time.saturating_elapsed())
-            .unwrap_or_default();
-        let attempt_timeout = remaining.min(Duration::from_secs(5));
-        let changeset = get_shard_meta(pd_client.clone(), &keyspace_start, attempt_timeout)
-            .await
-            .map_err(|e| Error::Other(Box::new(e)))?;
-        let snapshot = changeset.get_snapshot();
-        let meta_bytes = get_shard_property(ENCRYPTION_META_KEY, snapshot.get_properties());
-        match meta_bytes {
-            Some(bytes) => return Ok(Some(bytes)),
-            None => {
-                if keyspace_not_found_in_pd {
-                    return Ok(None);
-                }
-                warn!(
-                    "CMEK get-meta: no encryption meta in shard properties";
-                    "keyspace_id" => keyspace_id,
-                    "shard_id" => changeset.get_shard_id(),
-                );
-                continue;
-            }
+        Some(key) if key.get_type() == KEY_TYPE_AES_256_CTR_LEGACY => {
+            // Legacy keys are per-shard; do not cache by keyspace.
+            info!(
+                "CMEK legacy encryption key found for keyspace";
+                "keyspace_id" => keyspace_id,
+                "key_id" => key.get_key_id(),
+            );
+        }
+        Some(key) => {
+            info!(
+                "CMEK encryption key found for keyspace";
+                "keyspace_id" => keyspace_id,
+                "key_id" => key.get_key_id(),
+            );
+            set_cached_keyspace_encryption_info(
+                keyspace_id,
+                KeyspaceEncryptionInfo::Encrypted(key.clone()),
+            );
         }
     }
+
+    Ok(encryption_key)
 }
 
 /// Get the encryption key for a keyspace, if encryption is enabled.
@@ -196,7 +186,10 @@ pub(crate) async fn load_encryption_key_for_keyspace(
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
 ) -> Result<Option<EncryptionKey>> {
+    // Fast path: keyspace-level cache only covers next-gen keyspace encryption
+    // meta.
     if let Some(info) = get_cached_keyspace_encryption_info(keyspace_id) {
         return Ok(match info {
             KeyspaceEncryptionInfo::Unencrypted => None,
@@ -204,34 +197,48 @@ pub(crate) async fn load_encryption_key_for_keyspace(
         });
     }
 
-    let meta_bytes = get_encryption_meta_by_keyspace_id(pd_client, dfs, keyspace_id).await?;
-    let encryption_key = match meta_bytes {
-        None => {
-            encryption_key_manager.mark_keyspace_as_unencrypted(keyspace_id);
+    // PD path: decide which encryption meta file ID (if any) should be used for
+    // this keyspace.
+    let selection = get_encryption_meta_by_keyspace_id(pd_client.clone(), keyspace_id).await?;
+
+    match selection {
+        KeyspaceEncryptionMetaId::Unencrypted => {
             set_cached_keyspace_encryption_info(keyspace_id, KeyspaceEncryptionInfo::Unencrypted);
             info!(
                 "CMEK encryption not enabled for keyspace";
                 "keyspace_id" => keyspace_id,
             );
-            None
+            return Ok(None);
         }
-        Some(meta_bytes) => {
+        KeyspaceEncryptionMetaId::MetaFileId(current_file_id) => {
+            let opts = Options::default().with_type(FileType::EncryptionDict);
+            let meta_bytes = dfs.read_file(current_file_id, opts).await?;
             let key = current_data_key_from_encryption_meta_bytes(
-                encryption_key_manager.clone(),
-                &meta_bytes,
+                encryption_key_manager,
+                meta_bytes.as_ref(),
             )?;
             info!(
-                "CMEK encryption key found for keyspace";
+                "CMEK encryption key found for keyspace via PD/DFS";
                 "keyspace_id" => keyspace_id,
                 "key_id" => key.get_key_id(),
+                "current_file_id" => current_file_id,
             );
             set_cached_keyspace_encryption_info(
                 keyspace_id,
                 KeyspaceEncryptionInfo::Encrypted(key.clone()),
             );
-            Some(key)
+            return Ok(Some(key));
         }
-    };
+        KeyspaceEncryptionMetaId::UnavailableInPd => {
+            // Fall back to shard meta below.
+        }
+    }
 
-    Ok(encryption_key)
+    load_encryption_key_from_shard_meta(
+        keyspace_id,
+        pd_client,
+        encryption_key_manager,
+        legacy_master_key,
+    )
+    .await
 }

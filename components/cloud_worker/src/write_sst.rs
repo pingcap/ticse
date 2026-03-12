@@ -157,6 +157,7 @@ pub async fn handle_write_sst(
                         ctx.pd.clone(),
                         ctx.s3fs.clone(),
                         ctx.encryption_key_manager.clone(),
+                        &ctx.master_key,
                     )
                     .await
                     {
