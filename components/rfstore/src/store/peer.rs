@@ -75,7 +75,10 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     errors::*,
-    store::metrics::{RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE},
+    store::metrics::{
+        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+        STORE_TRANSFER_LEADER_REJECTED_TOTAL,
+    },
     RaftRouter,
 };
 
@@ -562,6 +565,9 @@ pub(crate) struct Peer {
 
     /// lead_transferee if the peer is in a leadership transferring.
     pub lead_transferee: u64,
+    /// The first time transfer leader is rejected due to pending immutable
+    /// memtables. Used to bound rejection duration for liveness.
+    transfer_leader_pending_memtables_since: Option<StdInstant>,
 
     /// Record the shard meta sequence at the time of last buckets splitting. If
     /// the meta sequence changed, buckets will be refreshed.
@@ -713,6 +719,7 @@ impl Peer {
             cmd_epoch_checker: Default::default(),
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
+            transfer_leader_pending_memtables_since: None,
             last_bucket_update_meta_sequence: 0,
             buckets: None,
             bucket_version: 0,
@@ -3580,7 +3587,71 @@ impl Peer {
         self.raft_group.raft.msgs.push(msg);
     }
 
-    fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
+    fn reject_transfer_leader_for_pending_memtables(
+        &mut self,
+        ctx: &mut RaftContext,
+        peer: &metapb::Peer,
+    ) -> bool {
+        let kv = &ctx.global.engines.kv;
+        let max_mem_table_size = kv.opts.max_mem_table_size;
+        let Some((immutable_mem_tables, immutable_mem_bytes)) =
+            kv.get_pending_immutable_memtables_stats(self.region_id)
+        else {
+            self.transfer_leader_pending_memtables_since = None;
+            return false;
+        };
+        if immutable_mem_tables == 0 || immutable_mem_bytes <= max_mem_table_size {
+            self.transfer_leader_pending_memtables_since = None;
+            return false;
+        }
+
+        let now = StdInstant::now();
+        let reject_since = self
+            .transfer_leader_pending_memtables_since
+            .get_or_insert(now);
+        let reject_duration = ctx.cfg.raft_reject_transfer_leader_duration.0;
+        let elapsed = now.saturating_duration_since(*reject_since);
+        if elapsed >= reject_duration {
+            warn!(
+                "allow transfer leader with pending immutable memtables after timeout";
+                "tag" => self.tag(),
+                "peer_id" => self.peer.get_id(),
+                "to" => ?peer,
+                "elapsed" => ?elapsed,
+                "max_reject_duration" => ?reject_duration,
+                "immutable_mem_tables" => immutable_mem_tables,
+                "immutable_mem_bytes" => immutable_mem_bytes,
+                "max_mem_table_size" => max_mem_table_size,
+            );
+            self.transfer_leader_pending_memtables_since = None;
+            return false;
+        }
+
+        if let Err(err) = kv.trigger_flush_for_shard(self.region_id) {
+            warn!(
+                "{} reject transfer leader due to pending immutable memtables: trigger_flush failed",
+                self.tag();
+                "err" => ?err,
+            );
+        }
+        STORE_TRANSFER_LEADER_REJECTED_TOTAL
+            .with_label_values(&["pending_immutable_memtables"])
+            .inc();
+        info!(
+            "reject transfer leader due to pending immutable memtables";
+            "tag" => self.tag(),
+            "peer_id" => self.peer.get_id(),
+            "to" => ?peer,
+            "elapsed" => ?elapsed,
+            "max_reject_duration" => ?reject_duration,
+            "immutable_mem_tables" => immutable_mem_tables,
+            "immutable_mem_bytes" => immutable_mem_bytes,
+            "max_mem_table_size" => max_mem_table_size,
+        );
+        true
+    }
+
+    fn pre_transfer_leader(&mut self, ctx: &mut RaftContext, peer: &metapb::Peer) -> bool {
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             info!(
@@ -3589,6 +3660,9 @@ impl Peer {
                 "peer_id" => self.peer.get_id(),
                 "peer" => ?peer,
             );
+            return false;
+        }
+        if self.reject_transfer_leader_for_pending_memtables(ctx, peer) {
             return false;
         }
 
@@ -4239,7 +4313,7 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(peer);
+        let transferred = self.pre_transfer_leader(ctx, peer);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as

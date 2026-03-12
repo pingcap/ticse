@@ -411,6 +411,42 @@ impl Engine {
     ///
     /// It does not force a memtable switch, because memtable switching must be
     /// deterministic across raft peers.
+    pub fn get_pending_immutable_memtables_stats(
+        &self,
+        shard_id: u64,
+    ) -> Option<(
+        usize, // immutable tables
+        u64,   // immutable bytes
+    )> {
+        let shard = self.get_shard(shard_id)?;
+        Some(self.pending_immutable_memtables_stats(&shard))
+    }
+
+    pub fn trigger_flush_for_shard(&self, shard_id: u64) -> Result<()> {
+        let Some(shard) = self.get_shard(shard_id) else {
+            return Ok(());
+        };
+        self.trigger_flush(&shard)
+    }
+
+    fn pending_immutable_memtables_stats(&self, shard: &Shard) -> (usize, u64) {
+        let shard_data = shard.get_data();
+        let has_keyspace_id = shard_data.prepend_keyspace_id().is_some();
+        let mut immutable_mem_tables = 0;
+        let mut immutable_mem_bytes = 0;
+        for mem_tbl in shard_data.mem_tbls.as_slice() {
+            if mem_tbl.get_version() == 0 {
+                continue;
+            }
+            immutable_mem_tables += 1;
+            immutable_mem_bytes += mem_tbl.size();
+            if has_keyspace_id {
+                immutable_mem_bytes += (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
+            }
+        }
+        (immutable_mem_tables, immutable_mem_bytes)
+    }
+
     pub fn flush_pending_memtables_on_shutdown(&self, timeout: Duration) {
         let timer = tikv_util::time::Instant::now_coarse();
         let mut last_log = tikv_util::time::Instant::now_coarse();
@@ -431,21 +467,8 @@ impl Engine {
                     continue;
                 }
 
-                let shard_data = shard.get_data();
-                let has_keyspace_id = shard_data.prepend_keyspace_id().is_some();
-                let mut immutable_mem_tables = 0;
-                let mut immutable_mem_bytes = 0;
-                for mem_tbl in shard_data.mem_tbls.as_slice() {
-                    if mem_tbl.get_version() == 0 {
-                        continue;
-                    }
-                    immutable_mem_tables += 1;
-                    immutable_mem_bytes += mem_tbl.size();
-                    if has_keyspace_id {
-                        immutable_mem_bytes +=
-                            (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
-                    }
-                }
+                let (immutable_mem_tables, immutable_mem_bytes) =
+                    self.pending_immutable_memtables_stats(&shard);
                 if immutable_mem_tables == 0 || immutable_mem_bytes <= max_mem_table_size {
                     skipped_shards += 1;
                     skipped_mem_bytes += immutable_mem_bytes;

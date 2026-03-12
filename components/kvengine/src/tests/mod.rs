@@ -331,6 +331,33 @@ fn test_flush_pending_memtables_on_shutdown_triggers_large() {
     );
 }
 
+#[test]
+fn test_get_pending_immutable_memtables_stats() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    let max_mem_table_size = engine.opts.max_mem_table_size;
+    build_immutable_memtables(&engine, &applier_tx, max_mem_table_size + 1);
+
+    let (immutable_tables, immutable_bytes) = engine
+        .get_pending_immutable_memtables_stats(1)
+        .expect("shard 1 should exist");
+    assert!(immutable_tables > 0, "expected immutable memtables");
+    assert!(
+        immutable_bytes > max_mem_table_size,
+        "expected immutable bytes above threshold, got {} <= {}",
+        immutable_bytes,
+        max_mem_table_size
+    );
+
+    engine.flush_pending_memtables_on_shutdown(Duration::from_secs(10));
+
+    let (immutable_tables, immutable_bytes) = engine
+        .get_pending_immutable_memtables_stats(1)
+        .expect("shard 1 should exist");
+    assert_eq!(immutable_tables, 0, "expected no immutable memtables");
+    assert_eq!(immutable_bytes, 0, "expected zero immutable bytes");
+}
+
 // This test case construct a LSM tree and trigger a particular compaction to
 // verify deleted entry will not reappear after the compaction.
 // In the LSM true, L3 contains data, L2 contains tombstone, L1 contains data.

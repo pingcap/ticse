@@ -301,6 +301,9 @@ impl RecoverHandler {
                 "gap" => gap,
                 "threshold" => threshold,
             );
+            crate::store::metrics::STORE_RECOVER_DEFERRED_PEERS_TOTAL
+                .with_label_values(&["huge_gap"])
+                .inc();
             return Ok(());
         }
 
@@ -534,8 +537,6 @@ impl kvengine::MetaIterator for RecoverHandler {
         let mut wb = WriteBatch::new();
         let region_to_peers = self.rf_engine.get_region_peer_map();
 
-        let mut dropped_regions = Vec::new();
-
         let mut peers_to_destroy = vec![];
         let mut region_ids_to_destroy = HashSet::default();
         let mut destroy_peer = |region_local_state, region_id, peer_id, shard_ver, parent_id| {
@@ -557,58 +558,6 @@ impl kvengine::MetaIterator for RecoverHandler {
                     return Err(kvengine::Error::ErrOpen(e.to_string()));
                 }
                 assert_eq!(region_id, cs.shard_id);
-
-                if let Some(threshold) = self.recover_skip_replay_threshold {
-                    let raft_state_key = raft_state_key(cs.shard_ver);
-                    let raft_state_val = self.rf_engine.get_state(peer_id, raft_state_key.chunk());
-                    if let Some(raft_state_val) = raft_state_val {
-                        let mut raft_state = RaftState::default();
-                        raft_state.unmarshal(raft_state_val.as_ref());
-                        let preprocessed_index = raft_state.last_preprocessed_index;
-                        if let Some(snap) = kvenginepb::get_any_snap_from_changeset(&cs) {
-                            let persisted = snap.data_sequence;
-                            let gap = preprocessed_index.saturating_sub(persisted);
-                            if gap > threshold {
-                                let region_local_state = load_region_state(
-                                    &self.rf_engine,
-                                    peer_id,
-                                    cs.shard_ver,
-                                )
-                                .unwrap_or_else(|| {
-                                    panic!(
-                                        "{}:{}:{} failed to get region state, state key {:?}",
-                                        store_id,
-                                        region_id,
-                                        cs.shard_ver,
-                                        region_state_key(cs.shard_ver),
-                                    );
-                                });
-                                warn!(
-                                    "region {} dropped on huge kvengine recovery gap",
-                                    region_id;
-                                    "peer_id" => peer_id,
-                                    "persisted" => persisted,
-                                    "preprocessed" => preprocessed_index,
-                                    "gap" => gap,
-                                    "threshold" => threshold,
-                                );
-                                crate::store::metrics::STORE_RECOVER_DROPPED_PEERS_TOTAL
-                                    .with_label_values(&["huge_gap"])
-                                    .inc();
-                                dropped_regions.push(region_id);
-                                let parent_id = cs.has_parent().then(|| cs.get_parent().shard_id);
-                                destroy_peer(
-                                    region_local_state,
-                                    region_id,
-                                    peer_id,
-                                    cs.shard_ver,
-                                    parent_id,
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                }
 
                 let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
                     .unwrap_or_else(|| {
@@ -744,22 +693,6 @@ impl kvengine::MetaIterator for RecoverHandler {
             self.rf_engine.write(wb).unwrap();
         }
 
-        if !dropped_regions.is_empty() {
-            // Avoid producing an extremely large log line when many regions are dropped.
-            const MAX_LOGGED: usize = 128;
-            let mut logged = dropped_regions.clone();
-            let truncated = logged.len() > MAX_LOGGED;
-            if truncated {
-                logged.truncate(MAX_LOGGED);
-            }
-            warn!(
-                "store {} dropped peers on huge recovery gap",
-                store_id;
-                "count" => dropped_regions.len(),
-                "regions" => ?logged,
-                "truncated" => truncated,
-            );
-        }
         Ok(())
     }
 
@@ -861,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_iter_drop_peer_on_huge_gap() {
+    fn test_meta_iter_keep_peer_on_huge_gap() {
         let tmp_dir = TempDir::new().unwrap();
         let data_dir = tmp_dir.path();
 
@@ -877,8 +810,8 @@ mod tests {
         )
         .unwrap();
 
-        // Ensure RecoverHandler uses store_id=1 so it won't destroy the peer
-        // for "store not found in region peers".
+        // Ensure RecoverHandler uses store_id=1 so it won't destroy the peer for
+        // "store not found in region peers".
         let mut ident = StoreIdent::default();
         ident.set_store_id(1);
         rfengine::save_store_ident(&rf_engine, &ident);
@@ -936,16 +869,17 @@ mod tests {
         let mut yielded = Vec::new();
         recoverer.iterate(|cs| yielded.push(cs)).unwrap();
 
-        // Dropped peers should not be yielded to kvengine meta iterator.
-        assert!(yielded.is_empty());
+        // Huge-gap peers should be yielded to kvengine and recovered later.
+        assert_eq!(yielded.len(), 1);
+        assert_eq!(yielded[0].shard_id, region_id);
 
-        // Peer should be tombstoned and kvengine meta cleared.
+        // Peer state and kvengine meta should stay unchanged.
         let state = rf_engine.load_region_state(peer_id, shard_ver).unwrap();
-        assert_eq!(state.get_state(), PeerState::Tombstone);
+        assert_eq!(state.get_state(), PeerState::Normal);
         assert!(
             rf_engine
                 .get_state(peer_id, rfengine::KV_ENGINE_META_KEY)
-                .is_none()
+                .is_some()
         );
     }
 

@@ -201,4 +201,18 @@ lazy_static! {
         &["reason"]
     )
     .unwrap();
+
+    pub static ref STORE_RECOVER_DEFERRED_PEERS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "rfstore_recover_deferred_peers_total",
+        "Number of peers whose replay is deferred during startup recovery",
+        &["reason"]
+    )
+    .unwrap();
+
+    pub static ref STORE_TRANSFER_LEADER_REJECTED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "rfstore_transfer_leader_rejected_total",
+        "Number of transfer leader requests rejected on precheck",
+        &["reason"]
+    )
+    .unwrap();
 }

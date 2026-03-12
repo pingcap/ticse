@@ -29,9 +29,15 @@ process exits.
   - File: `components/kvengine/src/engine.rs`
   - Behavior:
     - Iterates all active shards.
-    - If a shard has `mem_table_count > 1` (meaning there are immutable memtables queued), it calls
+    - If a shard has immutable memtables and immutable bytes exceed `max_mem_table_size`, it calls
       `trigger_flush(shard)`.
-    - Waits until the shard’s `mem_table_count` drops to 1, or timeout is reached.
+    - Waits until no shard still exceeds that immutable backlog threshold, or timeout is reached.
+
+- Leader-transfer guard for active draining:
+  - File: `components/rfstore/src/store/peer.rs`
+  - During `pre_transfer_leader`, if the current leader shard still has large immutable backlog
+    (same threshold as above), transfer is temporarily rejected and flush is triggered first.
+  - Rejection is bounded by `raftstore.raft-reject-transfer-leader-duration` to avoid liveness risk.
 
 Important: this is **best-effort** and does **not** force a memtable switch.
 
@@ -62,13 +68,14 @@ Defaults:
 ### Expected effect
 
 - Planned restart: higher shutdown latency (bounded by timeout), reduced restart latency.
+- During leader eviction, transfer may be delayed briefly while pending immutable memtables are
+  drained by the current leader.
 - Crash restart: no effect (shutdown hook is not executed).
 
-## Option B: Drop Peer On Huge Gap (Wait For Snapshot)
+## Option B: Defer Replay On Huge Gap
 
-Option B addresses the case where synchronous replay at startup is too expensive by removing the
-local peer (tombstone) and relying on PD to schedule a new peer later, initialized via snapshot
-from the leader.
+Option B addresses the case where synchronous replay at startup is too expensive by deferring
+raft-log replay for shards with an extreme gap, so restart can continue without tombstoning peers.
 
 ### Definitions
 
@@ -80,18 +87,17 @@ During recovery, rfstore computes a “replay gap” per shard:
 
 ### How it works
 
-If `gap` exceeds `recover-skip-replay-threshold`, rfstore will **tombstone the local peer during
+If `gap` exceeds `recover-skip-replay-threshold`, rfstore will **skip replay for that shard during
 startup**.
 
 - File: `components/rfstore/src/store/recover.rs`
-- Implementation location: `RecoverHandler::iterate` (meta iterator stage)
-  - The peer is marked `Tombstone` in `RegionLocalState`.
-  - Peer states are cleared and raft logs are truncated (`TRUNCATE_ALL_INDEX`).
-  - The kvengine shard meta (`KV_ENGINE_META_KEY`) is cleared.
-  - The shard’s `ChangeSet` is not yielded to KvEngine, so KvEngine will not load it.
+- Implementation location: `RecoverHandler::recover_with_apply_ctx` (replay stage)
+  - The shard metadata is still yielded to KvEngine and loaded normally.
+  - Recovery replay returns early when gap is above threshold.
+  - The peer is not tombstoned just due to huge gap.
 
-Operationally, the store is treated as missing that replica. PD is expected to schedule a new peer
-in the future (initialized via snapshot from the leader).
+Operationally, restart latency improves because startup no longer blocks on replaying huge gaps.
+Lagging peers catch up later through normal raft log replication/snapshot flow.
 
 Config:
 
@@ -104,12 +110,13 @@ Default: unset (disabled). When set, it must be > 0.
 
 Warnings:
 
-- This temporarily reduces replication for affected regions.
-- Use only when the cluster has sufficient redundancy and fast process restart is prioritized.
+- Affected regions may take longer to become fully caught up after restart.
+- Use only when fast process restart is prioritized over immediate full catch-up at startup.
 
 Observability:
 
-- Prometheus counter: `rfstore_recover_dropped_peers_total{reason="huge_gap"}`
+- Prometheus counter: `rfstore_recover_deferred_peers_total{reason="huge_gap"}`
+- Prometheus counter: `rfstore_transfer_leader_rejected_total{reason="pending_immutable_memtables"}`
 
 ## Related knobs
 
@@ -126,7 +133,7 @@ Observability:
 
 - Option B:
   - `components/rfstore/src/store/recover.rs`
-  - `test_meta_iter_drop_peer_on_huge_gap`
+  - `test_meta_iter_keep_peer_on_huge_gap`
 
 ## Suggested rollout
 
