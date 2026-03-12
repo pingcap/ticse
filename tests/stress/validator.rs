@@ -46,6 +46,11 @@ pub struct ValidationOptions {
     pub allow_locked_skips: bool,
 }
 
+pub struct PendingResolveResult {
+    pub resolved: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub locked_skipped: usize,
+}
+
 /// A key mismatch between RefStore and TiKV.
 pub struct KeyMismatch {
     pub key: Vec<u8>,
@@ -567,25 +572,36 @@ fn is_user_key(key: &[u8]) -> bool {
 pub fn resolve_pending_keys(
     cluster: &StressCluster,
     pending_dir: &Path,
-) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    allow_locked_skips: bool,
+) -> Result<PendingResolveResult> {
     let pending_keys = load_pending_keys(pending_dir)?;
     if pending_keys.is_empty() {
-        return Ok(Vec::new());
+        return Ok(PendingResolveResult {
+            resolved: Vec::new(),
+            locked_skipped: 0,
+        });
     }
-    let mut reader = LockAwareReader::new(cluster, false)?;
+    let mut reader = LockAwareReader::new(cluster, allow_locked_skips)?;
     let mut resolved = Vec::with_capacity(pending_keys.len());
+    let mut locked_skipped = 0;
     for key in pending_keys.iter() {
         match reader.read(key)? {
             ReadOutcome::Value(value) => resolved.push((key.clone(), value)),
             ReadOutcome::SkippedLocked => {
-                bail!(
-                    "pending key locked during resolve: {:?}",
-                    String::from_utf8_lossy(key)
-                );
+                locked_skipped += 1;
+                if !allow_locked_skips {
+                    bail!(
+                        "pending key locked during resolve: {:?}",
+                        String::from_utf8_lossy(key)
+                    );
+                }
             }
         }
     }
-    Ok(resolved)
+    Ok(PendingResolveResult {
+        resolved,
+        locked_skipped,
+    })
 }
 
 /// H5: Canary check — point-GET a sample of early RefStore keys after
@@ -595,10 +611,11 @@ pub fn canary_check(
     cluster: &StressCluster,
     pending_dir: &Path,
     iteration: u64,
+    allow_locked_skips: bool,
 ) -> Result<()> {
     const CANARY_COUNT: usize = 10;
     let pending_keys = load_pending_keys(pending_dir)?;
-    let mut reader = LockAwareReader::new(cluster, false)?;
+    let mut reader = LockAwareReader::new(cluster, allow_locked_skips)?;
     let mut checked = 0;
     for (key, value) in refstore.iter() {
         if checked >= CANARY_COUNT {
@@ -610,6 +627,9 @@ pub fn canary_check(
         let actual = match reader.read(&key)? {
             ReadOutcome::Value(v) => v,
             ReadOutcome::SkippedLocked => {
+                if allow_locked_skips {
+                    continue;
+                }
                 bail!(
                     "canary key locked during read: {:?}",
                     String::from_utf8_lossy(&key)

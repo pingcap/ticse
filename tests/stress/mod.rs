@@ -498,15 +498,27 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
             &validation_options,
         )?;
 
-        let resolved = resolve_pending_keys(&cluster, &iter_config.pending_dir())?;
-        reconcile_pending_keys(&refstore, &resolved)?;
+        let pending_resolved = resolve_pending_keys(
+            &cluster,
+            &iter_config.pending_dir(),
+            validation_options.allow_locked_skips,
+        )?;
+        reconcile_pending_keys(&refstore, &pending_resolved.resolved)?;
         canary_check(
             &refstore,
             &cluster,
             &iter_config.pending_dir(),
             stats.iteration_count,
+            validation_options.allow_locked_skips,
         )?;
-        clear_pending_dir(&iter_config.pending_dir());
+        if pending_resolved.locked_skipped == 0 {
+            clear_pending_dir(&iter_config.pending_dir());
+        } else {
+            warn!(
+                "Pending keys left due to locks";
+                "locked_skipped" => pending_resolved.locked_skipped
+            );
+        }
 
         // Query region count after validation to track region splits
         let region_count = match cluster.get_region_ids() {
@@ -690,10 +702,17 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
         &config.pending_dir(),
         &validation_options,
     )?;
-    let resolved = resolve_pending_keys(&cluster, &config.pending_dir())?;
-    reconcile_pending_keys(&refstore, &resolved)?;
-    canary_check(&refstore, &cluster, &config.pending_dir(), 1)?;
-    clear_pending_dir(&config.pending_dir());
+    let pending_resolved = resolve_pending_keys(&cluster, &config.pending_dir(), false)?;
+    reconcile_pending_keys(&refstore, &pending_resolved.resolved)?;
+    canary_check(&refstore, &cluster, &config.pending_dir(), 1, false)?;
+    if pending_resolved.locked_skipped == 0 {
+        clear_pending_dir(&config.pending_dir());
+    } else {
+        warn!(
+            "Pending keys left due to locks";
+            "locked_skipped" => pending_resolved.locked_skipped
+        );
+    }
 
     let region_count = match cluster.get_region_ids() {
         Ok(ids) => ids.len() as u64,
