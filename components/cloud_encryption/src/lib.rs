@@ -1001,6 +1001,29 @@ mod tests {
         )
     }
 
+    fn build_test_encryption_meta(keyspace_id: u32) -> (kvenginepb::EncryptionMeta, EncryptionKey) {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let (master_key, master_key_ciphertext) = new_test_runtime()
+            .block_on(config.generate_new_master_key())
+            .unwrap();
+
+        let data_key = master_key.generate_encryption_key();
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor;
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        meta.set_master_key(mk);
+
+        meta.mut_current().set_data_key_id(data_key.get_key_id());
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(data_key.get_key_id(), dk);
+        (meta, data_key)
+    }
+
     #[test]
     fn test_master_key_gen() {
         let mut config = MasterKeyConfig::default();
@@ -1108,6 +1131,63 @@ mod tests {
             mgr.current_key_by_shard(5),
             Err(EncryptionKeyError::NoDataKeyForShard(_))
         ));
+    }
+
+    #[test]
+    fn test_encryption_key_manager_overrides_meta_keyspace_id() {
+        let source_keyspace_id = 7;
+        let target_keyspace_id = 42;
+        let (meta, current_data_key) = build_test_encryption_meta(source_keyspace_id);
+
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &meta.write_to_bytes().unwrap(),
+            Some(target_keyspace_id),
+        )
+        .expect("failed to get current key");
+
+        assert_eq!(key.keyspace_id, Some(target_keyspace_id));
+        assert_eq!(key.core.plain_text, current_data_key.core.plain_text);
+        assert!(
+            mgr.encryption_meta_by_keyspace(source_keyspace_id)
+                .is_none()
+        );
+
+        let cached_meta = mgr.encryption_meta_by_keyspace(target_keyspace_id).unwrap();
+        assert_eq!(cached_meta.get_keyspace_id(), target_keyspace_id);
+        assert_eq!(
+            cached_meta.get_current().get_data_key_id(),
+            current_data_key.get_key_id(),
+        );
+
+        let cached_key = mgr
+            .current_key_by_keyspace(target_keyspace_id)
+            .expect("get key should succeed")
+            .expect("keyspace should have encryption key");
+        assert_eq!(cached_key.keyspace_id, Some(target_keyspace_id));
+        assert_eq!(cached_key.core.plain_text, current_data_key.core.plain_text);
+    }
+
+    #[test]
+    fn test_encryption_key_manager_ignores_zero_keyspace_override() {
+        let keyspace_id = 9;
+        let (meta, current_data_key) = build_test_encryption_meta(keyspace_id);
+
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &meta.write_to_bytes().unwrap(),
+            Some(0),
+        )
+        .expect("failed to get current key");
+
+        assert_eq!(key.keyspace_id, Some(keyspace_id));
+        assert_eq!(key.core.plain_text, current_data_key.core.plain_text);
+        assert!(mgr.encryption_meta_by_keyspace(0).is_none());
+
+        let cached_meta = mgr.encryption_meta_by_keyspace(keyspace_id).unwrap();
+        assert_eq!(cached_meta.get_keyspace_id(), keyspace_id);
     }
 
     #[test]
