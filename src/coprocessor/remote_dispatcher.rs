@@ -1146,7 +1146,7 @@ mod tests {
             .get();
         assert!(should_offload);
         assert_eq!(reason, OFFLOAD_REASON_SCALED_BY_CONGESTION);
-        assert!(scale_after >= scale_before + 1);
+        assert!(scale_after > scale_before);
     }
 
     #[test]
@@ -1176,7 +1176,7 @@ mod tests {
             .get();
         assert!(should_offload);
         assert_eq!(reason, OFFLOAD_REASON_BYPASSED_BY_CONGESTION);
-        assert!(bypass_after >= bypass_before + 1);
+        assert!(bypass_after > bypass_before);
     }
 
     #[test]
@@ -1214,8 +1214,8 @@ mod tests {
             .get();
         assert!(should_offload);
         assert_eq!(reason, OFFLOAD_REASON_BYPASSED_BY_CONGESTION);
-        assert!(scale_local_after >= scale_local_before + 1);
-        assert!(bypass_offload_after >= bypass_offload_before + 1);
+        assert!(scale_local_after > scale_local_before);
+        assert!(bypass_offload_after > bypass_offload_before);
     }
 
     #[test]
