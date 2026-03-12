@@ -10,7 +10,7 @@ use std::{
     },
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, sleep},
     time::Duration,
@@ -582,7 +582,42 @@ impl ClusterClient {
 
         assert!(!lock_keys.is_empty());
         let primary_key = lock_keys[0].clone();
-        for k in &lock_keys {
+        // the initial value is false, this is the same as the impl in client-go.
+        let is_txn_file = Arc::new(AtomicBool::new(false));
+        let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
+        {
+            self.kv_pessimistic_lock(
+                primary_key.clone(),
+                vec![primary_key.clone()],
+                start_ts,
+                lock_ttl.as_millis() as u64,
+                for_update_ts,
+                None,
+            )?;
+            // spawn txn heartbeat loop for primary key.
+            let is_txn_file = is_txn_file.clone();
+            let pk = primary_key.clone();
+            let mut client = self.clone();
+            std::thread::spawn(move || {
+                let start = tikv_util::time::Instant::now();
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    hb_rx.recv_timeout(std::time::Duration::from_millis(20))
+                {
+                    let ttl =
+                        (lock_ttl.as_millis() + start.saturating_elapsed().as_millis()) as u64;
+                    if let Err(e) = client.kv_txn_heartbeat(
+                        &pk,
+                        start_ts,
+                        ttl,
+                        is_txn_file.load(Ordering::Acquire),
+                    ) {
+                        warn!("send txn heartbeat failed"; "primary" => ?log_wrappers::Value::key(&pk), "err" => ?e);
+                        return;
+                    }
+                }
+            });
+        }
+        for k in &lock_keys[1..] {
             self.kv_pessimistic_lock(
                 primary_key.clone(),
                 vec![k.clone()],
@@ -604,12 +639,16 @@ impl ClusterClient {
         let mut prewrite_ext = PrewriteExt::default();
         prewrite_ext.lock_ttl = lock_ttl;
         prewrite_ext.for_update_ts = for_update_ts;
+        if options.write_method == TxnWriteMethod::FileBased {
+            is_txn_file.store(true, Ordering::Release);
+        }
         let commit_ts = self.prewrite_pessimistic_and_commit(
             mutations,
             pessimistic_actions,
             options,
             prewrite_ext,
         )?;
+        drop(hb_tx);
 
         if !no_commit && !no_verify {
             self.verify_key_value(
@@ -2420,6 +2459,76 @@ impl ClusterClient {
         }
         error!(
             "{} pessimistic_lock timed out or failed: {:?}",
+            region_id, last_err
+        );
+        Err(last_err.unwrap_or_else(|| Error::Other(box_err!("pessimistic_lock timeout"))))
+    }
+
+    fn kv_txn_heartbeat(
+        &mut self,
+        primary_key: &Bytes,
+        start_ts: TimeStamp,
+        lock_ttl: u64,
+        is_txn_file: bool,
+    ) -> Result<()> {
+        let region = self.get_region_by_key(primary_key);
+        let region_id = region.id();
+        let mut last_err: Option<Error> = None;
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+
+        while start_time.saturating_elapsed() < timeout {
+            let ctx = self
+                .new_rpc_ctx(region_id, primary_key)
+                .filter(|x| x.get_region_epoch().get_version() == region.epoch.get_conf_ver());
+
+            if ctx.is_none() {
+                return Err(Error::RpcContext(region_id));
+            }
+            let ctx = ctx.unwrap();
+            let tag = Self::tag_from_ctx(&ctx);
+            let store_id = ctx.get_peer().get_store_id();
+            let kv_client = self.get_kv_client(store_id);
+
+            let mut req = kvrpcpb::TxnHeartBeatRequest::default();
+            req.set_context(ctx.clone());
+            req.set_primary_lock(primary_key.to_vec());
+            req.set_start_version(start_ts.into_inner());
+            req.set_advise_lock_ttl(lock_ttl);
+            req.set_is_txn_file(is_txn_file);
+
+            let result = kv_client.kv_txn_heart_beat(&req);
+
+            match result {
+                Ok(mut resp) => {
+                    if resp.has_region_error() {
+                        let region_err = resp.take_region_error();
+                        if self.handle_retryable_error(&tag, &region_err) {
+                            last_err = Some(Error::RegionError(region_err));
+                            continue;
+                        }
+                        if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                            return self.kv_txn_heartbeat(
+                                primary_key,
+                                start_ts,
+                                lock_ttl,
+                                is_txn_file,
+                            );
+                        }
+                        return Err(Error::RegionError(region_err));
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    error!("{} pessimistic_lock grpc error: {:?}", tag, err);
+                    last_err = Some(err.into());
+                    self.update_cache_by_id(region_id, None);
+                    sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        error!(
+            "{} txn_heartbeat timed out or failed: {:?}",
             region_id, last_err
         );
         Err(last_err.unwrap_or_else(|| Error::Other(box_err!("pessimistic_lock timeout"))))
