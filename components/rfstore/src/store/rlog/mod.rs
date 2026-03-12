@@ -456,7 +456,6 @@ impl TrimOverBoundParameter {
     }
 }
 
-#[derive(Debug)]
 pub enum AffectMemtable {
     None,
     Write,

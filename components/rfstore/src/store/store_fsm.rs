@@ -349,11 +349,15 @@ impl RaftBatchSystem {
             .after_start_wrapper(move || {
                 tikv_util::thread_group::set_properties(props.clone());
                 tikv_util::sys::thread::add_thread_name_to_map();
-                let apply_ctx = ApplyContext::new(
+                let mut apply_ctx = ApplyContext::new(
                     apply_pool_ctx.engine.clone(),
                     Some(apply_pool_ctx.router.clone()),
                     Some(apply_pool_ctx.host.clone()),
                 );
+                if tikv_util::log::is_debug_enabled() {
+                    let store_id = apply_pool_ctx.engine.get_engine_id();
+                    apply_ctx.set_apply_observer(Box::new(debug::ApplyLogger { store_id }));
+                }
                 APPLY_CTX_STATE.with_borrow_mut(|c| {
                     // this is safe as `after_start` is ensured to be only called once.
                     c.write(apply_ctx);
