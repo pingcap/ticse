@@ -236,14 +236,19 @@ pub(crate) fn spawn_gc_worker(
                 }
 
                 for keyspace_id in all_keyspaces {
-                    test_drop_table::pick_and_run_pending_destroy_range(
+                    if let Err(err) = test_drop_table::pick_and_run_pending_destroy_range(
                         keyspace_id,
                         new_safepoint,
                         &keyspace_manager,
                         &client,
                     )
                     .await
-                    .unwrap();
+                    {
+                        warn!("gc_worker: destroy_range failed, will retry later";
+                            "keyspace_id" => keyspace_id,
+                            "gc_safepoint" => new_safepoint,
+                            "err" => ?err);
+                    }
                 }
             }
         }

@@ -2597,6 +2597,47 @@ def RaftProcess() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Apply Poll Handle Duration",
+                description="The duration of each apply future task running in one round",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_rfstore_apply_running_duration_secs",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}-P99",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="Apply Poll Handle Batch Count",
+                description="The number of apply batch a apply future task handles",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_rfstore_apply_handle_msgs_batch_number",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}-P99",
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_rfstore_apply_handle_msgs_batch_number",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}-avg",
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 
@@ -6715,6 +6756,33 @@ def CloudWorkerService() -> RowPanel:
     )
     layout.row(
         [
+            graph_panel(
+                title="Remote Copr Processed Size",
+                description="The speed of remote coprocessor requests processed size",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_processed_size",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="processed",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_total_size",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="total",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
             graph_panel(
                 title="Memory Limiter Usage",
                 description="Number of bytes are currently being used by requests limited by memory limiter",

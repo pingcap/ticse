@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use online_config::{ConfigChange, ConfigManager, OnlineConfig};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack},
     mpsc::Sender,
@@ -25,6 +25,11 @@ impl RfstoreConfigManager {
             io_worker_sender,
         }
     }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn get_config(&self) -> Config {
+        self.config.value().clone()
+    }
 }
 
 impl ConfigManager for RfstoreConfigManager {
@@ -44,6 +49,12 @@ impl ConfigManager for RfstoreConfigManager {
                     min_write_duration,
                 }))
                 .unwrap();
+        }
+        if let Some(ConfigValue::Module(apply_change)) = change.get("apply_batch_system") {
+            // currently, only support change pool size.
+            if let Some(_v) = apply_change.get("pool_size") {
+                return Err("dynamic change apply-pool-size is not supported yet.".into());
+            }
         }
 
         self.config.update(|c| c.update(change))
