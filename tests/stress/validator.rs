@@ -21,7 +21,7 @@ use test_cloud_server::{
 use crate::{
     cluster::StressCluster,
     oracle::{load_pending_keys, RefStore},
-    workload::{INGEST_KEY_PREFIX, USER_KEY_PREFIX},
+    workload::{parse_user_key_num, INGEST_KEY_PREFIX, USER_KEY_PREFIX},
 };
 
 // =============================================================================
@@ -553,5 +553,89 @@ pub fn validate_all(
         "metadata_checks" => lsm_result.metadata_checks_passed
     );
 
+    Ok(())
+}
+
+fn is_user_key(key: &[u8]) -> bool {
+    key.starts_with(USER_KEY_PREFIX.as_bytes())
+}
+
+/// Resolve pending keys by reading their latest values from TiKV.
+///
+/// Returns a list of (key, value) where value=None means the key does not exist
+/// in TiKV. Used to reconcile RefStore before clearing pending markers.
+pub fn resolve_pending_keys(
+    cluster: &StressCluster,
+    pending_dir: &Path,
+) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+    let pending_keys = load_pending_keys(pending_dir)?;
+    if pending_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut reader = LockAwareReader::new(cluster, false)?;
+    let mut resolved = Vec::with_capacity(pending_keys.len());
+    for key in pending_keys.iter() {
+        match reader.read(key)? {
+            ReadOutcome::Value(value) => resolved.push((key.clone(), value)),
+            ReadOutcome::SkippedLocked => {
+                bail!(
+                    "pending key locked during resolve: {:?}",
+                    String::from_utf8_lossy(key)
+                );
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// H5: Canary check — point-GET a sample of early RefStore keys after
+/// successful validation. Catches data loss masked by scan bugs.
+pub fn canary_check(
+    refstore: &RefStore,
+    cluster: &StressCluster,
+    pending_dir: &Path,
+    iteration: u64,
+) -> Result<()> {
+    const CANARY_COUNT: usize = 10;
+    let pending_keys = load_pending_keys(pending_dir)?;
+    let mut reader = LockAwareReader::new(cluster, false)?;
+    let mut checked = 0;
+    for (key, value) in refstore.iter() {
+        if checked >= CANARY_COUNT {
+            break;
+        }
+        if !is_user_key(&key) || pending_keys.contains(key.as_slice()) {
+            continue;
+        }
+        let actual = match reader.read(&key)? {
+            ReadOutcome::Value(v) => v,
+            ReadOutcome::SkippedLocked => {
+                bail!(
+                    "canary key locked during read: {:?}",
+                    String::from_utf8_lossy(&key)
+                );
+            }
+        };
+        if actual.as_ref() != Some(&value) {
+            let expected_str = format!("Some({} bytes)", value.len());
+            let actual_str = match &actual {
+                Some(v) => format!("Some({} bytes)", v.len()),
+                None => "None".to_string(),
+            };
+            let key_num = parse_user_key_num(&key);
+            eprintln!(
+                "[H5-CANARY] iteration={} key_num={:?} expected={} point_get={}",
+                iteration, key_num, expected_str, actual_str
+            );
+            bail!(
+                "canary check failed at iteration {}: key_num={:?} expected={} actual={}",
+                iteration,
+                key_num,
+                expected_str,
+                actual_str
+            );
+        }
+        checked += 1;
+    }
     Ok(())
 }

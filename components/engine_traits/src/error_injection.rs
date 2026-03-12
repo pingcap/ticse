@@ -105,10 +105,9 @@ pub fn enable_deterministic_with_seed(seed: u64, error_rate: f64) {
             .unwrap_or("unnamed")
             .to_string();
 
-        // Skip workload threads - they call init_thread() explicitly with their own
-        // seed. Workload threads are named "workload-N" where N is the thread
-        // index.
-        if thread_name.starts_with("workload-") {
+        // Skip workload threads — they call init_thread() explicitly with a
+        // per-thread seed. Workload threads are named "stress-worker-N".
+        if thread_name.starts_with("stress-worker-") {
             return;
         }
 
@@ -171,7 +170,6 @@ pub fn reset_failpoint_hits() {
     }
 }
 
-/// Decide whether to trigger a configured failpoint at this call site.
 /// Macro to inject IO errors at failpoint locations.
 ///
 /// Usage:

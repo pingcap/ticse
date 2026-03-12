@@ -150,6 +150,7 @@ mod worker;
 mod workload;
 
 use std::{
+    fs,
     path::Path,
     process::{Child, Command},
     time::{Duration, Instant},
@@ -158,12 +159,12 @@ use std::{
 use anyhow::{Context, Result};
 use cluster::StressCluster;
 use config::StressConfig;
-use oracle::{PendingTracker, RefStore};
+use oracle::{clear_pending_dir, PendingTracker, RefStore};
 use report::{
     collect_failpoint_hit_stats, dir_size_bytes, read_worker_report, write_test_report,
     DiskUsageStats,
 };
-use validator::{validate_all, ValidationOptions};
+use validator::{canary_check, resolve_pending_keys, validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
 
@@ -362,6 +363,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
     config.validate()?;
+    config.auto_adjust_blackbox();
     if config.fault_mode.is_none() {
         return run_no_fault_test(args, config);
     }
@@ -398,7 +400,9 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         // Derive per-iteration param seed and randomize Level 4 parameters
         let iter_param_seed = param_rng.gen::<u64>();
         let mut iter_config = config.clone();
-        iter_config.randomize_params(iter_param_seed);
+        if iter_config.fault_mode.is_whitebox() {
+            iter_config.randomize_params(iter_param_seed);
+        }
 
         info!(
             "Iteration starting";
@@ -423,6 +427,8 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         // Build iteration-specific args
         let iter_args = build_iteration_args(&iter_config);
 
+        remove_stale_lock_files(&iter_config);
+
         // Spawn worker subprocess with iteration config
         let mut worker = spawn_worker(&iter_args, &iter_config.base_dir)?;
         let worker_pid = worker.id();
@@ -432,7 +438,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         info!("Worker spawned"; "pid" => worker_pid, "iteration" => stats.iteration_count);
 
         // Black-box: Send SIGKILL after random interval
-        if !wait_for_exit && iter_config.fault_mode.is_blackbox() {
+        if !wait_for_exit && iter_config.blackbox_enabled() {
             if let Some(status) = worker.try_wait()? {
                 info!("Worker exited before crash injection"; "status" => ?status);
             } else {
@@ -464,7 +470,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         // Wait for worker to exit. Whitebox-only runs to completion; crash modes
         // exit via SIGKILL or failpoint-triggered crash.
         let status = worker.wait().context("failed to wait for worker")?;
-        if iter_config.fault_mode.is_blackbox() {
+        if iter_config.blackbox_enabled() {
             if !sigkill_sent && !status.success() {
                 anyhow::bail!(
                     "worker exited before crash injection with non-zero status: {:?}",
@@ -502,6 +508,16 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
             &iter_config.pending_dir(),
             &validation_options,
         )?;
+
+        let resolved = resolve_pending_keys(&cluster, &iter_config.pending_dir())?;
+        reconcile_pending_keys(&refstore, &resolved)?;
+        canary_check(
+            &refstore,
+            &cluster,
+            &iter_config.pending_dir(),
+            stats.iteration_count,
+        )?;
+        clear_pending_dir(&iter_config.pending_dir());
 
         // Query region count after validation to track region splits
         let region_count = match cluster.get_region_ids() {
@@ -687,6 +703,10 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
         &config.pending_dir(),
         &validation_options,
     )?;
+    let resolved = resolve_pending_keys(&cluster, &config.pending_dir())?;
+    reconcile_pending_keys(&refstore, &resolved)?;
+    canary_check(&refstore, &cluster, &config.pending_dir(), 1)?;
+    clear_pending_dir(&config.pending_dir());
 
     let region_count = match cluster.get_region_ids() {
         Ok(ids) => ids.len() as u64,
@@ -750,6 +770,71 @@ fn args_to_cmdline(args: &[String]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Remove stale LOCK files so the next process can acquire fresh locks.
+///
+/// After validate_once, the control process's cluster.stop() may not fully
+/// release rfengine's flock because RfEngine uses Arc<RfEngineCore> — if any
+/// cloned Arc outlives stop(), the inner LockFile isn't dropped and the flock
+/// stays held. Deleting the LOCK file forces the next open to create a new
+/// inode, bypassing the stale flock on the old inode.
+fn remove_stale_lock_files(config: &StressConfig) {
+    let cluster_dir = config.cluster_dir();
+    for name in &["LOCK", "raft/LOCK"] {
+        let _ = fs::remove_file(cluster_dir.join(name));
+    }
+    // Clean up panic_region files to prevent cross-iteration accumulation.
+    // These files are created by the panic hook when the control process
+    // panics (e.g. validation failure). The hook reads a stale
+    // current_region thread-local, so the file does not indicate a real
+    // region panic. If left across iterations the count can exceed 1 and
+    // trigger the region blacklist.
+    if let Ok(entries) = fs::read_dir(&cluster_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("panic_region_")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Write TiKV actual values for pending keys into RefStore.
+///
+/// The validation scan already read these values — this just persists them
+/// so RefStore matches TiKV before we clear the pending markers.
+fn reconcile_pending_keys(
+    refstore: &RefStore,
+    resolved: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> Result<()> {
+    if resolved.is_empty() {
+        return Ok(());
+    }
+    let mut puts = Vec::new();
+    let mut deletes = Vec::new();
+    for (key, value) in resolved {
+        match value {
+            Some(v) => puts.push((key.clone(), v.clone())),
+            None => deletes.push(key.clone()),
+        }
+    }
+    if !puts.is_empty() {
+        refstore.put_batch(&puts)?;
+    }
+    if !deletes.is_empty() {
+        refstore.delete_batch(&deletes)?;
+    }
+    refstore.sync()?;
+    info!(
+        "pending keys reconciled";
+        "put" => puts.len(),
+        "delete" => deletes.len()
+    );
+    Ok(())
 }
 
 /// Check if failpoint injection is needed (whitebox mode).

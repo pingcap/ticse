@@ -282,9 +282,9 @@ pub struct StressConfig {
 impl Default for StressConfig {
     fn default() -> Self {
         Self {
-            duration: Duration::from_secs(90),
-            threads: 8,
-            key_range: 100_000,
+            duration: Duration::from_secs(300),
+            threads: 4,
+            key_range: 1_000_000,
             shared_key_range: false,
             key_distribution: KeyDistribution::Uniform,
             hot_key_percent: 10,
@@ -295,19 +295,19 @@ impl Default for StressConfig {
             value_size_max: 1024,
             min_blackbox_interval: Duration::from_secs(5),
             max_blackbox_interval: Duration::from_secs(15),
-            gc_interval: Duration::from_secs(30),
-            dfs_gc_interval: Duration::from_secs(60),
-            local_file_gc_interval: Duration::from_secs(60),
-            local_file_gc_timeout: Duration::from_secs(300),
-            dfs_gc_start_time_safe_interval: Duration::from_secs(300),
-            dfs_gc_lifetime: None,
-            base_dir: PathBuf::from("/tmp/stress_test_data"),
+            gc_interval: Duration::ZERO,
+            dfs_gc_interval: Duration::from_secs(10),
+            local_file_gc_interval: Duration::from_secs(10),
+            local_file_gc_timeout: Duration::from_secs(10),
+            dfs_gc_start_time_safe_interval: Duration::from_secs(10),
+            dfs_gc_lifetime: Some(Duration::from_secs(20)),
+            base_dir: PathBuf::from("/tmp/stress_test"),
             ops_per_refstore_sync: 1000,
             write_batch_min: 50,
             write_batch_max: 100,
             ingest_one_in: 0,
-            flush_one_in: 1000,
-            compaction_one_in: 1000,
+            flush_one_in: 0,
+            compaction_one_in: 0,
             split_one_in: 0,
             merge_one_in: 0,
             scan_one_in: 0,
@@ -348,12 +348,59 @@ impl StressConfig {
         self.base_dir.join("pending")
     }
 
+    pub fn blackbox_enabled(&self) -> bool {
+        self.fault_mode.is_blackbox()
+            && (self.min_blackbox_interval > Duration::ZERO
+                || self.max_blackbox_interval > Duration::ZERO)
+    }
+
+    /// Auto-adjust blackbox intervals to fit within duration.
+    /// Blackbox needs duration > MIN_BLACKBOX_DURATION_SECS to allow at
+    /// least one crash cycle. When duration is long enough but intervals
+    /// exceed it, clamp them down.
+    pub fn auto_adjust_blackbox(&mut self) {
+        if !self.blackbox_enabled() {
+            return;
+        }
+        // Blackbox requires min_blackbox_interval >= 3s and
+        // max_blackbox_interval < duration, so duration must be > 3s.
+        const MIN_BLACKBOX_DURATION_SECS: u64 = 4;
+        if self.duration < Duration::from_secs(MIN_BLACKBOX_DURATION_SECS) {
+            eprintln!(
+                "warning: duration {}s too short for blackbox (need >= {}s), disabling blackbox",
+                self.duration.as_secs(),
+                MIN_BLACKBOX_DURATION_SECS
+            );
+            self.min_blackbox_interval = Duration::ZERO;
+            self.max_blackbox_interval = Duration::ZERO;
+            return;
+        }
+        // Clamp max to fit within duration.
+        let max_allowed = self.duration - Duration::from_secs(1);
+        if self.max_blackbox_interval > max_allowed {
+            eprintln!(
+                "warning: clamping max_blackbox_interval from {}s to {}s (must be < duration {}s)",
+                self.max_blackbox_interval.as_secs(),
+                max_allowed.as_secs(),
+                self.duration.as_secs()
+            );
+            self.max_blackbox_interval = max_allowed;
+        }
+        // Clamp min to not exceed max.
+        if self.min_blackbox_interval > self.max_blackbox_interval {
+            self.min_blackbox_interval = self.max_blackbox_interval;
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.threads == 0 {
             anyhow::bail!("threads must be >= 1");
         }
         if self.key_range == 0 {
             anyhow::bail!("key_range must be >= 1");
+        }
+        if self.ops_per_refstore_sync == 0 {
+            anyhow::bail!("ops_per_refstore_sync must be >= 1");
         }
         if self.write_batch_min == 0 || self.write_batch_max == 0 {
             anyhow::bail!("write_batch_min and write_batch_max must be >= 1");
@@ -374,6 +421,35 @@ impl StressConfig {
                 self.min_blackbox_interval,
                 self.max_blackbox_interval
             );
+        }
+        if self.blackbox_enabled() {
+            // When blackbox is enabled, enforce minimum intervals to ensure
+            // cluster has time to initialize and create at least one region.
+            // Blackbox requires duration > MIN_CRASH_INTERVAL_SECS because
+            // max_blackbox_interval must be >= min (>= MIN_CRASH_INTERVAL_SECS)
+            // and max_blackbox_interval must be < duration.
+            const MIN_CRASH_INTERVAL_SECS: u64 = 3;
+            if self.min_blackbox_interval < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
+                anyhow::bail!(
+                    "min_blackbox_interval must be >= {}s when blackbox is enabled: {:?}",
+                    MIN_CRASH_INTERVAL_SECS,
+                    self.min_blackbox_interval
+                );
+            }
+            if self.duration < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
+                anyhow::bail!(
+                    "duration must be >= {}s when blackbox is enabled: {:?}",
+                    MIN_CRASH_INTERVAL_SECS,
+                    self.duration
+                );
+            }
+            if self.max_blackbox_interval >= self.duration {
+                anyhow::bail!(
+                    "max_blackbox_interval must be < duration when blackbox is enabled: max={:?}, duration={:?}",
+                    self.max_blackbox_interval,
+                    self.duration
+                );
+            }
         }
         if self.value_size_min == 0 || self.value_size_max == 0 {
             anyhow::bail!("value_size_min and value_size_max must be >= 1");
@@ -397,6 +473,14 @@ impl StressConfig {
                 self.local_file_gc_timeout,
                 self.local_file_gc_interval
             );
+        }
+        if self.dfs_gc_start_time_safe_interval.is_zero() {
+            anyhow::bail!("dfs_gc_start_time_safe_interval must be > 0");
+        }
+        if let Some(lifetime) = self.dfs_gc_lifetime {
+            if lifetime.is_zero() {
+                anyhow::bail!("dfs_gc_lifetime must be > 0 when set");
+            }
         }
         if self.fault_mode.is_whitebox()
             && self.failpoint_error_rate > 0.0

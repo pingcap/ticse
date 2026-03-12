@@ -328,6 +328,15 @@ pub fn load_pending_keys(dir: &Path) -> Result<HashSet<Vec<u8>>> {
     Ok(keys)
 }
 
+/// Clear all pending files in the directory.
+pub fn clear_pending_dir(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Parse length-prefixed binary records from pending file data.
 ///
 /// Returns the offset of the last fully valid record.

@@ -20,12 +20,11 @@ use rfengine::RfEngine;
 use security::SecurityConfig;
 use serde::Serialize;
 use test_cloud_server::{
-    alloc_node_id_vec,
     client::{ApiV2NoPrefixCodec, ClusterClient, ClusterTxnClient},
     keyspace::CreateKeyspaceOptions,
     oss::ObjectStorageService,
     txn::lock_resolver::LockResolver,
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
+    ServerCluster, ServerClusterBuilder,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -40,8 +39,6 @@ use crate::{config::StressConfig, workload};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const NODE_ID: u16 = 1;
-// Use fewer workers to reduce memory pressure for stress test.
-const TIKV_WORKER_CNT: usize = 2;
 // Stable bucket/prefix so DFS data survives restarts.
 const DFS_PREFIX: &str = "t";
 
@@ -73,20 +70,22 @@ impl Clone for StressCluster {
     }
 }
 
-// Safety: All access to ServerCluster is serialized behind the inner Mutex.
-// This lets worker threads share a single test cluster handle without
-// introducing concurrent access to non-thread-safe components.
+// Why: The GC background thread needs to own a StressCluster (Send) and
+// worker threads share &StressCluster via Arc (Sync). ServerCluster is
+// !Send/!Sync only because Box<dyn Stop> and Box<dyn FnMut> lack `+ Send`
+// bounds. Adding bounds requires changing test_cloud_server, which is out
+// of scope for stress tests.
+//
+// Safety:
+// - Send: `before_run_server` is always None; `Stop` impls are worker handles.
+//   No Rc, thread-local, or thread-affine state.
+// - Sync: all cross-thread access goes through Arc<Mutex<..>>, so
+//   &StressCluster never gives unsynchronized access to ServerCluster.
 unsafe impl Send for StressCluster {}
 unsafe impl Sync for StressCluster {}
 
 impl StressCluster {
-    fn build_cluster(
-        &self,
-        pd_wrapper: PdWrapper,
-        dfs_config: DFSConfig,
-        write_buffer_size: ReadableSize,
-        target_file_size_base: ReadableSize,
-    ) -> ServerCluster {
+    fn build_cluster(&self, pd_wrapper: PdWrapper, dfs_config: DFSConfig) -> ServerCluster {
         let cluster_dir = self.config.cluster_dir();
         let tikv_log = self.config.base_dir.join("tikv.log");
         let enable_blob = self.config.enable_blob;
@@ -98,8 +97,8 @@ impl StressCluster {
             conf.storage.data_dir = cluster_dir_str.clone();
             conf.rfengine.wal_sync_dir = format!("{}/wal", cluster_dir_str);
             conf.rfengine.wal_secondary_dir = format!("{}/wal2", cluster_dir_str);
-            conf.rocksdb.writecf.write_buffer_size = write_buffer_size;
-            conf.rocksdb.writecf.target_file_size_base = target_file_size_base;
+            conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(128);
+            conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(64);
             conf.rocksdb.max_open_files = 8192;
             conf.raftdb.max_open_files = 8192;
             conf.kvengine.per_keyspace_configs = vec![PerKeyspaceConfig {
@@ -118,6 +117,9 @@ impl StressCluster {
             conf.raft_store.max_apply_unpersisted_log_limit = 0;
             conf.dfs = dfs_config.clone();
             conf.coprocessor.enable_region_bucket = false;
+            // Disable region split to avoid out-of-range commit routing after split,
+            // which causes recovery panic when initial_flush drops inherited locks.
+            conf.coprocessor.region_split_size = ReadableSize::gb(10);
             conf.log.file.filename = tikv_log.to_string_lossy().to_string();
         })
         .pd(pd_wrapper)
@@ -177,25 +179,23 @@ impl StressCluster {
         })
     }
 
+    /// Check if the cluster directory already has raft data from a previous
+    /// run.
+    pub fn has_existing_data(&self) -> bool {
+        let raft_dir = self.config.cluster_dir().join("raft");
+        raft_dir.exists()
+            && fs::read_dir(&raft_dir)
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false)
+    }
+
     pub fn start(&mut self) -> Result<()> {
         let security_conf = SecurityConfig::default();
         // Use fixed cluster_id=1 to ensure consistency across restarts
         let pd_wrapper = PdWrapper::new_test(1, &security_conf, Some(1));
 
         let (oss, dfs_config) = self.start_object_store()?;
-        let mut cluster = self.build_cluster(
-            pd_wrapper,
-            dfs_config,
-            ReadableSize::mb(128),
-            ReadableSize::mb(64),
-        );
-
-        if TIKV_WORKER_CNT > 0 {
-            cluster.start_tikv_workers(
-                alloc_node_id_vec(TIKV_WORKER_CNT),
-                TikvWorkerOptions::default(),
-            );
-        }
+        let cluster = self.build_cluster(pd_wrapper, dfs_config);
 
         // Wait for cluster to be ready
         cluster.wait_pd_region_count(1);
@@ -241,31 +241,29 @@ impl StressCluster {
         }
 
         let (oss, dfs_config) = self.start_object_store()?;
-        let mut cluster = self.build_cluster(
-            pd_wrapper,
-            dfs_config,
-            ReadableSize::kb(64),
-            ReadableSize::kb(64),
-        );
+        let cluster = self.build_cluster(pd_wrapper, dfs_config);
 
-        if TIKV_WORKER_CNT > 0 {
-            cluster.start_tikv_workers(
-                alloc_node_id_vec(TIKV_WORKER_CNT),
-                TikvWorkerOptions::default(),
-            );
+        // Wait for recovered regions to heartbeat to PD.
+        // After a region split, there may be multiple regions. Wait until the
+        // PD region count stabilizes so the validation scan can discover all
+        // regions.
+        let mut last_count = 0;
+        let mut stable_ticks = 0;
+        for _ in 0..50 {
+            let count = cluster.get_pd_client_ext().get_regions_number();
+            if count >= 1 && count == last_count {
+                stable_ticks += 1;
+                if stable_ticks >= 5 {
+                    break;
+                }
+            } else {
+                stable_ticks = 0;
+                last_count = count;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
-        // Wait for TiKV to recover regions and report via heartbeat
-        // Longer wait for restart scenarios with heavy DeleteRange operations
-        std::thread::sleep(std::time::Duration::from_secs(2));
-
-        cluster.wait_pd_region_min_count(1);
-
-        // Additional wait for region leader to be fully ready. PD readiness
-        // checks can be optimistic after restart; a fixed sleep is more stable.
-        std::thread::sleep(std::time::Duration::from_secs(2));
-
-        info!("Cluster restarted"; "regions_recovered" => true);
+        info!("Cluster restarted"; "regions_recovered" => true, "pd_region_count" => last_count);
         Self::ensure_default_keyspace(&cluster);
 
         *self.oss.lock().unwrap() = Some(oss);

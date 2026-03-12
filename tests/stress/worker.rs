@@ -1152,6 +1152,9 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
         None
     };
     let use_stats = stop_at.is_some();
+    // GC thread uses std::thread::spawn (not spawn_wrapper), so it won't be
+    // caught by the thread-start hook. It falls back to lazy init with
+    // BACKGROUND_THREAD_FALLBACK_SEED in should_inject().
     let _gc_thread = spawn_gc_background(cluster.clone(), config.clone(), stop_at);
     let (handles, panic_rx, stats_rx) = spawn_workload_threads(
         cluster, refstore, config, sync_gate, key_lock, stop_at, use_stats,
@@ -1365,8 +1368,6 @@ fn run_workload_thread(
         }
     }
 
-    // FIXME(hhwyt): temporary assertion to ensure whitebox failpoints are
-    // actually firing during development. Will be removed before PR merge.
     if config.fault_mode.is_whitebox() && config.failpoint_error_rate > 0.0 {
         let hits = engine_error_injection::failpoint_hits_total();
         if hits == 0 {
