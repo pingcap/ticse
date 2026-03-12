@@ -11,7 +11,6 @@ use std::{
 };
 
 use collections::HashSet;
-use engine_traits::error_injection;
 use fail::fail_point;
 use kvengine::{
     context::IaCtx,
@@ -453,7 +452,7 @@ impl GcRunner {
     fn remove_file(store_id: u64, file: &Path, file_type: LocalFileType) -> std::io::Result<()> {
         fail_point!(
             "local_file_gc_remove_error",
-            error_injection::should_inject("local_file_gc_remove_error"),
+            engine_traits::error_injection::should_inject("local_file_gc_remove_error"),
             |_| {
                 error!(
                     "failpoint triggered";
