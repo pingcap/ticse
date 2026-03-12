@@ -84,8 +84,10 @@ async fn get_encryption_meta_by_keyspace_id(
 
         let pd_client_for_status = pd_client.clone();
         let join = tokio::task::spawn_blocking(move || {
-            let mgr =
-                encryption_conf_change::EncryptionConfChangeManager::new(pd_client_for_status);
+            let mgr = encryption_conf_change::EncryptionConfChangeManager::new(
+                pd_client_for_status,
+                encryption_conf_change::OwnerCheckMode::Disabled,
+            );
             mgr.load_keyspace_encryption_status_from_pd(keyspace_id)
         })
         .await;

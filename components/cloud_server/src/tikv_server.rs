@@ -53,6 +53,8 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
+#[cfg(feature = "testexport")]
+use raftstore::store::TxnExt;
 use raftstore::{
     coprocessor::{
         BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
@@ -60,8 +62,6 @@ use raftstore::{
     },
     RegionInfoAccessor,
 };
-#[cfg(feature = "testexport")]
-use raftstore::store::TxnExt;
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
 };
