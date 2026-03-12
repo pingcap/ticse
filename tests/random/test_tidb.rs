@@ -1112,6 +1112,7 @@ pub(crate) struct Switches {
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
     pub rep_resolve_locks_fp_ratio: f64,
     pub rep_lazy_load_shards: bool,
+    pub rep_cdc_newarch: bool,
 }
 
 impl Switches {
@@ -1152,6 +1153,7 @@ impl Switches {
         let rep_resolve_locks_fp_ratio =
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
         let rep_lazy_load_shards = rng.gen_bool(0.5);
+        let rep_cdc_newarch = env_switch_opt("REP_CDC_NEWARCH", 0);
         Self {
             remote_cop_min_block_size,
             columnar_switch_on,
@@ -1181,6 +1183,7 @@ impl Switches {
             rep_log_level,
             rep_resolve_locks_fp_ratio,
             rep_lazy_load_shards,
+            rep_cdc_newarch,
         }
     }
 }

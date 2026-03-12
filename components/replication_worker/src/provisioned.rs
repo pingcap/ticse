@@ -102,6 +102,7 @@ pub mod local_provider {
         tidb_bin_path: String,
         base_port: u16,
         log_level: String, // E.g., "info", "debug".
+        cdc_newarch: bool,
 
         pub pd_child: Option<Child>,
         pub cdc_child: Option<Child>,
@@ -111,7 +112,13 @@ pub mod local_provider {
     }
 
     impl LocalProvider {
-        pub fn new(keyspace_id: u32, data_dir: PathBuf, base_port: u16, log_level: String) -> Self {
+        pub fn new(
+            keyspace_id: u32,
+            data_dir: PathBuf,
+            base_port: u16,
+            log_level: String,
+            cdc_newarch: bool,
+        ) -> Self {
             let security_mgr = SecurityManager::new(&SecurityConfig::default()).unwrap();
             Self {
                 keyspace_id,
@@ -121,6 +128,7 @@ pub mod local_provider {
                 tidb_bin_path: std::env::var("TIDB_BIN").unwrap_or_default(),
                 base_port,
                 log_level,
+                cdc_newarch,
                 pd_child: None,
                 cdc_child: None,
                 tidb_child: None,
@@ -177,6 +185,9 @@ pub mod local_provider {
                 .arg(format!("--log-level={}", &self.log_level))
                 .arg(format!("--data-dir={}", data_dir.display()))
                 .arg(format!("--pd={}", pd_url));
+            if self.cdc_newarch {
+                cmd.arg("--newarch");
+            }
             info!("start cdc-server"; "cmd" => ?cmd);
             self.cdc_child = Some(cmd.spawn().unwrap());
         }
