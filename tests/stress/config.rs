@@ -910,7 +910,7 @@ fn normalize_arg(arg: &str) -> String {
 /// Collect stress test arguments from command line.
 ///
 /// With `harness = false`, args are passed directly to the binary.
-/// Accepts `--key=value` format.
+/// Accepts `--key=value` format and boolean flags without values.
 ///
 /// Example:
 /// ```sh
@@ -919,11 +919,12 @@ fn normalize_arg(arg: &str) -> String {
 pub fn stress_args_from_cmdline() -> Vec<String> {
     let args: Vec<String> = std::env::args().collect();
 
-    // Skip binary name, parse all --key=value args
+    // Skip binary name, parse all --key=value args and --flag args.
     args.iter()
         .skip(1)
-        .filter(|a| a.starts_with("--") && a.contains('='))
+        .filter(|a| a.starts_with("--"))
         .map(|a| normalize_arg(a))
+        .filter(|a| !a.is_empty())
         .collect()
 }
 
