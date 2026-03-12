@@ -503,12 +503,21 @@ impl MasterKeyConfig {
                 let master_key =
                     MasterKey::new_with_kms_vendor(key_pair.plaintext.as_slice(), KmsVendor::Aws);
                 let master_key_ciphertext =
-                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner()).unwrap();
+                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
                 Ok((master_key, master_key_ciphertext))
             }
             Some(KmsVendor::Aliyun) => {
-                // TODO: support Aliyun master key generation.
-                Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+                let key_pair =
+                    aliyun::generate_data_key(&self.key_id, &self.region, &self.endpoint)
+                        .await
+                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                let master_key = MasterKey::new_with_kms_vendor(
+                    key_pair.plaintext.as_slice(),
+                    KmsVendor::Aliyun,
+                );
+                let master_key_ciphertext =
+                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
+                Ok((master_key, master_key_ciphertext))
             }
             Some(KmsVendor::Tencentcloud) => {
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
@@ -516,7 +525,7 @@ impl MasterKeyConfig {
             Some(KmsVendor::Test) => {
                 let mut master_key = self.key_id.as_bytes().to_vec();
                 master_key.resize(32, 11);
-                let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone()).unwrap(); // no encryption
+                let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone())?; // no encryption
                 Ok((
                     MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test),
                     master_key_ciphertext,
