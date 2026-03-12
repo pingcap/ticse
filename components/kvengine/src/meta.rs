@@ -1273,7 +1273,10 @@ impl ShardMeta {
                     None => (WRITE_CF_BOTTOM_LEVEL, None),
                 };
             if target_level == 0 {
-                return Some((overlap_file_id.unwrap(), ingest_file.id));
+                return Some((
+                    overlap_file_id.expect("must have an overlap file if target level is 0"),
+                    ingest_file.id,
+                ));
             }
             target_levels.push(target_level);
         }
