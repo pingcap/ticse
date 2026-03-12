@@ -26,6 +26,10 @@ use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
+use encryption_conf_change::{
+    CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
+    OwnerCheckMode, StartRolloutJobRequest,
+};
 use flate2::{write::GzEncoder, Compression};
 use futures::{
     compat::Compat01As03,
@@ -2255,6 +2259,231 @@ impl StatusServer {
         }
     }
 
+    /// Get `EncryptionMeta` for the given keyspace_id or region id.
+    ///
+    /// This endpoint is intended for other components (e.g. CDC) to fetch
+    /// encryption meta from TiKV for encrypting or decrypting external data.
+    ///
+    /// For keyspace requests, `latest_unstable` defaults to `false`, which
+    /// returns the old stable encryption config if a rollout is still in
+    /// progress. When `latest_unstable=true`, the latest pending-rollout meta
+    /// is returned even if it has not been rolled out to all regions in the
+    /// keyspace yet. For external components, sticking to the default is
+    /// usually the right choice.
+    ///
+    /// Response:
+    /// - Default: protobuf (`application/protobuf`)
+    /// - If there is no encryption for the target: `204 No Content`
+    ///
+    /// GET /encryption/get-meta?keyspace_id=xxx
+    /// GET /encryption/get-meta?keyspace_id=xxx&latest_unstable=true
+    /// GET /encryption/get-meta?region_id=xxx
+    async fn handle_get_encryption_meta(
+        req: Request<Body>,
+        engine: &kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+    ) -> hyper::Result<Response<Body>> {
+        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+        let has_keyspace_id = query_pairs.contains_key("keyspace_id");
+        let has_region_id = query_pairs.contains_key("region_id");
+        if !has_keyspace_id && !has_region_id {
+            return Ok(bad_request_resp("keyspace_id or region_id not found"));
+        }
+        if has_keyspace_id && has_region_id {
+            return Ok(bad_request_resp(
+                "please specify either keyspace_id or region_id",
+            ));
+        }
+
+        if has_region_id {
+            let region_id = match get_uint_param(&query_pairs, "region_id") {
+                Some(region_id) => region_id,
+                None => return Ok(bad_request_resp("region_id not found")),
+            };
+
+            let shard = match engine.get_shard(region_id) {
+                Some(s) => s,
+                None => {
+                    return Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!("region {region_id} not found"),
+                    ));
+                }
+            };
+
+            let meta_bytes = match shard.get_property(ENCRYPTION_META_KEY) {
+                Some(b) => b,
+                None => {
+                    // No encryption for this region.
+                    return Ok(Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(Body::empty())
+                        .unwrap());
+                }
+            };
+
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                .body(meta_bytes.into())
+                .unwrap());
+        }
+
+        let keyspace_id = {
+            let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
+                Some(keyspace_id) => keyspace_id,
+                None => return Ok(bad_request_resp("keyspace_id not found")),
+            };
+            let Ok(keyspace_id) = keyspace_id.try_into() else {
+                return Ok(bad_request_resp("keyspace_id is too large"));
+            };
+            keyspace_id
+        };
+
+        let latest_unstable = if query_pairs.contains_key("latest_unstable") {
+            match get_bool_param(&query_pairs, "latest_unstable") {
+                Some(v) => v,
+                None => return Ok(bad_request_resp("invalid latest_unstable")),
+            }
+        } else {
+            false
+        };
+
+        let cached_keyspace_meta = engine
+            .get_encryption_key_manager()
+            .encryption_meta_by_keyspace(keyspace_id);
+
+        let keyspace_id_for_pd = keyspace_id;
+        let pd_status_task = tokio::task::spawn_blocking(move || {
+            let mgr = encryption_conf_change::EncryptionConfChangeManager::new(
+                pd_client,
+                OwnerCheckMode::Disabled,
+            );
+            mgr.load_keyspace_encryption_status_from_pd(keyspace_id_for_pd)
+        });
+
+        let pd_status = match pd_status_task.await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) if e.is_keyspace_not_found() => {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("keyspace_id {keyspace_id} not found in PD"),
+                ));
+            }
+            Ok(Err(e)) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load keyspace config from PD: {e}"),
+                ));
+            }
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to load keyspace config from PD: {e}"),
+                ));
+            }
+        };
+
+        let selection = pd_status.select_meta_id(latest_unstable);
+
+        use encryption_conf_change::KeyspaceEncryptionMetaId;
+
+        match selection {
+            KeyspaceEncryptionMetaId::Unencrypted => Ok(Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Body::empty())
+                .unwrap()),
+            KeyspaceEncryptionMetaId::UnavailableInPd => {
+                let Some(meta) = cached_keyspace_meta else {
+                    return Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!(
+                            "keyspace_id {keyspace_id} encryption is enabled but unavailable in PD and no cached encryption meta found on this node"
+                        ),
+                    ));
+                };
+                let body = match meta.write_to_bytes() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        let msg = format!(
+                            "failed to serialize encryption meta for keyspace {keyspace_id}: {e}"
+                        );
+                        error!("{}", msg);
+                        return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+                    }
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                    .body(body.into())
+                    .unwrap())
+            }
+            KeyspaceEncryptionMetaId::MetaFileId(file_id) => {
+                let meta = if let Some(meta) = cached_keyspace_meta
+                    .as_ref()
+                    .filter(|meta| meta.get_current().get_file_id() == file_id)
+                {
+                    meta.clone()
+                } else {
+                    match encryption_conf_change::load_encryption_meta_from_dfs(
+                        engine.fs.clone(),
+                        file_id,
+                    )
+                    .await
+                    {
+                        Ok(meta) => meta,
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Dfs(
+                            kvengine::dfs::Error::NotExists(_),
+                        )) => {
+                            return Ok(make_response(
+                                StatusCode::NOT_FOUND,
+                                format!("encryption meta file_id {file_id} not found in DFS"),
+                            ));
+                        }
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Dfs(e)) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!(
+                                    "failed to read encryption meta file_id {file_id} from DFS: {e}"
+                                ),
+                            ));
+                        }
+                        Err(encryption_conf_change::EncryptionMetaLoadError::Decode {
+                            source,
+                            ..
+                        }) => {
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!(
+                                    "failed to parse encryption meta file_id {file_id}: {source}"
+                                ),
+                            ));
+                        }
+                    }
+                };
+
+                let body = match meta.write_to_bytes() {
+                    Ok(body) => body,
+                    Err(e) => {
+                        let msg =
+                            format!("failed to serialize encryption meta file_id {file_id}: {e}");
+                        error!("{}", msg);
+                        return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+                    }
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                    .body(body.into())
+                    .unwrap())
+            }
+        }
+    }
+
     pub fn stop(self) {
         let _ = self.tx.send(());
         self.thread_pool.shutdown_timeout(Duration::from_secs(3));
@@ -2459,6 +2688,22 @@ impl StatusServer {
         I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         C: ServerConnection,
     {
+        let owner_check = match load_store_ident(&self.rfengine) {
+            Some(ident) if ident.store_id != 0 => OwnerCheckMode::Enforced {
+                owner_store_id: ident.store_id,
+            },
+            Some(_) => {
+                warn!("encryption conf-change owner check disabled: store_id is 0");
+                OwnerCheckMode::Disabled
+            }
+            None => {
+                warn!("encryption conf-change owner check disabled: store ident not found");
+                OwnerCheckMode::Disabled
+            }
+        };
+        let encryption_conf_change_mgr =
+            EncryptionConfChangeManager::new(self.pd_client.clone(), owner_check);
+
         let ctx = Arc::new(StatusContext {
             s3fs_pool: self.s3fs_pool.clone().unwrap(),
             security_config: self.security_config.clone(),
@@ -2469,6 +2714,7 @@ impl StatusServer {
             concurrency_manager: self.concurrency_manager.clone(),
             dfs_file_read_semaphore: Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY),
             pd_client: self.pd_client.clone(),
+            encryption_conf_change_mgr,
         });
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -2641,9 +2887,31 @@ impl StatusServer {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, ctx.kvengine.clone(), data_dir).await
                             },
+                            (Method::POST, "/encryption/start_rollout_job") => {
+                                handle_encryption_start_rollout_job(
+                                    &ctx.encryption_conf_change_mgr,
+                                    req,
+                                )
+                                .await
+                            }
+                            (Method::POST, "/encryption/cancel_rollout_job") => {
+                                handle_encryption_cancel_rollout_job(
+                                    &ctx.encryption_conf_change_mgr,
+                                    req,
+                                )
+                                .await
+                            }
                             (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
                                 Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
                             },
+                            (Method::GET, path) if path.starts_with("/encryption/get-meta") => {
+                                Self::handle_get_encryption_meta(
+                                    req,
+                                    &ctx.kvengine,
+                                    ctx.pd_client.clone(),
+                                )
+                                .await
+                            }
                             (Method::POST, path) if path.starts_with("/encryption/sync-latest") => {
                                 Self::sync_latest_encryption_meta(req, ctx.kvengine.clone(), ctx.router.clone()).await
                             },
@@ -2719,6 +2987,7 @@ struct StatusContext {
     concurrency_manager: ConcurrencyManager,
     dfs_file_read_semaphore: Semaphore,
     pd_client: Arc<dyn PdClient>,
+    encryption_conf_change_mgr: EncryptionConfChangeManager,
 }
 
 // To unify TLS/Plain connection usage in start_serve function
@@ -2956,6 +3225,96 @@ where
         .status(status_code)
         .body(message.into())
         .unwrap()
+}
+
+#[derive(Debug, serde::Serialize)]
+struct EncryptionConfChangeErrorResponse {
+    error: String,
+    message: String,
+}
+
+fn json_response<T: serde::Serialize>(status_code: StatusCode, value: &T) -> Response<Body> {
+    let body = match serde_json::to_vec(value) {
+        Ok(body) => body,
+        Err(e) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(format!(
+                    "failed to serialize json response: {}",
+                    e
+                )))
+                .unwrap();
+        }
+    };
+
+    Response::builder()
+        .status(status_code)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn handle_encryption_start_rollout_job(
+    mgr: &EncryptionConfChangeManager,
+    req: Request<Body>,
+) -> hyper::Result<Response<Body>> {
+    let body = hyper::body::to_bytes(req.into_body()).await?;
+    let start_req: StartRolloutJobRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &EncryptionConfChangeErrorResponse {
+                    error: "invalid_json".to_owned(),
+                    message: e.to_string(),
+                },
+            ));
+        }
+    };
+
+    match mgr.handle_start_rollout_job(start_req).await {
+        Ok(result) => Ok(json_response(StatusCode::OK, &result.response)),
+        Err(e) => Ok(conf_change_error_to_response(e)),
+    }
+}
+
+async fn handle_encryption_cancel_rollout_job(
+    mgr: &EncryptionConfChangeManager,
+    req: Request<Body>,
+) -> hyper::Result<Response<Body>> {
+    let body = hyper::body::to_bytes(req.into_body()).await?;
+    let cancel_req: CancelRolloutJobRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &EncryptionConfChangeErrorResponse {
+                    error: "invalid_json".to_owned(),
+                    message: e.to_string(),
+                },
+            ));
+        }
+    };
+
+    match mgr.handle_cancel_rollout_job(cancel_req).await {
+        Ok(resp) => Ok(json_response(StatusCode::OK, &resp)),
+        Err(e) => Ok(conf_change_error_to_response(e)),
+    }
+}
+
+fn conf_change_error_to_response(e: EncryptionConfChangeError) -> Response<Body> {
+    let (status_code, error) = match &e {
+        EncryptionConfChangeError::WrongOwner { .. } => (StatusCode::CONFLICT, "wrong_owner"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    json_response(
+        status_code,
+        &EncryptionConfChangeErrorResponse {
+            error: error.to_owned(),
+            message: e.to_string(),
+        },
+    )
 }
 
 /// Create a meta response with file metadata in JSON format.

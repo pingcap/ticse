@@ -10,7 +10,7 @@ use api_version::KvFormat;
 use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvproto::{metapb, raft_serverpb::RegionLocalState, replication_modepb::ReplicationStatus};
-use pd_client::{Error as PdError, FeatureGate, PdClient, INVALID_ID};
+use pd_client::{Error as PdError, PdClient, INVALID_ID};
 use protobuf::Message;
 use raftstore::{
     coprocessor::dispatcher::CoprocessorHost,
@@ -54,7 +54,6 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     reporter: R,
     resource_tag_factory: ResourceTagFactory,
     quota_limiter: Arc<QuotaLimiter>,
-    feature_gate: FeatureGate,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
     let store = Storage::from_engine(
         engine,
@@ -68,7 +67,6 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
         reporter,
         resource_tag_factory,
         quota_limiter,
-        feature_gate,
         None,
     )?;
     Ok(store)

@@ -152,6 +152,9 @@ pub struct ReqContextInner {
 
     /// Perf level
     pub perf_level: PerfLevel,
+
+    /// Pattern for lazy remote execution based on actual execution cost.
+    pub lazy_remote_pattern: Option<String>,
 }
 
 impl ReqContextInner {
@@ -166,6 +169,7 @@ impl ReqContextInner {
         txn_start_ts: TimeStamp,
         cache_match_version: Option<u64>,
         perf_level: PerfLevel,
+        lazy_remote_pattern: Option<String>,
     ) -> Self {
         let mut deadline_duration = max_handle_duration;
         if context.max_execution_duration_ms > 0 {
@@ -197,6 +201,7 @@ impl ReqContextInner {
             lower_bound,
             upper_bound,
             perf_level,
+            lazy_remote_pattern,
         }
     }
 
@@ -212,6 +217,7 @@ impl ReqContextInner {
             TimeStamp::max(),
             None,
             PerfLevel::EnableCount,
+            None,
         )
     }
 
@@ -268,6 +274,7 @@ impl ReqContext {
         txn_start_ts: TimeStamp,
         cache_match_version: Option<u64>,
         perf_level: PerfLevel,
+        lazy_remote_pattern: Option<String>,
     ) -> Self {
         ReqContextInner::new(
             tag,
@@ -279,6 +286,7 @@ impl ReqContext {
             txn_start_ts,
             cache_match_version,
             perf_level,
+            lazy_remote_pattern,
         )
         .into()
     }
@@ -334,6 +342,7 @@ mod tests {
             TimeStamp::max(),
             None,
             PerfLevel::EnableCount,
+            None,
         )
     }
 
@@ -402,6 +411,7 @@ mod tests {
             txn_start_ts,
             cache_match_version,
             perf_level,
+            None,
         );
 
         let ctx = ReqContext::new(
@@ -414,6 +424,7 @@ mod tests {
             txn_start_ts,
             cache_match_version,
             perf_level,
+            None,
         );
 
         // deadlines are not exactly equal, just compare the delta
