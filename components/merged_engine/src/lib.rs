@@ -1766,7 +1766,7 @@ impl MergedEngine {
         updated_regions: &HashSet<u64>,
     ) -> Result<()> {
         let merged_store_id = self.merged_store_id();
-        info!("sync merged for regions {}", updated_regions.len(); "store" => merged_store_id);
+        info!("sync merged for {} regions", updated_regions.len(); "store" => merged_store_id);
         SYNC_REGIONS_COUNTER.inc_by(updated_regions.len() as u64);
         let mut update_queue = VecDeque::from_iter(updated_regions.iter().cloned());
         let mut merged_wb = rfengine::WriteBatch::new();
@@ -2162,9 +2162,10 @@ impl MergedEngine {
         base_version: Option<u64>,
     ) {
         debug_assert_eq!(progress.synced_index, log_idx);
-        let affect_memtable = if preprocessed_ok {
-            get_affect_memtable(tag, entry_is_empty, cmd, base_version)
+        let affect_memtable = if preprocessed_ok && !entry_is_empty {
+            get_affect_memtable(tag, cmd, base_version)
         } else {
+            // Conf changes or failed commands.
             AffectMemtable::None
         };
         progress.persist_progress.update(log_idx, affect_memtable);
@@ -2477,14 +2478,9 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
 // Depends on the logic of `update_entry`.
 fn get_affect_memtable(
     tag: PeerTag,
-    entry_is_empty: bool,
     cmd: Option<&RaftCmdRequest>,
     base_version: Option<u64>,
 ) -> AffectMemtable {
-    if entry_is_empty {
-        // Conf changes or failed commands.
-        return AffectMemtable::None;
-    }
     let Some(cmd) = cmd else {
         // Normal writes (no preprocess).
         return AffectMemtable::Write;

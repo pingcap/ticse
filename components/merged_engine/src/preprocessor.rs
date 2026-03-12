@@ -388,12 +388,11 @@ mod tests {
 
             let mut sync_entry = entry.clone();
             let preprocess_cmd = crate::update_entry(&mut sync_entry, merged_store_id);
-            let sync_affect_memtable = crate::get_affect_memtable(
-                peer_tag,
-                sync_entry.get_data().is_empty(),
-                preprocess_cmd.as_ref(),
-                Some(base_version),
-            );
+            let sync_affect_memtable = if sync_entry.get_data().is_empty() {
+                AffectMemtable::None
+            } else {
+                crate::get_affect_memtable(peer_tag, preprocess_cmd.as_ref(), Some(base_version))
+            };
 
             let same = match (&recover_affect_memtable, &sync_affect_memtable) {
                 (AffectMemtable::None, AffectMemtable::None)
