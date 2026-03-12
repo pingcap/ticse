@@ -325,6 +325,26 @@ impl AzureFsCore {
         self.container_client.blob_client(key)
     }
 
+    async fn raw_copy_object_inner(&self, source_key: &str, target_key: &str) -> Result<()> {
+        if self.read_only {
+            return Err(Error::Other("raw_copy_object: read only".into()));
+        }
+        let source_url = self
+            .blob_client(source_key)
+            .url()
+            .map_err(|e| Error::Other(format!("raw_copy_object source url: {}", e)))?;
+        let target_blob = self.blob_client(target_key);
+        self.timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+            target_blob
+                .copy_from_url(source_url)
+                .is_synchronous(true)
+                .await
+        })
+        .await
+        .map_err(|e| Error::Other(format!("raw_copy_object: {}", e)))?;
+        Ok(())
+    }
+
     async fn timeout_or_io_err<T, F>(&self, timeout: Duration, fut: F) -> Result<T, AzureError>
     where
         F: Future<Output = Result<T, AzureError>>,
@@ -973,6 +993,16 @@ impl Dfs for AzureFs {
 
     fn get_storage_name(&self) -> String {
         self.container_client.container_name().to_string()
+    }
+
+    async fn raw_copy_object(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        _target_tagging: Option<&Tagging>,
+        _target_storage_class: Option<&str>,
+    ) -> Result<()> {
+        self.raw_copy_object_inner(source_key, target_key).await
     }
 }
 
