@@ -325,7 +325,11 @@ impl AzureFsCore {
         self.container_client.blob_client(key)
     }
 
-    async fn raw_copy_object_inner(&self, source_key: &str, target_key: &str) -> Result<()> {
+    async fn raw_copy_object_inner(
+        &self,
+        source_key: &str,
+        target_key: &str,
+    ) -> crate::dfs::Result<()> {
         if self.read_only {
             return Err(Error::Other("raw_copy_object: read only".into()));
         }
@@ -999,9 +1003,9 @@ impl Dfs for AzureFs {
         &self,
         source_key: &str,
         target_key: &str,
-        _target_tagging: Option<&Tagging>,
+        _target_tagging: Option<&crate::dfs::Tagging>,
         _target_storage_class: Option<&str>,
-    ) -> Result<()> {
+    ) -> crate::dfs::Result<()> {
         self.raw_copy_object_inner(source_key, target_key).await
     }
 }
