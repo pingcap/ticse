@@ -414,7 +414,7 @@ impl CompactionRequest {
         if self.inner_key_off > 0 {
             return None;
         }
-        ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).filter(|keyspace_id| *keyspace_id > 0)
+        ApiV2::get_u32_keyspace_id_by_key(&self.outer_start)
     }
 
     pub fn keyspace_id(&self) -> u32 {
