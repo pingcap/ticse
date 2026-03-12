@@ -904,6 +904,9 @@ Small local changes often have hidden cross-component consequences.
 
 General guidance:
 - Update component MAINTAINER_GUIDE and this guide for any invariant changes.
+- When creating issues or pull requests, prefer the templates under `.github/`
+  (for example, `.github/ISSUE_TEMPLATE/` and
+  `.github/pull_request_template.md`).
 - Preserve ordering between persistence, apply, and metadata updates.
 - Treat ChangeSet encoding and Raft log encoding as stable interfaces.
 
