@@ -2226,22 +2226,20 @@ impl<'a> PreprocessRef<'a> {
                         ingest_file_id,
                     });
                 }
-            } else {
-                if let Some((existed_file_id, ingest_file_id)) =
-                    shard_meta.check_overlap_for_load_data(ingest_files)
-                {
-                    warn!(
-                        "shard meta is overlapped ingest files";
-                        "region" => tag,
-                        "existed_file_id" => existed_file_id,
-                        "ingest_file_id" => ingest_file_id,
-                    );
-                    return Err(Error::IngestOverlap {
-                        region_id,
-                        existed_file_id,
-                        ingest_file_id,
-                    });
-                }
+            } else if let Some((existed_file_id, ingest_file_id)) =
+                shard_meta.check_overlap_for_load_data(ingest_files)
+            {
+                warn!(
+                    "shard meta is overlapped ingest files";
+                    "region" => tag,
+                    "existed_file_id" => existed_file_id,
+                    "ingest_file_id" => ingest_file_id,
+                );
+                return Err(Error::IngestOverlap {
+                    region_id,
+                    existed_file_id,
+                    ingest_file_id,
+                });
             }
 
             let encode_key = |key: &[u8]| {
