@@ -800,6 +800,14 @@ impl StressConfig {
                     }
                     _ => {}
                 }
+            } else {
+                // Boolean flags without values default to true.
+                match arg.as_str() {
+                    "disable_foreground_ops" => config.disable_foreground_ops = true,
+                    "enable_blob" => config.enable_blob = true,
+                    "shared_key_range" => config.shared_key_range = true,
+                    _ => {}
+                }
             }
         }
 
