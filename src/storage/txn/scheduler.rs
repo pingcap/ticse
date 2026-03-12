@@ -67,7 +67,7 @@ use tracker::{
     TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx,
     set_tls_tracker_token,
 };
-use txn_types::TimeStamp;
+use txn_types::{Key, TimeStamp};
 
 use crate::{
     command_process_read, command_process_write,
@@ -558,6 +558,24 @@ pub struct Scheduler<E: Engine, L: LockManager> {
 unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
 
 impl<E: Engine, L: LockManager> Scheduler<E, L> {
+    fn mark_txn_file_pessimistic_locks_deleted(
+        start_ts: TimeStamp,
+        pessimistic_locks: &mut raftstore::store::PeerPessimisticLocks,
+    ) -> Vec<Key> {
+        let mut removed_pessimistic_locks = vec![];
+        for (key, (lock, deleted)) in &*pessimistic_locks {
+            if lock.start_ts == start_ts && !*deleted {
+                removed_pessimistic_locks.push(key.clone());
+            }
+        }
+        for key in &removed_pessimistic_locks {
+            if let Some((_, deleted)) = pessimistic_locks.get_mut(key) {
+                *deleted = true;
+            }
+        }
+        removed_pessimistic_locks
+    }
+
     /// Creates a scheduler.
     pub(in crate::storage) fn new<R: FlowStatsReporter>(
         engine: E,
@@ -1747,11 +1765,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     // If there is a leader or region change, removing the locks is unnecessary.
                     if locks.term == term && locks.version == version && !locks.is_empty() =>
                 {
-                    to_be_write
+                    let mut removed_pessimistic_locks = to_be_write
                         .modifies
                         .iter()
                         .filter_map(|write| match write {
-                            // TODO: handle txn_file with pessimistic lock.
                             Modify::Put(cf, key, ..) | Modify::Delete(cf, key)
                                 if *cf == CF_LOCK =>
                             {
@@ -1762,7 +1779,20 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                             _ => None,
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    if let Some(txn_file) = to_be_write.txn_file.as_ref()
+                        && !txn_file.txn_file_ref.get_lock_val_prefix().is_empty()
+                        && txn_types::Lock::parse(txn_file.txn_file_ref.get_lock_val_prefix())
+                            .is_ok_and(|lock| !lock.for_update_ts.is_zero())
+                    {
+                        removed_pessimistic_locks.extend(
+                            Self::mark_txn_file_pessimistic_locks_deleted(
+                                txn_file.txn_file_ref.start_ts.into(),
+                                locks,
+                            ),
+                        );
+                    }
+                    removed_pessimistic_locks
                 }
                 _ => vec![],
             };

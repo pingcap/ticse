@@ -272,6 +272,86 @@ fn test_txn_file_commands() {
 }
 
 #[test]
+fn test_txn_file_pessimistic_prewrite_cleans_in_memory_locks() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.pessimistic_txn.pipelined = true;
+        conf.pessimistic_txn.in_memory = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 1);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let key = Bytes::from(gen_key(0));
+    let value = Bytes::from_static(b"v1");
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    let (_, key_errors) = client
+        .kv_pessimistic_lock(
+            key.clone(),
+            vec![key.clone()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
+
+    let mutation = Mutation {
+        op: kvrpcpb::Op::Put,
+        key: key.clone(),
+        value: value.clone(),
+        ..Default::default()
+    };
+    let mut options = MutateOptions::pessimistic(start_ts, for_update_ts);
+    options.write_method = TxnWriteMethod::FileBased;
+    let commit_ts = client
+        .prewrite_pessimistic_and_commit(
+            vec![mutation],
+            vec![PrewriteRequestPessimisticAction::DoPessimisticCheck],
+            options,
+            PrewriteExt::with_for_update_ts(for_update_ts),
+        )
+        .unwrap();
+    assert!(commit_ts > start_ts);
+
+    let new_start_ts = client.get_ts();
+    let new_for_update_ts = client.get_ts();
+    let (_, key_errors) = client
+        .kv_pessimistic_lock(
+            key.clone(),
+            vec![key.clone()],
+            new_start_ts,
+            3000,
+            new_for_update_ts,
+            None,
+        )
+        .unwrap();
+    assert!(
+        key_errors.is_empty(),
+        "stale in-memory pessimistic locks should be cleaned up: {:?}",
+        key_errors
+    );
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
 fn test_txn_file_basic() {
     test_util::init_log_for_test();
 
