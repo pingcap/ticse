@@ -1365,7 +1365,7 @@
 
 ## Burst threshold (0.0 - 1.0).
 ## Burst is allowed when global CPU usage is below this threshold.
-# Burst allocations from the global bucket are capped to this fraction per refill interval.
+## Burst allocations from the global bucket are capped to this fraction per refill interval.
 ## Hot update supported.
 # burst-threshold = 0.9
 
@@ -1383,7 +1383,7 @@
 
 ## Runtime check interval in microseconds.
 ## How often to check CPU consumption and allocate additional tokens.
-## Default: 1000 microseconds (1 milliseconds)
+## Default: 1000 microseconds (1 millisecond)
 # runtime-check-interval-us = 1000
 
 ## Additional allocation threshold (0.0 - 1.0).

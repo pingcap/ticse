@@ -58,9 +58,10 @@ use raftstore::{
         BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
         RawConsistencyCheckObserver,
     },
-    store::TxnExt,
     RegionInfoAccessor,
 };
+#[cfg(feature = "testexport")]
+use raftstore::store::TxnExt;
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
 };
@@ -1697,7 +1698,6 @@ impl TikvServer {
             );
         }
 
-        resource_controller.set_read_limiter(read_limiter.clone());
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
