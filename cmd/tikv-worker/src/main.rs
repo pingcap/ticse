@@ -16,7 +16,7 @@ use pd_client::RpcClient;
 use security::SecurityManager;
 use slog::Level;
 use slog_global::{error, info};
-use tikv_util::{config, config::ReadableDuration, sys::SysQuota};
+use tikv_util::{check_environment_variables, config, config::ReadableDuration, sys::SysQuota};
 
 use crate::metrics::CPU_CORES_QUOTA_GAUGE;
 
@@ -33,6 +33,7 @@ fn main() {
     tikv_util::metrics::monitor_process()
         .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
     tikv_util::metrics::warn_if_kernel_metrics_disabled();
+    check_environment_variables();
     tikv_util::set_panic_hook(false, "/tmp");
     CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
     let matches = App::new("tikv-worker")

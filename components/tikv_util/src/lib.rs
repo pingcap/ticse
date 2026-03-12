@@ -688,6 +688,13 @@ pub fn check_environment_variables() {
         warn!("environment variable `TZ` is missing, using `/etc/localtime`");
     }
 
+    if set_env_var_if_missing_or_empty("AWS_ACCESS_KEY_ID", "test") {
+        warn!("environment variable `AWS_ACCESS_KEY_ID` is missing, using default test value");
+    }
+    if set_env_var_if_missing_or_empty("AWS_SECRET_ACCESS_KEY", "test") {
+        warn!("environment variable `AWS_SECRET_ACCESS_KEY` is missing, using default test value");
+    }
+
     if let Ok(var) = env::var("GRPC_POLL_STRATEGY") {
         info!(
             "environment variable is present";
@@ -700,6 +707,16 @@ pub fn check_environment_variables() {
             info!("environment variable is present";
                 *proxy => var
             );
+        }
+    }
+}
+
+fn set_env_var_if_missing_or_empty(name: &str, default: &str) -> bool {
+    match env::var_os(name) {
+        Some(value) if !value.is_empty() => false,
+        _ => {
+            env::set_var(name, default);
+            true
         }
     }
 }
@@ -790,13 +807,20 @@ mod tests {
     use std::{
         io::Read,
         rc::Rc,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         *,
     };
 
     use tempfile::Builder;
 
     use super::*;
+
+    static ENV_VAR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_env_var_name() -> String {
+        let seq = ENV_VAR_SEQ.fetch_add(1, Ordering::SeqCst);
+        format!("TIKV_UTIL_TEST_ENV_{}_{}", std::process::id(), seq)
+    }
 
     #[test]
     fn test_panic_hook() {
@@ -923,6 +947,39 @@ mod tests {
         let sp = Rc::clone(&should_panic);
         defer!(assert!(!sp.load(Ordering::SeqCst)));
         should_panic.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_set_env_var_if_missing_or_empty_set_when_missing() {
+        let name = unique_env_var_name();
+        std::env::remove_var(&name);
+
+        assert!(set_env_var_if_missing_or_empty(&name, "test-value"));
+        assert_eq!(std::env::var(&name).unwrap(), "test-value");
+
+        std::env::remove_var(&name);
+    }
+
+    #[test]
+    fn test_set_env_var_if_missing_or_empty_set_when_empty() {
+        let name = unique_env_var_name();
+        std::env::set_var(&name, "");
+
+        assert!(set_env_var_if_missing_or_empty(&name, "test-value"));
+        assert_eq!(std::env::var(&name).unwrap(), "test-value");
+
+        std::env::remove_var(&name);
+    }
+
+    #[test]
+    fn test_set_env_var_if_missing_or_empty_keeps_existing() {
+        let name = unique_env_var_name();
+        std::env::set_var(&name, "existing");
+
+        assert!(!set_env_var_if_missing_or_empty(&name, "test-value"));
+        assert_eq!(std::env::var(&name).unwrap(), "existing");
+
+        std::env::remove_var(&name);
     }
 
     #[test]
