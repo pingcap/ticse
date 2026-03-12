@@ -165,6 +165,9 @@ while [[ $# -gt 0 ]]; do
 	--rep-debug-log)
 		RUN_ARGS+=("--rep-debug-log")
 		;;
+	--rep-cdc-newarch)
+		RUN_ARGS+=("--rep-cdc-newarch")
+		;;
 	--help)
 		show_help
 		exit 0

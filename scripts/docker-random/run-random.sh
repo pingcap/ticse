@@ -56,6 +56,7 @@ ENABLE_BLOB=0
 
 TIDB_NEXT_GEN=0
 REP_LOG_LEVEL="info"
+REP_CDC_NEWARCH=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -158,6 +159,9 @@ while [ $# -gt 0 ]; do
     --rep-debug-log)
         REP_LOG_LEVEL="debug"
         ;;
+    --rep-cdc-newarch)
+        REP_CDC_NEWARCH=1
+        ;;
     *)
         echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile]"
         exit 1
@@ -205,6 +209,7 @@ export ENABLE_COLUMNAR_FULLTEXT_WORKLOAD
 export ENABLE_BLOB
 export TIDB_NEXT_GEN
 export REP_LOG_LEVEL
+export REP_CDC_NEWARCH
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do

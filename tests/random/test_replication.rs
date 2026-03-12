@@ -36,8 +36,9 @@ const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(90);
 const KEYSPACE_ID: u32 = 1;
 
 // Interval for TiCDC to generate sync points.
-// Depends on CSE branch https://github.com/pingcap/tiflow/pull/12354.
-const SYNC_POINT_INTERVAL: Duration = Duration::from_secs(5);
+// Depends on CSE branch https://github.com/pingcap/ticdc/pull/4442.
+const SYNC_POINT_INTERVAL_NEWARCH: Duration = Duration::from_secs(5);
+const SYNC_POINT_INTERVAL_DEFAULT: Duration = Duration::from_secs(30);
 
 // Wait up to WAIT_SYNC_TIMEOUT for replication to sync to current timestamp.
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -68,14 +69,26 @@ fn test_random_replication() {
     switches.rfengine_target_file_size =
         ReadableSize(*[8 << 20, 2 << 20].choose(&mut rng).unwrap());
     info!("switches: {:?}", switches);
+    let sync_point_interval = if switches.rep_cdc_newarch {
+        SYNC_POINT_INTERVAL_NEWARCH
+    } else {
+        SYNC_POINT_INTERVAL_DEFAULT
+    };
 
     // Start local provider in advance.
     let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
     let rep_dir = rep_dir.path();
     let rep_dir_copy = rep_dir.to_path_buf();
     let rep_log_level = switches.rep_log_level.clone();
+    let rep_cdc_newarch = switches.rep_cdc_newarch;
     let local_provider_task = runtime.spawn_blocking(move || {
-        let mut local_provider = LocalProvider::new(KEYSPACE_ID, rep_dir_copy, 6000, rep_log_level);
+        let mut local_provider = LocalProvider::new(
+            KEYSPACE_ID,
+            rep_dir_copy,
+            6000,
+            rep_log_level,
+            rep_cdc_newarch,
+        );
         local_provider.start(LOCAL_TIDB_HEALTHY_TIMEOUT);
         local_provider
     });
@@ -253,7 +266,7 @@ fn test_random_replication() {
         start_ts: Some(start_ts),
         replica_config: ChangefeedReplicaConfig {
             enable_sync_point: true,
-            sync_point_interval: format!("{}s", SYNC_POINT_INTERVAL.as_secs()),
+            sync_point_interval: format!("{}s", sync_point_interval.as_secs()),
             ..Default::default()
         },
     };
@@ -308,7 +321,7 @@ fn test_random_replication() {
         upstream,
         downstream,
         check_tables,
-        SYNC_POINT_INTERVAL,
+        sync_point_interval,
         switches.rep_log_level.clone(),
     );
 
@@ -552,7 +565,7 @@ fn test_random_replication() {
         verify_ts,
         WAIT_SYNC_TIMEOUT,
         NO_PROGRESS_TIMEOUT,
-        SYNC_POINT_INTERVAL,
+        sync_point_interval,
     );
 
     let query2 = format!("select id, col_i from {table_name}");
