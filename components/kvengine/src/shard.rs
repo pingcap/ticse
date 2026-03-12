@@ -242,13 +242,11 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let keyspace_id =
-            (range.keyspace_id > 0 && inner_key_off == 0).then_some(range.keyspace_id);
         let encryption_key = encryption_key_from_shard_properties(
             props,
             encryption_key_manager.clone(),
             master_key,
-            keyspace_id,
+            Some(range.keyspace_id),
         )
         .map(|ek| {
             encryption_key_manager.register_current_key_for_shard(props.shard_id, ek.clone());
@@ -426,7 +424,7 @@ impl Shard {
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
-                snapshot_prepend_keyspace_id(snap),
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             )
         } else {
             None
@@ -2600,15 +2598,6 @@ impl PartialEq for Properties {
                 .map_or(false, |other_kv| kv.value() == other_kv.value())
         })
     }
-}
-
-/// Returns the keyspace override encoded by a snapshot, if any.
-pub fn snapshot_prepend_keyspace_id(snapshot: &kvenginepb::Snapshot) -> Option<u32> {
-    if snapshot.get_inner_key_off() > 0 {
-        return None;
-    }
-    ApiV2::get_u32_keyspace_id_by_key(snapshot.get_outer_start())
-        .filter(|keyspace_id| *keyspace_id > 0)
 }
 
 /// Returns the encryption key for a shard from its properties.

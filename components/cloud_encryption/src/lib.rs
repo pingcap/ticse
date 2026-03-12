@@ -572,10 +572,10 @@ struct EncryptionKeyRef {
 /// used for encryption. Internally registers the `EncryptionMeta` if needed and
 /// returns the active data key associated with it.
 ///
-/// If `keyspace_id` is provided, it is treated as the source of truth when
-/// registering the meta. This is needed for restore scenarios where the
-/// serialized meta is reused across clusters and may still carry the source
-/// cluster's `keyspace_id`.
+/// If `keyspace_id` is provided and greater than 0, it is treated as the
+/// source of truth when registering the meta. This is needed for restore
+/// scenarios where the serialized meta is reused across clusters and may still
+/// carry the source cluster's `keyspace_id`.
 pub fn current_data_key_from_encryption_meta_bytes(
     m: Arc<EncryptionKeyManager>,
     encryption_meta_bytes: &[u8],
@@ -635,7 +635,9 @@ impl EncryptionKeyManager {
         let mut incoming = kvenginepb::EncryptionMeta::default();
         incoming.merge_from_bytes(encryption_meta_bytes).unwrap();
 
-        let keyspace_id = keyspace_id.unwrap_or_else(|| incoming.get_keyspace_id());
+        let keyspace_id = keyspace_id
+            .filter(|keyspace_id| *keyspace_id > 0)
+            .unwrap_or_else(|| incoming.get_keyspace_id());
         self.register_encryption_meta_with_keyspace(incoming, keyspace_id)
     }
 

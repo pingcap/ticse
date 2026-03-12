@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
+use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::{current_data_key_from_encryption_meta_bytes, EncryptionKey};
@@ -17,9 +18,8 @@ use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    encryption_key_from_shard_properties, set_shard_property, snapshot_prepend_keyspace_id,
-    table::InnerKey, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY,
-    STORAGE_CLASS_KEY,
+    encryption_key_from_shard_properties, set_shard_property, table::InnerKey,
+    util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -2333,7 +2333,7 @@ impl<'a> PreprocessRef<'a> {
                 match current_data_key_from_encryption_meta_bytes(
                     kv.get_encryption_key_manager(),
                     meta_bytes,
-                    (keyspace_id > 0).then_some(keyspace_id),
+                    Some(keyspace_id),
                 ) {
                     Ok(key) => {
                         let data_key_id = key.get_key_id();
@@ -2413,7 +2413,7 @@ impl<'a> PreprocessRef<'a> {
                 snap.get_properties(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
-                snapshot_prepend_keyspace_id(snap),
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
             *self.encryption_key = encryption_key;
         }
@@ -2596,13 +2596,11 @@ impl<'a> PreprocessRef<'a> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv {
-            let keyspace_id = (new_meta.range.keyspace_id > 0 && new_meta.inner_key_off == 0)
-                .then_some(new_meta.range.keyspace_id);
             let encryption_key = encryption_key_from_shard_properties(
                 &new_meta.get_properties_pb(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
-                keyspace_id,
+                Some(new_meta.range.keyspace_id),
             );
             *self.encryption_key = encryption_key;
         }

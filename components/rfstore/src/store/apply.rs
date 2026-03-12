@@ -19,7 +19,6 @@ use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
     encode_extra_txn_status_key, encryption_key_from_shard_properties, mvcc,
-    snapshot_prepend_keyspace_id,
     table::{memtable::WriteBatchEntry, InnerKey},
     util::PropertiesHelper,
     ChangeSet, Engine, PendingFileType, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY,
@@ -859,8 +858,7 @@ impl Applier {
                                 self.encryption_key = current_data_key_from_encryption_meta_bytes(
                                     ctx.engine.get_encryption_key_manager(),
                                     cs.get_property_value(),
-                                    get_region_keyspace_id_u32(&self.region)
-                                        .filter(|keyspace_id| *keyspace_id > 0),
+                                    get_region_keyspace_id_u32(&self.region),
                                 )
                                 .ok();
                                 info!(
@@ -1313,7 +1311,7 @@ impl Applier {
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
-                get_region_keyspace_id_u32(&self.region).filter(|keyspace_id| *keyspace_id > 0),
+                get_region_keyspace_id_u32(&self.region),
             )
         } else {
             None
@@ -1702,7 +1700,7 @@ impl Applier {
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
-                snapshot_prepend_keyspace_id(snap),
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });

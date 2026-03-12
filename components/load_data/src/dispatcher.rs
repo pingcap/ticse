@@ -371,9 +371,7 @@ impl Dispatcher {
                 snapshot.get_properties(),
                 self.ctx.encryption_key_manager.clone(),
                 &self.ctx.master_key,
-                self.task_ctx
-                    .keyspace_id
-                    .filter(|keyspace_id| *keyspace_id > 0),
+                self.task_ctx.keyspace_id,
             );
         }
         Ok(())
