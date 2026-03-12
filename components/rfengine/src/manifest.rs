@@ -265,6 +265,7 @@ impl Manifest {
                 let file = peer_meta.files.pop_front().unwrap();
                 let filename = raft_log_file_name(dir, peer_id, file.first_index, file.last_index);
                 if filename.exists() {
+                    #[cfg(feature = "failpoints")]
                     fail::fail_point!("rfengine::truncate_files::after_exists_check");
                     let region_id = peer_meta.region_id;
                     // Transient I/O errors (disk jitter, cloud storage timeout)
@@ -452,6 +453,7 @@ pub(crate) fn rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Optio
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "failpoints")]
     use std::time::Duration;
 
     use super::*;
@@ -468,6 +470,7 @@ mod tests {
     // T2: Pause after exists() returns true
     // T3: Delete the file to make metadata() fail (state surgery)
     // T4: Resume, metadata() returns error, handled without panic
+    #[cfg(feature = "failpoints")]
     #[test]
     fn test_truncate_files_no_panic_on_metadata_io_error() {
         let tmp_dir = tempfile::tempdir().unwrap();
