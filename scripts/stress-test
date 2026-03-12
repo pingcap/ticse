@@ -36,8 +36,8 @@ Whitebox options:
 
 Background ops (0 = disabled):
   --ingest_one_in=N               Ingest SST every N ops (default: 0)
-  --flush_one_in=N                Flush every N ops (default: 0)
-  --compaction_one_in=N           Compaction every N ops (default: 0)
+  --flush_one_in=N                Flush every N ops (default: 1000)
+  --compaction_one_in=N           Compaction every N ops (default: 1000)
   --split_one_in=N                Split every N ops (default: 0)
   --merge_one_in=N                Merge every N ops (default: 0)
   --scan_one_in=N                 Scan every N ops (default: 0)

@@ -400,9 +400,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         // Derive per-iteration param seed and randomize Level 4 parameters
         let iter_param_seed = param_rng.gen::<u64>();
         let mut iter_config = config.clone();
-        if iter_config.fault_mode.is_whitebox() {
-            iter_config.randomize_params(iter_param_seed);
-        }
+        iter_config.randomize_params(iter_param_seed);
 
         info!(
             "Iteration starting";
