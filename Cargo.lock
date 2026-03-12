@@ -2072,6 +2072,7 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "dashmap 5.5.3",
+ "encryption_conf_change",
  "file_system",
  "flate2",
  "fs2",
