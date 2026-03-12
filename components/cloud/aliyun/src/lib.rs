@@ -682,10 +682,10 @@ mod tests {
 
     #[test]
     fn test_build_aliyun_kms_uri_accepts_valid_region() {
-        let uri = build_aliyun_kms_uri("ap-southeast-1", "Action=GenerateDataKey").unwrap();
+        let uri = build_aliyun_kms_uri("ap-southeast-5", "Action=GenerateDataKey").unwrap();
         assert_eq!(
             uri,
-            "https://kms.ap-southeast-1.aliyuncs.com/?Action=GenerateDataKey"
+            "https://kms.ap-southeast-5.aliyuncs.com/?Action=GenerateDataKey"
         );
     }
 
