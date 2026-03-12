@@ -610,6 +610,10 @@ where
         thread_stats: &mut ThreadInfoStatistics,
         reporter: &T,
     ) {
+        if !auto_split_controller.cfg.enable_load_based_split {
+            return;
+        }
+
         let start_time = TiInstant::now();
         let mut read_stats_vec = vec![];
         while let Ok(read_stats) = read_stats_receiver.try_recv() {

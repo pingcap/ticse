@@ -62,6 +62,7 @@ pub fn get_sample_num() -> usize {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SplitConfig {
+    pub enable_load_based_split: bool,
     pub qps_threshold: usize,
     pub split_balance_score: f64,
     pub split_contained_score: f64,
@@ -89,6 +90,7 @@ pub struct SplitConfig {
 impl Default for SplitConfig {
     fn default() -> SplitConfig {
         SplitConfig {
+            enable_load_based_split: false,
             qps_threshold: DEFAULT_QPS_THRESHOLD,
             split_balance_score: DEFAULT_SPLIT_BALANCE_SCORE,
             split_contained_score: DEFAULT_SPLIT_CONTAINED_SCORE,
