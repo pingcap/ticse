@@ -21,6 +21,7 @@ use tikv_util::{
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracker::tls_collect_ia_read_stats;
 
 use crate::{
     dfs,
@@ -345,6 +346,7 @@ impl IaManagerCore {
         }
 
         let start_time = Instant::now_coarse();
+        let requested_bytes = read_at.buf.len() as u64;
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
         let on_finish = |cache_hit: bool| {
             let elapsed = start_time.saturating_elapsed();
@@ -356,6 +358,13 @@ impl IaManagerCore {
         };
         if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
             on_finish(true);
+            tls_collect_ia_read_stats(
+                1,
+                requested_bytes,
+                start_time.saturating_elapsed().as_nanos() as u64,
+                0,
+                1,
+            );
             return Ok(());
         }
 
@@ -365,6 +374,13 @@ impl IaManagerCore {
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
                 on_finish(true);
+                tls_collect_ia_read_stats(
+                    1,
+                    requested_bytes,
+                    start_time.saturating_elapsed().as_nanos() as u64,
+                    0,
+                    1,
+                );
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());
@@ -385,6 +401,13 @@ impl IaManagerCore {
 
         read_at.read_from_segment_bytes(ident, &data);
         on_finish(false);
+        tls_collect_ia_read_stats(
+            1,
+            requested_bytes,
+            start_time.saturating_elapsed().as_nanos() as u64,
+            1,
+            0,
+        );
         Ok(())
     }
 

@@ -40,6 +40,11 @@ impl Tracker {
         detail_v2.set_read_index_propose_wait_nanos(self.metrics.read_index_propose_wait_nanos);
         detail_v2.set_read_index_confirm_wait_nanos(self.metrics.read_index_confirm_wait_nanos);
         detail_v2.set_read_pool_schedule_wait_nanos(self.metrics.read_pool_schedule_wait_nanos);
+        detail_v2.set_ia_read_segment_count(self.metrics.ia_read_segment_count);
+        detail_v2.set_ia_read_segment_bytes(self.metrics.ia_read_segment_bytes);
+        detail_v2.set_ia_read_segment_nanos(self.metrics.ia_read_segment_nanos);
+        detail_v2.set_ia_cache_miss_count(self.metrics.ia_cache_miss_count);
+        detail_v2.set_ia_cache_hit_count(self.metrics.ia_cache_hit_count);
     }
 
     pub fn write_write_detail(&self, detail: &mut pb::WriteDetail) {
@@ -133,6 +138,11 @@ pub struct RequestMetrics {
     pub block_read_nanos: u64,
     pub internal_key_skipped_count: u64,
     pub deleted_key_skipped_count: u64,
+    pub ia_read_segment_count: u64,
+    pub ia_read_segment_bytes: u64,
+    pub ia_read_segment_nanos: u64,
+    pub ia_cache_miss_count: u64,
+    pub ia_cache_hit_count: u64,
     pub pessimistic_lock_wait_nanos: u64,
     // temp instant used in raftstore metrics, first be the instant when creating the write
     // callback, then reset when it is ready to apply
@@ -157,4 +167,74 @@ pub struct RequestMetrics {
     pub apply_thread_wait_nanos: u64,
     pub apply_write_wal_nanos: u64,
     pub apply_write_memtable_nanos: u64,
+}
+
+pub fn tls_collect_ia_read_stats(
+    read_segment_count: u64,
+    read_segment_bytes: u64,
+    read_segment_nanos: u64,
+    cache_miss_count: u64,
+    cache_hit_count: u64,
+) {
+    if read_segment_count == 0
+        && read_segment_bytes == 0
+        && read_segment_nanos == 0
+        && cache_miss_count == 0
+        && cache_hit_count == 0
+    {
+        return;
+    }
+    with_tls_tracker(|tracker| {
+        tracker.metrics.ia_read_segment_count = tracker
+            .metrics
+            .ia_read_segment_count
+            .saturating_add(read_segment_count);
+        tracker.metrics.ia_read_segment_bytes = tracker
+            .metrics
+            .ia_read_segment_bytes
+            .saturating_add(read_segment_bytes);
+        tracker.metrics.ia_read_segment_nanos = tracker
+            .metrics
+            .ia_read_segment_nanos
+            .saturating_add(read_segment_nanos);
+        tracker.metrics.ia_cache_miss_count = tracker
+            .metrics
+            .ia_cache_miss_count
+            .saturating_add(cache_miss_count);
+        tracker.metrics.ia_cache_hit_count = tracker
+            .metrics
+            .ia_cache_hit_count
+            .saturating_add(cache_hit_count);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_write_scan_detail_includes_ia_fields() {
+        let mut tracker = Tracker::new(RequestInfo {
+            region_id: 0,
+            start_ts: 0,
+            task_id: 0,
+            resource_group_tag: vec![],
+            request_type: RequestType::Unknown,
+            is_remote: false,
+        });
+        tracker.metrics.ia_read_segment_count = 3;
+        tracker.metrics.ia_read_segment_bytes = 1024;
+        tracker.metrics.ia_read_segment_nanos = 88;
+        tracker.metrics.ia_cache_miss_count = 2;
+        tracker.metrics.ia_cache_hit_count = 1;
+
+        let mut detail = pb::ScanDetailV2::default();
+        tracker.write_scan_detail(&mut detail);
+
+        assert_eq!(detail.get_ia_read_segment_count(), 3);
+        assert_eq!(detail.get_ia_read_segment_bytes(), 1024);
+        assert_eq!(detail.get_ia_read_segment_nanos(), 88);
+        assert_eq!(detail.get_ia_cache_miss_count(), 2);
+        assert_eq!(detail.get_ia_cache_hit_count(), 1);
+    }
 }

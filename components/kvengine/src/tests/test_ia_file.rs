@@ -5,13 +5,16 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 use futures::executor::block_on;
 use test_util::init_log_for_test;
 use tikv_util::time::Instant;
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, RequestType, clear_tls_tracker_token, set_tls_tracker_token,
+};
 
 use crate::{
     Iterator,
     ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
     next, next_async,
     table::{
-        file::InMemFile,
+        file::{File, InMemFile},
         sstable::{BlockCache, NewSsTableCtx, SsTable},
         tiny_meta::SstTinyMeta,
     },
@@ -170,4 +173,81 @@ fn test_open_for_sst_with_tiny_meta_matches() {
     let segment_offsets_u64: Vec<u64> = segment_offsets.iter().copied().map(u64::from).collect();
     assert_eq!(ia_file.segment_offsets, segment_offsets_u64);
     assert_eq!(ia_file.segment_offsets, ia_with_tiny.segment_offsets);
+}
+
+#[test]
+fn test_ia_read_stats_follow_cache_state() {
+    init_log_for_test();
+
+    let file_id = 1;
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let t = new_table(&engine, file_id, 0, 8, 1000, false, &mut saved_vals);
+
+    let ia_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let options = IaManagerOptionsBuilder::default()
+        .segment_size(4096)
+        .build()
+        .unwrap();
+    let mgr = IaManager::new(options, engine.fs.clone(), None, ia_rt.into()).unwrap();
+    let ia_file = open_ia_file_from_sst(&t, mgr);
+
+    let token = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo {
+        region_id: 1,
+        start_ts: 0,
+        task_id: 1,
+        resource_group_tag: vec![],
+        request_type: RequestType::CoprocessorDag,
+        is_remote: false,
+    }));
+    set_tls_tracker_token(token);
+    let first_read = ia_file.read_async(0, 16);
+    let first_data = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(first_read)
+        .unwrap();
+    assert_eq!(first_data.len(), 16);
+    let first_metrics = GLOBAL_TRACKERS
+        .with_tracker(token, |tracker| tracker.metrics.clone())
+        .unwrap();
+    clear_tls_tracker_token();
+    GLOBAL_TRACKERS.remove(token);
+
+    assert_eq!(first_metrics.ia_read_segment_count, 1);
+    assert_eq!(first_metrics.ia_read_segment_bytes, 16);
+    assert_eq!(first_metrics.ia_cache_miss_count, 1);
+    assert_eq!(first_metrics.ia_cache_hit_count, 0);
+
+    let token = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo {
+        region_id: 1,
+        start_ts: 0,
+        task_id: 2,
+        resource_group_tag: vec![],
+        request_type: RequestType::CoprocessorDag,
+        is_remote: false,
+    }));
+    set_tls_tracker_token(token);
+    let second_read = ia_file.read_async(0, 16);
+    let second_data = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(second_read)
+        .unwrap();
+    assert_eq!(second_data.len(), 16);
+    let second_metrics = GLOBAL_TRACKERS
+        .with_tracker(token, |tracker| tracker.metrics.clone())
+        .unwrap();
+    clear_tls_tracker_token();
+    GLOBAL_TRACKERS.remove(token);
+
+    assert_eq!(second_metrics.ia_read_segment_count, 1);
+    assert_eq!(second_metrics.ia_read_segment_bytes, 16);
+    assert_eq!(second_metrics.ia_cache_miss_count, 0);
+    assert_eq!(second_metrics.ia_cache_hit_count, 1);
 }
