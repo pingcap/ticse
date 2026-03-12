@@ -755,6 +755,9 @@ Why:
 ### 17.3 Unconverted L0 Tracking
 
 - Shards track `unconverted_l0s` for row files not yet converted.
+- Keep tracking new flushed L0s as long as `columnar_table_ids` is non-empty,
+  even if the schema file is temporarily cleared during schema refresh or
+  non-overlap handling.
 - Conversion is triggered as a compaction priority when schema is ready.
 - Columnar conversion validates row data against schema and will fail with
   `SchemaOutOfDate` (and wait for schema refresh) if the schema is too old

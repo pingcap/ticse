@@ -627,10 +627,10 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(l0s.as_slice());
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
             let mut col_levels = old_data.col_levels.clone();
-            if old_data.schema_file.is_some()
-                && !old_data.columnar_table_ids.is_empty()
-                && !self.opts.ignore_columnar_table_load
-            {
+            if !old_data.columnar_table_ids.is_empty() && !self.opts.ignore_columnar_table_load {
+                // Schema file can be temporarily cleared before old columnar state is
+                // removed. Keep tracking newly flushed L0s until the columnar tables are
+                // fully cleared.
                 col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
             }
             let mut builder = ShardDataBuilder::new(old_data);

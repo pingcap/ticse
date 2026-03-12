@@ -2379,17 +2379,17 @@ impl PreprocessRef<'_> {
                 let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
                 Key::from_raw(&outer_key).into_encoded()
             };
-            for file in cs.get_ingest_files().get_table_creates() {
-                debug!(
-                    "check ingest file";
-                    "keyspace_id" => ?shard_meta.range,
-                    "region_start_key" => ?self.region.get_start_key(),
-                    "region_end_key" => ?self.region.get_end_key(),
-                    "smallest" => ?encode_key(file.get_smallest()),
-                    "biggest" => ?encode_key(file.get_biggest()),
+            let region = self.get_preprocessed_region();
+            if let Err(err) = check_ingest_files_bounds(cs.get_ingest_files(), region, encode_key) {
+                warn!(
+                    "check ingest files bounds failed";
+                    "region" => tag,
+                    "keyspace_id" => shard_meta.range.keyspace_id,
+                    "region_start_key" => ?region.get_start_key(),
+                    "region_end_key" => ?region.get_end_key(),
+                    "err" => ?err,
                 );
-                check_key_in_region(&encode_key(file.get_smallest()), self.region)?;
-                check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
+                return Err(err);
             }
         } else if cs.has_compaction() || cs.has_major_compaction() {
             // Check if compaction output overlaps with existing files
@@ -4818,5 +4818,62 @@ impl<'a> PreprocessContext<'a> {
                 .push(ApplyMsg::ResumeTxnFile(entry_index)),
             _ => {}
         }
+    }
+}
+
+fn check_ingest_files_bounds<F>(
+    ingest_files: &kvenginepb::IngestFiles,
+    region: &Region,
+    mut encode_key: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Vec<u8>,
+{
+    for file in ingest_files.get_table_creates() {
+        check_key_in_region(&encode_key(file.get_smallest()), region)?;
+        check_key_in_region(&encode_key(file.get_biggest()), region)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use kvenginepb::{IngestFiles, TableCreate};
+    use kvproto::metapb::Region;
+
+    use super::*;
+
+    fn region_with_range(start: &[u8], end: &[u8]) -> Region {
+        let mut region = Region::default();
+        region.set_start_key(start.to_vec());
+        region.set_end_key(end.to_vec());
+        region
+    }
+
+    fn ingest_files_with_bounds(bounds: &[(&[u8], &[u8])]) -> IngestFiles {
+        let mut ingest_files = IngestFiles::default();
+        for (smallest, biggest) in bounds {
+            let mut table_create = TableCreate::new();
+            table_create.set_smallest(smallest.to_vec());
+            table_create.set_biggest(biggest.to_vec());
+            ingest_files.mut_table_creates().push(table_create);
+        }
+        ingest_files
+    }
+
+    #[test]
+    fn test_check_ingest_files_bounds_ok() {
+        let region = region_with_range(b"k10", b"k20");
+        let ingest_files = ingest_files_with_bounds(&[(b"k11", b"k19"), (b"k13", b"k14")]);
+        check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap();
+    }
+
+    #[test]
+    fn test_check_ingest_files_bounds_key_not_in_region() {
+        let region = region_with_range(b"k10", b"k20");
+        let ingest_files = ingest_files_with_bounds(&[(b"k09", b"k12")]);
+        let err =
+            check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap_err();
+        assert!(matches!(err, Error::KeyNotInRegion(_, _)));
     }
 }

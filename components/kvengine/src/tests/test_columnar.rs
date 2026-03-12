@@ -19,6 +19,7 @@ use tidb_query_datatype::{
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, SnapAccess, WRITE_CF,
+    WriteBatch,
     compaction::CompactionPriority,
     dfs,
     dfs::FileType,
@@ -40,7 +41,7 @@ use crate::{
     },
     tests::{
         DEF_BLOCK_SIZE, KEYSPACE_ID, Splitter, TestEngine, keyspace_prefix, new_test_engine_opt,
-        prepare_table_region, try_wait,
+        new_test_engine_opt_with_custom_options, prepare_table_region, try_wait, write_data,
     },
 };
 
@@ -480,6 +481,66 @@ fn test_columnar_major_compaction() {
     );
     assert!(ok);
     assert_eq!(shard.get_columnar_snap_version(), SnapVersion::zero());
+}
+
+#[test]
+fn test_flush_tracks_unconverted_l0_when_schema_missing_but_columnar_active() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 30;
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            // Disable background compaction to avoid racing with this test, while keeping
+            // the normal flush apply path.
+            opts.for_restore = true;
+        });
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    // Simulate schema-file gap during schema refresh / non-overlap handling.
+    // Columnar state is still considered active as long as `columnar_table_ids` is
+    // non-empty.
+    let data = shard.get_data();
+    let mut builder = ShardDataBuilder::new(data);
+    builder.set_schema(0, 0, None);
+    builder.set_columnar_table_ids(vec![table_id]);
+    shard.set_data(builder.build());
+    assert!(shard.get_data().schema_file.is_none());
+    assert_eq!(shard.get_data().columnar_table_ids, vec![table_id]);
+
+    // Write some data, then force a flush.
+    let mut wb = WriteBatch::new(shard_id);
+    for handle in 0_i64..10 {
+        let key = [
+            keyspace_prefix(keyspace_id),
+            encode_row_key(table_id, handle),
+        ]
+        .concat();
+        wb.put(WRITE_CF, &key, b"v", 0, &[], 10);
+    }
+    write_data(wb, &apply_tx);
+    let mut wb = WriteBatch::new(shard_id);
+    wb.set_switch_mem_table();
+    write_data(wb, &apply_tx);
+
+    let ok = try_wait(
+        || {
+            let data = shard.get_data();
+            if data.l0_tbls.is_empty() {
+                return false;
+            }
+            let l0_ids: HashSet<u64> = HashSet::from_iter(data.l0_tbls.iter().map(|t| t.id()));
+            let unconverted_ids: HashSet<u64> =
+                HashSet::from_iter(data.col_levels.unconverted_l0s.iter().map(|t| t.id()));
+            l0_ids == unconverted_ids
+        },
+        5,
+    );
+    assert!(
+        ok,
+        "flush did not append newly flushed L0s into unconverted_l0s when schema_file is None"
+    );
 }
 
 #[test]

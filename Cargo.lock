@@ -8115,6 +8115,7 @@ dependencies = [
  "online_config",
  "papaya",
  "pd_client",
+ "pin-project",
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
