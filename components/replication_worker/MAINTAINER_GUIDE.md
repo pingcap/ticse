@@ -351,7 +351,10 @@
 - The min/max time span bounds are a safety mechanism, not a rate limiter.
 
 ### Skipping stores
-- `skip_store_addr_keywords` allows filtering stores by address.
+- `include_only_store_addr_keywords` is a whitelist; when it is non-empty, only
+  stores whose address contains any include keyword are kept.
+- `skip_store_addr_keywords` is only used when
+  `include_only_store_addr_keywords` is empty.
 - It is applied during rfengine fetches and during backup target construction.
 - This is used to ignore stores that should not be part of replication.
 
