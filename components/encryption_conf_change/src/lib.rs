@@ -32,8 +32,8 @@ use crate::metrics::ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE;
 pub const DEFAULT_SYNC_LATEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_START_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_GEN_META_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_SCAN_KEY_RETRY_LIMIT: usize = 16;
-const DEFAULT_SCAN_KEY_RETRY_DELAY: Duration = Duration::from_millis(500);
+const DEFAULT_SYNC_REGION_RETRY_LIMIT: usize = 16;
+const DEFAULT_SYNC_REGION_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
@@ -1114,22 +1114,22 @@ impl EncryptionConfChangeManager {
         let mut summary = RolloutJobSummary::default();
         let mut scanner = KeyspaceRegionScanner::for_keyspace(keyspace_id);
         let sync_start = Instant::now();
-        let mut scan_key_retry_count = 0usize;
+        let mut sync_region_retry_count = 0usize;
 
         loop {
             let checkpoint = scanner.checkpoint();
             let Some(region_info) = (match scanner.next_region_async(pd_client.as_ref()).await {
                 Ok(region_info) => region_info,
                 Err(EncryptionSyncError::Retryable(msg)) => {
-                    scan_key_retry_count += 1;
+                    sync_region_retry_count += 1;
                     scanner.rewind(checkpoint);
-                    if scan_key_retry_count > DEFAULT_SCAN_KEY_RETRY_LIMIT {
+                    if sync_region_retry_count > DEFAULT_SYNC_REGION_RETRY_LIMIT {
                         return Err(EncryptionConfChangeError::failed(format!(
-                            "failed to sync region at scan_key after {} retries: err={}",
-                            DEFAULT_SCAN_KEY_RETRY_LIMIT, msg
+                            "failed to sync region after {} retries: err={}",
+                            DEFAULT_SYNC_REGION_RETRY_LIMIT, msg
                         )));
                     }
-                    wait_scan_key_retry_delay(&cancel_rx).await?;
+                    wait_sync_region_retry_delay(&cancel_rx).await?;
                     continue;
                 }
                 Err(EncryptionSyncError::Failed(msg)) => {
@@ -1149,15 +1149,15 @@ impl EncryptionConfChangeManager {
             let leader = match region_info.leader.as_ref() {
                 Some(leader) => leader,
                 None => {
-                    scan_key_retry_count += 1;
+                    sync_region_retry_count += 1;
                     scanner.rewind(checkpoint);
-                    if scan_key_retry_count > DEFAULT_SCAN_KEY_RETRY_LIMIT {
+                    if sync_region_retry_count > DEFAULT_SYNC_REGION_RETRY_LIMIT {
                         return Err(EncryptionConfChangeError::failed(format!(
-                            "failed to sync region at scan_key after {} retries: region_id={}, err=no leader in PD region info",
-                            DEFAULT_SCAN_KEY_RETRY_LIMIT, region_id
+                            "failed to sync region after {} retries: region_id={}, err=no leader in PD region info",
+                            DEFAULT_SYNC_REGION_RETRY_LIMIT, region_id
                         )));
                     }
-                    wait_scan_key_retry_delay(&cancel_rx).await?;
+                    wait_sync_region_retry_delay(&cancel_rx).await?;
                     continue;
                 }
             };
@@ -1179,22 +1179,22 @@ impl EncryptionConfChangeManager {
             .await
             {
                 Ok(_) => {
-                    scan_key_retry_count = 0;
+                    sync_region_retry_count = 0;
                     summary.regions_success += 1;
                 }
                 Err(EncryptionSyncError::Canceled) => {
                     return Err(EncryptionConfChangeError::Canceled);
                 }
                 Err(EncryptionSyncError::Retryable(msg)) => {
-                    scan_key_retry_count += 1;
+                    sync_region_retry_count += 1;
                     scanner.rewind(checkpoint);
-                    if scan_key_retry_count > DEFAULT_SCAN_KEY_RETRY_LIMIT {
+                    if sync_region_retry_count > DEFAULT_SYNC_REGION_RETRY_LIMIT {
                         return Err(EncryptionConfChangeError::failed(format!(
-                            "failed to sync region at scan_key after {} retries: region_id={}, err={}",
-                            DEFAULT_SCAN_KEY_RETRY_LIMIT, region_id, msg
+                            "failed to sync region after {} retries: region_id={}, err={}",
+                            DEFAULT_SYNC_REGION_RETRY_LIMIT, region_id, msg
                         )));
                     }
-                    wait_scan_key_retry_delay(&cancel_rx).await?;
+                    wait_sync_region_retry_delay(&cancel_rx).await?;
                 }
                 Err(EncryptionSyncError::Failed(msg)) => {
                     return Err(EncryptionConfChangeError::failed(format!(
@@ -1634,7 +1634,7 @@ impl KeyspaceRegionScanner {
     }
 }
 
-async fn wait_scan_key_retry_delay(
+async fn wait_sync_region_retry_delay(
     cancel_rx: &watch::Receiver<bool>,
 ) -> Result<(), EncryptionConfChangeError> {
     if *cancel_rx.borrow() {
@@ -1643,7 +1643,7 @@ async fn wait_scan_key_retry_delay(
 
     let mut cancel_rx = cancel_rx.clone();
     tokio::select! {
-        _ = tokio::time::sleep(DEFAULT_SCAN_KEY_RETRY_DELAY) => Ok(()),
+        _ = tokio::time::sleep(DEFAULT_SYNC_REGION_RETRY_DELAY) => Ok(()),
         changed = cancel_rx.changed() => match changed {
             Ok(()) if *cancel_rx.borrow() => Err(EncryptionConfChangeError::Canceled),
             Ok(()) | Err(_) => Ok(()),
