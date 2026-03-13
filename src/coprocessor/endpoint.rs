@@ -1213,18 +1213,37 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    let has_outer_tracker = get_tls_tracker_token() != TrackerToken::default();
+    let tracker = if has_outer_tracker {
+        None
+    } else {
+        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            req.get_context(),
+            RequestType::Unknown,
+            req.start_ts,
+        )));
+        set_tls_tracker_token(tracker);
+        Some(tracker)
+    };
     let api_version = req.get_context().get_api_version();
-    dispatch_api_version!(api_version, {
-        parse_request_and_handle_remote_cop_impl::<S, API>(
-            req,
-            peer,
-            max_handle_duration,
-            max_resp_size,
-            quota_limiter,
-            snap,
-        )
-        .await
+    let res = TrackedFuture::new(async move {
+        dispatch_api_version!(api_version, {
+            parse_request_and_handle_remote_cop_impl::<S, API>(
+                req,
+                peer,
+                max_handle_duration,
+                max_resp_size,
+                quota_limiter,
+                snap,
+            )
+            .await
+        })
     })
+    .await;
+    if let Some(tracker) = tracker {
+        GLOBAL_TRACKERS.remove(tracker);
+    }
+    res
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
@@ -1279,6 +1298,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 inner.bypass_locks = TsSet::All;
                 inner.into()
             };
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorDag;
+                tracker.req_info.start_ts = start_ts;
+            });
 
             let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
@@ -1330,6 +1353,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 cache_match_version,
                 None,
             );
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorAnalyze;
+                tracker.req_info.start_ts = start_ts;
+            });
             Box::new(
                 statistics::analyze::AnalyzeContext::<_, F>::new(
                     analyze,
@@ -1399,6 +1426,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
 
     let mut detail_v2 = ScanDetailV2::default();
     storage_stats.write_scan_detail(&mut detail_v2);
+    with_tls_tracker(|tracker| tracker.write_scan_detail(&mut detail_v2));
     // To be compatible with TiDB, we need to discount both processed_size and
     // total_size.
     // See https://github.com/tidbcloud/client-go-cse/blob/a6c924350/internal/resourcecontrol/resource_control.go#L154
@@ -1468,7 +1496,7 @@ pub async fn prefetch_ia_remote_segments(
                 }
             }).await
         };
-        tasks.push(tokio::spawn(task));
+        tasks.push(tokio::spawn(TrackedFuture::new(task)));
     }
 
     match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {

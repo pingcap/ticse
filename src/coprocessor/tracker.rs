@@ -241,6 +241,7 @@ impl<E: Engine> Tracker<E> {
 
         let mut detail_v2 = ScanDetailV2::default();
         self.total_storage_stats.write_scan_detail(&mut detail_v2);
+        with_tls_tracker(|tracker| tracker.write_scan_detail(&mut detail_v2));
         exec_details_v2.set_scan_detail_v2(detail_v2);
 
         (exec_details, exec_details_v2)
