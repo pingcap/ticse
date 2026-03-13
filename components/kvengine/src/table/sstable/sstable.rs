@@ -261,7 +261,7 @@ impl SsTable {
             return Ok((vec![], 0));
         }
 
-        let idx = self.load_index();
+        let idx = self.try_load_index()?;
         let (first_block, exclusive_last_block) = idx.seek_overlap_blocks(data_bound);
         let start_off = idx.get_block_addr(first_block).curr_off as u64;
         let end_off = if exclusive_last_block < idx.num_blocks() {
@@ -284,6 +284,8 @@ impl SsTable {
 
         let mut footer = Footer::default();
         footer.unmarshal(footer_data);
+
+        footer.validate_offsets(data_len)?;
 
         let meta_off = footer.meta_offset() as usize;
         if data_len < meta_off {
@@ -348,6 +350,7 @@ impl SsTableCore {
         if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
+        footer.validate_offsets(size as usize)?;
         let props_data = file.read_table_meta(
             start_off + footer.properties_offset as u64,
             footer.properties_len(size as usize),
@@ -426,16 +429,22 @@ impl SsTableCore {
         Index::new(idx_data)
     }
 
-    pub fn load_index(&self) -> Arc<Index> {
+    pub fn try_load_index(&self) -> Result<Arc<Index>> {
         self.idx
             .get(|| self.init_index(self.footer.index_offset, self.footer.index_len()))
-            .expect("load index")
+    }
+
+    pub fn load_index(&self) -> Arc<Index> {
+        self.try_load_index().expect("load index")
+    }
+
+    pub fn try_load_old_index(&self) -> Result<Arc<Index>> {
+        self.old_idx
+            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
-        self.old_idx
-            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
-            .expect("load old index")
+        self.try_load_old_index().expect("load old index")
     }
 
     pub fn expire_cache(&self, level: usize, file_ttl: u64) {
@@ -741,18 +750,45 @@ pub struct Index {
 
 impl Index {
     pub(crate) fn new(mut data: Bytes) -> Result<Self> {
+        if data.remaining() < 12 {
+            return Err(table::Error::InvalidFileSize);
+        }
         let _checksum = data.get_u32_le();
-        assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
+        let format = data.get_u32_le();
+        if format != INDEX_FORMAT_V1 {
+            return Err(table::Error::Other(format!(
+                "invalid index format {}",
+                format
+            )));
+        }
         let num_blocks = data.get_u32_le() as usize;
-        let block_key_offs = data.slice(..num_blocks * 4);
-        data.advance(block_key_offs.len());
-        let block_addrs = data.slice(..num_blocks * BLOCK_ADDR_SIZE);
-        data.advance(block_addrs.len());
+        let block_key_offs_len = num_blocks
+            .checked_mul(4)
+            .ok_or(table::Error::InvalidFileSize)?;
+        let block_addrs_len = num_blocks
+            .checked_mul(BLOCK_ADDR_SIZE)
+            .ok_or(table::Error::InvalidFileSize)?;
+        let block_key_offs = take_bytes(&mut data, block_key_offs_len)?;
+        let block_addrs = take_bytes(&mut data, block_addrs_len)?;
+        if data.remaining() < 2 {
+            return Err(table::Error::InvalidFileSize);
+        }
         let common_prefix_len = data.get_u16_le() as usize;
-        let common_prefix = data.slice(..common_prefix_len);
-        data.advance(common_prefix.len());
+        let common_prefix = take_bytes(&mut data, common_prefix_len)?;
+        if data.remaining() < 4 {
+            return Err(table::Error::InvalidFileSize);
+        }
         let block_key_len = data.get_u32_le() as usize;
-        let block_keys = data.slice(..block_key_len);
+        let block_keys = take_bytes(&mut data, block_key_len)?;
+        let block_keys_len = block_keys.len();
+        let mut prev_off = 0usize;
+        for i in 0..num_blocks {
+            let off = LittleEndian::read_u32(&block_key_offs[i * 4..i * 4 + 4]) as usize;
+            if off < prev_off || off > block_keys_len {
+                return Err(table::Error::InvalidFileSize);
+            }
+            prev_off = off;
+        }
         Ok(Self {
             common_prefix,
             block_key_offs,
@@ -851,6 +887,15 @@ impl Index {
         buf.extend_from_slice(diff_key);
         OwnedInnerKey::new(buf.freeze())
     }
+}
+
+fn take_bytes(data: &mut Bytes, len: usize) -> Result<Bytes> {
+    if data.remaining() < len {
+        return Err(table::Error::InvalidFileSize);
+    }
+    let slice = data.slice(..len);
+    data.advance(len);
+    Ok(slice)
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
