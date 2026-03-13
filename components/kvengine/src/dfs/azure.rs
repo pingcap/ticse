@@ -325,6 +325,17 @@ impl AzureFsCore {
         self.container_client.blob_client(key)
     }
 
+    /// Strip container name prefix from a raw key if present.
+    /// S3's raw_copy_object uses "bucket/key" format; Azure blob_client expects
+    /// just the key (container is implicit). Strip the container prefix to avoid
+    /// duplicating the container name in the blob path.
+    fn strip_container_prefix<'a>(&self, key: &'a str) -> &'a str {
+        let container = self.container_client.container_name();
+        key.strip_prefix(container)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(key)
+    }
+
     async fn raw_copy_object_inner(
         &self,
         source_key: &str,
@@ -333,11 +344,13 @@ impl AzureFsCore {
         if self.read_only {
             return Err(Error::Other("raw_copy_object: read only".into()));
         }
+        let src = self.strip_container_prefix(source_key);
+        let dst = self.strip_container_prefix(target_key);
         let source_url = self
-            .blob_client(source_key)
+            .blob_client(src)
             .url()
             .map_err(|e| Error::Other(format!("raw_copy_object source url: {}", e)))?;
-        let target_blob = self.blob_client(target_key);
+        let target_blob = self.blob_client(dst);
         self.timeout_or_io_err(self.opts.dispatch_timeout.0, async {
             target_blob
                 .copy_from_url(source_url)
