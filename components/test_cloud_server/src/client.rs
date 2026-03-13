@@ -433,6 +433,79 @@ impl ClusterClient {
         Ok(commit_ts)
     }
 
+    pub fn try_del_kv_pessimistic<F>(
+        &mut self,
+        rng: Range<usize>,
+        gen_key: F,
+        mut options: MutateOptions,
+    ) -> Result<TimeStamp /* commit_ts */>
+    where
+        F: Fn(usize) -> Vec<u8>,
+    {
+        let mut mutations = vec![];
+        for i in rng {
+            let mut m = Mutation::default();
+            m.set_op(Op::Del);
+            m.set_key(gen_key(i));
+            mutations.push(m)
+        }
+
+        let start_ts = *options.start_ts.get_or_insert_with(|| self.get_ts());
+        let for_update_ts = *options.for_update_ts.get_or_insert_with(|| self.get_ts());
+        assert!(options.for_update_ts.unwrap() > options.start_ts.unwrap());
+        let lock_ttl = Duration::from_secs(20);
+
+        let lock_keys: Vec<_> = mutations.iter().map(|m| m.key.clone()).collect();
+        assert!(!lock_keys.is_empty());
+        // the initial value is false, this is the same as the impl in client-go.
+        let is_txn_file = Arc::new(AtomicBool::new(false));
+        let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
+        self.do_pessimistic_lock_keys(
+            &lock_keys,
+            start_ts,
+            for_update_ts,
+            lock_ttl,
+            is_txn_file.clone(),
+            hb_rx,
+        )?;
+
+        let txn_muts = block_on(TxnMutations::build(
+            mutations.clone(),
+            vec![], // TODO: support pessimistic
+            options.write_method,
+            self.txn_file_helper.clone(),
+        ))?;
+        if options.write_method == TxnWriteMethod::FileBased {
+            is_txn_file.store(true, Ordering::Release);
+        }
+        let mut txn = self.begin_transaction(options.start_ts);
+        let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
+        let mut prewrite_ext = PrewriteExt::default();
+        prewrite_ext.lock_ttl = lock_ttl;
+        prewrite_ext.for_update_ts = for_update_ts;
+        self.kv_prewrite_ext(
+            txn_muts.primary(),
+            secondaries.as_ref(),
+            txn_muts.clone(),
+            &mut txn,
+            prewrite_ext,
+        )?;
+
+        let commit_ts = match options.commit_action {
+            CommitAction::NoCommit => {
+                return Ok(0.into());
+            }
+            commit_action => {
+                self.kv_commit_ext(txn_muts, txn.start_ts, txn.get_commit_ts(), commit_action)?
+            }
+        };
+        drop(hb_tx);
+
+        self.del_kv_in_ref_store(mutations);
+        self.set_max_ts(commit_ts.into_inner());
+        Ok(commit_ts)
+    }
+
     fn del_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
         let mut ref_store = self.ref_store.lock().unwrap();
         for mut m in mutations {
@@ -459,6 +532,23 @@ impl ClusterClient {
         self.put_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
         Ok(commit_ts)
+    }
+
+    pub fn try_del_keys_with_txn<F>(
+        &mut self,
+        rng: Range<usize>,
+        gen_key: F,
+        options: MutateOptions,
+        is_pessimistic: bool,
+    ) -> Result<TimeStamp /* commit_ts */>
+    where
+        F: Fn(usize) -> Vec<u8>,
+    {
+        if is_pessimistic {
+            self.try_del_kv_pessimistic(rng, gen_key, options)
+        } else {
+            self.try_del_kv(rng, gen_key, options)
+        }
     }
 
     // Return commit_ts.
@@ -581,10 +671,61 @@ impl ClusterClient {
         }
 
         assert!(!lock_keys.is_empty());
-        let primary_key = lock_keys[0].clone();
         // the initial value is false, this is the same as the impl in client-go.
         let is_txn_file = Arc::new(AtomicBool::new(false));
         let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
+        self.do_pessimistic_lock_keys(
+            &lock_keys,
+            start_ts,
+            for_update_ts,
+            lock_ttl,
+            is_txn_file.clone(),
+            hb_rx,
+        )?;
+
+        let first = mutations.first().unwrap().clone();
+        let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
+        let no_verify = options.no_verify;
+        let put_time = Instant::now();
+        let mut prewrite_ext = PrewriteExt::default();
+        prewrite_ext.lock_ttl = lock_ttl;
+        prewrite_ext.for_update_ts = for_update_ts;
+        if options.write_method == TxnWriteMethod::FileBased {
+            is_txn_file.store(true, Ordering::Release);
+        }
+        let commit_ts = self.prewrite_pessimistic_and_commit(
+            mutations,
+            pessimistic_actions,
+            options,
+            prewrite_ext,
+        )?;
+        drop(hb_tx);
+
+        if !no_commit && !no_verify {
+            self.verify_key_value(
+                first.get_key(),
+                Some(first.get_value()),
+                commit_ts.into_inner(),
+                put_time,
+                &RequestOptions::default(),
+            )?;
+        }
+
+        Ok(commit_ts)
+    }
+
+    fn do_pessimistic_lock_keys(
+        &mut self,
+        lock_keys: &[Bytes],
+        start_ts: TimeStamp,
+        for_update_ts: TimeStamp,
+        lock_ttl: Duration,
+        is_txn_file: Arc<AtomicBool>,
+        hb_rx: std::sync::mpsc::Receiver<()>,
+    ) -> Result<()> {
+        assert!(!lock_keys.is_empty());
+        let primary_key = lock_keys[0].clone();
+        // first lock primary key and set up txn heartbeat loop.
         {
             self.kv_pessimistic_lock(
                 primary_key.clone(),
@@ -628,39 +769,11 @@ impl ClusterClient {
             )?;
         }
 
-        for k in &lock_keys {
+        for k in lock_keys {
             self.must_locked_with_properties(k, &primary_key, start_ts, LockType::Pessimistic);
         }
 
-        let first = mutations.first().unwrap().clone();
-        let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
-        let no_verify = options.no_verify;
-        let put_time = Instant::now();
-        let mut prewrite_ext = PrewriteExt::default();
-        prewrite_ext.lock_ttl = lock_ttl;
-        prewrite_ext.for_update_ts = for_update_ts;
-        if options.write_method == TxnWriteMethod::FileBased {
-            is_txn_file.store(true, Ordering::Release);
-        }
-        let commit_ts = self.prewrite_pessimistic_and_commit(
-            mutations,
-            pessimistic_actions,
-            options,
-            prewrite_ext,
-        )?;
-        drop(hb_tx);
-
-        if !no_commit && !no_verify {
-            self.verify_key_value(
-                first.get_key(),
-                Some(first.get_value()),
-                commit_ts.into_inner(),
-                put_time,
-                &RequestOptions::default(),
-            )?;
-        }
-
-        Ok(commit_ts)
+        Ok(())
     }
 
     pub fn try_put_kv_with_txn<R, F, G>(
