@@ -37,7 +37,7 @@ use tikv_util::{
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use tokio::runtime::Handle;
-use txn_types::{Lock, LockType};
+use txn_types::Lock;
 
 use crate::{
     context::{IaCtx, SnapCtx},
@@ -70,7 +70,6 @@ use crate::{
     },
     table_id::encode_table_prefix_key,
     txn_chunk_manager::TxnChunkManager,
-    util::InvalidatedPessimisticLockPropertyHelper,
     *,
 };
 
@@ -441,7 +440,6 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            cf,
             all_versions,
             reversed,
             read_ts,
@@ -485,7 +483,6 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            cf,
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -516,7 +513,6 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            cf,
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -544,7 +540,6 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            cf: WRITE_CF,
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
@@ -672,9 +667,6 @@ impl SnapAccessCore {
             };
             path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
-                if cf == LOCK_CF && self.is_invalidated_pessimistic_lock_value(&v) {
-                    return table::Value::new();
-                }
                 return v;
             }
         }
@@ -687,9 +679,6 @@ impl SnapAccessCore {
                 let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
-                    if cf == LOCK_CF && self.is_invalidated_pessimistic_lock_value(&v) {
-                        return table::Value::new();
-                    }
                     return v;
                 }
             }
@@ -704,33 +693,10 @@ impl SnapAccessCore {
             };
             path.ln += 1;
             if v.is_valid() {
-                if cf == LOCK_CF && self.is_invalidated_pessimistic_lock_value(&v) {
-                    return table::Value::new();
-                }
                 return v;
             }
         }
         table::Value::new()
-    }
-
-    fn is_invalidated_pessimistic_lock_value(&self, val: &table::Value) -> bool {
-        if self.data.invalidated_pessimistic_locks.is_empty() || !val.is_valid() || val.is_deleted()
-        {
-            return false;
-        }
-        let (lock_type, ts) = Lock::parse_type_and_ts(val.get_value()).unwrap_or_else(|err| {
-            panic!(
-                "[{}] parse hidden pessimistic lock failed: {:?}, value {}",
-                self.tag,
-                err,
-                LogValue::value(val.get_value()),
-            )
-        });
-        lock_type == LockType::Pessimistic
-            && self
-                .data
-                .invalidated_pessimistic_locks
-                .contains(ts.into_inner())
     }
 
     #[maybe_async::both]
@@ -1043,19 +1009,6 @@ impl SnapAccessCore {
             properties.mut_keys().push(ENCRYPTION_KEY.to_string());
             properties.mut_values().push(encryption_key.export());
         }
-        if self.data.has_invalidated_pessimistic_locks() {
-            let mut invalidated_pessimistic_locks =
-                InvalidatedPessimisticLockPropertyHelper::from_property(None).unwrap();
-            for (start_ts, flush_barrier) in self.data.get_invalidated_pessimistic_locks().iter() {
-                invalidated_pessimistic_locks.insert_if_absent(start_ts, flush_barrier);
-            }
-            properties
-                .mut_keys()
-                .push(INVALIDATED_PESSIMISTIC_LOCKS.to_string());
-            properties
-                .mut_values()
-                .push(invalidated_pessimistic_locks.marshall());
-        }
 
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
@@ -1288,7 +1241,6 @@ impl SnapAccessCore {
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
-            cf: WRITE_CF,
             all_versions,
             reversed: false,
             read_ts: start_ts,
@@ -2342,7 +2294,6 @@ impl SnapAccessCore {
 }
 
 pub struct Iterator {
-    cf: usize,
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
@@ -2360,28 +2311,6 @@ pub struct Iterator {
 }
 
 impl Iterator {
-    fn is_invalidated_pessimistic_lock_value(&self, val: &table::Value) -> bool {
-        if self.cf != LOCK_CF
-            || self.data.invalidated_pessimistic_locks.is_empty()
-            || !val.is_valid()
-            || val.is_deleted()
-        {
-            return false;
-        }
-        let (lock_type, ts) = Lock::parse_type_and_ts(val.get_value()).unwrap_or_else(|err| {
-            panic!(
-                "parse hidden pessimistic lock failed: {:?}, value {}",
-                err,
-                LogValue::value(val.get_value()),
-            )
-        });
-        lock_type == LockType::Pessimistic
-            && self
-                .data
-                .invalidated_pessimistic_locks
-                .contains(ts.into_inner())
-    }
-
     pub fn valid(&self) -> bool {
         self.val.is_valid()
     }
@@ -2431,11 +2360,6 @@ impl Iterator {
             && next_version!(self.inner, &mut self.iter_stats).await
             && !self.inner.value().is_deleted()
         {
-            if self.is_invalidated_pessimistic_lock_value(&self.inner.value()) {
-                self.inner.next_all_version().await;
-                self.parse_item().await;
-                return;
-            }
             self.update_item();
             self.maybe_resolve_blob_ref().await;
             return;
@@ -2507,10 +2431,6 @@ impl Iterator {
             }
             if self.inner.value().is_deleted() {
                 next!(self.inner, &mut self.iter_stats).await;
-                continue;
-            }
-            if self.is_invalidated_pessimistic_lock_value(&self.inner.value()) {
-                self.inner.next_all_version().await;
                 continue;
             }
             self.update_item();

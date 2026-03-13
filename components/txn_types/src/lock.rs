@@ -401,18 +401,6 @@ impl Lock {
         Ok((lock_type, primary, ts))
     }
 
-    // `parse_type_and_ts` only parse the type and timestamp from the lock bytes
-    // with minimal cost.
-    pub fn parse_type_and_ts(mut b: &[u8]) -> Result<(LockType, TimeStamp)> {
-        if b.is_empty() {
-            return Err(Error::from(ErrorInner::BadFormatLock));
-        }
-        let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
-        bytes::skip_compact_bytes(&mut b)?;
-        let ts = number::decode_var_u64(&mut b)?.into();
-        Ok((lock_type, ts))
-    }
-
     pub fn parse_ts(mut b: &[u8]) -> Option<u64> {
         let (_, _, ts) = Lock::parse_header(&mut b).ok()?;
         Some(ts.into_inner())

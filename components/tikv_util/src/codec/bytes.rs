@@ -179,15 +179,6 @@ pub fn decode_compact_bytes(data: &mut BytesSlice<'_>) -> Result<Vec<u8>> {
     Err(Error::unexpected_eof())
 }
 
-pub fn skip_compact_bytes(data: &mut BytesSlice<'_>) -> Result<()> {
-    let vn = number::decode_var_i64(data)? as usize;
-    if data.len() >= vn {
-        *data = &data[vn..];
-        return Ok(());
-    }
-    Err(Error::unexpected_eof())
-}
-
 /// Decodes bytes which are encoded by `encode_bytes` before.
 ///
 /// Please note that, data is a mut reference to slice. After calling this the
