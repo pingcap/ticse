@@ -1213,20 +1213,8 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
-    let has_outer_tracker = get_tls_tracker_token() != TrackerToken::default();
-    let tracker = if has_outer_tracker {
-        None
-    } else {
-        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
-            req.get_context(),
-            RequestType::Unknown,
-            req.start_ts,
-        )));
-        set_tls_tracker_token(tracker);
-        Some(tracker)
-    };
     let api_version = req.get_context().get_api_version();
-    let res = TrackedFuture::new(async move {
+    TrackedFuture::new(async move {
         dispatch_api_version!(api_version, {
             parse_request_and_handle_remote_cop_impl::<S, API>(
                 req,
@@ -1239,11 +1227,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
             .await
         })
     })
-    .await;
-    if let Some(tracker) = tracker {
-        GLOBAL_TRACKERS.remove(tracker);
-    }
-    res
+    .await
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
