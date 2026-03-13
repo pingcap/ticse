@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::VecDeque,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::ApiV2;
@@ -69,6 +69,7 @@ use tikv_util::{
     worker::Scheduler,
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::Key;
 use uuid::Uuid;
 
@@ -116,6 +117,15 @@ pub(crate) struct ProposalQueue {
 }
 
 impl ProposalQueue {
+    /// Find the trackers of given index.
+    /// Caller should check if term is matched before using trackers.
+    pub fn find_trackers(&self, index: u64) -> Option<(u64, &[TimeTracker])> {
+        self.queue
+            .binary_search_by_key(&index, |p: &Proposal| p.index)
+            .ok()
+            .map(|i| (self.queue[i].term, self.queue[i].cb.write_trackers()))
+    }
+
     fn find_propose_time(&self, term: u64, index: u64) -> Option<Timespec> {
         self.queue
             .binary_search_by_key(&(term, index), |p: &Proposal| (p.term, p.index))
@@ -1203,8 +1213,66 @@ impl Peer {
                 }
             }
         }
+        let pre_commit_index = self.raft_group.raft.raft_log.committed;
         self.raft_group.step(m)?;
+        self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         Ok(())
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries persistence is
+    // reported to raft state machine.
+    pub fn report_persist_log_duration(&self, pre_persist_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_persist_index + 1..=self.raft_group.raft.raft_log.persisted {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    for tracker in trackers {
+                        tracker.observe(now, &metrics.wf_persist_log, |t| {
+                            &mut t.metrics.wf_persist_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries are committed.
+    pub fn report_commit_log_duration(&self, pre_commit_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_commit_index + 1..=self.raft_group.raft.raft_log.committed {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    let commit_persisted = index <= self.raft_group.raft.raft_log.persisted;
+                    let hist = if commit_persisted {
+                        &metrics.wf_commit_log
+                    } else {
+                        &metrics.wf_commit_not_persist_log
+                    };
+                    for tracker in trackers {
+                        tracker.observe(now, hist, |t| {
+                            t.metrics.commit_not_persisted = !commit_persisted;
+                            &mut t.metrics.wf_commit_log_nanos
+                        });
+                    }
+                }
+            }
+        }
     }
 
     fn maybe_report_snapshot(&mut self, m: &eraftpb::Message) {
@@ -1865,6 +1933,27 @@ impl Peer {
         if ready_stats.messages > 0 {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
+
+            // Waterfall metrics: record the timestamp when raft entries are sent to other
+            // peers.
+            let now = StdInstant::now();
+            for index in raft_msgs
+                .iter()
+                .flat_map(|msg| msg.get_message().get_entries())
+                .map(|e| e.get_index())
+            {
+                if !ctx.raft_metrics.waterfall_metrics {
+                    break;
+                }
+                if let Some((_, trackers)) = self.proposals.find_trackers(index) {
+                    for tracker in trackers {
+                        tracker.observe(now, &ctx.raft_metrics.wf_send_proposal, |t| {
+                            &mut t.metrics.wf_send_proposal_nanos
+                        });
+                    }
+                }
+            }
+
             self.send_raft_messages(ctx, raft_msgs);
         }
 
@@ -1872,6 +1961,25 @@ impl Peer {
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+
+        // Waterfall metrics: record the timestamp when raft entries are sent to
+        // IoWorker's queue.
+        let mut trackers = vec![];
+        if ctx.raft_metrics.waterfall_metrics {
+            let now = StdInstant::now();
+            for entry in ready.entries() {
+                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
+                    if entry.term == term {
+                        for tracker in times {
+                            trackers.push(*tracker);
+                            tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
+                                &mut t.metrics.wf_send_to_queue_nanos
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let last_preprocessed_index = self.last_applying_idx;
         if let Some(snap_res) =
             self.mut_store()
@@ -1902,6 +2010,8 @@ impl Peer {
                 return;
             }
         }
+        ctx.raft_wb_entry_trackers.push(trackers);
+
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
                 self.heartbeat_pd(ctx)
@@ -1942,7 +2052,11 @@ impl Peer {
     pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready_number: u64) {
         // If peer is set `pending_remove`, no need to update persist index.
         if !self.pending_remove {
+            let pre_persist_index = self.raft_group.raft.raft_log.persisted;
+            let pre_commit_index = self.raft_group.raft.raft_log.committed;
             self.raft_group.on_persist_ready(ready_number);
+            self.report_persist_log_duration(pre_persist_index, &ctx.raft_metrics);
+            self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
 
         let store = self.mut_store();
@@ -2074,13 +2188,16 @@ impl Peer {
         } else {
             vec![]
         };
-        let apply_msg = ApplyMsg::Apply(MsgApply {
-            term: self.term(),
-            entries: committed_entries,
-            new_role,
-            cbs,
-            bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
-        });
+        let apply_msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply {
+                term: self.term(),
+                entries: committed_entries,
+                new_role,
+                cbs,
+                bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
+            },
+        };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
     }
@@ -2266,17 +2383,17 @@ impl PreprocessRef<'_> {
                 let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
                 Key::from_raw(&outer_key).into_encoded()
             };
-            for file in cs.get_ingest_files().get_table_creates() {
-                debug!(
-                    "check ingest file";
-                    "keyspace_id" => ?shard_meta.range,
-                    "region_start_key" => ?self.region.get_start_key(),
-                    "region_end_key" => ?self.region.get_end_key(),
-                    "smallest" => ?encode_key(file.get_smallest()),
-                    "biggest" => ?encode_key(file.get_biggest()),
+            let region = self.get_preprocessed_region();
+            if let Err(err) = check_ingest_files_bounds(cs.get_ingest_files(), region, encode_key) {
+                warn!(
+                    "check ingest files bounds failed";
+                    "region" => tag,
+                    "keyspace_id" => shard_meta.range.keyspace_id,
+                    "region_start_key" => ?region.get_start_key(),
+                    "region_end_key" => ?region.get_end_key(),
+                    "err" => ?err,
                 );
-                check_key_in_region(&encode_key(file.get_smallest()), self.region)?;
-                check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
+                return Err(err);
             }
         } else if cs.has_compaction() || cs.has_major_compaction() {
             // Check if compaction output overlaps with existing files
@@ -2946,7 +3063,14 @@ impl Peer {
             "peer_id" => self.peer.get_id(),
         );
         RAFT_READ_INDEX_PENDING_COUNT.sub(read.cmds().len() as i64);
+        let time = monotonic_raw_now();
         for (req, cb, mut read_index) in read.take_cmds().drain(..) {
+            cb.read_tracker().map(|tracker| {
+                GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                    t.metrics.read_index_confirm_wait_nanos =
+                        (time - read.propose_time).to_std().unwrap().as_nanos() as u64;
+                })
+            });
             // leader reports key is locked
             if let Some(locked) = read.locked.take() {
                 let mut response = raft_cmdpb::Response::default();
@@ -4663,7 +4787,10 @@ impl<'a> PreprocessContext<'a> {
     }
 
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
-        let msg = ApplyMsg::Apply(MsgApply::new_for_replication(entries));
+        let msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply::new_for_replication(entries),
+        };
         self.apply_msgs.msgs.push(msg);
     }
 
@@ -4695,5 +4822,62 @@ impl<'a> PreprocessContext<'a> {
                 .push(ApplyMsg::ResumeTxnFile(entry_index)),
             _ => {}
         }
+    }
+}
+
+fn check_ingest_files_bounds<F>(
+    ingest_files: &kvenginepb::IngestFiles,
+    region: &Region,
+    mut encode_key: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Vec<u8>,
+{
+    for file in ingest_files.get_table_creates() {
+        check_key_in_region(&encode_key(file.get_smallest()), region)?;
+        check_key_in_region(&encode_key(file.get_biggest()), region)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use kvenginepb::{IngestFiles, TableCreate};
+    use kvproto::metapb::Region;
+
+    use super::*;
+
+    fn region_with_range(start: &[u8], end: &[u8]) -> Region {
+        let mut region = Region::default();
+        region.set_start_key(start.to_vec());
+        region.set_end_key(end.to_vec());
+        region
+    }
+
+    fn ingest_files_with_bounds(bounds: &[(&[u8], &[u8])]) -> IngestFiles {
+        let mut ingest_files = IngestFiles::default();
+        for (smallest, biggest) in bounds {
+            let mut table_create = TableCreate::new();
+            table_create.set_smallest(smallest.to_vec());
+            table_create.set_biggest(biggest.to_vec());
+            ingest_files.mut_table_creates().push(table_create);
+        }
+        ingest_files
+    }
+
+    #[test]
+    fn test_check_ingest_files_bounds_ok() {
+        let region = region_with_range(b"k10", b"k20");
+        let ingest_files = ingest_files_with_bounds(&[(b"k11", b"k19"), (b"k13", b"k14")]);
+        check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap();
+    }
+
+    #[test]
+    fn test_check_ingest_files_bounds_key_not_in_region() {
+        let region = region_with_range(b"k10", b"k20");
+        let ingest_files = ingest_files_with_bounds(&[(b"k09", b"k12")]);
+        let err =
+            check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap_err();
+        assert!(matches!(err, Error::KeyNotInRegion(_, _)));
     }
 }

@@ -5,10 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem,
     ops::{Deref, DerefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use bytes::Buf;
@@ -36,17 +33,16 @@ use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::store::{fsm::ChangeObserver, util};
-use rand::{Rng, thread_rng};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
     debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
-    time::duration_to_sec,
     trace, warn,
     worker::Scheduler,
 };
+use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 
 use super::{RequestInspector, SchemaTask, WorkerType};
@@ -101,17 +97,6 @@ fn new_read_index_request(
 pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
-    // leader_apply_worker_idx and follower_apply_worker_idx are initialized randomly,
-    // and apply_worker_idx can use the corresponding worker index based on the role.
-    pub(crate) apply_worker_idx: usize,
-    leader_apply_worker_idx: usize,
-    // If follower_apply_worker_idx is non-zero,
-    // the follower's apply batch is sent to follower apply worker,
-    // otherwise follower and leader share the apply worker.
-    follower_apply_worker_idx: usize,
-    // applying_cnt is increased by raft worker and decreased by apply worker.
-    // When we need to change the worker idx, we need to make sure the applying_cnt is zero.
-    pub(crate) applying_cnt: Arc<AtomicU64>,
     pub(crate) ticker: Ticker,
 }
 
@@ -142,21 +127,9 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
-        let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
-            cfg.apply_batch_system.pool_size
-                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
-        } else {
-            0
-        };
         Ok(PeerFsm {
             peer,
             stopped: false,
-            apply_worker_idx,
-            leader_apply_worker_idx,
-            follower_apply_worker_idx,
-            applying_cnt: Arc::new(AtomicU64::new(0)),
             ticker: Ticker::new(cfg),
         })
     }
@@ -186,38 +159,11 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
-        let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
-            cfg.apply_batch_system.pool_size
-                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
-        } else {
-            0
-        };
         Ok(PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
-            apply_worker_idx,
-            leader_apply_worker_idx,
-            follower_apply_worker_idx,
-            applying_cnt: Arc::new(AtomicU64::new(0)),
         })
-    }
-
-    #[inline]
-    pub fn may_change_apply_worker(&mut self) {
-        if self.follower_apply_worker_idx == 0 {
-            return;
-        }
-        if self.applying_cnt.load(Ordering::SeqCst) > 0 {
-            return;
-        }
-        self.apply_worker_idx = if self.peer.is_leader() {
-            self.leader_apply_worker_idx
-        } else {
-            self.follower_apply_worker_idx
-        };
     }
 
     #[inline]
@@ -283,10 +229,21 @@ impl<'a> PeerMsgHandler<'a> {
                     }
                 }
                 PeerMsg::RaftCommand(cmd) => {
+                    let propose_time = cmd.send_time.saturating_elapsed();
                     self.ctx
                         .raft_metrics
                         .propose_wait_time
-                        .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
+                        .observe(propose_time.as_secs_f64());
+                    // Waterfall metrics: record when this read-only raft command finishes waiting
+                    // and is ready to be proposed.
+                    if self.ctx.raft_metrics.waterfall_metrics {
+                        cmd.callback.read_tracker().map(|tracker| {
+                            GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                                t.metrics.read_index_propose_wait_nanos =
+                                    propose_time.as_nanos() as u64;
+                            })
+                        });
+                    }
                     self.propose_raft_command(cmd.request, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -460,7 +417,7 @@ impl<'a> PeerMsgHandler<'a> {
         let raft_router = self.ctx.global.router.clone();
         self.propose_raft_command(
             msg,
-            Callback::Read(Box::new(move |resp| {
+            Callback::read(Box::new(move |resp| {
                 // Return the error
                 if resp.response.get_header().has_error() {
                     cb.invoke_read(resp);
@@ -1273,6 +1230,17 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
+
+        // Waterfall metrics: record when this raft command finishes waiting and is
+        // ready to be proposed.
+        if self.ctx.raft_metrics.waterfall_metrics {
+            let now = std::time::Instant::now();
+            for tracker in cb.write_trackers() {
+                tracker.observe(now, &self.ctx.raft_metrics.wf_batch_wait, |t| {
+                    &mut t.metrics.wf_batch_wait_nanos
+                });
+            }
+        }
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
                 cb.invoke_with_response(resp);

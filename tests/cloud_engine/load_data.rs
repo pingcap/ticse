@@ -6,9 +6,13 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
+use http::StatusCode;
+use hyper::{Body, Client, Request};
 use kvengine::{
+    WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
     dfs::DFSConfig,
     table::{ChecksumType, ZSTD_COMPRESSION},
+    util::new_table_create_pb,
 };
 use kvenginepb::ChangeSet;
 use load_data::task::{LoadDataConfig, LoadDataContext};
@@ -198,6 +202,71 @@ fn test_load_data() {
     // Verify that a `table create` contains only one table id
     verify_table_creates(&cluster);
 
+    cluster.stop();
+}
+
+#[test]
+fn test_ingest_files_key_not_in_region() {
+    test_util::init_log_for_test();
+    let node_ids = alloc_node_id_vec(1);
+    let mut cluster = ServerCluster::new(node_ids, |_, _conf: &mut TikvConfig| {});
+    cluster.wait_region_replicated(&[], 1);
+    let pd_client = cluster.get_pd_client();
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+    let mut split_key = keyspace_prefix.to_vec();
+    split_key.extend(table::encode_row_key(11, 100));
+    client.split(&split_key);
+
+    let mut region_key = keyspace_prefix.to_vec();
+    region_key.extend(table::encode_row_key(11, 200));
+    let region_info = pd_client
+        .get_region_info(&encode_bytes(&region_key))
+        .unwrap();
+    let region = &region_info.region;
+    let leader = region_info.leader.as_ref().unwrap();
+    assert_eq!(region.get_start_key(), encode_bytes(&split_key).as_slice());
+
+    let mut cs = ChangeSet::default();
+    cs.set_shard_id(region.get_id());
+    cs.set_shard_ver(region.get_region_epoch().get_version());
+    cs.mut_ingest_files().set_max_ts(1);
+    cs.mut_ingest_files()
+        .mut_table_creates()
+        .push(new_table_create_pb(
+            1,
+            WRITE_CF_BOTTOM_LEVEL,
+            WRITE_CF as i32,
+            table::encode_row_key(11, 1),
+            table::encode_row_key(11, 2),
+            0,
+        ));
+
+    let leader_store = pd_client.get_store(leader.get_store_id()).unwrap();
+    let req = Request::post(format!(
+        "http://{}/ingest_files?cluster_id={}",
+        leader_store.get_status_address(),
+        pd_client.get_cluster_id().unwrap()
+    ))
+    .body(Body::from(cs.write_to_bytes().unwrap()))
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let resp = rt.block_on(Client::new().request(req)).unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let mut errpb = kvproto::errorpb::Error::default();
+    errpb
+        .merge_from_bytes(
+            &rt.block_on(hyper::body::to_bytes(resp.into_body()))
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(errpb.has_key_not_in_region(), "error: {:?}", errpb);
     cluster.stop();
 }
 

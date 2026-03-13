@@ -105,7 +105,7 @@ pub(crate) fn snapshot_rlog_key_suffix(delayed_to_epoch: u32) -> String {
     format!("{:08x}.rlog", delayed_to_epoch)
 }
 
-pub(crate) fn snapshot_rlog_key_prefix(store_id: u64) -> String {
+pub fn snapshot_rlog_key_prefix(store_id: u64) -> String {
     format!("store_backup/{:016x}/snapshots/r", store_id)
 }
 

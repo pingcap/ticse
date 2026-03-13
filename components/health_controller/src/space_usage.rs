@@ -1,7 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -88,8 +87,6 @@ impl DiskUsageChecker {
     }
 
     /// Inspect the disk usage of kv engine and raft engine.
-    /// The `kvdb_used_size` is the used size of kv engine, and the
-    /// `raft_used_size` is the used size of raft engine.
     ///
     /// Returns the disk usage status of the whole disk, kv engine and raft
     /// engine, the whole disk capacity and available size.
@@ -97,8 +94,6 @@ impl DiskUsageChecker {
     /// Returns `None` when any required disk stat cannot be collected.
     pub fn inspect(
         &self,
-        kvdb_used_size: u64,
-        raft_used_size: u64,
     ) -> Option<(
         disk::DiskUsage, // whole disk status
         disk::DiskUsage, // kvdb disk status
@@ -115,10 +110,7 @@ impl DiskUsageChecker {
             if !self.separated_raft_mount_path || self.raft_almost_full_thd == 0 {
                 disk::DiskUsage::Normal
             } else {
-                let (raft_disk_cap, raft_disk_avail) = match disk::get_disks_stats(&[self
-                    .raft_path
-                    .clone()])
-                {
+                let (_, raft_disk_avail) = match disk::get_disks_stats(&[self.raft_path.clone()]) {
                     Err(e) => {
                         error!(
                             "get disk stat for raft engine failed";
@@ -163,15 +155,9 @@ impl DiskUsageChecker {
                         }
                     }
                 };
-                let raft_disk_available = cmp::min(
-                    raft_disk_cap
-                        .checked_sub(raft_used_size)
-                        .unwrap_or_default(),
-                    raft_disk_avail,
-                );
-                if raft_disk_available <= raft_already_full_thd {
+                if raft_disk_avail <= raft_already_full_thd {
                     disk::DiskUsage::AlreadyFull
-                } else if raft_disk_available <= self.raft_almost_full_thd {
+                } else if raft_disk_avail <= self.raft_almost_full_thd {
                     disk::DiskUsage::AlmostFull
                 } else {
                     disk::DiskUsage::Normal
@@ -195,10 +181,11 @@ impl DiskUsageChecker {
         } else {
             self.config_disk_capacity
         };
-        let available = cmp::min(
-            capacity.checked_sub(kvdb_used_size).unwrap_or_default(),
-            disk_avail,
-        );
+        // Since the disk usage of kv engine consists of different types
+        // of data, such as columnar files, sst files, IA segments, etc. So,
+        // the available size of the kv engine should be the available size of
+        // the local disk minus the used size of the kv engine.
+        let available = disk_avail.saturating_sub(disk_cap.saturating_sub(capacity));
         let cur_kv_disk_status = if available <= kvdb_already_full_thd {
             disk::DiskUsage::AlreadyFull
         } else if available <= self.kvdb_almost_full_thd {
