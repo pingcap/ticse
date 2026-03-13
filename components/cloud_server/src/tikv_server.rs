@@ -1297,31 +1297,85 @@ impl TikvServer {
     }
 
     pub fn force_stop(self, force: bool) {
+        const SLOW_FORCE_STOP_STEP_THRESHOLD: Duration = Duration::from_secs(3);
+
         tikv_util::thread_group::mark_shutdown();
+        let start_time = Instant::now_coarse();
         let mut servers = self.servers.unwrap();
-        servers
-            .server
-            .stop()
-            .unwrap_or_else(|e| fatal!("failed to stop server: {}", e));
+        let store_id = servers.node.id();
+        info!("tikv force stop begin"; "store_id" => store_id, "force" => force);
 
-        servers.node.stop();
-        self.region_info_accessor.stop();
-
-        servers.lock_mgr.stop();
-
-        self.to_stop.into_iter().for_each(|s| s.stop());
-        self.raw_engines.raft.stop_worker(force);
-        self.raw_engines.raft.close_writer();
-        self.overload_protector.stop();
-        self.resource_controller.stop();
-        self.background_worker.stop();
-        self.raw_engines.kv.close();
-
-        for f in self.lock_files {
-            if let Err(e) = f.unlock() {
-                warn!("unlock failed: {:?}", e);
-            }
+        macro_rules! run_force_stop_step {
+            ($step:literal, $expr:expr) => {{
+                let step_start = Instant::now_coarse();
+                info!(
+                    "tikv force stop step begin";
+                    "store_id" => store_id,
+                    "force" => force,
+                    "step" => $step,
+                );
+                $expr;
+                let elapsed = step_start.saturating_elapsed();
+                if elapsed >= SLOW_FORCE_STOP_STEP_THRESHOLD {
+                    warn!(
+                        "tikv force stop step slow";
+                        "store_id" => store_id,
+                        "force" => force,
+                        "step" => $step,
+                        "takes" => ?elapsed,
+                    );
+                } else {
+                    info!(
+                        "tikv force stop step done";
+                        "store_id" => store_id,
+                        "force" => force,
+                        "step" => $step,
+                        "takes" => ?elapsed,
+                    );
+                }
+            }};
         }
+
+        run_force_stop_step!(
+            "grpc_server.stop",
+            servers
+                .server
+                .stop()
+                .unwrap_or_else(|e| fatal!("failed to stop server: {}", e))
+        );
+        run_force_stop_step!("raft_node.stop", servers.node.stop());
+        run_force_stop_step!(
+            "region_info_accessor.stop",
+            self.region_info_accessor.stop()
+        );
+        run_force_stop_step!("lock_mgr.stop", servers.lock_mgr.stop());
+
+        run_force_stop_step!(
+            "stop_registered_workers",
+            self.to_stop.into_iter().for_each(|s| s.stop())
+        );
+        run_force_stop_step!(
+            "raft_engine.stop_worker",
+            self.raw_engines.raft.stop_worker(force)
+        );
+        run_force_stop_step!(
+            "raft_engine.close_writer",
+            self.raw_engines.raft.close_writer()
+        );
+        run_force_stop_step!("overload_protector.stop", self.overload_protector.stop());
+        run_force_stop_step!("resource_controller.stop", self.resource_controller.stop());
+        run_force_stop_step!("background_worker.stop", self.background_worker.stop());
+        run_force_stop_step!("kv_engine.close", self.raw_engines.kv.close());
+
+        run_force_stop_step!("unlock_lock_files", {
+            for f in self.lock_files {
+                if let Err(e) = f.unlock() {
+                    warn!("unlock failed: {:?}", e);
+                }
+            }
+        });
+
+        info!("tikv force stop done"; "store_id" => store_id, "force" => force, "takes" => ?start_time.saturating_elapsed());
     }
 
     pub fn get_kv_engine(&self) -> kvengine::Engine {
