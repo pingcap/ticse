@@ -50,6 +50,15 @@ lazy_static! {
         "Total count of worker scaler failures in getting shard meta",
     )
     .unwrap();
+    pub static ref LOAD_DATA_RUNNING_TASKS_GAUGE: IntGauge = register_int_gauge!(
+        "tikv_worker_load_data_running_tasks",
+        "Current number of load-data tasks running on this node",
+    )
+    .unwrap();
+}
+
+pub fn set_running_tasks_gauge(task_count: usize) {
+    LOAD_DATA_RUNNING_TASKS_GAUGE.set(task_count as i64);
 }
 
 pub fn remove_metrics(task_id: &str, keyspace_id: &str) {

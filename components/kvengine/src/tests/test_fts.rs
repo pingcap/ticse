@@ -994,13 +994,23 @@ fn test_fts_schema_drop_makes_l0_compaction_drop_data() {
     );
     assert!(ok, "fts drop index did not finish in time");
 
-    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
-    engine.trigger_compact(shard.id_ver());
+    let ok = try_wait(|| engine.is_shard_compacting(shard_id) == Some(false), 20);
+    assert!(ok, "fts drop-index compaction did not become idle in time");
 
     let ok = try_wait(
         || {
             let data = shard.get_data();
-            data.fts_levels.l0().is_empty() && data.fts_levels.l1().len() == 1
+            if data.fts_levels.l0().is_empty() && data.fts_levels.l1().len() == 1 {
+                return true;
+            }
+            drop(data);
+
+            if engine.is_shard_compacting(shard_id) == Some(false) {
+                *shard.compaction_priority.write().unwrap() =
+                    Some(CompactionPriority::FtsCompactL0);
+                engine.trigger_compact(shard.id_ver());
+            }
+            false
         },
         30,
     );
