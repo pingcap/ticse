@@ -7,18 +7,19 @@
 
 The shutdown path today is:
 - `TikvServer::force_stop(force)` stops services, then calls `servers.node.stop()`, and later calls
-  `kv_engine.close()` (kvengine background workers are stopped at this point).
+  `kv_engine.close()` (kvengine background workers are stopped and joined at this point).
 - `Node::stop()` calls `RaftBatchSystem::shutdown()` and then stops the node background worker.
 - `RaftBatchSystem::shutdown()` stops raft workers and other rfstore workers, but does **not**
   explicitly drop `apply_pool: Option<tokio::runtime::Runtime>`.
 
 Because `apply_pool` is not dropped in `shutdown()`, it is dropped later when `RaftBatchSystem`/`Node`
-is dropped. Tokio runtime drop can block indefinitely waiting for spawned tasks to stop.
+is dropped (today this is effectively when `TikvServer::force_stop` drops `servers` at function end).
+Tokio runtime drop can block indefinitely waiting for spawned tasks to stop.
 
 This interacts poorly with `force_stop` ordering:
 - `kv_engine.close()` happens after `Node::stop()` returns, but before `servers.node` is dropped.
 - If apply tasks are still running after `Node::stop()`, they can overlap with (and be impacted by)
-  engine shutdown, and the later `apply_pool` drop can stall long enough to hit the watchdog.
+  kvengine shutdown, and the later `apply_pool` drop can stall long enough to hit the watchdog.
 
 ## Goals
 - Ensure `Node::stop()` does not return until the apply runtime is fully torn down.
@@ -59,9 +60,13 @@ debugged rather than silently leaked.
 
 ### 2) Observability
 Add logs around apply runtime teardown:
-- `rfstore shutdown: drop apply_pool start` (include `store_id`)
+- `rfstore shutdown: drop apply_pool start`
 - `rfstore shutdown: drop apply_pool done` (include elapsed time)
 - warn if the drop duration exceeds a reasonable threshold (e.g. 5s) to surface regressions
+
+If you want to include `store_id` in these logs, the simplest options are:
+- rely on the existing `Node::stop_store` log (it includes `store_id`) as a nearby anchor, or
+- stash `store_id` inside `RaftBatchSystem` at `spawn()` time so `shutdown()` can log it directly.
 
 ## Correctness and restart safety
 - After `RaftBatchSystem::shutdown()` returns, the apply runtime is fully dropped, so no old apply
@@ -74,6 +79,7 @@ Add logs around apply runtime teardown:
 - Run `cargo test --package tests --test random --features failpoints,testexport test_random_all`
   and verify the node-stop watchdog warnings and schema-broadcast timeout panic disappear for this
   root cause.
+- Verify log ordering: `rfstore shutdown: drop apply_pool done` happens before `Close kvengine ...`.
 
 2. Targeted stress/failpoint (optional)
 - Inject slow apply processing and verify shutdown still completes and the apply-pool drop logs are
