@@ -21,7 +21,9 @@ use test_cloud_server::{
 use tikv_util::{info, time::Instant};
 use tokio::runtime::Runtime;
 
-use crate::{LOAD_DATA_COUNTER, TABLE_COUNTER, generate_random_string, i_to_key};
+use crate::{
+    LOAD_DATA_COUNTER, TABLE_COUNTER, generate_random_string, i_to_key, remaining_timeout,
+};
 
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 
@@ -51,7 +53,7 @@ pub(crate) fn spawn_load_data(
 
         let start_time = Instant::now();
         let mut last_time = start_time;
-        while start_time.saturating_elapsed() < timeout {
+        while let Some(remaining) = remaining_timeout(start_time, timeout) {
             let keyspace_id = keyspace_manager.get_uniform_random_keyspace(&mut rng);
             let table_id = keyspace_manager
                 .get_keyspace_meta(keyspace_id)
@@ -70,7 +72,7 @@ pub(crate) fn spawn_load_data(
                 &mut rng,
                 master_key.clone(),
                 load_data_config.clone(),
-                task_timeout,
+                task_timeout.min(remaining),
             );
             if !success {
                 // table is removed by restore.
@@ -79,7 +81,7 @@ pub(crate) fn spawn_load_data(
 
             LOAD_DATA_COUNTER.fetch_add(1, Ordering::Relaxed);
             let elapsed = last_time.saturating_elapsed();
-            sleep(interval.saturating_sub(elapsed));
+            sleep(interval.saturating_sub(elapsed).min(remaining));
             last_time = Instant::now();
         }
         info!("load data thread exit");

@@ -30,7 +30,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, RESTORE_COUNTER,
-    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace,
+    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
@@ -210,11 +210,11 @@ pub(crate) fn spawn_restore_keyspace(
 
         let start_time = Instant::now();
         sleep(Duration::from_secs(3));
-        'next_restore: while start_time.saturating_elapsed() < timeout {
+        'next_restore: while let Some(remaining) = remaining_timeout(start_time, timeout) {
             let backup = match keyspace_manager.get_random_backup(&mut rng) {
                 Some(backup) => backup,
                 None => {
-                    sleep(Duration::from_millis(500));
+                    sleep(Duration::from_millis(500).min(remaining));
                     continue;
                 }
             };
@@ -247,16 +247,27 @@ pub(crate) fn spawn_restore_keyspace(
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             let mut config = restore_config.clone();
-            config.timeout_fetch_wal = if config.tolerate_err > backup_meta.tolerated_err as usize {
-                FETCH_WAL_TIMEOUT_TOLERATE_ERR
-            } else {
-                FETCH_WAL_TIMEOUT
-            };
+            config.timeout_wait_flush =
+                ReadableDuration(config.timeout_wait_flush.0.min(remaining));
+            config.timeout_restore_snapshot =
+                ReadableDuration(config.timeout_restore_snapshot.0.min(remaining));
+            config.timeout_fetch_wal = ReadableDuration(
+                if config.tolerate_err > backup_meta.tolerated_err as usize {
+                    FETCH_WAL_TIMEOUT_TOLERATE_ERR
+                } else {
+                    FETCH_WAL_TIMEOUT
+                }
+                .0
+                .min(remaining),
+            );
             let config_tolerate_err = config.tolerate_err;
 
             // TODO: test without blocking write workloads.
             let mut restored_keyspace = None;
             'inner_retry: for _ in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
+                if remaining_timeout(start_time, timeout).is_none() {
+                    break 'next_restore;
+                }
                 let _guard = target_keyspace_lock_guard.is_none().then(|| {
                     let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                     runtime.block_on(lock.mutex_lock())
@@ -358,7 +369,10 @@ pub(crate) fn spawn_restore_keyspace(
                     .fetch_add(restored_keyspace.tolerated_err, Ordering::Relaxed);
             }
 
-            sleep(Duration::from_secs(rng.gen_range(0..10)));
+            let Some(remaining) = remaining_timeout(start_time, timeout) else {
+                break;
+            };
+            sleep(Duration::from_secs(rng.gen_range(0..10)).min(remaining));
         }
         info!("restore keyspace thread exit");
     })

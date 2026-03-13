@@ -401,7 +401,6 @@ pub struct Config {
     #[online_config(hidden)]
     /// Threshold of CPU utilization to inspect for slow store detection.
     pub inspect_cpu_util_thd: f64,
-
     // =====================================================================
     // Extra configs for Next-gen
     // ---------------------------------------------------------------------
