@@ -6,7 +6,6 @@ use engine_rocks::PerfContext;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvproto::kvrpcpb::{ScanDetail, ScanDetailV2, ScanInfo};
 pub use raftstore::store::{FlowStatistics, FlowStatsReporter};
-use tracker::with_tls_tracker;
 
 use super::metrics::{GcKeysCF, GcKeysDetail};
 
@@ -263,7 +262,6 @@ impl Statistics {
         detail_v2.set_total_versions(self.write.total_op_count() as u64);
         detail_v2.set_processed_versions_size(self.processed_size as u64);
         detail_v2.set_total_versions_size(self.total_size as u64);
-        with_tls_tracker(|tracker| tracker.write_scan_detail(detail_v2));
     }
 }
 
@@ -298,55 +296,4 @@ pub struct StageLatencyStats {
     pub snapshot_wait_time_ns: u64,
     pub wait_wall_time_ns: u64,
     pub process_wall_time_ns: u64,
-}
-
-#[cfg(test)]
-mod tests {
-    use kvproto::kvrpcpb::Context;
-    use tracker::{
-        GLOBAL_TRACKERS, RequestInfo, RequestType, clear_tls_tracker_token, set_tls_tracker_token,
-    };
-
-    use super::*;
-
-    #[test]
-    fn test_write_scan_detail_merges_tracker_ia_fields() {
-        let mut ctx = Context::default();
-        ctx.set_region_id(7);
-        let token = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
-            &ctx,
-            RequestType::KvGet,
-            0,
-        )));
-        set_tls_tracker_token(token);
-        GLOBAL_TRACKERS.with_tracker(token, |tracker| {
-            tracker.metrics.ia_read_segment_count = 2;
-            tracker.metrics.ia_read_segment_bytes = 64;
-            tracker.metrics.ia_read_segment_nanos = 256;
-            tracker.metrics.ia_cache_miss_count = 1;
-            tracker.metrics.ia_cache_hit_count = 1;
-        });
-
-        let mut stats = Statistics::default();
-        stats.write.processed_keys = 3;
-        stats.write.next = 5;
-        stats.processed_size = 32;
-        stats.total_size = 48;
-
-        let mut detail = ScanDetailV2::default();
-        stats.write_scan_detail(&mut detail);
-
-        clear_tls_tracker_token();
-        GLOBAL_TRACKERS.remove(token);
-
-        assert_eq!(detail.get_processed_versions(), 3);
-        assert_eq!(detail.get_total_versions(), 5);
-        assert_eq!(detail.get_processed_versions_size(), 32);
-        assert_eq!(detail.get_total_versions_size(), 48);
-        assert_eq!(detail.get_ia_read_segment_count(), 2);
-        assert_eq!(detail.get_ia_read_segment_bytes(), 64);
-        assert_eq!(detail.get_ia_read_segment_nanos(), 256);
-        assert_eq!(detail.get_ia_cache_miss_count(), 1);
-        assert_eq!(detail.get_ia_cache_hit_count(), 1);
-    }
 }

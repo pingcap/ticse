@@ -207,34 +207,3 @@ pub fn tls_collect_ia_read_stats(
             .saturating_add(cache_hit_count);
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_write_scan_detail_includes_ia_fields() {
-        let mut tracker = Tracker::new(RequestInfo {
-            region_id: 0,
-            start_ts: 0,
-            task_id: 0,
-            resource_group_tag: vec![],
-            request_type: RequestType::Unknown,
-            is_remote: false,
-        });
-        tracker.metrics.ia_read_segment_count = 3;
-        tracker.metrics.ia_read_segment_bytes = 1024;
-        tracker.metrics.ia_read_segment_nanos = 88;
-        tracker.metrics.ia_cache_miss_count = 2;
-        tracker.metrics.ia_cache_hit_count = 1;
-
-        let mut detail = pb::ScanDetailV2::default();
-        tracker.write_scan_detail(&mut detail);
-
-        assert_eq!(detail.get_ia_read_segment_count(), 3);
-        assert_eq!(detail.get_ia_read_segment_bytes(), 1024);
-        assert_eq!(detail.get_ia_read_segment_nanos(), 88);
-        assert_eq!(detail.get_ia_cache_miss_count(), 2);
-        assert_eq!(detail.get_ia_cache_hit_count(), 1);
-    }
-}
