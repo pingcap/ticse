@@ -267,6 +267,7 @@ fn test_random_replication() {
         replica_config: ChangefeedReplicaConfig {
             enable_sync_point: true,
             sync_point_interval: format!("{}s", sync_point_interval.as_secs()),
+            ignore_ineligible_table: Some(true),
             ..Default::default()
         },
     };

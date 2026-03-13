@@ -261,6 +261,11 @@ pub mod local_provider {
             kill(pid, Signal::SIGTERM)?;
 
             let exit_status = child.wait().unwrap();
+            // In TiCDC new architecture, graceful shutdown may return exit code 1
+            // with "context canceled". Treat it as expected for local test provider.
+            if tag == "rep-cdc" && exit_status.code() == Some(1) {
+                return Ok(());
+            }
             if !exit_status.success() {
                 return Err(box_err!("{}: exit with error: {:?}", tag, exit_status));
             }
