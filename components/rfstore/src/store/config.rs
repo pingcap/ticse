@@ -473,6 +473,10 @@ pub struct Config {
 
     pub peer_idle_duration: ReadableDuration,
 
+    /// Discount factor for IA kv size when folding it into approximate kv size.
+    /// `0.0` disables discounting and preserves separate IA reporting; any
+    /// non-zero value keeps the legacy discounted single-bucket accounting.
+    // TODO: Deprecate this when metering no longer relies on it.
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,
