@@ -37,23 +37,22 @@ No timeout-based leak path is allowed for apply runtime shutdown.
 
 Specifically:
 - do not rely on `shutdown_timeout`/`shutdown_background` for apply runtime
-- `shutdown(force)` may accelerate cancellation, but must wait for full apply quiescence before return
+- `shutdown(force)` must wait for full apply quiescence before return
 
 Practical implication:
 - after `Node::stop(force)` returns, there must be no live `apply-*` task/thread left from the
   previous lifecycle (so later `kv_engine.close()` and the next `spawn()` are restart-safe).
 
-## Revised design
+## Design
 
 ### 1) Shared apply-shutdown controller
 Add one shared controller owned by `RaftBatchSystem` and passed to apply scheduling and apply futures.
 
 ```rust
-enum ApplyShutdownMode { Running, GracefulStopping, HardStopping }
+enum ApplyShutdownMode { Running, Stopping }
 
 struct ApplyShutdownState {
     mode: AtomicU8,          // ApplyShutdownMode
-    inflight_futures: AtomicUsize, // for logs/metrics only
     // Quiescence barrier for ApplyFuture(s). Each spawned ApplyFuture owns a clone.
     // `shutdown()` takes the root WaitGroup and calls `wait()` once.
     inflight_wg: crossbeam::sync::WaitGroup,
@@ -62,8 +61,8 @@ struct ApplyShutdownState {
 
 Invariants:
 - `mode != Running` means no new apply future should be scheduled.
-- `inflight_futures == 0` (best-effort) and `inflight_wg.wait()` completed means apply runtime can be dropped safely.
-- mode transition is monotonic: `Running -> GracefulStopping -> HardStopping`.
+- `inflight_wg.wait()` completed means apply runtime can be dropped safely.
+- mode transition is monotonic: `Running -> Stopping`.
 
 ### 2) Gate apply scheduling with deterministic callback handling
 Update `maybe_send_apply(...)`:
@@ -84,25 +83,23 @@ This removes silent callback loss during shutdown gating.
 
 ### 3) Accurate lifecycle accounting for apply futures
 When spawning a new per-region apply future (only on `is_running == false`):
-- increment `inflight_futures` before spawn
 - clone `inflight_wg` and move it into the future
 
 On future end (normal return, panic unwind, or cancellation):
-- decrement `inflight_futures`
 - drop the `WaitGroup` clone
 
 Implementation detail:
-- use a wrapper future with `Drop`-based accounting (not per-poll decrement).
-- ensure `ApplyTaskState.is_running` is reset on **all** exit paths (normal, hard-stop early exit,
+- use a wrapper future with `Drop`-based barrier release (not per-poll accounting).
+- ensure `ApplyTaskState.is_running` is reset on **all** exit paths (normal, stop early exit,
   panic unwind), otherwise apply scheduling can get stuck and shutdown can wait forever.
 
-### 4) Cooperative hard-stop checkpoints
-Add hard-stop checks in two places:
+### 4) Cooperative stop checkpoints
+Add stop checks in two places:
 - before popping next `ApplyTask` in `ApplyFuture::poll` (to drop queued work fast)
 - between `ApplyMsg`s (so non-entry work like change-set handling can stop quickly)
 - in `Applier` committed-entry loop, between entry boundaries (never mid-entry)
 
-Hard-stop behavior:
+Stop behavior:
 - stop taking new state-machine work at checkpoint
 - stale/drop remaining callbacks in:
   - current queued `ApplyTask`s
@@ -115,30 +112,23 @@ Safety note:
 - checkpoints are entry boundaries only; never interrupt a single entry mid-mutation.
 - if currently inside a blocking engine operation, stop takes effect at the next checkpoint.
 
-### 5) Two-step policy: graceful then hard, with no leak
-Policy by mode:
-
-- graceful stop (`force=false`):
-  1. set mode = `GracefulStopping`
-  2. wait up to `APPLY_SHUTDOWN_GRACE_PERIOD` (polling `inflight_futures` for progress only)
-  3. if timed out, set mode = `HardStopping`, continue waiting until zero
-  4. take `inflight_wg` and call `wait()` to form the final quiescence barrier
-
-- force stop (`force=true`):
-  1. set mode = `HardStopping` immediately
-  2. take `inflight_wg` and call `wait()` until all ApplyFutures exit
+### 5) Single-step policy: stop and wait until quiescent
+Apply shutdown policy is intentionally uniform for simplicity:
+1. set mode = `Stopping`
+2. wait for `inflight_wg.wait()` (with periodic elapsed-time logs)
 
 Important:
-- both paths guarantee full quiescence before return
-- only acceleration policy differs
+- both `force=false` and `force=true` use the same apply-runtime shutdown path
+- there is no escalation mode and no timeout-based fallback
+- return only after full apply quiescence barrier is reached
 
 ### 6) Make apply shutdown explicit in `RaftBatchSystem::shutdown(force)`
 Shutdown order:
 
-1. set apply-shutdown mode (`GracefulStopping` or `HardStopping`)
+1. set apply-shutdown mode (`Stopping`)
 2. send `StoreMsg::Stop`
 3. join raft/io worker threads (`join_handles`)
-4. wait for apply quiescence (graceful escalation if needed, final barrier via `inflight_wg.wait()`)
+4. wait for apply quiescence (final barrier via `inflight_wg.wait()`)
 5. take + drop `apply_pool` by normal drop (set field to `None` so later struct drop cannot stall)
 6. stop gc/pd/schema/read workers
 7. shutdown coprocessor host
@@ -155,33 +145,28 @@ API changes:
 - `TikvServer::force_stop(force)` calls `servers.node.stop(force)`
 - `TikvServer::stop()` remains `force=false`
 
-This aligns behavior with existing force-stop semantics in tests.
+Note:
+- for apply-runtime shutdown, `force` currently does not change policy.
+- we still propagate `force` to keep API semantics explicit and leave room for non-apply shutdown behavior.
 
 ## Correctness and restart safety
 - unapplied in-memory work is replayable from raft log after restart
 - scheduling gate prevents new apply work during teardown
-- hard-stop cleanup prevents callback/resource leaks in pending queues
+- stop-time cleanup prevents callback/resource leaks in pending queues
 - no timeout-leak path means old apply runtime work cannot survive across restarts
 
 ## Observability
 Add logs:
-- apply shutdown start (`force`, `mode`, `inflight`)
-- graceful timeout and escalation to hard-stop
-- periodic wait progress (`inflight`, elapsed)
+- apply shutdown start (`force`, `mode`)
+- periodic wait progress (`elapsed`)
 - apply shutdown done (duration)
 - slow `apply_pool` drop warning
-
-Add metrics:
-- `tikv_rfstore_apply_shutdown_inflight`
-- `tikv_rfstore_apply_shutdown_wait_seconds`
-- `tikv_rfstore_apply_shutdown_escalate_total`
-- `tikv_rfstore_apply_shutdown_force_total`
 
 ## Validation plan
 1. Unit/failpoint
 - inject long apply processing and verify:
-  - graceful path escalates and finishes
-  - force path finishes without leaked apply futures
+  - stop path finishes without leaked apply futures
+  - both `force=false` and `force=true` reach the same quiescence barrier behavior
 - assert callback drain on rejected/drained apply messages
 
 2. Integration
