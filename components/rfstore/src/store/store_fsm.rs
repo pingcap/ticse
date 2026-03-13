@@ -444,6 +444,7 @@ impl RaftBatchSystem {
             store_fsm,
             join_handles,
             io_sender,
+            ..
         } = self;
         drop_system_field!("conf", conf);
         drop_system_field!("router", router);
