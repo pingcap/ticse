@@ -470,7 +470,29 @@ impl Node {
             bg_worker,
         } = self;
         drop_node_field!("store", store);
-        drop_node_field!("system", system);
+        let field_start = Instant::now_coarse();
+        info!(
+            "node drop field begin";
+            "store_id" => store_id,
+            "field" => "system",
+        );
+        system.drop_with_debug_log(store_id);
+        let elapsed = field_start.saturating_elapsed();
+        if elapsed >= SLOW_DROP_FIELD_THRESHOLD {
+            warn!(
+                "node drop field slow";
+                "store_id" => store_id,
+                "field" => "system",
+                "takes" => ?elapsed,
+            );
+        } else {
+            info!(
+                "node drop field done";
+                "store_id" => store_id,
+                "field" => "system",
+                "takes" => ?elapsed,
+            );
+        }
         drop_node_field!("pd_client", pd_client);
         drop_node_field!("bg_worker", bg_worker);
         info!("node drop done"; "store_id" => store_id);
