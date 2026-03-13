@@ -34,6 +34,7 @@ use tikv::{
 };
 use tikv_util::{
     quota_limiter::QuotaLimiter,
+    time::Instant,
     worker::{LazyWorker, Worker},
 };
 
@@ -423,5 +424,55 @@ impl Node {
         let store_id = self.store.get_id();
         self.stop_store(store_id);
         self.bg_worker.stop();
+    }
+
+    /// Drops the node with per-field timing logs for shutdown debugging.
+    pub fn drop_with_debug_log(self) {
+        const SLOW_DROP_FIELD_THRESHOLD: Duration = Duration::from_secs(3);
+
+        let store_id = self.store.get_id();
+        info!("node drop begin"; "store_id" => store_id);
+
+        macro_rules! drop_node_field {
+            ($field:literal, $value:expr) => {{
+                let field_start = Instant::now_coarse();
+                info!(
+                    "node drop field begin";
+                    "store_id" => store_id,
+                    "field" => $field,
+                );
+                drop($value);
+                let elapsed = field_start.saturating_elapsed();
+                if elapsed >= SLOW_DROP_FIELD_THRESHOLD {
+                    warn!(
+                        "node drop field slow";
+                        "store_id" => store_id,
+                        "field" => $field,
+                        "takes" => ?elapsed,
+                    );
+                } else {
+                    info!(
+                        "node drop field done";
+                        "store_id" => store_id,
+                        "field" => $field,
+                        "takes" => ?elapsed,
+                    );
+                }
+            }};
+        }
+
+        let Node {
+            cluster_id: _,
+            store,
+            system,
+            has_started: _,
+            pd_client,
+            bg_worker,
+        } = self;
+        drop_node_field!("store", store);
+        drop_node_field!("system", system);
+        drop_node_field!("pd_client", pd_client);
+        drop_node_field!("bg_worker", bg_worker);
+        info!("node drop done"; "store_id" => store_id);
     }
 }

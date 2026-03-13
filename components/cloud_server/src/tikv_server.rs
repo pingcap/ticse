@@ -1387,7 +1387,7 @@ impl TikvServer {
         run_force_stop_step!("drop_servers.cdc_scheduler", drop(cdc_scheduler));
         run_force_stop_step!("drop_servers.lock_mgr", drop(lock_mgr));
         run_force_stop_step!("drop_servers.server", drop(server));
-        run_force_stop_step!("drop_servers.node", drop(node));
+        run_force_stop_step!("drop_servers.node", node.drop_with_debug_log());
         run_force_stop_step!("drop_servers.importer", drop(importer));
         run_force_stop_step!(
             "drop_servers.rsmeter_pubsub_service",
