@@ -563,7 +563,11 @@ impl SnapAccessCore {
         } else if CF_MANAGED[cf] && self.managed_ts != 0 {
             self.managed_ts
         } else if !CF_MANAGED[cf] {
-            self.get_mem_table_snap_version().into_inner()
+            // Lock iterators may apply a read-only version bias to txn-file locks so they
+            // outrank same-batch pessimistic-lock tombstones during merge.
+            self.get_mem_table_snap_version()
+                .into_inner()
+                .saturating_add(1)
         } else {
             u64::MAX
         }
@@ -730,7 +734,11 @@ impl SnapAccessCore {
                     continue;
                 }
                 let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reversed);
-                let skip_op_iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
+                // Pessimistic prewrite can delete an old lock key and install the txn-file
+                // lock in the same write batch. Bias the read-time version so the txn-file
+                // lock wins over the same-batch tombstone during iterator merge.
+                let skip_op_iter =
+                    SkipOpTxnFileIterator::with_version_bias(txn_file_iter, false, true, 1);
                 iters.push(Box::new(skip_op_iter))
             }
         }

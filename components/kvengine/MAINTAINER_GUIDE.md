@@ -921,6 +921,9 @@ Why:
 
 - Read path checks txn files for lock CF before memtables.
 - This ensures lock visibility is correct even when lock data is offloaded.
+- Lock txn-file iterators apply a read-only `+1` version bias during merge.
+- This lets a prewrite-installed txn-file lock outrank the same-batch tombstone
+  that deletes the old pessimistic lock without changing persisted versions.
 
 ## 22. Split, Prepare-Merge, Commit-Merge
 

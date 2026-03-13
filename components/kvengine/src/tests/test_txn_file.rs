@@ -17,7 +17,7 @@ use crate::{
     },
     tests::{
         DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, TestEngine, generate_encryption_key, new_test_engine_opt,
-        write_data,
+        switch_mem_table, write_data,
     },
     util::test_util::KeyBuilder,
 };
@@ -309,6 +309,71 @@ fn test_txn_file_multiple(
     verify_write(&engine, 100, 500, kb);
 }
 
+#[test]
+fn test_lock_iterator_handles_txn_file_and_tombstone_with_same_version() {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let kb = engine.key_builder();
+    let key = kb.i_to_outer_key(1);
+    let primary = kb.i_to_outer_key(1);
+    let start_ts = 1000;
+    let for_update_ts = 1001;
+
+    let pessimistic_lock = txn_types::Lock::new(
+        txn_types::LockType::Pessimistic,
+        primary.clone(),
+        start_ts.into(),
+        3000,
+        None,
+        for_update_ts.into(),
+        1,
+        txn_types::TimeStamp::zero(),
+    )
+    .to_bytes();
+    let mut wb = WriteBatch::new(1);
+    wb.put(LOCK_CF, &key, &pessimistic_lock, 0, &[], 0);
+    write_data(wb, &tx);
+
+    // Move the pessimistic lock into an older memtable so deleting it writes a
+    // tombstone instead of removing the key from the current writable skiplist
+    // in place.
+    switch_mem_table(&tx);
+
+    let chunk_id = 300;
+    build_txn_chunk(&engine, 1, 2, chunk_id, |_| OP_PUT, None);
+    engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+
+    let mut wb = WriteBatch::new(1);
+    wb.delete(LOCK_CF, &key, 0);
+    wb.set_property(
+        TXN_FILE_REF,
+        &make_txn_file_refs(
+            start_ts,
+            vec![chunk_id],
+            make_lock_prefix_with_for_update_ts(primary, start_ts, for_update_ts),
+            vec![],
+        ),
+    );
+    write_data(wb, &tx);
+
+    let snap = engine.get_snap_access(1).unwrap();
+    let item = snap.get(LOCK_CF, &key, 0);
+    let lock = txn_types::Lock::parse(item.get_value()).unwrap();
+    assert!(lock.is_txn_file);
+    assert_eq!(lock.lock_type, txn_types::LockType::Put);
+    assert_eq!(lock.for_update_ts, for_update_ts.into());
+    assert_eq!(lock.short_value.unwrap(), kb.i_to_key(1).as_slice());
+
+    let mut iter = snap.new_iterator(LOCK_CF, false, false, None, false);
+    iter.rewind();
+    assert!(iter.valid());
+    let lock = txn_types::Lock::parse(iter.val()).unwrap();
+    assert!(lock.is_txn_file);
+    assert_eq!(lock.short_value.unwrap(), kb.i_to_key(1).as_slice());
+    iter.next();
+    assert!(!iter.valid());
+}
+
 pub(crate) fn build_txn_chunk<OpF: Fn(usize) -> u8>(
     engine: &TestEngine,
     start: usize,
@@ -396,6 +461,14 @@ pub(crate) fn make_txn_file_refs(
 }
 
 pub(crate) fn make_lock_prefix(primary: Vec<u8>, start_ts: u64) -> Vec<u8> {
+    make_lock_prefix_with_for_update_ts(primary, start_ts, 0)
+}
+
+fn make_lock_prefix_with_for_update_ts(
+    primary: Vec<u8>,
+    start_ts: u64,
+    for_update_ts: u64,
+) -> Vec<u8> {
     let min_commit_ts = start_ts + 1;
     let mut lock = txn_types::Lock::new(
         txn_types::LockType::Put,
@@ -403,7 +476,7 @@ pub(crate) fn make_lock_prefix(primary: Vec<u8>, start_ts: u64) -> Vec<u8> {
         start_ts.into(),
         3000,
         None,
-        0.into(),
+        for_update_ts.into(),
         100,
         min_commit_ts.into(),
     );
