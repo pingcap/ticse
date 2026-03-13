@@ -1375,6 +1375,13 @@ impl TikvServer {
             }
         });
 
+        run_force_stop_step!("drop_servers", drop(servers));
+        run_force_stop_step!("drop_raft_kv", drop(self.raft_kv));
+        run_force_stop_step!("drop_coprocessor_host", drop(self.coprocessor_host));
+        run_force_stop_step!("drop_check_leader_worker", drop(self.check_leader_worker));
+        run_force_stop_step!("drop_background_worker_field", drop(self.background_worker));
+        run_force_stop_step!("drop_raw_engines", drop(self.raw_engines));
+
         info!("tikv force stop done"; "store_id" => store_id, "force" => force, "takes" => ?start_time.saturating_elapsed());
     }
 
