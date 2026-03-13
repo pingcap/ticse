@@ -21,7 +21,7 @@ use tikv_util::{
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracker::tls_collect_ia_read_stats;
+use tracker::with_tls_tracker;
 
 use crate::{
     dfs,
@@ -97,6 +97,71 @@ impl<'a> ReadAt<'a> {
     fn set_handle(&mut self, handle: SegmentHandle) {
         let prev = self.segment_handle.replace(handle);
         debug_assert!(prev.is_none());
+    }
+}
+
+#[must_use]
+struct ReadSegmentStatsCollector {
+    ident: FileSegmentIdent,
+    start_time: Instant,
+    cache_hit: Option<bool>,
+}
+
+impl ReadSegmentStatsCollector {
+    fn new(ident: FileSegmentIdent) -> Self {
+        Self {
+            ident,
+            start_time: Instant::now_coarse(),
+            cache_hit: None,
+        }
+    }
+
+    fn hit(mut self) {
+        self.cache_hit = Some(true);
+    }
+
+    fn miss(mut self) {
+        self.cache_hit = Some(false);
+    }
+}
+
+impl Drop for ReadSegmentStatsCollector {
+    fn drop(&mut self) {
+        let Some(cache_hit) = self.cache_hit else {
+            return;
+        };
+
+        let elapsed = self.start_time.saturating_elapsed();
+        ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
+        if !cache_hit {
+            ENGINE_IA_READ_SEGMENT_CACHE_MISS.inc();
+        }
+        debug!(
+            "read segment finished";
+            "ident" => %self.ident,
+            "elapsed" => ?elapsed,
+            "cache_hit" => cache_hit
+        );
+        let read_segment_nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        with_tls_tracker(|tracker| {
+            tracker.metrics.ia_read_segment_count =
+                tracker.metrics.ia_read_segment_count.saturating_add(1);
+            tracker.metrics.ia_read_segment_bytes = tracker
+                .metrics
+                .ia_read_segment_bytes
+                .saturating_add(self.ident.size());
+            tracker.metrics.ia_read_segment_nanos = tracker
+                .metrics
+                .ia_read_segment_nanos
+                .saturating_add(read_segment_nanos);
+            if cache_hit {
+                tracker.metrics.ia_cache_hit_count =
+                    tracker.metrics.ia_cache_hit_count.saturating_add(1);
+            } else {
+                tracker.metrics.ia_cache_miss_count =
+                    tracker.metrics.ia_cache_miss_count.saturating_add(1);
+            }
+        });
     }
 }
 
@@ -345,26 +410,10 @@ impl IaManagerCore {
             )));
         }
 
-        let start_time = Instant::now_coarse();
-        let requested_bytes = read_at.buf.len() as u64;
+        let collect_ia_read_stats = ReadSegmentStatsCollector::new(ident);
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
-        let on_finish = |cache_hit: bool| {
-            let elapsed = start_time.saturating_elapsed();
-            ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
-            if !cache_hit {
-                ENGINE_IA_READ_SEGMENT_CACHE_MISS.inc();
-            }
-            debug!("read segment finished"; "ident" => %ident, "elapsed" => ?elapsed, "cache_hit" => cache_hit);
-        };
         if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
-            on_finish(true);
-            tls_collect_ia_read_stats(
-                1,
-                requested_bytes,
-                start_time.saturating_elapsed().as_nanos() as u64,
-                0,
-                1,
-            );
+            collect_ia_read_stats.hit();
             return Ok(());
         }
 
@@ -373,14 +422,7 @@ impl IaManagerCore {
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
-                on_finish(true);
-                tls_collect_ia_read_stats(
-                    1,
-                    requested_bytes,
-                    start_time.saturating_elapsed().as_nanos() as u64,
-                    0,
-                    1,
-                );
+                collect_ia_read_stats.hit();
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());
@@ -400,14 +442,7 @@ impl IaManagerCore {
         self.fifo.read(ident, false)?;
 
         read_at.read_from_segment_bytes(ident, &data);
-        on_finish(false);
-        tls_collect_ia_read_stats(
-            1,
-            requested_bytes,
-            start_time.saturating_elapsed().as_nanos() as u64,
-            1,
-            0,
-        );
+        collect_ia_read_stats.miss();
         Ok(())
     }
 
