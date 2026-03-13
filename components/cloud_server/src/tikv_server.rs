@@ -1375,7 +1375,25 @@ impl TikvServer {
             }
         });
 
-        run_force_stop_step!("drop_servers", drop(servers));
+        let Servers {
+            cdc_scheduler,
+            lock_mgr,
+            server,
+            node,
+            importer,
+            rsmeter_pubsub_service,
+            cdc_memory_quota,
+        } = servers;
+        run_force_stop_step!("drop_servers.cdc_scheduler", drop(cdc_scheduler));
+        run_force_stop_step!("drop_servers.lock_mgr", drop(lock_mgr));
+        run_force_stop_step!("drop_servers.server", drop(server));
+        run_force_stop_step!("drop_servers.node", drop(node));
+        run_force_stop_step!("drop_servers.importer", drop(importer));
+        run_force_stop_step!(
+            "drop_servers.rsmeter_pubsub_service",
+            drop(rsmeter_pubsub_service)
+        );
+        run_force_stop_step!("drop_servers.cdc_memory_quota", drop(cdc_memory_quota));
         run_force_stop_step!("drop_raft_kv", drop(self.raft_kv));
         run_force_stop_step!("drop_coprocessor_host", drop(self.coprocessor_host));
         run_force_stop_step!("drop_check_leader_worker", drop(self.check_leader_worker));
