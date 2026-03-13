@@ -1600,7 +1600,7 @@ impl Peer {
                     // Activate in-memory pessimistic locks so the scheduler can write
                     // pessimistic locks to this peer's lock table.
                     self.activate_in_memory_pessimistic_locks();
-                    self.heartbeat_pd(ctx);
+                    self.heartbeat_pd(ctx, true);
                 }
                 StateRole::Follower => {
                     self.leader_lease.expire();
@@ -1696,12 +1696,12 @@ impl Peer {
         None
     }
 
-    pub fn update_buckets(&mut self, ctx: &RaftContext) {
+    pub fn update_buckets(&mut self, ctx: &RaftContext) -> bool {
         if !ctx.cfg.enable_region_bucket {
-            return;
+            return false;
         }
         if !self.has_applied_to_current_term() {
-            return;
+            return false;
         }
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
             // Update the buckets whenever the shard meta sequence change, so the bucket
@@ -1710,7 +1710,7 @@ impl Peer {
             if meta_sequence == self.last_bucket_update_meta_sequence {
                 debug!("{} update_buckets:skip", self.tag();
                     "last_bucket_update_meta_sequence" => self.last_bucket_update_meta_sequence);
-                return;
+                return false;
             }
             self.last_bucket_update_meta_sequence = meta_sequence;
             let mut bucket_size = ctx.cfg.region_bucket_size.0;
@@ -1739,7 +1739,7 @@ impl Peer {
                 if old_buckets.meta.keys == bucket_keys {
                     // Skip update if the keys are same.
                     info!("{} skip update buckets for same keys", self.tag());
-                    return;
+                    return false;
                 }
             }
             let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
@@ -1761,10 +1761,13 @@ impl Peer {
                 ));
             }
         }
+        true
     }
 
-    pub fn heartbeat_pd(&mut self, ctx: &RaftContext) {
-        self.update_buckets(ctx);
+    pub fn heartbeat_pd(&mut self, ctx: &RaftContext, enable_update_buckets: bool) {
+        if enable_update_buckets {
+            self.update_buckets(ctx);
+        }
         let bucket_stat = self.buckets.as_mut().map(|buckets| {
             let stats =
                 std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));
@@ -1966,7 +1969,7 @@ impl Peer {
 
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
-                self.heartbeat_pd(ctx)
+                self.heartbeat_pd(ctx, true)
             }
         }
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
