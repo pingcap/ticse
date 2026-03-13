@@ -446,60 +446,6 @@ impl RaftBatchSystem {
         workers.coprocessor_host.shutdown();
     }
 
-    pub fn drop_with_debug_log(self, store_id: u64) {
-        const SLOW_DROP_FIELD_THRESHOLD: Duration = Duration::from_secs(3);
-
-        info!("raft batch system drop begin"; "store_id" => store_id);
-
-        macro_rules! drop_system_field {
-            ($field:literal, $value:expr) => {{
-                let field_start = Instant::now_coarse();
-                info!(
-                    "raft batch system drop field begin";
-                    "store_id" => store_id,
-                    "field" => $field,
-                );
-                drop($value);
-                let elapsed = field_start.saturating_elapsed();
-                if elapsed >= SLOW_DROP_FIELD_THRESHOLD {
-                    warn!(
-                        "raft batch system drop field slow";
-                        "store_id" => store_id,
-                        "field" => $field,
-                        "takes" => ?elapsed,
-                    );
-                } else {
-                    info!(
-                        "raft batch system drop field done";
-                        "store_id" => store_id,
-                        "field" => $field,
-                        "takes" => ?elapsed,
-                    );
-                }
-            }};
-        }
-
-        let RaftBatchSystem {
-            conf,
-            router,
-            workers,
-            peer_receiver,
-            store_fsm,
-            join_handles,
-            io_sender,
-            ..
-        } = self;
-        drop_system_field!("conf", conf);
-        drop_system_field!("router", router);
-        drop_system_field!("workers", workers);
-        drop_system_field!("peer_receiver", peer_receiver);
-        drop_system_field!("store_fsm", store_fsm);
-        drop_system_field!("join_handles", join_handles);
-        drop_system_field!("io_sender", io_sender);
-
-        info!("raft batch system drop done"; "store_id" => store_id);
-    }
-
     /// load_peers loads peers in this store. It scans the kv engine, loads all
     /// regions and their peers from it, and schedules snapshot worker if
     /// necessary. WARN: This store should not be used before initialized.

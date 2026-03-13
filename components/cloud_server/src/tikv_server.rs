@@ -1297,110 +1297,31 @@ impl TikvServer {
     }
 
     pub fn force_stop(self, force: bool) {
-        const SLOW_FORCE_STOP_STEP_THRESHOLD: Duration = Duration::from_secs(3);
-
         tikv_util::thread_group::mark_shutdown();
-        let start_time = Instant::now_coarse();
         let mut servers = self.servers.unwrap();
-        let store_id = servers.node.id();
-        info!("tikv force stop begin"; "store_id" => store_id, "force" => force);
+        servers
+            .server
+            .stop()
+            .unwrap_or_else(|e| fatal!("failed to stop server: {}", e));
 
-        macro_rules! run_force_stop_step {
-            ($step:literal, $expr:expr) => {{
-                let step_start = Instant::now_coarse();
-                info!(
-                    "tikv force stop step begin";
-                    "store_id" => store_id,
-                    "force" => force,
-                    "step" => $step,
-                );
-                $expr;
-                let elapsed = step_start.saturating_elapsed();
-                if elapsed >= SLOW_FORCE_STOP_STEP_THRESHOLD {
-                    warn!(
-                        "tikv force stop step slow";
-                        "store_id" => store_id,
-                        "force" => force,
-                        "step" => $step,
-                        "takes" => ?elapsed,
-                    );
-                } else {
-                    info!(
-                        "tikv force stop step done";
-                        "store_id" => store_id,
-                        "force" => force,
-                        "step" => $step,
-                        "takes" => ?elapsed,
-                    );
-                }
-            }};
-        }
+        servers.node.stop();
+        self.region_info_accessor.stop();
 
-        run_force_stop_step!(
-            "grpc_server.stop",
-            servers
-                .server
-                .stop()
-                .unwrap_or_else(|e| fatal!("failed to stop server: {}", e))
-        );
-        run_force_stop_step!("raft_node.stop", servers.node.stop());
-        run_force_stop_step!(
-            "region_info_accessor.stop",
-            self.region_info_accessor.stop()
-        );
-        run_force_stop_step!("lock_mgr.stop", servers.lock_mgr.stop());
+        servers.lock_mgr.stop();
 
-        run_force_stop_step!(
-            "stop_registered_workers",
-            self.to_stop.into_iter().for_each(|s| s.stop())
-        );
-        run_force_stop_step!(
-            "raft_engine.stop_worker",
-            self.raw_engines.raft.stop_worker(force)
-        );
-        run_force_stop_step!(
-            "raft_engine.close_writer",
-            self.raw_engines.raft.close_writer()
-        );
-        run_force_stop_step!("overload_protector.stop", self.overload_protector.stop());
-        run_force_stop_step!("resource_controller.stop", self.resource_controller.stop());
-        run_force_stop_step!("background_worker.stop", self.background_worker.stop());
-        run_force_stop_step!("kv_engine.close", self.raw_engines.kv.close());
+        self.to_stop.into_iter().for_each(|s| s.stop());
+        self.raw_engines.raft.stop_worker(force);
+        self.raw_engines.raft.close_writer();
+        self.overload_protector.stop();
+        self.resource_controller.stop();
+        self.background_worker.stop();
+        self.raw_engines.kv.close();
 
-        run_force_stop_step!("unlock_lock_files", {
-            for f in self.lock_files {
-                if let Err(e) = f.unlock() {
-                    warn!("unlock failed: {:?}", e);
-                }
+        for f in self.lock_files {
+            if let Err(e) = f.unlock() {
+                warn!("unlock failed: {:?}", e);
             }
-        });
-
-        let Servers {
-            cdc_scheduler,
-            lock_mgr,
-            server,
-            node,
-            importer,
-            rsmeter_pubsub_service,
-            cdc_memory_quota,
-        } = servers;
-        run_force_stop_step!("drop_servers.cdc_scheduler", drop(cdc_scheduler));
-        run_force_stop_step!("drop_servers.lock_mgr", drop(lock_mgr));
-        run_force_stop_step!("drop_servers.server", drop(server));
-        run_force_stop_step!("drop_servers.node", node.drop_with_debug_log());
-        run_force_stop_step!("drop_servers.importer", drop(importer));
-        run_force_stop_step!(
-            "drop_servers.rsmeter_pubsub_service",
-            drop(rsmeter_pubsub_service)
-        );
-        run_force_stop_step!("drop_servers.cdc_memory_quota", drop(cdc_memory_quota));
-        run_force_stop_step!("drop_raft_kv", drop(self.raft_kv));
-        run_force_stop_step!("drop_coprocessor_host", drop(self.coprocessor_host));
-        run_force_stop_step!("drop_check_leader_worker", drop(self.check_leader_worker));
-        run_force_stop_step!("drop_background_worker_field", drop(self.background_worker));
-        run_force_stop_step!("drop_raw_engines", drop(self.raw_engines));
-
-        info!("tikv force stop done"; "store_id" => store_id, "force" => force, "takes" => ?start_time.saturating_elapsed());
+        }
     }
 
     pub fn get_kv_engine(&self) -> kvengine::Engine {
