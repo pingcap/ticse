@@ -42,8 +42,8 @@ Background ops (0 = disabled):
 
 GC options:
   --dfs_gc_interval=SECS          DFS GC interval, seconds (default: 10, 0 disables)
-  --dfs_gc_start_time_safe_interval=SECS  DFS GC start time safe interval, seconds (default: 10)
-  --dfs_gc_lifetime=SECS          DFS GC lifetime for permanent deletion, seconds (default: 20, 0 disables)
+  --dfs_gc_start_time_safe_interval=SECS  DFS GC start time safe interval, seconds (default: 60)
+  --dfs_gc_lifetime=SECS          DFS GC lifetime for permanent deletion, seconds (default: 300, 0 disables)
   --local_file_gc_interval=SECS   Local file GC tick interval, seconds (default: 10)
   --local_file_gc_timeout=SECS    Local file GC age threshold, seconds (default: 10)
 
