@@ -11,7 +11,7 @@ use std::{
     env,
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex, RwLock},
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -31,7 +31,7 @@ use crate::{
     oracle::{PendingTracker, RefStore},
     workload::{
         generate_value_with_size, get_value_base, make_user_key, parse_user_key_num, Operation,
-        WorkloadGenerator, INGEST_RETRY_BACKOFF,
+        WorkloadGenerator,
     },
 };
 
@@ -110,23 +110,6 @@ fn sync_refstore(
         refstore_sync,
         pending_clear,
     })
-}
-
-const KEY_LOCK_SHARDS: usize = 1024;
-
-/// Key-level locking to keep shared-keyspace operations ordered per key.
-///
-/// Uses RwLock to allow concurrent reads while writes are exclusive.
-struct KeyLock {
-    shards: Vec<RwLock<()>>,
-}
-
-struct KeyLockReadGuard<'a> {
-    _guards: Vec<std::sync::RwLockReadGuard<'a, ()>>,
-}
-
-struct KeyLockWriteGuard<'a> {
-    _guards: Vec<std::sync::RwLockWriteGuard<'a, ()>>,
 }
 
 fn format_panic(panic: Box<dyn Any + Send>) -> String {
@@ -230,118 +213,13 @@ fn spawn_gc_background(
     }))
 }
 
-impl KeyLock {
-    fn new(shards: usize) -> Self {
-        let shard_count = shards.max(1);
-        Self {
-            shards: (0..shard_count).map(|_| RwLock::new(())).collect(),
-        }
-    }
-
-    fn write_keys(&self, keys: &[Vec<u8>]) -> KeyLockWriteGuard<'_> {
-        let shard_ids = self.shard_ids_for_keys(keys);
-        KeyLockWriteGuard {
-            _guards: shard_ids
-                .into_iter()
-                .map(|idx| self.shards[idx].write().unwrap())
-                .collect(),
-        }
-    }
-
-    fn read_key(&self, key: &[u8]) -> KeyLockReadGuard<'_> {
-        let idx = self.shard_for_key(key);
-        KeyLockReadGuard {
-            _guards: vec![self.shards[idx].read().unwrap()],
-        }
-    }
-
-    fn read_keys(&self, keys: &[Vec<u8>]) -> KeyLockReadGuard<'_> {
-        let shard_ids = self.shard_ids_for_keys(keys);
-        KeyLockReadGuard {
-            _guards: shard_ids
-                .into_iter()
-                .map(|idx| self.shards[idx].read().unwrap())
-                .collect(),
-        }
-    }
-
-    /// Read-lock shards for a key range [start_key, end_key).
-    ///
-    /// Computes which shards are touched by keys in the range and locks only
-    /// those. Falls back to read_all() if the range exceeds MAX_RANGE_KEYS to
-    /// avoid excessive computation.
-    fn read_range(&self, start_key: &[u8], end_key: &[u8]) -> KeyLockReadGuard<'_> {
-        const MAX_RANGE_KEYS: u64 = 10000;
-
-        let start_num = parse_user_key_num(start_key).unwrap_or(0);
-        let end_num = parse_user_key_num(end_key).unwrap_or(start_num + 1);
-
-        if end_num <= start_num {
-            return KeyLockReadGuard {
-                _guards: Vec::new(),
-            };
-        }
-
-        let range_size = end_num - start_num;
-        let mut shard_ids: Vec<usize> = if range_size > MAX_RANGE_KEYS {
-            let step = (range_size / MAX_RANGE_KEYS).max(1);
-            let mut ids = Vec::new();
-            let mut num = start_num;
-            while num < end_num {
-                ids.push(self.shard_for_key(&make_user_key(num)));
-                num = num.saturating_add(step);
-            }
-            ids.push(self.shard_for_key(&make_user_key(end_num.saturating_sub(1))));
-            ids
-        } else {
-            (start_num..end_num)
-                .map(|num| self.shard_for_key(&make_user_key(num)))
-                .collect()
-        };
-        shard_ids.sort_unstable();
-        shard_ids.dedup();
-
-        KeyLockReadGuard {
-            _guards: shard_ids
-                .into_iter()
-                .map(|idx| self.shards[idx].read().unwrap())
-                .collect(),
-        }
-    }
-
-    fn shard_ids_for_keys(&self, keys: &[Vec<u8>]) -> Vec<usize> {
-        if keys.is_empty() {
-            return Vec::new();
-        }
-        let mut shard_ids: Vec<usize> = keys.iter().map(|key| self.shard_for_key(key)).collect();
-        shard_ids.sort_unstable();
-        shard_ids.dedup();
-        shard_ids
-    }
-
-    fn shard_for_key(&self, key: &[u8]) -> usize {
-        let mut hash = 0u64;
-        for &byte in key {
-            hash = hash.wrapping_mul(131).wrapping_add(byte as u64);
-        }
-        (hash as usize) % self.shards.len()
-    }
-}
-
 /// Tracks operation counts for progress reporting.
 #[derive(Default, Clone, Copy)]
 struct OpCounters {
     put: u64,
     delete: u64,
-    get: u64,
-    scan: u64,
-    ingest: u64,
     flush: u64,
     compaction: u64,
-    split: u64,
-    merge: u64,
-    batch_get: u64,
-    batch_split: u64,
 }
 
 impl OpCounters {
@@ -350,15 +228,8 @@ impl OpCounters {
         match op {
             Operation::Put { .. } => Self::bump(&mut self.put, "Put"),
             Operation::Delete { .. } => Self::bump(&mut self.delete, "Delete"),
-            Operation::Get { .. } => Self::bump(&mut self.get, "Get"),
-            Operation::Scan { .. } => Self::bump(&mut self.scan, "Scan"),
-            Operation::Ingest { .. } => Self::bump(&mut self.ingest, "Ingest"),
             Operation::Flush { .. } => Self::bump(&mut self.flush, "Flush"),
             Operation::Compaction { .. } => Self::bump(&mut self.compaction, "Compaction"),
-            Operation::Split { .. } => Self::bump(&mut self.split, "Split"),
-            Operation::BatchSplit { .. } => Self::bump(&mut self.batch_split, "BatchSplit"),
-            Operation::Merge { .. } => Self::bump(&mut self.merge, "Merge"),
-            Operation::BatchGet { .. } => Self::bump(&mut self.batch_get, "BatchGet"),
         }
     }
 
@@ -369,25 +240,14 @@ impl OpCounters {
     }
 
     fn write_ops(&self) -> u64 {
-        self.put + self.delete + self.ingest
-    }
-
-    fn read_ops(&self) -> u64 {
-        self.get + self.scan + self.batch_get
+        self.put + self.delete
     }
 
     fn merge(&mut self, other: &OpCounters) {
         self.put += other.put;
         self.delete += other.delete;
-        self.get += other.get;
-        self.scan += other.scan;
-        self.ingest += other.ingest;
         self.flush += other.flush;
         self.compaction += other.compaction;
-        self.split += other.split;
-        self.merge += other.merge;
-        self.batch_get += other.batch_get;
-        self.batch_split += other.batch_split;
     }
 
     /// Log progress report.
@@ -407,15 +267,8 @@ impl OpCounters {
             "total_ops" => total_ops,
             "put_ops" => self.put,
             "delete_ops" => self.delete,
-            "get_ops" => self.get,
-            "scan_ops" => self.scan,
-            "ingest_ops" => self.ingest,
             "flush_ops" => self.flush,
             "compaction_ops" => self.compaction,
-            "split_ops" => self.split,
-            "batch_split_ops" => self.batch_split,
-            "merge_ops" => self.merge,
-            "batch_get_ops" => self.batch_get,
             "errors" => errors,
             "keys_per_sec" => format!("{:.0}", keys_per_sec),
             "elapsed_s" => format!("{:.1}", elapsed)
@@ -423,52 +276,31 @@ impl OpCounters {
     }
 }
 
-const OP_KIND_COUNT: usize = 11;
+const OP_KIND_COUNT: usize = 4;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum OpKind {
     Put = 0,
     Delete = 1,
-    Get = 2,
-    Scan = 3,
-    Ingest = 4,
-    Flush = 5,
-    Compaction = 6,
-    Split = 7,
-    Merge = 8,
-    BatchGet = 9,
-    BatchSplit = 10,
+    Flush = 2,
+    Compaction = 3,
 }
 
 impl OpKind {
     const ALL: [OpKind; OP_KIND_COUNT] = [
         OpKind::Put,
         OpKind::Delete,
-        OpKind::Get,
-        OpKind::Scan,
-        OpKind::Ingest,
         OpKind::Flush,
         OpKind::Compaction,
-        OpKind::Split,
-        OpKind::Merge,
-        OpKind::BatchGet,
-        OpKind::BatchSplit,
     ];
 
     fn from_op(op: &Operation) -> Self {
         match op {
             Operation::Put { .. } => OpKind::Put,
             Operation::Delete { .. } => OpKind::Delete,
-            Operation::Get { .. } => OpKind::Get,
-            Operation::Scan { .. } => OpKind::Scan,
-            Operation::Ingest { .. } => OpKind::Ingest,
             Operation::Flush { .. } => OpKind::Flush,
             Operation::Compaction { .. } => OpKind::Compaction,
-            Operation::Split { .. } => OpKind::Split,
-            Operation::Merge { .. } => OpKind::Merge,
-            Operation::BatchGet { .. } => OpKind::BatchGet,
-            Operation::BatchSplit { .. } => OpKind::BatchSplit,
         }
     }
 
@@ -476,15 +308,8 @@ impl OpKind {
         match self {
             OpKind::Put => "put",
             OpKind::Delete => "delete",
-            OpKind::Get => "get",
-            OpKind::Scan => "scan",
-            OpKind::Ingest => "ingest",
             OpKind::Flush => "flush",
             OpKind::Compaction => "compaction",
-            OpKind::Split => "split",
-            OpKind::Merge => "merge",
-            OpKind::BatchGet => "batch_get",
-            OpKind::BatchSplit => "batch_split",
         }
     }
 }
@@ -550,28 +375,22 @@ impl ErrorSamples {
     }
 }
 
-const WRITE_KEY_KIND_COUNT: usize = 3;
+const WRITE_KEY_KIND_COUNT: usize = 2;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum WriteKeyKind {
     Put = 0,
     Delete = 1,
-    Ingest = 2,
 }
 
 impl WriteKeyKind {
-    const ALL: [WriteKeyKind; WRITE_KEY_KIND_COUNT] = [
-        WriteKeyKind::Put,
-        WriteKeyKind::Delete,
-        WriteKeyKind::Ingest,
-    ];
+    const ALL: [WriteKeyKind; WRITE_KEY_KIND_COUNT] = [WriteKeyKind::Put, WriteKeyKind::Delete];
 
     fn as_str(self) -> &'static str {
         match self {
             WriteKeyKind::Put => "put",
             WriteKeyKind::Delete => "delete",
-            WriteKeyKind::Ingest => "ingest",
         }
     }
 }
@@ -609,7 +428,6 @@ struct WorkloadStats {
     write_key_counters: WriteKeyCounters,
     op_time: Duration,
     write_op_time: Duration,
-    read_op_time: Duration,
     other_op_time: Duration,
     pending_flush_time: Duration,
     kv_write_time: Duration,
@@ -632,7 +450,6 @@ impl WorkloadStats {
             write_key_counters: WriteKeyCounters::default(),
             op_time: Duration::ZERO,
             write_op_time: Duration::ZERO,
-            read_op_time: Duration::ZERO,
             other_op_time: Duration::ZERO,
             pending_flush_time: Duration::ZERO,
             kv_write_time: Duration::ZERO,
@@ -663,7 +480,6 @@ impl WorkloadStats {
         self.op_time += elapsed;
         match category {
             OpCategory::Write => self.write_op_time += elapsed,
-            OpCategory::Read => self.read_op_time += elapsed,
             OpCategory::Other => self.other_op_time += elapsed,
         }
     }
@@ -757,7 +573,6 @@ impl WorkloadStats {
             write_key_counters: self.write_key_counters,
             op_time: self.op_time,
             write_op_time: self.write_op_time,
-            read_op_time: self.read_op_time,
             other_op_time: self.other_op_time,
             pending_flush_time: self.pending_flush_time,
             kv_write_time: self.kv_write_time,
@@ -772,23 +587,13 @@ impl WorkloadStats {
 #[derive(Clone, Copy)]
 enum OpCategory {
     Write,
-    Read,
     Other,
 }
 
 fn op_category(op: &Operation) -> OpCategory {
     match op {
-        Operation::Put { .. } | Operation::Delete { .. } | Operation::Ingest { .. } => {
-            OpCategory::Write
-        }
-        Operation::Get { .. } | Operation::BatchGet { .. } | Operation::Scan { .. } => {
-            OpCategory::Read
-        }
-        Operation::Flush { .. }
-        | Operation::Compaction { .. }
-        | Operation::Split { .. }
-        | Operation::BatchSplit { .. }
-        | Operation::Merge { .. } => OpCategory::Other,
+        Operation::Put { .. } | Operation::Delete { .. } => OpCategory::Write,
+        Operation::Flush { .. } | Operation::Compaction { .. } => OpCategory::Other,
     }
 }
 
@@ -803,7 +608,6 @@ struct ThreadReport {
     write_key_counters: WriteKeyCounters,
     op_time: Duration,
     write_op_time: Duration,
-    read_op_time: Duration,
     other_op_time: Duration,
     pending_flush_time: Duration,
     kv_write_time: Duration,
@@ -824,7 +628,6 @@ struct PerfTotals {
     write_key_counters: WriteKeyCounters,
     op_time: Duration,
     write_op_time: Duration,
-    read_op_time: Duration,
     other_op_time: Duration,
     pending_flush_time: Duration,
     kv_write_time: Duration,
@@ -847,7 +650,6 @@ impl PerfTotals {
             write_key_counters: WriteKeyCounters::default(),
             op_time: Duration::ZERO,
             write_op_time: Duration::ZERO,
-            read_op_time: Duration::ZERO,
             other_op_time: Duration::ZERO,
             pending_flush_time: Duration::ZERO,
             kv_write_time: Duration::ZERO,
@@ -870,7 +672,6 @@ impl PerfTotals {
             totals.write_key_counters.merge(&report.write_key_counters);
             totals.op_time += report.op_time;
             totals.write_op_time += report.write_op_time;
-            totals.read_op_time += report.read_op_time;
             totals.other_op_time += report.other_op_time;
             totals.pending_flush_time += report.pending_flush_time;
             totals.kv_write_time += report.kv_write_time;
@@ -892,8 +693,7 @@ fn format_test_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     let totals = PerfTotals::from_reports(reports);
     let elapsed_s = totals.elapsed.as_secs_f64().max(0.000_001);
     let write_ops = totals.counters.write_ops();
-    let read_ops = totals.counters.read_ops();
-    let other_ops = totals.ops.saturating_sub(write_ops + read_ops);
+    let other_ops = totals.ops.saturating_sub(write_ops);
     let ops_per_sec = |count: u64| count as f64 / elapsed_s;
     let keys_per_sec = |keys: u64| keys as f64 / elapsed_s;
     let keys_per_op = |keys: u64, ops: u64| {
@@ -906,7 +706,6 @@ fn format_test_report(config: &StressConfig, reports: &[ThreadReport]) -> String
 
     let avg_op_ms = avg_ms(totals.op_time, totals.ops);
     let avg_write_op_ms = avg_ms(totals.write_op_time, write_ops);
-    let avg_read_op_ms = avg_ms(totals.read_op_time, read_ops);
 
     let pending_flush_ms = duration_ms(totals.pending_flush_time);
     let kv_write_ms = duration_ms(totals.kv_write_time);
@@ -950,21 +749,12 @@ fn format_test_report(config: &StressConfig, reports: &[ThreadReport]) -> String
         ops_per_sec(write_ops)
     ));
     lines.push(format!(
-        "  - read_ops: {} ({:.1} ops/s)",
-        read_ops,
-        ops_per_sec(read_ops)
-    ));
-    lines.push(format!(
         "  - other_ops: {} ({:.1} ops/s)",
         other_ops,
         ops_per_sec(other_ops)
     ));
     lines.push("write_keys_by_op (wall_clock):".to_string());
-    let op_counts = [
-        totals.counters.put,
-        totals.counters.delete,
-        totals.counters.ingest,
-    ];
+    let op_counts = [totals.counters.put, totals.counters.delete];
     for (kind, &ops) in WriteKeyKind::ALL.iter().zip(op_counts.iter()) {
         let keys = totals.write_key_counters.get(*kind);
         lines.push(format!(
@@ -979,7 +769,6 @@ fn format_test_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     lines.push("latency_ms (avg per successful op):".to_string());
     lines.push(format!("  - overall: {:.3}", avg_op_ms));
     lines.push(format!("  - write: {:.3}", avg_write_op_ms));
-    lines.push(format!("  - read: {:.3}", avg_read_op_ms));
     lines.push("write_path_ms (sum of write-op latency):".to_string());
     for (name, ms, duration) in [
         ("pending_flush", pending_flush_ms, totals.pending_flush_time),
@@ -1003,15 +792,8 @@ fn format_test_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     for (name, count) in [
         ("put", totals.counters.put),
         ("delete", totals.counters.delete),
-        ("get", totals.counters.get),
-        ("scan", totals.counters.scan),
-        ("ingest", totals.counters.ingest),
         ("flush", totals.counters.flush),
         ("compaction", totals.counters.compaction),
-        ("split", totals.counters.split),
-        ("merge", totals.counters.merge),
-        ("batch_get", totals.counters.batch_get),
-        ("batch_split", totals.counters.batch_split),
     ] {
         lines.push(format!("  - {}: {}", name, count));
     }
@@ -1024,29 +806,10 @@ fn format_test_report(config: &StressConfig, reports: &[ThreadReport]) -> String
     }
     lines.push("run_config:".to_string());
     lines.push(format!("  - key_range: {}", config.key_range));
-    lines.push(format!("  - shared_key_range: {}", config.shared_key_range));
-    lines.push(format!(
-        "  - key_distribution: {}",
-        config.key_distribution.as_str()
-    ));
-    lines.push(format!("  - hot_key_percent: {}", config.hot_key_percent));
-    lines.push(format!("  - hot_op_percent: {}", config.hot_op_percent));
-    lines.push(format!("  - zipf_exponent: {:.2}", config.zipf_exponent));
     lines.push(format!("  - value_size_min: {}", config.value_size_min));
     lines.push(format!("  - value_size_max: {}", config.value_size_max));
     lines.push(format!("  - write_batch_min: {}", config.write_batch_min));
     lines.push(format!("  - write_batch_max: {}", config.write_batch_max));
-    lines.push(format!("  - op_mix_put_pct: {}", config.op_mix_put_pct));
-    lines.push(format!("  - op_mix_get_pct: {}", config.op_mix_get_pct));
-    lines.push(format!(
-        "  - op_mix_delete_pct: {}",
-        config.op_mix_delete_pct
-    ));
-    lines.push(format!("  - op_mix_scan_pct: {}", config.op_mix_scan_pct));
-    lines.push(format!(
-        "  - op_mix_batch_get_pct: {}",
-        config.op_mix_batch_get_pct
-    ));
     lines.push(format!(
         "  - ops_per_refstore_sync: {}",
         config.ops_per_refstore_sync
@@ -1075,12 +838,6 @@ fn percent(part: Duration, total: Duration) -> f64 {
 fn write_worker_report(data_dir: &std::path::Path, report: &str) -> std::io::Result<()> {
     let path = data_dir.join("worker_report.txt");
     std::fs::write(path, report.as_bytes())
-}
-
-fn scan_end_key(start_key: &[u8], limit: usize) -> Vec<u8> {
-    parse_user_key_num(start_key)
-        .map(|start_num| make_user_key(start_num.saturating_add(limit as u64)))
-        .unwrap_or_else(|| vec![0xFFu8; 32])
 }
 
 fn init_worker_log(config: &StressConfig) -> Result<()> {
@@ -1136,16 +893,6 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     }
 
     let sync_gate = Arc::new(Mutex::new(()));
-    let key_lock = if config.shared_key_range {
-        let lock = Arc::new(KeyLock::new(KEY_LOCK_SHARDS));
-        info!(
-            "Shared key range lock enabled";
-            "shards" => KEY_LOCK_SHARDS
-        );
-        Some(lock)
-    } else {
-        None
-    };
     let stop_at = if config.fault_mode.is_none() || config.fault_mode.is_whitebox_only() {
         Some(Instant::now() + config.duration)
     } else {
@@ -1156,9 +903,8 @@ fn run_workload_loop(cluster: &StressCluster, refstore: &RefStore, config: &Stre
     // caught by the thread-start hook. It falls back to lazy init with
     // BACKGROUND_THREAD_FALLBACK_SEED in should_inject().
     let _gc_thread = spawn_gc_background(cluster.clone(), config.clone(), stop_at);
-    let (handles, panic_rx, stats_rx) = spawn_workload_threads(
-        cluster, refstore, config, sync_gate, key_lock, stop_at, use_stats,
-    );
+    let (handles, panic_rx, stats_rx) =
+        spawn_workload_threads(cluster, refstore, config, sync_gate, stop_at, use_stats);
 
     // Enable failpoints after grace period (whitebox mode only).
     // Worker threads start immediately but failpoints won't trigger until enabled.
@@ -1236,7 +982,6 @@ fn spawn_workload_threads(
     refstore: &RefStore,
     config: &StressConfig,
     sync_gate: Arc<SyncGate>,
-    key_lock: Option<Arc<KeyLock>>,
     stop_at: Option<Instant>,
     use_stats: bool,
 ) -> (
@@ -1259,7 +1004,6 @@ fn spawn_workload_threads(
         let thread_refstore = refstore.clone();
         let thread_config = config.clone();
         let thread_sync = sync_gate.clone();
-        let thread_key_lock = key_lock.clone();
         let panic_tx = panic_tx.clone();
         let thread_stop_at = stop_at;
         let thread_stats_tx = stats_tx.clone();
@@ -1276,7 +1020,6 @@ fn spawn_workload_threads(
                         thread_refstore,
                         thread_config,
                         thread_sync,
-                        thread_key_lock,
                         thread_stop_at,
                         thread_stats_tx,
                     );
@@ -1303,21 +1046,14 @@ fn run_workload_thread(
     refstore: RefStore,
     config: StressConfig,
     sync_gate: Arc<SyncGate>,
-    key_lock: Option<Arc<KeyLock>>,
     stop_at: Option<Instant>,
     stats_tx: Option<mpsc::Sender<ThreadReport>>,
 ) {
-    let key_base = if config.shared_key_range {
-        0
-    } else {
-        thread_id as u64 * config.key_range
-    };
     let mut executor = OpExecutor::new(
         cluster,
         client,
         refstore.clone(),
-        key_lock,
-        key_base,
+        thread_id as u64 * config.key_range,
         config.key_range,
     );
     let seed = config.workload_seed;
@@ -1448,7 +1184,6 @@ struct OpExecutor {
     cluster: StressCluster,
     client: ClusterClient,
     refstore: RefStore,
-    key_lock: Option<Arc<KeyLock>>,
     /// Upper bound (exclusive) of this thread's key number range.
     key_num_limit: u64,
 }
@@ -1458,7 +1193,6 @@ impl OpExecutor {
         cluster: StressCluster,
         client: ClusterClient,
         refstore: RefStore,
-        key_lock: Option<Arc<KeyLock>>,
         key_base: u64,
         key_span: u64,
     ) -> Self {
@@ -1466,7 +1200,6 @@ impl OpExecutor {
             cluster,
             client,
             refstore,
-            key_lock,
             key_num_limit: key_base + key_span,
         }
     }
@@ -1486,42 +1219,10 @@ impl OpExecutor {
                 batch_size,
             } => self.put(pending, stats, key, value, batch_size),
             Operation::Delete { key, batch_size } => self.delete(pending, stats, key, batch_size),
-            Operation::Ingest {
-                keys,
-                values,
-                range_start,
-                range_end,
-                retry_count,
-            } => self.ingest(
-                pending,
-                stats,
-                keys,
-                values,
-                range_start,
-                range_end,
-                retry_count,
-            ),
-
-            // Read operations (verify against RefStore)
-            Operation::Get { key } => self.verify_get(&key),
-            Operation::BatchGet { keys } => self.verify_batch_get(&keys),
-            Operation::Scan {
-                start_key,
-                limit,
-                reverse,
-            } => self.verify_scan(&start_key, limit, reverse),
 
             // Storage operations
             Operation::Flush { region_selector } => self.flush(region_selector),
             Operation::Compaction { region_selector } => self.compact(region_selector),
-
-            // Region operations
-            Operation::Split { split_key } => self.cluster.split_region(&split_key),
-            Operation::BatchSplit { split_keys } => self.cluster.batch_split_regions(&split_keys),
-            Operation::Merge {
-                source_key,
-                target_key,
-            } => self.cluster.merge_regions(&source_key, &target_key),
         }
     }
 
@@ -1595,7 +1296,6 @@ impl OpExecutor {
         batch_size: usize,
     ) -> Result<()> {
         let batch_keys = self.build_batch_keys(&key, batch_size);
-        let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&batch_keys));
 
         // Generate unique values per key to detect value-swap bugs in
         // WriteBatch processing. Each value uses a distinct value_base.
@@ -1646,7 +1346,6 @@ impl OpExecutor {
         batch_size: usize,
     ) -> Result<()> {
         let batch_keys = self.build_batch_keys(&key, batch_size);
-        let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&batch_keys));
 
         let mutations = Self::build_mutations(&batch_keys, Op::Del, None);
         Self::mark_pending_and_flush(pending, stats, &batch_keys);
@@ -1665,162 +1364,6 @@ impl OpExecutor {
 
         stats.add_write_keys(WriteKeyKind::Delete, batch_keys.len() as u64);
         Ok(())
-    }
-
-    fn ingest(
-        &mut self,
-        pending: &PendingTracker,
-        stats: &mut WorkloadStats,
-        keys: Vec<Vec<u8>>,
-        values: Vec<Vec<u8>>,
-        range_start: Vec<u8>,
-        range_end: Vec<u8>,
-        retry_count: u8,
-    ) -> Result<()> {
-        let _guard = self.key_lock.as_ref().map(|l| l.write_keys(&keys));
-        Self::mark_pending_and_flush(pending, stats, &keys);
-
-        if let Err(err) = self.cluster.split_region(&range_start) {
-            warn!("ingest split start failed"; "error" => ?err);
-            return Err(err);
-        }
-        if let Err(err) = self.cluster.split_region(&range_end) {
-            warn!("ingest split end failed"; "error" => ?err);
-            return Err(err);
-        }
-
-        let ingest_start = Instant::now();
-        let sst_meta = self.cluster.write_sst(&keys, &values)?;
-        let mut last_err = None;
-        for attempt in 1..=retry_count.max(1) {
-            match self.cluster.ingest_sst_once(&sst_meta, &range_start) {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(err) => {
-                    if attempt < retry_count && err.should_retry() {
-                        last_err = Some(err);
-                        thread::sleep(INGEST_RETRY_BACKOFF);
-                        continue;
-                    }
-                    last_err = Some(err);
-                    break;
-                }
-            }
-        }
-        if let Some(err) = last_err {
-            return Err(anyhow::anyhow!("{}", err));
-        }
-        stats.add_kv_write_time(ingest_start.elapsed());
-
-        let kvs: Vec<_> = keys.into_iter().zip(values).collect();
-        let refstore_start = Instant::now();
-        let ref_result = self.refstore.put_batch(&kvs);
-        stats.add_refstore_write_time(refstore_start.elapsed());
-        if let Err(e) = ref_result {
-            return Err(refstore_fatal("ingest_put_batch", e));
-        }
-
-        stats.add_write_keys(WriteKeyKind::Ingest, kvs.len() as u64);
-        Ok(())
-    }
-
-    // -------------------------------------------------------------------------
-    // Verification Operations
-    // -------------------------------------------------------------------------
-
-    fn verify_get(&mut self, key: &[u8]) -> Result<()> {
-        let _guard = self.key_lock.as_ref().map(|l| l.read_key(key));
-        let ts = self.client.get_ts().into_inner();
-        let cluster_val = self.client.kv_get(key, ts)?;
-        let refstore_val = self.refstore.get(key)?;
-
-        if cluster_val != refstore_val {
-            bail!("get mismatch: key={:?}", String::from_utf8_lossy(key));
-        }
-        Ok(())
-    }
-
-    fn verify_batch_get(&mut self, keys: &[Vec<u8>]) -> Result<()> {
-        let _guard = self.key_lock.as_ref().map(|l| l.read_keys(keys));
-        let ts = self.client.get_ts().into_inner();
-        let cluster_vals = self.client.kv_batch_get(keys, ts)?;
-
-        if cluster_vals.len() != keys.len() {
-            bail!(
-                "batch-get length mismatch: requested={}, returned={}",
-                keys.len(),
-                cluster_vals.len()
-            );
-        }
-        for (key, cluster_val) in keys.iter().zip(cluster_vals.iter()) {
-            let refstore_val = self.refstore.get(key)?;
-            if cluster_val != &refstore_val {
-                bail!("batch-get mismatch: key={:?}", String::from_utf8_lossy(key));
-            }
-        }
-        Ok(())
-    }
-
-    fn verify_scan(&self, start_key: &[u8], limit: usize, reverse: bool) -> Result<()> {
-        let end_key = scan_end_key(start_key, limit);
-        let _guard = self
-            .key_lock
-            .as_ref()
-            .map(|l| l.read_range(start_key, &end_key));
-        let cluster_kvs = self.cluster.scan(start_key, &end_key, limit, reverse)?;
-        let refstore_kvs = if reverse {
-            self.refstore
-                .scan_range_reverse(start_key, &end_key, limit)?
-        } else {
-            self.refstore.scan_range(start_key, &end_key, limit)?
-        };
-
-        if cluster_kvs == refstore_kvs {
-            return Ok(());
-        }
-
-        // Find first mismatch for detailed error message
-        let max_len = cluster_kvs.len().max(refstore_kvs.len());
-        for idx in 0..max_len {
-            let left = cluster_kvs.get(idx);
-            let right = refstore_kvs.get(idx);
-            if left != right {
-                let (c_key, c_len) = Self::format_kv_info(left);
-                let (r_key, r_len) = Self::format_kv_info(right);
-                bail!(
-                    "scan mismatch at idx={}: cluster=({:?}, {:?}), refstore=({:?}, {:?}), \
-                     start_key={:?}, limit={}, reverse={}, cluster_len={}, ref_len={}",
-                    idx,
-                    c_key,
-                    c_len,
-                    r_key,
-                    r_len,
-                    String::from_utf8_lossy(start_key),
-                    limit,
-                    reverse,
-                    cluster_kvs.len(),
-                    refstore_kvs.len()
-                );
-            }
-        }
-
-        bail!(
-            "scan mismatch: start_key={:?}, limit={}, reverse={}, cluster_len={}, ref_len={}",
-            String::from_utf8_lossy(start_key),
-            limit,
-            reverse,
-            cluster_kvs.len(),
-            refstore_kvs.len()
-        )
-    }
-
-    fn format_kv_info(kv: Option<&(Vec<u8>, Vec<u8>)>) -> (String, Option<usize>) {
-        match kv {
-            Some((key, val)) => (String::from_utf8_lossy(key).to_string(), Some(val.len())),
-            None => ("<missing>".to_string(), None),
-        }
     }
 }
 

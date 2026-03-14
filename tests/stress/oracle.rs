@@ -102,82 +102,11 @@ impl RefStore {
         Ok(())
     }
 
-    /// Get a value from the RefStore.
-    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.db
-            .get(key)
-            .map(|opt| opt.map(|v| v.to_vec()))
-            .map_err(|e| anyhow::anyhow!("refstore get failed: {}", e))
-    }
-
     /// Iterate over all key-value pairs in the RefStore.
     pub fn iter(&self) -> RefStoreIterator<'_> {
         let mut iter = self.db.iter();
         let _ = iter.seek(SeekKey::Start);
         RefStoreIterator { inner: iter }
-    }
-
-    fn iter_from(&self, start_key: &[u8]) -> rocksdb::DBIterator<&DB> {
-        let mut iter = self.db.iter();
-        let _ = iter.seek(SeekKey::Key(start_key));
-        iter
-    }
-
-    fn iter_from_end(&self, end_key: &[u8]) -> rocksdb::DBIterator<&DB> {
-        let mut iter = self.db.iter();
-        let _ = iter.seek_for_prev(SeekKey::Key(end_key));
-        if iter.valid().unwrap_or(false) && iter.key() >= end_key {
-            let _ = iter.prev();
-        }
-        iter
-    }
-
-    /// Scan keys in range [start_key, end_key), up to limit entries.
-    pub fn scan_range(
-        &self,
-        start_key: &[u8],
-        end_key: &[u8],
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut result = Vec::with_capacity(limit.min(1024));
-
-        let mut iter = self.iter_from(start_key);
-
-        while iter.valid().unwrap_or(false) && result.len() < limit {
-            let key = iter.key();
-            if key >= end_key {
-                break;
-            }
-            let value = iter.value();
-            result.push((key.to_vec(), value.to_vec()));
-            let _ = iter.next();
-        }
-
-        Ok(result)
-    }
-
-    /// Scan keys in range [start_key, end_key) in reverse order, up to limit
-    /// entries.
-    pub fn scan_range_reverse(
-        &self,
-        start_key: &[u8],
-        end_key: &[u8],
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut result = Vec::with_capacity(limit.min(1024));
-        let mut iter = self.iter_from_end(end_key);
-
-        while iter.valid().unwrap_or(false) && result.len() < limit {
-            let key = iter.key();
-            if key < start_key {
-                break;
-            }
-            let value = iter.value();
-            result.push((key.to_vec(), value.to_vec()));
-            let _ = iter.prev();
-        }
-
-        Ok(result)
     }
 }
 

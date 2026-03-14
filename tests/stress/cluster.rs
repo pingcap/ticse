@@ -8,12 +8,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2};
-use cloud_server::status_server::SstMeta;
+use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use futures::executor::block_on;
 use keys::{origin_end_key, validate_data_key};
 use kvengine::{config::PerKeyspaceConfig, dfs::DFSConfig};
-use kvproto::{metapb, raft_serverpb::RegionLocalState};
+use kvproto::raft_serverpb::RegionLocalState;
 use pd_client::{Config as PdConfig, PdClient};
 use protobuf::Message as _;
 use rfengine::RfEngine;
@@ -23,17 +22,16 @@ use test_cloud_server::{
     client::{ApiV2NoPrefixCodec, ClusterClient, ClusterTxnClient},
     keyspace::CreateKeyspaceOptions,
     oss::ObjectStorageService,
-    txn::lock_resolver::LockResolver,
     ServerCluster, ServerClusterBuilder,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
-    codec::bytes::{decode_bytes, encode_bytes},
+    codec::bytes::decode_bytes,
     config::{ReadableDuration, ReadableSize},
 };
 
-use crate::{config::StressConfig, workload};
+use crate::config::StressConfig;
 
 /// Default timeout for async operations.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -179,16 +177,6 @@ impl StressCluster {
         })
     }
 
-    /// Check if the cluster directory already has raft data from a previous
-    /// run.
-    pub fn has_existing_data(&self) -> bool {
-        let raft_dir = self.config.cluster_dir().join("raft");
-        raft_dir.exists()
-            && fs::read_dir(&raft_dir)
-                .map(|mut d| d.next().is_some())
-                .unwrap_or(false)
-    }
-
     pub fn start(&mut self) -> Result<()> {
         let security_conf = SecurityConfig::default();
         // Use fixed cluster_id=1 to ensure consistency across restarts
@@ -276,13 +264,6 @@ impl StressCluster {
         let guard = self.inner.lock().unwrap();
         let cluster_ext = guard.as_ref().context("cluster not started")?;
         Ok(cluster_ext.new_client())
-    }
-
-    /// Get a lock resolver for resolving leftover locks during validation.
-    pub fn new_lock_resolver(&self) -> Result<LockResolver> {
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().context("cluster not started")?;
-        Ok(cluster_ext.new_lock_resolver())
     }
 
     /// Get a new transaction client for advanced operations.
@@ -444,67 +425,6 @@ impl StressCluster {
         Ok(())
     }
 
-    /// Scan a range of keys (forward or reverse).
-    pub fn scan(
-        &self,
-        start_key: &[u8],
-        end_key: &[u8],
-        limit: usize,
-        reverse: bool,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let runtime =
-            tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
-
-        runtime.block_on(async {
-            let txn_client = self.new_txn_client().await?;
-            let kvs = if reverse {
-                txn_client
-                    .kv_scan_reverse(Some((start_key, end_key)), limit, DEFAULT_TIMEOUT)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("scan_reverse failed: {:?}", e))?
-                    .collect::<Vec<_>>()
-            } else {
-                txn_client
-                    .kv_scan(Some((start_key, end_key)), limit, DEFAULT_TIMEOUT)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("scan failed: {:?}", e))?
-                    .collect::<Vec<_>>()
-            };
-
-            // Normalize keys by adding keyspace prefix if missing
-            let mut normalized = Vec::with_capacity(kvs.len());
-            for kv in kvs {
-                let mut key: Vec<u8> = kv.0.into();
-                if ApiV2::get_keyspace_prefix(&key).is_none() {
-                    let mut prefixed = ApiV2::get_txn_keyspace_prefix(DEFAULT_KEYSPACE_ID);
-                    prefixed.extend_from_slice(&key);
-                    key = prefixed;
-                }
-                normalized.push((key, kv.1));
-            }
-
-            Ok(normalized)
-        })
-    }
-
-    /// Write SST via tikv_worker.
-    pub fn write_sst(&self, keys: &[Vec<u8>], values: &[Vec<u8>]) -> Result<SstMeta> {
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().context("cluster not started")?;
-        workload::write_sst(cluster_ext, keys, values)
-    }
-
-    /// Ingest SST into kvengine (single attempt).
-    pub fn ingest_sst_once(
-        &self,
-        sst_meta: &SstMeta,
-        target_key: &[u8],
-    ) -> std::result::Result<(), workload::IngestError> {
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().expect("cluster not started");
-        workload::ingest_sst_once(cluster_ext, sst_meta, target_key)
-    }
-
     /// Flush memtable for a specific region.
     pub fn flush(&self, region_id: u64) -> Result<()> {
         let guard = self.inner.lock().unwrap();
@@ -557,86 +477,6 @@ impl StressCluster {
         Ok(region_ids)
     }
 
-    /// Split a region at the given key.
-    pub fn split_region(&self, split_key: &[u8]) -> Result<()> {
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().context("cluster not started")?;
-        let pd_client = cluster_ext.get_pd_client();
-
-        let encoded_key = encode_bytes(split_key);
-        let region = pd_client
-            .get_region(&encoded_key)
-            .map_err(|e| anyhow::anyhow!("get_region failed: {:?}", e))?;
-        if is_split_boundary_key(&region, &encoded_key) {
-            info!(
-                "Split skipped; key already at region boundary";
-                "split_key" => ?String::from_utf8_lossy(split_key)
-            );
-            return Ok(());
-        }
-
-        let mut client = cluster_ext.new_client();
-
-        // Use try_split with timeout
-        client
-            .try_split(split_key, 30)
-            .map_err(|e| anyhow::anyhow!("split failed: {:?}", e))?;
-
-        info!("Split completed"; "split_key" => ?String::from_utf8_lossy(split_key));
-        Ok(())
-    }
-
-    /// Batch split regions using multiple split keys.
-    pub fn batch_split_regions(&self, split_keys: &[Vec<u8>]) -> Result<()> {
-        if split_keys.is_empty() {
-            return Ok(());
-        }
-
-        let pd_client = {
-            let guard = self.inner.lock().unwrap();
-            let cluster_ext = guard.as_ref().context("cluster not started")?;
-            cluster_ext.get_pd_client()
-        };
-
-        // Encode, sort and deduplicate split keys
-        let mut keys: Vec<Vec<u8>> = split_keys.iter().map(|k| encode_bytes(k)).collect();
-        keys.sort();
-        keys.dedup();
-
-        let runtime =
-            tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!("runtime error: {}", e))?;
-
-        runtime
-            .block_on(pd_client.split_regions_with_retry(keys, Duration::from_secs(60)))
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("batch split failed: {:?}", e))
-    }
-
-    /// Merge two regions identified by their keys.
-    ///
-    /// The regions containing source_key and target_key will be merged
-    /// if they are adjacent (left.end_key == right.start_key).
-    pub fn merge_regions(&self, source_key: &[u8], target_key: &[u8]) -> Result<()> {
-        let guard = self.inner.lock().unwrap();
-        let cluster_ext = guard.as_ref().context("cluster not started")?;
-
-        let mut client = cluster_ext.new_client();
-
-        // Use try_merge_and_wait with timeout
-        let merged = client.try_merge_and_wait(source_key, target_key, 30);
-
-        if merged {
-            info!("Merge completed";
-                  "source_key" => ?String::from_utf8_lossy(source_key),
-                  "target_key" => ?String::from_utf8_lossy(target_key));
-            Ok(())
-        } else {
-            // Merge not performed (regions not adjacent or merge condition not met)
-            debug!("Merge not performed (regions not adjacent or merge condition not met)");
-            Ok(())
-        }
-    }
-
     /// Trigger garbage collection for all regions.
     ///
     /// This includes MVCC GC (removing old versions) and DFS GC (removing
@@ -682,9 +522,4 @@ impl StressCluster {
         );
         Ok(())
     }
-}
-
-fn is_split_boundary_key(region: &metapb::Region, encoded_key: &[u8]) -> bool {
-    encoded_key == region.get_start_key()
-        || (!region.get_end_key().is_empty() && encoded_key == region.get_end_key())
 }

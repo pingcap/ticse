@@ -9760,7 +9760,6 @@ dependencies = [
  "toml",
  "txn_types",
  "uuid 0.8.2",
- "zipf 7.0.0",
 ]
 
 [[package]]

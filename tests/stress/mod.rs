@@ -135,7 +135,6 @@
 //! | `pending` | In-flight operation tracking for crash safety |
 //! | `validator` | Post-crash verification (oracle + state + logs) |
 //! | `error_injection` | Failpoint injection with seeded RNG |
-//! | `ingest_helper` | SST write/ingest HTTP client helpers |
 
 #[macro_use]
 extern crate slog_global;
@@ -151,7 +150,6 @@ mod workload;
 
 use std::{
     fs,
-    path::Path,
     process::{Child, Command},
     time::{Duration, Instant},
 };
@@ -159,7 +157,7 @@ use std::{
 use anyhow::{Context, Result};
 use cluster::StressCluster;
 use config::StressConfig;
-use oracle::{clear_pending_dir, PendingTracker, RefStore};
+use oracle::{clear_pending_dir, RefStore};
 use report::{
     collect_failpoint_hit_stats, dir_size_bytes, read_worker_report, write_test_report,
     DiskUsageStats,
@@ -167,86 +165,6 @@ use report::{
 use validator::{canary_check, resolve_pending_keys, validate_all, ValidationOptions};
 
 const WORKER_ENV_VAR: &str = "STRESS_WORKER";
-
-/// Inject inconsistencies for validation testing.
-///
-/// Controlled by environment variables, not used in normal runs.
-/// - INJECT_DATA_LOSS: Add a fake key to RefStore (TiKV doesn't have)
-/// - INJECT_PHANTOM_WRITE: Delete first key from RefStore (TiKV still has it)
-/// - INJECT_VALUE_MISMATCH: Modify first key's value in RefStore
-fn inject_validation_errors(
-    refstore: &RefStore,
-    cluster: &StressCluster,
-    pending_dir: &Path,
-) -> Result<()> {
-    use crate::workload::USER_KEY_PREFIX;
-
-    // INJECT_DATA_LOSS: Add a fake key to RefStore (TiKV doesn't have)
-    if std::env::var("INJECT_DATA_LOSS").is_ok() {
-        let fake_key = format!("{}__injected_data_loss__", USER_KEY_PREFIX);
-        refstore.put_batch(&[(fake_key.clone().into_bytes(), b"injected".to_vec())])?;
-        refstore.sync()?;
-        info!("Injected fake key for data loss testing"; "key" => &fake_key);
-    }
-
-    // INJECT_PHANTOM_WRITE: Delete first key from RefStore (TiKV still has it)
-    // We need at least 2 keys so that phantom write detection runs (checked > 0)
-    if std::env::var("INJECT_PHANTOM_WRITE").is_ok() {
-        let keys: Vec<_> = refstore.iter().take(2).collect();
-        if keys.len() >= 2 {
-            // Delete second key so first key still exists for checked > 0
-            let key = keys[1].0.clone();
-            let key_str = String::from_utf8_lossy(&key).to_string();
-            refstore.delete_batch(&[key])?;
-            refstore.sync()?;
-            info!("Deleted key from RefStore for phantom write testing"; "key" => &key_str);
-        } else {
-            warn!("INJECT_PHANTOM_WRITE: RefStore has < 2 keys, cannot inject";
-                  "key_count" => keys.len());
-        }
-    }
-
-    // INJECT_VALUE_MISMATCH: Modify first key's value in RefStore
-    if std::env::var("INJECT_VALUE_MISMATCH").is_ok() {
-        if let Some((key, _)) = refstore.iter().next() {
-            let key_str = String::from_utf8_lossy(&key).to_string();
-            refstore.put_batch(&[(key.clone(), b"__wrong_value__".to_vec())])?;
-            refstore.sync()?;
-            info!("Modified value in RefStore for mismatch testing"; "key" => &key_str);
-        } else {
-            warn!("INJECT_VALUE_MISMATCH: RefStore is empty, cannot inject");
-        }
-    }
-
-    // INJECT_TOMBSTONE_CRASH: Delete key in TiKV without updating RefStore,
-    // and mark it pending so validation should skip it.
-    if std::env::var("INJECT_TOMBSTONE_CRASH").is_ok() {
-        if let Some((key, _)) = refstore.iter().next() {
-            let key_str = String::from_utf8_lossy(&key).to_string();
-            let pending = PendingTracker::new(pending_dir, 0);
-            pending.set(&key);
-            pending.flush();
-
-            let mut client = cluster.new_client()?;
-            client
-                .try_del_kv(
-                    0..1,
-                    |_| key.clone(),
-                    test_cloud_server::client::MutateOptions::default(),
-                )
-                .map_err(|e| anyhow::anyhow!("inject tombstone delete failed: {}", e))?;
-
-            info!(
-                "Injected tombstone crash scenario (delete in TiKV, pending marked)";
-                "key" => &key_str
-            );
-        } else {
-            warn!("INJECT_TOMBSTONE_CRASH: RefStore is empty, cannot inject");
-        }
-    }
-
-    Ok(())
-}
 
 /// Statistics tracked across stress test iterations.
 struct StressTestStats {
@@ -393,7 +311,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
     );
 
     while start.elapsed() < config.duration {
-        let mut iter_config = config.clone();
+        let iter_config = config.clone();
 
         info!(
             "Iteration starting";
@@ -401,16 +319,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
             "iter_workload_seed" => init_seed,
             "enable_blob" => iter_config.enable_blob,
             "value_size" => format!("{}-{}", iter_config.value_size_min, iter_config.value_size_max),
-            "write_batch" => format!("{}-{}", iter_config.write_batch_min, iter_config.write_batch_max),
-            "key_distribution" => iter_config.key_distribution.as_str()
-        );
-
-        // Write iteration params to file for testing/debugging
-        append_iteration_record(
-            &config.base_dir,
-            stats.iteration_count,
-            init_seed,
-            &iter_config,
+            "write_batch" => format!("{}-{}", iter_config.write_batch_min, iter_config.write_batch_max)
         );
 
         // Build iteration-specific args
@@ -484,9 +393,6 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
         // Load refstore state for verification
         let refstore = RefStore::open(&iter_config.refstore_dir())?;
 
-        // Inject validation errors for testing (env var controlled)
-        inject_validation_errors(&refstore, &cluster, &iter_config.pending_dir())?;
-
         // Run all validations: test oracle + LSM structure
         let validation_options = ValidationOptions {
             allow_locked_skips: iter_config.fault_mode.is_whitebox(),
@@ -508,7 +414,7 @@ pub fn run_stress_test(args: &[String], mut config: StressConfig) -> Result<()> 
             &refstore,
             &cluster,
             &iter_config.pending_dir(),
-            stats.iteration_count,
+            stats.iteration_count as u64,
             validation_options.allow_locked_skips,
         )?;
         if pending_resolved.locked_skipped == 0 {
@@ -588,10 +494,8 @@ fn build_iteration_args(config: &StressConfig) -> Vec<String> {
     args.push(format!("value_size_max={}", config.value_size_max));
     args.push(format!("write_batch_min={}", config.write_batch_min));
     args.push(format!("write_batch_max={}", config.write_batch_max));
-    args.push(format!(
-        "key_distribution={}",
-        config.key_distribution.as_str()
-    ));
+    args.push(format!("flush_one_in={}", config.flush_one_in));
+    args.push(format!("compaction_one_in={}", config.compaction_one_in));
     args.push(format!("enable_blob={}", config.enable_blob));
     args.push(format!("base_dir={}", config.base_dir.display()));
 
@@ -638,39 +542,6 @@ fn build_iteration_args(config: &StressConfig) -> Vec<String> {
     args
 }
 
-/// Append iteration parameters to iterations.jsonl for testing/debugging.
-///
-/// Each line is a JSON object with iteration parameters that can be
-/// parsed by E2E tests to verify seed reproducibility.
-fn append_iteration_record(
-    data_dir: &std::path::Path,
-    iteration: u32,
-    init_seed: u64,
-    config: &StressConfig,
-) {
-    use std::io::Write;
-
-    let iterations_file = data_dir.join("iterations.jsonl");
-    let record = serde_json::json!({
-        "iteration": iteration,
-        "iter_workload_seed": init_seed,
-        "enable_blob": config.enable_blob,
-        "value_size_min": config.value_size_min,
-        "value_size_max": config.value_size_max,
-        "write_batch_min": config.write_batch_min,
-        "write_batch_max": config.write_batch_max,
-        "key_distribution": config.key_distribution.as_str(),
-    });
-
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(iterations_file)
-    {
-        let _ = writeln!(file, "{}", record);
-    }
-}
-
 fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     config.validate()?;
     info!(
@@ -689,9 +560,6 @@ fn run_no_fault_test(args: &[String], config: StressConfig) -> Result<()> {
     cluster.start_for_restart()?;
 
     let refstore = RefStore::open(&config.refstore_dir())?;
-
-    // Inject validation errors for testing (env var controlled)
-    inject_validation_errors(&refstore, &cluster, &config.pending_dir())?;
 
     let validation_options = ValidationOptions {
         allow_locked_skips: false,

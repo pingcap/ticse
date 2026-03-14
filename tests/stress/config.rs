@@ -65,34 +65,6 @@ impl Default for FaultMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum KeyDistribution {
-    #[default]
-    Uniform,
-    Hot,
-    Zipf,
-}
-
-impl KeyDistribution {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            KeyDistribution::Uniform => "uniform",
-            KeyDistribution::Hot => "hot",
-            KeyDistribution::Zipf => "zipf",
-        }
-    }
-
-    pub fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "uniform" => Some(KeyDistribution::Uniform),
-            "hot" => Some(KeyDistribution::Hot),
-            "zipf" => Some(KeyDistribution::Zipf),
-            _ => None,
-        }
-    }
-}
-
 /// Configuration for stress test.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -105,25 +77,7 @@ pub struct StressConfig {
     pub threads: u32,
 
     /// Number of keys per thread.
-    ///
-    /// When shared_key_range is enabled, this is the total key space shared by
-    /// all threads.
     pub key_range: u64,
-
-    /// Enable shared keyspace across threads (default: false).
-    pub shared_key_range: bool,
-
-    /// Key selection distribution (uniform, hot, zipf).
-    pub key_distribution: KeyDistribution,
-
-    /// Percent of keys in the hot subset (hot distribution only).
-    pub hot_key_percent: u32,
-
-    /// Percent of ops targeting the hot subset (hot distribution only).
-    pub hot_op_percent: u32,
-
-    /// Zipf exponent (zipf distribution only).
-    pub zipf_exponent: f64,
 
     /// Enable blob table.
     pub enable_blob: bool,
@@ -190,11 +144,6 @@ pub struct StressConfig {
     /// Defaults to 100 to vary write sizes while staying within bounds.
     pub write_batch_max: usize,
 
-    /// Number of operations between Ingest operations (0 = disabled).
-    ///
-    /// Similar to RocksDB db_stress ingest_external_file_one_in.
-    pub ingest_one_in: u64,
-
     /// Number of operations between Flush operations (0 = disabled).
     ///
     /// Similar to RocksDB db_stress flush_one_in.
@@ -204,41 +153,6 @@ pub struct StressConfig {
     ///
     /// Similar to RocksDB db_stress compact_range_one_in.
     pub compaction_one_in: u64,
-
-    /// Number of operations between Split operations (0 = disabled).
-    pub split_one_in: u64,
-
-    /// Number of operations between Merge operations (0 = disabled).
-    pub merge_one_in: u64,
-
-    /// Number of operations between Scan operations (0 = disabled).
-    pub scan_one_in: u64,
-
-    /// Maximum number of keys to scan in each scan operation.
-    pub scan_max_limit: usize,
-
-    /// Number of operations between BatchGet operations (0 = disabled).
-    pub batch_get_one_in: u64,
-
-    /// Number of keys per BatchGet operation.
-    pub batch_get_size: usize,
-
-    /// Number of operations between BatchSplit operations (0 = disabled).
-    pub batch_split_one_in: u64,
-
-    /// Number of split keys per BatchSplit operation.
-    pub batch_split_size: usize,
-
-    /// Disable foreground ops (Put/Get/Delete/Scan/BatchGet). Background ops
-    /// still run based on one_in settings.
-    pub disable_foreground_ops: bool,
-
-    /// Operation mix percentages (sum must be 100).
-    pub op_mix_put_pct: u32,
-    pub op_mix_get_pct: u32,
-    pub op_mix_delete_pct: u32,
-    pub op_mix_scan_pct: u32,
-    pub op_mix_batch_get_pct: u32,
 
     /// Fault injection mode.
     #[serde(with = "fault_mode_serde")]
@@ -284,11 +198,6 @@ impl Default for StressConfig {
             duration: Duration::from_secs(300),
             threads: 4,
             key_range: 1_000_000,
-            shared_key_range: false,
-            key_distribution: KeyDistribution::Uniform,
-            hot_key_percent: 10,
-            hot_op_percent: 80,
-            zipf_exponent: 1.2,
             enable_blob: false,
             value_size_min: 1024,
             value_size_max: 1024,
@@ -304,23 +213,8 @@ impl Default for StressConfig {
             ops_per_refstore_sync: 1000,
             write_batch_min: 50,
             write_batch_max: 100,
-            ingest_one_in: 0,
             flush_one_in: 1000,
             compaction_one_in: 1000,
-            split_one_in: 0,
-            merge_one_in: 0,
-            scan_one_in: 0,
-            scan_max_limit: 100,
-            batch_get_one_in: 0,
-            batch_get_size: 16,
-            batch_split_one_in: 0,
-            batch_split_size: 3,
-            disable_foreground_ops: false,
-            op_mix_put_pct: 70,
-            op_mix_get_pct: 0,
-            op_mix_delete_pct: 30,
-            op_mix_scan_pct: 0,
-            op_mix_batch_get_pct: 0,
             fault_mode: FaultMode::blackbox_only(),
             init_seed: None,
             workload_seed: 0,
@@ -332,17 +226,14 @@ impl Default for StressConfig {
 }
 
 impl StressConfig {
-    /// Directory for TiKV cluster data.
     pub fn cluster_dir(&self) -> PathBuf {
         self.base_dir.join("cluster")
     }
 
-    /// Directory for RefStore data.
     pub fn refstore_dir(&self) -> PathBuf {
         self.base_dir.join("refstore")
     }
 
-    /// Directory for pending operation files.
     pub fn pending_dir(&self) -> PathBuf {
         self.base_dir.join("pending")
     }
@@ -354,39 +245,15 @@ impl StressConfig {
     }
 
     /// Auto-adjust blackbox intervals to fit within duration.
-    /// Blackbox needs duration > MIN_BLACKBOX_DURATION_SECS to allow at
-    /// least one crash cycle. When duration is long enough but intervals
-    /// exceed it, clamp them down.
     pub fn auto_adjust_blackbox(&mut self) {
         if !self.blackbox_enabled() {
             return;
         }
-        // Blackbox requires min_blackbox_interval >= 3s and
-        // max_blackbox_interval < duration, so duration must be > 3s.
-        const MIN_BLACKBOX_DURATION_SECS: u64 = 4;
-        if self.duration < Duration::from_secs(MIN_BLACKBOX_DURATION_SECS) {
-            eprintln!(
-                "warning: duration {}s too short for blackbox (need >= {}s), disabling blackbox",
-                self.duration.as_secs(),
-                MIN_BLACKBOX_DURATION_SECS
-            );
-            self.min_blackbox_interval = Duration::ZERO;
-            self.max_blackbox_interval = Duration::ZERO;
-            return;
+        let max = self.max_blackbox_interval;
+        if max >= self.duration {
+            self.max_blackbox_interval = self.duration.saturating_sub(Duration::from_secs(1));
         }
-        // Clamp max to fit within duration.
-        let max_allowed = self.duration - Duration::from_secs(1);
-        if self.max_blackbox_interval > max_allowed {
-            eprintln!(
-                "warning: clamping max_blackbox_interval from {}s to {}s (must be < duration {}s)",
-                self.max_blackbox_interval.as_secs(),
-                max_allowed.as_secs(),
-                self.duration.as_secs()
-            );
-            self.max_blackbox_interval = max_allowed;
-        }
-        // Clamp min to not exceed max.
-        if self.min_blackbox_interval > self.max_blackbox_interval {
+        if self.min_blackbox_interval >= self.max_blackbox_interval {
             self.min_blackbox_interval = self.max_blackbox_interval;
         }
     }
@@ -401,12 +268,12 @@ impl StressConfig {
         if self.ops_per_refstore_sync == 0 {
             anyhow::bail!("ops_per_refstore_sync must be >= 1");
         }
-        if self.write_batch_min == 0 || self.write_batch_max == 0 {
-            anyhow::bail!("write_batch_min and write_batch_max must be >= 1");
+        if self.write_batch_min == 0 {
+            anyhow::bail!("write_batch_min must be >= 1");
         }
-        if self.write_batch_min > self.write_batch_max {
+        if self.write_batch_max < self.write_batch_min {
             anyhow::bail!(
-                "write_batch_min must be <= write_batch_max: min={}, max={}",
+                "write_batch_max must be >= write_batch_min: min={}, max={}",
                 self.write_batch_min,
                 self.write_batch_max
             );
@@ -422,11 +289,6 @@ impl StressConfig {
             );
         }
         if self.blackbox_enabled() {
-            // When blackbox is enabled, enforce minimum intervals to ensure
-            // cluster has time to initialize and create at least one region.
-            // Blackbox requires duration > MIN_CRASH_INTERVAL_SECS because
-            // max_blackbox_interval must be >= min (>= MIN_CRASH_INTERVAL_SECS)
-            // and max_blackbox_interval must be < duration.
             const MIN_CRASH_INTERVAL_SECS: u64 = 3;
             if self.min_blackbox_interval < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
                 anyhow::bail!(
@@ -435,16 +297,9 @@ impl StressConfig {
                     self.min_blackbox_interval
                 );
             }
-            if self.duration < Duration::from_secs(MIN_CRASH_INTERVAL_SECS) {
-                anyhow::bail!(
-                    "duration must be >= {}s when blackbox is enabled: {:?}",
-                    MIN_CRASH_INTERVAL_SECS,
-                    self.duration
-                );
-            }
             if self.max_blackbox_interval >= self.duration {
                 anyhow::bail!(
-                    "max_blackbox_interval must be < duration when blackbox is enabled: max={:?}, duration={:?}",
+                    "max_blackbox_interval must be < duration: max={:?} duration={:?}",
                     self.max_blackbox_interval,
                     self.duration
                 );
@@ -462,9 +317,6 @@ impl StressConfig {
         }
         if self.local_file_gc_interval.is_zero() {
             anyhow::bail!("local_file_gc_interval must be > 0");
-        }
-        if self.local_file_gc_timeout.is_zero() {
-            anyhow::bail!("local_file_gc_timeout must be > 0");
         }
         if self.local_file_gc_timeout < self.local_file_gc_interval {
             anyhow::bail!(
@@ -493,63 +345,16 @@ impl StressConfig {
         {
             anyhow::bail!("failpoint_error_rate must be between 0.0 and 1.0");
         }
-        let op_mix_sum = self.op_mix_put_pct
-            + self.op_mix_get_pct
-            + self.op_mix_delete_pct
-            + self.op_mix_scan_pct
-            + self.op_mix_batch_get_pct;
-        if op_mix_sum != 100 {
-            anyhow::bail!("op_mix percentages must sum to 100: sum={}", op_mix_sum);
-        }
-        match self.key_distribution {
-            KeyDistribution::Uniform => {}
-            KeyDistribution::Hot => {
-                if self.hot_key_percent == 0 || self.hot_key_percent > 100 {
-                    anyhow::bail!(
-                        "hot_key_percent must be in 1..=100: {}",
-                        self.hot_key_percent
-                    );
-                }
-                if self.hot_op_percent == 0 || self.hot_op_percent > 100 {
-                    anyhow::bail!("hot_op_percent must be in 1..=100: {}", self.hot_op_percent);
-                }
-            }
-            KeyDistribution::Zipf => {
-                if self.zipf_exponent <= 0.0 {
-                    anyhow::bail!("zipf_exponent must be > 0");
-                }
-                if self.key_range > usize::MAX as u64 {
-                    anyhow::bail!("key_range must fit in usize for zipf distribution");
-                }
-            }
-        }
         Ok(())
     }
 
     /// Parse config from command line arguments.
     ///
     /// Uses `--key=value` format after `--` separator.
-    ///
-    /// Supported arguments:
-    /// - `--duration=<secs>`: Total test duration (default: 90)
-    /// - `--threads=<n>`: Number of worker threads (default: 8)
-    /// - `--key_range=<n>`: Key range per thread (default: 100000)
-    /// - `--fault_mode=<blackbox|whitebox|none>`: Fault injection mode
-    /// - `--init_seed=<n>`: Initial seed for reproducibility
-    /// - `--base_dir=<path>`: Base directory for all test data
-    ///
-    /// Level 3 (advanced) parameters can also be passed but are not needed
-    /// for reproduction since they use fixed defaults.
-    ///
-    /// Example:
-    /// ```sh
-    /// cargo test -p tests test_stress -- --nocapture --duration=600 --fault_mode=whitebox
-    /// ```
     pub fn from_args() -> Self {
         let args = stress_args_from_cmdline();
         let mut config = Self::default();
 
-        // Apply command-line args
         for arg in &args {
             if let Some((key, value)) = arg.split_once('=') {
                 match key {
@@ -619,8 +424,6 @@ impl StressConfig {
                             config.key_range = n;
                         }
                     }
-                    // Level 4 params: randomized per-iteration by control process,
-                    // passed to worker via command line. Users should not set these directly.
                     "value_size_min" => {
                         if let Ok(n) = value.parse::<usize>() {
                             config.value_size_min = n;
@@ -641,64 +444,14 @@ impl StressConfig {
                             config.write_batch_max = n;
                         }
                     }
-                    "key_distribution" => {
-                        if let Some(dist) = KeyDistribution::from_str(value) {
-                            config.key_distribution = dist;
-                        }
-                    }
                     "enable_blob" => {
                         if let Some(flag) = parse_bool_arg(value) {
                             config.enable_blob = flag;
                         }
                     }
-                    "shared_key_range" => {
-                        if let Some(flag) = parse_bool_arg(value) {
-                            config.shared_key_range = flag;
-                        }
-                    }
-                    "hot_key_percent" => {
-                        if let Ok(n) = value.parse::<u32>() {
-                            config.hot_key_percent = n;
-                        }
-                    }
-                    "hot_op_percent" => {
-                        if let Ok(n) = value.parse::<u32>() {
-                            config.hot_op_percent = n;
-                        }
-                    }
-                    "zipf_exponent" => {
-                        if let Ok(n) = value.parse::<f64>() {
-                            config.zipf_exponent = n;
-                        }
-                    }
-                    "batch_get_one_in" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.batch_get_one_in = n;
-                        }
-                    }
-                    "batch_get_size" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.batch_get_size = n;
-                        }
-                    }
-                    "batch_split_one_in" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.batch_split_one_in = n;
-                        }
-                    }
-                    "batch_split_size" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.batch_split_size = n;
-                        }
-                    }
                     "ops_per_refstore_sync" => {
                         if let Ok(n) = value.parse::<u64>() {
                             config.ops_per_refstore_sync = n;
-                        }
-                    }
-                    "ingest_one_in" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.ingest_one_in = n;
                         }
                     }
                     "flush_one_in" => {
@@ -709,56 +462,6 @@ impl StressConfig {
                     "compaction_one_in" => {
                         if let Ok(n) = value.parse::<u64>() {
                             config.compaction_one_in = n;
-                        }
-                    }
-                    "split_one_in" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.split_one_in = n;
-                        }
-                    }
-                    "merge_one_in" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.merge_one_in = n;
-                        }
-                    }
-                    "scan_one_in" => {
-                        if let Ok(n) = value.parse::<u64>() {
-                            config.scan_one_in = n;
-                        }
-                    }
-                    "scan_max_limit" => {
-                        if let Ok(n) = value.parse::<usize>() {
-                            config.scan_max_limit = n;
-                        }
-                    }
-                    "disable_foreground_ops" => {
-                        if let Some(flag) = parse_bool_arg(value) {
-                            config.disable_foreground_ops = flag;
-                        }
-                    }
-                    "op_mix_put_pct" => {
-                        if let Ok(n) = value.parse::<u32>() {
-                            config.op_mix_put_pct = n;
-                        }
-                    }
-                    "op_mix_get_pct" => {
-                        if let Ok(n) = value.parse::<u32>() {
-                            config.op_mix_get_pct = n;
-                        }
-                    }
-                    "op_mix_delete_pct" => {
-                        if let Ok(n) = value.parse::<u32>() {
-                            config.op_mix_delete_pct = n;
-                        }
-                    }
-                    "op_mix_scan_pct" => {
-                        if let Ok(n) = value.parse::<u32>() {
-                            config.op_mix_scan_pct = n;
-                        }
-                    }
-                    "op_mix_batch_get_pct" => {
-                        if let Ok(n) = value.parse::<u32>() {
-                            config.op_mix_batch_get_pct = n;
                         }
                     }
                     "fault_mode" => {
@@ -800,14 +503,8 @@ impl StressConfig {
                     }
                     _ => {}
                 }
-            } else {
-                // Boolean flags without values default to true.
-                match arg.as_str() {
-                    "disable_foreground_ops" => config.disable_foreground_ops = true,
-                    "enable_blob" => config.enable_blob = true,
-                    "shared_key_range" => config.shared_key_range = true,
-                    _ => {}
-                }
+            } else if arg == "enable_blob" {
+                config.enable_blob = true;
             }
         }
 
@@ -927,7 +624,6 @@ fn normalize_arg(arg: &str) -> String {
 pub fn stress_args_from_cmdline() -> Vec<String> {
     let args: Vec<String> = std::env::args().collect();
 
-    // Skip binary name, parse all --key=value args and --flag args.
     args.iter()
         .skip(1)
         .filter(|a| a.starts_with("--"))

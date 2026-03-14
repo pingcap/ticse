@@ -425,9 +425,6 @@ fn append_region_stats(
             lines.push(format!("  - final: {}", final_count));
             lines.push(format!("  - max: {}", max_count));
             lines.push(format!("  - multi_region_covered: {}", max_count >= 2));
-            if max_count < 2 {
-                lines.push("multi_region_hint: increase split/batch_split frequency".to_string());
-            }
         }
         _ => {
             lines.push("  - final: unknown".to_string());

@@ -22,6 +22,8 @@ Options:
   --ops_per_refstore_sync=N       Ops per RefStore WAL sync (default: 1000)
   --write_batch_min=N             Min KV pairs per write batch (default: 50)
   --write_batch_max=N             Max KV pairs per write batch (default: 100)
+  --flush_one_in=N                Flush every N ops (default: 1000)
+  --compaction_one_in=N           Compaction every N ops (default: 1000)
   --init_seed=N                   Seed for reproducible runs
   --base_dir=PATH                 Base directory for stress data (default: /tmp/stress_test)
 
@@ -35,14 +37,8 @@ Whitebox options:
   --min_whitebox_interval=SECS    Min interval before enabling failpoints, seconds (default: 1)
 
 Background ops (0 = disabled):
-  --ingest_one_in=N               Ingest SST every N ops (default: 0)
   --flush_one_in=N                Flush every N ops (default: 1000)
   --compaction_one_in=N           Compaction every N ops (default: 1000)
-  --split_one_in=N                Split every N ops (default: 0)
-  --merge_one_in=N                Merge every N ops (default: 0)
-  --scan_one_in=N                 Scan every N ops (default: 0)
-  --batch_get_one_in=N            BatchGet every N ops (default: 0)
-  --batch_split_one_in=N          BatchSplit every N ops (default: 0)
 
 GC options:
   --dfs_gc_interval=SECS          DFS GC interval, seconds (default: 10, 0 disables)
@@ -57,7 +53,7 @@ Examples:
   # Whitebox: 90s failpoint injection test
   ./scripts/stress-test --fault_mode=whitebox --duration=90
   # Whitebox: test a specific failpoint only
-  ./scripts/stress-test --fault_mode=whitebox --failpoint_only=kvengine::flush_before_write_meta
+  ./scripts/stress-test --fault_mode=whitebox --failpoint_only=kvengine_flush_normal
   # No-fault: write-only test without any fault injection
   ./scripts/stress-test --fault_mode=none --duration=30
 
