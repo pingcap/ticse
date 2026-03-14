@@ -104,6 +104,7 @@ struct Workers {
 pub struct RaftBatchSystem {
     conf: Arc<VersionTrack<Config>>,
     router: RaftRouter,
+    store_id: Option<u64>,
 
     // Change to some after spawn.
     workers: Option<Workers>,
@@ -126,6 +127,7 @@ impl RaftBatchSystem {
         Self {
             conf,
             router,
+            store_id: None,
             workers: None,
             peer_receiver: Some(peer_receiver),
             store_fsm: Some(store_fsm),
@@ -157,6 +159,7 @@ impl RaftBatchSystem {
         mut resource_controller: ResourceController,
     ) -> Result<()> {
         assert!(self.workers.is_none());
+        self.store_id = Some(meta.get_id());
         let cfg = self.conf.clone();
 
         let kvdb_dirs = engines.kv.db_dirs();
@@ -436,6 +439,7 @@ impl RaftBatchSystem {
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }
+        self.drop_apply_pool();
         let mut workers = self.workers.take().unwrap();
         // Wait all workers finish.
         workers.gc_worker.stop();
@@ -444,6 +448,25 @@ impl RaftBatchSystem {
         workers.read_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
+        self.store_id = None;
+    }
+
+    fn drop_apply_pool(&mut self) {
+        let store_id = self.store_id.unwrap_or_default();
+        let Some(apply_pool) = self.apply_pool.take() else {
+            return;
+        };
+        debug!(
+            "rfstore shutdown: drop apply_pool start";
+            "store_id" => store_id,
+        );
+        let start = Instant::now_coarse();
+        drop(apply_pool);
+        info!(
+            "rfstore shutdown: drop apply_pool done";
+            "store_id" => store_id,
+            "elapsed" => ?start.saturating_elapsed(),
+        );
     }
 
     /// load_peers loads peers in this store. It scans the kv engine, loads all

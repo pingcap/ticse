@@ -188,6 +188,9 @@ Apply pool threads.
 - A per-region `ApplyFuture` is spawned on demand and drains queued tasks.
 - `ApplyFuture` yields (reschedules) after a small time slice to improve fairness.
 - Apply pool size is configured via `Config::apply_batch_system.pool_size` and can be scaled online.
+- Shutdown order joins raft/io workers first, then drops the apply runtime in
+  `RaftBatchSystem::shutdown` before stopping gc/pd/schema/read workers.
+  Runtime drop is the apply quiescence barrier (no old `apply-*` tasks survive).
 
 IO worker thread.
 - `IoWorker` persists raft write batches to rfengine.
