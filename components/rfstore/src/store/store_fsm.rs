@@ -432,9 +432,26 @@ impl RaftBatchSystem {
         if self.workers.is_none() {
             return;
         }
+        let store_id = self.store_id.unwrap_or_default();
         self.router.send_store(StoreMsg::Stop);
+        info!(
+            "rfstore shutdown: joining raftstore threads";
+            "store_id" => store_id,
+            "thread_count" => self.join_handles.len(),
+        );
         for handle in self.join_handles.drain(..) {
+            let thread_name = handle.thread().name().unwrap_or("<unnamed>").to_owned();
+            info!(
+                "rfstore shutdown: join thread begin";
+                "store_id" => store_id,
+                "thread" => thread_name.as_str(),
+            );
             handle.join().unwrap();
+            info!(
+                "rfstore shutdown: join thread done";
+                "store_id" => store_id,
+                "thread" => thread_name.as_str(),
+            );
         }
         self.drop_apply_pool();
         let mut workers = self.workers.take().unwrap();

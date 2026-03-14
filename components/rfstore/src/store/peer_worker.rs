@@ -474,6 +474,17 @@ impl RaftWorker {
                     );
                 }
             }
+            if self.store_fsm.stopped {
+                // `StoreMsg::Stop` can be interleaved with a high volume of other store
+                // messages (e.g. engine meta changes). Break early so the outer loop can
+                // observe `store_fsm.stopped` and run the shutdown sequence promptly.
+                info!(
+                    "raft worker received store stop; stop draining store msgs";
+                    "store_id" => self.ctx.store_id(),
+                    "pending_store_msgs" => self.store_fsm.receiver.len(),
+                );
+                break;
+            }
         }
         if self.store_fsm.last_tick.saturating_elapsed().as_millis() as u64
             > self.store_fsm.tick_millis
