@@ -51,10 +51,12 @@ struct TxnChunkWriteLockHolder {
     region_id: u64,
     thread_name: String,
     acquired_at: Instant,
+    stage_entered_at: Instant,
 }
 
 impl TxnChunkWriteLockHolder {
     fn new(op: &'static str, stage: &'static str) -> Self {
+        let now = Instant::now_coarse();
         Self {
             op,
             stage,
@@ -63,7 +65,8 @@ impl TxnChunkWriteLockHolder {
                 .name()
                 .unwrap_or("<unnamed>")
                 .to_owned(),
-            acquired_at: Instant::now_coarse(),
+            acquired_at: now,
+            stage_entered_at: now,
         }
     }
 }
@@ -82,7 +85,7 @@ impl TxnChunkWriteLockTraceGuard {
     ) -> Self {
         let holder = TxnChunkWriteLockHolder::new(op, stage);
         if let Some(prev_holder) = holders.insert(chunk_id, holder.clone()) {
-            warn!(
+            debug!(
                 "txn chunk write lock holder overwritten";
                 "chunk_id" => chunk_id,
                 "prev_op" => prev_holder.op,
@@ -96,7 +99,22 @@ impl TxnChunkWriteLockTraceGuard {
 
     fn set_stage(&self, stage: &'static str) {
         if let Some(mut holder) = self.holders.get_mut(&self.chunk_id) {
+            let stage_held = holder.stage_entered_at.saturating_elapsed();
+            if stage_held >= TXN_CHUNK_LOCK_WARN_THRESHOLD {
+                warn!(
+                    "txn chunk write lock stage held too long";
+                    "chunk_id" => self.chunk_id,
+                    "op" => holder.op,
+                    "stage" => holder.stage,
+                    "next_stage" => stage,
+                    "region_id" => holder.region_id,
+                    "thread" => holder.thread_name.as_str(),
+                    "stage_held" => ?stage_held,
+                    "held" => ?holder.acquired_at.saturating_elapsed(),
+                );
+            }
             holder.stage = stage;
+            holder.stage_entered_at = Instant::now_coarse();
         }
     }
 }
@@ -106,6 +124,7 @@ impl Drop for TxnChunkWriteLockTraceGuard {
         if let Some((_, holder)) = self.holders.remove(&self.chunk_id) {
             let held = holder.acquired_at.saturating_elapsed();
             if held >= TXN_CHUNK_LOCK_WARN_THRESHOLD {
+                let stage_held = holder.stage_entered_at.saturating_elapsed();
                 warn!(
                     "txn chunk write lock held too long";
                     "chunk_id" => self.chunk_id,
@@ -113,6 +132,7 @@ impl Drop for TxnChunkWriteLockTraceGuard {
                     "stage" => holder.stage,
                     "region_id" => holder.region_id,
                     "thread" => holder.thread_name,
+                    "stage_held" => ?stage_held,
                     "held" => ?held,
                 );
             }
@@ -350,6 +370,7 @@ impl TxnChunkManagerCore {
                 "holder_stage" => holder.stage,
                 "holder_region_id" => holder.region_id,
                 "holder_thread" => holder.thread_name.as_str(),
+                "holder_stage_held" => ?holder.stage_entered_at.saturating_elapsed(),
                 "holder_held" => ?holder.acquired_at.saturating_elapsed(),
             );
             return;
@@ -366,7 +387,10 @@ impl TxnChunkManagerCore {
     fn log_read_wait(&self, chunk_id: u64, wait: Duration, event: &'static str) {
         if let Some(holder) = self.write_lock_holders.get(&chunk_id) {
             let held = holder.acquired_at.saturating_elapsed();
-            if held >= TXN_CHUNK_LOCK_WARN_THRESHOLD || wait >= TXN_CHUNK_LOCK_WARN_THRESHOLD {
+            if event == "wait_begin"
+                || held >= TXN_CHUNK_LOCK_WARN_THRESHOLD
+                || wait >= TXN_CHUNK_LOCK_WARN_THRESHOLD
+            {
                 warn!(
                     "txn chunk read waits for write lock";
                     "chunk_id" => chunk_id,
@@ -376,6 +400,7 @@ impl TxnChunkManagerCore {
                     "holder_stage" => holder.stage,
                     "holder_region_id" => holder.region_id,
                     "holder_thread" => holder.thread_name.as_str(),
+                    "holder_stage_held" => ?holder.stage_entered_at.saturating_elapsed(),
                     "holder_held" => ?held,
                 );
             }
