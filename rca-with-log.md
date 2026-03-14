@@ -74,10 +74,24 @@ These two stacks together show:
 - `futures::executor::block_on(...)` to use that async lock from sync code paths (including the apply path).
 
 In the captured gdb backtrace we only see the reader side blocked (`RwLock::read` inside
-`TxnChunkManagerCore::get`). We did not capture which exact code path is currently holding the
-write lock for that chunk id in that specific hang. However, the current implementation has
-multiple ways to hold a write lock for an unbounded amount of time, which is sufficient to explain
-the observed “node stop timeout” behavior.
+`TxnChunkManagerCore::get`). With additional stage-level lock tracing we then captured the exact
+holder path in local `test_random_all` logs (`/tmp/random_hunt_local_1773498736_1.log`):
+
+- `prepare_txn_chunks()` acquires `write_owned()` at
+  `components/kvengine/src/txn_chunk_manager.rs:496` and marks stage `acquired`.
+- That lock can remain in `acquired` for >2s *before* the spawned async task starts
+  (`next_stage=read_dfs`), e.g.:
+  - `txn chunk write lock stage held too long ... stage=acquired next_stage=read_dfs held=2.312s`
+- After the task starts at `components/kvengine/src/txn_chunk_manager.rs:523-527`, the same lock
+  is held through `dfs.read_file().await` (`stage=read_dfs`), e.g.:
+  - `txn chunk write lock stage held too long ... stage=read_dfs next_stage=send_result stage_held=1.012s`
+  - nearby DFS log: `read file ... .txn ... takes 1.012s`
+- The guard is still held until `send_result -> recv_result -> ready` and drop, so readers can
+  block in `TxnChunkManagerCore::get()` for the entire interval.
+
+So the concrete current lock-holder code path is:
+`TxnChunkManagerCore::prepare_txn_chunks` → `write_owned()` guard captured by spawned task →
+`dfs.read_file().await` (and later channel handoff) while still holding the write lock.
 
 There are two compounding problems:
 
