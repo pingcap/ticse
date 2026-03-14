@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, ops,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread::sleep,
     time::Duration,
 };
@@ -13,7 +13,7 @@ use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
 use causal_ts::CausalTsProviderImpl;
-use cloud_server::{TikvServer, server::GRPC_THREAD_PREFIX};
+use cloud_server::{RaftKv, TikvServer, server::GRPC_THREAD_PREFIX};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
@@ -368,7 +368,29 @@ impl ServerCluster {
             info!("node stopping"; "node" => node_id, "store" => store_id, "force" => force);
 
             let start_time = Instant::now_coarse();
+            let (stop_done_tx, stop_done_rx) = mpsc::channel::<()>();
+            let watchdog = std::thread::spawn(move || {
+                let warn_interval = Duration::from_secs(10);
+                let mut waited = warn_interval;
+                loop {
+                    match stop_done_rx.recv_timeout(warn_interval) {
+                        Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            warn!(
+                                "node stop did not finish in time";
+                                "node" => node_id,
+                                "store" => store_id,
+                                "force" => force,
+                                "waited" => ?waited,
+                            );
+                            waited += warn_interval;
+                        }
+                    }
+                }
+            });
             node.force_stop(force);
+            let _ = stop_done_tx.send(());
+            let _ = watchdog.join();
             info!("node stopped"; "node" => node_id, "takes" => ?start_time.saturating_elapsed());
         }
     }
@@ -387,6 +409,10 @@ impl ServerCluster {
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
         let server = self.servers.get(&node_id).unwrap();
         server.get_kv_engine()
+    }
+
+    pub fn get_raft_kv(&self, node_id: u16) -> Option<RaftKv> {
+        self.servers.get(&node_id).map(TikvServer::get_raft_kv)
     }
 
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
@@ -651,7 +677,7 @@ impl ServerCluster {
         panic!("kvengine is not empty");
     }
 
-    fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
+    pub fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
         for (node_id, server) in &self.servers {
             if server.get_store_id() == store_id {
                 return Some(*node_id);
