@@ -461,6 +461,52 @@ impl<'a> SharedIngestState<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SharedIngestRegionUpdate {
+    region_id: u64,
+    peer_id: u64,
+}
+
+struct SharedIngestOriginBatch {
+    origin_wb: WriteBatch,
+    region_updates: Vec<SharedIngestRegionUpdate>,
+}
+
+impl SharedIngestOriginBatch {
+    fn new(origin_wb: WriteBatch) -> Self {
+        let region_updates = origin_wb
+            .get_region_peer_map()
+            .into_iter()
+            .filter_map(|(region_id, peer_id)| {
+                (region_id != 0).then_some(SharedIngestRegionUpdate { region_id, peer_id })
+            })
+            .collect();
+        Self {
+            origin_wb,
+            region_updates,
+        }
+    }
+}
+
+struct SharedIngestBatch {
+    origin_batches: Vec<SharedIngestOriginBatch>,
+}
+
+impl SharedIngestBatch {
+    fn decode_from_reader<R: io::Read>(reader: R, epoch_id: u32, start_off: u64) -> Result<Self> {
+        let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
+        let mut origin_batches = Vec::new();
+        wal_iterator.iterate_write_batch(|origin_wb| {
+            origin_batches.push(SharedIngestOriginBatch::new(origin_wb));
+        })?;
+        Ok(Self { origin_batches })
+    }
+
+    fn into_origin_batches(self) -> Vec<SharedIngestOriginBatch> {
+        self.origin_batches
+    }
+}
+
 struct OwnerShardMetadataView<'a> {
     manifest: &'a Manifest,
 }
@@ -1734,7 +1780,6 @@ impl MergedEngine {
         end_off: u64,
         reader: R,
     ) -> Result<()> {
-        let merged_store_id = self.merged_store_id();
         if let Some(store_progress) = SharedIngestView::new(&self.manifest).store_progress(store_id) {
             if store_progress.epoch != epoch_id || store_progress.offset != start_off {
                 let err_msg = format!(
@@ -1753,22 +1798,27 @@ impl MergedEngine {
         } else {
             return Err(Error::StoreProgressNotFound(store_id));
         };
-        let mut wal_iterator = WalIterator::new_from_reader(reader, epoch_id, start_off);
         // Collect all write batches first, to avoid partial update if any error occurs.
         // RegionProgress::upsert_entry is NOT reentrant.
-        let mut origin_batches = Vec::new();
-        wal_iterator.iterate_write_batch(|origin_wb| {
-            origin_batches.push(origin_wb);
-        })?;
+        let ingest_batch = SharedIngestBatch::decode_from_reader(reader, epoch_id, start_off)?;
         fail::fail_point!("merged_engine::update_wal_err", |_| {
             Err(box_err!("injected error at merged_engine::update_wal_err"))
         });
-        for origin_wb in origin_batches {
-            let region_peer_map = origin_wb.get_region_peer_map();
-            for (&region_id, &peer_id) in &region_peer_map {
-                if region_id == 0 {
-                    continue;
-                }
+        self.apply_shared_ingest_batch(store_id, ingest_batch);
+        SharedIngestState::new(&mut self.manifest).update_store_progress(store_id, epoch_id, end_off);
+        Ok(())
+    }
+
+    fn apply_shared_ingest_batch(&mut self, store_id: u64, ingest_batch: SharedIngestBatch) {
+        let merged_store_id = self.merged_store_id();
+        for origin_batch in ingest_batch.into_origin_batches() {
+            let SharedIngestOriginBatch {
+                origin_wb,
+                region_updates,
+            } = origin_batch;
+            for region_update in region_updates {
+                let region_id = region_update.region_id;
+                let peer_id = region_update.peer_id;
                 tikv_util::set_current_region(region_id);
                 let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
                 let origin_tag = ShardTag::new(store_id, IdVer::new(region_id, 0));
@@ -1818,8 +1868,6 @@ impl MergedEngine {
                 self.updated_regions.insert(region_id);
             }
         }
-        SharedIngestState::new(&mut self.manifest).update_store_progress(store_id, epoch_id, end_off);
-        Ok(())
     }
 
     pub fn rotate_wal(&mut self, store_id: u64, epoch_id: u32, offset: u64) -> Result<()> {
@@ -2921,6 +2969,35 @@ mod phase2_view_tests {
         let view = SharedIngestView::new(&manifest);
         assert_eq!(view.store_progress(7).unwrap().epoch, 9);
         assert_eq!(view.store_progress(7).unwrap().offset, 11);
+    }
+
+    #[test]
+    fn test_shared_ingest_origin_batch_collects_region_updates() {
+        let mut entry = Entry::default();
+        entry.set_index(11);
+        entry.set_term(7);
+
+        let mut origin_wb = WriteBatch::new();
+        origin_wb.append_raft_log(1001, 101, 42, &entry);
+        origin_wb.append_raft_log(1002, 201, 7, &entry);
+
+        let origin_batch = SharedIngestOriginBatch::new(origin_wb);
+        let mut updates = origin_batch.region_updates.clone();
+        updates.sort_by_key(|update| update.region_id);
+
+        assert_eq!(
+            updates,
+            vec![
+                SharedIngestRegionUpdate {
+                    region_id: 101,
+                    peer_id: 1001,
+                },
+                SharedIngestRegionUpdate {
+                    region_id: 201,
+                    peer_id: 1002,
+                },
+            ]
+        );
     }
 
     #[test]

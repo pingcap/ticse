@@ -274,6 +274,10 @@ Implemented so far on the `cloud-engine` base:
 - store replay checkpoint reads/writes now flow through explicit shared-ingest helpers:
   - `SharedIngestView`
   - `SharedIngestState`
+- WAL decode now also flows through explicit shared-ingest batch/update helpers:
+  - `SharedIngestRegionUpdate`
+  - `SharedIngestOriginBatch`
+  - `SharedIngestBatch`
 - serving-side keyspace metadata and keyspace-to-region lookup now flow through explicit owner-shard helpers:
   - `OwnerShardMetadataState`
   - `OwnerShardMetadataView`
@@ -326,6 +330,8 @@ Validation completed on the `cloud-engine` base:
 - persisted manifest accessor split:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - helper-only shared-ingest / owner-shard boundaries:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
+- normalized `SharedIngestBatch` / region-update extraction on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - owner-shard load-plan extraction on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`

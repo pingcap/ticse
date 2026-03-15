@@ -10,8 +10,8 @@
 
 ## Shared Ingest
 
-- [ ] Define a normalized region batch/update type emitted after WAL decode
-- [ ] Introduce an explicit in-process `SharedIngestBatch` boundary around WAL decode and checkpoint apply
+- [x] Define a normalized region batch/update type emitted after WAL decode
+- [x] Introduce an explicit in-process `SharedIngestBatch` boundary around WAL decode and checkpoint apply
 - [x] Introduce explicit shared-ingest checkpoint helpers around persisted store progress
 - [x] Route store-level replay progress reads/writes through explicit shared-ingest helpers in `MergedEngine`
 - [ ] Design the shared-ingest runtime loop and backpressure behavior
@@ -68,6 +68,7 @@
 - [x] Run focused validation for the accessor split: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - [x] Keep the current `cloud-engine` runtime behavior intact while making Phase 2 boundaries explicit
 - [x] Run focused validation for the helper-only shared-ingest/owner-shard boundary: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
+- [x] Run focused validation for normalized `SharedIngestBatch` / region-update extraction on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - [x] Run focused validation for owner-shard load-plan extraction on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - [x] Run focused validation for the static placement/discovery/controller model: `cargo test -p replication_worker placement --lib`
 - [x] Run focused validation for runtime owner-only changefeed/register-result gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
