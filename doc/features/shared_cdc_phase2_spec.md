@@ -308,6 +308,47 @@ Introduce explicit ownership/placement and enable multiple owner shards.
 
 Move heavy tenants to dedicated owner shards while keeping `rep-cdc-ks*` dedicated.
 
+## Performance Budget
+
+### S3 fanout budget
+
+Current shared architecture:
+
+- target fanout at the bottom WAL/object layer is `1x`
+- one shared replay path reads each store WAL once
+
+Naive multi-worker sharding without shared ingest:
+
+- worst-case fanout grows with the number of shards rereading the same store WAL
+- this is explicitly out of budget for Phase 2
+
+Phase 2 budget:
+
+- bottom WAL/object reads should remain effectively `1x` per store WAL range in
+  steady state
+- temporary fanout above `1x` is only acceptable during exceptional recovery or
+  short controller transitions, not as steady-state design
+- any Phase 2 implementation that needs steady-state multi-reader WAL fanout is
+  considered a regression against the target architecture
+
+### Cross-keyspace isolation test shape
+
+The intended isolation test for later implementation should use at least:
+
+- one heavy keyspace continuously generating enough WAL/apply pressure to create
+  lag
+- at least one light keyspace that keeps emitting low-rate changes
+- assertions on:
+  - heavy keyspace lag may grow
+  - light keyspace resolved-ts lag stays bounded
+  - light keyspace register/reconnect churn does not spike with heavy-keyspace
+    pressure
+  - owner/discovery metrics do not show drift for unrelated keyspaces
+
+The first runtime test does not need full production-scale throughput, but it
+must demonstrate that isolation is evaluated per keyspace rather than only by
+global lag metrics.
+
 ## Initial Implementation Slice
 
 The first code slice for this spec is intentionally small:

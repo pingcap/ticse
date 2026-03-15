@@ -51,9 +51,9 @@
 ## Performance / Safety
 
 - [ ] Measure S3 list/get amplification in today's architecture
-- [ ] Define expected S3 fanout budget before and after Phase 2
+- [x] Define expected S3 fanout budget before and after Phase 2
 - [x] Add metrics for ingest lag, shard apply lag, ownership lag, and reconnect churn
-- [ ] Define tests for cross-keyspace isolation under heavy-tenant pressure
+- [x] Define tests for cross-keyspace isolation under heavy-tenant pressure
 
 ## Dedicated CDC Reality
 
