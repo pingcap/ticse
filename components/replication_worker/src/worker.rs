@@ -167,6 +167,30 @@ struct PendingWalsBatch {
     appended: bool,
 }
 
+#[derive(Default)]
+struct KeyspaceRuntimeMetrics {
+    owned_regions: usize,
+    delegate_regions: usize,
+    resolved_regions: usize,
+    unresolved_regions: usize,
+    min_resolved_ts: Option<TimeStamp>,
+}
+
+impl KeyspaceRuntimeMetrics {
+    fn record_delegate(&mut self, resolved_ts: Option<TimeStamp>) {
+        self.delegate_regions += 1;
+        if let Some(resolved_ts) = resolved_ts.filter(|ts| !ts.is_zero()) {
+            self.resolved_regions += 1;
+            match self.min_resolved_ts {
+                Some(current) if current <= resolved_ts => {}
+                _ => self.min_resolved_ts = Some(resolved_ts),
+            }
+        } else {
+            self.unresolved_regions += 1;
+        }
+    }
+}
+
 impl Drop for ReplicationWorker {
     fn drop(&mut self) {
         // Call shutdown again for safety (and handle the case of force stop).
@@ -886,6 +910,9 @@ impl ReplicationWorker {
 
     fn handle_open_conn(&mut self, conn: Conn) {
         let conn_id = conn.get_id();
+        REP_CONNECTION_EVENTS_COUNTER
+            .with_label_values(&["open_conn"])
+            .inc();
         self.conns.insert(conn_id, conn);
         self.conn_regions.insert(conn_id, HashSet::default());
     }
@@ -1358,6 +1385,9 @@ impl ReplicationWorker {
 
     fn handle_deregister_conn(&mut self, conn_id: ConnId) {
         info!("deregister conn"; "conn" => ?conn_id);
+        REP_CONNECTION_EVENTS_COUNTER
+            .with_label_values(&["deregister_conn"])
+            .inc();
         self.remove_pending_registers_for_conn(conn_id);
         self.conns.remove(&conn_id);
         if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
@@ -1374,6 +1404,9 @@ impl ReplicationWorker {
 
     fn handle_deregister_request(&mut self, conn_id: ConnId, request_id: RequestId) {
         info!("deregister request"; "conn" => ?conn_id, "request" => %request_id);
+        REP_CONNECTION_EVENTS_COUNTER
+            .with_label_values(&["deregister_request"])
+            .inc();
         self.remove_pending_registers_for_request(conn_id, request_id);
         let mut remove_regions = vec![];
         if let Some(conn_regions) = self.conn_regions.get_mut(&conn_id) {
@@ -1401,6 +1434,9 @@ impl ReplicationWorker {
         err_event: Option<cdcpb::Error>,
     ) {
         info!("deregister request"; "conn" => ?conn_id, "request" => %request_id, "region" => region_id);
+        REP_CONNECTION_EVENTS_COUNTER
+            .with_label_values(&["deregister_region"])
+            .inc();
         self.remove_pending_register_for_region(region_id, conn_id, request_id);
         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
             let sink = self.conns.get(&conn_id).map(|c| c.get_sink());
@@ -2380,6 +2416,7 @@ impl ReplicationWorker {
         self.placement_state.remove(keyspace_id);
         self.owned_report_keyspaces.remove(&keyspace_id);
         self.cdc_addrs.remove(&keyspace_id);
+        self.clear_keyspace_runtime_metrics(keyspace_id);
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {
             self.remove_region(region_id);
@@ -2572,6 +2609,9 @@ impl ReplicationWorker {
     }
 
     fn remove_stale_delegate(&mut self, tag: ShardTag, region_id: u64, error: cdcpb::Error) {
+        REP_CONNECTION_EVENTS_COUNTER
+            .with_label_values(&["remove_stale_delegate"])
+            .inc();
         if let Some(mut delegate) = self.region_delegates.remove(&region_id) {
             debug!("{} remove_stale_delegate: send error to requests", tag;
                 "err" => ?error, "requests" => ?delegate.requests.keys());
@@ -2603,6 +2643,69 @@ impl ReplicationWorker {
         }
     }
 
+    fn clear_keyspace_runtime_metrics(&self, keyspace_id: u32) {
+        let keyspace_str = keyspace_id.to_string();
+        let _ = REP_KEYSPACE_OWNER_EPOCH.remove_label_values(&[&keyspace_str]);
+        let _ = REP_KEYSPACE_RESOLVED_TS_LAG.remove_label_values(&[&keyspace_str]);
+        for ty in [
+            "owned_regions",
+            "delegate_regions",
+            "resolved_regions",
+            "unresolved_regions",
+        ] {
+            let _ = REP_KEYSPACE_RUNTIME_STATE.remove_label_values(&[&keyspace_str, ty]);
+        }
+    }
+
+    fn report_keyspace_runtime_metrics(&self, last_update_physical: u64) {
+        let mut per_keyspace = HashMap::default();
+        for &keyspace_id in self.keyspaces.keys() {
+            let mut metrics = KeyspaceRuntimeMetrics::default();
+            metrics.owned_regions = self.merged_engine.get_keyspace_regions(keyspace_id).len();
+            per_keyspace.insert(keyspace_id, metrics);
+        }
+
+        for (&region_id, delegate) in &self.region_delegates {
+            let Some(&keyspace_id) = self.region_to_keyspace.get(&region_id) else {
+                continue;
+            };
+            if let Some(metrics) = per_keyspace.get_mut(&keyspace_id) {
+                metrics.record_delegate(delegate.resolved_ts());
+            }
+        }
+
+        for (&keyspace_id, metrics) in &per_keyspace {
+            let keyspace_str = keyspace_id.to_string();
+            REP_KEYSPACE_RUNTIME_STATE
+                .with_label_values(&[&keyspace_str, "owned_regions"])
+                .set(metrics.owned_regions as i64);
+            REP_KEYSPACE_RUNTIME_STATE
+                .with_label_values(&[&keyspace_str, "delegate_regions"])
+                .set(metrics.delegate_regions as i64);
+            REP_KEYSPACE_RUNTIME_STATE
+                .with_label_values(&[&keyspace_str, "resolved_regions"])
+                .set(metrics.resolved_regions as i64);
+            REP_KEYSPACE_RUNTIME_STATE
+                .with_label_values(&[&keyspace_str, "unresolved_regions"])
+                .set(metrics.unresolved_regions as i64);
+            let owner_epoch = self
+                .placement_state
+                .get(keyspace_id)
+                .map(|placement| placement.ownership.owner_epoch as i64)
+                .unwrap_or_default();
+            REP_KEYSPACE_OWNER_EPOCH
+                .with_label_values(&[&keyspace_str])
+                .set(owner_epoch);
+            let resolved_lag = metrics
+                .min_resolved_ts
+                .map(|ts| last_update_physical.saturating_sub(ts.physical()) as i64)
+                .unwrap_or(0);
+            REP_KEYSPACE_RESOLVED_TS_LAG
+                .with_label_values(&[&keyspace_str])
+                .set(resolved_lag);
+        }
+    }
+
     fn report_metrics(&self) {
         CDC_ENDPOINT_PENDING_TASKS.set(self.rx.len() as i64);
         CDC_CAPTURED_REGION_COUNT.set(self.region_delegates.len() as i64);
@@ -2631,6 +2734,25 @@ impl ReplicationWorker {
         let lag_in_secs = lag as f64 / 1000.0;
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
 
+        let keyspaces = self.keyspaces.len() as i64;
+        let owner_reporting_keyspaces = self.owned_report_keyspaces.len() as i64;
+        REP_RUNTIME_STATE
+            .with_label_values(&["loaded_keyspaces"])
+            .set(keyspaces);
+        REP_RUNTIME_STATE
+            .with_label_values(&["owner_reporting_keyspaces"])
+            .set(owner_reporting_keyspaces);
+        REP_RUNTIME_STATE
+            .with_label_values(&["ownership_drift_keyspaces"])
+            .set((keyspaces - owner_reporting_keyspaces).abs());
+        REP_RUNTIME_STATE
+            .with_label_values(&["connections"])
+            .set(self.conns.len() as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["delegated_regions"])
+            .set(self.region_delegates.len() as i64);
+
+        self.report_keyspace_runtime_metrics(last_update_physical);
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.report_metrics();

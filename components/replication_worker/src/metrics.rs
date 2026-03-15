@@ -211,5 +211,35 @@ lazy_static! {
         "Number of pending CDC register requests waiting for shard loading"
     )
     .unwrap();
+    pub static ref REP_RUNTIME_STATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_rep_runtime_state",
+        "Replication worker runtime gauges",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref REP_KEYSPACE_RUNTIME_STATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_rep_keyspace_runtime_state",
+        "Per-keyspace runtime gauges for replication worker",
+        &["keyspace", "type"]
+    )
+    .unwrap();
+    pub static ref REP_KEYSPACE_RESOLVED_TS_LAG: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_rep_keyspace_resolved_ts_lag",
+        "Per-keyspace resolved-ts lag against the latest replay timestamp (milliseconds)",
+        &["keyspace"]
+    )
+    .unwrap();
+    pub static ref REP_KEYSPACE_OWNER_EPOCH: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_rep_keyspace_owner_epoch",
+        "Per-keyspace local ownership epoch snapshot",
+        &["keyspace"]
+    )
+    .unwrap();
+    pub static ref REP_CONNECTION_EVENTS_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_rep_connection_events_total",
+        "Connection and registration churn events observed by replication worker",
+        &["type"]
+    )
+    .unwrap();
 
 }

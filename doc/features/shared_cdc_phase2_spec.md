@@ -372,6 +372,14 @@ Implemented so far on the `cloud-engine` base:
   - applied-admin topology reporting (`handle_applied_admin`)
   - periodic `rep-pd` region report loop (`report_regions_loop`)
   - `store_heartbeat` retry path (`report_store_to_pd`)
+- replication-worker observability now includes:
+  - global runtime gauges for loaded keyspaces / owner-reporting keyspaces /
+    ownership drift / connections / delegated regions
+  - per-keyspace gauges for owned regions / delegate regions / resolved regions /
+    unresolved regions
+  - per-keyspace resolved-ts lag gauges
+  - per-keyspace owner-epoch gauges
+  - connection and deregistration churn counters
 - broader placement/controller execution is still intentionally partial:
   - cross-worker ownership changes are not yet wired into runtime behavior on the `cloud-engine` branch
 
@@ -431,6 +439,9 @@ Validation completed on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - static placement/discovery/controller model:
   - `cargo test -p replication_worker placement --lib`
+- observability slice for ownership lag / per-keyspace resolved lag / reconnect churn:
+  - `cargo test -p replication_worker placement --lib`
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - runtime owner-only changefeed/register-result gating on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - runtime owner-only register-request/admin-report gating on the `cloud-engine` base:
