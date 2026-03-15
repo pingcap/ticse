@@ -77,4 +77,4 @@
 - [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - [ ] Verify the first milestone does not change S3 layout, persisted file format, or CDC wire behavior
-- [ ] Verify the first milestone does not introduce any required existing-data migration path
+- [x] Verify the first milestone does not introduce any required existing-data migration path

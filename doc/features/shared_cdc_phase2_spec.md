@@ -325,6 +325,19 @@ Still intentionally unchanged on the `cloud-engine` base:
 - CDC wire protocol and downstream discovery flow
 - existing-data migration requirements
 
+Existing-data migration audit for the first milestone:
+
+- no milestone change rewrites or re-encodes existing persisted state in place
+- `Manifest` persistence format remains the same; current work only adds
+  accessor/helper boundaries around the existing fields
+- `SharedIngestBatch` / placement / owner-reporting changes are in-memory only
+- `replication-worker` runtime gating changes do not add any new persisted
+  migration step on startup, recovery, or steady state
+- existing restart/recovery validation continues to pass on the `cloud-engine`
+  base
+- conclusion:
+  - the first milestone does not require any existing-data migration path
+
 Validation completed on the `cloud-engine` base:
 
 - persisted manifest accessor split:
