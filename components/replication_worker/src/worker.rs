@@ -127,6 +127,7 @@ pub struct ReplicationWorker {
 
     keyspaces: HashMap<u32, Keyspace>,
     placement_state: KeyspacePlacementState,
+    owned_report_keyspaces: Arc<dashmap::DashSet<u32>>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
 
     conns: HashMap<ConnId, Conn>,
@@ -223,6 +224,7 @@ impl ReplicationWorker {
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
         let mut placement_state = KeyspacePlacementState::default();
+        let owned_report_keyspaces = Arc::new(dashmap::DashSet::new());
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
         let kube_api = if config.is_kube_mode() {
             info!("init k8s api");
@@ -269,6 +271,7 @@ impl ReplicationWorker {
                     "result" => ?other
                 ),
             }
+            owned_report_keyspaces.insert(keyspace_id);
         }
         let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
@@ -281,12 +284,14 @@ impl ReplicationWorker {
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
             let region_info_accessor = merged_engine.get_region_info_accessor();
             let rep_pd_cli = ks.get_pd_client();
+            let owned_report_keyspaces = owned_report_keyspaces.clone();
             let ks_feeds =
                 KeyspaceChangefeeds::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
             keyspaces_feeds.insert(keyspace_id, ks_feeds);
             ks.report_loop = Some(runtime.spawn(async move {
                 Self::report_regions_loop(
                     keyspace_id,
+                    owned_report_keyspaces,
                     merged_store_id,
                     region_info_accessor,
                     rep_pd_cli,
@@ -356,6 +361,7 @@ impl ReplicationWorker {
             safepoint_mgr: Some(safepoint_mgr),
             keyspaces,
             placement_state,
+            owned_report_keyspaces,
             cdc_addrs,
             conns: Default::default(),
             tx: tx.clone(),
@@ -489,6 +495,7 @@ impl ReplicationWorker {
                 "keyspace" => keyspace_id
             ),
         }
+        self.owned_report_keyspaces.insert(keyspace_id);
     }
 
     fn local_keyspace_reporting(&self, keyspace_id: u32) -> Option<OwnedKeyspaceReporting> {
@@ -1838,6 +1845,7 @@ impl ReplicationWorker {
 
     async fn report_regions_loop(
         keyspace_id: u32,
+        owned_report_keyspaces: Arc<dashmap::DashSet<u32>>,
         merged_store_id: u64,
         region_info_accessor: RegionInfoAccessor,
         rep_pd_cli: Arc<dyn PdClient>,
@@ -1858,6 +1866,13 @@ impl ReplicationWorker {
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
+            if !owned_report_keyspaces.contains(&keyspace_id) {
+                debug!("report_regions_loop: local worker is not owner, skip";
+                    "keyspace" => keyspace_id,
+                    "store" => merged_store_id);
+                tokio::time::sleep(interval).await;
+                continue;
+            }
             let start = Instant::now();
             let mut from = start_enc.clone();
             while from.as_slice() < end_enc.as_slice() {
@@ -2241,9 +2256,12 @@ impl ReplicationWorker {
         let merged_store_id = self.ctx.config.merged_store_id;
         let region_info_accessor = self.merged_engine.get_region_info_accessor();
         let interval = self.config.report_region_interval.0;
+        self.record_local_keyspace_placement(keyspace_id);
+        let owned_report_keyspaces = self.owned_report_keyspaces.clone();
         let report_loop = self.runtime.spawn(async move {
             Self::report_regions_loop(
                 keyspace_id,
+                owned_report_keyspaces,
                 merged_store_id,
                 region_info_accessor,
                 rep_pd_cli,
@@ -2263,7 +2281,6 @@ impl ReplicationWorker {
             );
         }
         self.keyspaces.insert(keyspace_id, ks);
-        self.record_local_keyspace_placement(keyspace_id);
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.enabled_keyspaces.insert(keyspace_id);
         }
@@ -2340,6 +2357,7 @@ impl ReplicationWorker {
             sp_mgr.remove_keyspace(keyspace_id);
         }
         self.placement_state.remove(keyspace_id);
+        self.owned_report_keyspaces.remove(&keyspace_id);
         self.cdc_addrs.remove(&keyspace_id);
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {

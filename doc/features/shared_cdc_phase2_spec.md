@@ -305,6 +305,7 @@ Implemented so far on the `cloud-engine` base:
   - register-result completion (`handle_register_result`)
   - register request admission (`handle_register`)
   - applied-admin topology reporting (`handle_applied_admin`)
+  - periodic `rep-pd` region report loop (`report_regions_loop`)
 - broader placement/controller execution is still intentionally partial:
   - cross-worker ownership changes are not yet wired into runtime behavior on the `cloud-engine` branch
 
@@ -332,6 +333,8 @@ Validation completed on the `cloud-engine` base:
 - runtime owner-only changefeed/register-result gating on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - runtime owner-only register-request/admin-report gating on the `cloud-engine` base:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- runtime owner-only periodic report-loop gating on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - existing merged replay/recovery behavior:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
