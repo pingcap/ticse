@@ -479,6 +479,38 @@ Interpretation rule:
 - these are initial operational heuristics, not hard SLOs; they are intended to
   turn the new metrics into a concrete decision aid
 
+Decision for the current Phase 2 scope:
+
+- multi-tenant PD/control-plane consolidation stays a later phase
+
+Reasoning:
+
+- the primary unsolved bottleneck in the current shared CDC design is still the
+  shared replay/apply path, not the already-observed dedicated `rep-cdc/rep-pd`
+  topology itself
+- current `tidb-serverless` reality shows a small number of active dedicated
+  keyspace stacks, with only one obviously heavy tenant (`ks169611`)
+- Phase 2 should first finish:
+  - shared-ingest / owner-shard runtime isolation
+  - owner-handoff correctness
+  - per-keyspace isolation validation
+- introducing multi-tenant PD/control-plane sharing before that would add a new
+  control-plane correctness surface while the main data-plane bottleneck is
+  still unresolved
+
+Entry criteria for promoting control-plane consolidation into the next phase:
+
+- dedicated-control-plane metrics reach at least `Warning` and stay there under
+  normal tenant churn
+- or `Critical` is observed during ordinary onboarding / steady-state operation
+- or live fleet size makes `rep-pd-ks*` / `rep-cdc-ks*` operational management
+  itself the dominant pain point compared with replay/apply isolation work
+
+Non-goal for the current phase:
+
+- Phase 2 does not attempt to merge existing `rep-pd-ks*` / `rep-cdc-ks*` into
+  a shared multi-tenant control plane
+
 ## Initial Implementation Slice
 
 The first code slice for this spec is intentionally small:

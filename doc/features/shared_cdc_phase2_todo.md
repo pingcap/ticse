@@ -62,7 +62,7 @@
 - [x] Add dedicated-keyspace bootstrap/readiness observability (`add_keyspace_inflight`, stage durations, result counts)
 - [x] Add control-plane churn observability for report-loop and safepoint state growth
 - [x] Define initial operational-limit judgment rules from the dedicated-control-plane metrics
-- [ ] Decide whether multi-tenant PD/control-plane consolidation is a later phase
+- [x] Decide that multi-tenant PD/control-plane consolidation remains a later phase until dedicated-control-plane metrics reach the documented phase gate
 
 ## First Coding Milestone
 
