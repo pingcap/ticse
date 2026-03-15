@@ -179,6 +179,8 @@ Current first runtime slice on the `cloud-engine` branch:
 
 - `ReplicationWorker` now keeps a bounded in-process ingest dispatch queue
   between `WalFetcher` and `sync_merged`
+- each queued batch now also keeps an in-memory summary of touched
+  `keyspace_id` / `region_id`
 - the queue is intentionally small and memory-only
 - it does not change WAL storage, persisted state, or CDC wire behavior
 - it makes queue depth visible in runtime metrics before any cross-process
@@ -664,6 +666,11 @@ Validation completed on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - bounded in-process ingest dispatch queue on the `cloud-engine` base:
   - `cargo test -p replication_worker placement --lib`
+  - `cargo test -p replication_worker test_collect_report_regions_ --lib`
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- touched keyspace/region summary carried with each queued ingest batch on the
+  `cloud-engine` base:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
   - `cargo test -p replication_worker test_collect_report_regions_ --lib`
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - existing merged replay/recovery behavior:

@@ -507,6 +507,36 @@ impl SharedIngestBatch {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedIngestApplySummary {
+    pub keyspace_ids: Vec<u32>,
+    pub region_ids: Vec<u64>,
+}
+
+impl SharedIngestApplySummary {
+    fn record(&mut self, region_id: u64, keyspace_id: u32) {
+        if !self.region_ids.contains(&region_id) {
+            self.region_ids.push(region_id);
+        }
+        if !self.keyspace_ids.contains(&keyspace_id) {
+            self.keyspace_ids.push(keyspace_id);
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        for region_id in other.region_ids {
+            if !self.region_ids.contains(&region_id) {
+                self.region_ids.push(region_id);
+            }
+        }
+        for keyspace_id in other.keyspace_ids {
+            if !self.keyspace_ids.contains(&keyspace_id) {
+                self.keyspace_ids.push(keyspace_id);
+            }
+        }
+    }
+}
+
 struct OwnerShardMetadataView<'a> {
     manifest: &'a Manifest,
 }
@@ -1779,7 +1809,7 @@ impl MergedEngine {
         start_off: u64,
         end_off: u64,
         reader: R,
-    ) -> Result<()> {
+    ) -> Result<SharedIngestApplySummary> {
         if let Some(store_progress) = SharedIngestView::new(&self.manifest).store_progress(store_id) {
             if store_progress.epoch != epoch_id || store_progress.offset != start_off {
                 let err_msg = format!(
@@ -1804,13 +1834,18 @@ impl MergedEngine {
         fail::fail_point!("merged_engine::update_wal_err", |_| {
             Err(box_err!("injected error at merged_engine::update_wal_err"))
         });
-        self.apply_shared_ingest_batch(store_id, ingest_batch);
+        let apply_summary = self.apply_shared_ingest_batch(store_id, ingest_batch);
         SharedIngestState::new(&mut self.manifest).update_store_progress(store_id, epoch_id, end_off);
-        Ok(())
+        Ok(apply_summary)
     }
 
-    fn apply_shared_ingest_batch(&mut self, store_id: u64, ingest_batch: SharedIngestBatch) {
+    fn apply_shared_ingest_batch(
+        &mut self,
+        store_id: u64,
+        ingest_batch: SharedIngestBatch,
+    ) -> SharedIngestApplySummary {
         let merged_store_id = self.merged_store_id();
+        let mut apply_summary = SharedIngestApplySummary::default();
         for origin_batch in ingest_batch.into_origin_batches() {
             let SharedIngestOriginBatch {
                 origin_wb,
@@ -1866,8 +1901,10 @@ impl MergedEngine {
                 });
                 debug!("{} update_wal: progress: {:?}", tag, progress; "origin" => %origin_tag);
                 self.updated_regions.insert(region_id);
+                apply_summary.record(region_id, progress.keyspace_id);
             }
         }
+        apply_summary
     }
 
     pub fn rotate_wal(&mut self, store_id: u64, epoch_id: u32, offset: u64) -> Result<()> {
@@ -2998,6 +3035,23 @@ mod phase2_view_tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_shared_ingest_apply_summary_deduplicates_regions_and_keyspaces() {
+        let mut summary = SharedIngestApplySummary::default();
+        summary.record(101, 42);
+        summary.record(101, 42);
+        summary.record(201, 42);
+
+        let mut other = SharedIngestApplySummary::default();
+        other.record(301, 7);
+        other.record(201, 42);
+
+        summary.merge(other);
+
+        assert_eq!(summary.region_ids, vec![101, 201, 301]);
+        assert_eq!(summary.keyspace_ids, vec![42, 7]);
     }
 
     #[test]

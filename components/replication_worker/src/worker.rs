@@ -38,7 +38,7 @@ use kvproto::{
 use log_wrappers::Value as LogValue;
 use merged_engine::{
     ForceStop, KeyspaceShardMetaScope, KeyspaceShardMetas, LoadShardsMode, MergedEngine,
-    MergedEngineContext, MergedEngineInitOpts,
+    MergedEngineContext, MergedEngineInitOpts, SharedIngestApplySummary,
 };
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
 use raftstore::{
@@ -166,6 +166,7 @@ pub struct ReplicationWorker {
 struct PendingWalsBatch {
     batch: FetchedWalsBatch,
     appended: bool,
+    ingest_summary: SharedIngestApplySummary,
 }
 
 #[derive(Default)]
@@ -1629,7 +1630,8 @@ impl ReplicationWorker {
         let mut pending = self.ingest_dispatch_queue.pop_front().unwrap();
         if !pending.appended {
             match self.append_fetched_wals_batch(&mut pending.batch) {
-                Ok(()) => {
+                Ok(ingest_summary) => {
+                    pending.ingest_summary = ingest_summary;
                     pending.appended = true;
                     self.send_fetch_request(pending.batch.advance_to)?;
                 }
@@ -1657,6 +1659,12 @@ impl ReplicationWorker {
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;
                 }
+                trace!(
+                    "maybe_update_merged_engine: synced dispatch batch";
+                    "keyspaces" => ?pending.ingest_summary.keyspace_ids,
+                    "regions" => pending.ingest_summary.region_ids.len(),
+                    "advance_to" => ?advance_to
+                );
                 self.fill_ingest_dispatch_queue()?;
                 Ok(())
             }
@@ -1681,6 +1689,7 @@ impl ReplicationWorker {
             self.ingest_dispatch_queue.push_back(PendingWalsBatch {
                 batch,
                 appended: false,
+                ingest_summary: SharedIngestApplySummary::default(),
             });
         }
         Ok(())
@@ -1705,8 +1714,12 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn append_fetched_wals_batch(&mut self, batch: &mut FetchedWalsBatch) -> Result<()> {
+    fn append_fetched_wals_batch(
+        &mut self,
+        batch: &mut FetchedWalsBatch,
+    ) -> Result<SharedIngestApplySummary> {
         let start_time = Instant::now_coarse();
+        let mut ingest_summary = SharedIngestApplySummary::default();
 
         // Append step 1: update_wal + optional rotate_wal (single-threaded), then
         // delete spools.
@@ -1740,16 +1753,20 @@ impl ReplicationWorker {
                             FetchedWalData::Spool(mut spool) => {
                                 let file = box_try!(spool.file(true));
                                 let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
-                                self.merged_engine
-                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                                ingest_summary.merge(
+                                    self.merged_engine
+                                        .update_wal(store_id, epoch, start_off, end_off, reader)?,
+                                );
                             }
                             FetchedWalData::SharedSpool(wal_data) => {
                                 let reader = {
                                     let mut wal_data = wal_data.lock();
                                     box_try!(wal_data.range_reader(start_off, end_off))
                                 };
-                                self.merged_engine
-                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                                ingest_summary.merge(
+                                    self.merged_engine
+                                        .update_wal(store_id, epoch, start_off, end_off, reader)?,
+                                );
                             }
                         }
                         if rotate {
@@ -1805,7 +1822,7 @@ impl ReplicationWorker {
         REP_APPEND_STORE_WAL_DURATION
             .with_label_values(&["all"])
             .observe(start_time.saturating_elapsed().as_secs_f64());
-        Ok(())
+        Ok(ingest_summary)
     }
 
     fn should_sync(&self) -> bool {
