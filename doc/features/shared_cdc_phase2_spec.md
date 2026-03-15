@@ -378,6 +378,41 @@ The first runtime test does not need full production-scale throughput, but it
 must demonstrate that isolation is evaluated per keyspace rather than only by
 global lag metrics.
 
+## Dedicated CDC Reality
+
+Current dedicated control-plane growth baseline on the `cloud-engine` base:
+
+- in kube mode, each keyspace creates:
+  - one `rep-pd-ks*` StatefulSet
+  - one `rep-cdc-ks*` StatefulSet
+  - one headless Service for each StatefulSet
+  - delete paths also assume one PVC per StatefulSet when the template uses
+    persistent storage
+- in provisioned mode, the worker still maintains per keyspace:
+  - one `KeyspaceService`
+  - one `pd_url`
+  - one `cdc_addr`
+  - one report loop
+  - one safepoint/changefeed context
+- changefeed CRUD stays scoped to the keyspace's dedicated `cdc_addr`
+- worker-side runtime state that grows with this model already includes:
+  - `loaded_keyspaces`
+  - `configured_changefeeds`
+  - `registered_cdc_addrs`
+  - per-keyspace `configured_changefeeds`
+
+Interpretation:
+
+- before Phase 2 introduces true shared-ingest + owner-shard runtime isolation,
+  the next likely non-storage bottleneck for many dedicated tenants is control
+  plane cardinality rather than S3 fanout
+- the main risk buckets are:
+  - K8s object/process count
+  - keyspace bootstrap / readiness latency
+  - per-keyspace safepoint / report-loop overhead
+  - large `rep-pd-ks*` / `rep-cdc-ks*` fleet management
+- this is a code-audited baseline, not a load-tested cluster limit
+
 ## Initial Implementation Slice
 
 The first code slice for this spec is intentionally small:

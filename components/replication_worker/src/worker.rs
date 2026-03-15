@@ -173,6 +173,7 @@ struct KeyspaceRuntimeMetrics {
     delegate_regions: usize,
     resolved_regions: usize,
     unresolved_regions: usize,
+    configured_changefeeds: usize,
     min_resolved_ts: Option<TimeStamp>,
 }
 
@@ -2652,6 +2653,7 @@ impl ReplicationWorker {
             "delegate_regions",
             "resolved_regions",
             "unresolved_regions",
+            "configured_changefeeds",
         ] {
             let _ = REP_KEYSPACE_RUNTIME_STATE.remove_label_values(&[&keyspace_str, ty]);
         }
@@ -2659,8 +2661,11 @@ impl ReplicationWorker {
 
     fn report_keyspace_runtime_metrics(&self, last_update_physical: u64) {
         let mut per_keyspace = HashMap::default();
-        for &keyspace_id in self.keyspaces.keys() {
-            let mut metrics = KeyspaceRuntimeMetrics::default();
+        for (&keyspace_id, keyspace) in &self.keyspaces {
+            let mut metrics = KeyspaceRuntimeMetrics {
+                configured_changefeeds: keyspace.get_states().feeds.len(),
+                ..Default::default()
+            };
             metrics.owned_regions = self.merged_engine.get_keyspace_regions(keyspace_id).len();
             per_keyspace.insert(keyspace_id, metrics);
         }
@@ -2688,6 +2693,9 @@ impl ReplicationWorker {
             REP_KEYSPACE_RUNTIME_STATE
                 .with_label_values(&[&keyspace_str, "unresolved_regions"])
                 .set(metrics.unresolved_regions as i64);
+            REP_KEYSPACE_RUNTIME_STATE
+                .with_label_values(&[&keyspace_str, "configured_changefeeds"])
+                .set(metrics.configured_changefeeds as i64);
             let owner_epoch = self
                 .placement_state
                 .get(keyspace_id)
@@ -2735,10 +2743,18 @@ impl ReplicationWorker {
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
 
         let keyspaces = self.keyspaces.len() as i64;
+        let configured_changefeeds = self
+            .keyspaces
+            .values()
+            .map(|keyspace| keyspace.get_states().feeds.len())
+            .sum::<usize>() as i64;
         let owner_reporting_keyspaces = self.owned_report_keyspaces.len() as i64;
         REP_RUNTIME_STATE
             .with_label_values(&["loaded_keyspaces"])
             .set(keyspaces);
+        REP_RUNTIME_STATE
+            .with_label_values(&["configured_changefeeds"])
+            .set(configured_changefeeds);
         REP_RUNTIME_STATE
             .with_label_values(&["owner_reporting_keyspaces"])
             .set(owner_reporting_keyspaces);
@@ -2748,6 +2764,9 @@ impl ReplicationWorker {
         REP_RUNTIME_STATE
             .with_label_values(&["connections"])
             .set(self.conns.len() as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["registered_cdc_addrs"])
+            .set(self.cdc_addrs.len() as i64);
         REP_RUNTIME_STATE
             .with_label_values(&["delegated_regions"])
             .set(self.region_delegates.len() as i64);

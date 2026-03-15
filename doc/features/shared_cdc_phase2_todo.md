@@ -58,7 +58,7 @@
 ## Dedicated CDC Reality
 
 - [ ] Validate operational limits when many `rep-cdc-ks*` remain dedicated
-- [ ] Quantify the next likely bottleneck: many `rep-pd-ks*` / `rep-cdc-ks*` instances
+- [x] Establish the code-audited next likely bottleneck: many `rep-pd-ks*` / `rep-cdc-ks*` instances and related control-plane objects
 - [ ] Decide whether multi-tenant PD/control-plane consolidation is a later phase
 
 ## First Coding Milestone
@@ -73,6 +73,7 @@
 - [x] Run focused validation for the static placement/discovery/controller model: `cargo test -p replication_worker placement --lib`
 - [x] Run focused validation for migration/re-registration expectations in the static placement model: `cargo test -p replication_worker placement --lib`
 - [x] Run focused validation for observability metrics covering ownership lag / per-keyspace resolved lag / reconnect churn: `cargo test -p replication_worker placement --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- [x] Extend runtime observability to include dedicated control-plane cardinality (`configured_changefeeds`, `registered_cdc_addrs`) and validate crate/runtime compilation paths: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_report_regions_ --lib`
 - [x] Run focused validation for the current worker-level WAL fanout baseline: `cargo test -p replication_worker test_fetch_one_store_ --lib`
 - [x] Run focused validation for runtime owner-only changefeed/register-result gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for runtime owner-only periodic report-loop gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
