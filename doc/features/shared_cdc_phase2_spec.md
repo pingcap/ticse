@@ -1,0 +1,361 @@
+# Shared CDC Phase 2 Spec
+
+## Goal
+
+Build a Phase 2 shared CDC architecture that:
+
+- keeps `rep-cdc-ks*` dedicated when needed
+- avoids S3/object-storage fanout caused by many replay workers rereading the same WAL
+- preserves the current per-keyspace CDC/PD isolation model
+- creates a clean path from today's single shared `replication-worker` to sharded ownership
+
+Assumption:
+
+- `1 keyspace = 1 tenant`
+
+## Hard Constraint
+
+Phase 2 must not require existing data migration.
+
+Reason:
+
+- existing stored data is already in the field
+- migration across replay checkpoints, local merged state, and CDC serving state is too risky
+
+This is a design constraint, not a best-effort preference.
+
+## Problem
+
+Today's architecture mixes two different responsibilities inside one `replication-worker` and one `MergedEngine`:
+
+- ingest responsibility:
+  - fetch WAL from online stores or S3
+  - maintain per-store replay progress
+- serve/apply responsibility:
+  - materialize keyspace shards
+  - own region progress
+  - serve `ChangeData` / `Tikv` RPCs
+  - maintain CDC resolver state
+
+This creates two issues:
+
+1. one shared replay/apply pipeline becomes the multi-tenant bottleneck
+2. naive worker sharding would cause large S3 fanout because bottom WAL is organized by `store_id + epoch`, not by `keyspace_id`
+
+## Non-goals
+
+- redesigning TiCDC protocol
+- removing per-keyspace `rep-cdc-ks*` in Phase 2
+- changing the bottom S3 WAL object layout in the first Phase 2 rollout
+- changing the existing persisted storage format in the first coding milestone
+- rewriting or migrating existing on-disk data as part of Phase 2
+- solving every control-plane scale problem of many `rep-pd-ks*` / `rep-cdc-ks*` instances
+
+## Target Architecture
+
+```text
+S3 / online store WAL
+        |
+        v
+Shared Ingest
+  - read WAL once per store
+  - decode raft batches once
+  - own per-store ingest progress
+  - emit normalized region/keyspace updates
+        |
+        v
+Placement / Ownership
+  - keyspace -> owner state shard
+  - ownership epoch / lease
+        |
+        +----------------------+----------------------+
+        |                      |                      |
+        v                      v                      v
+State Shard A            State Shard B         Dedicated State Shard C
+  - region progress        - region progress     - region progress
+  - kv shards              - kv shards           - kv shards
+  - resolver               - resolver            - resolver
+  - ChangeData/Tikv        - ChangeData/Tikv     - ChangeData/Tikv
+        |                      |                      |
+        v                      v                      v
+     rep-pd-ks*             rep-pd-ks*            rep-pd-ks*
+        |                      |                      |
+        v                      v                      v
+     rep-cdc-ks*            rep-cdc-ks*           rep-cdc-ks*
+```
+
+## Core Design
+
+### 1. Keep dedicated `rep-cdc-ks*`
+
+`rep-cdc-ks*` can still be dedicated per keyspace.
+
+That does not imply S3 fanout as long as:
+
+- only the shared ingest layer reads bottom WAL
+- `rep-cdc-ks*` continues consuming `ChangeData` from the keyspace owner shard instead of reading WAL directly
+
+### 2. Separate ingest state from serve/apply state
+
+Phase 2 requires a clear ownership split:
+
+- shared ingest state:
+  - per-store replay checkpoints
+  - WAL decode / normalization pipeline
+- owner shard state:
+  - `keyspace_states`
+  - `region_progresses`
+  - materialized kv shards
+  - resolver / downstream registration state
+
+This split must be visible in code, not only in docs.
+
+### 3. Keep `rep-pd-ks*` as discovery/control plane
+
+`rep-cdc-ks*` should continue discovering its upstream through `rep-pd-ks*`.
+
+That means:
+
+- `rep-cdc-ks*` does not need direct knowledge of placement
+- only the current owner shard heartbeats its store/regions into the keyspace's `rep-pd-ks*`
+- migration is implemented by ownership transfer plus heartbeat handoff
+
+### 4. Add ownership control
+
+Phase 2 needs an explicit ownership source of truth:
+
+- `keyspace_id -> owner state shard`
+- ownership epoch / lease to prevent double owners
+
+The owner shard is the only shard allowed to:
+
+- serve `ChangeData` / `Tikv` for the keyspace
+- heartbeat the keyspace topology into `rep-pd-ks*`
+- advance resolver state for that keyspace
+
+### 5. Keep replay normalization before routing
+
+Routing should happen after WAL decode yields enough information to identify:
+
+- store
+- region
+- keyspace
+- normalized change batch
+
+This avoids rereading WAL in multiple owner shards.
+
+## Component Responsibilities
+
+### Shared Ingest
+
+- own store-level replay checkpoints
+- fetch WAL from online stores and S3
+- decode WAL once
+- recover `region_id` and `keyspace_id`
+- produce normalized update batches
+- never serve CDC gRPC directly to `rep-cdc-ks*`
+
+### State Shard
+
+- own assigned keyspaces
+- maintain region progress and materialized kv shards
+- expose `ChangeData` and `Tikv` services
+- manage downstream registrations and resolver state
+- report owned topology to `rep-pd-ks*`
+
+### Placement Controller
+
+- assign keyspaces to owner state shards
+- track ownership epoch / lease
+- coordinate migration and failover
+
+### `rep-pd-ks*`
+
+- remain the keyspace-scoped discovery/control plane
+- expose store and region topology for the current owner shard
+- provide CDC-side TSO for resolved-ts advancement
+
+### `rep-cdc-ks*`
+
+- remain tenant-scoped CDC consumer
+- discover upstream from `rep-pd-ks*`
+- open `ChangeData` streams to the current owner shard
+- manage downstream sink behavior
+
+## State Model
+
+### Shared ingest state
+
+- per-store progress
+  - `store_id`
+  - `epoch`
+  - `offset`
+
+### Owner shard state
+
+- per-keyspace control state
+- per-region progress
+- per-region materialized shard data
+- downstream registration and pending event state
+- resolver / tracked locks
+
+## Service Discovery
+
+`rep-cdc-ks*` should not discover owner shards directly from placement.
+
+Discovery flow:
+
+1. placement assigns `keyspace -> owner shard`
+2. owner shard heartbeats store/regions into `rep-pd-ks*`
+3. `rep-cdc-ks*` asks `rep-pd-ks*` for topology
+4. `rep-cdc-ks*` connects to the owner shard's advertised gRPC address
+
+## Migration / Failover
+
+Migration from shard A to shard B must follow this order:
+
+1. placement updates the owner with a higher ownership epoch
+2. shard A stops accepting new work for the keyspace
+3. shard B loads keyspace state and catches up from shared ingest
+4. shard B starts heartbeating topology to `rep-pd-ks*`
+5. shard A stops heartbeating the keyspace
+6. `rep-cdc-ks*` reconnects through normal PD discovery
+
+Hard requirement:
+
+- at most one owner shard may heartbeat a keyspace into `rep-pd-ks*` at a time
+
+## Rollout Strategy
+
+### Step 1
+
+Refactor current code so ingest-state and serve-state boundaries exist in types and access paths, while keeping persisted data format unchanged and runtime behavior unchanged.
+
+### Step 2
+
+Introduce an internal shared-ingest component that still lives in the same process/binary if needed.
+
+### Step 3
+
+Move replay checkpoints to shared ingest and route normalized region batches to owner shards.
+
+### Step 4
+
+Introduce explicit ownership/placement and enable multiple owner shards.
+
+### Step 5
+
+Move heavy tenants to dedicated owner shards while keeping `rep-cdc-ks*` dedicated.
+
+## Initial Implementation Slice
+
+The first code slice for this spec is intentionally small:
+
+- split current manifest/state semantics into:
+  - ingest checkpoint state
+  - serving keyspace state
+- route store replay checkpoint reads/writes through explicit shared-ingest helpers so store-progress ownership no longer lives as ad-hoc `MergedEngine` field access
+- introduce explicit owner-shard metadata/serving helpers so serving-side responsibilities are already separated into:
+  - serving keyspace metadata mutation
+  - serving-side region / CDC lookup
+- introduce a static in-process placement/discovery snapshot so future `keyspace -> owner shard -> discovery endpoint` state is explicit before any cross-worker routing exists:
+  - `KeyspacePlacement`
+  - `OwnerShardDiscovery`
+- keep behavior unchanged
+- keep on-disk format unchanged
+- keep S3/WAL layout unchanged
+- avoid any migration of existing persisted data
+
+## Current Foundation Status
+
+Implemented so far on the `cloud-engine` base:
+
+- persisted manifest state is now accessed through explicit ingest/serving accessors
+- store replay checkpoint reads/writes now flow through explicit shared-ingest helpers:
+  - `SharedIngestView`
+  - `SharedIngestState`
+- serving-side keyspace metadata and keyspace-to-region lookup now flow through explicit owner-shard helpers:
+  - `OwnerShardMetadataState`
+  - `OwnerShardMetadataView`
+  - `OwnerShardServingView`
+- owner-shard serving lookups are now routed through a serving-only boundary:
+  - `MergedEngine::get_region_progress(...)`
+  - `MergedEngine::owned_region_keyspace_id(...)`
+  - `MergedEngine::owned_keyspace_regions(...)`
+- `replication-worker` now carries an explicit static placement/discovery/controller model in code:
+  - `KeyspaceOwnership`
+  - `KeyspacePlacement`
+  - `OwnerShardDiscovery`
+  - `KeyspacePlacementState`
+  - `OwnedKeyspaceReporting`
+  - `PlacementControllerState`
+  - `PlacementPropagationPlan`
+  - `DiscoveryPlaneHandoffPlan`
+- the static placement model already encodes:
+  - owner epoch / lease
+  - owner-only reporting snapshots
+  - placement apply outcomes
+  - controller-side propagation plans
+  - the single-owner discovery-plane heartbeat invariant
+- these placement/controller types are intentionally static for now:
+  - they are test-covered
+  - they are not yet wired into `worker.rs` runtime behavior on the `cloud-engine` branch
+
+Still intentionally unchanged on the `cloud-engine` base:
+
+- `MergedEngine::update_wal(...)` runtime behavior
+- per-keyspace shard loading runtime behavior
+- `replication-worker` changefeed/register/report runtime behavior
+- current single-process runtime topology
+- S3/object WAL layout
+- manifest/on-disk file format
+- CDC wire protocol and downstream discovery flow
+- existing-data migration requirements
+
+Validation completed on the `cloud-engine` base:
+
+- persisted manifest accessor split:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
+- helper-only shared-ingest / owner-shard boundaries:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
+- static placement/discovery/controller model:
+  - `cargo test -p replication_worker placement --lib`
+- existing merged replay/recovery behavior:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- the persisted `MANIFEST` layout now also has a bytes-level compatibility regression:
+  - version / checksum header layout
+  - keyspace-state entry layout
+  - store-progress entry layout
+  - uncommitted-entry payload decode
+  - synced-target-ts payload
+
+Not yet implemented on the `cloud-engine` base:
+
+- `SharedIngestBatch` / normalized region-update batch routing
+- explicit owner-shard load-plan extraction
+- runtime `worker.rs` ownership/placement gating
+- runtime owner-only heartbeat/changefeed/register guards
+- multi-worker handoff execution
+
+## Data Safety Constraints
+
+Existing stored data must remain valid without migration in the initial Phase 2 work.
+
+Stronger rule:
+
+- existing stored data must remain valid without migration throughout the planned Phase 2 architecture
+- if a future extension ever needs a format evolution, it must be introduced as backward-compatible coexistence rather than as a required migration step
+
+The first implementation slice must not change:
+
+- S3 WAL object layout
+- WAL replay source format
+- `MergedEngine` persisted file format
+- existing `replication-worker` / `rep-cdc` wire protocol
+
+This implies:
+
+- first changes must be in-memory refactors, naming cleanup, and accessor/interface restructuring
+- any future persisted-format change must be introduced explicitly with versioning and compatibility rules
+- any future persisted-format evolution must not make existing data migration a rollout prerequisite
+- no silent format drift is acceptable once existing data is in the field

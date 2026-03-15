@@ -17,7 +17,7 @@ mod wal_fetcher;
 mod wal_spool;
 mod worker;
 
-use std::sync::Arc;
+use std::{collections::hash_map::Entry, sync::Arc};
 
 use api_version::ApiV2;
 use apply_observer::is_index_key;
@@ -222,6 +222,471 @@ impl KeyspaceStates {
 
     pub(crate) fn is_provisioned(&self) -> bool {
         self.pd_sts_name.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnershipLeaseMode {
+    StaticInProcess,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyspaceOwnership {
+    pub(crate) keyspace_id: u32,
+    pub(crate) owner_store_id: u64,
+    pub(crate) owner_epoch: u64,
+    pub(crate) lease_mode: OwnershipLeaseMode,
+}
+
+impl KeyspaceOwnership {
+    pub(crate) fn new_local(keyspace_id: u32, owner_store_id: u64) -> Self {
+        Self {
+            keyspace_id,
+            owner_store_id,
+            owner_epoch: 0,
+            lease_mode: OwnershipLeaseMode::StaticInProcess,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerShardDiscovery {
+    pub(crate) advertise_addr: String,
+    pub(crate) grpc_addr: String,
+}
+
+impl OwnerShardDiscovery {
+    pub(crate) fn new_local(config: &ReplicationWorkerConfig) -> Self {
+        Self {
+            advertise_addr: config.advertise_addr.clone(),
+            grpc_addr: config.grpc_addr.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyspacePlacement {
+    pub(crate) ownership: KeyspaceOwnership,
+    pub(crate) discovery: OwnerShardDiscovery,
+}
+
+impl KeyspacePlacement {
+    pub(crate) fn new_local(keyspace_id: u32, config: &ReplicationWorkerConfig) -> Self {
+        Self {
+            ownership: KeyspaceOwnership::new_local(
+                keyspace_id,
+                config.merged_engine.merged_store_id,
+            ),
+            discovery: OwnerShardDiscovery::new_local(config),
+        }
+    }
+
+    pub(crate) fn is_owned_by_store(&self, store_id: u64) -> bool {
+        self.ownership.owner_store_id == store_id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedKeyspaceReporting {
+    placement: KeyspacePlacement,
+}
+
+impl OwnedKeyspaceReporting {
+    pub(crate) fn new(placement: KeyspacePlacement) -> Self {
+        Self { placement }
+    }
+
+    pub(crate) fn placement(&self) -> &KeyspacePlacement {
+        &self.placement
+    }
+
+    pub(crate) fn keyspace_id(&self) -> u32 {
+        self.placement.ownership.keyspace_id
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeyspacePlacementState {
+    placements: HashMap<u32, KeyspacePlacement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementApplyResult {
+    Inserted,
+    Unchanged,
+    Replaced,
+    RejectedStale,
+    RejectedConflict,
+}
+
+impl KeyspacePlacementState {
+    pub(crate) fn get(&self, keyspace_id: u32) -> Option<&KeyspacePlacement> {
+        self.placements.get(&keyspace_id)
+    }
+
+    pub(crate) fn snapshot(&self, keyspace_id: u32) -> Option<KeyspacePlacement> {
+        self.get(keyspace_id).cloned()
+    }
+
+    pub(crate) fn contains_keyspace(&self, keyspace_id: u32) -> bool {
+        self.placements.contains_key(&keyspace_id)
+    }
+
+    pub(crate) fn apply(&mut self, placement: KeyspacePlacement) -> PlacementApplyResult {
+        match self.placements.entry(placement.ownership.keyspace_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(placement);
+                PlacementApplyResult::Inserted
+            }
+            Entry::Occupied(mut entry) => {
+                let current = entry.get();
+                if current == &placement {
+                    return PlacementApplyResult::Unchanged;
+                }
+                if placement.ownership.owner_epoch < current.ownership.owner_epoch {
+                    return PlacementApplyResult::RejectedStale;
+                }
+                if placement.ownership.owner_epoch == current.ownership.owner_epoch {
+                    return PlacementApplyResult::RejectedConflict;
+                }
+                entry.insert(placement);
+                PlacementApplyResult::Replaced
+            }
+        }
+    }
+
+    pub(crate) fn record_local(
+        &mut self,
+        keyspace_id: u32,
+        config: &ReplicationWorkerConfig,
+    ) -> PlacementApplyResult {
+        self.apply(KeyspacePlacement::new_local(keyspace_id, config))
+    }
+
+    pub(crate) fn remove(&mut self, keyspace_id: u32) -> Option<KeyspacePlacement> {
+        self.placements.remove(&keyspace_id)
+    }
+
+    pub(crate) fn owner_reporting(
+        &self,
+        keyspace_id: u32,
+        local_store_id: u64,
+    ) -> Option<OwnedKeyspaceReporting> {
+        let placement = self.snapshot(keyspace_id)?;
+        placement
+            .is_owned_by_store(local_store_id)
+            .then_some(OwnedKeyspaceReporting::new(placement))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlacementControllerState {
+    desired: KeyspacePlacementState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementPropagationKind {
+    Noop,
+    Bootstrap,
+    Refresh,
+    Handoff,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementPropagationStep {
+    PrepareNewOwner {
+        keyspace_id: u32,
+        owner_store_id: u64,
+        owner_epoch: u64,
+    },
+    FreezeOldOwner {
+        keyspace_id: u32,
+        owner_store_id: u64,
+        owner_epoch: u64,
+    },
+    CommitDesiredPlacement {
+        keyspace_id: u32,
+        owner_store_id: u64,
+        owner_epoch: u64,
+    },
+    ActivateNewOwner {
+        keyspace_id: u32,
+        owner_store_id: u64,
+        owner_epoch: u64,
+    },
+    RefreshOwnerDiscovery {
+        keyspace_id: u32,
+        owner_store_id: u64,
+        owner_epoch: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementPropagationPlan {
+    pub(crate) apply_result: PlacementApplyResult,
+    pub(crate) kind: PlacementPropagationKind,
+    pub(crate) previous: Option<KeyspacePlacement>,
+    pub(crate) next: KeyspacePlacement,
+    pub(crate) steps: Vec<PlacementPropagationStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoveryPlaneHandoffStep {
+    StartHeartbeats {
+        keyspace_id: u32,
+        owner_store_id: u64,
+        owner_epoch: u64,
+    },
+    StopHeartbeats {
+        keyspace_id: u32,
+        owner_store_id: u64,
+        owner_epoch: u64,
+    },
+    RefreshHeartbeats {
+        keyspace_id: u32,
+        owner_store_id: u64,
+        owner_epoch: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoveryPlaneHandoffPlan {
+    pub(crate) keyspace_id: u32,
+    pub(crate) previous_owner_store_id: Option<u64>,
+    pub(crate) next_owner_store_id: Option<u64>,
+    pub(crate) steps: Vec<DiscoveryPlaneHandoffStep>,
+}
+
+impl DiscoveryPlaneHandoffPlan {
+    pub(crate) fn max_concurrent_heartbeat_owners(&self) -> usize {
+        let mut active_owners = std::collections::BTreeSet::new();
+        if let Some(previous_owner_store_id) = self.previous_owner_store_id {
+            active_owners.insert(previous_owner_store_id);
+        }
+        let mut max_owners = active_owners.len();
+        for step in &self.steps {
+            match step {
+                DiscoveryPlaneHandoffStep::StartHeartbeats { owner_store_id, .. } => {
+                    active_owners.insert(*owner_store_id);
+                }
+                DiscoveryPlaneHandoffStep::StopHeartbeats { owner_store_id, .. } => {
+                    active_owners.remove(owner_store_id);
+                }
+                DiscoveryPlaneHandoffStep::RefreshHeartbeats { owner_store_id, .. } => {
+                    active_owners.insert(*owner_store_id);
+                }
+            }
+            max_owners = max_owners.max(active_owners.len());
+        }
+        max_owners
+    }
+}
+
+impl PlacementPropagationPlan {
+    pub(crate) fn discovery_plane_handoff_plan(&self) -> DiscoveryPlaneHandoffPlan {
+        let keyspace_id = self.next.ownership.keyspace_id;
+        let previous_owner_store_id = self.previous.as_ref().map(|p| p.ownership.owner_store_id);
+        let next_owner_store_id = Some(self.next.ownership.owner_store_id);
+        let mut steps = vec![];
+        match self.kind {
+            PlacementPropagationKind::Noop => {}
+            PlacementPropagationKind::Bootstrap => {
+                steps.push(DiscoveryPlaneHandoffStep::StartHeartbeats {
+                    keyspace_id,
+                    owner_store_id: self.next.ownership.owner_store_id,
+                    owner_epoch: self.next.ownership.owner_epoch,
+                });
+            }
+            PlacementPropagationKind::Refresh => {
+                steps.push(DiscoveryPlaneHandoffStep::RefreshHeartbeats {
+                    keyspace_id,
+                    owner_store_id: self.next.ownership.owner_store_id,
+                    owner_epoch: self.next.ownership.owner_epoch,
+                });
+            }
+            PlacementPropagationKind::Handoff => {
+                if let Some(previous) = &self.previous {
+                    steps.push(DiscoveryPlaneHandoffStep::StopHeartbeats {
+                        keyspace_id: previous.ownership.keyspace_id,
+                        owner_store_id: previous.ownership.owner_store_id,
+                        owner_epoch: previous.ownership.owner_epoch,
+                    });
+                }
+                steps.push(DiscoveryPlaneHandoffStep::StartHeartbeats {
+                    keyspace_id,
+                    owner_store_id: self.next.ownership.owner_store_id,
+                    owner_epoch: self.next.ownership.owner_epoch,
+                });
+            }
+        }
+        DiscoveryPlaneHandoffPlan {
+            keyspace_id,
+            previous_owner_store_id,
+            next_owner_store_id,
+            steps,
+        }
+    }
+}
+
+impl PlacementControllerState {
+    pub(crate) fn desired_placement(&self, keyspace_id: u32) -> Option<&KeyspacePlacement> {
+        self.desired.get(keyspace_id)
+    }
+
+    pub(crate) fn desired_snapshot(&self, keyspace_id: u32) -> Option<KeyspacePlacement> {
+        self.desired.snapshot(keyspace_id)
+    }
+
+    pub(crate) fn apply_desired(&mut self, placement: KeyspacePlacement) -> PlacementApplyResult {
+        self.apply_desired_with_plan(placement).apply_result
+    }
+
+    pub(crate) fn apply_desired_with_plan(
+        &mut self,
+        placement: KeyspacePlacement,
+    ) -> PlacementPropagationPlan {
+        let previous = self.desired.snapshot(placement.ownership.keyspace_id);
+        let apply_result = self.desired.apply(placement.clone());
+        let (kind, steps) = Self::build_propagation_steps(&previous, &placement, apply_result);
+        PlacementPropagationPlan {
+            apply_result,
+            kind,
+            previous,
+            next: placement,
+            steps,
+        }
+    }
+
+    fn build_propagation_steps(
+        previous: &Option<KeyspacePlacement>,
+        next: &KeyspacePlacement,
+        apply_result: PlacementApplyResult,
+    ) -> (PlacementPropagationKind, Vec<PlacementPropagationStep>) {
+        match apply_result {
+            PlacementApplyResult::Unchanged => (PlacementPropagationKind::Noop, vec![]),
+            PlacementApplyResult::RejectedStale | PlacementApplyResult::RejectedConflict => {
+                (PlacementPropagationKind::Noop, vec![])
+            }
+            PlacementApplyResult::Inserted => (
+                PlacementPropagationKind::Bootstrap,
+                vec![
+                    PlacementPropagationStep::CommitDesiredPlacement {
+                        keyspace_id: next.ownership.keyspace_id,
+                        owner_store_id: next.ownership.owner_store_id,
+                        owner_epoch: next.ownership.owner_epoch,
+                    },
+                    PlacementPropagationStep::ActivateNewOwner {
+                        keyspace_id: next.ownership.keyspace_id,
+                        owner_store_id: next.ownership.owner_store_id,
+                        owner_epoch: next.ownership.owner_epoch,
+                    },
+                    PlacementPropagationStep::RefreshOwnerDiscovery {
+                        keyspace_id: next.ownership.keyspace_id,
+                        owner_store_id: next.ownership.owner_store_id,
+                        owner_epoch: next.ownership.owner_epoch,
+                    },
+                ],
+            ),
+            PlacementApplyResult::Replaced => {
+                let Some(previous) = previous else {
+                    return (PlacementPropagationKind::Noop, vec![]);
+                };
+                if previous.ownership.owner_store_id == next.ownership.owner_store_id {
+                    (
+                        PlacementPropagationKind::Refresh,
+                        vec![
+                            PlacementPropagationStep::CommitDesiredPlacement {
+                                keyspace_id: next.ownership.keyspace_id,
+                                owner_store_id: next.ownership.owner_store_id,
+                                owner_epoch: next.ownership.owner_epoch,
+                            },
+                            PlacementPropagationStep::RefreshOwnerDiscovery {
+                                keyspace_id: next.ownership.keyspace_id,
+                                owner_store_id: next.ownership.owner_store_id,
+                                owner_epoch: next.ownership.owner_epoch,
+                            },
+                        ],
+                    )
+                } else {
+                    (
+                        PlacementPropagationKind::Handoff,
+                        vec![
+                            PlacementPropagationStep::PrepareNewOwner {
+                                keyspace_id: next.ownership.keyspace_id,
+                                owner_store_id: next.ownership.owner_store_id,
+                                owner_epoch: next.ownership.owner_epoch,
+                            },
+                            PlacementPropagationStep::FreezeOldOwner {
+                                keyspace_id: previous.ownership.keyspace_id,
+                                owner_store_id: previous.ownership.owner_store_id,
+                                owner_epoch: previous.ownership.owner_epoch,
+                            },
+                            PlacementPropagationStep::CommitDesiredPlacement {
+                                keyspace_id: next.ownership.keyspace_id,
+                                owner_store_id: next.ownership.owner_store_id,
+                                owner_epoch: next.ownership.owner_epoch,
+                            },
+                            PlacementPropagationStep::ActivateNewOwner {
+                                keyspace_id: next.ownership.keyspace_id,
+                                owner_store_id: next.ownership.owner_store_id,
+                                owner_epoch: next.ownership.owner_epoch,
+                            },
+                            PlacementPropagationStep::RefreshOwnerDiscovery {
+                                keyspace_id: next.ownership.keyspace_id,
+                                owner_store_id: next.ownership.owner_store_id,
+                                owner_epoch: next.ownership.owner_epoch,
+                            },
+                        ],
+                    )
+                }
+            }
+        }
+    }
+
+    pub(crate) fn plan_desired_change(
+        &self,
+        placement: KeyspacePlacement,
+    ) -> PlacementPropagationPlan {
+        let previous = self.desired.snapshot(placement.ownership.keyspace_id);
+        let apply_result = match &previous {
+            None => PlacementApplyResult::Inserted,
+            Some(current) if current == &placement => PlacementApplyResult::Unchanged,
+            Some(current) if placement.ownership.owner_epoch < current.ownership.owner_epoch => {
+                PlacementApplyResult::RejectedStale
+            }
+            Some(current) if placement.ownership.owner_epoch == current.ownership.owner_epoch => {
+                PlacementApplyResult::RejectedConflict
+            }
+            Some(_) => PlacementApplyResult::Replaced,
+        };
+        let (kind, steps) = Self::build_propagation_steps(&previous, &placement, apply_result);
+        PlacementPropagationPlan {
+            apply_result,
+            kind,
+            previous,
+            next: placement,
+            steps,
+        }
+    }
+
+    pub(crate) fn plan_handoff(
+        &self,
+        placement: KeyspacePlacement,
+    ) -> Option<PlacementPropagationPlan> {
+        let plan = self.plan_desired_change(placement);
+        (plan.kind == PlacementPropagationKind::Handoff).then_some(plan)
+    }
+
+    pub(crate) fn owned_keyspaces_for_store(&self, store_id: u64) -> Vec<u32> {
+        let mut keyspace_ids: Vec<_> = self
+            .desired
+            .placements
+            .values()
+            .filter(|placement| placement.is_owned_by_store(store_id))
+            .map(|placement| placement.ownership.keyspace_id)
+            .collect();
+        keyspace_ids.sort_unstable();
+        keyspace_ids
     }
 }
 
@@ -1092,5 +1557,314 @@ fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
         secondaries: lock.take_secondaries().into_iter().collect(),
         duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
         is_txn_file: lock.get_is_txn_file(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keyspace_placement_local_snapshot_keeps_owner_and_discovery() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let placement = KeyspacePlacement::new_local(416975, &config);
+
+        assert_eq!(placement.ownership.keyspace_id, 416975);
+        assert_eq!(placement.ownership.owner_store_id, 2048);
+        assert_eq!(placement.ownership.owner_epoch, 0);
+        assert_eq!(
+            placement.ownership.lease_mode,
+            OwnershipLeaseMode::StaticInProcess
+        );
+        assert_eq!(placement.discovery.grpc_addr, "127.0.0.1:20176");
+        assert_eq!(
+            placement.discovery.advertise_addr,
+            "replication-worker-0:20176"
+        );
+    }
+
+    #[test]
+    fn test_keyspace_placement_state_tracks_local_placements() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let mut placements = KeyspacePlacementState::default();
+        assert_eq!(
+            placements.record_local(7, &config),
+            PlacementApplyResult::Inserted
+        );
+        assert_eq!(
+            placements.record_local(9, &config),
+            PlacementApplyResult::Inserted
+        );
+        let first = placements.snapshot(7).unwrap();
+        let second = placements.snapshot(9).unwrap();
+
+        assert_eq!(placements.snapshot(7), Some(first));
+        assert_eq!(placements.snapshot(9), Some(second));
+        assert!(placements.contains_keyspace(7));
+        assert!(placements.remove(7).is_some());
+        assert!(!placements.contains_keyspace(7));
+        assert!(placements.snapshot(7).is_none());
+    }
+
+    #[test]
+    fn test_keyspace_placement_state_creates_owner_reporting_snapshot() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let mut placements = KeyspacePlacementState::default();
+        assert_eq!(
+            placements.record_local(11, &config),
+            PlacementApplyResult::Inserted
+        );
+        let placement = placements.snapshot(11).unwrap();
+        let reporting = placements.owner_reporting(11, 2048).unwrap();
+
+        assert_eq!(reporting.keyspace_id(), 11);
+        assert_eq!(reporting.placement(), &placement);
+        assert!(placements.owner_reporting(11, 4096).is_none());
+        assert!(placements.owner_reporting(12, 2048).is_none());
+    }
+
+    #[test]
+    fn test_keyspace_placement_state_applies_epoch_rules() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let mut placements = KeyspacePlacementState::default();
+        let mut base = KeyspacePlacement::new_local(13, &config);
+        base.ownership.owner_epoch = 3;
+        assert_eq!(
+            placements.apply(base.clone()),
+            PlacementApplyResult::Inserted
+        );
+        assert_eq!(
+            placements.apply(base.clone()),
+            PlacementApplyResult::Unchanged
+        );
+
+        let mut stale = base.clone();
+        stale.ownership.owner_epoch = 2;
+        assert_eq!(placements.apply(stale), PlacementApplyResult::RejectedStale);
+
+        let mut conflict = base.clone();
+        conflict.discovery.grpc_addr = "127.0.0.1:30176".to_string();
+        assert_eq!(
+            placements.apply(conflict),
+            PlacementApplyResult::RejectedConflict
+        );
+
+        let mut newer = base.clone();
+        newer.ownership.owner_epoch = 4;
+        newer.discovery.grpc_addr = "127.0.0.1:40176".to_string();
+        assert_eq!(
+            placements.apply(newer.clone()),
+            PlacementApplyResult::Replaced
+        );
+        assert_eq!(placements.snapshot(13), Some(newer));
+    }
+
+    #[test]
+    fn test_placement_controller_state_tracks_desired_owner_store() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let mut controller = PlacementControllerState::default();
+        assert_eq!(
+            controller.apply_desired(KeyspacePlacement::new_local(7, &config)),
+            PlacementApplyResult::Inserted
+        );
+        assert_eq!(
+            controller.apply_desired(KeyspacePlacement::new_local(9, &config)),
+            PlacementApplyResult::Inserted
+        );
+
+        let mut remote = KeyspacePlacement::new_local(11, &config);
+        remote.ownership.owner_store_id = 4096;
+        remote.ownership.owner_epoch = 1;
+        remote.discovery.grpc_addr = "127.0.0.1:30176".to_string();
+        remote.discovery.advertise_addr = "replication-worker-1:20176".to_string();
+        assert_eq!(
+            controller.apply_desired(remote.clone()),
+            PlacementApplyResult::Inserted
+        );
+
+        assert_eq!(controller.owned_keyspaces_for_store(2048), vec![7, 9]);
+        assert_eq!(controller.owned_keyspaces_for_store(4096), vec![11]);
+        assert_eq!(controller.desired_snapshot(11), Some(remote));
+        assert!(controller.desired_placement(99).is_none());
+    }
+
+    #[test]
+    fn test_placement_controller_state_builds_bootstrap_refresh_and_handoff_plans() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let mut controller = PlacementControllerState::default();
+        let bootstrap =
+            controller.apply_desired_with_plan(KeyspacePlacement::new_local(7, &config));
+        assert_eq!(bootstrap.apply_result, PlacementApplyResult::Inserted);
+        assert_eq!(bootstrap.kind, PlacementPropagationKind::Bootstrap);
+        assert_eq!(
+            bootstrap.steps,
+            vec![
+                PlacementPropagationStep::CommitDesiredPlacement {
+                    keyspace_id: 7,
+                    owner_store_id: 2048,
+                    owner_epoch: 0,
+                },
+                PlacementPropagationStep::ActivateNewOwner {
+                    keyspace_id: 7,
+                    owner_store_id: 2048,
+                    owner_epoch: 0,
+                },
+                PlacementPropagationStep::RefreshOwnerDiscovery {
+                    keyspace_id: 7,
+                    owner_store_id: 2048,
+                    owner_epoch: 0,
+                },
+            ]
+        );
+        let bootstrap_discovery = bootstrap.discovery_plane_handoff_plan();
+        assert_eq!(
+            bootstrap_discovery.steps,
+            vec![DiscoveryPlaneHandoffStep::StartHeartbeats {
+                keyspace_id: 7,
+                owner_store_id: 2048,
+                owner_epoch: 0,
+            }]
+        );
+        assert_eq!(bootstrap_discovery.max_concurrent_heartbeat_owners(), 1);
+
+        let mut refresh = KeyspacePlacement::new_local(7, &config);
+        refresh.ownership.owner_epoch = 1;
+        let refresh = controller.apply_desired_with_plan(refresh);
+        assert_eq!(refresh.apply_result, PlacementApplyResult::Replaced);
+        assert_eq!(refresh.kind, PlacementPropagationKind::Refresh);
+        assert_eq!(
+            refresh.steps,
+            vec![
+                PlacementPropagationStep::CommitDesiredPlacement {
+                    keyspace_id: 7,
+                    owner_store_id: 2048,
+                    owner_epoch: 1,
+                },
+                PlacementPropagationStep::RefreshOwnerDiscovery {
+                    keyspace_id: 7,
+                    owner_store_id: 2048,
+                    owner_epoch: 1,
+                },
+            ]
+        );
+        let refresh_discovery = refresh.discovery_plane_handoff_plan();
+        assert_eq!(
+            refresh_discovery.steps,
+            vec![DiscoveryPlaneHandoffStep::RefreshHeartbeats {
+                keyspace_id: 7,
+                owner_store_id: 2048,
+                owner_epoch: 1,
+            }]
+        );
+        assert_eq!(refresh_discovery.max_concurrent_heartbeat_owners(), 1);
+
+        let mut handoff = KeyspacePlacement::new_local(7, &config);
+        handoff.ownership.owner_store_id = 4096;
+        handoff.ownership.owner_epoch = 2;
+        handoff.discovery.grpc_addr = "127.0.0.1:30176".to_string();
+        handoff.discovery.advertise_addr = "replication-worker-1:20176".to_string();
+        let handoff = controller.apply_desired_with_plan(handoff);
+        assert_eq!(handoff.apply_result, PlacementApplyResult::Replaced);
+        assert_eq!(handoff.kind, PlacementPropagationKind::Handoff);
+        assert_eq!(
+            handoff.steps,
+            vec![
+                PlacementPropagationStep::PrepareNewOwner {
+                    keyspace_id: 7,
+                    owner_store_id: 4096,
+                    owner_epoch: 2,
+                },
+                PlacementPropagationStep::FreezeOldOwner {
+                    keyspace_id: 7,
+                    owner_store_id: 2048,
+                    owner_epoch: 1,
+                },
+                PlacementPropagationStep::CommitDesiredPlacement {
+                    keyspace_id: 7,
+                    owner_store_id: 4096,
+                    owner_epoch: 2,
+                },
+                PlacementPropagationStep::ActivateNewOwner {
+                    keyspace_id: 7,
+                    owner_store_id: 4096,
+                    owner_epoch: 2,
+                },
+                PlacementPropagationStep::RefreshOwnerDiscovery {
+                    keyspace_id: 7,
+                    owner_store_id: 4096,
+                    owner_epoch: 2,
+                },
+            ]
+        );
+        let handoff_discovery = handoff.discovery_plane_handoff_plan();
+        assert_eq!(
+            handoff_discovery.steps,
+            vec![
+                DiscoveryPlaneHandoffStep::StopHeartbeats {
+                    keyspace_id: 7,
+                    owner_store_id: 2048,
+                    owner_epoch: 1,
+                },
+                DiscoveryPlaneHandoffStep::StartHeartbeats {
+                    keyspace_id: 7,
+                    owner_store_id: 4096,
+                    owner_epoch: 2,
+                },
+            ]
+        );
+        assert_eq!(handoff_discovery.max_concurrent_heartbeat_owners(), 1);
+    }
+
+    #[test]
+    fn test_placement_controller_state_rejects_stale_handoff_plan() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let mut controller = PlacementControllerState::default();
+        let mut current = KeyspacePlacement::new_local(22, &config);
+        current.ownership.owner_epoch = 5;
+        assert_eq!(
+            controller.apply_desired(current.clone()),
+            PlacementApplyResult::Inserted
+        );
+
+        let mut stale = current.clone();
+        stale.ownership.owner_store_id = 4096;
+        stale.ownership.owner_epoch = 4;
+        stale.discovery.grpc_addr = "127.0.0.1:30176".to_string();
+        stale.discovery.advertise_addr = "replication-worker-1:20176".to_string();
+        let plan = controller.plan_desired_change(stale);
+        assert_eq!(plan.apply_result, PlacementApplyResult::RejectedStale);
+        assert_eq!(plan.kind, PlacementPropagationKind::Noop);
+        assert!(plan.steps.is_empty());
+        assert!(plan.discovery_plane_handoff_plan().steps.is_empty());
+        assert_eq!(plan.discovery_plane_handoff_plan().max_concurrent_heartbeat_owners(), 1);
+        assert!(controller.plan_handoff(plan.next.clone()).is_none());
     }
 }

@@ -1,0 +1,72 @@
+# Shared CDC Phase 2 TODO
+
+## Phase 2 Foundation
+
+- [x] Keep `Phase 2 must not require existing data migration` as a hard constraint in all design and code steps
+- [x] Split current merged-engine persisted state into explicit ingest checkpoint state and serving keyspace state
+- [x] Stop accessing `Manifest` store/keyspace maps directly from `MergedEngine`; use dedicated accessors
+- [x] Add code comments documenting which state belongs to shared ingest vs owner shard
+- [x] Keep the first milestone storage-compatible with existing data; no persisted format change
+
+## Shared Ingest
+
+- [ ] Define a normalized region batch/update type emitted after WAL decode
+- [ ] Introduce an explicit in-process `SharedIngestBatch` boundary around WAL decode and checkpoint apply
+- [x] Introduce explicit shared-ingest checkpoint helpers around persisted store progress
+- [x] Route store-level replay progress reads/writes through explicit shared-ingest helpers in `MergedEngine`
+- [ ] Design the shared-ingest runtime loop and backpressure behavior
+- [ ] Decide whether Phase 2 shared ingest first ships in-process or as a separate runtime role
+
+## Owner State Shards
+
+- [x] Introduce explicit owner-shard metadata/serving helpers for serving keyspace metadata and region membership
+- [ ] Split per-keyspace shard loading from current one-worker `load_shards` flow
+- [x] Define owner-shard responsibilities explicitly in code at the helper/accessor boundary
+- [x] Define keyspace ownership data model with epoch/lease
+- [x] Separate owner-shard CDC serving state from shared ingest state
+
+## Placement / Discovery
+
+- [x] Introduce a no-behavior-change in-process placement/discovery snapshot: `keyspace -> { ownership, discovery }`
+- [x] Wrap the local placement table in an explicit `KeyspacePlacementState`
+- [x] Introduce an explicit owner-only reporting snapshot instead of reporting directly from raw placement state
+- [x] Encode explicit placement apply outcomes for future owner handoff: inserted / unchanged / replaced / stale / conflict
+- [x] Require local owner-store match before resolving an owner-reporting snapshot
+- [ ] Route owner-only changefeed creation and register-result entry points through `local_keyspace_reporting`
+- [x] Design the placement controller state model: `keyspace -> owner shard`
+- [x] Define how owner changes are propagated safely
+- [x] Keep `rep-pd-ks*` as discovery plane and document owner heartbeat handoff
+- [x] Define the ownership invariant: only one owner shard may heartbeat a keyspace
+
+## Migration / Failover
+
+- [ ] Design shard A -> shard B migration sequence
+- [ ] Define how to avoid dual ownership during migration
+- [ ] Define recovery behavior when owner shard dies mid-migration
+- [ ] Define re-registration expectations for `rep-cdc-ks*`
+
+## Performance / Safety
+
+- [ ] Measure S3 list/get amplification in today's architecture
+- [ ] Define expected S3 fanout budget before and after Phase 2
+- [ ] Add metrics for ingest lag, shard apply lag, ownership lag, and reconnect churn
+- [ ] Define tests for cross-keyspace isolation under heavy-tenant pressure
+
+## Dedicated CDC Reality
+
+- [ ] Validate operational limits when many `rep-cdc-ks*` remain dedicated
+- [ ] Quantify the next likely bottleneck: many `rep-pd-ks*` / `rep-cdc-ks*` instances
+- [ ] Decide whether multi-tenant PD/control-plane consolidation is a later phase
+
+## First Coding Milestone
+
+- [x] Complete the no-behavior-change state-model split in `merged_engine`
+- [x] Add focused tests around the new persisted-state access paths
+- [x] Run focused validation for the accessor split: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
+- [x] Keep the current `cloud-engine` runtime behavior intact while making Phase 2 boundaries explicit
+- [x] Run focused validation for the helper-only shared-ingest/owner-shard boundary: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
+- [x] Run focused validation for the static placement/discovery/controller model: `cargo test -p replication_worker placement --lib`
+- [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
+- [ ] Verify the first milestone does not change S3 layout, persisted file format, or CDC wire behavior
+- [ ] Verify the first milestone does not introduce any required existing-data migration path

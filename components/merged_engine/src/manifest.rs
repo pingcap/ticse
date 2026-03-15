@@ -160,6 +160,32 @@ impl Manifest {
         store_progress.offset = offset;
     }
 
+    pub(crate) fn ingest_store_progress(&self, store_id: u64) -> Option<StoreProgress> {
+        self.store_progresses.get(&store_id).copied()
+    }
+
+    pub(crate) fn ingest_store_progress_mut(
+        &mut self,
+        store_id: u64,
+    ) -> Option<&mut StoreProgress> {
+        self.store_progresses.get_mut(&store_id)
+    }
+
+    pub(crate) fn ensure_ingest_store_progress(&mut self, store_id: u64) -> StoreProgress {
+        *self
+            .store_progresses
+            .entry(store_id)
+            .or_insert_with(|| StoreProgress {
+                store_id,
+                epoch: 1,
+                offset: 0,
+            })
+    }
+
+    pub(crate) fn update_ingest_store_progress(&mut self, store_id: u64, epoch: u32, offset: u64) {
+        self.update_store_progress(store_id, epoch, offset);
+    }
+
     pub(crate) fn update_region_progresses(
         &mut self,
         region_progresses: &HashMap<u64 /* region_id */, RegionProgress>,
@@ -174,6 +200,30 @@ impl Manifest {
 
     pub(crate) fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Option<Bytes> {
         self.keyspace_states.insert(keyspace_id, states)
+    }
+
+    pub(crate) fn serving_keyspace_states(&self) -> &HashMap<u32, Bytes> {
+        &self.keyspace_states
+    }
+
+    pub(crate) fn serving_keyspace_ids(&self) -> Vec<u32> {
+        self.keyspace_states.keys().cloned().collect()
+    }
+
+    pub(crate) fn serving_keyspace_state(&self, keyspace_id: u32) -> Option<Bytes> {
+        self.keyspace_states.get(&keyspace_id).cloned()
+    }
+
+    pub(crate) fn upsert_serving_keyspace_state(
+        &mut self,
+        keyspace_id: u32,
+        states: Bytes,
+    ) -> Option<Bytes> {
+        self.set_keyspace_states(keyspace_id, states)
+    }
+
+    pub(crate) fn remove_serving_keyspace_state(&mut self, keyspace_id: u32) -> Option<Bytes> {
+        self.keyspace_states.remove(&keyspace_id)
     }
 }
 
@@ -264,7 +314,10 @@ mod tests {
     use collections::HashMap;
     use rfengine::RaftLogOp;
 
-    use crate::{RaftLogOpWithCounter, RegionProgress, Result, StoreProgress, manifest::Manifest};
+    use crate::{
+        RaftLogOpWithCounter, RegionProgress, Result, StoreProgress,
+        manifest::{CHANGESET_META_SIZE, CHANGESET_VERSION, Manifest, UncommittedEntries},
+    };
 
     #[test]
     fn test_manifest() -> Result<()> {
@@ -339,6 +392,77 @@ mod tests {
             );
             assert_eq!(manifest.synced_target_ts.into_inner(), 2000);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_manifest_phase2_accessors() -> Result<()> {
+        let dir = tempfile::Builder::new()
+            .prefix("manifest_phase2_accessors")
+            .tempdir()?;
+        let mut manifest = Manifest::open(dir.path())?;
+
+        let default_progress = manifest.ensure_ingest_store_progress(7);
+        assert_eq!(default_progress.store_id, 7);
+        assert_eq!(default_progress.epoch, 1);
+        assert_eq!(default_progress.offset, 0);
+
+        manifest.update_ingest_store_progress(7, 9, 11);
+        let persisted = manifest.ingest_store_progress(7).unwrap();
+        assert_eq!(persisted.epoch, 9);
+        assert_eq!(persisted.offset, 11);
+
+        manifest.upsert_serving_keyspace_state(42, "state-42".into());
+        assert_eq!(manifest.serving_keyspace_ids(), vec![42]);
+        assert_eq!(
+            manifest.serving_keyspace_state(42).unwrap().chunk(),
+            b"state-42"
+        );
+        assert_eq!(
+            manifest.remove_serving_keyspace_state(42).unwrap().chunk(),
+            b"state-42"
+        );
+        assert!(manifest.serving_keyspace_state(42).is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_manifest_persisted_layout_stays_compatible() -> Result<()> {
+        let dir = tempfile::Builder::new()
+            .prefix("manifest_layout_compatible")
+            .tempdir()?;
+        let mut manifest = Manifest::open(dir.path())?;
+        manifest.update_ingest_store_progress(9, 10, 11);
+        manifest.upsert_serving_keyspace_state(42, "state-42".into());
+        manifest.update_synced_target_ts(1234.into());
+        manifest.persist()?;
+
+        let file_data = std::fs::read(dir.path().join("MANIFEST"))?;
+        assert!(file_data.len() > CHANGESET_META_SIZE);
+        let content_length = file_data.len() - 4;
+        let mut content = &file_data[..content_length];
+        let checksum = (&file_data[content_length..]).get_u32_le();
+        assert_eq!(crc32fast::hash(content), checksum);
+
+        assert_eq!(content.get_u32_le(), CHANGESET_VERSION);
+        assert_eq!(content.get_u32_le(), 1);
+        assert_eq!(content.get_u32_le(), 42);
+        assert_eq!(content.get_u32_le(), "state-42".len() as u32);
+        assert_eq!(&content[..8], b"state-42");
+        content.advance(8);
+
+        assert_eq!(content.get_u32_le(), 1);
+        let store_progress = StoreProgress::decode(&mut content)?;
+        assert_eq!(store_progress.store_id, 9);
+        assert_eq!(store_progress.epoch, 10);
+        assert_eq!(store_progress.offset, 11);
+
+        let uncommitted_entries = UncommittedEntries::decode(&mut content)?;
+        assert!(uncommitted_entries.regions.is_empty());
+        assert_eq!(content.get_u64_le(), 1234);
+        assert!(!content.has_remaining());
+
         Ok(())
     }
 

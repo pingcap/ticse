@@ -428,6 +428,107 @@ impl RegionProgress {
     }
 }
 
+struct SharedIngestView<'a> {
+    manifest: &'a Manifest,
+}
+
+impl<'a> SharedIngestView<'a> {
+    fn new(manifest: &'a Manifest) -> Self {
+        Self { manifest }
+    }
+
+    fn store_progress(&self, store_id: u64) -> Option<StoreProgress> {
+        self.manifest.ingest_store_progress(store_id)
+    }
+}
+
+struct SharedIngestState<'a> {
+    manifest: &'a mut Manifest,
+}
+
+impl<'a> SharedIngestState<'a> {
+    fn new(manifest: &'a mut Manifest) -> Self {
+        Self { manifest }
+    }
+
+    fn ensure_store_progress(&mut self, store_id: u64) -> StoreProgress {
+        self.manifest.ensure_ingest_store_progress(store_id)
+    }
+
+    fn update_store_progress(&mut self, store_id: u64, epoch: u32, offset: u64) {
+        self.manifest
+            .update_ingest_store_progress(store_id, epoch, offset);
+    }
+}
+
+struct OwnerShardMetadataView<'a> {
+    manifest: &'a Manifest,
+}
+
+impl<'a> OwnerShardMetadataView<'a> {
+    fn new(manifest: &'a Manifest) -> Self {
+        Self { manifest }
+    }
+
+    fn keyspace_ids(&self) -> Vec<u32> {
+        self.manifest.serving_keyspace_ids()
+    }
+
+    fn keyspace_state(&self, keyspace_id: u32) -> Option<Bytes> {
+        self.manifest.serving_keyspace_state(keyspace_id)
+    }
+
+    fn keyspace_states(&self) -> &HashMap<u32, Bytes> {
+        self.manifest.serving_keyspace_states()
+    }
+}
+
+struct OwnerShardMetadataState<'a> {
+    manifest: &'a mut Manifest,
+}
+
+impl<'a> OwnerShardMetadataState<'a> {
+    fn new(manifest: &'a mut Manifest) -> Self {
+        Self { manifest }
+    }
+
+    fn upsert_keyspace_state(&mut self, keyspace_id: u32, states: Bytes) -> Option<Bytes> {
+        self.manifest
+            .upsert_serving_keyspace_state(keyspace_id, states)
+    }
+
+    fn remove_keyspace_state(&mut self, keyspace_id: u32) -> Option<Bytes> {
+        self.manifest.remove_serving_keyspace_state(keyspace_id)
+    }
+}
+
+struct OwnerShardServingView<'a> {
+    region_progresses: &'a HashMap<u64, RegionProgress>,
+}
+
+impl<'a> OwnerShardServingView<'a> {
+    fn new(region_progresses: &'a HashMap<u64, RegionProgress>) -> Self {
+        Self { region_progresses }
+    }
+
+    fn region_progress(&self, region_id: u64) -> Option<&'a RegionProgress> {
+        self.region_progresses.get(&region_id)
+    }
+
+    fn region_keyspace_id(&self, region_id: u64) -> Option<u32> {
+        self.region_progress(region_id).map(|progress| progress.keyspace_id)
+    }
+
+    fn keyspace_regions(&self, keyspace_id: u32) -> Vec<u64> {
+        self.region_progresses
+            .iter()
+            .filter_map(|(&region_id, progress)| {
+                (progress.keyspace_id == keyspace_id).then_some(region_id)
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct StoreProgress {
     pub store_id: u64,
@@ -748,9 +849,8 @@ impl MergedEngine {
     }
 
     pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Result<()> {
-        let old = self
-            .manifest
-            .set_keyspace_states(keyspace_id, states.clone());
+        let old = OwnerShardMetadataState::new(&mut self.manifest)
+            .upsert_keyspace_state(keyspace_id, states.clone());
         if old == Some(states.clone()) {
             return Ok(()); // no change
         }
@@ -762,15 +862,15 @@ impl MergedEngine {
         for shard_id in shards.into_iter().flatten() {
             self.appliers.remove(&shard_id);
         }
-        self.manifest.keyspace_states.remove(&keyspace_id);
+        OwnerShardMetadataState::new(&mut self.manifest).remove_keyspace_state(keyspace_id);
     }
 
     pub fn get_keyspaces(&self) -> Vec<u32> {
-        self.manifest.keyspace_states.keys().cloned().collect()
+        OwnerShardMetadataView::new(&self.manifest).keyspace_ids()
     }
 
     pub fn get_keyspace_states(&self, keyspace_id: u32) -> Option<Bytes> {
-        self.manifest.keyspace_states.get(&keyspace_id).cloned()
+        OwnerShardMetadataView::new(&self.manifest).keyspace_state(keyspace_id)
     }
 
     pub fn get_router(&self) -> RaftRouter {
@@ -1527,7 +1627,7 @@ impl MergedEngine {
     }
 
     pub fn get_region_progress(&self, region_id: u64) -> Option<&RegionProgress> {
-        self.region_progresses.get(&region_id)
+        OwnerShardServingView::new(&self.region_progresses).region_progress(region_id)
     }
 
     pub fn mut_region_progress(&mut self, region_id: u64) -> Option<&mut RegionProgress> {
@@ -1535,7 +1635,7 @@ impl MergedEngine {
     }
 
     pub fn get_store_progress(&self, store_id: u64) -> Option<StoreProgress> {
-        self.manifest.store_progresses.get(&store_id).cloned()
+        SharedIngestView::new(&self.manifest).store_progress(store_id)
     }
 
     /// Collects all known store progresses into `out`.
@@ -1545,19 +1645,11 @@ impl MergedEngine {
     }
 
     pub fn get_or_insert_store_progress(&mut self, store_id: u64) -> StoreProgress {
-        *self
-            .manifest
-            .store_progresses
-            .entry(store_id)
-            .or_insert_with(|| StoreProgress {
-                store_id,
-                epoch: 1,
-                offset: 0,
-            })
+        SharedIngestState::new(&mut self.manifest).ensure_store_progress(store_id)
     }
 
     pub fn update_store_progress(&mut self, store_id: u64, epoch: u32, offset: u64) {
-        self.manifest.update_store_progress(store_id, epoch, offset);
+        SharedIngestState::new(&mut self.manifest).update_store_progress(store_id, epoch, offset);
     }
 
     pub fn get_synced_target_ts(&self) -> TimeStamp {
@@ -1565,13 +1657,15 @@ impl MergedEngine {
     }
 
     pub fn get_keyspace_regions(&self, keyspace_id: u32) -> Vec<u64> {
-        let mut regions = Vec::new();
-        for (&region_id, progress) in &self.region_progresses {
-            if progress.keyspace_id == keyspace_id {
-                regions.push(region_id);
-            }
-        }
-        regions
+        OwnerShardServingView::new(&self.region_progresses).keyspace_regions(keyspace_id)
+    }
+
+    pub fn owned_region_keyspace_id(&self, region_id: u64) -> Option<u32> {
+        OwnerShardServingView::new(&self.region_progresses).region_keyspace_id(region_id)
+    }
+
+    pub fn owned_keyspace_regions(&self, keyspace_id: u32) -> Vec<u64> {
+        self.get_keyspace_regions(keyspace_id)
     }
 
     pub fn update_wal<R: io::Read>(
@@ -1583,7 +1677,7 @@ impl MergedEngine {
         reader: R,
     ) -> Result<()> {
         let merged_store_id = self.merged_store_id();
-        if let Some(store_progress) = self.manifest.store_progresses.get(&store_id) {
+        if let Some(store_progress) = SharedIngestView::new(&self.manifest).store_progress(store_id) {
             if store_progress.epoch != epoch_id || store_progress.offset != start_off {
                 let err_msg = format!(
                     "store {} expect ({}, {}), got ({}, {}), end_off: {}",
@@ -1666,8 +1760,7 @@ impl MergedEngine {
                 self.updated_regions.insert(region_id);
             }
         }
-        self.manifest
-            .update_store_progress(store_id, epoch_id, end_off);
+        SharedIngestState::new(&mut self.manifest).update_store_progress(store_id, epoch_id, end_off);
         Ok(())
     }
 
@@ -2679,5 +2772,61 @@ mod regions_raft_progress_tests {
         assert!(progress.update(42, &a));
         assert!(progress.update(42, &b));
         assert!(!progress.update(42, &a));
+    }
+}
+
+#[cfg(test)]
+mod phase2_view_tests {
+    use bytes::Bytes;
+
+    use super::*;
+
+    #[test]
+    fn test_owner_shard_views_track_metadata_and_serving_regions() {
+        let dir = tempfile::Builder::new()
+            .prefix("merged_engine_owner_shard_views")
+            .tempdir()
+            .unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap();
+
+        OwnerShardMetadataState::new(&mut manifest).upsert_keyspace_state(42, "ks-42".into());
+
+        let mut region_progresses = HashMap::default();
+        region_progresses.insert(101, RegionProgress::new(42, 101));
+        region_progresses.insert(102, RegionProgress::new(42, 102));
+        region_progresses.insert(201, RegionProgress::new(7, 201));
+
+        let metadata = OwnerShardMetadataView::new(&manifest);
+        let mut keyspaces = metadata.keyspace_ids();
+        keyspaces.sort_unstable();
+        assert_eq!(keyspaces, vec![42]);
+        assert_eq!(metadata.keyspace_state(42), Some(Bytes::from_static(b"ks-42")));
+
+        let serving = OwnerShardServingView::new(&region_progresses);
+        let mut regions = serving.keyspace_regions(42);
+        regions.sort_unstable();
+        assert_eq!(regions, vec![101, 102]);
+        assert_eq!(serving.region_keyspace_id(101), Some(42));
+        assert_eq!(serving.region_progress(201).unwrap().keyspace_id, 7);
+    }
+
+    #[test]
+    fn test_shared_ingest_state_uses_manifest_accessors() {
+        let dir = tempfile::Builder::new()
+            .prefix("merged_engine_shared_ingest_state")
+            .tempdir()
+            .unwrap();
+        let mut manifest = Manifest::open(dir.path()).unwrap();
+
+        let mut state = SharedIngestState::new(&mut manifest);
+        let initial = state.ensure_store_progress(7);
+        assert_eq!(initial.store_id, 7);
+        assert_eq!(initial.epoch, 1);
+        assert_eq!(initial.offset, 0);
+
+        state.update_store_progress(7, 9, 11);
+        let view = SharedIngestView::new(&manifest);
+        assert_eq!(view.store_progress(7).unwrap().epoch, 9);
+        assert_eq!(view.store_progress(7).unwrap().offset, 11);
     }
 }
