@@ -20,7 +20,7 @@
 ## Owner State Shards
 
 - [x] Introduce explicit owner-shard metadata/serving helpers for serving keyspace metadata and region membership
-- [ ] Split per-keyspace shard loading from current one-worker `load_shards` flow
+- [x] Split per-keyspace shard loading from current one-worker `load_shards` flow
 - [x] Define owner-shard responsibilities explicitly in code at the helper/accessor boundary
 - [x] Define keyspace ownership data model with epoch/lease
 - [x] Separate owner-shard CDC serving state from shared ingest state
@@ -65,6 +65,7 @@
 - [x] Run focused validation for the accessor split: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - [x] Keep the current `cloud-engine` runtime behavior intact while making Phase 2 boundaries explicit
 - [x] Run focused validation for the helper-only shared-ingest/owner-shard boundary: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
+- [x] Run focused validation for owner-shard load-plan extraction on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - [x] Run focused validation for the static placement/discovery/controller model: `cargo test -p replication_worker placement --lib`
 - [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`

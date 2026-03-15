@@ -529,6 +529,61 @@ impl<'a> OwnerShardServingView<'a> {
     }
 }
 
+#[derive(Default)]
+struct OwnerShardLoadPlan {
+    metas: StdHashMap<u64 /* region_id */, ShardMeta>,
+}
+
+impl OwnerShardLoadPlan {
+    fn add_change_set(
+        &mut self,
+        engine_id: u64,
+        keyspace_states: &HashMap<u32, Bytes>,
+        cs: &ChangeSet,
+    ) {
+        debug_assert!(cs.has_snapshot());
+        let keyspace_id = get_keyspace_id_of_snapshot(cs.get_snapshot());
+        if !keyspace_states.contains_key(&keyspace_id) {
+            return;
+        }
+        let meta = ShardMeta::new(engine_id, cs);
+        info!("{} load shard meta: {:?}", meta.tag(), cs);
+        self.metas.insert(meta.id, meta);
+    }
+
+    fn add_pinned_change_set(
+        &mut self,
+        engine_id: u64,
+        keyspace_states: &HashMap<u32, Bytes>,
+        cs: &ChangeSet,
+        pinned_shard_policy: &dyn PinnedShardPolicy,
+    ) {
+        debug_assert!(cs.has_snapshot());
+        let snap = cs.get_snapshot();
+        let keyspace_id = get_keyspace_id_of_snapshot(snap);
+        if !keyspace_states.contains_key(&keyspace_id) {
+            return;
+        }
+        if !pinned_shard_policy.should_pin_snapshot(snap) {
+            return;
+        }
+        let meta = ShardMeta::new(engine_id, cs);
+        info!("{} load pinned shard meta: {:?}", meta.tag(), cs);
+        self.metas.insert(meta.id, meta);
+    }
+
+    fn into_metas(self) -> StdHashMap<u64 /* region_id */, ShardMeta> {
+        self.metas
+    }
+
+    fn into_keyspace_shard_metas(self, scope: KeyspaceShardMetaScope) -> KeyspaceShardMetas {
+        KeyspaceShardMetas {
+            scope,
+            metas: self.metas,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct StoreProgress {
     pub store_id: u64,
@@ -888,12 +943,13 @@ impl MergedEngine {
         keyspace_states: &HashMap<u32, Bytes>,
         tombstone_regions: Option<&HashMap<u64 /* region_id */, u32 /* keyspace_id */>>,
     ) -> Result<()> {
-        let metas = Self::load_all_shard_metas_impl(
+        let metas = Self::load_all_shard_load_plan_impl(
             ctx,
             &mut recoverer,
             keyspace_states,
             tombstone_regions,
-        )?;
+        )?
+        .into_metas();
         kv.load_shards(metas, recoverer, None)?;
         Ok(())
     }
@@ -913,68 +969,54 @@ impl MergedEngine {
             recoverer.iterate(|_| {})?;
             Ok(())
         });
-        let metas = Self::load_pinned_shard_metas_impl(
+        let metas = Self::load_pinned_shard_load_plan_impl(
             ctx,
             &mut recoverer,
             keyspace_states,
             tombstone_regions,
             pinned_shard_policy,
-        )?;
+        )?
+        .into_metas();
         kv.load_shards(metas, recoverer, None)?;
         Ok(())
     }
 
-    fn load_all_shard_metas_impl(
+    fn load_all_shard_load_plan_impl(
         ctx: &MergedEngineContext,
         recoverer: &mut RecoverHandler,
         keyspace_states: &HashMap<u32, Bytes>,
         tombstone_regions: Option<&HashMap<u64 /* region_id */, u32 /* keyspace_id */>>,
-    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
+    ) -> Result<OwnerShardLoadPlan> {
         let engine_id = ctx.config.merged_store_id;
-        let mut metas = StdHashMap::default();
+        let mut load_plan = OwnerShardLoadPlan::default();
         recoverer.iterate(|cs| {
             debug_assert!(cs.has_snapshot());
             if tombstone_regions.is_some_and(|x| x.contains_key(&cs.shard_id)) {
                 return;
             }
-            let keyspace_id = get_keyspace_id_of_snapshot(cs.get_snapshot());
-            if keyspace_states.contains_key(&keyspace_id) {
-                let meta = ShardMeta::new(engine_id, &cs);
-                info!("{} load shard meta: {:?}", meta.tag(), cs);
-                metas.insert(meta.id, meta);
-            }
+            load_plan.add_change_set(engine_id, keyspace_states, &cs);
         })?;
-        Ok(metas)
+        Ok(load_plan)
     }
 
-    fn load_pinned_shard_metas_impl(
+    fn load_pinned_shard_load_plan_impl(
         ctx: &MergedEngineContext,
         recoverer: &mut RecoverHandler,
         keyspace_states: &HashMap<u32, Bytes>,
         tombstone_regions: Option<&HashMap<u64 /* region_id */, u32 /* keyspace_id */>>,
         pinned_shard_policy: &dyn PinnedShardPolicy,
-    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
+    ) -> Result<OwnerShardLoadPlan> {
         let engine_id = ctx.config.merged_store_id;
-        let mut metas = StdHashMap::default();
+        let mut load_plan = OwnerShardLoadPlan::default();
         recoverer.iterate(|cs| {
             debug_assert!(cs.has_snapshot());
             if tombstone_regions.is_some_and(|x| x.contains_key(&cs.shard_id)) {
                 return;
             }
-
-            let snap = cs.get_snapshot();
-            let keyspace_id = get_keyspace_id_of_snapshot(snap);
-            if !keyspace_states.contains_key(&keyspace_id) {
-                return;
-            }
-            if pinned_shard_policy.should_pin_snapshot(snap) {
-                let meta = ShardMeta::new(engine_id, &cs);
-                info!("{} load pinned shard meta: {:?}", meta.tag(), cs);
-                metas.insert(meta.id, meta);
-            }
+            load_plan.add_pinned_change_set(engine_id, keyspace_states, &cs, pinned_shard_policy);
         })?;
 
-        Ok(metas)
+        Ok(load_plan)
     }
 
     pub fn load_all_shards(&self, keyspace_states: &HashMap<u32, Bytes>) -> Result<()> {
@@ -1055,7 +1097,10 @@ impl MergedEngine {
         let mut states = HashMap::with_capacity(1);
         states.insert(keyspace_id, Bytes::new());
         let mut recoverer = self.recover_handler.clone();
-        Self::load_all_shard_metas_impl(&self.ctx, &mut recoverer, &states, None)
+        Ok(
+            Self::load_all_shard_load_plan_impl(&self.ctx, &mut recoverer, &states, None)?
+                .into_metas(),
+        )
     }
 
     pub fn load_keyspace_pinned_shard_metas(
@@ -1066,13 +1111,14 @@ impl MergedEngine {
         let mut states = HashMap::with_capacity(1);
         states.insert(keyspace_id, Bytes::new());
         let mut recoverer = self.recover_handler.clone();
-        Self::load_pinned_shard_metas_impl(
+        Ok(Self::load_pinned_shard_load_plan_impl(
             &self.ctx,
             &mut recoverer,
             &states,
             None,
             pinned_shard_policy,
-        )
+        )?
+        .into_metas())
     }
 
     pub fn load_keyspace_shard_metas_for_load_mode(
@@ -1080,16 +1126,28 @@ impl MergedEngine {
         keyspace_id: u32,
     ) -> Result<KeyspaceShardMetas> {
         match &self.load_shards_mode {
-            LoadShardsMode::EagerAll => Ok(KeyspaceShardMetas {
-                scope: KeyspaceShardMetaScope::All,
-                metas: self.load_keyspace_all_shard_metas(keyspace_id)?,
-            }),
+            LoadShardsMode::EagerAll => {
+                let mut states = HashMap::with_capacity(1);
+                states.insert(keyspace_id, Bytes::new());
+                let mut recoverer = self.recover_handler.clone();
+                Ok(Self::load_all_shard_load_plan_impl(&self.ctx, &mut recoverer, &states, None)?
+                    .into_keyspace_shard_metas(KeyspaceShardMetaScope::All))
+            }
             LoadShardsMode::Lazy {
                 pinned_policy: policy,
-            } => Ok(KeyspaceShardMetas {
-                scope: KeyspaceShardMetaScope::Pinned,
-                metas: self.load_keyspace_pinned_shard_metas(keyspace_id, policy.as_ref())?,
-            }),
+            } => {
+                let mut states = HashMap::with_capacity(1);
+                states.insert(keyspace_id, Bytes::new());
+                let mut recoverer = self.recover_handler.clone();
+                Ok(Self::load_pinned_shard_load_plan_impl(
+                    &self.ctx,
+                    &mut recoverer,
+                    &states,
+                    None,
+                    policy.as_ref(),
+                )?
+                .into_keyspace_shard_metas(KeyspaceShardMetaScope::Pinned))
+            }
         }
     }
 
@@ -2778,8 +2836,43 @@ mod regions_raft_progress_tests {
 #[cfg(test)]
 mod phase2_view_tests {
     use bytes::Bytes;
+    use kvenginepb::{ChangeSet, Snapshot};
 
     use super::*;
+
+    #[derive(Default)]
+    struct AlwaysPinSnapshotPolicy;
+
+    impl PinnedShardPolicy for AlwaysPinSnapshotPolicy {
+        fn should_pin_snapshot(&self, _snapshot: &kvenginepb::Snapshot) -> bool {
+            true
+        }
+
+        fn should_pin_region(&self, _region: &metapb::Region) -> bool {
+            false
+        }
+
+        fn should_pin_inner_key(&self, _key: InnerKey<'_>) -> bool {
+            false
+        }
+
+        fn should_pin_inner_range(&self, _start_key: InnerKey<'_>, _end_key: InnerKey<'_>) -> bool {
+            false
+        }
+    }
+
+    fn test_owner_shard_change_set(region_id: u64, keyspace_id: u32) -> ChangeSet {
+        let mut snapshot = Snapshot::new();
+        snapshot.set_outer_start(ApiV2::get_txn_keyspace_prefix(keyspace_id));
+        snapshot.set_outer_end(ApiV2::get_txn_keyspace_prefix(keyspace_id + 1));
+
+        let mut change_set = ChangeSet::new();
+        change_set.set_shard_id(region_id);
+        change_set.set_shard_ver(1);
+        change_set.set_sequence(99);
+        change_set.set_snapshot(snapshot);
+        change_set
+    }
 
     #[test]
     fn test_owner_shard_views_track_metadata_and_serving_regions() {
@@ -2828,5 +2921,47 @@ mod phase2_view_tests {
         let view = SharedIngestView::new(&manifest);
         assert_eq!(view.store_progress(7).unwrap().epoch, 9);
         assert_eq!(view.store_progress(7).unwrap().offset, 11);
+    }
+
+    #[test]
+    fn test_owner_shard_load_plan_filters_unowned_keyspaces() {
+        let mut keyspace_states = HashMap::default();
+        keyspace_states.insert(42, Bytes::from_static(b"ks-42"));
+
+        let mut load_plan = OwnerShardLoadPlan::default();
+        load_plan.add_change_set(1024, &keyspace_states, &test_owner_shard_change_set(101, 42));
+        load_plan.add_change_set(1024, &keyspace_states, &test_owner_shard_change_set(201, 7));
+
+        let metas = load_plan.into_keyspace_shard_metas(KeyspaceShardMetaScope::All);
+        assert_eq!(metas.scope, KeyspaceShardMetaScope::All);
+        assert_eq!(metas.metas.len(), 1);
+        let owned = metas.metas.get(&101).unwrap();
+        assert_eq!(owned.id, 101);
+        assert_eq!(owned.engine_id, 1024);
+    }
+
+    #[test]
+    fn test_owner_shard_load_plan_honors_pinned_policy() {
+        let mut keyspace_states = HashMap::default();
+        keyspace_states.insert(42, Bytes::from_static(b"ks-42"));
+
+        let mut load_plan = OwnerShardLoadPlan::default();
+        load_plan.add_pinned_change_set(
+            1024,
+            &keyspace_states,
+            &test_owner_shard_change_set(101, 42),
+            &AlwaysPinSnapshotPolicy,
+        );
+        load_plan.add_pinned_change_set(
+            1024,
+            &keyspace_states,
+            &test_owner_shard_change_set(201, 7),
+            &AlwaysPinSnapshotPolicy,
+        );
+
+        let metas = load_plan.into_keyspace_shard_metas(KeyspaceShardMetaScope::Pinned);
+        assert_eq!(metas.scope, KeyspaceShardMetaScope::Pinned);
+        assert_eq!(metas.metas.len(), 1);
+        assert!(metas.metas.contains_key(&101));
     }
 }

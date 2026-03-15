@@ -278,6 +278,9 @@ Implemented so far on the `cloud-engine` base:
   - `OwnerShardMetadataState`
   - `OwnerShardMetadataView`
   - `OwnerShardServingView`
+- per-keyspace shard selection/loading now also flows through an explicit owner-shard load plan:
+  - `OwnerShardLoadPlan`
+  - startup and per-keyspace load paths now select shard metas through that plan before calling `kv.load_shards(...)`
 - owner-shard serving lookups are now routed through a serving-only boundary:
   - `MergedEngine::get_region_progress(...)`
   - `MergedEngine::owned_region_keyspace_id(...)`
@@ -317,6 +320,8 @@ Validation completed on the `cloud-engine` base:
 - persisted manifest accessor split:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - helper-only shared-ingest / owner-shard boundaries:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
+- owner-shard load-plan extraction on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - static placement/discovery/controller model:
   - `cargo test -p replication_worker placement --lib`
