@@ -15,7 +15,7 @@ use std::{
 };
 
 use ::tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackerToken, get_tls_tracker_token,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, TrackerToken, get_tls_tracker_token,
     set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
@@ -28,11 +28,7 @@ use kvengine::{
     SnapAccess,
     context::{IaCtx, SnapCtx},
 };
-use kvproto::{
-    coprocessor as coppb, errorpb, kvrpcpb,
-    kvrpcpb::{ScanDetailV2, TimeDetail, TimeDetailV2},
-    metapb,
-};
+use kvproto::{coprocessor as coppb, errorpb, kvrpcpb, metapb};
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
@@ -87,6 +83,94 @@ const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
+
+struct RequestTrackerGuard {
+    token: TrackerToken,
+    prev: TrackerToken,
+}
+
+impl RequestTrackerGuard {
+    fn new(ctx: &kvrpcpb::Context, request_type: RequestType, start_ts: u64) -> Self {
+        let token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            ctx,
+            request_type,
+            start_ts,
+        )));
+        let prev = get_tls_tracker_token();
+        set_tls_tracker_token(token);
+        Self { token, prev }
+    }
+}
+
+impl Drop for RequestTrackerGuard {
+    fn drop(&mut self) {
+        set_tls_tracker_token(self.prev);
+        GLOBAL_TRACKERS.remove(self.token);
+    }
+}
+
+struct UnaryHandlerExecStats {
+    processed_size: usize,
+    processed_time: Duration,
+}
+
+async fn execute_unary_handler<E: Engine>(
+    semaphore: Option<&Arc<Semaphore>>,
+    tracker: &mut Tracker<E>,
+    handler: &mut dyn RequestHandler,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    tracker.on_begin_all_items();
+
+    let tracker_token = get_tls_tracker_token();
+    let deadline = tracker.req_ctx.deadline;
+    let handle_request_future = check_deadline(handler.handle_request(), deadline);
+    let handle_request_future = TrackedFuture::new(handle_request_future);
+    let handle_request_future = track(handle_request_future, tracker);
+
+    let deadline_res = if let Some(semaphore) = semaphore {
+        limit_concurrency(handle_request_future, semaphore, LIGHT_TASK_THRESHOLD).await
+    } else {
+        handle_request_future.await
+    };
+    set_tls_tracker_token(tracker_token);
+    deadline_res.map_err(Error::from).and_then(|res| res)
+}
+
+fn finalize_unary_response<E: Engine>(
+    handler: &mut dyn RequestHandler,
+    tracker: &mut Tracker<E>,
+    mut resp: MemoryTraceGuard<coppb::Response>,
+) -> (MemoryTraceGuard<coppb::Response>, UnaryHandlerExecStats) {
+    let mut exec_summary = ExecSummary::default();
+    handler.collect_scan_summary(&mut exec_summary);
+    let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
+    tracker.collect_scan_process_time(exec_summary);
+
+    let mut storage_stats = Statistics::default();
+    handler.collect_scan_statistics(&mut storage_stats);
+    let exec_stats = UnaryHandlerExecStats {
+        processed_size: storage_stats.processed_size,
+        processed_time,
+    };
+    tracker.collect_storage_statistics(storage_stats);
+
+    COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.coprocessor_response_bytes = tracker
+            .metrics
+            .coprocessor_response_bytes
+            .saturating_add(resp.data.len() as u64);
+    });
+
+    let (exec_details, exec_details_v2) = tracker.get_exec_details();
+    tracker.on_finish_all_items();
+    resp.set_exec_details(exec_details);
+    if !resp.has_exec_details_v2() {
+        resp.set_exec_details_v2(exec_details_v2);
+    }
+
+    (resp, exec_stats)
+}
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -655,29 +739,18 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
 
-        tracker.on_begin_all_items();
-
-        let deadline = tracker.req_ctx.deadline;
-        let handle_request_future = check_deadline(handler.handle_request(), deadline);
-        let handle_request_future = track(handle_request_future, &mut tracker);
-
-        let deadline_res = if let Some(semaphore) = &semaphore {
-            limit_concurrency(handle_request_future, semaphore, LIGHT_TASK_THRESHOLD).await
-        } else {
-            handle_request_future.await
-        };
-        let result = deadline_res.map_err(Error::from).and_then(|res| res);
+        let result = execute_unary_handler(semaphore.as_ref(), &mut tracker, &mut *handler).await;
 
         // There might be errors when handling requests. In this case, we still need its
         // execution metrics.
-        let mut exec_summary = ExecSummary::default();
-        handler.collect_scan_summary(&mut exec_summary);
-        tracker.collect_scan_process_time(exec_summary);
-        let mut storage_stats = Statistics::default();
-        handler.collect_scan_statistics(&mut storage_stats);
-        let processed_size = storage_stats.processed_size;
-        let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
-        tracker.collect_storage_statistics(storage_stats);
+        let (mut resp, exec_stats) = match result {
+            Ok(resp) => finalize_unary_response(&mut *handler, &mut tracker, resp),
+            Err(e) => {
+                finalize_unary_response(&mut *handler, &mut tracker, make_error_response(e).into())
+            }
+        };
+        let processed_size = exec_stats.processed_size;
+        let processed_time = exec_stats.processed_time;
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
@@ -686,25 +759,6 @@ impl<E: Engine> Endpoint<E> {
                     processed_time,
                 );
             }
-        }
-        let mut resp = match result {
-            Ok(resp) => {
-                COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
-                with_tls_tracker(|tracker| {
-                    tracker.metrics.coprocessor_response_bytes = tracker
-                        .metrics
-                        .coprocessor_response_bytes
-                        .saturating_add(resp.data.len() as u64);
-                });
-                resp
-            }
-            Err(e) => make_error_response(e).into(),
-        };
-        let (exec_details, exec_details_v2) = tracker.get_exec_details();
-        tracker.on_finish_all_items();
-        resp.set_exec_details(exec_details);
-        if !resp.has_exec_details_v2() {
-            resp.set_exec_details_v2(exec_details_v2);
         }
         resp.set_latest_buckets_version(buckets_version);
         if let Some(resource_publisher) = &resource_publisher
@@ -1246,12 +1300,11 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     } else {
         None
     };
-    let req_ctx: ReqContext;
-    let mut handler = match req.get_tp() {
+    let (req_ctx, req_tag, _request_tracker_guard, mut handler) = match req.get_tp() {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
             box_try!(dag.merge_from_bytes(&data));
-            let table_scan;
+            let mut table_scan = false;
             let mut is_desc_scan = false;
             if let Some(scan) = dag.get_executors().iter().next() {
                 table_scan = scan.get_tp() == ExecType::TypeTableScan;
@@ -1264,7 +1317,12 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             if start_ts == 0 {
                 start_ts = dag.get_start_ts_fallback();
             }
-            req_ctx = {
+            let req_tag = if table_scan {
+                ReqTag::select
+            } else {
+                ReqTag::index
+            };
+            let req_ctx: ReqContext = {
                 let mut inner = ReqContextInner::new(
                     context,
                     ranges,
@@ -1279,6 +1337,8 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 inner.bypass_locks = TsSet::All;
                 inner.into()
             };
+            let request_tracker_guard =
+                RequestTrackerGuard::new(&req_ctx.context, RequestType::CoprocessorDag, start_ts);
 
             let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
@@ -1304,7 +1364,8 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 quota_limiter,
             )
             .data_version(data_version)
-            .build::<F>()?
+            .build::<F>()
+            .map(|handler| (req_ctx, req_tag, request_tracker_guard, handler))?
         }
         REQ_TYPE_ANALYZE => {
             let analyze = {
@@ -1320,7 +1381,13 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             if start_ts == 0 {
                 start_ts = analyze.get_start_ts_fallback();
             }
-            req_ctx = ReqContext::new(
+            let req_tag = match analyze.get_tp() {
+                AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => ReqTag::analyze_index,
+                AnalyzeType::TypeColumn | AnalyzeType::TypeMixed => ReqTag::analyze_table,
+                AnalyzeType::TypeFullSampling => ReqTag::analyze_full_sampling,
+                AnalyzeType::TypeSampleIndex => unimplemented!(),
+            };
+            let req_ctx = ReqContext::new(
                 context,
                 ranges,
                 max_handle_duration,
@@ -1330,19 +1397,24 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 cache_match_version,
                 None,
             );
-            Box::new(
-                statistics::analyze::AnalyzeContext::<_, F>::new(
-                    analyze,
-                    req_ctx.ranges.clone(),
-                    start_ts,
-                    snap,
-                    &req_ctx,
-                    quota_limiter,
-                    None,
-                    RemoteRequest::default(),
-                )
-                .unwrap(),
+            let request_tracker_guard = RequestTrackerGuard::new(
+                &req_ctx.context,
+                RequestType::CoprocessorAnalyze,
+                start_ts,
+            );
+            let handler = statistics::analyze::AnalyzeContext::<_, F>::new(
+                analyze,
+                req_ctx.ranges.clone(),
+                start_ts,
+                snap,
+                &req_ctx,
+                quota_limiter,
+                None,
+                RemoteRequest::default(),
             )
+            .unwrap()
+            .into_boxed();
+            (req_ctx, req_tag, request_tracker_guard, handler)
         }
         REQ_TYPE_CHECKSUM => {
             let checksum = {
@@ -1355,7 +1427,12 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             if start_ts == 0 {
                 start_ts = checksum.get_start_ts_fallback();
             }
-            req_ctx = ReqContext::new(
+            let req_tag = if checksum.get_scan_on() == ChecksumScanOn::Table {
+                ReqTag::checksum_table
+            } else {
+                ReqTag::checksum_index
+            };
+            let req_ctx = ReqContext::new(
                 context,
                 ranges,
                 max_handle_duration,
@@ -1365,49 +1442,38 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 cache_match_version,
                 None,
             );
-            with_tls_tracker(|tracker| {
-                tracker.req_info.request_type = RequestType::CoprocessorChecksum;
-                tracker.req_info.start_ts = start_ts;
-            });
-            Box::new(
-                checksum::ChecksumContext::new(
-                    checksum,
-                    req_ctx.ranges.clone(),
-                    start_ts,
-                    snap,
-                    &req_ctx,
-                    None,
-                    RemoteRequest::default(),
-                )
-                .unwrap(),
+            let request_tracker_guard = RequestTrackerGuard::new(
+                &req_ctx.context,
+                RequestType::CoprocessorChecksum,
+                start_ts,
+            );
+            let handler = checksum::ChecksumContext::new(
+                checksum,
+                req_ctx.ranges.clone(),
+                start_ts,
+                snap,
+                &req_ctx,
+                None,
+                RemoteRequest::default(),
             )
+            .unwrap()
+            .into_boxed();
+            (req_ctx, req_tag, request_tracker_guard, handler)
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
-    let mut resp = handler.handle_request().await?;
 
-    let mut exec_summary = ExecSummary::default();
-    handler.collect_scan_summary(&mut exec_summary);
-    let mut time_detail = TimeDetail::default();
-    time_detail.set_process_wall_time_ms((exec_summary.time_processed_ns / 1000000) as u64);
+    let mut tracker: Tracker<kv::RocksEngine> = Tracker::new(req_ctx, req_tag, max_handle_duration);
+    tracker.on_scheduled();
+    tracker.on_snapshot_finished();
+    tracker.on_slow_down();
 
-    let mut time_detail_v2 = TimeDetailV2::default();
-    time_detail_v2.set_process_wall_time_ns(exec_summary.time_processed_ns as u64);
-
-    let mut storage_stats = Statistics::default();
-    handler.collect_scan_statistics(&mut storage_stats);
-
-    let mut detail_v2 = ScanDetailV2::default();
-    detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
-    let discounted_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
-    detail_v2.set_processed_versions_size(discounted_size as u64);
-
-    let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
-    exec_details_v2.set_scan_detail_v2(detail_v2);
-    exec_details_v2.set_time_detail(time_detail);
-    exec_details_v2.set_time_detail_v2(time_detail_v2);
-    with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
-    resp.set_exec_details_v2(exec_details_v2);
+    let resp = execute_unary_handler(None, &mut tracker, &mut *handler).await?;
+    let (mut resp, exec_stats) = finalize_unary_response(&mut *handler, &mut tracker, resp);
+    let discounted_size = exec_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
+    resp.mut_exec_details_v2()
+        .mut_scan_detail_v2()
+        .set_processed_versions_size(discounted_size as u64);
     Ok(resp)
 }
 
@@ -1853,6 +1919,37 @@ mod tests {
         }
     }
 
+    struct UnaryMetricsFixture {
+        iterations: u64,
+        work: u64,
+        response: Option<coppb::Response>,
+    }
+
+    impl UnaryMetricsFixture {
+        fn new(response: coppb::Response, iterations: u64, work: u64) -> Self {
+            Self {
+                iterations,
+                work,
+                response: Some(response),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RequestHandler for UnaryMetricsFixture {
+        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+            tidb_query_common::metrics::record_executor_iterations(
+                tidb_query_common::metrics::ExecutorName::batch_limit,
+                self.iterations,
+            );
+            tidb_query_common::metrics::record_executor_work(
+                tidb_query_common::metrics::ExecutorName::batch_table_scan,
+                self.work,
+            );
+            Ok(self.response.take().unwrap().into())
+        }
+    }
+
     /// A streaming `RequestHandler` that always produces a fixture.
     struct StreamFixture {
         result_len: usize,
@@ -2231,6 +2328,46 @@ mod tests {
 
         set_tls_tracker_token(prev_tracker);
         GLOBAL_TRACKERS.remove(tracker);
+    }
+
+    #[test]
+    fn test_shared_unary_exec_details_collects_ru_v2_metrics() {
+        let _request_tracker_guard = RequestTrackerGuard::new(
+            &kvrpcpb::Context::default(),
+            RequestType::CoprocessorDag,
+            100,
+        );
+        let mut cop_tracker: Tracker<RocksEngine> = Tracker::new(
+            ReqContext::default_for_test(),
+            ReqTag::test,
+            Duration::from_secs(60),
+        );
+        cop_tracker.on_scheduled();
+        cop_tracker.on_snapshot_finished();
+        cop_tracker.on_slow_down();
+
+        let mut response = coppb::Response::default();
+        response.set_data(vec![1, 2, 3, 4]);
+        let mut handler = UnaryMetricsFixture::new(response, 2, 548).into_boxed();
+
+        let response = block_on(async {
+            let response =
+                execute_unary_handler::<RocksEngine>(None, &mut cop_tracker, &mut *handler)
+                    .await
+                    .unwrap();
+            let (response, _) = finalize_unary_response(&mut *handler, &mut cop_tracker, response);
+            response
+        });
+
+        let ru_v2 = response.get_exec_details_v2().get_ru_v2();
+        assert_eq!(ru_v2.get_coprocessor_response_bytes(), 4);
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            548
+        );
     }
 
     #[test]
