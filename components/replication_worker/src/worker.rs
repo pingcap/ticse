@@ -799,7 +799,12 @@ impl ReplicationWorker {
         let merged_store_id = self.merged_store_id();
         let ks = self.keyspaces.get_mut(&keyspace_id).unwrap();
         let pd_client = ks.get_pd_client();
-        Self::report_store_to_pd(&pd_client, merged_store_id);
+        Self::report_store_to_pd(
+            self.owned_report_keyspaces.clone(),
+            keyspace_id,
+            &pd_client,
+            merged_store_id,
+        );
         let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
         let raft = self.merged_engine.get_raft();
         for region_id in keyspace_region_ids {
@@ -1953,7 +1958,18 @@ impl ReplicationWorker {
         tokio::spawn(f)
     }
 
-    fn report_store_to_pd(pd_client: &Arc<dyn PdClient>, store_id: u64) {
+    fn report_store_to_pd(
+        owned_report_keyspaces: Arc<dashmap::DashSet<u32>>,
+        keyspace_id: u32,
+        pd_client: &Arc<dyn PdClient>,
+        store_id: u64,
+    ) {
+        if !owned_report_keyspaces.contains(&keyspace_id) {
+            debug!("report_store_to_pd: local worker is not owner, skip";
+                "keyspace" => keyspace_id,
+                "store" => store_id);
+            return;
+        }
         let mut store_stat = StoreStats::new();
         store_stat.set_store_id(store_id);
         store_stat.set_region_count(0);
@@ -1966,7 +1982,12 @@ impl ReplicationWorker {
             if let Err(err) = resp.await {
                 warn!("store heartbeat failed"; "err" => ?err);
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                Self::report_store_to_pd(&new_pd_clinet, store_id);
+                Self::report_store_to_pd(
+                    owned_report_keyspaces,
+                    keyspace_id,
+                    &new_pd_clinet,
+                    store_id,
+                );
             }
         });
     }

@@ -35,6 +35,7 @@
 - [x] Route owner-only changefeed creation and register-result entry points through `local_keyspace_reporting`
 - [x] Route owner-only register-request and applied-admin topology-update entry points through `local_keyspace_reporting`
 - [x] Route owner-only periodic `rep-pd` report loop through a runtime ownership view
+- [x] Route owner-only `store_heartbeat` retry through a runtime ownership view
 - [x] Design the placement controller state model: `keyspace -> owner shard`
 - [x] Define how owner changes are propagated safely
 - [x] Keep `rep-pd-ks*` as discovery plane and document owner heartbeat handoff
@@ -71,6 +72,7 @@
 - [x] Run focused validation for the static placement/discovery/controller model: `cargo test -p replication_worker placement --lib`
 - [x] Run focused validation for runtime owner-only changefeed/register-result gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for runtime owner-only periodic report-loop gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- [x] Run focused validation for runtime owner-only `store_heartbeat` retry gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - [ ] Verify the first milestone does not change S3 layout, persisted file format, or CDC wire behavior
