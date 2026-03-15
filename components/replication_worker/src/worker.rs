@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap as StdHashMap, hash_map::Entry},
+    collections::{HashMap as StdHashMap, VecDeque, hash_map::Entry},
     fs, mem,
     net::SocketAddr,
     ops,
@@ -92,6 +92,7 @@ mod lazy_load;
 pub use lazy_load::LazyLoadConfig;
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_INGEST_DISPATCH_QUEUE_DEPTH: usize = 2;
 
 macro_rules! try_force_stop {
     ($self:ident, $expr:expr) => {{
@@ -149,7 +150,7 @@ pub struct ReplicationWorker {
     /// initialization.
     init_target_ts: TimeStamp,
     wal_fetcher: Option<WalFetcherHandle>,
-    pending_wals_batch: Option<PendingWalsBatch>,
+    ingest_dispatch_queue: VecDeque<PendingWalsBatch>,
 
     incr_scan_concurrency_limit: Arc<Semaphore>,
 
@@ -409,7 +410,7 @@ impl ReplicationWorker {
             last_update_ts: TimeStamp::zero(),
             init_target_ts,
             wal_fetcher: None,
-            pending_wals_batch: None,
+            ingest_dispatch_queue: VecDeque::new(),
             incr_scan_concurrency_limit,
             shard_load_state,
             working_dir: worker_dir,
@@ -1618,21 +1619,14 @@ impl ReplicationWorker {
             return Ok(());
         }
 
-        if self.pending_wals_batch.is_none() {
-            let batch = self.wal_fetcher.as_mut().unwrap().try_recv_batch()?;
-            if let Some(batch) = batch {
-                self.pending_wals_batch = Some(PendingWalsBatch {
-                    batch,
-                    appended: false,
-                });
-            } else {
-                // No batch is ready yet: return so the main loop can keep handling CDC messages
-                // and emitting resolved-ts.
-                return Ok(());
-            }
+        self.fill_ingest_dispatch_queue()?;
+        if self.ingest_dispatch_queue.is_empty() {
+            // No batch is ready yet: return so the main loop can keep handling CDC messages
+            // and emitting resolved-ts.
+            return Ok(());
         }
 
-        let mut pending = self.pending_wals_batch.take().unwrap();
+        let mut pending = self.ingest_dispatch_queue.pop_front().unwrap();
         if !pending.appended {
             match self.append_fetched_wals_batch(&mut pending.batch) {
                 Ok(()) => {
@@ -1663,15 +1657,33 @@ impl ReplicationWorker {
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;
                 }
+                self.fill_ingest_dispatch_queue()?;
                 Ok(())
             }
             Err(err) => {
                 // Keep the pending batch for retry. WALs have already been appended, and must
                 // not be re-append on retry.
-                self.pending_wals_batch = Some(pending);
+                self.ingest_dispatch_queue.push_front(pending);
                 Err(err.into())
             }
         }
+    }
+
+    fn fill_ingest_dispatch_queue(&mut self) -> Result<()> {
+        let Some(wal_fetcher) = self.wal_fetcher.as_mut() else {
+            return Ok(());
+        };
+
+        while self.ingest_dispatch_queue.len() < MAX_INGEST_DISPATCH_QUEUE_DEPTH {
+            let Some(batch) = wal_fetcher.try_recv_batch()? else {
+                break;
+            };
+            self.ingest_dispatch_queue.push_back(PendingWalsBatch {
+                batch,
+                appended: false,
+            });
+        }
+        Ok(())
     }
 
     // Return error only on stopped.
@@ -2889,6 +2901,9 @@ impl ReplicationWorker {
         REP_RUNTIME_STATE
             .with_label_values(&["delegated_regions"])
             .set(self.region_delegates.len() as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["ingest_dispatch_queue_depth"])
+            .set(self.ingest_dispatch_queue.len() as i64);
 
         self.report_keyspace_runtime_metrics(last_update_physical);
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);

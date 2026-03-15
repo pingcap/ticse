@@ -175,6 +175,15 @@ Initial backpressure rule:
 - later cross-process sharding can refine this into separate ingest/apply queue
   metrics and budgets
 
+Current first runtime slice on the `cloud-engine` branch:
+
+- `ReplicationWorker` now keeps a bounded in-process ingest dispatch queue
+  between `WalFetcher` and `sync_merged`
+- the queue is intentionally small and memory-only
+- it does not change WAL storage, persisted state, or CDC wire behavior
+- it makes queue depth visible in runtime metrics before any cross-process
+  sharding exists
+
 ### State Shard
 
 - own assigned keyspaces
@@ -652,6 +661,10 @@ Validation completed on the `cloud-engine` base:
 - runtime owner-only periodic report-loop gating on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - runtime owner-only `store_heartbeat` retry gating on the `cloud-engine` base:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- bounded in-process ingest dispatch queue on the `cloud-engine` base:
+  - `cargo test -p replication_worker placement --lib`
+  - `cargo test -p replication_worker test_collect_report_regions_ --lib`
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - existing merged replay/recovery behavior:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
