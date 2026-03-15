@@ -399,6 +399,26 @@ Existing-data migration audit for the first milestone:
 - conclusion:
   - the first milestone does not require any existing-data migration path
 
+Compatibility audit for the first milestone:
+
+- S3/object layout:
+  - unchanged
+  - the current milestone does not modify bottom WAL object naming, listing, or
+    storage paths
+- persisted file format:
+  - unchanged
+  - `Manifest` compatibility is covered by the bytes-level regression
+    `cargo test -p merged_engine test_manifest --lib`
+- CDC wire behavior:
+  - unchanged
+  - no protobuf or service-interface changes are introduced in this milestone
+  - runtime changes only tighten local owner gating around existing
+    `replication-worker -> rep-pd -> rep-cdc` flows
+  - current `cloud-engine` merged replay/recovery integration still passes
+- conclusion:
+  - the first milestone does not change S3 layout, persisted file format, or
+    CDC wire behavior
+
 Validation completed on the `cloud-engine` base:
 
 - persisted manifest accessor split:
