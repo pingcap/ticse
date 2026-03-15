@@ -199,6 +199,16 @@ impl Drop for ReplicationWorker {
     }
 }
 
+fn record_add_keyspace_result(result: &'static str) {
+    REP_ADD_KEYSPACE_TOTAL.with_label_values(&[result]).inc();
+}
+
+fn observe_add_keyspace_stage(stage: &'static str, result: &'static str, duration: Duration) {
+    REP_ADD_KEYSPACE_DURATION
+        .with_label_values(&[stage, result])
+        .observe(duration.as_secs_f64());
+}
+
 impl ReplicationWorker {
     pub fn new(
         pd: Arc<dyn PdClient>,
@@ -2094,6 +2104,7 @@ impl ReplicationWorker {
         if self.keyspaces.contains_key(&keyspace_id) {
             // Accept duplicated add_keyspace request.
             info!("handle_add_keyspace: keyspace already exists"; "keyspace" => keyspace_id);
+            record_add_keyspace_result("duplicate");
             cb(Ok(()));
             return;
         }
@@ -2107,6 +2118,7 @@ impl ReplicationWorker {
                 KeyspaceStates::default(),
             ))
         } else if pd_url.is_empty() || cdc_addr.is_empty() {
+            record_add_keyspace_result("error");
             cb(Err(Error::OtherError("pd_url or cdc_addr is empty".into())));
             return;
         } else {
@@ -2128,20 +2140,58 @@ impl ReplicationWorker {
         // files may be compacted before load shards into kvengine.
         let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
         let http_client = self.http_client.clone();
+        REP_ADD_KEYSPACE_INFLIGHT.inc();
         tokio::spawn(tikv_util::init_task_local(async move {
+            tikv_util::defer! {
+                REP_ADD_KEYSPACE_INFLIGHT.dec()
+            }
             let start_time = Instant::now_coarse();
             // Start service.
             let res = task_service.start().await;
+            let service_ready_time = Instant::now_coarse();
             if res.is_err() {
+                observe_add_keyspace_stage(
+                    "start_service",
+                    "error",
+                    service_ready_time.saturating_duration_since(start_time),
+                );
+                observe_add_keyspace_stage(
+                    "total",
+                    "error",
+                    service_ready_time.saturating_duration_since(start_time),
+                );
+                record_add_keyspace_result("error");
                 cb(res);
                 return;
             }
+            observe_add_keyspace_stage(
+                "start_service",
+                "ok",
+                service_ready_time.saturating_duration_since(start_time),
+            );
             let cdc_addr = task_service.get_states().cdc_addr.clone();
             let res = get_cdc_status(&http_client, &cdc_addr, DISPATCH_CDC_TIMEOUT).await;
+            let cdc_ready_time = Instant::now_coarse();
             if let Err(e) = res {
+                observe_add_keyspace_stage(
+                    "wait_cdc_ready",
+                    "error",
+                    cdc_ready_time.saturating_duration_since(service_ready_time),
+                );
+                observe_add_keyspace_stage(
+                    "total",
+                    "error",
+                    cdc_ready_time.saturating_duration_since(start_time),
+                );
+                record_add_keyspace_result("error");
                 cb(Err(box_err!("cdc_status failed: {:?}", e)));
                 return;
             }
+            observe_add_keyspace_stage(
+                "wait_cdc_ready",
+                "ok",
+                cdc_ready_time.saturating_duration_since(service_ready_time),
+            );
 
             // Prepare shards.
             // Note that the rfengine will update at the same time. So during load shards,
@@ -2172,9 +2222,27 @@ impl ReplicationWorker {
                         Ok(())
                     })
                     .await;
+                let prepare_end_time = Instant::now_coarse();
                 match prepare_res {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        observe_add_keyspace_stage(
+                            "prepare_shards",
+                            "ok",
+                            prepare_end_time.saturating_duration_since(prepare_time),
+                        );
+                    }
                     Ok(Err(e)) => {
+                        observe_add_keyspace_stage(
+                            "prepare_shards",
+                            "error",
+                            prepare_end_time.saturating_duration_since(prepare_time),
+                        );
+                        observe_add_keyspace_stage(
+                            "total",
+                            "error",
+                            prepare_end_time.saturating_duration_since(start_time),
+                        );
+                        record_add_keyspace_result("error");
                         cb(Err(box_err!("prepare keyspace metas failed: {:?}", e)));
                         return;
                     }
@@ -2182,6 +2250,17 @@ impl ReplicationWorker {
                         if e.is_panic() {
                             panic!("prepare_keyspace_shard_metas panicked");
                         }
+                        observe_add_keyspace_stage(
+                            "prepare_shards",
+                            "error",
+                            prepare_end_time.saturating_duration_since(prepare_time),
+                        );
+                        observe_add_keyspace_stage(
+                            "total",
+                            "error",
+                            prepare_end_time.saturating_duration_since(start_time),
+                        );
+                        record_add_keyspace_result("error");
                         cb(Err(box_err!("prepare keyspace metas failed: {:?}", e)));
                         return;
                     }
@@ -2194,11 +2273,24 @@ impl ReplicationWorker {
                 drop(compact_guard);
 
                 let end_time = Instant::now_coarse();
+                let result = if res.is_ok() { "ok" } else { "error" };
+                observe_add_keyspace_stage(
+                    "load_shards",
+                    result,
+                    end_time.saturating_duration_since(load_shards_time),
+                );
+                observe_add_keyspace_stage(
+                    "total",
+                    result,
+                    end_time.saturating_duration_since(start_time),
+                );
+                record_add_keyspace_result(result);
                 info!("add_keyspace: {:?}", &res;
                     "keyspace" => keyspace_id,
                     "lazy_load_shards" => lazy_load_shards,
                     "takes" => ?end_time.saturating_duration_since(start_time),
-                    "start_svc" => ?prepare_time.saturating_duration_since(start_time),
+                    "start_svc" => ?service_ready_time.saturating_duration_since(start_time),
+                    "wait_cdc_ready" => ?prepare_time.saturating_duration_since(service_ready_time),
                     "prepare" => ?load_shards_time.saturating_duration_since(prepare_time),
                     "load_shards" => ?end_time.saturating_duration_since(load_shards_time),
                 );

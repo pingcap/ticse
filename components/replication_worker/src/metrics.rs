@@ -241,5 +241,23 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+    pub static ref REP_ADD_KEYSPACE_INFLIGHT: IntGauge = register_int_gauge!(
+        "tikv_cdc_rep_add_keyspace_inflight",
+        "Number of add-keyspace bootstrap tasks currently in-flight"
+    )
+    .unwrap();
+    pub static ref REP_ADD_KEYSPACE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_rep_add_keyspace_total",
+        "Add-keyspace bootstrap results observed by replication worker",
+        &["result"]
+    )
+    .unwrap();
+    pub static ref REP_ADD_KEYSPACE_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_cdc_rep_add_keyspace_duration_seconds",
+        "Per-stage add-keyspace bootstrap duration in seconds",
+        &["stage", "result"],
+        exponential_buckets(0.01, 2.0, 20).unwrap()
+    )
+    .unwrap();
 
 }

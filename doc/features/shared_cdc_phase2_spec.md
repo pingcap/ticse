@@ -400,6 +400,10 @@ Current dedicated control-plane growth baseline on the `cloud-engine` base:
   - `configured_changefeeds`
   - `registered_cdc_addrs`
   - per-keyspace `configured_changefeeds`
+- bootstrap/readiness observability now also includes:
+  - `add_keyspace_inflight`
+  - `add_keyspace_total{result=...}`
+  - `add_keyspace_duration_seconds{stage=...,result=...}`
 
 Interpretation:
 
