@@ -1205,6 +1205,19 @@ mod tests {
     use super::*;
     use crate::error::BrError;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FakeIoMode {
+        StoreOnly,
+        DfsOnly,
+        GoneThenDfs,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct FakeIoCounts {
+        store_fetches: usize,
+        dfs_fetches: usize,
+    }
+
     #[test]
     fn test_round_robin_selection() {
         let progress = |store_id: u64, epoch: u32, offset: u64| StoreProgress {
@@ -1465,6 +1478,38 @@ mod tests {
 
     struct FakeIo {
         worker_dir: PathBuf,
+        mode: FakeIoMode,
+        counts: Arc<Mutex<FakeIoCounts>>,
+    }
+
+    impl FakeIo {
+        fn store_only(worker_dir: PathBuf) -> Self {
+            Self {
+                worker_dir,
+                mode: FakeIoMode::StoreOnly,
+                counts: Arc::new(Mutex::new(FakeIoCounts::default())),
+            }
+        }
+
+        fn dfs_only(worker_dir: PathBuf) -> Self {
+            Self {
+                worker_dir,
+                mode: FakeIoMode::DfsOnly,
+                counts: Arc::new(Mutex::new(FakeIoCounts::default())),
+            }
+        }
+
+        fn gone_then_dfs(worker_dir: PathBuf) -> Self {
+            Self {
+                worker_dir,
+                mode: FakeIoMode::GoneThenDfs,
+                counts: Arc::new(Mutex::new(FakeIoCounts::default())),
+            }
+        }
+
+        fn counts(&self) -> FakeIoCounts {
+            *self.counts.lock()
+        }
     }
 
     #[async_trait]
@@ -1477,10 +1522,20 @@ mod tests {
             start_off: u64,
             end_off: u64,
         ) -> Result<(StatusCode, TempLocalObject, u64)> {
+            self.counts.lock().store_fetches += 1;
+            if self.mode == FakeIoMode::DfsOnly {
+                return Err(box_err!("unexpected store fetch in test"));
+            }
             let read_len = end_off.saturating_sub(start_off);
             let spool_dir = spool_dir_for_store(&self.worker_dir, store_id);
             box_try!(std::fs::create_dir_all(&spool_dir));
             let mut obj = create_temp_wal_spool_object(&spool_dir, store_id, epoch_id, start_off)?;
+            if self.mode == FakeIoMode::GoneThenDfs {
+                obj.flush()
+                    .map_err(|e| -> Error { box_err!("flush fake spool failed: {:?}", e) })?;
+                obj.close();
+                return Ok((StatusCode::GONE, obj, 0));
+            }
             let mut remaining = read_len;
             let buf = [0u8; 4096];
             while remaining > 0 {
@@ -1499,9 +1554,136 @@ mod tests {
             &self,
             _store_id: u64,
             _epoch_id: u32,
-            _target: StoreProgress,
+            target: StoreProgress,
         ) -> Result<(SharedWal, u64, bool)> {
-            Err(box_err!("unexpected dfs fetch in test"))
+            self.counts.lock().dfs_fetches += 1;
+            if self.mode == FakeIoMode::StoreOnly {
+                return Err(box_err!("unexpected dfs fetch in test"));
+            }
+            let shared = Arc::new(Mutex::new(AssembledWalData::Bytes(
+                bytes::Bytes::from_static(b"fake-dfs-wal"),
+            )));
+            Ok((shared, target.offset, false))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_one_store_uses_single_store_fetch() {
+        let dir = test_util::temp_dir(Some("wal_fetcher_store_only"), false);
+        let io = Arc::new(FakeIo::store_only(dir.path().to_path_buf()));
+        let current = StoreProgress {
+            store_id: 1,
+            epoch: 10,
+            offset: 100,
+        };
+        let target = StoreProgress {
+            store_id: 1,
+            epoch: 10,
+            offset: 180,
+        };
+
+        let item = fetch_one_store(
+            io.clone(),
+            1,
+            Some("127.0.0.1:20180".to_string()),
+            current,
+            target,
+        )
+        .await
+        .unwrap();
+        let counts = io.counts();
+
+        assert_eq!(
+            counts,
+            FakeIoCounts {
+                store_fetches: 1,
+                dfs_fetches: 0,
+            }
+        );
+        match item {
+            FetchedWalItem::Wal { source, size, .. } => {
+                assert_eq!(source, WalFetchSource::Store);
+                assert_eq!(size, 80);
+            }
+            FetchedWalItem::ForceAdvance { .. } => panic!("unexpected force-advance item"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_one_store_uses_single_dfs_fetch_when_store_is_missing() {
+        let dir = test_util::temp_dir(Some("wal_fetcher_dfs_only"), false);
+        let io = Arc::new(FakeIo::dfs_only(dir.path().to_path_buf()));
+        let current = StoreProgress {
+            store_id: 1,
+            epoch: 10,
+            offset: 100,
+        };
+        let target = StoreProgress {
+            store_id: 1,
+            epoch: 10,
+            offset: 180,
+        };
+
+        let item = fetch_one_store(io.clone(), 1, None, current, target)
+            .await
+            .unwrap();
+        let counts = io.counts();
+
+        assert_eq!(
+            counts,
+            FakeIoCounts {
+                store_fetches: 0,
+                dfs_fetches: 1,
+            }
+        );
+        match item {
+            FetchedWalItem::Wal { source, size, .. } => {
+                assert_eq!(source, WalFetchSource::Dfs);
+                assert_eq!(size, 80);
+            }
+            FetchedWalItem::ForceAdvance { .. } => panic!("unexpected force-advance item"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_one_store_falls_back_from_gone_to_single_dfs_fetch() {
+        let dir = test_util::temp_dir(Some("wal_fetcher_gone_then_dfs"), false);
+        let io = Arc::new(FakeIo::gone_then_dfs(dir.path().to_path_buf()));
+        let current = StoreProgress {
+            store_id: 1,
+            epoch: 10,
+            offset: 100,
+        };
+        let target = StoreProgress {
+            store_id: 1,
+            epoch: 10,
+            offset: 180,
+        };
+
+        let item = fetch_one_store(
+            io.clone(),
+            1,
+            Some("127.0.0.1:20180".to_string()),
+            current,
+            target,
+        )
+        .await
+        .unwrap();
+        let counts = io.counts();
+
+        assert_eq!(
+            counts,
+            FakeIoCounts {
+                store_fetches: 1,
+                dfs_fetches: 1,
+            }
+        );
+        match item {
+            FetchedWalItem::Wal { source, size, .. } => {
+                assert_eq!(source, WalFetchSource::Dfs);
+                assert_eq!(size, 80);
+            }
+            FetchedWalItem::ForceAdvance { .. } => panic!("unexpected force-advance item"),
         }
     }
 
@@ -1521,9 +1703,7 @@ mod tests {
             ..Default::default()
         };
         let mut fetcher = WalFetcher::new(
-            Arc::new(FakeIo {
-                worker_dir: dir.path().to_path_buf(),
-            }),
+            Arc::new(FakeIo::store_only(dir.path().to_path_buf())),
             Arc::new(TestPdClient::new(1, false)),
             wal_targets_rx,
             wal_config,

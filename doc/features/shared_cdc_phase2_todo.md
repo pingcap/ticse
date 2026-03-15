@@ -50,7 +50,7 @@
 
 ## Performance / Safety
 
-- [ ] Measure S3 list/get amplification in today's architecture
+- [x] Establish a code-audited S3 list/get amplification baseline in today's architecture
 - [x] Define expected S3 fanout budget before and after Phase 2
 - [x] Add metrics for ingest lag, shard apply lag, ownership lag, and reconnect churn
 - [x] Define tests for cross-keyspace isolation under heavy-tenant pressure
@@ -73,6 +73,7 @@
 - [x] Run focused validation for the static placement/discovery/controller model: `cargo test -p replication_worker placement --lib`
 - [x] Run focused validation for migration/re-registration expectations in the static placement model: `cargo test -p replication_worker placement --lib`
 - [x] Run focused validation for observability metrics covering ownership lag / per-keyspace resolved lag / reconnect churn: `cargo test -p replication_worker placement --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- [x] Run focused validation for the current worker-level WAL fanout baseline: `cargo test -p replication_worker test_fetch_one_store_ --lib`
 - [x] Run focused validation for runtime owner-only changefeed/register-result gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for runtime owner-only periodic report-loop gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for runtime owner-only `store_heartbeat` retry gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`

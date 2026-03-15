@@ -317,6 +317,35 @@ Current shared architecture:
 - target fanout at the bottom WAL/object layer is `1x`
 - one shared replay path reads each store WAL once
 
+Current code-path baseline on the `cloud-engine` base:
+
+- each `replication-worker` creates one `WalFetcher` (`spawn_wal_fetcher(...)`)
+- each `fetch_one_store(...)` request chooses one bottom-WAL path for the target
+  store range:
+  - direct store fetch, or
+  - direct DFS fetch when the store is missing / near overwrite, or
+  - one store fetch followed by one DFS fetch on `StatusCode::GONE`
+- the DFS archived-WAL path performs:
+  - one `list_objects(...)` in `collect_wal_chunk_metas(...)`
+  - then `N` chunk-object reads via `collect_all_chunk_files(...)` or
+    `collect_all_chunk_files_with_cache_dir(...)`
+- today there is no code path where multiple replay workers reread the same WAL
+  range in steady state, because there is still only one shared worker-level
+  replay loop
+- the live counters that expose this baseline are:
+  - `replication_worker::REP_FETCH_STORE_WAL_COUNTER`
+  - `replication_worker::REP_FETCH_STORE_WAL_BYTES`
+  - `kvengine::KVENGINE_DFS_REQUEST_COUNTER_VEC`
+
+Interpretation:
+
+- today's bottom-WAL amplification baseline is effectively `1x` at the
+  worker/replay level
+- one archived epoch fetch expands into `1 list + N gets`, but that is object
+  enumeration/read cost inside one replay reader, not multi-reader fanout
+- this is a code-audited baseline, not a production benchmark; future live
+  capacity work can still sample the metrics above in real clusters
+
 Naive multi-worker sharding without shared ingest:
 
 - worst-case fanout grows with the number of shards rereading the same store WAL
