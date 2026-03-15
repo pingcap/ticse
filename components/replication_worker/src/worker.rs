@@ -63,8 +63,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
-    CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
-    ReplicationService, ReplicationWorkerConfig, Result,
+    CdcMsg, Deregister, Error, KeyspacePlacementState, KeyspaceService, KeyspaceStates,
+    OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler, ReplicationService,
+    ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
@@ -125,6 +126,7 @@ pub struct ReplicationWorker {
     safepoint_mgr: Option<ServiceSafepointManager>,
 
     keyspaces: HashMap<u32, Keyspace>,
+    placement_state: KeyspacePlacementState,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
 
     conns: HashMap<ConnId, Conn>,
@@ -220,6 +222,7 @@ impl ReplicationWorker {
         let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
+        let mut placement_state = KeyspacePlacementState::default();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
         let kube_api = if config.is_kube_mode() {
             info!("init k8s api");
@@ -258,6 +261,14 @@ impl ReplicationWorker {
             }
             cdc_addrs.insert(keyspace_id, cdc_addr);
             keyspaces.insert(keyspace_id, Keyspace::from(task_service));
+            match placement_state.record_local(keyspace_id, &config) {
+                PlacementApplyResult::Inserted | PlacementApplyResult::Unchanged => {}
+                other => warn!(
+                    "unexpected local placement result while restoring keyspace";
+                    "keyspace" => keyspace_id,
+                    "result" => ?other
+                ),
+            }
         }
         let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
@@ -344,6 +355,7 @@ impl ReplicationWorker {
             gc_worker: Some(gc_worker),
             safepoint_mgr: Some(safepoint_mgr),
             keyspaces,
+            placement_state,
             cdc_addrs,
             conns: Default::default(),
             tx: tx.clone(),
@@ -463,6 +475,25 @@ impl ReplicationWorker {
             self.merged_store_id(),
             IdVer::new(region_id, region_version),
         )
+    }
+
+    fn record_local_keyspace_placement(&mut self, keyspace_id: u32) {
+        match self.placement_state.record_local(keyspace_id, &self.config) {
+            PlacementApplyResult::Inserted | PlacementApplyResult::Unchanged => {}
+            PlacementApplyResult::Replaced => info!(
+                "record_local_keyspace_placement: replaced local placement";
+                "keyspace" => keyspace_id
+            ),
+            PlacementApplyResult::RejectedStale | PlacementApplyResult::RejectedConflict => warn!(
+                "record_local_keyspace_placement: rejected unexpected local placement";
+                "keyspace" => keyspace_id
+            ),
+        }
+    }
+
+    fn local_keyspace_reporting(&self, keyspace_id: u32) -> Option<OwnedKeyspaceReporting> {
+        self.placement_state
+            .owner_reporting(keyspace_id, self.merged_store_id())
     }
 
     pub fn scheduler(&self) -> ReplicationScheduler {
@@ -735,6 +766,17 @@ impl ReplicationWorker {
             cb(Err(Error::OtherError("keyspace not found".into())));
             return;
         }
+        let Some(reporting) = self.local_keyspace_reporting(keyspace_id) else {
+            cb(Err(Error::OtherError(
+                "keyspace is not owned by local replication worker".into(),
+            )));
+            return;
+        };
+        debug_assert_eq!(reporting.keyspace_id(), keyspace_id);
+        debug_assert_eq!(
+            reporting.placement().ownership.owner_store_id,
+            self.merged_store_id()
+        );
 
         let Some(sp_mgr) = self.safepoint_mgr.as_mut() else {
             cb(Err(Error::OtherError("replication worker stopped".into())));
@@ -1093,6 +1135,21 @@ impl ReplicationWorker {
         err_opt: Option<cdc::Error>,
     ) -> cdc::Result<()> {
         let tag = self.get_region_tag(region_id, 0);
+        let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
+            info!("{} handle_register_result: ignore stale result, keyspace not found", tag;
+                "conn" => ?conn_id, "request" => %request_id);
+            return Ok(());
+        };
+        let Some(reporting) = self.local_keyspace_reporting(keyspace_id) else {
+            info!("{} handle_register_result: ignore stale result, local worker not owner", tag;
+                "keyspace" => keyspace_id, "conn" => ?conn_id, "request" => %request_id);
+            return Ok(());
+        };
+        debug_assert_eq!(reporting.keyspace_id(), keyspace_id);
+        debug_assert_eq!(
+            reporting.placement().ownership.owner_store_id,
+            self.merged_store_id()
+        );
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
             info!("{} handle_register_result: ignore stale result", tag; "conn" => ?conn_id, "request" => %request_id);
             return Ok(());
@@ -2184,6 +2241,7 @@ impl ReplicationWorker {
             );
         }
         self.keyspaces.insert(keyspace_id, ks);
+        self.record_local_keyspace_placement(keyspace_id);
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.enabled_keyspaces.insert(keyspace_id);
         }
@@ -2259,6 +2317,7 @@ impl ReplicationWorker {
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
             sp_mgr.remove_keyspace(keyspace_id);
         }
+        self.placement_state.remove(keyspace_id);
         self.cdc_addrs.remove(&keyspace_id);
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {

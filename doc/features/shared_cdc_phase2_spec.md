@@ -300,15 +300,17 @@ Implemented so far on the `cloud-engine` base:
   - placement apply outcomes
   - controller-side propagation plans
   - the single-owner discovery-plane heartbeat invariant
-- these placement/controller types are intentionally static for now:
-  - they are test-covered
-  - they are not yet wired into `worker.rs` runtime behavior on the `cloud-engine` branch
+- runtime `worker.rs` now uses the local placement snapshot for owner-only entry gating on:
+  - changefeed creation (`handle_new_task`)
+  - register-result completion (`handle_register_result`)
+- broader placement/controller execution is still intentionally partial:
+  - cross-worker ownership changes are not yet wired into runtime behavior on the `cloud-engine` branch
 
 Still intentionally unchanged on the `cloud-engine` base:
 
 - `MergedEngine::update_wal(...)` runtime behavior
 - per-keyspace shard loading runtime behavior
-- `replication-worker` changefeed/register/report runtime behavior
+- `replication-worker` owner-only heartbeat/report runtime behavior
 - current single-process runtime topology
 - S3/object WAL layout
 - manifest/on-disk file format
@@ -325,6 +327,8 @@ Validation completed on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - static placement/discovery/controller model:
   - `cargo test -p replication_worker placement --lib`
+- runtime owner-only changefeed/register-result gating on the `cloud-engine` base:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - existing merged replay/recovery behavior:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - the persisted `MANIFEST` layout now also has a bytes-level compatibility regression:
@@ -337,9 +341,7 @@ Validation completed on the `cloud-engine` base:
 Not yet implemented on the `cloud-engine` base:
 
 - `SharedIngestBatch` / normalized region-update batch routing
-- explicit owner-shard load-plan extraction
-- runtime `worker.rs` ownership/placement gating
-- runtime owner-only heartbeat/changefeed/register guards
+- full runtime owner-only heartbeat / register-request / handoff guards
 - multi-worker handoff execution
 
 ## Data Safety Constraints

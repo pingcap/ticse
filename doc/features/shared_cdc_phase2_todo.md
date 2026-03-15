@@ -32,7 +32,7 @@
 - [x] Introduce an explicit owner-only reporting snapshot instead of reporting directly from raw placement state
 - [x] Encode explicit placement apply outcomes for future owner handoff: inserted / unchanged / replaced / stale / conflict
 - [x] Require local owner-store match before resolving an owner-reporting snapshot
-- [ ] Route owner-only changefeed creation and register-result entry points through `local_keyspace_reporting`
+- [x] Route owner-only changefeed creation and register-result entry points through `local_keyspace_reporting`
 - [x] Design the placement controller state model: `keyspace -> owner shard`
 - [x] Define how owner changes are propagated safely
 - [x] Keep `rep-pd-ks*` as discovery plane and document owner heartbeat handoff
@@ -67,6 +67,7 @@
 - [x] Run focused validation for the helper-only shared-ingest/owner-shard boundary: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - [x] Run focused validation for owner-shard load-plan extraction on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - [x] Run focused validation for the static placement/discovery/controller model: `cargo test -p replication_worker placement --lib`
+- [x] Run focused validation for runtime owner-only changefeed/register-result gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - [ ] Verify the first milestone does not change S3 layout, persisted file format, or CDC wire behavior
