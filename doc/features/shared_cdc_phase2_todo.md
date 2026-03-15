@@ -33,6 +33,7 @@
 - [x] Encode explicit placement apply outcomes for future owner handoff: inserted / unchanged / replaced / stale / conflict
 - [x] Require local owner-store match before resolving an owner-reporting snapshot
 - [x] Route owner-only changefeed creation and register-result entry points through `local_keyspace_reporting`
+- [x] Route owner-only register-request and applied-admin topology-update entry points through `local_keyspace_reporting`
 - [x] Design the placement controller state model: `keyspace -> owner shard`
 - [x] Define how owner changes are propagated safely
 - [x] Keep `rep-pd-ks*` as discovery plane and document owner heartbeat handoff

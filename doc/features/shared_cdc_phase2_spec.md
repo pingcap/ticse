@@ -303,6 +303,8 @@ Implemented so far on the `cloud-engine` base:
 - runtime `worker.rs` now uses the local placement snapshot for owner-only entry gating on:
   - changefeed creation (`handle_new_task`)
   - register-result completion (`handle_register_result`)
+  - register request admission (`handle_register`)
+  - applied-admin topology reporting (`handle_applied_admin`)
 - broader placement/controller execution is still intentionally partial:
   - cross-worker ownership changes are not yet wired into runtime behavior on the `cloud-engine` branch
 
@@ -328,6 +330,8 @@ Validation completed on the `cloud-engine` base:
 - static placement/discovery/controller model:
   - `cargo test -p replication_worker placement --lib`
 - runtime owner-only changefeed/register-result gating on the `cloud-engine` base:
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- runtime owner-only register-request/admin-report gating on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - existing merged replay/recovery behavior:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`

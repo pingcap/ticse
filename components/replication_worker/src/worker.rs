@@ -887,6 +887,28 @@ impl ReplicationWorker {
     // 6. Spawn register handler.
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
         let region_id = request.region_id;
+        if let Some(keyspace_id) = self.get_keyspace_id(region_id) {
+            let Some(reporting) = self.local_keyspace_reporting(keyspace_id) else {
+                info!(
+                    "handle_register: local worker is not owner";
+                    "region" => region_id,
+                    "keyspace" => keyspace_id,
+                    "conn" => ?conn_id,
+                    "request" => %request.request_id
+                );
+                self.send_server_is_busy(
+                    conn_id,
+                    &request,
+                    "keyspace is not owned by local replication worker".to_string(),
+                );
+                return Ok(());
+            };
+            debug_assert_eq!(reporting.keyspace_id(), keyspace_id);
+            debug_assert_eq!(
+                reporting.placement().ownership.owner_store_id,
+                self.merged_store_id()
+            );
+        }
         if let Some(shard) = self.merged_engine.get_kv().get_shard(region_id) {
             return self.handle_register_with_shard(request, conn_id, shard);
         }
@@ -2435,37 +2457,46 @@ impl ReplicationWorker {
         let tag = self.get_region_tag(region_id, region_version);
         let raft = self.merged_engine.get_raft();
         let rep_region_opt = Self::get_region_for_rep(&raft, region_id);
+        let keyspace_id_opt = self.get_keyspace_id(region_id);
 
         if let Some(rep_region) = &rep_region_opt {
-            match self
-                .get_keyspace_id(region_id)
-                .map(|keyspace_id| (keyspace_id, self.keyspaces.get(&keyspace_id)))
-            {
+            match keyspace_id_opt {
                 None => {
                     let err_msg = format!("{} handle_applied_admin: region not found", tag);
                     warn!("{}", &err_msg);
                     debug_assert!(false, "{}", &err_msg);
                     // Still go on and sink error for safety.
                 }
-                Some((keyspace_id, None)) => {
+                Some(keyspace_id) if self.keyspaces.get(&keyspace_id).is_none() => {
                     // The keyspace is just removed.
                     warn!("{} handle_applied_admin: keyspace not found", tag; "keyspace" => keyspace_id);
                     debug_assert!(!self.region_delegates.contains_key(&region_id));
                     // Still go on and sink error for safety.
                     // TODO: return Ok(()).
                 }
-                Some((_, Some(task_ctx))) => {
-                    let pd_client = task_ctx.get_pd_client();
-                    Self::report_region_to_rep_pd(&pd_client, rep_region.clone());
-                    if admin.has_splits() {
-                        let split = admin.get_splits();
-                        for req in split.get_requests() {
-                            Self::report_region_to_rep_pd_by_id(
-                                &raft,
-                                &pd_client,
-                                req.get_new_region_id(),
-                            );
+                Some(keyspace_id) => {
+                    if let Some(reporting) = self.local_keyspace_reporting(keyspace_id) {
+                        debug_assert_eq!(reporting.keyspace_id(), keyspace_id);
+                        debug_assert_eq!(
+                            reporting.placement().ownership.owner_store_id,
+                            self.merged_store_id()
+                        );
+                        let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
+                        let pd_client = task_ctx.get_pd_client();
+                        Self::report_region_to_rep_pd(&pd_client, rep_region.clone());
+                        if admin.has_splits() {
+                            let split = admin.get_splits();
+                            for req in split.get_requests() {
+                                Self::report_region_to_rep_pd_by_id(
+                                    &raft,
+                                    &pd_client,
+                                    req.get_new_region_id(),
+                                );
+                            }
                         }
+                    } else {
+                        info!("{} handle_applied_admin: local worker is not owner, skip rep-pd report", tag;
+                            "keyspace" => keyspace_id);
                     }
                 }
             }
