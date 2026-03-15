@@ -17,7 +17,9 @@ use txn_types::TimeStamp;
 
 use crate::{
     Error, KeyspaceStates, ReplicationWorkerConfig, Result, SafepointConfig,
-    metrics::{REP_KEYSPACE_SERVICE_SAFEPOINT, REP_SAFEPOINT_EVENTS_COUNTER},
+    metrics::{
+        REP_KEYSPACE_SERVICE_SAFEPOINT, REP_SAFEPOINT_EVENTS_COUNTER, REP_SAFEPOINT_RUNTIME_STATE,
+    },
     ticdc_util::{ReplicationTaskItem, ReplicationTaskList},
     util::read_from_ticdc,
 };
@@ -283,6 +285,29 @@ struct ServiceSafepointRunner {
 }
 
 impl ServiceSafepointRunner {
+    fn report_runtime_metrics(&self) {
+        let keyspaces = self.keyspaces.len() as i64;
+        let tracked_changefeeds = self
+            .keyspaces
+            .values()
+            .map(|ks| ks.feeds.len())
+            .sum::<usize>() as i64;
+        let sync_needed_keyspaces = self
+            .keyspaces
+            .values()
+            .filter(|ks| ks.need_sync())
+            .count() as i64;
+        REP_SAFEPOINT_RUNTIME_STATE
+            .with_label_values(&["keyspaces"])
+            .set(keyspaces);
+        REP_SAFEPOINT_RUNTIME_STATE
+            .with_label_values(&["tracked_changefeeds"])
+            .set(tracked_changefeeds);
+        REP_SAFEPOINT_RUNTIME_STATE
+            .with_label_values(&["sync_needed_keyspaces"])
+            .set(sync_needed_keyspaces);
+    }
+
     #[inline]
     fn mut_keyspace(&mut self, keyspace_id: u32) -> Option<&mut KeyspaceChangefeeds> {
         self.keyspaces.get_mut(&keyspace_id)
@@ -426,6 +451,7 @@ impl ServiceSafepointRunner {
                     .inc();
             }
         }
+        self.report_runtime_metrics();
     }
 
     async fn sync_all_changefeeds_from_ticdc(&mut self) -> Result<()> {
@@ -739,6 +765,7 @@ impl Runnable for ServiceSafepointRunner {
                 self.remove_changefeed(keyspace_id, &feed_id);
             }
         }
+        self.report_runtime_metrics();
     }
 }
 

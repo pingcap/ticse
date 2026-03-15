@@ -259,5 +259,17 @@ lazy_static! {
         exponential_buckets(0.01, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref REP_REPORT_LOOP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_cdc_rep_report_loop_total",
+        "Report-loop churn and activity counters observed by replication worker",
+        &["type"]
+    )
+    .unwrap();
+    pub static ref REP_SAFEPOINT_RUNTIME_STATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cdc_rep_safepoint_runtime_state",
+        "Service-safepoint runtime gauges",
+        &["type"]
+    )
+    .unwrap();
 
 }

@@ -60,6 +60,7 @@
 - [ ] Validate operational limits when many `rep-cdc-ks*` remain dedicated
 - [x] Establish the code-audited next likely bottleneck: many `rep-pd-ks*` / `rep-cdc-ks*` instances and related control-plane objects
 - [x] Add dedicated-keyspace bootstrap/readiness observability (`add_keyspace_inflight`, stage durations, result counts)
+- [x] Add control-plane churn observability for report-loop and safepoint state growth
 - [ ] Decide whether multi-tenant PD/control-plane consolidation is a later phase
 
 ## First Coding Milestone
@@ -76,6 +77,7 @@
 - [x] Run focused validation for observability metrics covering ownership lag / per-keyspace resolved lag / reconnect churn: `cargo test -p replication_worker placement --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Extend runtime observability to include dedicated control-plane cardinality (`configured_changefeeds`, `registered_cdc_addrs`) and validate crate/runtime compilation paths: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_report_regions_ --lib`
 - [x] Extend runtime observability to include add-keyspace bootstrap/readiness timing and result metrics: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_handle_start_ts --lib`
+- [x] Extend runtime observability to include report-loop churn and safepoint runtime cardinality: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_report_regions_ --lib`
 - [x] Run focused validation for the current worker-level WAL fanout baseline: `cargo test -p replication_worker test_fetch_one_store_ --lib`
 - [x] Run focused validation for runtime owner-only changefeed/register-result gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for runtime owner-only periodic report-loop gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`

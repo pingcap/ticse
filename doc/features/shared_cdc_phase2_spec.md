@@ -404,6 +404,10 @@ Current dedicated control-plane growth baseline on the `cloud-engine` base:
   - `add_keyspace_inflight`
   - `add_keyspace_total{result=...}`
   - `add_keyspace_duration_seconds{stage=...,result=...}`
+- control-plane churn observability now also includes:
+  - `report_loop_total{type=...}`
+  - runtime `report_loops`
+  - safepoint runtime `keyspaces / tracked_changefeeds / sync_needed_keyspaces`
 
 Interpretation:
 

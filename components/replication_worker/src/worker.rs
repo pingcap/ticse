@@ -1918,7 +1918,13 @@ impl ReplicationWorker {
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
+            REP_REPORT_LOOP_COUNTER
+                .with_label_values(&["tick"])
+                .inc();
             if !owned_report_keyspaces.contains(&keyspace_id) {
+                REP_REPORT_LOOP_COUNTER
+                    .with_label_values(&["owner_skip"])
+                    .inc();
                 debug!("report_regions_loop: local worker is not owner, skip";
                     "keyspace" => keyspace_id,
                     "store" => merged_store_id);
@@ -1935,6 +1941,9 @@ impl ReplicationWorker {
                     &region_info_accessor,
                     REPORT_REGIONS_BATCH,
                 );
+                REP_REPORT_LOOP_COUNTER
+                    .with_label_values(&["region_batch"])
+                    .inc();
                 for region in batch.regions {
                     if region.get_peers().is_empty() {
                         // Redundant check for safety.
@@ -1954,7 +1963,14 @@ impl ReplicationWorker {
                         .region_heartbeat(1, region, leader, stats, None, None)
                         .await;
                     if let Err(err) = res {
+                        REP_REPORT_LOOP_COUNTER
+                            .with_label_values(&["region_err"])
+                            .inc();
                         warn!("{} report_region failed: {:?}", tag, err);
+                    } else {
+                        REP_REPORT_LOOP_COUNTER
+                            .with_label_values(&["region_ok"])
+                            .inc();
                     }
                 }
 
@@ -1962,6 +1978,9 @@ impl ReplicationWorker {
                     break;
                 };
                 if next_start_key.as_slice() <= from.as_slice() {
+                    REP_REPORT_LOOP_COUNTER
+                        .with_label_values(&["no_progress_break"])
+                        .inc();
                     warn!("report_regions_loop: next_start_key did not advance";
                         "keyspace" => keyspace_id,
                         "from" => ?from,
@@ -2859,6 +2878,14 @@ impl ReplicationWorker {
         REP_RUNTIME_STATE
             .with_label_values(&["registered_cdc_addrs"])
             .set(self.cdc_addrs.len() as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["report_loops"])
+            .set(
+                self.keyspaces
+                    .values()
+                    .filter(|keyspace| keyspace.report_loop.is_some())
+                    .count() as i64,
+            );
         REP_RUNTIME_STATE
             .with_label_values(&["delegated_regions"])
             .set(self.region_delegates.len() as i64);
