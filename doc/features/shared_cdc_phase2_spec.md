@@ -413,6 +413,26 @@ Interpretation:
   - large `rep-pd-ks*` / `rep-cdc-ks*` fleet management
 - this is a code-audited baseline, not a load-tested cluster limit
 
+Current `tidb-serverless` deployment snapshot observed on 2026-03-15:
+
+- one shared `replication-worker-0`
+- five dedicated keyspace-scoped CDC stacks:
+  - `ks169611`: `rep-cdc-ks169611=3/3`, `rep-pd-ks169611=1/1`
+  - `ks170583`: `rep-cdc-ks170583=1/1`, `rep-pd-ks170583=1/1`
+  - `ks216418`: `rep-cdc-ks216418=1/1`, `rep-pd-ks216418=1/1`
+  - `ks416975`: `rep-cdc-ks416975=1/1`, `rep-pd-ks416975=1/1`
+  - `ks551446`: `rep-cdc-ks551446=1/1`, `rep-pd-ks551446=1/1`
+- the base shared `rep-cdc` / `rep-pd` StatefulSets are currently `0/0`
+
+Operational reading of this snapshot:
+
+- dedicated CDC/PD is already the deployed reality for active keyspaces
+- `ks169611` is the current obvious heavy tenant because it already needs a
+  larger dedicated CDC footprint
+- the remaining unknown is no longer "does dedicated CDC exist", but "how far
+  this control-plane pattern scales before bootstrap/churn/instance count
+  becomes the next bottleneck"
+
 ## Initial Implementation Slice
 
 The first code slice for this spec is intentionally small:
