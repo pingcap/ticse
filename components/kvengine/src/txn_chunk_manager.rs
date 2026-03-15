@@ -42,135 +42,6 @@ use crate::{
 };
 
 const READ_DFS_CONCURRENCY: usize = 4;
-const TXN_CHUNK_LOCK_WARN_THRESHOLD: Duration = Duration::from_secs(1);
-
-#[derive(Clone)]
-struct TxnChunkWriteLockHolder {
-    op: &'static str,
-    stage: &'static str,
-    region_id: u64,
-    thread_name: String,
-    acquired_at: Instant,
-    stage_entered_at: Instant,
-}
-
-impl TxnChunkWriteLockHolder {
-    fn new(op: &'static str, stage: &'static str) -> Self {
-        let now = Instant::now_coarse();
-        Self {
-            op,
-            stage,
-            region_id: tikv_util::get_current_region(),
-            thread_name: std::thread::current()
-                .name()
-                .unwrap_or("<unnamed>")
-                .to_owned(),
-            acquired_at: now,
-            stage_entered_at: now,
-        }
-    }
-}
-
-struct TxnChunkWriteLockTraceGuard {
-    holders: Arc<DashMap<u64, TxnChunkWriteLockHolder>>,
-    chunk_id: u64,
-}
-
-impl TxnChunkWriteLockTraceGuard {
-    fn new(
-        holders: Arc<DashMap<u64, TxnChunkWriteLockHolder>>,
-        chunk_id: u64,
-        op: &'static str,
-        stage: &'static str,
-    ) -> Self {
-        let holder = TxnChunkWriteLockHolder::new(op, stage);
-        if let Some(prev_holder) = holders.insert(chunk_id, holder.clone()) {
-            debug!(
-                "txn chunk write lock holder overwritten";
-                "chunk_id" => chunk_id,
-                "prev_op" => prev_holder.op,
-                "prev_stage" => prev_holder.stage,
-                "prev_region_id" => prev_holder.region_id,
-                "prev_thread" => prev_holder.thread_name,
-            );
-        }
-        Self { holders, chunk_id }
-    }
-
-    fn set_stage(&self, stage: &'static str) {
-        if let Some(mut holder) = self.holders.get_mut(&self.chunk_id) {
-            let stage_held = holder.stage_entered_at.saturating_elapsed();
-            if stage_held >= TXN_CHUNK_LOCK_WARN_THRESHOLD {
-                warn!(
-                    "txn chunk write lock stage held too long";
-                    "chunk_id" => self.chunk_id,
-                    "op" => holder.op,
-                    "stage" => holder.stage,
-                    "next_stage" => stage,
-                    "region_id" => holder.region_id,
-                    "thread" => holder.thread_name.as_str(),
-                    "stage_held" => ?stage_held,
-                    "held" => ?holder.acquired_at.saturating_elapsed(),
-                );
-            }
-            holder.stage = stage;
-            holder.stage_entered_at = Instant::now_coarse();
-        }
-    }
-}
-
-impl Drop for TxnChunkWriteLockTraceGuard {
-    fn drop(&mut self) {
-        if let Some((_, holder)) = self.holders.remove(&self.chunk_id) {
-            let held = holder.acquired_at.saturating_elapsed();
-            if held >= TXN_CHUNK_LOCK_WARN_THRESHOLD {
-                let stage_held = holder.stage_entered_at.saturating_elapsed();
-                warn!(
-                    "txn chunk write lock held too long";
-                    "chunk_id" => self.chunk_id,
-                    "op" => holder.op,
-                    "stage" => holder.stage,
-                    "region_id" => holder.region_id,
-                    "thread" => holder.thread_name,
-                    "stage_held" => ?stage_held,
-                    "held" => ?held,
-                );
-            }
-        }
-    }
-}
-
-struct TrackedTxnChunkWriteGuard {
-    guard: OwnedRwLockWriteGuard<Option<TxnChunkEntryData>>,
-    trace_guard: TxnChunkWriteLockTraceGuard,
-}
-
-impl TrackedTxnChunkWriteGuard {
-    fn new(
-        guard: OwnedRwLockWriteGuard<Option<TxnChunkEntryData>>,
-        trace_guard: TxnChunkWriteLockTraceGuard,
-    ) -> Self {
-        Self { guard, trace_guard }
-    }
-
-    fn set_stage(&self, stage: &'static str) {
-        self.trace_guard.set_stage(stage);
-    }
-}
-
-impl Deref for TrackedTxnChunkWriteGuard {
-    type Target = Option<TxnChunkEntryData>;
-
-    fn deref(&self) -> &Self::Target {
-        self.guard.deref()
-    }
-}
-
-impl std::ops::DerefMut for TrackedTxnChunkWriteGuard {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.guard.deref_mut()
-    }
-}
 
 #[derive(Clone)]
 pub struct TxnChunkManager {
@@ -188,7 +59,6 @@ impl TxnChunkManager {
     ) -> Self {
         info!("create txn chunk manager"; "worker_pool" => ?worker_pool);
         let txn_chunks = Arc::new(DashMap::new());
-        let write_lock_holders = Arc::new(DashMap::new());
         if local_paths.is_empty() {
             worker_pool
                 .handle()
@@ -199,7 +69,6 @@ impl TxnChunkManager {
                 local_paths,
                 dfs,
                 txn_chunks,
-                write_lock_holders,
                 cache,
                 fd_cache,
                 worker_pool,
@@ -256,7 +125,6 @@ pub struct TxnChunkManagerCore {
     local_paths: Vec<PathBuf>,
     dfs: Arc<dyn Dfs>,
     txn_chunks: Arc<DashMap<u64, TxnChunkEntry>>,
-    write_lock_holders: Arc<DashMap<u64, TxnChunkWriteLockHolder>>,
     cache: BlockCache,
     // fd_cache is None in tikv-worker
     fd_cache: Option<FdCache>,
@@ -347,99 +215,20 @@ impl TxnChunkManagerCore {
         self.worker_pool.handle()
     }
 
-    fn track_write_lock(
-        &self,
-        chunk_id: u64,
-        op: &'static str,
-        stage: &'static str,
-    ) -> TxnChunkWriteLockTraceGuard {
-        TxnChunkWriteLockTraceGuard::new(self.write_lock_holders.clone(), chunk_id, op, stage)
-    }
-
-    fn log_write_lock_wait(&self, op: &'static str, chunk_id: u64, wait: Duration) {
-        if wait < TXN_CHUNK_LOCK_WARN_THRESHOLD {
-            return;
-        }
-        if let Some(holder) = self.write_lock_holders.get(&chunk_id) {
-            warn!(
-                "txn chunk write lock wait too long";
-                "op" => op,
-                "chunk_id" => chunk_id,
-                "wait" => ?wait,
-                "holder_op" => holder.op,
-                "holder_stage" => holder.stage,
-                "holder_region_id" => holder.region_id,
-                "holder_thread" => holder.thread_name.as_str(),
-                "holder_stage_held" => ?holder.stage_entered_at.saturating_elapsed(),
-                "holder_held" => ?holder.acquired_at.saturating_elapsed(),
-            );
-            return;
-        }
-        warn!(
-            "txn chunk write lock wait too long";
-            "op" => op,
-            "chunk_id" => chunk_id,
-            "wait" => ?wait,
-            "holder_op" => "<none>",
-        );
-    }
-
-    fn log_read_wait(&self, chunk_id: u64, wait: Duration, event: &'static str) {
-        if let Some(holder) = self.write_lock_holders.get(&chunk_id) {
-            let held = holder.acquired_at.saturating_elapsed();
-            if event == "wait_begin"
-                || held >= TXN_CHUNK_LOCK_WARN_THRESHOLD
-                || wait >= TXN_CHUNK_LOCK_WARN_THRESHOLD
-            {
-                warn!(
-                    "txn chunk read waits for write lock";
-                    "chunk_id" => chunk_id,
-                    "event" => event,
-                    "wait" => ?wait,
-                    "holder_op" => holder.op,
-                    "holder_stage" => holder.stage,
-                    "holder_region_id" => holder.region_id,
-                    "holder_thread" => holder.thread_name.as_str(),
-                    "holder_stage_held" => ?holder.stage_entered_at.saturating_elapsed(),
-                    "holder_held" => ?held,
-                );
-            }
-            return;
-        }
-        if wait >= TXN_CHUNK_LOCK_WARN_THRESHOLD {
-            warn!(
-                "txn chunk read waits for write lock";
-                "chunk_id" => chunk_id,
-                "event" => event,
-                "wait" => ?wait,
-                "holder_op" => "<none>",
-            );
-        }
-    }
-
     pub fn prepare(
         &self,
         txn_chunk_id: u64,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnChunk> {
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
-        let lock_wait_start = Instant::now_coarse();
         let mut guard = block_on(entry.chunk_data.write());
-        self.log_write_lock_wait(
-            "prepare",
-            txn_chunk_id,
-            lock_wait_start.saturating_elapsed(),
-        );
-        let trace_guard = self.track_write_lock(txn_chunk_id, "prepare", "acquired");
         if let Some(txn_chunk) = guard.as_mut() {
-            trace_guard.set_stage("cache_hit");
             txn_chunk.touch();
             return Ok(txn_chunk.chunk.clone());
         }
 
         if let Some(local_file_path) = self.local_file_path(txn_chunk_id) {
             if local_file_path.exists() {
-                trace_guard.set_stage("load_local");
                 let txn_chunk =
                     self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?;
                 *guard = Some(TxnChunkEntryData::new(txn_chunk.clone()));
@@ -447,13 +236,11 @@ impl TxnChunkManagerCore {
             }
         }
 
-        trace_guard.set_stage("read_dfs");
         let runtime = self.dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
         let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
 
         let txn_chunk = if self.get_local_path(txn_chunk_id).is_some() {
-            trace_guard.set_stage("write_tmp");
             let local_file_path = self.local_file_path(txn_chunk_id).unwrap();
             self.write_and_rename_tmp_to_txn_file(
                 txn_chunk_id,
@@ -461,14 +248,11 @@ impl TxnChunkManagerCore {
                 "txn_chunk_mgr.prepare.write_tmp",
                 "txn_chunk.prepare.rename",
             )?;
-            trace_guard.set_stage("load_local_after_dfs");
             self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
         } else {
-            trace_guard.set_stage("in_mem");
             let file = InMemFile::new(txn_chunk_id, file_data);
             TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?
         };
-        trace_guard.set_stage("ready");
         *guard = Some(TxnChunkEntryData::new(txn_chunk.clone()));
         Ok(txn_chunk)
     }
@@ -482,35 +266,20 @@ impl TxnChunkManagerCore {
         txn_chunks_id.sort();
         info!("prepare txn chunks: {:?}", txn_chunks_id);
 
-        let (tx, rx) = tikv_util::mpsc::bounded::<(
-            u64,
-            crate::dfs::Result<Bytes>,
-            TrackedTxnChunkWriteGuard,
-        )>(READ_DFS_CONCURRENCY);
+        let (tx, rx) = tikv_util::mpsc::bounded(READ_DFS_CONCURRENCY);
         let runtime = self.dfs.get_runtime();
         let mut msg_count: usize = 0;
         let now = Instant::now_coarse();
         for chunk_id in txn_chunks_id {
             let entry = self.txn_chunks.entry(chunk_id).or_default().clone();
-            let lock_wait_start = Instant::now_coarse();
-            let guard = block_on(entry.chunk_data.write_owned());
-            self.log_write_lock_wait(
-                "prepare_txn_chunks",
-                chunk_id,
-                lock_wait_start.saturating_elapsed(),
-            );
-            let trace_guard = self.track_write_lock(chunk_id, "prepare_txn_chunks", "acquired");
-            let mut guard = TrackedTxnChunkWriteGuard::new(guard, trace_guard);
-            if guard.is_some() {
-                guard.set_stage("cache_hit");
-                let txn_chunk = guard.as_mut().unwrap();
+            let mut guard = block_on(entry.chunk_data.write_owned());
+            if let Some(txn_chunk) = guard.as_mut() {
                 txn_chunk.touch_with(now);
                 continue;
             }
 
             if let Some(local_file_path) = self.local_file_path(chunk_id) {
                 if local_file_path.exists() {
-                    guard.set_stage("load_local");
                     let txn_chunk =
                         self.load_txn_chunk(chunk_id, local_file_path, encryption_key.clone())?;
                     *guard = Some(TxnChunkEntryData::new(txn_chunk));
@@ -521,10 +290,8 @@ impl TxnChunkManagerCore {
             let dfs = self.dfs.clone();
             let tx = tx.clone();
             runtime.spawn(async move {
-                guard.set_stage("read_dfs");
                 let opts = dfs::Options::default().with_type(FileType::TxnChunk);
                 let file_data = dfs.read_file(chunk_id, opts).await;
-                guard.set_stage("send_result");
                 if let Err(err) = tx.send((chunk_id, file_data, guard)) {
                     // Error should happen only when prepare_txn_chunks exit with error.
                     warn!("prepare_txn_chunks: send error: {:?}", err; "chunk_id" => chunk_id);
@@ -545,18 +312,20 @@ impl TxnChunkManagerCore {
 
     fn recv_txn_chunk_file_data(
         &self,
-        rx: &tikv_util::mpsc::Receiver<(u64, crate::dfs::Result<Bytes>, TrackedTxnChunkWriteGuard)>,
+        rx: &tikv_util::mpsc::Receiver<(
+            u64,
+            crate::dfs::Result<Bytes>,
+            OwnedRwLockWriteGuard<Option<TxnChunkEntryData>>,
+        )>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         let (chunk_id, file_data, mut guard) = rx.recv().unwrap();
-        guard.set_stage("recv_result");
         let file_data = file_data.map_err(|err| -> Error {
             box_err!("read_txn_chunk failed: {:?}, chunk_id {}", err, chunk_id)
         })?;
         let txn_chunk = if self.get_local_path(chunk_id).is_some() {
             let local_file_path = self.local_file_path(chunk_id).unwrap();
             if !local_file_path.exists() {
-                guard.set_stage("write_tmp");
                 self.write_and_rename_tmp_to_txn_file(
                     chunk_id,
                     file_data.chunk(),
@@ -564,14 +333,11 @@ impl TxnChunkManagerCore {
                     "txn_chunk_mgr.recv_chunk.rename",
                 )?;
             }
-            guard.set_stage("load_local");
             self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?
         } else {
-            guard.set_stage("in_mem");
             let file = InMemFile::new(chunk_id, file_data);
             TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?
         };
-        guard.set_stage("ready");
         *guard = Some(TxnChunkEntryData::new(txn_chunk));
         Ok(())
     }
@@ -653,14 +419,7 @@ impl TxnChunkManagerCore {
 
     pub fn get(&self, txn_chunk_id: u64) -> Option<TxnChunk> {
         let entry = self.txn_chunks.get(&txn_chunk_id)?.clone();
-        if let Ok(guard) = entry.chunk_data.try_read() {
-            return guard.as_ref().map(|x| x.chunk.clone());
-        }
-
-        self.log_read_wait(txn_chunk_id, Duration::default(), "wait_begin");
-        let wait_start = Instant::now_coarse();
         let guard = block_on(entry.chunk_data.read());
-        self.log_read_wait(txn_chunk_id, wait_start.saturating_elapsed(), "wait_end");
         guard.as_ref().map(|x| x.chunk.clone())
     }
 
@@ -699,11 +458,9 @@ impl TxnChunkManagerCore {
                 let Ok(mut guard) = chunk_data.try_write() else {
                     return false;
                 };
-                let trace_guard = self.track_write_lock(txn_chunk_id, "gc_chunk_file", "acquired");
                 if Arc::strong_count(&chunk_data) > 2 {
                     // 2: entry + guard.
                     // Another thread has cloned the `chunk_data` and is waiting for the lock.
-                    trace_guard.set_stage("has_waiters");
                     return false;
                 }
                 let to_remove = match guard.as_ref() {
@@ -714,7 +471,6 @@ impl TxnChunkManagerCore {
                     }
                 };
                 if to_remove {
-                    trace_guard.set_stage("remove_chunk_file");
                     let _ = self.remove_chunk_file(txn_chunk_id);
                     *guard = None;
 
