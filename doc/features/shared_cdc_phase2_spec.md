@@ -225,6 +225,39 @@ Hard requirement:
 
 - at most one owner shard may heartbeat a keyspace into `rep-pd-ks*` at a time
 
+The intended handoff semantics are:
+
+- prepare new owner first
+- freeze old owner before discovery starts moving
+- commit desired placement with a higher epoch
+- activate the new owner
+- refresh discovery only after the new owner is the active owner
+
+This is why the static propagation plan on the `cloud-engine` base uses:
+
+- `PrepareNewOwner`
+- `FreezeOldOwner`
+- `CommitDesiredPlacement`
+- `ActivateNewOwner`
+- `RefreshOwnerDiscovery`
+
+CDC re-registration expectation:
+
+- `Noop` / `Refresh`:
+  - keep the current `rep-cdc-ks*` stream
+- `Bootstrap` / `Handoff`:
+  - `rep-cdc-ks*` should rediscover through `rep-pd-ks*`
+  - no direct placement push is required on the TiCDC side
+
+Owner-failure recovery expectation:
+
+- if the current owner shard dies, the controller must assign a new owner with a
+  strictly higher ownership epoch
+- the recovered owner path must still preserve the same discovery-plane rule:
+  - at most one owner may heartbeat the keyspace at a time
+- `rep-cdc-ks*` should recover by normal PD rediscovery and stream
+  re-registration, not by a special side channel
+
 ## Rollout Strategy
 
 ### Step 1

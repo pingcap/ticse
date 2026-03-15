@@ -43,10 +43,10 @@
 
 ## Migration / Failover
 
-- [ ] Design shard A -> shard B migration sequence
-- [ ] Define how to avoid dual ownership during migration
-- [ ] Define recovery behavior when owner shard dies mid-migration
-- [ ] Define re-registration expectations for `rep-cdc-ks*`
+- [x] Design shard A -> shard B migration sequence
+- [x] Define how to avoid dual ownership during migration
+- [x] Define recovery behavior when owner shard dies mid-migration
+- [x] Define re-registration expectations for `rep-cdc-ks*`
 
 ## Performance / Safety
 
@@ -71,6 +71,7 @@
 - [x] Run focused validation for normalized `SharedIngestBatch` / region-update extraction on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - [x] Run focused validation for owner-shard load-plan extraction on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
 - [x] Run focused validation for the static placement/discovery/controller model: `cargo test -p replication_worker placement --lib`
+- [x] Run focused validation for migration/re-registration expectations in the static placement model: `cargo test -p replication_worker placement --lib`
 - [x] Run focused validation for runtime owner-only changefeed/register-result gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for runtime owner-only periodic report-loop gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for runtime owner-only `store_heartbeat` retry gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`

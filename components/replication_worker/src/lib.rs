@@ -457,6 +457,12 @@ pub(crate) struct DiscoveryPlaneHandoffPlan {
     pub(crate) steps: Vec<DiscoveryPlaneHandoffStep>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CdcReRegistrationExpectation {
+    KeepCurrentStream,
+    RediscoverThroughPd,
+}
+
 impl DiscoveryPlaneHandoffPlan {
     pub(crate) fn max_concurrent_heartbeat_owners(&self) -> usize {
         let mut active_owners = std::collections::BTreeSet::new();
@@ -524,6 +530,17 @@ impl PlacementPropagationPlan {
             previous_owner_store_id,
             next_owner_store_id,
             steps,
+        }
+    }
+
+    pub(crate) fn cdc_re_registration_expectation(&self) -> CdcReRegistrationExpectation {
+        match self.kind {
+            PlacementPropagationKind::Noop | PlacementPropagationKind::Refresh => {
+                CdcReRegistrationExpectation::KeepCurrentStream
+            }
+            PlacementPropagationKind::Bootstrap | PlacementPropagationKind::Handoff => {
+                CdcReRegistrationExpectation::RediscoverThroughPd
+            }
         }
     }
 }
@@ -1750,6 +1767,10 @@ mod tests {
             }]
         );
         assert_eq!(bootstrap_discovery.max_concurrent_heartbeat_owners(), 1);
+        assert_eq!(
+            bootstrap.cdc_re_registration_expectation(),
+            CdcReRegistrationExpectation::RediscoverThroughPd
+        );
 
         let mut refresh = KeyspacePlacement::new_local(7, &config);
         refresh.ownership.owner_epoch = 1;
@@ -1781,6 +1802,10 @@ mod tests {
             }]
         );
         assert_eq!(refresh_discovery.max_concurrent_heartbeat_owners(), 1);
+        assert_eq!(
+            refresh.cdc_re_registration_expectation(),
+            CdcReRegistrationExpectation::KeepCurrentStream
+        );
 
         let mut handoff = KeyspacePlacement::new_local(7, &config);
         handoff.ownership.owner_store_id = 4096;
@@ -1837,6 +1862,10 @@ mod tests {
             ]
         );
         assert_eq!(handoff_discovery.max_concurrent_heartbeat_owners(), 1);
+        assert_eq!(
+            handoff.cdc_re_registration_expectation(),
+            CdcReRegistrationExpectation::RediscoverThroughPd
+        );
     }
 
     #[test]
@@ -1865,6 +1894,10 @@ mod tests {
         assert!(plan.steps.is_empty());
         assert!(plan.discovery_plane_handoff_plan().steps.is_empty());
         assert_eq!(plan.discovery_plane_handoff_plan().max_concurrent_heartbeat_owners(), 1);
+        assert_eq!(
+            plan.cdc_re_registration_expectation(),
+            CdcReRegistrationExpectation::KeepCurrentStream
+        );
         assert!(controller.plan_handoff(plan.next.clone()).is_none());
     }
 }
