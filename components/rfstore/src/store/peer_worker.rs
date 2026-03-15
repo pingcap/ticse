@@ -478,11 +478,13 @@ impl RaftWorker {
                 // `StoreMsg::Stop` can be interleaved with a high volume of other store
                 // messages (e.g. engine meta changes). Break early so the outer loop can
                 // observe `store_fsm.stopped` and run the shutdown sequence promptly.
-                info!(
-                    "raft worker received store stop; stop draining store msgs";
-                    "store_id" => self.ctx.store_id(),
-                    "pending_store_msgs" => self.store_fsm.receiver.len(),
-                );
+                if !self.store_fsm.receiver.is_empty() {
+                    info!(
+                        "raft worker received store stop; stop draining store msgs";
+                        "store_id" => self.ctx.store_id(),
+                        "pending_store_msgs" => self.store_fsm.receiver.len(),
+                    );
+                }
                 break;
             }
         }
