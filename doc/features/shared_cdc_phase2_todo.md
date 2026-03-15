@@ -61,6 +61,7 @@
 - [x] Establish the code-audited next likely bottleneck: many `rep-pd-ks*` / `rep-cdc-ks*` instances and related control-plane objects
 - [x] Add dedicated-keyspace bootstrap/readiness observability (`add_keyspace_inflight`, stage durations, result counts)
 - [x] Add control-plane churn observability for report-loop and safepoint state growth
+- [x] Define initial operational-limit judgment rules from the dedicated-control-plane metrics
 - [ ] Decide whether multi-tenant PD/control-plane consolidation is a later phase
 
 ## First Coding Milestone

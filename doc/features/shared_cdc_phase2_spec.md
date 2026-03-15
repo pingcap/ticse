@@ -441,6 +441,44 @@ Operational reading of this snapshot:
   this control-plane pattern scales before bootstrap/churn/instance count
   becomes the next bottleneck"
 
+Initial operational-limit judgment rule for many dedicated keyspaces:
+
+- Healthy:
+  - `add_keyspace_inflight` returns to `0` between provisioning bursts
+  - `add_keyspace_total{result="error"}` stays flat
+  - `report_loop_total{type="owner_skip"}` is rare compared with `tick`
+  - `safepoint_runtime_state{type="sync_needed_keyspaces"}` returns near `0`
+    after normal changefeed churn
+- Warning:
+  - `add_keyspace_inflight` stays non-zero across multiple provisioning
+    intervals
+  - one stage in `add_keyspace_duration_seconds` becomes the clear dominant
+    contributor to total bootstrap time (`wait_cdc_ready`, `prepare_shards`, or
+    `load_shards`)
+  - `report_loop_total{type="owner_skip"}` or `no_progress_break` grows
+    continuously for active keyspaces
+  - `tracked_changefeeds` and `registered_cdc_addrs` keep rising while
+    `loaded_keyspaces` is otherwise stable
+  - `sync_needed_keyspaces` remains elevated for more than one safepoint sync
+    interval
+- Critical:
+  - repeated `add_keyspace_total{result="error"}` during ordinary tenant
+    onboarding
+  - bootstrap inflight work accumulates while ready keyspaces do not increase
+  - `report_loop_total{type="region_err"}` grows persistently
+  - a material fraction of keyspaces remains in `sync_needed_keyspaces`
+  - control-plane churn keeps rising even when tenant topology is stable
+
+Interpretation rule:
+
+- warning means the dedicated control plane is becoming the next likely
+  bottleneck and should block any plan that simply keeps multiplying
+  `rep-pd-ks*` / `rep-cdc-ks*`
+- critical means Phase 2 should prioritize control-plane consolidation or
+  stronger owner-shard sharing before adding more dedicated tenants
+- these are initial operational heuristics, not hard SLOs; they are intended to
+  turn the new metrics into a concrete decision aid
+
 ## Initial Implementation Slice
 
 The first code slice for this spec is intentionally small:
