@@ -14,8 +14,8 @@
 - [x] Introduce an explicit in-process `SharedIngestBatch` boundary around WAL decode and checkpoint apply
 - [x] Introduce explicit shared-ingest checkpoint helpers around persisted store progress
 - [x] Route store-level replay progress reads/writes through explicit shared-ingest helpers in `MergedEngine`
-- [ ] Design the shared-ingest runtime loop and backpressure behavior
-- [ ] Decide whether Phase 2 shared ingest first ships in-process or as a separate runtime role
+- [x] Design the shared-ingest runtime loop and backpressure behavior
+- [x] Decide whether Phase 2 shared ingest first ships in-process or as a separate runtime role
 
 ## Owner State Shards
 

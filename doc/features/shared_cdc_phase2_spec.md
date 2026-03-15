@@ -155,6 +155,26 @@ This avoids rereading WAL in multiple owner shards.
 - produce normalized update batches
 - never serve CDC gRPC directly to `rep-cdc-ks*`
 
+Shared-ingest runtime loop for the first Phase 2 rollout:
+
+1. fetch per-store WAL in store order
+2. decode WAL into `SharedIngestBatch`
+3. classify decoded updates by `keyspace_id` / target owner shard
+4. hand batches to owner-side apply queues
+5. advance the per-store ingest checkpoint only after the decoded batch is
+   accepted by the in-process dispatch boundary
+
+Initial backpressure rule:
+
+- shared ingest must stop pulling more WAL for a store when the in-process
+  dispatch/apply side is beyond its bounded queue budget
+- backpressure is applied by delaying the next fetch/decode loop, not by
+  dropping or partially applying decoded batches
+- the first rollout favors correctness and bounded memory over peak ingest
+  throughput
+- later cross-process sharding can refine this into separate ingest/apply queue
+  metrics and budgets
+
 ### State Shard
 
 - own assigned keyspaces
@@ -266,7 +286,15 @@ Refactor current code so ingest-state and serve-state boundaries exist in types 
 
 ### Step 2
 
-Introduce an internal shared-ingest component that still lives in the same process/binary if needed.
+Introduce an internal shared-ingest component that still lives in the same
+process/binary for the first rollout.
+
+Reason:
+
+- it avoids storage-format and wire-protocol churn
+- it keeps failure and recovery behavior close to today's single-process model
+- it avoids introducing a new physical component before the batch/routing
+  boundaries are proven correct
 
 ### Step 3
 
