@@ -64,9 +64,9 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     CdcMsg, Deregister, Error, IngestDispatchMode, IngestDispatchModeCounts, IngestDispatchPlan,
-    IngestDispatchRoute, IngestDispatchState, KeyspacePlacementState, KeyspaceService,
-    KeyspaceStates, OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler,
-    ReplicationService, ReplicationWorkerConfig, Result,
+    IngestDispatchState, KeyspacePlacementState, KeyspaceService, KeyspaceStates,
+    OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler, ReplicationService,
+    ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
@@ -1722,11 +1722,18 @@ impl ReplicationWorker {
 
         if pending.dispatch_state.blocks_local_apply() {
             let blockers = pending.dispatch_state.blockers;
+            let remote_owner_stores = pending
+                .dispatch_plan
+                .remote_owner_groups()
+                .into_iter()
+                .map(|group| group.owner_store_id)
+                .collect::<Vec<_>>();
             trace!(
                 "maybe_update_merged_engine: keep non-local dispatch batch parked";
                 "dispatch_mode" => ?pending.dispatch_state.mode(),
                 "local_owner_keyspaces" => pending.dispatch_state.local_owner_keyspaces,
                 "local_owner_regions" => pending.dispatch_state.local_owner_regions,
+                "remote_owner_stores" => ?remote_owner_stores,
                 "remote_owner_keyspaces" => blockers.remote_owner_keyspaces,
                 "remote_owner_regions" => blockers.remote_owner_regions,
                 "unassigned_keyspaces" => blockers.unassigned_keyspaces,
@@ -1884,16 +1891,13 @@ impl ReplicationWorker {
             && !head_pending.dispatch_state.blockers.is_empty()
         {
             let head_blockers = head_pending.dispatch_state.blockers;
-            let mut head_remote_owner_stores = HashSet::default();
-            head_remote_owner_stores.extend(
-                head_pending
-                    .dispatch_plan
-                    .keyspaces
-                    .iter()
-                    .filter(|keyspace| keyspace.route == IngestDispatchRoute::RemoteOwner)
-                    .filter_map(|keyspace| keyspace.owner_store_id),
-            );
-            stats.head_remote_owner_stores = head_remote_owner_stores.len();
+            stats.head_remote_owner_stores = head_pending
+                .dispatch_plan
+                .remote_owner_groups()
+                .into_iter()
+                .map(|group| group.owner_store_id)
+                .collect::<HashSet<_>>()
+                .len();
             stats.head_blocked = true;
             stats.head_remote_owner_keyspaces = head_blockers.remote_owner_keyspaces;
             stats.head_remote_owner_regions = head_blockers.remote_owner_regions;

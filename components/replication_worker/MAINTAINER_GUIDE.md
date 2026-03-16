@@ -106,6 +106,9 @@
 - For a blocked head batch, runtime metrics also record how many distinct
   remote owner stores are involved, which is the first proxy for handoff
   fanout.
+- The owner-aware dispatch plan now also exposes grouped remote-owner summaries
+  so future handoff code can consume owner groups directly instead of
+  re-grouping keyspaces on the fly.
 - The worker currently uses that summary only for admission/observability:
   if queued backlog already includes `remote owner` or `unassigned` keyspaces
   under the current placement snapshot, it defers the next fetch advance

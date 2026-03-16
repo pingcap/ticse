@@ -200,6 +200,9 @@ Current first runtime slice on the `cloud-engine` branch:
   `BlockedOnly`, or `Mixed`
 - head-blocker metrics now also record how many distinct remote owner stores
   appear in the blocked head batch
+- owner-aware dispatch plans now expose reusable remote-owner groups
+  (`owner_store_id`, `owner_epoch`, keyspaces, regions), so later owner-side
+  handoff does not need to reconstruct owner groupings from raw keyspace rows
 - fetch advancement is now deferred when the queued ingest backlog still
   contains remote-owner or unassigned keyspaces
 - the in-process dispatch queue also stops draining additional ready batches
@@ -732,6 +735,11 @@ Validation completed on the `cloud-engine` base:
   - `cargo test -p replication_worker placement --lib`
   - `./scripts/clippy -p replication_worker --all-targets`
 - head blocked-owner store-count metrics on the `cloud-engine` base:
+  - `cargo test -p replication_worker test_collect_blocked_ingest_queue_stats --lib`
+  - `cargo test -p replication_worker placement --lib`
+  - `./scripts/clippy -p replication_worker --all-targets`
+- remote-owner grouping helper on the `cloud-engine` base:
+  - `cargo test -p replication_worker test_ingest_dispatch_plan_groups_remote_owners --lib`
   - `cargo test -p replication_worker test_collect_blocked_ingest_queue_stats --lib`
   - `cargo test -p replication_worker placement --lib`
   - `./scripts/clippy -p replication_worker --all-targets`

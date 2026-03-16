@@ -334,6 +334,14 @@ pub(crate) struct IngestDispatchPlan {
     pub(crate) keyspaces: Vec<IngestDispatchKeyspace>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IngestDispatchRemoteOwnerGroup {
+    pub(crate) owner_store_id: u64,
+    pub(crate) owner_epoch: Option<u64>,
+    pub(crate) keyspace_ids: Vec<u32>,
+    pub(crate) region_ids: Vec<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IngestDispatchBlockers {
     pub(crate) remote_owner_keyspaces: usize,
@@ -489,6 +497,39 @@ impl IngestDispatchPlan {
             }
         }
         blockers
+    }
+
+    pub(crate) fn remote_owner_groups(&self) -> Vec<IngestDispatchRemoteOwnerGroup> {
+        let mut groups: Vec<IngestDispatchRemoteOwnerGroup> = Vec::new();
+        for keyspace in self
+            .keyspaces
+            .iter()
+            .filter(|entry| entry.route == IngestDispatchRoute::RemoteOwner)
+        {
+            let Some(owner_store_id) = keyspace.owner_store_id else {
+                continue;
+            };
+            if let Some(group) = groups.iter_mut().find(|group| {
+                group.owner_store_id == owner_store_id && group.owner_epoch == keyspace.owner_epoch
+            }) {
+                if !group.keyspace_ids.contains(&keyspace.keyspace_id) {
+                    group.keyspace_ids.push(keyspace.keyspace_id);
+                }
+                for region_id in &keyspace.region_ids {
+                    if !group.region_ids.contains(region_id) {
+                        group.region_ids.push(*region_id);
+                    }
+                }
+                continue;
+            }
+            groups.push(IngestDispatchRemoteOwnerGroup {
+                owner_store_id,
+                owner_epoch: keyspace.owner_epoch,
+                keyspace_ids: vec![keyspace.keyspace_id],
+                region_ids: keyspace.region_ids.clone(),
+            });
+        }
+        groups
     }
 
     pub(crate) fn dispatch_state(&self) -> IngestDispatchState {
@@ -2046,6 +2087,59 @@ mod tests {
                 blocked_only_batches: 1,
                 mixed_batches: 2,
             }
+        );
+    }
+
+    #[test]
+    fn test_ingest_dispatch_plan_groups_remote_owners() {
+        let plan = IngestDispatchPlan {
+            keyspaces: vec![
+                IngestDispatchKeyspace {
+                    keyspace_id: 11,
+                    owner_store_id: Some(5001),
+                    owner_epoch: Some(7),
+                    region_ids: vec![101],
+                    route: IngestDispatchRoute::RemoteOwner,
+                },
+                IngestDispatchKeyspace {
+                    keyspace_id: 22,
+                    owner_store_id: Some(5001),
+                    owner_epoch: Some(7),
+                    region_ids: vec![201, 202],
+                    route: IngestDispatchRoute::RemoteOwner,
+                },
+                IngestDispatchKeyspace {
+                    keyspace_id: 33,
+                    owner_store_id: Some(6001),
+                    owner_epoch: Some(9),
+                    region_ids: vec![301],
+                    route: IngestDispatchRoute::RemoteOwner,
+                },
+                IngestDispatchKeyspace {
+                    keyspace_id: 44,
+                    owner_store_id: Some(2048),
+                    owner_epoch: Some(1),
+                    region_ids: vec![401],
+                    route: IngestDispatchRoute::LocalOwner,
+                },
+            ],
+        };
+        assert_eq!(
+            plan.remote_owner_groups(),
+            vec![
+                IngestDispatchRemoteOwnerGroup {
+                    owner_store_id: 5001,
+                    owner_epoch: Some(7),
+                    keyspace_ids: vec![11, 22],
+                    region_ids: vec![101, 201, 202],
+                },
+                IngestDispatchRemoteOwnerGroup {
+                    owner_store_id: 6001,
+                    owner_epoch: Some(9),
+                    keyspace_ids: vec![33],
+                    region_ids: vec![301],
+                },
+            ]
         );
     }
 
