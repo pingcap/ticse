@@ -89,6 +89,8 @@
 - WAL batches are staged in a bounded in-process `ingest_dispatch_queue`
   between `WalFetcher` and `sync_merged`.
 - Each queued batch carries an in-memory summary of touched keyspaces/regions.
+- Once a batch is appended, it also stores an owner-aware dispatch plan derived
+  from the current placement snapshot.
 - The worker currently uses that summary only for admission/observability:
   if queued backlog already includes `remote owner` or `unassigned` keyspaces
   under the current placement snapshot, it defers the next fetch advance

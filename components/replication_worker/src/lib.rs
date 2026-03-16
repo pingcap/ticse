@@ -335,6 +335,31 @@ pub(crate) struct IngestDispatchPlan {
 }
 
 impl IngestDispatchPlan {
+    fn record_keyspace(&mut self, keyspace: IngestDispatchKeyspace) {
+        if let Some(existing) = self
+            .keyspaces
+            .iter_mut()
+            .find(|entry| entry.keyspace_id == keyspace.keyspace_id)
+        {
+            debug_assert_eq!(existing.route, keyspace.route);
+            debug_assert_eq!(existing.owner_store_id, keyspace.owner_store_id);
+            debug_assert_eq!(existing.owner_epoch, keyspace.owner_epoch);
+            for region_id in keyspace.region_ids {
+                if !existing.region_ids.contains(&region_id) {
+                    existing.region_ids.push(region_id);
+                }
+            }
+            return;
+        }
+        self.keyspaces.push(keyspace);
+    }
+
+    pub(crate) fn merge(&mut self, other: IngestDispatchPlan) {
+        for keyspace in other.keyspaces {
+            self.record_keyspace(keyspace);
+        }
+    }
+
     pub(crate) fn keyspace_count(&self, route: IngestDispatchRoute) -> usize {
         self.keyspaces
             .iter()
@@ -437,38 +462,36 @@ impl KeyspacePlacementState {
         summary: &SharedIngestApplySummary,
         local_store_id: u64,
     ) -> IngestDispatchPlan {
-        let keyspaces = summary
-            .keyspace_regions
-            .iter()
-            .map(
-                |keyspace_summary| match self.snapshot(keyspace_summary.keyspace_id) {
-                    Some(placement) if placement.is_owned_by_store(local_store_id) => {
-                        IngestDispatchKeyspace {
-                            keyspace_id: keyspace_summary.keyspace_id,
-                            owner_store_id: Some(placement.ownership.owner_store_id),
-                            owner_epoch: Some(placement.ownership.owner_epoch),
-                            region_ids: keyspace_summary.region_ids.clone(),
-                            route: IngestDispatchRoute::LocalOwner,
-                        }
-                    }
-                    Some(placement) => IngestDispatchKeyspace {
+        let mut plan = IngestDispatchPlan::default();
+        for keyspace_summary in &summary.keyspace_regions {
+            let keyspace = match self.snapshot(keyspace_summary.keyspace_id) {
+                Some(placement) if placement.is_owned_by_store(local_store_id) => {
+                    IngestDispatchKeyspace {
                         keyspace_id: keyspace_summary.keyspace_id,
                         owner_store_id: Some(placement.ownership.owner_store_id),
                         owner_epoch: Some(placement.ownership.owner_epoch),
                         region_ids: keyspace_summary.region_ids.clone(),
-                        route: IngestDispatchRoute::RemoteOwner,
-                    },
-                    None => IngestDispatchKeyspace {
-                        keyspace_id: keyspace_summary.keyspace_id,
-                        owner_store_id: None,
-                        owner_epoch: None,
-                        region_ids: keyspace_summary.region_ids.clone(),
-                        route: IngestDispatchRoute::Unassigned,
-                    },
+                        route: IngestDispatchRoute::LocalOwner,
+                    }
+                }
+                Some(placement) => IngestDispatchKeyspace {
+                    keyspace_id: keyspace_summary.keyspace_id,
+                    owner_store_id: Some(placement.ownership.owner_store_id),
+                    owner_epoch: Some(placement.ownership.owner_epoch),
+                    region_ids: keyspace_summary.region_ids.clone(),
+                    route: IngestDispatchRoute::RemoteOwner,
                 },
-            )
-            .collect();
-        IngestDispatchPlan { keyspaces }
+                None => IngestDispatchKeyspace {
+                    keyspace_id: keyspace_summary.keyspace_id,
+                    owner_store_id: None,
+                    owner_epoch: None,
+                    region_ids: keyspace_summary.region_ids.clone(),
+                    route: IngestDispatchRoute::Unassigned,
+                },
+            };
+            plan.record_keyspace(keyspace);
+        }
+        plan
     }
 }
 
@@ -1809,6 +1832,13 @@ mod tests {
         let local_only_plan = placements.plan_ingest_dispatch(&local_only_summary, 2048);
         assert!(!local_only_plan.has_non_local_routes());
         assert!(!local_only_plan.defers_fetch_advance());
+
+        let mut merged = local_only_plan.clone();
+        merged.merge(plan.clone());
+        assert_eq!(merged.keyspace_count(IngestDispatchRoute::LocalOwner), 1);
+        assert_eq!(merged.keyspace_count(IngestDispatchRoute::RemoteOwner), 1);
+        assert_eq!(merged.keyspace_count(IngestDispatchRoute::Unassigned), 1);
+        assert_eq!(merged.region_count(IngestDispatchRoute::LocalOwner), 2);
     }
 
     #[test]

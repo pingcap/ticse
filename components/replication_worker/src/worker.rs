@@ -63,9 +63,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
-    CdcMsg, Deregister, Error, IngestDispatchRoute, KeyspacePlacementState, KeyspaceService,
-    KeyspaceStates, OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler,
-    ReplicationService, ReplicationWorkerConfig, Result,
+    CdcMsg, Deregister, Error, IngestDispatchPlan, IngestDispatchRoute, KeyspacePlacementState,
+    KeyspaceService, KeyspaceStates, OwnedKeyspaceReporting, PlacementApplyResult,
+    ReplicationScheduler, ReplicationService, ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
@@ -168,6 +168,7 @@ struct PendingWalsBatch {
     batch: FetchedWalsBatch,
     appended: bool,
     ingest_summary: SharedIngestApplySummary,
+    dispatch_plan: IngestDispatchPlan,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1646,10 +1647,13 @@ impl ReplicationWorker {
             match self.append_fetched_wals_batch(&mut pending.batch) {
                 Ok(ingest_summary) => {
                     pending.ingest_summary = ingest_summary;
+                    pending.dispatch_plan = self
+                        .placement_state
+                        .plan_ingest_dispatch(&pending.ingest_summary, self.merged_store_id());
                     pending.appended = true;
                     self.schedule_fetch_request(
                         pending.batch.advance_to,
-                        Some(&pending.ingest_summary),
+                        Some(&pending.dispatch_plan),
                     )?;
                 }
                 Err(err) => {
@@ -1680,6 +1684,12 @@ impl ReplicationWorker {
                     "maybe_update_merged_engine: synced dispatch batch";
                     "keyspaces" => ?pending.ingest_summary.keyspace_ids,
                     "regions" => pending.ingest_summary.region_ids.len(),
+                    "local_owner_keyspaces" =>
+                        pending.dispatch_plan.keyspace_count(IngestDispatchRoute::LocalOwner),
+                    "remote_owner_keyspaces" =>
+                        pending.dispatch_plan.keyspace_count(IngestDispatchRoute::RemoteOwner),
+                    "unassigned_keyspaces" =>
+                        pending.dispatch_plan.keyspace_count(IngestDispatchRoute::Unassigned),
                     "advance_to" => ?advance_to
                 );
                 self.maybe_send_deferred_fetch_request()?;
@@ -1714,6 +1724,7 @@ impl ReplicationWorker {
                 batch,
                 appended: false,
                 ingest_summary: SharedIngestApplySummary::default(),
+                dispatch_plan: IngestDispatchPlan::default(),
             });
         }
         Ok(())
@@ -1721,26 +1732,32 @@ impl ReplicationWorker {
 
     fn queued_ingest_dispatch_plan(
         &self,
-        extra_summary: Option<&SharedIngestApplySummary>,
-    ) -> crate::IngestDispatchPlan {
-        let mut pending_ingest_summary = SharedIngestApplySummary::default();
+        extra_plan: Option<&IngestDispatchPlan>,
+    ) -> IngestDispatchPlan {
+        let mut pending_plan = IngestDispatchPlan::default();
         for pending in &self.ingest_dispatch_queue {
-            pending_ingest_summary.merge(pending.ingest_summary.clone());
+            if pending.dispatch_plan.keyspaces.is_empty() {
+                pending_plan.merge(
+                    self.placement_state
+                        .plan_ingest_dispatch(&pending.ingest_summary, self.merged_store_id()),
+                );
+            } else {
+                pending_plan.merge(pending.dispatch_plan.clone());
+            }
         }
-        if let Some(extra_summary) = extra_summary {
-            pending_ingest_summary.merge(extra_summary.clone());
+        if let Some(extra_plan) = extra_plan {
+            pending_plan.merge(extra_plan.clone());
         }
-        self.placement_state
-            .plan_ingest_dispatch(&pending_ingest_summary, self.merged_store_id())
+        pending_plan
     }
 
     fn schedule_fetch_request(
         &mut self,
         appended_target_ts: Option<TimeStamp>,
-        extra_summary: Option<&SharedIngestApplySummary>,
+        extra_plan: Option<&IngestDispatchPlan>,
     ) -> Result<()> {
         if self
-            .queued_ingest_dispatch_plan(extra_summary)
+            .queued_ingest_dispatch_plan(extra_plan)
             .defers_fetch_advance()
         {
             self.deferred_fetch_request = DeferredFetchRequest::Pending { appended_target_ts };

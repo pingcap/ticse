@@ -184,6 +184,7 @@ Current first runtime slice on the `cloud-engine` branch:
 - queued ingest backlog is now visible per keyspace in runtime metrics
 - queued ingest backlog is now also classified by owner route:
   local owner / remote owner / unassigned
+- each appended queued batch now also stores its own owner-aware dispatch plan
 - fetch advancement is now deferred when the queued ingest backlog still
   contains remote-owner or unassigned keyspaces
 - the in-process dispatch queue also stops draining additional ready batches
