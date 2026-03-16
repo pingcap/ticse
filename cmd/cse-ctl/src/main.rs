@@ -298,8 +298,8 @@ mod tests {
             "/tmp/key.pem",
             "encryption",
             "status",
-            "--keyspace-id",
-            "42",
+            "--keyspace-name",
+            "test_keyspace",
         ]);
 
         assert_eq!(cli.ca_path.as_deref(), Some("/tmp/ca.pem"));
@@ -316,8 +316,8 @@ mod tests {
             "/tmp/ca.pem",
             "encryption",
             "status",
-            "--keyspace-id",
-            "42",
+            "--keyspace-name",
+            "test_keyspace",
         ]);
 
         assert_eq!(

@@ -22,7 +22,7 @@ use crate::{
     http::build_uri,
 };
 
-const DEFAULT_PD_ENDPOINT: &str = "http://127.0.0.1:2379";
+const DEFAULT_PD_ENDPOINT: &str = "https://db-pd:2379";
 
 fn resolve_pd(config: &Path, pd: &str) -> String {
     if !pd.is_empty() {
@@ -80,10 +80,10 @@ pub struct ShowEncryptionArgs {
     /// Region ID to query encryption status.
     #[clap(long)]
     pub region_id: Option<u64>,
-    /// Keyspace ID to query encryption status.
+    /// Keyspace name to query encryption status.
     #[clap(long)]
-    pub keyspace_id: Option<u32>,
-    /// Show all regions in the keyspace (only used with --keyspace-id) (may
+    pub keyspace_name: Option<String>,
+    /// Show all regions in the keyspace (only used with --keyspace-name) (may
     /// cost too much time).
     #[clap(long)]
     pub all: bool,
@@ -96,9 +96,9 @@ pub struct GenMetaArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace ID to generate encryption meta for.
+    /// The keyspace name to generate encryption meta for.
     #[clap(long)]
-    keyspace_id: u32,
+    keyspace_name: String,
     /// Generation mode.
     #[clap(long, value_enum, default_value_t = GenMetaMode::RotateDataKey)]
     mode: GenMetaMode,
@@ -127,9 +127,9 @@ pub struct SyncMetaArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace ID to sync encryption meta for.
+    /// The keyspace name to sync encryption meta for.
     #[clap(long)]
-    keyspace_id: u32,
+    keyspace_name: String,
     /// Sync mode.
     #[clap(long, value_enum, default_value = "local")]
     mode: SyncMetaMode,
@@ -145,9 +145,9 @@ pub struct StatusArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace ID to check status.
+    /// The keyspace name to check status.
     #[clap(long)]
-    keyspace_id: u32,
+    keyspace_name: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -162,19 +162,33 @@ enum GenMetaMode {
     EnableCmek,
 }
 
+fn resolve_keyspace_id(ctx: &CtlContext, keyspace_name: &str) -> u32 {
+    let meta = match ctx.pd_client.load_keyspace(keyspace_name.to_owned()) {
+        Ok(meta) => meta,
+        Err(e) => {
+            exit_with_error(&format!(
+                "Failed to load keyspace '{}' from PD: {}",
+                keyspace_name, e
+            ));
+        }
+    };
+    let keyspace_id = meta.get_id();
+    if keyspace_id == 0 {
+        exit_with_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
+    }
+    keyspace_id
+}
+
 fn execute_show_encryption(args: ShowEncryptionArgs) {
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.s3fs.get_runtime();
 
-    match (args.region_id, args.keyspace_id) {
+    match (args.region_id, args.keyspace_name) {
         (Some(region_id), _) => {
             show_region_encryption(&ctx, runtime, region_id, None);
         }
-        (None, Some(keyspace_id)) => {
-            if keyspace_id == 0 {
-                print_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
-                std::process::exit(1);
-            }
+        (None, Some(keyspace_name)) => {
+            let keyspace_id = resolve_keyspace_id(&ctx, &keyspace_name);
             if args.all {
                 show_keyspace_all_regions_encryption(&ctx, runtime, keyspace_id);
             } else {
@@ -182,7 +196,7 @@ fn execute_show_encryption(args: ShowEncryptionArgs) {
             }
         }
         (None, None) => {
-            print_error("Either --region-id or --keyspace-id must be specified.");
+            print_error("Either --region-id or --keyspace-name must be specified.");
             std::process::exit(1);
         }
     }
@@ -679,12 +693,6 @@ fn gen_meta_mode_name(mode: &EncryptionMetaGenMode) -> &'static str {
     }
 }
 
-fn ensure_non_system_keyspace(keyspace_id: u32) {
-    if keyspace_id == 0 {
-        exit_with_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
-    }
-}
-
 fn get_keyspace_range(keyspace_id: u32) -> Result<(Key, Key), String> {
     let start_key = Key::from_raw(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
     let next_keyspace_id = keyspace_id.checked_add(1).ok_or_else(|| {
@@ -698,16 +706,16 @@ fn get_keyspace_range(keyspace_id: u32) -> Result<(Key, Key), String> {
 }
 
 fn execute_status(args: StatusArgs) {
-    ensure_non_system_keyspace(args.keyspace_id);
-
     let ctx = build_ctx(&args.config, &args.pd);
+    let keyspace_id = resolve_keyspace_id(&ctx, &args.keyspace_name);
+
     let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
-    let status = match mgr.load_keyspace_encryption_status_from_pd(args.keyspace_id) {
+    let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
         Ok(status) => status,
         Err(e) => {
             exit_with_error(&format!(
-                "Failed to load keyspace {} from PD: {}",
-                args.keyspace_id, e
+                "Failed to load keyspace '{}' (id={}) from PD: {}",
+                args.keyspace_name, keyspace_id, e
             ));
         }
     };
@@ -716,12 +724,10 @@ fn execute_status(args: StatusArgs) {
 }
 
 fn execute_gen_meta(args: GenMetaArgs) {
-    ensure_non_system_keyspace(args.keyspace_id);
-
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.s3fs.get_runtime();
 
-    let keyspace_id = args.keyspace_id;
+    let keyspace_id = resolve_keyspace_id(&ctx, &args.keyspace_name);
     let mode = match build_gen_meta_mode(&args) {
         Ok(mode) => mode,
         Err(e) => {
@@ -749,12 +755,10 @@ fn execute_gen_meta(args: GenMetaArgs) {
 }
 
 fn execute_sync_meta(args: SyncMetaArgs) {
-    ensure_non_system_keyspace(args.keyspace_id);
-
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.s3fs.get_runtime();
 
-    let keyspace_id = args.keyspace_id;
+    let keyspace_id = resolve_keyspace_id(&ctx, &args.keyspace_name);
     let verbose = args.verbose;
     let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
     match args.mode {
@@ -868,7 +872,7 @@ mod tests {
         GenMetaArgs {
             config: PathBuf::new(),
             pd: String::new(),
-            keyspace_id: 1,
+            keyspace_name: "test".to_owned(),
             mode: GenMetaMode::RotateDataKey,
             max_data_key_age: None,
             cmek_id: None,
@@ -880,7 +884,7 @@ mod tests {
 
     #[test]
     fn test_gen_meta_cli_mode_default_is_rotate_data_key() {
-        let parsed = TestGenMetaCli::parse_from(["test", "--keyspace-id", "42"]);
+        let parsed = TestGenMetaCli::parse_from(["test", "--keyspace-name", "test_keyspace"]);
         assert_eq!(parsed.args.mode, GenMetaMode::RotateDataKey);
 
         match build_gen_meta_mode(&parsed.args).unwrap() {
