@@ -2098,7 +2098,7 @@ impl<'a> PeerMsgHandler<'a> {
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let already_compacting = shard_meta
             .get_property(MANUAL_MAJOR_COMPACTION)
-            .map_or(false, |v| !v.is_empty());
+            .is_some_and(|v| !v.is_empty());
 
         if already_compacting {
             info!(
@@ -2136,7 +2136,6 @@ impl<'a> PeerMsgHandler<'a> {
         let tag = self.peer.tag();
         self.propose_raft_command(
             cmd,
-            TraceContext::default(),
             Callback::write(Box::new(move |resp| {
                 if resp.response.get_header().has_error() {
                     warn!(
