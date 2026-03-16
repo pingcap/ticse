@@ -570,7 +570,7 @@ fn make_sstable(
     }
 
     let mut buf = Vec::with_capacity(builder.estimated_size());
-    let res = builder.finish(0, &mut buf);
+    let res = builder.finish(0, &mut buf).unwrap();
     let file_data = Bytes::from(buf);
     let user_data = file_data.slice(0..res.meta_offset as usize);
     (file_data, user_data, res.meta_offset as u64)
