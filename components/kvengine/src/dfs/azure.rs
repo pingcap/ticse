@@ -70,6 +70,32 @@ impl Policy for AzureListStartFromPolicy {
     }
 }
 
+#[derive(Clone, Debug)]
+struct AzureCopySourceAuth(String);
+
+#[derive(Clone, Debug, Default)]
+struct AzureCopySourceAuthPolicy;
+
+#[async_trait]
+impl Policy for AzureCopySourceAuthPolicy {
+    async fn send(
+        &self,
+        ctx: &Context,
+        request: &mut Request,
+        next: &[Arc<dyn Policy>],
+    ) -> PolicyResult {
+        if let Some(auth) = ctx.get::<AzureCopySourceAuth>() {
+            request.insert_header(
+                azure_core::headers::HeaderName::from_static(
+                    "x-ms-copy-source-authorization",
+                ),
+                &auth.0,
+            );
+        }
+        next[0].send(ctx, request, &next[1..]).await
+    }
+}
+
 #[derive(Clone)]
 pub struct AzureFs {
     core: Arc<AzureFsCore>,
@@ -172,6 +198,9 @@ impl AzureFsCore {
         client_options
             .per_call_policies_mut()
             .push(Arc::new(AzureListStartFromPolicy));
+        client_options
+            .per_call_policies_mut()
+            .push(Arc::new(AzureCopySourceAuthPolicy));
         client_options
     }
 
@@ -368,17 +397,47 @@ impl AzureFsCore {
         if self.read_only {
             return Err(Error::Other("raw_copy_object: read only".into()));
         }
-        let src = self.strip_container_prefix(source_key);
         let dst = self.strip_container_prefix(target_key);
-        let source_url = self
-            .blob_client(src)
-            .url()
-            .map_err(|e| Error::Other(format!("raw_copy_object source url: {}", e)))?;
         let target_blob = self.blob_client(dst);
+
+        let is_cross_account = !self.exotic_endpoint.is_empty();
+        let source_url = if is_cross_account {
+            // Cross-account: source_key = "{container}/{blob_path}",
+            // construct full URL with exotic_endpoint.
+            let endpoint = self.exotic_endpoint.trim_end_matches('/');
+            azure_core::Url::parse(&format!("{}/{}", endpoint, source_key))
+                .map_err(|e| Error::Other(format!("raw_copy_object source url: {}", e)))?
+        } else {
+            // Same account: strip container prefix and use local blob client.
+            let src = self.strip_container_prefix(source_key);
+            self.blob_client(src)
+                .url()
+                .map_err(|e| Error::Other(format!("raw_copy_object source url: {}", e)))?
+        };
+
+        let mut ctx = Context::new();
+        if is_cross_account {
+            if let Some(ref cred) = self.token_credential {
+                let token = cred
+                    .get_token(&["https://storage.azure.com/.default"])
+                    .await
+                    .map_err(|e| {
+                        Error::Other(format!("raw_copy_object get_token: {}", e))
+                    })?;
+                ctx.insert(AzureCopySourceAuth(format!(
+                    "Bearer {}",
+                    token.token.secret()
+                )));
+            } else {
+                warn!("cross-account copy without token credential, source may reject the request");
+            }
+        }
+
         self.timeout_or_io_err(self.opts.dispatch_timeout.0, async {
             target_blob
                 .copy_from_url(source_url)
                 .is_synchronous(true)
+                .context(ctx)
                 .await
         })
         .await
