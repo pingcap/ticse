@@ -24,7 +24,7 @@ use bstr::ByteSlice;
 use bytes::Bytes;
 use futures::executor::block_on;
 use grpcio::Channel;
-use kvengine::ShardTag;
+use kvengine::{ShardTag, table::InnerKey};
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{
@@ -2475,11 +2475,18 @@ impl ClusterClient {
                 return Err(box_err!("{} unexpected error {:?}", tag, region_err));
             }
 
+            // It may return the inner key if the cluster does not split region by keyspace.
+            // So here we only check the inner key equal.
+            fn inner_key_eq(k1: &[u8], k2: &[u8]) -> bool {
+                InnerKey::from_outer_key(k1) == InnerKey::from_outer_key(k2)
+            }
+
             if resp.has_error() {
                 let mut key_err = resp.take_error();
                 if key_err.has_locked() {
                     let lock = key_err.take_locked();
-                    if lock.get_key() == key {
+
+                    if inner_key_eq(lock.get_key(), key) {
                         return Ok(Some(lock));
                     }
                     return Err(box_err!(
@@ -2498,7 +2505,7 @@ impl ClusterClient {
             }
 
             let lock = locks.swap_remove(0);
-            if lock.get_key() == key {
+            if inner_key_eq(lock.get_key(), key) {
                 return Ok(Some(lock));
             }
             return Err(box_err!(
