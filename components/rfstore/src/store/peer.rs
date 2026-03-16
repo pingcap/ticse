@@ -2409,11 +2409,13 @@ impl<'a> PreprocessRef<'a> {
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
         if let Some(en) = ctx.kv {
+            let keyspace_id =
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
             let encryption_key = encryption_key_from_shard_properties(
                 snap.get_properties(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                Some(keyspace_id),
             );
             *self.encryption_key = encryption_key;
         }

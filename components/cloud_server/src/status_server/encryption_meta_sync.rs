@@ -277,6 +277,14 @@ impl StatusServer {
             )));
         }
 
+        Self::validate_existing_meta_for_request(request, shard.range.keyspace_id, existing_meta)
+    }
+
+    fn validate_existing_meta_for_request(
+        request: &EncryptionMetaSyncLatestRequest,
+        shard_keyspace_id: u32,
+        existing_meta: Option<&kvenginepb::EncryptionMeta>,
+    ) -> Result<SyncCheck, SyncLatestError> {
         let Some(existing_meta) = existing_meta else {
             if request.current_file_id != 0 {
                 return Err(SyncLatestError::Conflict(format!(
@@ -287,14 +295,6 @@ impl StatusServer {
             return Ok(SyncCheck::ReadyToSync);
         };
 
-        if existing_meta.get_keyspace_id() != request.keyspace_id {
-            return Err(SyncLatestError::BadRequest(format!(
-                "existing encryption meta keyspace_id {} does not match request keyspace_id {}",
-                existing_meta.get_keyspace_id(),
-                request.keyspace_id
-            )));
-        }
-
         let current_file_id = existing_meta.get_current().get_file_id();
 
         if current_file_id == request.next_file_id {
@@ -302,6 +302,19 @@ impl StatusServer {
                 file_id: current_file_id,
                 data_key_id: existing_meta.get_current().get_data_key_id(),
             });
+        }
+
+        if existing_meta.get_keyspace_id() != request.keyspace_id {
+            info!(
+                "[CMEK] sync_latest_encryption_meta: existing encryption meta originates from a different keyspace; allow restore follow-up sync";
+                "region_id" => request.region_id,
+                "shard_keyspace_id" => shard_keyspace_id,
+                "request_keyspace_id" => request.keyspace_id,
+                "existing_meta_keyspace_id" => existing_meta.get_keyspace_id(),
+                "existing_meta_file_id" => current_file_id,
+                "request_next_file_id" => request.next_file_id,
+            );
+            return Ok(SyncCheck::ReadyToSync);
         }
 
         if current_file_id != request.current_file_id {
@@ -398,5 +411,76 @@ impl StatusServer {
         }
 
         Ok(new_current_data_key_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvenginepb::EncryptionEpoch;
+
+    use super::*;
+
+    fn build_request(
+        keyspace_id: u32,
+        region_id: u64,
+        current_file_id: u64,
+        next_file_id: u64,
+    ) -> EncryptionMetaSyncLatestRequest {
+        EncryptionMetaSyncLatestRequest {
+            keyspace_id,
+            region_id,
+            current_file_id,
+            next_file_id,
+        }
+    }
+
+    fn build_meta(keyspace_id: u32, file_id: u64, data_key_id: u32) -> kvenginepb::EncryptionMeta {
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        let mut current = EncryptionEpoch::default();
+        current.set_file_id(file_id);
+        current.set_data_key_id(data_key_id);
+        meta.set_current(current);
+        meta
+    }
+
+    #[test]
+    fn test_validate_request_allows_restored_meta_for_sync_latest() {
+        let request = build_request(42, 100, 10, 30);
+        let existing_meta = build_meta(7, 20, 99);
+
+        let check = StatusServer::validate_existing_meta_for_request(
+            &request,
+            request.keyspace_id,
+            Some(&existing_meta),
+        )
+        .expect("restored meta should be allowed");
+
+        match check {
+            SyncCheck::ReadyToSync => {}
+            SyncCheck::AlreadySynced { .. } => {
+                panic!("restored meta should not be treated as already synced")
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_request_keeps_file_id_check_for_matching_meta() {
+        let request = build_request(42, 100, 10, 30);
+        let existing_meta = build_meta(42, 20, 99);
+
+        let result = StatusServer::validate_existing_meta_for_request(
+            &request,
+            request.keyspace_id,
+            Some(&existing_meta),
+        );
+
+        match result {
+            Err(SyncLatestError::Conflict(_)) => {}
+            other => panic!(
+                "matching meta should still enforce current_file_id, got {:?}",
+                other.err()
+            ),
+        }
     }
 }
