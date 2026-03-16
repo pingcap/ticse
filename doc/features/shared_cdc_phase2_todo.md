@@ -22,6 +22,7 @@
 - [x] Build an owner-aware queued ingest dispatch plan and expose local/remote/unassigned backlog counts
 - [x] Stop ingest admission when queued backlog still contains remote-owner or unassigned keyspaces
 - [x] Materialize the owner-aware dispatch plan on each queued ingest batch for later owner-side routing
+- [x] Refresh queued owner-aware dispatch plans from the current placement snapshot before fetch/apply admission decisions
 - [x] Keep non-local queued ingest batches parked before local `sync_merged` until owner-side routing exists
 - [x] Count blocked queued-ingest backlog using only remote-owner / unassigned routes instead of every keyspace in a blocked batch
 - [x] Expose which route blocks the queued head batch (`remote owner` vs `unassigned`) in runtime metrics

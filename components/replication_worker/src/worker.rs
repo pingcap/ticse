@@ -1648,6 +1648,7 @@ impl ReplicationWorker {
             return Ok(());
         }
 
+        self.refresh_ingest_dispatch_queue_plans();
         self.maybe_send_deferred_fetch_request()?;
         self.fill_ingest_dispatch_queue()?;
         if self.ingest_dispatch_queue.is_empty() {
@@ -1731,6 +1732,29 @@ impl ReplicationWorker {
                 self.ingest_dispatch_queue.push_front(pending);
                 Err(err.into())
             }
+        }
+    }
+
+    fn refresh_ingest_dispatch_queue_plans(&mut self) {
+        let local_store_id = self.merged_store_id();
+        Self::refresh_pending_dispatch_queue_plans(
+            &mut self.ingest_dispatch_queue,
+            &self.placement_state,
+            local_store_id,
+        );
+    }
+
+    fn refresh_pending_dispatch_queue_plans(
+        queue: &mut VecDeque<PendingWalsBatch>,
+        placement_state: &KeyspacePlacementState,
+        local_store_id: u64,
+    ) {
+        for pending in queue {
+            if !pending.appended || pending.ingest_summary.keyspace_ids.is_empty() {
+                continue;
+            }
+            pending.dispatch_plan =
+                placement_state.plan_ingest_dispatch(&pending.ingest_summary, local_store_id);
         }
     }
 
@@ -3849,5 +3873,47 @@ mod tests {
         assert_eq!(blocked.head_remote_owner_regions, 1);
         assert_eq!(blocked.head_unassigned_keyspaces, 0);
         assert_eq!(blocked.head_unassigned_regions, 0);
+    }
+
+    #[test]
+    fn test_refresh_pending_dispatch_queue_plans_uses_current_placement() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let mut placements = KeyspacePlacementState::default();
+        let mut remote = crate::KeyspacePlacement::new_local(11, &config);
+        remote.ownership.owner_store_id = 4096;
+        remote.ownership.owner_epoch = 7;
+        assert_eq!(placements.apply(remote), PlacementApplyResult::Inserted);
+
+        let mut queue = VecDeque::new();
+        let mut summary = SharedIngestApplySummary::default();
+        summary.record(101, 11);
+        queue.push_back(PendingWalsBatch {
+            batch: FetchedWalsBatch {
+                items: vec![],
+                advance_to: None,
+            },
+            appended: true,
+            ingest_summary: summary.clone(),
+            dispatch_plan: placements.plan_ingest_dispatch(&summary, 2048),
+        });
+        assert!(queue.front().unwrap().dispatch_plan.blocks_local_apply());
+
+        let mut local = crate::KeyspacePlacement::new_local(11, &config);
+        local.ownership.owner_epoch = 8;
+        assert_eq!(placements.apply(local), PlacementApplyResult::Replaced);
+
+        ReplicationWorker::refresh_pending_dispatch_queue_plans(&mut queue, &placements, 2048);
+
+        let refreshed = &queue.front().unwrap().dispatch_plan;
+        assert_eq!(refreshed.keyspace_count(IngestDispatchRoute::LocalOwner), 1);
+        assert_eq!(
+            refreshed.keyspace_count(IngestDispatchRoute::RemoteOwner),
+            0
+        );
+        assert!(!refreshed.blocks_local_apply());
     }
 }

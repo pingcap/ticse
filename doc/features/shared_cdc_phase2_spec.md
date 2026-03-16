@@ -185,6 +185,8 @@ Current first runtime slice on the `cloud-engine` branch:
 - queued ingest backlog is now also classified by owner route:
   local owner / remote owner / unassigned
 - each appended queued batch now also stores its own owner-aware dispatch plan
+- queued appended batches now refresh that owner-aware dispatch plan from the
+  current placement snapshot before fetch/apply admission decisions
 - fetch advancement is now deferred when the queued ingest backlog still
   contains remote-owner or unassigned keyspaces
 - the in-process dispatch queue also stops draining additional ready batches
