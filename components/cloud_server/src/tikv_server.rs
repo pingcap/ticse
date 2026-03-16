@@ -696,11 +696,14 @@ impl TikvServer {
 
     fn init_raftkv(&mut self, store_meta: &Arc<Mutex<StoreMeta>>) {
         info!("init raftkv");
-        let raft_kv = RaftKv::new(LocalReader::new(
-            self.raw_engines.kv.clone(),
-            store_meta.lock().unwrap().readers.clone(),
-            self.router.clone(),
-        ));
+        let raft_kv = RaftKv::new(
+            LocalReader::new(
+                self.raw_engines.kv.clone(),
+                store_meta.lock().unwrap().readers.clone(),
+                self.router.clone(),
+            ),
+            Some(self.region_info_accessor.clone()),
+        );
         self.raft_kv = Some(raft_kv);
     }
 
@@ -1326,6 +1329,12 @@ impl TikvServer {
 
     pub fn get_kv_engine(&self) -> kvengine::Engine {
         self.raw_engines.kv.clone()
+    }
+
+    pub fn get_raft_kv(&self) -> RaftKv {
+        self.raft_kv
+            .clone()
+            .expect("raft kv should be initialized before access")
     }
 
     pub fn get_raft_engine(&self) -> rfengine::RfEngine {

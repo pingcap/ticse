@@ -51,6 +51,7 @@ memory_trace_macros = { workspace = true }
 online_config = { path = "../online_config" }
 papaya = "0.2"
 pd_client = { path = "../pd_client", default-features = false }
+pin-project = "1"
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
 protobuf = "2.8"
@@ -73,6 +74,7 @@ slog = { version = "2.3", features = [
 ] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 slog-term = "2.4"
+smallvec = "1.4"
 sst_importer = { path = "../sst_importer" }
 thiserror = "1.0"
 tidb_query_datatype = { path = "../tidb_query_datatype", default-features = false }
@@ -81,6 +83,7 @@ tikv_util = { path = "../tikv_util", default-features = false }
 time = "0.1"
 tokio = { version = "1.5", features = ["full"] }
 toml = "0.5"
+tracker = { workspace = true }
 txn_types = { path = "../txn_types", default-features = false }
 uuid = { version = "0.8.1", features = ["serde", "v4"] }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
