@@ -1102,6 +1102,10 @@ fn check_region_single_az_isolated_placement_ready(
 
     let mut voter_count = 0;
     for peer in region_meta.get_peers() {
+        // Ignore learner peers.
+        if peer.get_role() == PeerRole::Learner {
+            continue;
+        }
         if peer.get_role() != PeerRole::Voter {
             return Err(format!(
                 "region {region_id} still has non-voter peer role {:?}",
@@ -1151,6 +1155,10 @@ fn check_region_multi_az_isolated_placement_ready(
     let mut standby_count = 0;
     let mut witness_count = 0;
     for peer in region_meta.get_peers() {
+        // Ignore learner peers.
+        if peer.get_role() == PeerRole::Learner {
+            continue;
+        }
         let store_id = peer.get_store_id();
         if peer.get_is_witness() {
             if !source_layout.witness_store_ids.contains(&store_id) {
@@ -1436,12 +1444,15 @@ impl BrContext {
         restore_type: RestoreType,
         progress_reporter: Arc<RestoreProgressReporter>,
     ) -> Result<RestoredKeyspace> {
-        self.maybe_prepare_isolated_restore_placement(
+        if let Err(err) = self.maybe_prepare_isolated_restore_placement(
             &config,
             keyspace_name,
             target_keyspace_name,
             progress_reporter.clone(),
-        )?;
+        ) {
+            error!("failed to prepare isolated placement for restore, fallback to normal restore: {:?}", err;
+                "keyspace" => keyspace_name, "target_keyspace" => target_keyspace_name);
+        }
         // We need to register rfengine cache first, so when the instant backup is done
         // and we fill the cache, the registered keyspace id can be used to load
         // related rfengines to the cache.
@@ -1751,8 +1762,12 @@ pub struct NativeBrConfig {
     pub restore_object_cache_capacity: AbsoluteOrPercentSize,
     pub restore_cache_for_decompressed_wal_chunks: bool,
     pub wal_chunk_target_file_size: ReadableSize,
+    /// Whether to prepare target keyspace with isolated placement rules before
+    /// restore.
     pub restore_isolated_placement_enable: bool,
+    /// The timeout for waiting target keyspace region schedule done.
     pub restore_isolated_placement_timeout: ReadableDuration,
+    /// The poll interval for checking target keyspace region schedule result.
     pub restore_isolated_placement_poll_interval: ReadableDuration,
 
     /// See `RestoreConfig::lower_memory`.
