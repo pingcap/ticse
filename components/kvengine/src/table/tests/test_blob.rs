@@ -65,7 +65,7 @@ pub(crate) fn build_blob_test_table_with_kvs(kvs: &Vec<(String, String)>) -> (Ss
 
     let mut buf = Vec::with_capacity(sst_builder.estimated_size());
 
-    sst_builder.finish(0, &mut buf);
+    sst_builder.finish(0, &mut buf).unwrap();
 
     let bytes = blob_builder.finish();
 

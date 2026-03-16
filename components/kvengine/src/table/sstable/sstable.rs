@@ -1165,7 +1165,7 @@ pub(crate) mod test_util {
         }
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
-        sst_builder.finish(0, &mut buf);
+        sst_builder.finish(0, &mut buf).unwrap();
         let sst_file = file::InMemFile::new(sst_fid, buf.into()).await;
 
         SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap()
@@ -1242,7 +1242,7 @@ pub(crate) mod test_util {
             }
         }
         let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
-        sst_builder.finish(0, &mut sst_buf);
+        sst_builder.finish(0, &mut sst_buf).unwrap();
         let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
         (
             SsTable::new(sst_file, new_test_cache(), None).unwrap(),
@@ -1771,7 +1771,7 @@ mod tests {
         }
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
-        sst_builder.finish(0, &mut buf);
+        sst_builder.finish(0, &mut buf).unwrap();
         let buf = Bytes::from(buf);
         let sst_file = file::InMemFile::new(100, buf.clone());
         let sst = SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap();
