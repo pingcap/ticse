@@ -2578,14 +2578,14 @@ impl Iterator {
     ) -> bool {
         // Restrict the iterator range to the snapshot bounds, it's important to
         // ensure the iterator is within the snapshot range.
-        let (snapshot_lower_bound, snapshot_upper_bound) =
-            (self.data.range.inner_start(), self.data.range.inner_end());
+        let snapshot_lower_bound = self.data.outer_start.clone();
+        let snapshot_upper_bound = self.data.outer_end.clone();
         let inner_lower_bound = std::cmp::max(
-            snapshot_lower_bound,
+            InnerKey::from_outer_key(&snapshot_lower_bound),
             InnerKey::from_outer_key(&outer_lower_bound_include),
         );
         let inner_upper_bound = std::cmp::min(
-            snapshot_upper_bound,
+            InnerKey::from_outer_end_key(&snapshot_upper_bound),
             InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
         );
         let mut seeked = false;

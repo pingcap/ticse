@@ -38,7 +38,7 @@ pub async fn has_data_in_range<S: Snapshot>(
 
 #[cfg(test)]
 mod tests {
-    use engine_traits::{CF_WRITE, IterOptions, ReadOptions};
+    use engine_traits::{CF_WRITE as WRITE_CF_NAME, IterOptions, ReadOptions};
     use kvengine::{
         WriteBatch,
         test_engine::{ApplyTask, new_test_engine_api_v2},
@@ -130,7 +130,7 @@ mod tests {
     fn apply_kvengine_write(applier_tx: &mpsc::Sender<ApplyTask>, key: &[u8]) {
         let mut wb = WriteBatch::default();
         wb.reset(1);
-        wb.put(CF_WRITE, key, b"value", 0, &[], 1);
+        wb.put(WRITE_CF, key, b"value", 0, &[], 1);
         let (result_tx, result_rx) = mpsc::bounded(1);
         let task = ApplyTask::new_wb(wb, result_tx);
         applier_tx.send(task).unwrap();
@@ -154,15 +154,21 @@ mod tests {
         let right_outside = Key::from_raw(&right_outside);
 
         let mut stats = CfStatistics::default();
-        let has_inside =
-            has_data_in_range(snapshot.clone(), CF_WRITE, &left, &right_inside, &mut stats)
-                .await
-                .unwrap();
+        let has_inside = has_data_in_range(
+            snapshot.clone(),
+            WRITE_CF_NAME,
+            &left,
+            &right_inside,
+            &mut stats,
+        )
+        .await
+        .unwrap();
         assert!(has_inside);
 
-        let has_outside = has_data_in_range(snapshot, CF_WRITE, &left, &right_outside, &mut stats)
-            .await
-            .unwrap();
+        let has_outside =
+            has_data_in_range(snapshot, WRITE_CF_NAME, &left, &right_outside, &mut stats)
+                .await
+                .unwrap();
         assert!(has_outside);
     }
 }
