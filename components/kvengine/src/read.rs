@@ -46,7 +46,7 @@ use crate::{
     limiter::RegionLimiter,
     metrics::*,
     table::{
-        AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey, IterStats,
+        AsyncMergeIterator, BoundedDataSet, DataBound, EntryChecker, InnerKey, IterStats,
         Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
         Value,
         blobtable::{
@@ -66,6 +66,7 @@ use crate::{
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
+        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
     table_id::encode_table_prefix_key,
@@ -3575,9 +3576,13 @@ impl<'a> TxnFileConstraintChecker<'a> {
 }
 
 #[maybe_async::async_trait]
-impl ConstraintChecker for TxnFileConstraintChecker<'_> {
+impl EntryChecker for TxnFileConstraintChecker<'_> {
+    fn should_check(&self, op: u8, _action: u8) -> bool {
+        op == OP_INSERT || op == OP_CHECK_NOT_EXIST
+    }
+
     #[maybe_async]
-    async fn check(&mut self, key: InnerKey<'_>) -> bool {
+    async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
         self.item.path = AccessPath::default();
         self.item.val = self
             .snap
@@ -3624,8 +3629,8 @@ mod tests {
         read::MEM_DATA_FORMAT_V2,
         shard::ShardDataBuilder,
         table::{
-            self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TxnChunk, TxnChunkBuilder,
-            TxnCtx, TxnFile, TxnFileId,
+            self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk,
+            TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
@@ -4060,8 +4065,12 @@ mod tests {
                     let mut txn_chunks = vec![];
                     for chunk in is.chunks(3) {
                         next_txn_chunk_id += 1;
-                        let mut builder =
-                            TxnChunkBuilder::new(next_txn_chunk_id, 64, enc_key.cloned());
+                        let mut builder = TxnChunkBuilder::new(
+                            next_txn_chunk_id,
+                            64,
+                            enc_key.cloned(),
+                            TXN_FILE_FORMAT_V2,
+                        );
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);

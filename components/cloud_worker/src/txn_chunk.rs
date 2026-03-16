@@ -169,7 +169,7 @@ pub(crate) async fn create_txn_chunk(
         return Ok(make_response(StatusCode::BAD_REQUEST, "checksum mismatch"));
     }
     let file_format = api_version_to_txn_file_format_version(api_version);
-    let mut txn_chunk_builder = TxnChunkBuilder::with_file_format(
+    let mut txn_chunk_builder = TxnChunkBuilder::new(
         chunk_id,
         target_block_size,
         keyspace_info.encryption_key.clone(),

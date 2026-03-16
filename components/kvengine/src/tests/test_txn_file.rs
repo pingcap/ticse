@@ -12,8 +12,8 @@ use crate::{
     GLOBAL_SHARD_END_KEY, LOCK_CF, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     dfs::{self, FileType},
     table::{
-        InnerKey, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT, PessimisticAction, TxnChunkBuilder,
-        TxnCtx, TxnFile, TxnFileId,
+        InnerKey, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2,
+        TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
     },
     tests::{
         DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, TestEngine, generate_encryption_key, new_test_engine_opt,
@@ -383,7 +383,7 @@ pub(crate) fn build_txn_chunk<OpF: Fn(usize) -> u8>(
     enc_key: Option<&EncryptionKey>,
 ) {
     let kb = engine.key_builder();
-    let mut chunk_builder = TxnChunkBuilder::new(id, 64, enc_key.cloned());
+    let mut chunk_builder = TxnChunkBuilder::new(id, 64, enc_key.cloned(), TXN_FILE_FORMAT_V2);
     for i in start..end {
         let key = kb.i_to_key(i);
         chunk_builder.add_entry(

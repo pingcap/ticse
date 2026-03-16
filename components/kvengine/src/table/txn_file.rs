@@ -344,29 +344,12 @@ impl TxnFile {
 
     /// `checker.check()`: Return false to stop iteration.
     #[maybe_async::both]
-    pub async fn iter_check_constraint_keys<C: ConstraintChecker>(
+    pub async fn iter_check_constraint_keys<C: EntryChecker>(
         &self,
         bound: DataBound<'_>,
         checker: &mut C,
     ) {
-        if self.is_empty() {
-            return;
-        }
-        let mut seek_key = Some(bound.lower_bound);
-        for chunk in &self.chunks {
-            if bound.less_than_key(chunk.index.smallest()) {
-                break;
-            }
-            if !chunk.has_constraint() || chunk.data_bound().less_than_key(bound.lower_bound) {
-                continue;
-            }
-            if !chunk
-                .iter_check_constraint_keys(seek_key.take(), bound, checker)
-                .await
-            {
-                return;
-            }
-        }
+        self.iter_check_entries(bound, checker).await;
     }
 
     /// `checker.check()`: Return false to stop iteration.
@@ -421,14 +404,11 @@ impl Deref for TxnFile {
 }
 
 #[maybe_async::async_trait]
-pub trait ConstraintChecker {
-    /// Return false to indicate that constraint is violated and stop iteration.
-    #[maybe_async]
-    async fn check(&mut self, key: InnerKey<'_>) -> bool;
-}
-
-#[maybe_async::async_trait]
 pub trait EntryChecker {
+    fn should_check(&self, _op: u8, _action: u8) -> bool {
+        true
+    }
+
     /// Return false to indicate that the check failed and stop iteration.
     #[maybe_async]
     async fn check(&mut self, op: u8, action: u8, key: InnerKey<'_>) -> bool;
@@ -569,45 +549,13 @@ impl TxnChunk {
     ///
     /// `checker.check()`: Return false to stop iteration.
     #[maybe_async::both]
-    pub async fn iter_check_constraint_keys<C: ConstraintChecker>(
+    pub async fn iter_check_constraint_keys<C: EntryChecker>(
         &self,
-        mut seek_key: Option<InnerKey<'_>>,
+        seek_key: Option<InnerKey<'_>>,
         bound: DataBound<'_>,
         checker: &mut C,
     ) -> bool {
-        let mut iter = TxnChunkIterator::new(self.clone(), false);
-        let start_block = if let Some(key) = seek_key {
-            self.index.seek_block(key).saturating_sub(1)
-        } else {
-            0
-        };
-        for block_pos in start_block..self.index.num_blocks {
-            if !self.check_constraint_blocks.get(block_pos) {
-                continue;
-            }
-
-            iter.block_pos = block_pos;
-            iter.load_block();
-            if let Some(key) = seek_key.take() {
-                iter.block_iter.seek(key);
-            } else {
-                iter.block_iter.set_idx(0);
-            }
-            while iter.block_iter.valid() {
-                if bound.less_than_key(iter.key()) {
-                    return false;
-                }
-
-                if (iter.block_iter.op == OP_INSERT || iter.block_iter.op == OP_CHECK_NOT_EXIST)
-                    && !checker.check(iter.key()).await
-                {
-                    return false;
-                }
-
-                iter.block_iter.next();
-            }
-        }
-        true
+        self.iter_check_entries(seek_key, bound, checker).await
     }
 
     /// Return false to stop outer iteration.
@@ -643,13 +591,9 @@ impl TxnChunk {
                     return false;
                 }
 
-                if !checker
-                    .check(
-                        iter.block_iter.op,
-                        iter.block_iter.pessimistic_action,
-                        iter.key(),
-                    )
-                    .await
+                let op = iter.block_iter.op;
+                let action = iter.block_iter.pessimistic_action;
+                if checker.should_check(op, action) && !checker.check(op, action, iter.key()).await
                 {
                     return false;
                 }
@@ -1414,7 +1358,6 @@ impl TxnChunkIterator {
     }
 }
 
-#[derive(Default)]
 struct TxnChunkBlockIterator {
     format_version: u16,
     num_keys: usize,
@@ -1590,19 +1533,6 @@ impl TxnChunkBuilder {
         chunk_id: u64,
         target_block_size: usize,
         encryption_key: Option<EncryptionKey>,
-    ) -> Self {
-        Self::with_file_format(
-            chunk_id,
-            target_block_size,
-            encryption_key,
-            TXN_FILE_FORMAT_V1,
-        )
-    }
-
-    pub fn with_file_format(
-        chunk_id: u64,
-        target_block_size: usize,
-        encryption_key: Option<EncryptionKey>,
         file_format_version: u16,
     ) -> Self {
         Self {
@@ -1769,6 +1699,11 @@ impl TxnChunkBuilder {
             }
             let val = self.block.tmp_vals.get_entry(i);
             self.data_buf.extend_from_slice(val);
+        }
+        // if this is a pessimistic txn, then we only use pessimic related count.
+        if self.pessimistic_lock_count + self.pessimistic_check_constraint_count > 0 {
+            self.insert_count = 0;
+            self.check_not_exist_count = 0;
         }
         let checksum = self.checksum_type.checksum(&self.data_buf[block_offset..]);
         self.data_buf.put_u32_le(checksum);
@@ -2113,7 +2048,7 @@ mod tests {
     use crate::{
         GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
-            BlockBitmap, ConstraintChecker, DataBound, InnerKey, Iterator, OP_DELETE, OP_LOCK,
+            BlockBitmap, DataBound, EntryChecker, InnerKey, Iterator, OP_DELETE, OP_LOCK,
             OwnedInnerKey, PessimisticAction, SkipOpTxnFileIterator, TXN_FILE_FORMAT_V2, TxnCtx,
             TxnFile, TxnFileId, TxnFileIterator,
             file::InMemFile,
@@ -2345,12 +2280,8 @@ mod tests {
     where
         F: Fn(usize) -> u8,
     {
-        let mut chunk_builder = TxnChunkBuilder::with_file_format(
-            id,
-            target_block_size,
-            enc_key.cloned(),
-            TXN_FILE_FORMAT_V2,
-        );
+        let mut chunk_builder =
+            TxnChunkBuilder::new(id, target_block_size, enc_key.cloned(), TXN_FILE_FORMAT_V2);
         let kb = new_key_builder();
         for i in (start..end).step_by(2) {
             let key = kb.i_to_key(i);
@@ -3013,9 +2944,13 @@ mod tests {
     }
 
     #[maybe_async::async_trait]
-    impl ConstraintChecker for DummyConstraintChecker {
+    impl EntryChecker for DummyConstraintChecker {
+        fn should_check(&self, op: u8, _action: u8) -> bool {
+            op == OP_INSERT || op == OP_CHECK_NOT_EXIST
+        }
+
         #[maybe_async]
-        async fn check(&mut self, key: InnerKey<'_>) -> bool {
+        async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
             self.entries.push(key.to_vec());
             true
         }

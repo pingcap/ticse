@@ -655,7 +655,10 @@ mod tests {
     use super::*;
     use crate::{
         dfs::InMemFs,
-        table::{InnerKey, OP_PUT, PessimisticAction, TxnChunkBuilder, sstable::BlockCacheType},
+        table::{
+            InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
+            sstable::BlockCacheType,
+        },
     };
 
     #[rstest]
@@ -764,7 +767,7 @@ mod tests {
     }
 
     fn make_txn_chunk(chunk_id: u64) -> Vec<u8> {
-        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in 0..100 {
             let key = format!("{:02}/{:02}", chunk_id, i);
             chunk_builder.add_entry(

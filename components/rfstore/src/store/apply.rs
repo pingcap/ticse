@@ -3014,6 +3014,10 @@ struct CollectPessimisticLockChecker {
 
 #[maybe_async::async_trait]
 impl EntryChecker for CollectPessimisticLockChecker {
+    fn should_check(&self, _op: u8, action: u8) -> bool {
+        action == PessimisticAction::DoCheck as u8
+    }
+
     #[maybe_async]
     async fn check(&mut self, _op: u8, action: u8, key: InnerKey<'_>) -> bool {
         if action == PessimisticAction::DoCheck as u8 {
