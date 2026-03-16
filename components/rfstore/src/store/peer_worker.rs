@@ -33,8 +33,8 @@ use tikv_util::{
     sys::{SysQuota, thread::StdThreadBuildWrapper},
     time::{Instant, InstantExt, duration_to_sec},
     warn,
+    yatp_pool::FuturePool,
 };
-use tokio::runtime::Handle;
 
 use super::*;
 use crate::{
@@ -93,7 +93,7 @@ impl PeerInbox {
     pub(crate) fn process(
         &mut self,
         ctx: &mut RaftContext,
-        apply_handle: &Handle,
+        apply_pool: &FuturePool,
         statistics: Option<&mut [InboxPeerStat]>,
     ) {
         if self.msgs.is_empty() {
@@ -126,7 +126,7 @@ impl PeerInbox {
             maybe_send_apply(
                 &self.peer.apply_task_state,
                 &self.peer.applier,
-                apply_handle,
+                apply_pool,
                 msgs,
                 &ctx.raft_metrics,
             );
@@ -229,7 +229,7 @@ pub(crate) struct RaftWorker {
     active_aux_count: usize,
     idle_handle: Option<std::thread::JoinHandle<()>>,
 
-    apply_handle: Handle,
+    apply_pool: FuturePool,
 }
 
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
@@ -242,7 +242,7 @@ impl RaftWorker {
         io_sender: Sender<Option<IoWorkerTask>>,
         store_fsm: StoreFsm,
         cpu_util: CpuUtilRef,
-        apply_handle: Handle,
+        apply_pool: FuturePool,
     ) -> Self {
         let tick_millis = ctx.cfg.raft_base_tick_interval.as_millis();
         let max_batch_msg_limit = ctx.cfg.store_batch_system.max_batch_size();
@@ -263,7 +263,7 @@ impl RaftWorker {
             aux_handles: vec![],
             cpu_util,
             active_aux_count: 0,
-            apply_handle,
+            apply_pool,
             idle_handle: None,
         }
     }
@@ -277,7 +277,7 @@ impl RaftWorker {
             let (mut aux_worker, aux_result_rx) = RaftAuxWorker::new(
                 self.ctx.global.clone(),
                 self.io_sender.clone(),
-                self.apply_handle.clone(),
+                self.apply_pool.clone(),
             );
             let aux_task_tx = aux_worker.task_tx.clone();
             self.aux_task_senders.push(aux_task_tx);
@@ -295,8 +295,7 @@ impl RaftWorker {
         }
         let idle_ctx = RaftContext::new(self.ctx.global.clone(), WorkerType::Idle);
         let (idle_sender, idle_receiver) = tikv_util::mpsc::unbounded();
-        let mut idle_worker =
-            RaftIdleWorker::new(idle_ctx, idle_receiver, self.apply_handle.clone());
+        let mut idle_worker = RaftIdleWorker::new(idle_ctx, idle_receiver, self.apply_pool.clone());
         let props = tikv_util::thread_group::current_properties();
         let idle_handle = std::thread::Builder::new()
             .name(format!("{}-idle", self.cpu_util.thread_prefix()))
@@ -338,11 +337,7 @@ impl RaftWorker {
 
             let process_start = Instant::now_coarse();
             inboxes_vec.into_iter().for_each(|mut inbox| {
-                inbox.process(
-                    &mut self.ctx,
-                    &self.apply_handle,
-                    Some(&mut inbox_peer_stats),
-                );
+                inbox.process(&mut self.ctx, &self.apply_pool, Some(&mut inbox_peer_stats));
             });
             for idle_region in mem::take(&mut self.ctx.pending_idles) {
                 let peer_state = self.ctx.get_peer(idle_region);
@@ -468,7 +463,7 @@ impl RaftWorker {
                     maybe_send_apply(
                         &peer.apply_task_state,
                         &peer.applier,
-                        &self.apply_handle,
+                        &self.apply_pool,
                         msgs,
                         &self.ctx.raft_metrics,
                     );
@@ -636,7 +631,7 @@ impl RaftWorker {
 fn maybe_send_apply(
     pending_state: &Arc<Mutex<ApplyTaskState>>,
     applier: &Arc<Mutex<Applier>>,
-    apply_handle: &Handle,
+    apply_pool: &FuturePool,
     mut msgs: Vec<ApplyMsg>,
     metrics: &RaftMetrics,
 ) {
@@ -671,9 +666,9 @@ fn maybe_send_apply(
             apply_task_state: pending_state.clone(),
         };
 
-        // TODO: move this wrapper to the wrapped spawn function.
-        let f = tikv_util::init_task_local(apply_fut);
-        apply_handle.spawn(f);
+        // this call can never fail as the thread pool use
+        // unlimited queue.
+        apply_pool.spawn_untracked(apply_fut).unwrap();
     }
 }
 
@@ -683,14 +678,14 @@ pub(crate) struct RaftAuxWorker {
     task_rx: Receiver<Vec<PeerInbox>>,
     result_tx: Sender<()>,
     io_sender: Sender<Option<IoWorkerTask>>,
-    apply_handle: Handle,
+    apply_pool: FuturePool,
 }
 
 impl RaftAuxWorker {
     fn new(
         ctx: GlobalContext,
         io_sender: Sender<Option<IoWorkerTask>>,
-        apply_handle: Handle,
+        apply_pool: FuturePool,
     ) -> (Self, Receiver<()>) {
         let ctx = RaftContext::new(ctx, WorkerType::Aux);
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
@@ -702,7 +697,7 @@ impl RaftAuxWorker {
                 task_rx,
                 result_tx,
                 io_sender,
-                apply_handle,
+                apply_pool,
             },
             result_rx,
         )
@@ -718,11 +713,7 @@ impl RaftAuxWorker {
             self.ctx.maybe_refresh_raft_config();
             let process_start = Instant::now();
             for mut inbox in inboxes {
-                inbox.process(
-                    &mut self.ctx,
-                    &self.apply_handle,
-                    Some(&mut inbox_peer_stats),
-                );
+                inbox.process(&mut self.ctx, &self.apply_pool, Some(&mut inbox_peer_stats));
             }
             let process_inbox_duration = process_start.saturating_elapsed();
             if process_inbox_duration > Duration::from_millis(50) {
@@ -1028,13 +1019,13 @@ const IDLE_SEGMENTS: usize = 128;
 pub(crate) struct RaftIdleWorker {
     ctx: RaftContext,
     rx: Receiver<(u64, Box<PeerMsg>)>,
-    apply_handle: Handle,
+    apply_pool: FuturePool,
     idle_peers: HashMap<u64, PeerInbox>,
     ticker: SegmentTicker,
 }
 
 impl RaftIdleWorker {
-    fn new(ctx: RaftContext, rx: Receiver<(u64, Box<PeerMsg>)>, apply_handle: Handle) -> Self {
+    fn new(ctx: RaftContext, rx: Receiver<(u64, Box<PeerMsg>)>, apply_pool: FuturePool) -> Self {
         let mut idle_tick_interval = ctx.cfg.raft_base_tick_interval.as_millis();
         if ctx.cfg.idle_worker_tick_slow {
             // Slow down the idle ticker by double the base tick interval to reduce the
@@ -1045,7 +1036,7 @@ impl RaftIdleWorker {
         RaftIdleWorker {
             ctx,
             rx,
-            apply_handle,
+            apply_pool,
             idle_peers: HashMap::default(),
             ticker,
         }
@@ -1100,14 +1091,14 @@ impl RaftIdleWorker {
                 for region_id in segment {
                     if let Some(idle_peer) = self.idle_peers.get_mut(region_id) {
                         idle_peer.msgs.push(Box::new(PeerMsg::Tick));
-                        idle_peer.process(&mut self.ctx, &self.apply_handle, None);
+                        idle_peer.process(&mut self.ctx, &self.apply_pool, None);
                         update_regions.remove(region_id);
                     }
                 }
             }
             for region_id in update_regions.drain() {
                 if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {
-                    idle_peer.process(&mut self.ctx, &self.apply_handle, None);
+                    idle_peer.process(&mut self.ctx, &self.apply_pool, None);
                 }
             }
             if !self.ctx.raft_wb.is_empty() {
@@ -1226,7 +1217,9 @@ impl std::future::Future for ApplyFuture {
                             if count > 0
                                 && start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION
                             {
-                                let mut reschedule_fut = tokio::task::yield_now();
+                                // TODO: shall we support both tokio and yatp automically?
+                                // let mut reschedule_fut = tokio::task::yield_now();
+                                let mut reschedule_fut = yatp::task::future::reschedule();
                                 if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
                                     pending_state.pending_msgs.push_front(t);
                                     drop(pending_state);
