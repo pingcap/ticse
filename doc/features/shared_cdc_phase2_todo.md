@@ -25,6 +25,7 @@
 - [x] Refresh queued owner-aware dispatch plans from the current placement snapshot before fetch/apply admission decisions
 - [x] Keep non-local queued ingest batches parked before local `sync_merged` until owner-side routing exists
 - [x] Count blocked queued-ingest backlog using only remote-owner / unassigned routes instead of every keyspace in a blocked batch
+- [x] Count per-keyspace blocked-ingest runtime metrics using only remote-owner / unassigned routes
 - [x] Expose which route blocks the queued head batch (`remote owner` vs `unassigned`) in runtime metrics
 
 ## Owner State Shards

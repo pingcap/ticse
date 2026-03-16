@@ -207,6 +207,16 @@ impl KeyspaceRuntimeMetrics {
             self.unresolved_regions += 1;
         }
     }
+
+    fn record_pending_ingest(&mut self, region_count: usize) {
+        self.pending_ingest_batches += 1;
+        self.pending_ingest_regions += region_count;
+    }
+
+    fn record_blocked_ingest(&mut self, region_count: usize) {
+        self.blocked_ingest_batches += 1;
+        self.blocked_ingest_regions += region_count;
+    }
 }
 
 #[derive(Default)]
@@ -2995,19 +3005,10 @@ impl ReplicationWorker {
             }
         }
 
-        for pending in &self.ingest_dispatch_queue {
-            let blocked = pending.dispatch_plan.blocks_local_apply();
-            for keyspace_summary in &pending.ingest_summary.keyspace_regions {
-                if let Some(metrics) = per_keyspace.get_mut(&keyspace_summary.keyspace_id) {
-                    metrics.pending_ingest_batches += 1;
-                    metrics.pending_ingest_regions += keyspace_summary.region_ids.len();
-                    if blocked {
-                        metrics.blocked_ingest_batches += 1;
-                        metrics.blocked_ingest_regions += keyspace_summary.region_ids.len();
-                    }
-                }
-            }
-        }
+        Self::accumulate_keyspace_ingest_runtime_metrics(
+            &mut per_keyspace,
+            &self.ingest_dispatch_queue,
+        );
 
         for (&keyspace_id, metrics) in &per_keyspace {
             let keyspace_str = keyspace_id.to_string();
@@ -3053,6 +3054,24 @@ impl ReplicationWorker {
             REP_KEYSPACE_RESOLVED_TS_LAG
                 .with_label_values(&[&keyspace_str])
                 .set(resolved_lag);
+        }
+    }
+
+    fn accumulate_keyspace_ingest_runtime_metrics(
+        per_keyspace: &mut HashMap<u32, KeyspaceRuntimeMetrics>,
+        queue: &VecDeque<PendingWalsBatch>,
+    ) {
+        for pending in queue {
+            for keyspace_summary in &pending.ingest_summary.keyspace_regions {
+                if let Some(metrics) = per_keyspace.get_mut(&keyspace_summary.keyspace_id) {
+                    metrics.record_pending_ingest(keyspace_summary.region_ids.len());
+                }
+            }
+            for blocked_keyspace in pending.dispatch_plan.blocked_keyspaces() {
+                if let Some(metrics) = per_keyspace.get_mut(&blocked_keyspace.keyspace_id) {
+                    metrics.record_blocked_ingest(blocked_keyspace.region_ids.len());
+                }
+            }
         }
     }
 
@@ -3915,5 +3934,57 @@ mod tests {
             0
         );
         assert!(!refreshed.blocks_local_apply());
+    }
+
+    #[test]
+    fn test_accumulate_keyspace_ingest_runtime_metrics_counts_only_blocked_routes() {
+        let mut per_keyspace = HashMap::default();
+        per_keyspace.insert(11, KeyspaceRuntimeMetrics::default());
+        per_keyspace.insert(22, KeyspaceRuntimeMetrics::default());
+
+        let mut queue = VecDeque::new();
+        let mut summary = SharedIngestApplySummary::default();
+        summary.record(101, 11);
+        summary.record(201, 22);
+        queue.push_back(PendingWalsBatch {
+            batch: FetchedWalsBatch {
+                items: vec![],
+                advance_to: None,
+            },
+            appended: true,
+            ingest_summary: summary,
+            dispatch_plan: IngestDispatchPlan {
+                keyspaces: vec![
+                    crate::IngestDispatchKeyspace {
+                        keyspace_id: 11,
+                        owner_store_id: Some(2048),
+                        owner_epoch: Some(1),
+                        region_ids: vec![101],
+                        route: IngestDispatchRoute::LocalOwner,
+                    },
+                    crate::IngestDispatchKeyspace {
+                        keyspace_id: 22,
+                        owner_store_id: Some(4096),
+                        owner_epoch: Some(2),
+                        region_ids: vec![201],
+                        route: IngestDispatchRoute::RemoteOwner,
+                    },
+                ],
+            },
+        });
+
+        ReplicationWorker::accumulate_keyspace_ingest_runtime_metrics(&mut per_keyspace, &queue);
+
+        let local = per_keyspace.get(&11).unwrap();
+        assert_eq!(local.pending_ingest_batches, 1);
+        assert_eq!(local.pending_ingest_regions, 1);
+        assert_eq!(local.blocked_ingest_batches, 0);
+        assert_eq!(local.blocked_ingest_regions, 0);
+
+        let remote = per_keyspace.get(&22).unwrap();
+        assert_eq!(remote.pending_ingest_batches, 1);
+        assert_eq!(remote.pending_ingest_regions, 1);
+        assert_eq!(remote.blocked_ingest_batches, 1);
+        assert_eq!(remote.blocked_ingest_regions, 1);
     }
 }

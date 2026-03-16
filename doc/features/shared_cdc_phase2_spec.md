@@ -196,6 +196,8 @@ Current first runtime slice on the `cloud-engine` branch:
   queue
 - blocked queued-ingest accounting now counts only remote-owner / unassigned
   routes, instead of counting every keyspace in a blocked batch
+- per-keyspace blocked-ingest runtime metrics now follow the same rule and no
+  longer mark local-owner keyspaces as blocked when they share a mixed batch
 - runtime metrics now also expose whether the queued head is blocked by remote
   owner or by unassigned keyspaces, including per-route keyspace/region counts
 - the queue is intentionally small and memory-only

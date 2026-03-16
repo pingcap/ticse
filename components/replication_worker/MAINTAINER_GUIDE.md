@@ -107,6 +107,7 @@
     blocked
   - it does not count local-owner keyspaces that happen to share the same
     queued batch
+- Per-keyspace blocked-ingest runtime metrics use the same route-aware rule.
 - Runtime metrics also distinguish whether the queued head is blocked by
   `remote owner` or by `unassigned` routes.
 - This runtime step does not yet split apply by owner shard; it only prevents
