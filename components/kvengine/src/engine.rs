@@ -598,15 +598,13 @@ impl EngineCore {
             prepare_type,
         );
         // schema_file_id may be 0 after the columnar removed.
-        let schema_file = (cs.get_snapshot().has_schema_meta()
-            && cs.get_snapshot().get_schema_meta().get_file_id() != 0)
-            .then(|| {
-                let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
-                let runtime = self.fs.get_runtime();
-                runtime
-                    .block_on(self.load_schema_file(schema_file_id))
-                    .unwrap()
-            });
+        let schema_file = cs.get_schema_file();
+        if let Some(schema_file) = schema_file.as_ref() {
+            debug_assert_ne!(schema_file.get_file_id(), 0);
+            // `schema_files` is used as a cache during preparation.
+            self.schema_files
+                .insert(schema_file.get_file_id(), schema_file.clone());
+        }
         builder.set_schema(
             cs.get_schema_version(),
             cs.get_restore_version(),
