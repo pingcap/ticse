@@ -38,10 +38,7 @@ impl CommonConfig {
         let mut pd_cfg = self.pd.clone();
         // cse-ctl is a one-shot CLI tool, fail fast instead of retrying forever.
         pd_cfg.retry_max_count = 3;
-        let pd_client = Arc::new(native_br::common::create_pd_client(
-            &self.security,
-            &pd_cfg,
-        ));
+        let pd_client = Arc::new(native_br::common::create_pd_client(&self.security, &pd_cfg));
         let security_mgr = pd_client.get_security_mgr();
         let http_client = security_mgr.http_client(hyper::Client::builder()).unwrap();
         CtlContext {
