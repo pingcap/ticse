@@ -292,11 +292,8 @@ impl ServiceSafepointRunner {
             .values()
             .map(|ks| ks.feeds.len())
             .sum::<usize>() as i64;
-        let sync_needed_keyspaces = self
-            .keyspaces
-            .values()
-            .filter(|ks| ks.need_sync())
-            .count() as i64;
+        let sync_needed_keyspaces =
+            self.keyspaces.values().filter(|ks| ks.need_sync()).count() as i64;
         REP_SAFEPOINT_RUNTIME_STATE
             .with_label_values(&["keyspaces"])
             .set(keyspaces);

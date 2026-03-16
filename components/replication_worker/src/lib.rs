@@ -47,7 +47,10 @@ use kvproto::{
     raft_cmdpb::AdminRequest,
     tikvpb_grpc::Tikv,
 };
-use merged_engine::{KeyspaceShardMetas, LoadShardsMode, MergedEngineConfig, PinnedShardPolicy};
+use merged_engine::{
+    KeyspaceShardMetas, LoadShardsMode, MergedEngineConfig, PinnedShardPolicy,
+    SharedIngestApplySummary,
+};
 #[cfg(feature = "testexport")]
 pub use metrics::REP_SHARD_LOAD_TOTAL;
 use pd_client::PdClient;
@@ -311,6 +314,57 @@ pub(crate) struct KeyspacePlacementState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IngestDispatchRoute {
+    LocalOwner,
+    RemoteOwner,
+    Unassigned,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IngestDispatchKeyspace {
+    pub(crate) keyspace_id: u32,
+    pub(crate) owner_store_id: Option<u64>,
+    pub(crate) owner_epoch: Option<u64>,
+    pub(crate) region_ids: Vec<u64>,
+    pub(crate) route: IngestDispatchRoute,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IngestDispatchPlan {
+    pub(crate) keyspaces: Vec<IngestDispatchKeyspace>,
+}
+
+impl IngestDispatchPlan {
+    pub(crate) fn keyspace_count(&self, route: IngestDispatchRoute) -> usize {
+        self.keyspaces
+            .iter()
+            .filter(|entry| entry.route == route)
+            .count()
+    }
+
+    pub(crate) fn region_count(&self, route: IngestDispatchRoute) -> usize {
+        self.keyspaces
+            .iter()
+            .filter(|entry| entry.route == route)
+            .map(|entry| entry.region_ids.len())
+            .sum()
+    }
+
+    pub(crate) fn has_non_local_routes(&self) -> bool {
+        self.keyspaces.iter().any(|entry| {
+            matches!(
+                entry.route,
+                IngestDispatchRoute::RemoteOwner | IngestDispatchRoute::Unassigned
+            )
+        })
+    }
+
+    pub(crate) fn defers_fetch_advance(&self) -> bool {
+        self.has_non_local_routes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlacementApplyResult {
     Inserted,
     Unchanged,
@@ -376,6 +430,45 @@ impl KeyspacePlacementState {
         placement
             .is_owned_by_store(local_store_id)
             .then_some(OwnedKeyspaceReporting::new(placement))
+    }
+
+    pub(crate) fn plan_ingest_dispatch(
+        &self,
+        summary: &SharedIngestApplySummary,
+        local_store_id: u64,
+    ) -> IngestDispatchPlan {
+        let keyspaces = summary
+            .keyspace_regions
+            .iter()
+            .map(
+                |keyspace_summary| match self.snapshot(keyspace_summary.keyspace_id) {
+                    Some(placement) if placement.is_owned_by_store(local_store_id) => {
+                        IngestDispatchKeyspace {
+                            keyspace_id: keyspace_summary.keyspace_id,
+                            owner_store_id: Some(placement.ownership.owner_store_id),
+                            owner_epoch: Some(placement.ownership.owner_epoch),
+                            region_ids: keyspace_summary.region_ids.clone(),
+                            route: IngestDispatchRoute::LocalOwner,
+                        }
+                    }
+                    Some(placement) => IngestDispatchKeyspace {
+                        keyspace_id: keyspace_summary.keyspace_id,
+                        owner_store_id: Some(placement.ownership.owner_store_id),
+                        owner_epoch: Some(placement.ownership.owner_epoch),
+                        region_ids: keyspace_summary.region_ids.clone(),
+                        route: IngestDispatchRoute::RemoteOwner,
+                    },
+                    None => IngestDispatchKeyspace {
+                        keyspace_id: keyspace_summary.keyspace_id,
+                        owner_store_id: None,
+                        owner_epoch: None,
+                        region_ids: keyspace_summary.region_ids.clone(),
+                        route: IngestDispatchRoute::Unassigned,
+                    },
+                },
+            )
+            .collect();
+        IngestDispatchPlan { keyspaces }
     }
 }
 
@@ -1653,6 +1746,72 @@ mod tests {
     }
 
     #[test]
+    fn test_keyspace_placement_state_builds_owner_aware_ingest_dispatch_plan() {
+        let mut config = ReplicationWorkerConfig::default();
+        config.grpc_addr = "127.0.0.1:20176".to_string();
+        config.advertise_addr = "replication-worker-0:20176".to_string();
+        config.merged_engine.merged_store_id = 2048;
+
+        let mut placements = KeyspacePlacementState::default();
+        assert_eq!(
+            placements.record_local(11, &config),
+            PlacementApplyResult::Inserted
+        );
+
+        let mut remote = KeyspacePlacement::new_local(22, &config);
+        remote.ownership.owner_store_id = 4096;
+        remote.ownership.owner_epoch = 7;
+        assert_eq!(placements.apply(remote), PlacementApplyResult::Inserted);
+
+        let mut summary = SharedIngestApplySummary::default();
+        summary.record(101, 11);
+        summary.record(201, 22);
+        summary.record(301, 33);
+
+        let plan = placements.plan_ingest_dispatch(&summary, 2048);
+        assert_eq!(plan.keyspace_count(IngestDispatchRoute::LocalOwner), 1);
+        assert_eq!(plan.keyspace_count(IngestDispatchRoute::RemoteOwner), 1);
+        assert_eq!(plan.keyspace_count(IngestDispatchRoute::Unassigned), 1);
+        assert_eq!(plan.region_count(IngestDispatchRoute::LocalOwner), 1);
+        assert_eq!(plan.region_count(IngestDispatchRoute::RemoteOwner), 1);
+        assert_eq!(plan.region_count(IngestDispatchRoute::Unassigned), 1);
+        assert!(plan.has_non_local_routes());
+        assert!(plan.defers_fetch_advance());
+        assert_eq!(
+            plan.keyspaces,
+            vec![
+                IngestDispatchKeyspace {
+                    keyspace_id: 11,
+                    owner_store_id: Some(2048),
+                    owner_epoch: Some(0),
+                    region_ids: vec![101],
+                    route: IngestDispatchRoute::LocalOwner,
+                },
+                IngestDispatchKeyspace {
+                    keyspace_id: 22,
+                    owner_store_id: Some(4096),
+                    owner_epoch: Some(7),
+                    region_ids: vec![201],
+                    route: IngestDispatchRoute::RemoteOwner,
+                },
+                IngestDispatchKeyspace {
+                    keyspace_id: 33,
+                    owner_store_id: None,
+                    owner_epoch: None,
+                    region_ids: vec![301],
+                    route: IngestDispatchRoute::Unassigned,
+                },
+            ]
+        );
+
+        let mut local_only_summary = SharedIngestApplySummary::default();
+        local_only_summary.record(401, 11);
+        let local_only_plan = placements.plan_ingest_dispatch(&local_only_summary, 2048);
+        assert!(!local_only_plan.has_non_local_routes());
+        assert!(!local_only_plan.defers_fetch_advance());
+    }
+
+    #[test]
     fn test_keyspace_placement_state_applies_epoch_rules() {
         let mut config = ReplicationWorkerConfig::default();
         config.grpc_addr = "127.0.0.1:20176".to_string();
@@ -1893,7 +2052,11 @@ mod tests {
         assert_eq!(plan.kind, PlacementPropagationKind::Noop);
         assert!(plan.steps.is_empty());
         assert!(plan.discovery_plane_handoff_plan().steps.is_empty());
-        assert_eq!(plan.discovery_plane_handoff_plan().max_concurrent_heartbeat_owners(), 1);
+        assert_eq!(
+            plan.discovery_plane_handoff_plan()
+                .max_concurrent_heartbeat_owners(),
+            1
+        );
         assert_eq!(
             plan.cdc_re_registration_expectation(),
             CdcReRegistrationExpectation::KeepCurrentStream

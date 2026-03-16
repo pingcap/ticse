@@ -521,7 +521,7 @@ pub struct SharedIngestApplySummary {
 }
 
 impl SharedIngestApplySummary {
-    fn record(&mut self, region_id: u64, keyspace_id: u32) {
+    pub fn record(&mut self, region_id: u64, keyspace_id: u32) {
         if !self.region_ids.contains(&region_id) {
             self.region_ids.push(region_id);
         }
@@ -630,7 +630,8 @@ impl<'a> OwnerShardServingView<'a> {
     }
 
     fn region_keyspace_id(&self, region_id: u64) -> Option<u32> {
-        self.region_progress(region_id).map(|progress| progress.keyspace_id)
+        self.region_progress(region_id)
+            .map(|progress| progress.keyspace_id)
     }
 
     fn keyspace_regions(&self, keyspace_id: u32) -> Vec<u64> {
@@ -1244,8 +1245,10 @@ impl MergedEngine {
                 let mut states = HashMap::with_capacity(1);
                 states.insert(keyspace_id, Bytes::new());
                 let mut recoverer = self.recover_handler.clone();
-                Ok(Self::load_all_shard_load_plan_impl(&self.ctx, &mut recoverer, &states, None)?
-                    .into_keyspace_shard_metas(KeyspaceShardMetaScope::All))
+                Ok(
+                    Self::load_all_shard_load_plan_impl(&self.ctx, &mut recoverer, &states, None)?
+                        .into_keyspace_shard_metas(KeyspaceShardMetaScope::All),
+                )
             }
             LoadShardsMode::Lazy {
                 pinned_policy: policy,
@@ -1848,7 +1851,8 @@ impl MergedEngine {
         end_off: u64,
         reader: R,
     ) -> Result<SharedIngestApplySummary> {
-        if let Some(store_progress) = SharedIngestView::new(&self.manifest).store_progress(store_id) {
+        if let Some(store_progress) = SharedIngestView::new(&self.manifest).store_progress(store_id)
+        {
             if store_progress.epoch != epoch_id || store_progress.offset != start_off {
                 let err_msg = format!(
                     "store {} expect ({}, {}), got ({}, {}), end_off: {}",
@@ -1873,7 +1877,8 @@ impl MergedEngine {
             Err(box_err!("injected error at merged_engine::update_wal_err"))
         });
         let apply_summary = self.apply_shared_ingest_batch(store_id, ingest_batch);
-        SharedIngestState::new(&mut self.manifest).update_store_progress(store_id, epoch_id, end_off);
+        SharedIngestState::new(&mut self.manifest)
+            .update_store_progress(store_id, epoch_id, end_off);
         Ok(apply_summary)
     }
 
@@ -3016,7 +3021,10 @@ mod phase2_view_tests {
         let mut keyspaces = metadata.keyspace_ids();
         keyspaces.sort_unstable();
         assert_eq!(keyspaces, vec![42]);
-        assert_eq!(metadata.keyspace_state(42), Some(Bytes::from_static(b"ks-42")));
+        assert_eq!(
+            metadata.keyspace_state(42),
+            Some(Bytes::from_static(b"ks-42"))
+        );
 
         let serving = OwnerShardServingView::new(&region_progresses);
         let mut regions = serving.keyspace_regions(42);
@@ -3111,7 +3119,11 @@ mod phase2_view_tests {
         keyspace_states.insert(42, Bytes::from_static(b"ks-42"));
 
         let mut load_plan = OwnerShardLoadPlan::default();
-        load_plan.add_change_set(1024, &keyspace_states, &test_owner_shard_change_set(101, 42));
+        load_plan.add_change_set(
+            1024,
+            &keyspace_states,
+            &test_owner_shard_change_set(101, 42),
+        );
         load_plan.add_change_set(1024, &keyspace_states, &test_owner_shard_change_set(201, 7));
 
         let metas = load_plan.into_keyspace_shard_metas(KeyspaceShardMetaScope::All);

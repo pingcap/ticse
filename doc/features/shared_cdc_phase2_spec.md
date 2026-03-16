@@ -182,10 +182,16 @@ Current first runtime slice on the `cloud-engine` branch:
 - each queued batch now also keeps an in-memory summary of touched
   `keyspace_id` / `region_id`
 - queued ingest backlog is now visible per keyspace in runtime metrics
+- queued ingest backlog is now also classified by owner route:
+  local owner / remote owner / unassigned
+- fetch advancement is now deferred when the queued ingest backlog still
+  contains remote-owner or unassigned keyspaces
 - the queue is intentionally small and memory-only
 - it does not change WAL storage, persisted state, or CDC wire behavior
 - it makes queue depth visible in runtime metrics before any cross-process
   sharding exists
+- this first admission rule only slows further WAL intake; it does not yet
+  split apply into independent owner-side executors
 
 ### State Shard
 
@@ -676,6 +682,11 @@ Validation completed on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - per-keyspace pending ingest backlog metrics on the `cloud-engine` base:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib`
+  - `cargo test -p replication_worker test_collect_report_regions_ --lib`
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- owner-aware queued ingest dispatch plan and owner-route runtime metrics on the
+  `cloud-engine` base:
+  - `cargo test -p replication_worker placement --lib`
   - `cargo test -p replication_worker test_collect_report_regions_ --lib`
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - existing merged replay/recovery behavior:

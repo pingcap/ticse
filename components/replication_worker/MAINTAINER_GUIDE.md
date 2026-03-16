@@ -86,6 +86,15 @@
 - When a WAL target completes, it updates `last_update_ts` and notifies
   `WalFetcher` (via `appended_target_ts` in a fetch request) so it can advance
   to the next target.
+- WAL batches are staged in a bounded in-process `ingest_dispatch_queue`
+  between `WalFetcher` and `sync_merged`.
+- Each queued batch carries an in-memory summary of touched keyspaces/regions.
+- The worker currently uses that summary only for admission/observability:
+  if queued backlog already includes `remote owner` or `unassigned` keyspaces
+  under the current placement snapshot, it defers the next fetch advance
+  request instead of pulling more WAL immediately.
+- This deferral does not yet split apply by owner shard; it only limits how
+  far fetch can run ahead of future owner-based dispatch.
 
 ## Threading and runtime model
 - The main loop is synchronous, but it spawns async tasks for IO and scans.

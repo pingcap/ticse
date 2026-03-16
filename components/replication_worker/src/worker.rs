@@ -63,9 +63,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
-    CdcMsg, Deregister, Error, KeyspacePlacementState, KeyspaceService, KeyspaceStates,
-    OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler, ReplicationService,
-    ReplicationWorkerConfig, Result,
+    CdcMsg, Deregister, Error, IngestDispatchRoute, KeyspacePlacementState, KeyspaceService,
+    KeyspaceStates, OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler,
+    ReplicationService, ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
@@ -151,6 +151,7 @@ pub struct ReplicationWorker {
     init_target_ts: TimeStamp,
     wal_fetcher: Option<WalFetcherHandle>,
     ingest_dispatch_queue: VecDeque<PendingWalsBatch>,
+    deferred_fetch_request: DeferredFetchRequest,
 
     incr_scan_concurrency_limit: Arc<Semaphore>,
 
@@ -167,6 +168,15 @@ struct PendingWalsBatch {
     batch: FetchedWalsBatch,
     appended: bool,
     ingest_summary: SharedIngestApplySummary,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum DeferredFetchRequest {
+    #[default]
+    None,
+    Pending {
+        appended_target_ts: Option<TimeStamp>,
+    },
 }
 
 #[derive(Default)]
@@ -414,6 +424,7 @@ impl ReplicationWorker {
             init_target_ts,
             wal_fetcher: None,
             ingest_dispatch_queue: VecDeque::new(),
+            deferred_fetch_request: DeferredFetchRequest::None,
             incr_scan_concurrency_limit,
             shard_load_state,
             working_dir: worker_dir,
@@ -1622,6 +1633,7 @@ impl ReplicationWorker {
             return Ok(());
         }
 
+        self.maybe_send_deferred_fetch_request()?;
         self.fill_ingest_dispatch_queue()?;
         if self.ingest_dispatch_queue.is_empty() {
             // No batch is ready yet: return so the main loop can keep handling CDC messages
@@ -1635,7 +1647,10 @@ impl ReplicationWorker {
                 Ok(ingest_summary) => {
                     pending.ingest_summary = ingest_summary;
                     pending.appended = true;
-                    self.send_fetch_request(pending.batch.advance_to)?;
+                    self.schedule_fetch_request(
+                        pending.batch.advance_to,
+                        Some(&pending.ingest_summary),
+                    )?;
                 }
                 Err(err) => {
                     error!("maybe_update_merged_engine: append WALs failed: {:?}", err);
@@ -1667,6 +1682,7 @@ impl ReplicationWorker {
                     "regions" => pending.ingest_summary.region_ids.len(),
                     "advance_to" => ?advance_to
                 );
+                self.maybe_send_deferred_fetch_request()?;
                 self.fill_ingest_dispatch_queue()?;
                 Ok(())
             }
@@ -1695,6 +1711,52 @@ impl ReplicationWorker {
             });
         }
         Ok(())
+    }
+
+    fn queued_ingest_dispatch_plan(
+        &self,
+        extra_summary: Option<&SharedIngestApplySummary>,
+    ) -> crate::IngestDispatchPlan {
+        let mut pending_ingest_summary = SharedIngestApplySummary::default();
+        for pending in &self.ingest_dispatch_queue {
+            pending_ingest_summary.merge(pending.ingest_summary.clone());
+        }
+        if let Some(extra_summary) = extra_summary {
+            pending_ingest_summary.merge(extra_summary.clone());
+        }
+        self.placement_state
+            .plan_ingest_dispatch(&pending_ingest_summary, self.merged_store_id())
+    }
+
+    fn schedule_fetch_request(
+        &mut self,
+        appended_target_ts: Option<TimeStamp>,
+        extra_summary: Option<&SharedIngestApplySummary>,
+    ) -> Result<()> {
+        if self
+            .queued_ingest_dispatch_plan(extra_summary)
+            .defers_fetch_advance()
+        {
+            self.deferred_fetch_request = DeferredFetchRequest::Pending { appended_target_ts };
+            return Ok(());
+        }
+        self.deferred_fetch_request = DeferredFetchRequest::None;
+        self.send_fetch_request(appended_target_ts)
+    }
+
+    fn maybe_send_deferred_fetch_request(&mut self) -> Result<()> {
+        let DeferredFetchRequest::Pending { appended_target_ts } = self.deferred_fetch_request
+        else {
+            return Ok(());
+        };
+        if self
+            .queued_ingest_dispatch_plan(None)
+            .defers_fetch_advance()
+        {
+            return Ok(());
+        }
+        self.deferred_fetch_request = DeferredFetchRequest::None;
+        self.send_fetch_request(appended_target_ts)
     }
 
     // Return error only on stopped.
@@ -1949,9 +2011,7 @@ impl ReplicationWorker {
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
-            REP_REPORT_LOOP_COUNTER
-                .with_label_values(&["tick"])
-                .inc();
+            REP_REPORT_LOOP_COUNTER.with_label_values(&["tick"]).inc();
             if !owned_report_keyspaces.contains(&keyspace_id) {
                 REP_REPORT_LOOP_COUNTER
                     .with_label_values(&["owner_skip"])
@@ -2926,20 +2986,24 @@ impl ReplicationWorker {
         REP_RUNTIME_STATE
             .with_label_values(&["registered_cdc_addrs"])
             .set(self.cdc_addrs.len() as i64);
-        REP_RUNTIME_STATE
-            .with_label_values(&["report_loops"])
-            .set(
-                self.keyspaces
-                    .values()
-                    .filter(|keyspace| keyspace.report_loop.is_some())
-                    .count() as i64,
-            );
+        REP_RUNTIME_STATE.with_label_values(&["report_loops"]).set(
+            self.keyspaces
+                .values()
+                .filter(|keyspace| keyspace.report_loop.is_some())
+                .count() as i64,
+        );
         REP_RUNTIME_STATE
             .with_label_values(&["delegated_regions"])
             .set(self.region_delegates.len() as i64);
         REP_RUNTIME_STATE
             .with_label_values(&["ingest_dispatch_queue_depth"])
             .set(self.ingest_dispatch_queue.len() as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["deferred_fetch_request"])
+            .set(matches!(
+                self.deferred_fetch_request,
+                DeferredFetchRequest::Pending { .. }
+            ) as i64);
         REP_RUNTIME_STATE
             .with_label_values(&["pending_ingest_keyspaces"])
             .set(
@@ -2949,6 +3013,25 @@ impl ReplicationWorker {
                     .collect::<HashSet<_>>()
                     .len() as i64,
             );
+        let dispatch_plan = self.queued_ingest_dispatch_plan(None);
+        REP_RUNTIME_STATE
+            .with_label_values(&["pending_local_owner_ingest_keyspaces"])
+            .set(dispatch_plan.keyspace_count(IngestDispatchRoute::LocalOwner) as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["pending_remote_owner_ingest_keyspaces"])
+            .set(dispatch_plan.keyspace_count(IngestDispatchRoute::RemoteOwner) as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["pending_unassigned_ingest_keyspaces"])
+            .set(dispatch_plan.keyspace_count(IngestDispatchRoute::Unassigned) as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["pending_local_owner_ingest_regions"])
+            .set(dispatch_plan.region_count(IngestDispatchRoute::LocalOwner) as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["pending_remote_owner_ingest_regions"])
+            .set(dispatch_plan.region_count(IngestDispatchRoute::RemoteOwner) as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["pending_unassigned_ingest_regions"])
+            .set(dispatch_plan.region_count(IngestDispatchRoute::Unassigned) as i64);
 
         self.report_keyspace_runtime_metrics(last_update_physical);
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
