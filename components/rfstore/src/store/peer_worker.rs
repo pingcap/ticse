@@ -33,8 +33,9 @@ use tikv_util::{
     sys::{SysQuota, thread::StdThreadBuildWrapper},
     time::{Instant, InstantExt, duration_to_sec},
     warn,
+    yatp_pool::FuturePool,
 };
-use tokio::runtime::Handle;
+use yatp::task::future::reschedule;
 
 use super::*;
 use crate::{
@@ -93,7 +94,7 @@ impl PeerInbox {
     pub(crate) fn process(
         &mut self,
         ctx: &mut RaftContext,
-        apply_handle: &Handle,
+        apply_handle: &FuturePool,
         statistics: Option<&mut [InboxPeerStat]>,
     ) {
         if self.msgs.is_empty() {
@@ -229,7 +230,7 @@ pub(crate) struct RaftWorker {
     active_aux_count: usize,
     idle_handle: Option<std::thread::JoinHandle<()>>,
 
-    apply_handle: Handle,
+    apply_handle: FuturePool,
 }
 
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
@@ -242,7 +243,7 @@ impl RaftWorker {
         io_sender: Sender<Option<IoWorkerTask>>,
         store_fsm: StoreFsm,
         cpu_util: CpuUtilRef,
-        apply_handle: Handle,
+        apply_handle: FuturePool,
     ) -> Self {
         let tick_millis = ctx.cfg.raft_base_tick_interval.as_millis();
         let max_batch_msg_limit = ctx.cfg.store_batch_system.max_batch_size();
@@ -636,7 +637,7 @@ impl RaftWorker {
 fn maybe_send_apply(
     pending_state: &Arc<Mutex<ApplyTaskState>>,
     applier: &Arc<Mutex<Applier>>,
-    apply_handle: &Handle,
+    apply_handle: &FuturePool,
     mut msgs: Vec<ApplyMsg>,
     metrics: &RaftMetrics,
 ) {
@@ -670,10 +671,23 @@ fn maybe_send_apply(
             applier: applier.clone(),
             apply_task_state: pending_state.clone(),
         };
+        if let Err(err) = apply_handle.spawn(apply_fut) {
+            // `apply` pool doesn't have a task limit (i.e. `max_tasks = usize::MAX`), so
+            // this should only happen when failpoints are enabled.
+            warn!("spawn ApplyFuture to apply pool failed"; "err" => %err);
 
-        // TODO: move this wrapper to the wrapped spawn function.
-        let f = tikv_util::init_task_local(apply_fut);
-        apply_handle.spawn(f);
+            // Prevent stalling by falling back to untracked spawn (which doesn't check the
+            // failpoint gate) and keep the `is_running` flag consistent.
+            let apply_fut = ApplyFuture {
+                applier: applier.clone(),
+                apply_task_state: pending_state.clone(),
+            };
+            if let Err(err) = apply_handle.spawn_untracked(apply_fut) {
+                error!("spawn ApplyFuture to apply pool failed"; "err" => %err);
+                let mut pending_state_mut = pending_state.lock().unwrap();
+                pending_state_mut.is_running = false;
+            }
+        }
     }
 }
 
@@ -683,14 +697,14 @@ pub(crate) struct RaftAuxWorker {
     task_rx: Receiver<Vec<PeerInbox>>,
     result_tx: Sender<()>,
     io_sender: Sender<Option<IoWorkerTask>>,
-    apply_handle: Handle,
+    apply_handle: FuturePool,
 }
 
 impl RaftAuxWorker {
     fn new(
         ctx: GlobalContext,
         io_sender: Sender<Option<IoWorkerTask>>,
-        apply_handle: Handle,
+        apply_handle: FuturePool,
     ) -> (Self, Receiver<()>) {
         let ctx = RaftContext::new(ctx, WorkerType::Aux);
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
@@ -1028,13 +1042,13 @@ const IDLE_SEGMENTS: usize = 128;
 pub(crate) struct RaftIdleWorker {
     ctx: RaftContext,
     rx: Receiver<(u64, Box<PeerMsg>)>,
-    apply_handle: Handle,
+    apply_handle: FuturePool,
     idle_peers: HashMap<u64, PeerInbox>,
     ticker: SegmentTicker,
 }
 
 impl RaftIdleWorker {
-    fn new(ctx: RaftContext, rx: Receiver<(u64, Box<PeerMsg>)>, apply_handle: Handle) -> Self {
+    fn new(ctx: RaftContext, rx: Receiver<(u64, Box<PeerMsg>)>, apply_handle: FuturePool) -> Self {
         let mut idle_tick_interval = ctx.cfg.raft_base_tick_interval.as_millis();
         if ctx.cfg.idle_worker_tick_slow {
             // Slow down the idle ticker by double the base tick interval to reduce the
@@ -1226,7 +1240,7 @@ impl std::future::Future for ApplyFuture {
                             if count > 0
                                 && start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION
                             {
-                                let mut reschedule_fut = tokio::task::yield_now();
+                                let mut reschedule_fut = reschedule();
                                 if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
                                     pending_state.pending_msgs.push_front(t);
                                     drop(pending_state);

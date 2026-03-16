@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{
-            AtomicU64, AtomicUsize,
+            AtomicU64,
             Ordering::{self, SeqCst},
         },
     },
@@ -62,10 +62,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
-    sys::{
-        disk, path_in_diff_mount_point,
-        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
-    },
+    sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::Instant,
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
@@ -109,7 +106,7 @@ pub struct RaftBatchSystem {
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
-    apply_pool: Option<tokio::runtime::Runtime>,
+    apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
 impl RaftBatchSystem {
@@ -335,38 +332,32 @@ impl RaftBatchSystem {
         };
 
         let props = tikv_util::thread_group::current_properties();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_name_fn(move || {
-                static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
-                let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
-                format!("apply-{}", id)
-            })
-            .worker_threads(apply_pool_size)
-            .after_start_wrapper(move || {
+        let mut apply_pool_builder =
+            tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker);
+        apply_pool_builder
+            .name_prefix("apply")
+            .thread_count(apply_pool_size, apply_pool_size, apply_pool_size)
+            .after_start(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                tikv_util::sys::thread::add_thread_name_to_map();
                 let apply_ctx = ApplyContext::new(
                     apply_pool_ctx.engine.clone(),
                     Some(apply_pool_ctx.router.clone()),
                     Some(apply_pool_ctx.host.clone()),
                 );
                 APPLY_CTX_STATE.with_borrow_mut(|c| {
-                    // this is safe as `after_start` is ensured to be only called once.
+                    // This is safe as `after_start` is ensured to be only called once.
                     c.write(apply_ctx);
                 })
             })
-            .before_stop_wrapper(|| {
+            .before_stop(|| {
                 // SAFETY: this is safe as we always initialize it in `after_start`.
                 unsafe {
                     APPLY_CTX_STATE.with_borrow_mut(|c| {
                         c.assume_init_drop();
                     });
                 }
-            })
-            .enable_all()
-            .build()
-            .unwrap();
-        self.apply_pool = Some(runtime);
+            });
+        self.apply_pool = Some(apply_pool_builder.build_future_pool());
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
@@ -396,7 +387,7 @@ impl RaftBatchSystem {
             io_sender,
             store_fsm,
             cpu_util_ref.clone(),
-            self.apply_pool.as_ref().unwrap().handle().clone(),
+            self.apply_pool.as_ref().unwrap().clone(),
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()

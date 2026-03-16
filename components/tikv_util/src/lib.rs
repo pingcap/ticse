@@ -165,12 +165,19 @@ task_local! {
 }
 
 pub fn set_current_region(region_id: u64) {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let try_ok = TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_ok();
-        debug_assert!(try_ok);
-    } else {
-        CURRENT_REGION.with(|c| c.set(region_id))
+    if TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_ok() {
+        return;
     }
+
+    // `TASK_CURRENT_REGION` is a task-local that is installed by
+    // `init_task_local()`. It is executor-agnostic and works for both Tokio and
+    // yatp. If we are inside a Tokio runtime but can't access it, it usually
+    // means the task wasn't wrapped properly.
+    debug_assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "TASK_CURRENT_REGION must be set when running in a Tokio runtime; did you forget to wrap the task with `tikv_util::init_task_local`?"
+    );
+    CURRENT_REGION.with(|c| c.set(region_id))
 }
 
 pub fn set_current_region_thread_local(region_id: u64) {
@@ -191,13 +198,15 @@ where
 }
 
 pub fn get_current_region() -> u64 {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        TASK_CURRENT_REGION
-            .try_with(|c| c.get())
-            .unwrap_or_default()
-    } else {
-        CURRENT_REGION.with(|c| c.get())
+    if let Ok(region_id) = TASK_CURRENT_REGION.try_with(|c| c.get()) {
+        return region_id;
     }
+
+    debug_assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "TASK_CURRENT_REGION must be set when running in a Tokio runtime; did you forget to wrap the task with `tikv_util::init_task_local`?"
+    );
+    CURRENT_REGION.with(|c| c.get())
 }
 
 pub const PANIC_REGION_FILE_PREFIX: &str = "panic_region_";

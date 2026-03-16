@@ -171,11 +171,11 @@ impl PoolInner {
 
         metrics_running_task_count.inc();
 
-        self.pool.spawn(async move {
+        self.pool.spawn(crate::init_task_local(async move {
             let _ = future.await;
             metrics_handled_task_count.inc();
             metrics_running_task_count.dec();
-        });
+        }));
         Ok(())
     }
 
@@ -183,7 +183,7 @@ impl PoolInner {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.pool.spawn(future);
+        self.pool.spawn(crate::init_task_local(future));
         Ok(())
     }
 
@@ -202,12 +202,12 @@ impl PoolInner {
 
         let (tx, rx) = oneshot::channel();
         metrics_running_task_count.inc();
-        self.pool.spawn(async move {
+        self.pool.spawn(crate::init_task_local(async move {
             let res = future.await;
             metrics_handled_task_count.inc();
             metrics_running_task_count.dec();
             let _ = tx.send(res);
-        });
+        }));
         Ok(rx)
     }
 }
