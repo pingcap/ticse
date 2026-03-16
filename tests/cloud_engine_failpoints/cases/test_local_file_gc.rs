@@ -8,9 +8,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use kvengine::new_blob_filename;
 use security::SecurityConfig;
 use test_cloud_server::{
     ServerClusterBuilder, TikvWorkerOptions, alloc_node_id,
@@ -149,6 +150,36 @@ fn test_no_mistakenly_delete_files_when_region_split() {
     let local_dirs = kvengine_local_dirs(config);
     let sst_count = count_files_with_ext_in_dirs(&local_dirs, "sst");
     assert_ne!(sst_count, 0, "the number of SST files should not be 0");
+}
+
+#[test]
+fn test_gc_collects_leaked_blob_file() {
+    init_log_for_test();
+
+    let node_id = alloc_node_id();
+    let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(100);
+    });
+
+    let config = cluster.get_node_config(node_id);
+    let local_dirs = kvengine_local_dirs(config);
+    let leaked_blob = local_dirs[0].join(new_blob_filename(0xdead_beef_dead_beef));
+    std::fs::write(&leaked_blob, b"orphan blob").unwrap();
+    assert!(
+        leaked_blob.exists(),
+        "test setup failed: leaked blob missing"
+    );
+
+    thread::sleep(Duration::from_millis(500));
+
+    let start = Instant::now();
+    while leaked_blob.exists() {
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!("leaked blob file was not collected: {:?}", leaked_blob);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 // This test verifies that txn files are properly protected from GC during their
