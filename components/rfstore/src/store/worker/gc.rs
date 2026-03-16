@@ -13,8 +13,8 @@ use std::{
 use collections::HashSet;
 use fail::fail_point;
 use kvengine::{
-    COLUMNAR_FILE_SUFFIX, IoContext, LOCK_FILE_SUFFIX, SCHEMA_FILE_SUFFIX, SST_FILE_SUFFIX,
-    TEMP_FILE_SUFFIX, TXN_FILE_SUFFIX, VECTOR_INDEX_FILE_SUFFIX,
+    BLOB_FILE_SUFFIX, COLUMNAR_FILE_SUFFIX, IoContext, LOCK_FILE_SUFFIX, SCHEMA_FILE_SUFFIX,
+    SST_FILE_SUFFIX, TEMP_FILE_SUFFIX, TXN_FILE_SUFFIX, VECTOR_INDEX_FILE_SUFFIX,
     context::IaCtx,
     ia::gc::{IaGcConfig, IaGcRunner},
     table::sstable,
@@ -38,11 +38,13 @@ impl Display for GcTask {
 
 enum LocalFileType {
     Sst,
+    Blob,
     Ia,
     Txn,
     Col,
     Schema,
     VecIdx,
+    Fts,
     Temp,
 }
 
@@ -50,11 +52,13 @@ impl LocalFileType {
     fn label(&self) -> &str {
         match self {
             LocalFileType::Sst => "sst",
+            LocalFileType::Blob => "blob",
             LocalFileType::Ia => "ia",
             LocalFileType::Txn => "txn",
             LocalFileType::Col => "col",
             LocalFileType::Schema => "schema",
             LocalFileType::VecIdx => "vec",
+            LocalFileType::Fts => "fts",
             LocalFileType::Temp => "tmp",
         }
     }
@@ -80,18 +84,20 @@ pub struct CollectFsFiles {
 #[derive(Default)]
 pub struct CollectFileIds {
     pub sst_file_ids: HashSet<u64>,
+    pub blob_file_ids: HashSet<u64>,
     pub ia_file_ids: HashSet<u64>,
     pub txn_chunk_ids: HashSet<u64>,
     pub col_file_ids: HashSet<u64>,
     pub schema_file_ids: HashSet<u64>,
     pub vec_idx_file_ids: HashSet<u64>,
+    pub fts_file_ids: HashSet<u64>,
     // Record files that should be skipped from GC, include blacklist files and
     // unapplied pending files.
     pub skip_gc_file_ids: HashSet<u64>,
 }
 
-/// The GC worker periodically removes unused sst files to release storage
-/// resource.
+/// The GC worker periodically removes unused local files to release storage
+/// resources.
 pub struct GcRunner {
     kv: kvengine::Engine,
     ia_gc_runner: Option<IaGcRunner>,
@@ -199,6 +205,9 @@ impl GcRunner {
             .with_label_values(&[LocalFileType::Sst.label()])
             .set(collect_file_ids.sst_file_ids.len() as i64);
         LOCAL_ALIVE_FILES
+            .with_label_values(&[LocalFileType::Blob.label()])
+            .set(collect_file_ids.blob_file_ids.len() as i64);
+        LOCAL_ALIVE_FILES
             .with_label_values(&[LocalFileType::Ia.label()])
             .set(collect_file_ids.ia_file_ids.len() as i64);
         LOCAL_ALIVE_FILES
@@ -213,6 +222,9 @@ impl GcRunner {
         LOCAL_ALIVE_FILES
             .with_label_values(&[LocalFileType::VecIdx.label()])
             .set(collect_file_ids.vec_idx_file_ids.len() as i64);
+        LOCAL_ALIVE_FILES
+            .with_label_values(&[LocalFileType::Fts.label()])
+            .set(collect_file_ids.fts_file_ids.len() as i64);
         LOCAL_SKIP_GC_FILES.set(collect_file_ids.skip_gc_file_ids.len() as i64);
 
         fail_point!("after_gc_collect_kvengine_files");
@@ -228,6 +240,8 @@ impl GcRunner {
             PathBuf::default(), // Unused parameter.
             &collect_file_ids.ia_file_ids,
             &collect_file_ids.col_file_ids,
+            &collect_file_ids.vec_idx_file_ids,
+            &collect_file_ids.fts_file_ids,
             &collect_file_ids.skip_gc_file_ids,
         )?;
         LOCAL_PENDING_GC_FILES.set(pending_gc_count);
@@ -277,8 +291,13 @@ impl GcRunner {
         for &id_ver in &shard_id_vers {
             let shard = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
             let (sst_files, ia_files) = shard.get_local_sst_files();
+            let (blob_file_ids, blob_ia_file_ids) = shard.get_local_blob_files();
+            collect_file_ids
+                .blob_file_ids
+                .extend(blob_file_ids.iter().copied());
             collect_file_ids.sst_file_ids.extend(sst_files);
             collect_file_ids.ia_file_ids.extend(ia_files);
+            collect_file_ids.ia_file_ids.extend(blob_ia_file_ids);
             collect_file_ids
                 .txn_chunk_ids
                 .extend(shard.get_txn_chunks());
@@ -291,6 +310,9 @@ impl GcRunner {
             collect_file_ids
                 .vec_idx_file_ids
                 .extend(shard.get_all_vec_idx_files());
+            collect_file_ids
+                .fts_file_ids
+                .extend(shard.get_all_fts_files());
 
             // Add unapplied pending files to skip_gc_files to prevent them from being GC'd
             let unapplied_pending_files = shard.get_unapplied_pending_files();
@@ -302,12 +324,13 @@ impl GcRunner {
     }
 
     /// Parse file id from file name. filename is like
-    /// 0000000000000000000.sst/.col/.vec/.tmp/.schema
+    /// 0000000000000000.sst/.blob/.col/.vec/.tmp/.schema
     /// suffix_len is 4 for .sst/.col/.vec/.tmp
+    /// suffix_len is 5 for .blob
     /// suffix_len is 7 for .schema
     fn parse_file_id(path: &Path, suffix_len: usize) -> kvengine::Result<u64> {
         let key = path.file_name().unwrap().to_str().unwrap();
-        if key.len() < 20 {
+        if key.len() < 16 + suffix_len {
             return Err(kvengine::Error::Other(
                 format!("invalid file name {}", key).into(),
             ));
@@ -326,6 +349,7 @@ impl GcRunner {
     ) -> kvengine::Result<i64> {
         let CollectFileIds {
             sst_file_ids,
+            blob_file_ids,
             col_file_ids,
             schema_file_ids,
             vec_idx_file_ids,
@@ -342,6 +366,7 @@ impl GcRunner {
                 path_str,
                 store_id,
                 sst_file_ids,
+                blob_file_ids,
                 col_file_ids,
                 schema_file_ids,
                 vec_idx_file_ids,
@@ -378,6 +403,7 @@ impl GcRunner {
         path_str: &str,
         store_id: u64,
         sst_file_ids: &HashSet<u64>,
+        blob_file_ids: &HashSet<u64>,
         col_file_ids: &HashSet<u64>,
         schema_file_ids: &HashSet<u64>,
         vec_idx_file_ids: &HashSet<u64>,
@@ -423,6 +449,18 @@ impl GcRunner {
                 LocalFileType::Col,
                 "gc.col.metadata",
                 "gc.col.remove_file",
+            );
+        } else if path_str.ends_with(BLOB_FILE_SUFFIX) {
+            return self.process_local_file_with_id(
+                path,
+                store_id,
+                blob_file_ids,
+                skip_gc_file_ids,
+                |p| Self::parse_file_id(p, BLOB_FILE_SUFFIX.len()),
+                |gc, id| gc.kv.remove_fd_cache(id),
+                LocalFileType::Blob,
+                "gc.blob.metadata",
+                "gc.blob.remove_file",
             );
         } else if path_str.ends_with(SCHEMA_FILE_SUFFIX) {
             return self.process_local_file_with_id(
@@ -681,6 +719,8 @@ impl GcRunner {
         _: PathBuf,
         ia_file_ids: &HashSet<u64>,
         col_file_ids: &HashSet<u64>,
+        vec_idx_file_ids: &HashSet<u64>,
+        fts_ids: &HashSet<u64>,
         skip_gc_file_ids: &HashSet<u64>,
     ) -> kvengine::Result<()> {
         let Some(ia_gc_runner) = self.ia_gc_runner.as_mut() else {
@@ -690,6 +730,8 @@ impl GcRunner {
         let ignore = |file_id| {
             ia_file_ids.contains(&file_id)
                 || col_file_ids.contains(&file_id)
+                || vec_idx_file_ids.contains(&file_id)
+                || fts_ids.contains(&file_id)
                 || skip_gc_file_ids.contains(&file_id)
         };
         ia_gc_runner.run(ignore);
