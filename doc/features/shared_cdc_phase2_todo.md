@@ -23,9 +23,11 @@
 - [x] Stop ingest admission when queued backlog still contains remote-owner or unassigned keyspaces
 - [x] Materialize the owner-aware dispatch plan on each queued ingest batch for later owner-side routing
 - [x] Refresh queued owner-aware dispatch plans from the current placement snapshot before fetch/apply admission decisions
+- [x] Represent queued owner-aware dispatch state explicitly (`Empty` / `LocalOnly` / `BlockedOnly` / `Mixed`)
 - [x] Keep non-local queued ingest batches parked before local `sync_merged` until owner-side routing exists
 - [x] Count blocked queued-ingest backlog using only remote-owner / unassigned routes instead of every keyspace in a blocked batch
 - [x] Count per-keyspace blocked-ingest runtime metrics using only remote-owner / unassigned routes
+- [x] Route fetch admission, local apply admission, and pending-ingest metrics through explicit queued dispatch state
 - [x] Expose which route blocks the queued head batch (`remote owner` vs `unassigned`) in runtime metrics
 
 ## Owner State Shards
@@ -101,6 +103,7 @@
 - [x] Run focused validation for fetch-admission blocking when queued ingest backlog contains remote-owner or unassigned keyspaces: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_report_regions_ --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for storing per-batch owner-aware dispatch plans on the in-process ingest queue: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_blocked_ingest_queue_stats --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for blocking local `sync_merged` when the queued head batch is non-local: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_blocked_ingest_queue_stats --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- [x] Run focused validation for explicit queued dispatch state and route-aware pending metrics: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_ingest_dispatch_state_reports_explicit_modes --lib && cargo test -p replication_worker test_accumulate_keyspace_ingest_runtime_metrics_counts_only_blocked_routes --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Clear the current `dead_code` warnings from test-only placement-controller scaffolding and unused merged-engine accessors before retrying `make clippy`
 - [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`

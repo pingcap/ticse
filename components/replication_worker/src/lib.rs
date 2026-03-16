@@ -352,6 +352,57 @@ impl IngestDispatchBlockers {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IngestDispatchMode {
+    Empty,
+    LocalOnly,
+    BlockedOnly,
+    Mixed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IngestDispatchState {
+    pub(crate) local_owner_keyspaces: usize,
+    pub(crate) local_owner_regions: usize,
+    pub(crate) blockers: IngestDispatchBlockers,
+}
+
+impl IngestDispatchState {
+    pub(crate) fn from_plan(plan: &IngestDispatchPlan) -> Self {
+        Self {
+            local_owner_keyspaces: plan.keyspace_count(IngestDispatchRoute::LocalOwner),
+            local_owner_regions: plan.region_count(IngestDispatchRoute::LocalOwner),
+            blockers: plan.blockers(),
+        }
+    }
+
+    pub(crate) fn mode(&self) -> IngestDispatchMode {
+        match (self.local_owner_keyspaces > 0, self.blockers.is_empty()) {
+            (false, true) => IngestDispatchMode::Empty,
+            (true, true) => IngestDispatchMode::LocalOnly,
+            (false, false) => IngestDispatchMode::BlockedOnly,
+            (true, false) => IngestDispatchMode::Mixed,
+        }
+    }
+
+    pub(crate) fn defers_fetch_advance(&self) -> bool {
+        !self.blockers.is_empty()
+    }
+
+    pub(crate) fn blocks_local_apply(&self) -> bool {
+        !self.blockers.is_empty()
+    }
+
+    pub(crate) fn merge(&mut self, other: IngestDispatchState) {
+        self.local_owner_keyspaces += other.local_owner_keyspaces;
+        self.local_owner_regions += other.local_owner_regions;
+        self.blockers.remote_owner_keyspaces += other.blockers.remote_owner_keyspaces;
+        self.blockers.remote_owner_regions += other.blockers.remote_owner_regions;
+        self.blockers.unassigned_keyspaces += other.blockers.unassigned_keyspaces;
+        self.blockers.unassigned_regions += other.blockers.unassigned_regions;
+    }
+}
+
 impl IngestDispatchPlan {
     fn record_keyspace(&mut self, keyspace: IngestDispatchKeyspace) {
         if let Some(existing) = self
@@ -372,6 +423,7 @@ impl IngestDispatchPlan {
         self.keyspaces.push(keyspace);
     }
 
+    #[cfg(test)]
     pub(crate) fn merge(&mut self, other: IngestDispatchPlan) {
         for keyspace in other.keyspaces {
             self.record_keyspace(keyspace);
@@ -420,16 +472,8 @@ impl IngestDispatchPlan {
         blockers
     }
 
-    pub(crate) fn has_non_local_routes(&self) -> bool {
-        !self.blockers().is_empty()
-    }
-
-    pub(crate) fn defers_fetch_advance(&self) -> bool {
-        self.has_non_local_routes()
-    }
-
-    pub(crate) fn blocks_local_apply(&self) -> bool {
-        self.has_non_local_routes()
+    pub(crate) fn dispatch_state(&self) -> IngestDispatchState {
+        IngestDispatchState::from_plan(self)
     }
 }
 
@@ -1847,6 +1891,20 @@ mod tests {
         summary.record(301, 33);
 
         let plan = placements.plan_ingest_dispatch(&summary, 2048);
+        assert_eq!(
+            plan.dispatch_state(),
+            IngestDispatchState {
+                local_owner_keyspaces: 1,
+                local_owner_regions: 1,
+                blockers: IngestDispatchBlockers {
+                    remote_owner_keyspaces: 1,
+                    remote_owner_regions: 1,
+                    unassigned_keyspaces: 1,
+                    unassigned_regions: 1,
+                },
+            }
+        );
+        assert_eq!(plan.dispatch_state().mode(), IngestDispatchMode::Mixed);
         assert_eq!(plan.keyspace_count(IngestDispatchRoute::LocalOwner), 1);
         assert_eq!(plan.keyspace_count(IngestDispatchRoute::RemoteOwner), 1);
         assert_eq!(plan.keyspace_count(IngestDispatchRoute::Unassigned), 1);
@@ -1862,9 +1920,8 @@ mod tests {
                 unassigned_regions: 1,
             }
         );
-        assert!(plan.has_non_local_routes());
-        assert!(plan.defers_fetch_advance());
-        assert!(plan.blocks_local_apply());
+        assert!(plan.dispatch_state().defers_fetch_advance());
+        assert!(plan.dispatch_state().blocks_local_apply());
         assert_eq!(
             plan.keyspaces,
             vec![
@@ -1896,12 +1953,15 @@ mod tests {
         local_only_summary.record(401, 11);
         let local_only_plan = placements.plan_ingest_dispatch(&local_only_summary, 2048);
         assert_eq!(
+            local_only_plan.dispatch_state().mode(),
+            IngestDispatchMode::LocalOnly
+        );
+        assert_eq!(
             local_only_plan.blockers(),
             IngestDispatchBlockers::default()
         );
-        assert!(!local_only_plan.has_non_local_routes());
-        assert!(!local_only_plan.defers_fetch_advance());
-        assert!(!local_only_plan.blocks_local_apply());
+        assert!(!local_only_plan.dispatch_state().defers_fetch_advance());
+        assert!(!local_only_plan.dispatch_state().blocks_local_apply());
 
         let mut merged = local_only_plan.clone();
         merged.merge(plan.clone());
@@ -1909,6 +1969,46 @@ mod tests {
         assert_eq!(merged.keyspace_count(IngestDispatchRoute::RemoteOwner), 1);
         assert_eq!(merged.keyspace_count(IngestDispatchRoute::Unassigned), 1);
         assert_eq!(merged.region_count(IngestDispatchRoute::LocalOwner), 2);
+    }
+
+    #[test]
+    fn test_ingest_dispatch_state_reports_explicit_modes() {
+        let empty = IngestDispatchState::default();
+        assert_eq!(empty.mode(), IngestDispatchMode::Empty);
+        assert!(!empty.defers_fetch_advance());
+        assert!(!empty.blocks_local_apply());
+
+        let local_only = IngestDispatchState {
+            local_owner_keyspaces: 1,
+            local_owner_regions: 2,
+            ..Default::default()
+        };
+        assert_eq!(local_only.mode(), IngestDispatchMode::LocalOnly);
+        assert!(!local_only.defers_fetch_advance());
+
+        let blocked_only = IngestDispatchState {
+            blockers: IngestDispatchBlockers {
+                remote_owner_keyspaces: 1,
+                remote_owner_regions: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(blocked_only.mode(), IngestDispatchMode::BlockedOnly);
+        assert!(blocked_only.blocks_local_apply());
+
+        let mixed = IngestDispatchState {
+            local_owner_keyspaces: 1,
+            local_owner_regions: 1,
+            blockers: IngestDispatchBlockers {
+                remote_owner_keyspaces: 1,
+                remote_owner_regions: 1,
+                unassigned_keyspaces: 1,
+                unassigned_regions: 1,
+            },
+        };
+        assert_eq!(mixed.mode(), IngestDispatchMode::Mixed);
+        assert!(mixed.defers_fetch_advance());
     }
 
     #[test]

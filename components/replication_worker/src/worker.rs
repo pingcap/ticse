@@ -63,7 +63,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
-    CdcMsg, Deregister, Error, IngestDispatchPlan, IngestDispatchRoute, KeyspacePlacementState,
+    CdcMsg, Deregister, Error, IngestDispatchPlan, IngestDispatchState, KeyspacePlacementState,
     KeyspaceService, KeyspaceStates, OwnedKeyspaceReporting, PlacementApplyResult,
     ReplicationScheduler, ReplicationService, ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
@@ -169,6 +169,7 @@ struct PendingWalsBatch {
     appended: bool,
     ingest_summary: SharedIngestApplySummary,
     dispatch_plan: IngestDispatchPlan,
+    dispatch_state: IngestDispatchState,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1675,6 +1676,7 @@ impl ReplicationWorker {
                     pending.dispatch_plan = self
                         .placement_state
                         .plan_ingest_dispatch(&pending.ingest_summary, self.merged_store_id());
+                    pending.dispatch_state = pending.dispatch_plan.dispatch_state();
                     pending.appended = true;
                     self.schedule_fetch_request(
                         pending.batch.advance_to,
@@ -1695,10 +1697,13 @@ impl ReplicationWorker {
             }
         }
 
-        if pending.dispatch_plan.blocks_local_apply() {
-            let blockers = pending.dispatch_plan.blockers();
+        if pending.dispatch_state.blocks_local_apply() {
+            let blockers = pending.dispatch_state.blockers;
             trace!(
                 "maybe_update_merged_engine: keep non-local dispatch batch parked";
+                "dispatch_mode" => ?pending.dispatch_state.mode(),
+                "local_owner_keyspaces" => pending.dispatch_state.local_owner_keyspaces,
+                "local_owner_regions" => pending.dispatch_state.local_owner_regions,
                 "remote_owner_keyspaces" => blockers.remote_owner_keyspaces,
                 "remote_owner_regions" => blockers.remote_owner_regions,
                 "unassigned_keyspaces" => blockers.unassigned_keyspaces,
@@ -1722,14 +1727,14 @@ impl ReplicationWorker {
                 }
                 trace!(
                     "maybe_update_merged_engine: synced dispatch batch";
+                    "dispatch_mode" => ?pending.dispatch_state.mode(),
                     "keyspaces" => ?pending.ingest_summary.keyspace_ids,
                     "regions" => pending.ingest_summary.region_ids.len(),
-                    "local_owner_keyspaces" =>
-                        pending.dispatch_plan.keyspace_count(IngestDispatchRoute::LocalOwner),
+                    "local_owner_keyspaces" => pending.dispatch_state.local_owner_keyspaces,
                     "remote_owner_keyspaces" =>
-                        pending.dispatch_plan.keyspace_count(IngestDispatchRoute::RemoteOwner),
+                        pending.dispatch_state.blockers.remote_owner_keyspaces,
                     "unassigned_keyspaces" =>
-                        pending.dispatch_plan.keyspace_count(IngestDispatchRoute::Unassigned),
+                        pending.dispatch_state.blockers.unassigned_keyspaces,
                     "advance_to" => ?advance_to
                 );
                 self.maybe_send_deferred_fetch_request()?;
@@ -1765,6 +1770,7 @@ impl ReplicationWorker {
             }
             pending.dispatch_plan =
                 placement_state.plan_ingest_dispatch(&pending.ingest_summary, local_store_id);
+            pending.dispatch_state = pending.dispatch_plan.dispatch_state();
         }
     }
 
@@ -1775,7 +1781,7 @@ impl ReplicationWorker {
 
         while self.ingest_dispatch_queue.len() < MAX_INGEST_DISPATCH_QUEUE_DEPTH {
             if self
-                .queued_ingest_dispatch_plan(None)
+                .queued_ingest_dispatch_state(None)
                 .defers_fetch_advance()
             {
                 break;
@@ -1788,30 +1794,32 @@ impl ReplicationWorker {
                 appended: false,
                 ingest_summary: SharedIngestApplySummary::default(),
                 dispatch_plan: IngestDispatchPlan::default(),
+                dispatch_state: IngestDispatchState::default(),
             });
         }
         Ok(())
     }
 
-    fn queued_ingest_dispatch_plan(
+    fn queued_ingest_dispatch_state(
         &self,
         extra_plan: Option<&IngestDispatchPlan>,
-    ) -> IngestDispatchPlan {
-        let mut pending_plan = IngestDispatchPlan::default();
+    ) -> IngestDispatchState {
+        let mut pending_state = IngestDispatchState::default();
         for pending in &self.ingest_dispatch_queue {
             if pending.dispatch_plan.keyspaces.is_empty() {
-                pending_plan.merge(
+                pending_state.merge(
                     self.placement_state
-                        .plan_ingest_dispatch(&pending.ingest_summary, self.merged_store_id()),
+                        .plan_ingest_dispatch(&pending.ingest_summary, self.merged_store_id())
+                        .dispatch_state(),
                 );
             } else {
-                pending_plan.merge(pending.dispatch_plan.clone());
+                pending_state.merge(pending.dispatch_state);
             }
         }
         if let Some(extra_plan) = extra_plan {
-            pending_plan.merge(extra_plan.clone());
+            pending_state.merge(extra_plan.dispatch_state());
         }
-        pending_plan
+        pending_state
     }
 
     fn schedule_fetch_request(
@@ -1820,7 +1828,7 @@ impl ReplicationWorker {
         extra_plan: Option<&IngestDispatchPlan>,
     ) -> Result<()> {
         if self
-            .queued_ingest_dispatch_plan(extra_plan)
+            .queued_ingest_dispatch_state(extra_plan)
             .defers_fetch_advance()
         {
             self.deferred_fetch_request = DeferredFetchRequest::Pending { appended_target_ts };
@@ -1835,9 +1843,7 @@ impl ReplicationWorker {
     ) -> BlockedIngestQueueStats {
         let mut blocked_keyspaces = HashSet::default();
         let mut stats = BlockedIngestQueueStats::default();
-        if let Some(head_blockers) = queue
-            .front()
-            .map(|pending| pending.dispatch_plan.blockers())
+        if let Some(head_blockers) = queue.front().map(|pending| pending.dispatch_state.blockers)
             && !head_blockers.is_empty()
         {
             stats.head_blocked = true;
@@ -1847,7 +1853,7 @@ impl ReplicationWorker {
             stats.head_unassigned_regions = head_blockers.unassigned_regions;
         }
         for pending in queue {
-            let blockers = pending.dispatch_plan.blockers();
+            let blockers = pending.dispatch_state.blockers;
             if blockers.is_empty() {
                 continue;
             }
@@ -1870,7 +1876,7 @@ impl ReplicationWorker {
             return Ok(());
         };
         if self
-            .queued_ingest_dispatch_plan(None)
+            .queued_ingest_dispatch_state(None)
             .defers_fetch_advance()
         {
             return Ok(());
@@ -3180,25 +3186,25 @@ impl ReplicationWorker {
         REP_RUNTIME_STATE
             .with_label_values(&["head_blocked_unassigned_ingest_regions"])
             .set(blocked_ingest.head_unassigned_regions as i64);
-        let dispatch_plan = self.queued_ingest_dispatch_plan(None);
+        let dispatch_state = self.queued_ingest_dispatch_state(None);
         REP_RUNTIME_STATE
             .with_label_values(&["pending_local_owner_ingest_keyspaces"])
-            .set(dispatch_plan.keyspace_count(IngestDispatchRoute::LocalOwner) as i64);
+            .set(dispatch_state.local_owner_keyspaces as i64);
         REP_RUNTIME_STATE
             .with_label_values(&["pending_remote_owner_ingest_keyspaces"])
-            .set(dispatch_plan.keyspace_count(IngestDispatchRoute::RemoteOwner) as i64);
+            .set(dispatch_state.blockers.remote_owner_keyspaces as i64);
         REP_RUNTIME_STATE
             .with_label_values(&["pending_unassigned_ingest_keyspaces"])
-            .set(dispatch_plan.keyspace_count(IngestDispatchRoute::Unassigned) as i64);
+            .set(dispatch_state.blockers.unassigned_keyspaces as i64);
         REP_RUNTIME_STATE
             .with_label_values(&["pending_local_owner_ingest_regions"])
-            .set(dispatch_plan.region_count(IngestDispatchRoute::LocalOwner) as i64);
+            .set(dispatch_state.local_owner_regions as i64);
         REP_RUNTIME_STATE
             .with_label_values(&["pending_remote_owner_ingest_regions"])
-            .set(dispatch_plan.region_count(IngestDispatchRoute::RemoteOwner) as i64);
+            .set(dispatch_state.blockers.remote_owner_regions as i64);
         REP_RUNTIME_STATE
             .with_label_values(&["pending_unassigned_ingest_regions"])
-            .set(dispatch_plan.region_count(IngestDispatchRoute::Unassigned) as i64);
+            .set(dispatch_state.blockers.unassigned_regions as i64);
 
         self.report_keyspace_runtime_metrics(last_update_physical);
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
@@ -3609,6 +3615,7 @@ mod tests {
     use raftstore::RegionInfo;
 
     use super::*;
+    use crate::IngestDispatchRoute;
 
     #[test]
     fn test_handle_start_ts() {
@@ -3803,6 +3810,11 @@ mod tests {
                     route: IngestDispatchRoute::LocalOwner,
                 }],
             },
+            dispatch_state: IngestDispatchState {
+                local_owner_keyspaces: 1,
+                local_owner_regions: 1,
+                ..Default::default()
+            },
         });
 
         let blocked_summary = {
@@ -3836,6 +3848,15 @@ mod tests {
                     },
                 ],
             },
+            dispatch_state: IngestDispatchState {
+                blockers: crate::IngestDispatchBlockers {
+                    remote_owner_keyspaces: 1,
+                    remote_owner_regions: 1,
+                    unassigned_keyspaces: 1,
+                    unassigned_regions: 1,
+                },
+                ..Default::default()
+            },
         });
 
         let mixed_summary = {
@@ -3868,6 +3889,16 @@ mod tests {
                         route: IngestDispatchRoute::RemoteOwner,
                     },
                 ],
+            },
+            dispatch_state: IngestDispatchState {
+                local_owner_keyspaces: 1,
+                local_owner_regions: 1,
+                blockers: crate::IngestDispatchBlockers {
+                    remote_owner_keyspaces: 1,
+                    remote_owner_regions: 1,
+                    unassigned_keyspaces: 0,
+                    unassigned_regions: 0,
+                },
             },
         });
 
@@ -3918,8 +3949,11 @@ mod tests {
             appended: true,
             ingest_summary: summary.clone(),
             dispatch_plan: placements.plan_ingest_dispatch(&summary, 2048),
+            dispatch_state: placements
+                .plan_ingest_dispatch(&summary, 2048)
+                .dispatch_state(),
         });
-        assert!(queue.front().unwrap().dispatch_plan.blocks_local_apply());
+        assert!(queue.front().unwrap().dispatch_state.blocks_local_apply());
 
         let mut local = crate::KeyspacePlacement::new_local(11, &config);
         local.ownership.owner_epoch = 8;
@@ -3933,7 +3967,7 @@ mod tests {
             refreshed.keyspace_count(IngestDispatchRoute::RemoteOwner),
             0
         );
-        assert!(!refreshed.blocks_local_apply());
+        assert!(!queue.front().unwrap().dispatch_state.blocks_local_apply());
     }
 
     #[test]
@@ -3970,6 +4004,16 @@ mod tests {
                         route: IngestDispatchRoute::RemoteOwner,
                     },
                 ],
+            },
+            dispatch_state: IngestDispatchState {
+                local_owner_keyspaces: 1,
+                local_owner_regions: 1,
+                blockers: crate::IngestDispatchBlockers {
+                    remote_owner_keyspaces: 1,
+                    remote_owner_regions: 1,
+                    unassigned_keyspaces: 0,
+                    unassigned_regions: 0,
+                },
             },
         });
 

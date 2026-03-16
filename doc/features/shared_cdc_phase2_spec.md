@@ -187,6 +187,11 @@ Current first runtime slice on the `cloud-engine` branch:
 - each appended queued batch now also stores its own owner-aware dispatch plan
 - queued appended batches now refresh that owner-aware dispatch plan from the
   current placement snapshot before fetch/apply admission decisions
+- each queued batch now also stores an explicit in-memory dispatch state:
+  `Empty`, `LocalOnly`, `BlockedOnly`, or `Mixed`
+- fetch admission, local apply admission, and queued backlog metrics now read
+  that explicit dispatch state instead of re-deriving every decision from the
+  queued plan shape on each path
 - fetch advancement is now deferred when the queued ingest backlog still
   contains remote-owner or unassigned keyspaces
 - the in-process dispatch queue also stops draining additional ready batches
@@ -703,6 +708,11 @@ Validation completed on the `cloud-engine` base:
   `cloud-engine` base:
   - `cargo test -p replication_worker placement --lib`
   - `cargo test -p replication_worker test_collect_report_regions_ --lib`
+  - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- explicit queued ingest dispatch state on the `cloud-engine` base:
+  - `cargo test -p replication_worker placement --lib`
+  - `cargo test -p replication_worker test_ingest_dispatch_state_reports_explicit_modes --lib`
+  - `cargo test -p replication_worker test_accumulate_keyspace_ingest_runtime_metrics_counts_only_blocked_routes --lib`
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - existing merged replay/recovery behavior:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`

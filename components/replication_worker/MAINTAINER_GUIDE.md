@@ -91,8 +91,13 @@
 - Each queued batch carries an in-memory summary of touched keyspaces/regions.
 - Once a batch is appended, it also stores an owner-aware dispatch plan derived
   from the current placement snapshot.
+- Each queued batch also stores an explicit dispatch state:
+  `Empty`, `LocalOnly`, `BlockedOnly`, or `Mixed`.
 - Before fetch/apply admission decisions, appended queued batches refresh that
   dispatch plan from the current placement snapshot.
+- Fetch admission, local apply admission, and pending-ingest metrics use that
+  explicit dispatch state rather than re-deriving the same decision on each
+  runtime path.
 - The worker currently uses that summary only for admission/observability:
   if queued backlog already includes `remote owner` or `unassigned` keyspaces
   under the current placement snapshot, it defers the next fetch advance
