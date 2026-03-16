@@ -111,6 +111,7 @@ pub struct AzureConfig {
     pub account_key: String,
     pub container: String,
     pub endpoint: String,
+    pub exotic_endpoint: String,
 }
 
 impl AzureConfig {
@@ -120,6 +121,7 @@ impl AzureConfig {
         Config::env_or_default("DFS_AZURE_ACCOUNT_KEY", &mut self.account_key);
         Config::env_or_default("DFS_AZURE_CONTAINER", &mut self.container);
         Config::env_or_default("DFS_AZURE_ENDPOINT", &mut self.endpoint);
+        Config::env_or_default("DFS_AZURE_EXOTIC_ENDPOINT", &mut self.exotic_endpoint);
     }
 }
 
