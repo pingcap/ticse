@@ -1481,8 +1481,13 @@ impl TxnFilePessimisticActionChecker {
 
         // whether to skip constrain check.
         // This is the same as `PrewriteMutation::skip_constraint_check`
-        // NOTE: retry request is already handled in `process_pessimistic_prewrite`,
-        // we do not need to cosider the `retry request` logic here.
+        // NOTE:
+        // 1. retry request is already handled in `process_pessimistic_prewrite`, we do
+        //    not need to cosider the `retry request` logic here.
+        // 2. We do not face the same issue on retry request as https://github.com/tikv/tikv/issues/11187
+        //    because the txn_file is only write once, its retry do not actually write
+        //    the key again to kvengine as normal txn, so there is no need to do
+        //    constraint check as normal txn for all keys.
         if action == PessimisticAction::DoConstraintCheck {
             self.check_for_newer_version(key, op, action).await?;
         }
