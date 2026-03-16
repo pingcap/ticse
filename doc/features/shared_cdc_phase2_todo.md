@@ -22,6 +22,7 @@
 - [x] Build an owner-aware queued ingest dispatch plan and expose local/remote/unassigned backlog counts
 - [x] Stop ingest admission when queued backlog still contains remote-owner or unassigned keyspaces
 - [x] Materialize the owner-aware dispatch plan on each queued ingest batch for later owner-side routing
+- [x] Keep non-local queued ingest batches parked before local `sync_merged` until owner-side routing exists
 
 ## Owner State Shards
 
@@ -94,7 +95,8 @@
 - [x] Run focused validation for per-keyspace pending ingest backlog metrics: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib && cargo test -p replication_worker test_collect_report_regions_ --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for owner-aware queued ingest dispatch planning and route metrics: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_report_regions_ --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for fetch-admission blocking when queued ingest backlog contains remote-owner or unassigned keyspaces: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_report_regions_ --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
-- [ ] Run focused validation for storing per-batch owner-aware dispatch plans on the in-process ingest queue
+- [x] Run focused validation for storing per-batch owner-aware dispatch plans on the in-process ingest queue: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_blocked_ingest_queue_stats --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- [x] Run focused validation for blocking local `sync_merged` when the queued head batch is non-local: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_blocked_ingest_queue_stats --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - [x] Verify the first milestone does not change S3 layout, persisted file format, or CDC wire behavior

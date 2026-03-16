@@ -97,8 +97,12 @@
   request instead of pulling more WAL immediately.
 - While that non-local backlog remains queued, it also stops draining more
   ready batches from `WalFetcher` into the local dispatch queue.
-- This deferral does not yet split apply by owner shard; it only limits how
-  far fetch can run ahead of future owner-based dispatch.
+- When the queued head batch has already been appended and is classified as
+  `remote owner` or `unassigned`, the worker also stops before local
+  `sync_merged` and keeps that batch parked in the queue.
+- This runtime step does not yet split apply by owner shard; it only prevents
+  the local worker from pulling further ahead or applying a batch that no
+  longer belongs to its owner view.
 
 ## Threading and runtime model
 - The main loop is synchronous, but it spawns async tasks for IO and scans.

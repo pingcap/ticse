@@ -189,12 +189,16 @@ Current first runtime slice on the `cloud-engine` branch:
   contains remote-owner or unassigned keyspaces
 - the in-process dispatch queue also stops draining additional ready batches
   from `WalFetcher` while that non-local backlog remains queued
+- once an appended queued batch is classified as non-local, local
+  `sync_merged` stops before applying it and keeps the batch parked in the
+  queue
 - the queue is intentionally small and memory-only
 - it does not change WAL storage, persisted state, or CDC wire behavior
 - it makes queue depth visible in runtime metrics before any cross-process
   sharding exists
-- this first admission rule only slows further WAL intake; it does not yet
-  split apply into independent owner-side executors
+- this runtime step now enforces the owner boundary at both fetch admission and
+  local apply admission, but it still does not route those queued batches to an
+  owner-side executor
 
 ### State Shard
 

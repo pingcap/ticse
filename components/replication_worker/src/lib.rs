@@ -387,6 +387,10 @@ impl IngestDispatchPlan {
     pub(crate) fn defers_fetch_advance(&self) -> bool {
         self.has_non_local_routes()
     }
+
+    pub(crate) fn blocks_local_apply(&self) -> bool {
+        self.has_non_local_routes()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1800,6 +1804,7 @@ mod tests {
         assert_eq!(plan.region_count(IngestDispatchRoute::Unassigned), 1);
         assert!(plan.has_non_local_routes());
         assert!(plan.defers_fetch_advance());
+        assert!(plan.blocks_local_apply());
         assert_eq!(
             plan.keyspaces,
             vec![
@@ -1832,6 +1837,7 @@ mod tests {
         let local_only_plan = placements.plan_ingest_dispatch(&local_only_summary, 2048);
         assert!(!local_only_plan.has_non_local_routes());
         assert!(!local_only_plan.defers_fetch_advance());
+        assert!(!local_only_plan.blocks_local_apply());
 
         let mut merged = local_only_plan.clone();
         merged.merge(plan.clone());
