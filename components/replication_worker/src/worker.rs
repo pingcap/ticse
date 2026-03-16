@@ -2806,7 +2806,7 @@ impl ReplicationWorker {
                     debug_assert!(false, "{}", &err_msg);
                     // Still go on and sink error for safety.
                 }
-                Some(keyspace_id) if self.keyspaces.get(&keyspace_id).is_none() => {
+                Some(keyspace_id) if !self.keyspaces.contains_key(&keyspace_id) => {
                     // The keyspace is just removed.
                     warn!("{} handle_applied_admin: keyspace not found", tag; "keyspace" => keyspace_id);
                     debug_assert!(!self.region_delegates.contains_key(&region_id));

@@ -411,6 +411,7 @@ impl KeyspacePlacementState {
         self.get(keyspace_id).cloned()
     }
 
+    #[cfg(test)]
     pub(crate) fn contains_keyspace(&self, keyspace_id: u32) -> bool {
         self.placements.contains_key(&keyspace_id)
     }
@@ -499,11 +500,13 @@ impl KeyspacePlacementState {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PlacementControllerState {
     desired: KeyspacePlacementState,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PlacementPropagationKind {
     Noop,
@@ -512,6 +515,7 @@ pub(crate) enum PlacementPropagationKind {
     Handoff,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PlacementPropagationStep {
     PrepareNewOwner {
@@ -541,6 +545,7 @@ pub(crate) enum PlacementPropagationStep {
     },
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlacementPropagationPlan {
     pub(crate) apply_result: PlacementApplyResult,
@@ -550,6 +555,7 @@ pub(crate) struct PlacementPropagationPlan {
     pub(crate) steps: Vec<PlacementPropagationStep>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiscoveryPlaneHandoffStep {
     StartHeartbeats {
@@ -569,6 +575,7 @@ pub(crate) enum DiscoveryPlaneHandoffStep {
     },
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiscoveryPlaneHandoffPlan {
     pub(crate) keyspace_id: u32,
@@ -577,12 +584,14 @@ pub(crate) struct DiscoveryPlaneHandoffPlan {
     pub(crate) steps: Vec<DiscoveryPlaneHandoffStep>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CdcReRegistrationExpectation {
     KeepCurrentStream,
     RediscoverThroughPd,
 }
 
+#[cfg(test)]
 impl DiscoveryPlaneHandoffPlan {
     pub(crate) fn max_concurrent_heartbeat_owners(&self) -> usize {
         let mut active_owners = std::collections::BTreeSet::new();
@@ -608,6 +617,7 @@ impl DiscoveryPlaneHandoffPlan {
     }
 }
 
+#[cfg(test)]
 impl PlacementPropagationPlan {
     pub(crate) fn discovery_plane_handoff_plan(&self) -> DiscoveryPlaneHandoffPlan {
         let keyspace_id = self.next.ownership.keyspace_id;
@@ -665,6 +675,7 @@ impl PlacementPropagationPlan {
     }
 }
 
+#[cfg(test)]
 impl PlacementControllerState {
     pub(crate) fn desired_placement(&self, keyspace_id: u32) -> Option<&KeyspacePlacement> {
         self.desired.get(keyspace_id)

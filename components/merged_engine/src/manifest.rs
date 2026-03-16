@@ -164,13 +164,6 @@ impl Manifest {
         self.store_progresses.get(&store_id).copied()
     }
 
-    pub(crate) fn ingest_store_progress_mut(
-        &mut self,
-        store_id: u64,
-    ) -> Option<&mut StoreProgress> {
-        self.store_progresses.get_mut(&store_id)
-    }
-
     pub(crate) fn ensure_ingest_store_progress(&mut self, store_id: u64) -> StoreProgress {
         *self
             .store_progresses
@@ -200,10 +193,6 @@ impl Manifest {
 
     pub(crate) fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Option<Bytes> {
         self.keyspace_states.insert(keyspace_id, states)
-    }
-
-    pub(crate) fn serving_keyspace_states(&self) -> &HashMap<u32, Bytes> {
-        &self.keyspace_states
     }
 
     pub(crate) fn serving_keyspace_ids(&self) -> Vec<u32> {

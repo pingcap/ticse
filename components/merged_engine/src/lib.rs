@@ -591,10 +591,6 @@ impl<'a> OwnerShardMetadataView<'a> {
     fn keyspace_state(&self, keyspace_id: u32) -> Option<Bytes> {
         self.manifest.serving_keyspace_state(keyspace_id)
     }
-
-    fn keyspace_states(&self) -> &HashMap<u32, Bytes> {
-        self.manifest.serving_keyspace_states()
-    }
 }
 
 struct OwnerShardMetadataState<'a> {
