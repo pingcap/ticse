@@ -2269,11 +2269,9 @@ impl PreprocessRef<'_> {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
-                    if let Err(err) = self.preprocess_change_set(ctx, entry, custom_req) {
-                        return PreprocessResult::Rejected {
-                            reason: RejectedReason::PreprocessError,
-                            report_err: Some(err),
-                        };
+                    let preprocess_result = self.preprocess_change_set(ctx, entry, custom_req);
+                    if !matches!(preprocess_result, PreprocessResult::Ok) {
+                        return preprocess_result;
                     }
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if let Err(err) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
@@ -2318,7 +2316,7 @@ impl PreprocessRef<'_> {
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
         custom_req: &CustomRequest,
-    ) -> Result<()> {
+    ) -> PreprocessResult {
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         let mut cs = custom_log.get_change_set().unwrap();
         cs.set_sequence(entry.get_index());
@@ -2327,17 +2325,18 @@ impl PreprocessRef<'_> {
         let tag = self.tag();
         let opt_parent_id = self.parent_id();
         let shard_meta = self.shard_meta();
-        let mut rejected = false;
-        let mut err: Option<Error> = None;
+        let mut rejected = None;
         if shard_meta.ver != cs.get_shard_ver() {
-            rejected = true;
-            err = Some(Error::EpochNotMatch(
-                format!(
-                    "preprocess change set: current version of region {} is {}",
-                    region_id, shard_meta.ver
-                ),
-                vec![self.region.clone()],
-            ));
+            rejected = Some(PreprocessResult::Rejected {
+                reason: RejectedReason::EpochNotMatch,
+                report_err: Some(Error::EpochNotMatch(
+                    format!(
+                        "preprocess change set: current version of region {} is {}",
+                        region_id, shard_meta.ver
+                    ),
+                    vec![self.region.clone()],
+                )),
+            });
             warn!(
                 "shard meta not match";
                 "region" => tag,
@@ -2348,7 +2347,10 @@ impl PreprocessRef<'_> {
             if self.is_leader {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
-            rejected = true;
+            rejected = Some(PreprocessResult::Rejected {
+                reason: RejectedReason::Duplicated,
+                report_err: None,
+            });
             warn!(
                 "shard meta is duplicated change set";
                 "region" => tag,
@@ -2368,11 +2370,14 @@ impl PreprocessRef<'_> {
                     "existed_file_id" => existed_file_id,
                     "ingest_file_id" => ingest_file_id,
                 );
-                return Err(Error::IngestOverlap {
-                    region_id,
-                    existed_file_id,
-                    ingest_file_id,
-                });
+                return PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(Error::IngestOverlap {
+                        region_id,
+                        existed_file_id,
+                        ingest_file_id,
+                    }),
+                };
             }
 
             let encode_key = |key: &[u8]| {
@@ -2389,7 +2394,10 @@ impl PreprocessRef<'_> {
                     "region_end_key" => ?region.get_end_key(),
                     "err" => ?err,
                 );
-                return Err(err);
+                return PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(err),
+                };
             }
         } else if cs.has_compaction() || cs.has_major_compaction() {
             // Check if compaction output overlaps with existing files
@@ -2397,29 +2405,28 @@ impl PreprocessRef<'_> {
             if let Some((existed_file_id, output_file_id)) =
                 shard_meta.check_overlap_for_compaction(&cs)
             {
-                rejected = true;
+                rejected = Some(PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(Error::CompactionOverlap {
+                        region_id,
+                        existed_file_id,
+                        output_file_id,
+                    }),
+                });
                 warn!(
                     "compaction output overlaps with existing file";
                     "region" => tag,
                     "existed_file_id" => existed_file_id,
                     "output_file_id" => output_file_id,
                 );
-                err = Some(Error::CompactionOverlap {
-                    region_id,
-                    existed_file_id,
-                    output_file_id,
-                });
             }
         }
         if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
-            kv.meta_committed(&cs, rejected);
+            kv.meta_committed(&cs, rejected.is_some());
         }
-        if rejected {
-            if let Some(err) = err {
-                return Err(err);
-            }
-            return Ok(());
+        if let Some(rejected) = rejected {
+            return rejected;
         }
         if cs.has_restore_shard() {
             self.preprocess_restore_shard(ctx, entry, &mut cs);
@@ -2466,7 +2473,7 @@ impl PreprocessRef<'_> {
             reload_snap,
             prepare_type,
         });
-        Ok(())
+        PreprocessResult::Ok
     }
 
     fn preprocess_restore_shard(
