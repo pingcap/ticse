@@ -93,6 +93,8 @@
   if queued backlog already includes `remote owner` or `unassigned` keyspaces
   under the current placement snapshot, it defers the next fetch advance
   request instead of pulling more WAL immediately.
+- While that non-local backlog remains queued, it also stops draining more
+  ready batches from `WalFetcher` into the local dispatch queue.
 - This deferral does not yet split apply by owner shard; it only limits how
   far fetch can run ahead of future owner-based dispatch.
 

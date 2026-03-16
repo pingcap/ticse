@@ -186,6 +186,8 @@ Current first runtime slice on the `cloud-engine` branch:
   local owner / remote owner / unassigned
 - fetch advancement is now deferred when the queued ingest backlog still
   contains remote-owner or unassigned keyspaces
+- the in-process dispatch queue also stops draining additional ready batches
+  from `WalFetcher` while that non-local backlog remains queued
 - the queue is intentionally small and memory-only
 - it does not change WAL storage, persisted state, or CDC wire behavior
 - it makes queue depth visible in runtime metrics before any cross-process

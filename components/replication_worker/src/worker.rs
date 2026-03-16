@@ -1696,12 +1696,18 @@ impl ReplicationWorker {
     }
 
     fn fill_ingest_dispatch_queue(&mut self) -> Result<()> {
-        let Some(wal_fetcher) = self.wal_fetcher.as_mut() else {
+        if self.wal_fetcher.is_none() {
             return Ok(());
-        };
+        }
 
         while self.ingest_dispatch_queue.len() < MAX_INGEST_DISPATCH_QUEUE_DEPTH {
-            let Some(batch) = wal_fetcher.try_recv_batch()? else {
+            if self
+                .queued_ingest_dispatch_plan(None)
+                .defers_fetch_advance()
+            {
+                break;
+            }
+            let Some(batch) = self.wal_fetcher.as_mut().unwrap().try_recv_batch()? else {
                 break;
             };
             self.ingest_dispatch_queue.push_back(PendingWalsBatch {
