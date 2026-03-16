@@ -1492,10 +1492,6 @@ impl TxnFilePessimisticActionChecker {
 
 #[maybe_async::async_trait]
 impl kvengine::table::txn_file::EntryChecker for TxnFilePessimisticActionChecker {
-    fn should_check(&self, _op: u8, action: u8) -> bool {
-        action != PessimisticAction::SkipCheck as u8
-    }
-
     #[maybe_async]
     async fn check(&mut self, op: u8, action: u8, key: InnerKey<'_>) -> bool {
         if let Err(e) = self.check_pessimistic_action(op, action, key).await {

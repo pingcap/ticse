@@ -908,7 +908,6 @@ pub struct SkipOpTxnFileIterator {
     inner: TxnFileIterator,
     skip_lock: bool,
     skip_check_not_exist: bool,
-    version_bias: u64,
 }
 
 impl SkipOpTxnFileIterator {
@@ -917,20 +916,10 @@ impl SkipOpTxnFileIterator {
         skip_lock: bool,
         skip_check_not_exist: bool,
     ) -> Self {
-        Self::with_version_bias(txn_file_iter, skip_lock, skip_check_not_exist, 0)
-    }
-
-    pub fn with_version_bias(
-        txn_file_iter: TxnFileIterator,
-        skip_lock: bool,
-        skip_check_not_exist: bool,
-        version_bias: u64,
-    ) -> Self {
         Self {
             inner: txn_file_iter,
             skip_lock,
             skip_check_not_exist,
-            version_bias,
         }
     }
 
@@ -982,9 +971,11 @@ impl Iterator for SkipOpTxnFileIterator {
     }
 
     fn value(&self) -> Value {
-        let mut value = self.inner.value();
-        value.version = value.version.saturating_add(self.version_bias);
-        value
+        self.inner.value()
+    }
+
+    fn equal_version_priority(&self) -> i8 {
+        1
     }
 
     fn valid(&self) -> bool {

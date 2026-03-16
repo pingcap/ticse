@@ -14,6 +14,10 @@ use super::{
 };
 use crate::{next, next_async, next_version, next_version_async, table::*};
 
+fn encode_test_value(key: &str, version: u64) -> Vec<u8> {
+    Value::encode_buf(0, &[], version, format!("{key}-{version}").as_bytes())
+}
+
 #[maybe_async::test]
 async fn test_merge_single() {
     let keys = vec!["1", "2", "3"];
@@ -205,6 +209,88 @@ async fn test_multi_version_merge_iterator() {
             assert_eq!(cur_ver <= 70, true);
         }
     }
+}
+
+#[maybe_async::test]
+async fn test_merge_iterator_skips_lower_priority_same_version_duplicates() {
+    let high_priority_iter = Box::new(
+        SimpleIterator::from_kvs(
+            vec![
+                (Bytes::from("k"), encode_test_value("high", 10), true),
+                (Bytes::from("k"), encode_test_value("high", 7), true),
+            ],
+            false,
+        )
+        .with_equal_version_priority(1),
+    );
+    let low_priority_iter = Box::new(SimpleIterator::from_kvs(
+        vec![
+            (Bytes::from("k"), encode_test_value("low", 10), true),
+            (Bytes::from("k"), encode_test_value("low", 6), true),
+        ],
+        false,
+    ));
+    let mut merge_it = new_merge_iterator(vec![high_priority_iter, low_priority_iter], false).await;
+
+    merge_it.rewind().await;
+    assert_eq!(merge_it.key().deref(), b"k");
+    assert_eq!(merge_it.value().get_value(), b"high-10");
+    assert_eq!(merge_it.value().version, 10);
+
+    let advanced = next_version!(merge_it).await;
+    assert!(advanced);
+    assert_eq!(merge_it.value().get_value(), b"high-7");
+    assert_eq!(merge_it.value().version, 7);
+
+    let advanced = next_version!(merge_it).await;
+    assert!(advanced);
+    assert_eq!(merge_it.value().get_value(), b"low-6");
+    assert_eq!(merge_it.value().version, 6);
+
+    let advanced = next_version!(merge_it).await;
+    assert!(!advanced);
+}
+
+#[test]
+fn test_async_merge_iterator_skips_async_lower_priority_same_version_duplicates() {
+    let high_priority_iter = Box::new(
+        SimpleIterator::from_kvs(
+            vec![
+                (Bytes::from("k"), encode_test_value("high", 10), true),
+                (Bytes::from("k"), encode_test_value("high", 7), true),
+            ],
+            false,
+        )
+        .with_equal_version_priority(1),
+    ) as Box<dyn Iterator>;
+    let low_priority_iter = Box::new(SimpleIterator::from_kvs(
+        vec![
+            (Bytes::from("k"), encode_test_value("low", 10), false),
+            (Bytes::from("k"), encode_test_value("low", 6), false),
+        ],
+        false,
+    )) as Box<dyn Iterator>;
+    let mut merge_it = Box::new(AsyncMergeIterator::new(
+        vec![high_priority_iter, low_priority_iter],
+        false,
+        false,
+    ));
+
+    block_on(async {
+        merge_it.rewind_async().await;
+        assert_eq!(merge_it.value().get_value(), b"high-10");
+        assert!(!merge_it.is_next_version_sync());
+
+        assert!(next_version_async!(merge_it));
+        assert_eq!(merge_it.value().get_value(), b"high-7");
+        assert_eq!(merge_it.value().version, 7);
+
+        assert!(next_version_async!(merge_it));
+        assert_eq!(merge_it.value().get_value(), b"low-6");
+        assert_eq!(merge_it.value().version, 6);
+
+        assert!(!next_version_async!(merge_it));
+    });
 }
 
 #[rstest]

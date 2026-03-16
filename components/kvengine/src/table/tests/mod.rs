@@ -20,6 +20,7 @@ struct SimpleIterator {
     vals_is_sync: Vec<bool>,
     idx: i32,
     reversed: bool,
+    equal_version_priority: i8,
 
     latest_offsets: Vec<usize>,
     ver_idx: usize,
@@ -64,6 +65,7 @@ impl SimpleIterator {
             vals_is_sync: syncs,
             idx: 0,
             reversed,
+            equal_version_priority: 0,
             latest_offsets: latest_off,
             ver_idx: 0,
         }
@@ -103,6 +105,7 @@ impl SimpleIterator {
             vals_is_sync: syncs,
             idx: 0,
             reversed,
+            equal_version_priority: 0,
             latest_offsets: last_offs,
             ver_idx: 0,
         }
@@ -132,9 +135,15 @@ impl SimpleIterator {
             vals_is_sync: syncs,
             idx: 0,
             reversed,
+            equal_version_priority: 0,
             latest_offsets,
             ver_idx: 0,
         }
+    }
+
+    fn with_equal_version_priority(mut self, equal_version_priority: i8) -> Self {
+        self.equal_version_priority = equal_version_priority;
+        self
     }
 
     fn entry_idx(&self) -> usize {
@@ -280,6 +289,10 @@ impl Iterator for SimpleIterator {
     fn value(&self) -> Value {
         let buf = self.vals[self.entry_idx()].as_slice();
         Value::decode(buf)
+    }
+
+    fn equal_version_priority(&self) -> i8 {
+        self.equal_version_priority
     }
 
     fn valid(&self) -> bool {

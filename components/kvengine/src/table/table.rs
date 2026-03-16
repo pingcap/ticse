@@ -145,6 +145,12 @@ pub trait Iterator: Send {
 
     fn value(&self) -> Value;
 
+    /// Order iterators with the same key and version without changing the
+    /// version itself. Higher priority wins.
+    fn equal_version_priority(&self) -> i8 {
+        0
+    }
+
     fn valid(&self) -> bool;
 
     #[maybe_async]

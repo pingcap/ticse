@@ -1,8 +1,29 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering::*, fmt, iter::Iterator as _, mem};
+use std::{
+    cmp::Ordering::{self, *},
+    fmt,
+    iter::Iterator as _,
+    mem,
+};
 
 use crate::{next, next_async, next_version, next_version_async, table::*};
+
+fn compare_same_key_order(
+    left_ver: Option<u64>,
+    left_priority: i8,
+    right_ver: Option<u64>,
+    right_priority: i8,
+) -> Ordering {
+    match (left_ver, right_ver) {
+        (Some(left_ver), Some(right_ver)) => left_ver
+            .cmp(&right_ver)
+            .then(left_priority.cmp(&right_priority)),
+        (Some(_), None) => Greater,
+        (None, Some(_)) => Less,
+        (None, None) => Equal,
+    }
+}
 
 #[derive(Debug)]
 pub struct MergeIterator<'a> {
@@ -15,13 +36,16 @@ pub struct MergeIterator<'a> {
 pub(crate) struct MergeIteratorChild<'a> {
     valid: bool,
     iter: Box<dyn Iterator + 'a>,
-    ver: u64,
+    ver: Option<u64>,
+    priority: i8,
 }
 
 impl fmt::Debug for MergeIteratorChild<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut de = f.debug_struct("MergeIteratorChild");
-        de.field("valid", &self.valid).field("ver", &self.ver);
+        de.field("valid", &self.valid)
+            .field("ver", &self.ver)
+            .field("priority", &self.priority);
         if self.valid {
             de.field("key", &self.iter.key());
         }
@@ -31,18 +55,29 @@ impl fmt::Debug for MergeIteratorChild<'_> {
 
 impl<'a> MergeIteratorChild<'a> {
     pub(crate) fn new(iter: Box<dyn Iterator + 'a>) -> Self {
+        let priority = iter.equal_version_priority();
         MergeIteratorChild {
             valid: false,
             iter,
-            ver: 0,
+            ver: None,
+            priority,
         }
     }
 
     fn reset(&mut self) {
         self.valid = self.iter.valid();
-        if self.valid {
-            self.ver = self.iter.value().version;
-        }
+        self.ver = self.valid.then(|| self.iter.value().version);
+    }
+
+    fn next_version(&mut self) -> bool {
+        let ok = self.iter.next_version();
+        self.valid = self.iter.valid();
+        self.ver = (self.valid && ok).then(|| self.iter.value().version);
+        ok
+    }
+
+    fn same_key_order(&self, other: &Self) -> Ordering {
+        compare_same_key_order(self.ver, self.priority, other.ver, other.priority)
     }
 }
 
@@ -58,42 +93,16 @@ impl Iterator for MergeIterator<'_> {
     }
 
     fn next_version(&mut self) -> bool {
-        let curr_version = self.smaller.ver;
-        if self.smaller.iter.next_version() {
-            self.smaller.reset();
-            if self.same_key
-                && self.bigger.valid
-                && self.bigger.ver < curr_version
-                && self.bigger.ver > self.smaller.ver
-            {
-                self.swap();
-            }
-            return true;
-        }
-        if !self.same_key {
+        let Some(curr_version) = self.smaller.ver else {
             return false;
+        };
+
+        self.smaller.next_version();
+        if self.same_key && self.bigger.valid && self.bigger.ver == Some(curr_version) {
+            self.bigger.next_version();
         }
-        if !self.bigger.valid {
-            return false;
-        }
-        if self.smaller.ver < self.bigger.ver {
-            return false;
-        }
-        if self.smaller.ver == self.bigger.ver {
-            debug_assert!(false, "ver is equal: {:?}", {
-                let current = format!("{:?}", self);
-                (current, self.rewind_and_dump())
-            });
-            // have duplicated key in the two iterators.
-            if self.bigger.iter.next_version() {
-                self.bigger.reset();
-                self.swap();
-                return true;
-            }
-            return false;
-        }
-        self.swap();
-        true
+        self.fix();
+        self.smaller.ver.is_some()
     }
 
     fn rewind(&mut self) {
@@ -153,37 +162,35 @@ impl<'a> MergeIterator<'a> {
     }
 
     fn fix(&mut self) {
-        if !self.bigger.valid {
-            return;
-        }
-        if self.smaller.valid {
-            match self.smaller.iter.key().cmp(&self.bigger.iter.key()) {
-                Equal => {
-                    self.same_key = true;
-                    debug_assert!(self.smaller.ver != self.bigger.ver, "ver is equal: {:?}", {
-                        let current = format!("{:?}", self);
-                        (current, self.rewind_and_dump())
-                    });
-                    if self.smaller.ver < self.bigger.ver {
-                        self.swap();
-                    }
-                }
-                Less => {
-                    self.same_key = false;
-                    if self.reverse {
-                        self.swap();
-                    }
-                }
-                Greater => {
-                    self.same_key = false;
-                    if !self.reverse {
-                        self.swap();
-                    }
-                }
+        self.same_key = false;
+        if !self.smaller.valid {
+            if self.bigger.valid {
+                self.swap();
             }
             return;
         }
-        self.swap();
+        if !self.bigger.valid {
+            return;
+        }
+
+        match self.smaller.iter.key().cmp(&self.bigger.iter.key()) {
+            Equal => {
+                self.same_key = true;
+                if self.smaller.same_key_order(&self.bigger).is_lt() {
+                    self.swap();
+                }
+            }
+            Less => {
+                if self.reverse {
+                    self.swap();
+                }
+            }
+            Greater => {
+                if !self.reverse {
+                    self.swap();
+                }
+            }
+        }
     }
 
     fn swap(&mut self) {
@@ -195,6 +202,7 @@ struct HeapNode<'a> {
     valid: bool,
     iter: Box<dyn Iterator + 'a>,
     ver: Option<u64>,
+    priority: i8,
     is_next_sync: bool,
 }
 
@@ -203,6 +211,7 @@ impl fmt::Debug for HeapNode<'_> {
         let mut de = f.debug_struct("HeapNode");
         de.field("valid", &self.valid)
             .field("ver", &self.ver)
+            .field("priority", &self.priority)
             .field("is_next_sync", &self.is_next_sync);
         if self.valid {
             de.field("key", &self.iter.key());
@@ -213,20 +222,20 @@ impl fmt::Debug for HeapNode<'_> {
 
 impl<'a> HeapNode<'a> {
     fn new(iter: Box<dyn Iterator + 'a>) -> Self {
+        let priority = iter.equal_version_priority();
         HeapNode {
             valid: false,
             iter,
             ver: None,
+            priority,
             is_next_sync: false,
         }
     }
 
     fn reset(&mut self) {
         self.valid = self.iter.valid();
-        if self.valid {
-            self.ver = Some(self.iter.value().version);
-            self.is_next_sync = self.iter.is_next_sync();
-        }
+        self.ver = self.valid.then(|| self.iter.value().version);
+        self.is_next_sync = self.valid && self.iter.is_next_sync();
     }
 
     #[maybe_async::both]
@@ -306,15 +315,7 @@ impl<'a> AsyncMergeIterator<'a> {
 
         let mut cmp = m.iter.key().cmp(&n.iter.key());
         if cmp.is_eq() {
-            return match (m.ver, n.ver) {
-                (Some(m_ver), Some(n_ver)) => {
-                    debug_assert!(m_ver != n_ver, "ver is equal: {:?}", self);
-                    m_ver > n_ver
-                }
-                (None, None) => false, // To make `down()` break loop earlier.
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-            };
+            return compare_same_key_order(m.ver, m.priority, n.ver, n.priority).is_gt();
         }
         if self.reverse {
             cmp = cmp.reverse()
@@ -396,17 +397,44 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
-        if self.len == 0 || self.heap[0].ver.is_none() {
+        if self.len == 0 {
             return false;
         }
 
+        let Some(curr_version) = self.heap[0].ver else {
+            return false;
+        };
+        // SAFETY: advancing versions never changes keys, so `curr_key` stays valid
+        // during this method.
+        let curr_key =
+            unsafe { std::mem::transmute::<InnerKey<'_>, InnerKey<'static>>(self.key()) };
         next_version!(self.heap[0]).await;
-        self.down(0);
+        for i in 1..self.len {
+            if self.heap[i].ver == Some(curr_version) && self.heap[i].iter.key() == curr_key {
+                next_version!(self.heap[i]).await;
+            }
+        }
+        for i in (0..self.len / 2).rev() {
+            self.down(i);
+        }
         self.heap[0].ver.is_some()
     }
 
     fn is_next_version_sync(&self) -> bool {
-        self.is_always_sync || self.len == 0 || self.heap[0].is_next_version_sync()
+        if self.is_always_sync || self.len == 0 {
+            return true;
+        }
+
+        let Some(curr_version) = self.heap[0].ver else {
+            return true;
+        };
+        if !self.heap[0].is_next_version_sync() {
+            return false;
+        }
+        let key = self.key();
+        self.heap[1..self.len]
+            .iter()
+            .all(|n| n.ver != Some(curr_version) || n.iter.key() != key || n.is_next_version_sync())
     }
 
     #[maybe_async]
