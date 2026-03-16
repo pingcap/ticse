@@ -18,6 +18,7 @@
 - [x] Decide whether Phase 2 shared ingest first ships in-process or as a separate runtime role
 - [x] Introduce a bounded in-process ingest dispatch queue between `WalFetcher` and `sync_merged`
 - [x] Carry touched `keyspace_id` / `region_id` summary with each queued in-process ingest batch
+- [x] Expose queued ingest backlog per keyspace from the in-process dispatch queue
 
 ## Owner State Shards
 
@@ -87,6 +88,7 @@
 - [x] Run focused validation for runtime owner-only `store_heartbeat` retry gating on `cloud-engine`: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for the bounded in-process ingest dispatch queue on `cloud-engine`: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_report_regions_ --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for touched keyspace/region summary on queued ingest batches: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib && cargo test -p replication_worker test_collect_report_regions_ --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
+- [x] Run focused validation for per-keyspace pending ingest backlog metrics: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine phase2_view --lib && cargo test -p replication_worker test_collect_report_regions_ --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`
 - [x] Verify the first milestone does not change S3 layout, persisted file format, or CDC wire behavior

@@ -176,6 +176,8 @@ struct KeyspaceRuntimeMetrics {
     resolved_regions: usize,
     unresolved_regions: usize,
     configured_changefeeds: usize,
+    pending_ingest_batches: usize,
+    pending_ingest_regions: usize,
     min_resolved_ts: Option<TimeStamp>,
 }
 
@@ -2794,6 +2796,8 @@ impl ReplicationWorker {
             "resolved_regions",
             "unresolved_regions",
             "configured_changefeeds",
+            "pending_ingest_batches",
+            "pending_ingest_regions",
         ] {
             let _ = REP_KEYSPACE_RUNTIME_STATE.remove_label_values(&[&keyspace_str, ty]);
         }
@@ -2819,6 +2823,15 @@ impl ReplicationWorker {
             }
         }
 
+        for pending in &self.ingest_dispatch_queue {
+            for keyspace_summary in &pending.ingest_summary.keyspace_regions {
+                if let Some(metrics) = per_keyspace.get_mut(&keyspace_summary.keyspace_id) {
+                    metrics.pending_ingest_batches += 1;
+                    metrics.pending_ingest_regions += keyspace_summary.region_ids.len();
+                }
+            }
+        }
+
         for (&keyspace_id, metrics) in &per_keyspace {
             let keyspace_str = keyspace_id.to_string();
             REP_KEYSPACE_RUNTIME_STATE
@@ -2836,6 +2849,12 @@ impl ReplicationWorker {
             REP_KEYSPACE_RUNTIME_STATE
                 .with_label_values(&[&keyspace_str, "configured_changefeeds"])
                 .set(metrics.configured_changefeeds as i64);
+            REP_KEYSPACE_RUNTIME_STATE
+                .with_label_values(&[&keyspace_str, "pending_ingest_batches"])
+                .set(metrics.pending_ingest_batches as i64);
+            REP_KEYSPACE_RUNTIME_STATE
+                .with_label_values(&[&keyspace_str, "pending_ingest_regions"])
+                .set(metrics.pending_ingest_regions as i64);
             let owner_epoch = self
                 .placement_state
                 .get(keyspace_id)
@@ -2921,6 +2940,15 @@ impl ReplicationWorker {
         REP_RUNTIME_STATE
             .with_label_values(&["ingest_dispatch_queue_depth"])
             .set(self.ingest_dispatch_queue.len() as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["pending_ingest_keyspaces"])
+            .set(
+                self.ingest_dispatch_queue
+                    .iter()
+                    .flat_map(|pending| pending.ingest_summary.keyspace_ids.iter().copied())
+                    .collect::<HashSet<_>>()
+                    .len() as i64,
+            );
 
         self.report_keyspace_runtime_metrics(last_update_physical);
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);

@@ -508,9 +508,16 @@ impl SharedIngestBatch {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedIngestKeyspaceSummary {
+    pub keyspace_id: u32,
+    pub region_ids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SharedIngestApplySummary {
     pub keyspace_ids: Vec<u32>,
     pub region_ids: Vec<u64>,
+    pub keyspace_regions: Vec<SharedIngestKeyspaceSummary>,
 }
 
 impl SharedIngestApplySummary {
@@ -520,6 +527,21 @@ impl SharedIngestApplySummary {
         }
         if !self.keyspace_ids.contains(&keyspace_id) {
             self.keyspace_ids.push(keyspace_id);
+        }
+        match self
+            .keyspace_regions
+            .iter_mut()
+            .find(|summary| summary.keyspace_id == keyspace_id)
+        {
+            Some(summary) => {
+                if !summary.region_ids.contains(&region_id) {
+                    summary.region_ids.push(region_id);
+                }
+            }
+            None => self.keyspace_regions.push(SharedIngestKeyspaceSummary {
+                keyspace_id,
+                region_ids: vec![region_id],
+            }),
         }
     }
 
@@ -532,6 +554,22 @@ impl SharedIngestApplySummary {
         for keyspace_id in other.keyspace_ids {
             if !self.keyspace_ids.contains(&keyspace_id) {
                 self.keyspace_ids.push(keyspace_id);
+            }
+        }
+        for other_summary in other.keyspace_regions {
+            match self
+                .keyspace_regions
+                .iter_mut()
+                .find(|summary| summary.keyspace_id == other_summary.keyspace_id)
+            {
+                Some(summary) => {
+                    for region_id in other_summary.region_ids {
+                        if !summary.region_ids.contains(&region_id) {
+                            summary.region_ids.push(region_id);
+                        }
+                    }
+                }
+                None => self.keyspace_regions.push(other_summary),
             }
         }
     }
@@ -3052,6 +3090,19 @@ mod phase2_view_tests {
 
         assert_eq!(summary.region_ids, vec![101, 201, 301]);
         assert_eq!(summary.keyspace_ids, vec![42, 7]);
+        assert_eq!(
+            summary.keyspace_regions,
+            vec![
+                SharedIngestKeyspaceSummary {
+                    keyspace_id: 42,
+                    region_ids: vec![101, 201],
+                },
+                SharedIngestKeyspaceSummary {
+                    keyspace_id: 7,
+                    region_ids: vec![301],
+                },
+            ]
+        );
     }
 
     #[test]
