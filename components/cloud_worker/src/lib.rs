@@ -9,6 +9,7 @@ pub mod native_br; // pub for tests.
 mod remote_cop;
 mod schema_manager;
 mod server;
+mod tidbcluster_kube;
 mod txn_chunk;
 mod worker_limiter;
 mod worker_scaler;
@@ -997,6 +998,7 @@ impl Config {
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
+        self.native_br.validate()?;
         Ok(())
     }
 

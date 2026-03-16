@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     cmp,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt, fs,
     io::Write,
     ops::Deref,
@@ -16,10 +16,12 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use http::{Method, StatusCode, request::Parts};
 use hyper::{Body, Response};
 use kvengine::dfs::{Dfs, S3Fs};
+use kvproto::{metapb::PeerRole, pdpb};
 use native_br::{
     backup,
     backup::IncrementalBackupFile,
@@ -53,6 +55,7 @@ use crate::{
     common::{get_param, make_json_response, make_response},
     error::{Error, Result},
     metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
+    tidbcluster_kube,
 };
 
 const MIN_PITR_INTERVAL_GAP_SECONDS: i64 = 1; // 1s
@@ -63,6 +66,13 @@ pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
 
 const RESTORE_TASK_WORKING_PATH_PREFIX: &str = "r";
+const ISOLATED_PLACEMENT_SCAN_REGIONS_BATCH_SIZE: usize = 256;
+const ISOLATED_PLACEMENT_TIER_LABEL: &str = "serverless.tidbcloud.com/tier";
+const ISOLATED_PLACEMENT_ZONE_LABEL: &str = "serverless.tidbcloud.com/zone";
+const ISOLATED_PLACEMENT_RULE_GROUP: &str = "isolated";
+const PRIMARY_ZONE: &str = "primary";
+const STANDBY_ZONE: &str = "standby";
+const WITNESS_ZONE: &str = "witness";
 
 /// Backup and restore keyspace API:
 ///
@@ -679,7 +689,7 @@ impl RestoreParams {
 
     #[inline]
     fn is_none(&self) -> bool {
-        self.backup_name.is_none() && self.point_in_time.is_none()
+        self.backup_name.is_none() && self.point_in_time.is_none() && self.source_keyspace.is_none()
     }
 }
 
@@ -703,6 +713,7 @@ impl RestoreProgressReporter {
             // Note: the message will be seen by customers.
             RestoreStep::Pending => (0, "pending"),
             RestoreStep::Init => (5, "init"),
+            RestoreStep::PrepareIsolatedPlacement => (8, "prepare isolated placement"),
             RestoreStep::InstantBackup => (10, "prepare backup"),
             RestoreStep::RemoveTiFlashReplicas => (30, "remove tiflash replicas"),
             RestoreStep::LoadBackupMeta => (35, "load backup meta"),
@@ -737,6 +748,443 @@ impl ReportRestoreStepTrait for RestoreProgressReporter {
             *current_step = step;
         }
     }
+}
+
+fn collect_region_voter_store_ids(region: &pdpb::Region) -> HashSet<u64> {
+    region
+        .get_region()
+        .get_peers()
+        .iter()
+        .filter(|peer| peer.get_role() == PeerRole::Voter)
+        .map(|peer| peer.get_store_id())
+        .collect()
+}
+
+async fn scan_all_regions_in_range(
+    pd_client: Arc<dyn PdClient>,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+) -> Result<Vec<pdpb::Region>> {
+    let mut next_start = start_key;
+    let mut regions = Vec::new();
+    loop {
+        let batch = pd_client
+            .scan_regions(
+                next_start.clone(),
+                end_key.clone(),
+                ISOLATED_PLACEMENT_SCAN_REGIONS_BATCH_SIZE,
+            )
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        let last_end_key = batch.last().unwrap().get_region().get_end_key().to_vec();
+        let batch_len = batch.len();
+        regions.extend(batch);
+        if batch_len < ISOLATED_PLACEMENT_SCAN_REGIONS_BATCH_SIZE {
+            break;
+        }
+        if last_end_key.is_empty() || (!end_key.is_empty() && last_end_key >= end_key) {
+            break;
+        }
+        if last_end_key == next_start {
+            return Err(Error::CheckError(
+                "scan regions returned the same boundary repeatedly".to_string(),
+            ));
+        }
+        next_start = last_end_key;
+        next_start.push(0);
+    }
+    Ok(regions)
+}
+
+async fn resolve_keyspace_id(
+    config: &Config,
+    pd_client: Arc<dyn PdClient>,
+    keyspace_name: &str,
+) -> Result<u32> {
+    let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
+    pd_control.set_timeout(config.native_br.restore_timeout_pd_control.0);
+    let keyspace = pd_control.get_keyspace_by_name(keyspace_name).await?;
+    Ok(keyspace.id)
+}
+
+fn single_az_keyspace_voter_rule_id_suffix(keyspace_id: u32) -> String {
+    format!("single-az-keyspace-78{:06x}", keyspace_id)
+}
+
+fn multi_az_keyspace_rule_id_suffix(keyspace_id: u32, zone: &str) -> String {
+    format!("multi-az-keyspace-78{:06x}-{zone}", keyspace_id)
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct SourceStoreLayout {
+    all_store_ids: HashSet<u64>,
+    primary_store_ids: HashSet<u64>,
+    standby_store_ids: HashSet<u64>,
+    witness_store_ids: HashSet<u64>,
+}
+
+fn rule_matches_id_suffix(rule_id: &str, suffix: &str) -> bool {
+    rule_id == suffix
+        || rule_id
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('-'))
+}
+
+fn rule_matches_keyspace_range_and_id_suffix(
+    rule: &pd_client::pd_control::Rule,
+    rule_id_suffix: &str,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> bool {
+    rule_matches_id_suffix(&rule.id, rule_id_suffix)
+        && rule
+            .start_key
+            .eq_ignore_ascii_case(&log_wrappers::hex_encode_upper(start_key))
+        && rule
+            .end_key
+            .eq_ignore_ascii_case(&log_wrappers::hex_encode_upper(end_key))
+}
+
+async fn source_keyspace_has_isolated_placement_rule(
+    config: &Config,
+    pd_client: Arc<dyn PdClient>,
+    keyspace_name: &str,
+    source: &tidbcluster_kube::IsolatedSourcePlacement,
+) -> Result<bool> {
+    let keyspace_id = resolve_keyspace_id(config, pd_client.clone(), keyspace_name).await?;
+    let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
+    pd_control.set_timeout(config.native_br.restore_timeout_pd_control.0);
+    let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+    let rules = pd_control
+        .get_placement_rules_by_group(ISOLATED_PLACEMENT_RULE_GROUP)
+        .await?;
+    if source.zone_redundant {
+        let primary_suffix = multi_az_keyspace_rule_id_suffix(keyspace_id, PRIMARY_ZONE);
+        let standby_suffix = multi_az_keyspace_rule_id_suffix(keyspace_id, STANDBY_ZONE);
+        let witness_suffix = multi_az_keyspace_rule_id_suffix(keyspace_id, WITNESS_ZONE);
+        let has_primary = rules.iter().any(|rule| {
+            rule_matches_keyspace_range_and_id_suffix(rule, &primary_suffix, &start_key, &end_key)
+                && (rule.role.eq_ignore_ascii_case("leader")
+                    || rule.role.eq_ignore_ascii_case("voter"))
+                && rule.count >= 1
+                && !rule.is_witness
+        });
+        let has_standby = rules.iter().any(|rule| {
+            rule_matches_keyspace_range_and_id_suffix(rule, &standby_suffix, &start_key, &end_key)
+                && rule.role.eq_ignore_ascii_case("voter")
+                && rule.count >= 1
+                && !rule.is_witness
+        });
+        let has_witness = rules.iter().any(|rule| {
+            rule_matches_keyspace_range_and_id_suffix(rule, &witness_suffix, &start_key, &end_key)
+                && rule.count >= 1
+                && rule.is_witness
+        });
+        Ok(has_primary && has_standby && has_witness)
+    } else {
+        let rule_id_suffix = single_az_keyspace_voter_rule_id_suffix(keyspace_id);
+        Ok(rules.iter().any(|rule| {
+            rule_matches_keyspace_range_and_id_suffix(rule, &rule_id_suffix, &start_key, &end_key)
+                && rule.role.eq_ignore_ascii_case("voter")
+                && rule.count >= 3
+        }))
+    }
+}
+
+fn store_zone_of(store: &kvproto::metapb::Store) -> Option<&str> {
+    store
+        .get_labels()
+        .iter()
+        .find(|label| label.get_key() == ISOLATED_PLACEMENT_ZONE_LABEL)
+        .map(|label| label.get_value())
+}
+
+async fn collect_source_store_layout(
+    config: &Config,
+    pd_client: Arc<dyn PdClient>,
+    keyspace_name: &str,
+    source: &tidbcluster_kube::IsolatedSourcePlacement,
+) -> Result<SourceStoreLayout> {
+    let keyspace_id = resolve_keyspace_id(config, pd_client.clone(), keyspace_name).await?;
+    let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+    let regions = scan_all_regions_in_range(pd_client.clone(), start_key, end_key).await?;
+    let mut layout = SourceStoreLayout::default();
+    if source.zone_redundant {
+        let mut stores = HashMap::new();
+        for store in pd_client.get_all_stores(true)? {
+            stores.insert(store.get_id(), store);
+        }
+        for region in &regions {
+            for peer in region.get_region().get_peers() {
+                let store_id = peer.get_store_id();
+                let Some(store) = stores.get(&store_id) else {
+                    return Err(Error::CheckError(format!(
+                        "store {} not found while collecting multi-az isolated layout",
+                        store_id
+                    )));
+                };
+                layout.all_store_ids.insert(store_id);
+                match store_zone_of(store) {
+                    Some(PRIMARY_ZONE) if !peer.get_is_witness() => {
+                        layout.primary_store_ids.insert(store_id);
+                    }
+                    Some(STANDBY_ZONE) if !peer.get_is_witness() => {
+                        layout.standby_store_ids.insert(store_id);
+                    }
+                    Some(WITNESS_ZONE) if peer.get_is_witness() => {
+                        layout.witness_store_ids.insert(store_id);
+                    }
+                    Some(zone) => {
+                        return Err(Error::CheckError(format!(
+                            "unexpected multi-az peer placement on store {} zone {} witness {}",
+                            store_id,
+                            zone,
+                            peer.get_is_witness()
+                        )));
+                    }
+                    None => {
+                        return Err(Error::CheckError(format!(
+                            "store {} has no isolated zone label",
+                            store_id
+                        )));
+                    }
+                }
+            }
+        }
+        if layout.primary_store_ids.is_empty()
+            || layout.standby_store_ids.is_empty()
+            || layout.witness_store_ids.is_empty()
+        {
+            return Err(Error::CheckError(format!(
+                "keyspace {} has incomplete multi-az isolated topology",
+                keyspace_name
+            )));
+        }
+    } else {
+        layout.all_store_ids = regions
+            .iter()
+            .flat_map(collect_region_voter_store_ids)
+            .collect();
+    }
+    if layout.all_store_ids.is_empty() {
+        return Err(Error::CheckError(format!(
+            "keyspace {} has no isolated stores in PD region topology",
+            keyspace_name
+        )));
+    }
+    Ok(layout)
+}
+
+fn store_tier_of(store: &kvproto::metapb::Store) -> Option<&str> {
+    store
+        .get_labels()
+        .iter()
+        .find(|label| label.get_key() == ISOLATED_PLACEMENT_TIER_LABEL)
+        .map(|label| label.get_value())
+}
+
+fn collect_tier_store_ids(pd_client: Arc<dyn PdClient>, tier: &str) -> Result<HashSet<u64>> {
+    let store_ids: HashSet<u64> = pd_client
+        .get_all_stores(true)?
+        .into_iter()
+        .filter(|store| store_tier_of(store) == Some(tier))
+        .map(|store| store.get_id())
+        .collect();
+    if store_ids.is_empty() {
+        return Err(Error::CheckError(format!(
+            "isolated tier {} has no non-tombstone stores",
+            tier
+        )));
+    }
+    Ok(store_ids)
+}
+
+fn ensure_store_ids_match_tier(
+    pd_client: Arc<dyn PdClient>,
+    store_ids: &HashSet<u64>,
+    tier: &str,
+) -> Result<()> {
+    for store_id in store_ids {
+        let store = pd_client.get_store(*store_id)?;
+        if store_tier_of(&store) != Some(tier) {
+            return Err(Error::CheckError(format!(
+                "store {} is not on isolated tier {}",
+                store_id, tier
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn source_store_ids_match_tier(
+    pd_client: Arc<dyn PdClient>,
+    store_ids: &HashSet<u64>,
+    tier: &str,
+) -> Result<bool> {
+    ensure_store_ids_match_tier(pd_client.clone(), store_ids, tier)?;
+    Ok(collect_tier_store_ids(pd_client, tier)? == *store_ids)
+}
+
+async fn wait_target_keyspace_placement_ready(
+    config: &Config,
+    pd_client: Arc<dyn PdClient>,
+    target_keyspace_name: &str,
+    source: &tidbcluster_kube::IsolatedSourcePlacement,
+    source_layout: &SourceStoreLayout,
+) -> Result<()> {
+    let timeout = config.native_br.restore_isolated_placement_timeout.0;
+    let poll_interval = if config
+        .native_br
+        .restore_isolated_placement_poll_interval
+        .0
+        .is_zero()
+    {
+        Duration::from_secs(1)
+    } else {
+        config.native_br.restore_isolated_placement_poll_interval.0
+    };
+
+    let target_keyspace_id =
+        resolve_keyspace_id(config, pd_client.clone(), target_keyspace_name).await?;
+    let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(target_keyspace_id);
+    let wait_start = Instant::now();
+
+    loop {
+        let regions =
+            scan_all_regions_in_range(pd_client.clone(), start_key.clone(), end_key.clone())
+                .await?;
+        let mut not_ready_reason = None;
+        for region in &regions {
+            let ready = if source.zone_redundant {
+                check_region_multi_az_isolated_placement_ready(region, source_layout)
+            } else {
+                check_region_single_az_isolated_placement_ready(
+                    region,
+                    &source_layout.all_store_ids,
+                )
+            };
+            if let Err(reason) = ready {
+                not_ready_reason = Some(reason);
+                break;
+            }
+        }
+
+        if !regions.is_empty() && not_ready_reason.is_none() {
+            return Ok(());
+        }
+
+        let last_reason =
+            not_ready_reason.unwrap_or_else(|| "target keyspace has no regions".to_string());
+        if wait_start.saturating_elapsed() >= timeout {
+            return Err(Error::CheckError(format!(
+                "timed out waiting target keyspace {} placement ready: {}",
+                target_keyspace_name, last_reason
+            )));
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+fn check_region_single_az_isolated_placement_ready(
+    region: &pdpb::Region,
+    source_store_ids: &HashSet<u64>,
+) -> std::result::Result<(), String> {
+    let region_meta = region.get_region();
+    let region_id = region_meta.get_id();
+    if !region.get_pending_peers().is_empty() {
+        return Err(format!("region {region_id} still has pending peers"));
+    }
+    if !region.get_down_peers().is_empty() {
+        return Err(format!("region {region_id} still has down peers"));
+    }
+
+    let mut voter_count = 0;
+    for peer in region_meta.get_peers() {
+        if peer.get_role() != PeerRole::Voter {
+            return Err(format!(
+                "region {region_id} still has non-voter peer role {:?}",
+                peer.get_role()
+            ));
+        }
+        voter_count += 1;
+        if !source_store_ids.contains(&peer.get_store_id()) {
+            return Err(format!(
+                "region {region_id} has voter peer on store {} outside source isolated stores",
+                peer.get_store_id()
+            ));
+        }
+    }
+    if voter_count < 3 {
+        return Err(format!(
+            "region {region_id} has only {voter_count} voter peers"
+        ));
+    }
+    Ok(())
+}
+
+fn check_region_multi_az_isolated_placement_ready(
+    region: &pdpb::Region,
+    source_layout: &SourceStoreLayout,
+) -> std::result::Result<(), String> {
+    let region_meta = region.get_region();
+    let region_id = region_meta.get_id();
+    if !region.get_pending_peers().is_empty() {
+        return Err(format!("region {region_id} still has pending peers"));
+    }
+    if !region.get_down_peers().is_empty() {
+        return Err(format!("region {region_id} still has down peers"));
+    }
+    if !region.has_leader()
+        || !source_layout
+            .primary_store_ids
+            .contains(&region.get_leader().get_store_id())
+    {
+        return Err(format!(
+            "region {region_id} leader store {} is outside source primary stores",
+            region.get_leader().get_store_id()
+        ));
+    }
+
+    let mut primary_count = 0;
+    let mut standby_count = 0;
+    let mut witness_count = 0;
+    for peer in region_meta.get_peers() {
+        let store_id = peer.get_store_id();
+        if peer.get_is_witness() {
+            if !source_layout.witness_store_ids.contains(&store_id) {
+                return Err(format!(
+                    "region {region_id} has witness peer on store {} outside source witness stores",
+                    store_id
+                ));
+            }
+            witness_count += 1;
+            continue;
+        }
+        if peer.get_role() != PeerRole::Voter {
+            return Err(format!(
+                "region {region_id} still has non-voter non-witness peer role {:?}",
+                peer.get_role()
+            ));
+        }
+        if source_layout.primary_store_ids.contains(&store_id) {
+            primary_count += 1;
+        } else if source_layout.standby_store_ids.contains(&store_id) {
+            standby_count += 1;
+        } else {
+            return Err(format!(
+                "region {region_id} has peer on store {} outside source primary/standby stores",
+                store_id
+            ));
+        }
+    }
+    if primary_count != 1 || standby_count != 1 || witness_count != 1 {
+        return Err(format!(
+            "region {region_id} has invalid multi-az peers primary={primary_count} standby={standby_count} witness={witness_count}"
+        ));
+    }
+    Ok(())
 }
 
 type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
@@ -852,6 +1300,132 @@ impl BrContext {
             .map(|task| task.progress_reporter.clone())
     }
 
+    fn maybe_prepare_isolated_restore_placement(
+        &self,
+        config: &Config,
+        keyspace_name: &str,
+        target_keyspace_name: &str,
+        progress_reporter: Arc<RestoreProgressReporter>,
+    ) -> Result<()> {
+        if !config.native_br.restore_isolated_placement_enable {
+            info!(
+                "{}->{} isolated placement prepare skipped because the feature is disabled",
+                keyspace_name, target_keyspace_name
+            );
+            return Ok(());
+        }
+        if keyspace_name == target_keyspace_name {
+            info!(
+                "{}->{} isolated placement prepare skipped because restore is in-place",
+                keyspace_name, target_keyspace_name
+            );
+            return Ok(());
+        }
+        let discovered = self.runtime.block_on(
+            tidbcluster_kube::discover_tidbcluster_for_isolated_keyspace(
+                keyspace_name,
+                target_keyspace_name,
+            ),
+        )?;
+        let Some(discovered) = discovered else {
+            info!(
+                "{}->{} isolated placement prepare skipped because no eligible owner TidbCluster was discovered in the current namespace",
+                keyspace_name, target_keyspace_name
+            );
+            return Ok(());
+        };
+        let tc_ref = discovered.tc_ref;
+        let source = discovered.source;
+        if !self
+            .runtime
+            .block_on(source_keyspace_has_isolated_placement_rule(
+                config,
+                self.pd_client.clone(),
+                keyspace_name,
+                &source,
+            ))?
+        {
+            info!(
+                "{}->{} isolated placement prepare skipped because source keyspace has no matching isolated placement rule",
+                keyspace_name, target_keyspace_name;
+                "tidbcluster" => format!("{}/{}", tc_ref.namespace, tc_ref.name),
+                "source_tier" => source.tier.clone(),
+                "zone_redundant" => source.zone_redundant,
+            );
+            return Ok(());
+        }
+        let source_layout = self.runtime.block_on(collect_source_store_layout(
+            config,
+            self.pd_client.clone(),
+            keyspace_name,
+            &source,
+        ))?;
+        if !source_store_ids_match_tier(
+            self.pd_client.clone(),
+            &source_layout.all_store_ids,
+            &source.tier,
+        )? {
+            info!(
+                "{}->{} isolated placement prepare skipped because source keyspace does not occupy the full isolated tier",
+                keyspace_name, target_keyspace_name;
+                "tidbcluster" => format!("{}/{}", tc_ref.namespace, tc_ref.name),
+                "source_tier" => source.tier.clone(),
+                "source_store_count" => source_layout.all_store_ids.len(),
+                "zone_redundant" => source.zone_redundant,
+            );
+            return Ok(());
+        }
+
+        progress_reporter.report_step(RestoreStep::PrepareIsolatedPlacement);
+        info!(
+            "{}->{} isolated placement prepare started",
+            keyspace_name, target_keyspace_name;
+            "tidbcluster" => format!("{}/{}", tc_ref.namespace, tc_ref.name),
+            "source_tier" => source.tier.clone(),
+            "source_store_count" => source_layout.all_store_ids.len(),
+            "zone_redundant" => source.zone_redundant,
+        );
+        let prepare_result = self.runtime.block_on(async {
+            let prepare_result = tidbcluster_kube::prepare_target_isolated_keyspace(
+                &tc_ref,
+                keyspace_name,
+                target_keyspace_name,
+            )
+            .await?;
+            let Some(prepare_result) = prepare_result else {
+                return Ok::<_, Error>(None);
+            };
+            wait_target_keyspace_placement_ready(
+                config,
+                self.pd_client.clone(),
+                target_keyspace_name,
+                &source,
+                &source_layout,
+            )
+            .await?;
+            Ok::<_, Error>(Some(prepare_result))
+        })?;
+
+        if let Some(prepare_result) = prepare_result {
+            info!(
+                "{}->{} isolated placement prepared before restore",
+                keyspace_name, target_keyspace_name;
+                "tidbcluster" => format!("{}/{}", tc_ref.namespace, tc_ref.name),
+                "changed" => prepare_result.changed,
+                "source_tier" => prepare_result.source.tier,
+                "source_store_count" => source_layout.all_store_ids.len(),
+                "zone_redundant" => prepare_result.source.zone_redundant,
+            );
+        } else {
+            info!(
+                "{}->{} isolated placement prepare skipped after TidbCluster state changed",
+                keyspace_name, target_keyspace_name;
+                "tidbcluster" => format!("{}/{}", tc_ref.namespace, tc_ref.name),
+            );
+        }
+        Ok(())
+    }
+
     fn restore_keyspace_core(
         &self,
         config: Config,
@@ -862,6 +1436,12 @@ impl BrContext {
         restore_type: RestoreType,
         progress_reporter: Arc<RestoreProgressReporter>,
     ) -> Result<RestoredKeyspace> {
+        self.maybe_prepare_isolated_restore_placement(
+            &config,
+            keyspace_name,
+            target_keyspace_name,
+            progress_reporter.clone(),
+        )?;
         // We need to register rfengine cache first, so when the instant backup is done
         // and we fill the cache, the registered keyspace id can be used to load
         // related rfengines to the cache.
@@ -1171,6 +1751,9 @@ pub struct NativeBrConfig {
     pub restore_object_cache_capacity: AbsoluteOrPercentSize,
     pub restore_cache_for_decompressed_wal_chunks: bool,
     pub wal_chunk_target_file_size: ReadableSize,
+    pub restore_isolated_placement_enable: bool,
+    pub restore_isolated_placement_timeout: ReadableDuration,
+    pub restore_isolated_placement_poll_interval: ReadableDuration,
 
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
@@ -1205,6 +1788,9 @@ impl Default for NativeBrConfig {
             restore_object_cache_capacity: 0.into(),
             restore_cache_for_decompressed_wal_chunks: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
+            restore_isolated_placement_enable: false,
+            restore_isolated_placement_timeout: ReadableDuration::minutes(30),
+            restore_isolated_placement_poll_interval: ReadableDuration::secs(10),
             lower_memory: false,
             restore_rate_limit: native_br::limiter::RateLimitConfig::default(),
         }
@@ -1218,6 +1804,19 @@ impl NativeBrConfig {
         } else {
             self.wal_chunk_target_file_size.0 / 3
         }
+    }
+
+    pub(crate) fn validate(&self) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if !self.restore_isolated_placement_enable {
+            return Ok(());
+        }
+        if self.restore_isolated_placement_timeout.is_zero() {
+            return Err("native-br.restore-isolated-placement-timeout must be > 0".into());
+        }
+        if self.restore_isolated_placement_poll_interval.is_zero() {
+            return Err("native-br.restore-isolated-placement-poll-interval must be > 0".into());
+        }
+        Ok(())
     }
 }
 
@@ -1372,7 +1971,7 @@ impl NativeBrManager {
             restore_id,
             &target_keyspace_name,
             restore_type,
-            restore_params,
+            restore_params.clone(),
         )? {
             let context = self.context.clone();
             let config = self.config.read().unwrap().clone();
@@ -3090,9 +3689,10 @@ pub mod test_utils {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{collections::HashSet, str::FromStr};
 
     use kvengine::dfs::test_util::new_test_s3fs;
+    use kvproto::{metapb, pdpb};
     use pd_client::PdClient;
     use security::GetSecurityManager;
     use tikv_util::config::ReadableDuration;
@@ -3273,6 +3873,115 @@ mod tests {
             "ks1",
         )
         .unwrap_err();
+    }
+
+    #[test]
+    fn test_single_az_keyspace_voter_rule_id_suffix() {
+        assert_eq!(
+            single_az_keyspace_voter_rule_id_suffix(1),
+            "single-az-keyspace-78000001"
+        );
+        assert_eq!(
+            single_az_keyspace_voter_rule_id_suffix(0x12_34_56),
+            "single-az-keyspace-78123456"
+        );
+    }
+
+    #[test]
+    fn test_multi_az_keyspace_rule_id_suffix() {
+        assert_eq!(
+            multi_az_keyspace_rule_id_suffix(1, PRIMARY_ZONE),
+            "multi-az-keyspace-78000001-primary"
+        );
+    }
+
+    #[test]
+    fn test_rule_matches_keyspace_range_and_id_suffix_accepts_tier_prefixed_rule_id() {
+        let keyspace_id = 0x12_34_56;
+        let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let rule = pd_client::pd_control::Rule {
+            id: "tier-petlibro-single-az-keyspace-78123456".to_string(),
+            role: "voter".to_string(),
+            count: 3,
+            start_key: log_wrappers::hex_encode_upper(&start_key),
+            end_key: log_wrappers::hex_encode_upper(&end_key),
+            ..Default::default()
+        };
+        assert!(rule_matches_keyspace_range_and_id_suffix(
+            &rule,
+            "single-az-keyspace-78123456",
+            &start_key,
+            &end_key,
+        ));
+    }
+
+    #[test]
+    fn test_check_region_single_az_isolated_placement_ready_requires_full_voters() {
+        let mut region = pdpb::Region::default();
+        let mut region_meta = metapb::Region::default();
+        region_meta.set_id(42);
+        for store_id in [1, 2] {
+            let mut peer = metapb::Peer::default();
+            peer.set_store_id(store_id);
+            peer.set_role(PeerRole::Voter);
+            region_meta.mut_peers().push(peer);
+        }
+        region.set_region(region_meta);
+
+        let err =
+            check_region_single_az_isolated_placement_ready(&region, &HashSet::from([1_u64, 2, 3]))
+                .unwrap_err();
+        assert!(err.contains("only 2 voter peers"));
+    }
+
+    #[test]
+    fn test_check_region_single_az_isolated_placement_ready_rejects_down_peers() {
+        let mut region = pdpb::Region::default();
+        let mut region_meta = metapb::Region::default();
+        region_meta.set_id(43);
+        for store_id in [1, 2, 3] {
+            let mut peer = metapb::Peer::default();
+            peer.set_store_id(store_id);
+            peer.set_role(PeerRole::Voter);
+            region_meta.mut_peers().push(peer);
+        }
+        region.set_region(region_meta);
+
+        let mut down_peer = pdpb::PeerStats::default();
+        down_peer.set_peer(region.get_region().get_peers()[0].clone());
+        region.mut_down_peers().push(down_peer);
+
+        let err =
+            check_region_single_az_isolated_placement_ready(&region, &HashSet::from([1_u64, 2, 3]))
+                .unwrap_err();
+        assert!(err.contains("down peers"));
+    }
+
+    #[test]
+    fn test_check_region_multi_az_isolated_placement_ready_accepts_primary_standby_witness() {
+        let mut region = pdpb::Region::default();
+        let mut region_meta = metapb::Region::default();
+        region_meta.set_id(44);
+        for (store_id, is_witness) in [(1, false), (2, false), (3, true)] {
+            let mut peer = metapb::Peer::default();
+            peer.set_store_id(store_id);
+            peer.set_role(PeerRole::Voter);
+            peer.set_is_witness(is_witness);
+            region_meta.mut_peers().push(peer);
+        }
+        region.set_region(region_meta);
+        region.set_leader(region.get_region().get_peers()[0].clone());
+
+        check_region_multi_az_isolated_placement_ready(
+            &region,
+            &SourceStoreLayout {
+                all_store_ids: HashSet::from([1_u64, 2, 3]),
+                primary_store_ids: HashSet::from([1_u64]),
+                standby_store_ids: HashSet::from([2_u64]),
+                witness_store_ids: HashSet::from([3_u64]),
+            },
+        )
+        .unwrap();
     }
 
     fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {

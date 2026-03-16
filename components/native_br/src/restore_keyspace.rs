@@ -133,6 +133,7 @@ pub struct RestoredShard {
 pub enum RestoreStep {
     Pending,
     Init,
+    PrepareIsolatedPlacement,
     InstantBackup,
     RemoveTiFlashReplicas,
     LoadBackupMeta,
