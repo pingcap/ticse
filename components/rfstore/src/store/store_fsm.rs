@@ -323,10 +323,7 @@ impl RaftBatchSystem {
         unsafe impl Sync for ApplyPoolCtx {}
 
         let max_apply_pool_size = get_max_apply_pool_size();
-        let apply_pool_size = max_apply_pool_size.min(
-            store_ctx.cfg.apply_batch_system.pool_size
-                + store_ctx.cfg.apply_batch_system.low_priority_pool_size,
-        );
+        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
         let props = tikv_util::thread_group::current_properties();
         let apply_pool_ctx = ApplyPoolCtx {
             engine: ctx.engines.kv.clone(),
