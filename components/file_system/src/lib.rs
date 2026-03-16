@@ -335,9 +335,7 @@ pub fn sync_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     {
         let path = path.as_ref();
         if fail::eval("file_system::sync_dir_error", |v| {
-            v.map_or(true, |m| {
-                m.is_empty() || path.to_string_lossy().contains(m.as_str())
-            })
+            v.is_none_or(|m| m.is_empty() || path.to_string_lossy().contains(m.as_str()))
         })
         .unwrap_or(false)
         {

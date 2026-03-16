@@ -3,19 +3,18 @@
 use std::{
     fs,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
-use pd_client::PdClient;
 use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
 use test_cloud_server::{
     ServerCluster, alloc_node_id_vec, client::MutateOptions, must_wait, oss::prepare_dfs,
 };
-use test_rfstore::new_node_cluster;
+use test_pd_client::PdClientExt;
 use tikv::config::TikvConfig;
-use tikv_util::{config::ReadableSize, info, store::find_peer};
+use tikv_util::{config::ReadableSize, info};
 
 use crate::cases::{i_to_keyspace_key, random_value_1kb};
 
@@ -138,25 +137,60 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
     const COMPACT_AFTER_MANIFEST_PERSIST_FP: &str = "rfengine::compact_after_manifest_persist";
     const SYNC_DIR_ERROR_FP: &str = "file_system::sync_dir_error";
 
-    let lagging_node_id = 1_u64;
-    let target_node_id = 2_u64;
+    test_util::init_log_for_test();
 
-    let mut cluster = new_node_cluster(0, 3);
-    cluster.cfg.raft_store.raft_log_gc_count_limit = Some(1_000_000);
-    cluster.cfg.raft_store.raft_log_gc_threshold = 100_000;
-    cluster.cfg.raft_store.raft_log_reserve_max_ticks = 1_000_000;
-    // Force frequent compaction/offload with tiny rfengine file/memory limits.
-    cluster.cfg.rfengine.target_file_size = ReadableSize::kb(2);
-    cluster.cfg.rfengine.rlog_soft_memory_limit = ReadableSize::kb(8);
-    cluster.run();
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
+        conf.raft_store.raft_log_gc_count_limit = Some(1_000_000);
+        conf.raft_store.raft_log_gc_threshold = 100_000;
+        conf.raft_store.raft_log_reserve_max_ticks = 1_000_000;
+        // Force frequent compaction/offload with tiny rfengine file/memory limits.
+        conf.rfengine.target_file_size = ReadableSize::kb(2);
+        conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(8);
+    });
+    cluster.wait_region_replicated(&[], nodes.len());
+    cluster.get_pd_client().disable_default_operator();
 
-    cluster.must_put(b"k0000", b"v0000");
-    let region = cluster.pd_client.get_region(b"k0000").unwrap();
-    let target_peer = find_peer(&region, target_node_id).cloned().unwrap();
-    let target_peer_prefix = format!("{:016x}_", target_peer.get_id());
-    cluster.must_transfer_leader(region.get_id(), target_peer);
+    let node_store_ids: Vec<(u16, u64)> = nodes
+        .iter()
+        .map(|&node_id| (node_id, cluster.get_store_id(node_id)))
+        .collect();
+    let lagging_node_id = nodes[0];
 
-    let target_rfengine_dir = cluster.engine_dirs[&target_node_id].path().join("rfengine");
+    let mut client = cluster.new_client();
+    client.put_kv(0..1, crate::cases::i_to_key, |_| b"v0000".to_vec());
+
+    let region = client.get_region_by_key(&[]);
+    let leader_store_id = region.get_leader().get_store_id();
+    let target_store_id = region
+        .peers
+        .iter()
+        .find_map(|peer| {
+            let store_id = peer.get_store_id();
+            (store_id != leader_store_id).then_some(store_id)
+        })
+        .unwrap();
+    let target_peer = region
+        .peers
+        .iter()
+        .find(|peer| peer.get_store_id() == target_store_id)
+        .cloned()
+        .unwrap();
+    let target_peer_id = target_peer.get_id();
+    let target_peer_prefix = format!("{:016x}_", target_peer_id);
+    cluster
+        .get_pd_client()
+        .must_transfer_leader(region.id, target_peer);
+
+    let target_node_id = node_store_ids
+        .iter()
+        .find_map(|&(node_id, store_id)| (store_id == target_store_id).then_some(node_id))
+        .unwrap();
+    let target_rfengine_dir = cluster
+        .get_rfengine(target_node_id)
+        .db_dir()
+        .unwrap()
+        .to_path_buf();
 
     // Compact counter: track how many times compact() has been called
     let compact_count = Arc::new(AtomicUsize::new(0));
@@ -210,18 +244,23 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
 
     // Trigger multiple compactions by writing data
     cluster.stop_node(lagging_node_id);
-    for i in 1..5_u64 {
-        let k = format!("pre-k{:04}", i);
-        let v = format!("pre-v{:04}", i).repeat(64);
-        cluster.must_put(k.as_bytes(), v.as_bytes());
-    }
+    let large_value = vec![b'x'; 1024];
+    client.put_kv(1..1000, crate::cases::i_to_key, |_| large_value.clone());
+    must_wait(
+        || compact_count.load(Ordering::SeqCst) > 0,
+        30,
+        || "wait for compact failpoint to trigger timeout".to_string(),
+    );
 
     // Cleanup failpoints
     fail::remove(SYNC_DIR_ERROR_FP);
     fail::remove(COMPACT_BEFORE_SYNC_DIR_FP);
     fail::remove(COMPACT_AFTER_MANIFEST_PERSIST_FP);
 
-    // Restart target node - should panic if rlog is lost
+    // Restart target node. With the fix, the failed compaction should not leave
+    // a manifest that references the deleted rlog file.
     cluster.stop_node(target_node_id);
-    cluster.run_node(target_node_id).unwrap();
+    cluster.start_node(target_node_id, |_, _| {});
+    client.verify_data_with_ref_store();
+    cluster.stop();
 }
