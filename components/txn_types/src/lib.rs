@@ -15,7 +15,10 @@ mod write;
 use std::io;
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
-pub use gc_states::{ClusterGcStates, GcBarrier, GcState, DEFAULT_KEYSPACE_ID, NULL_KEYSPACE_ID};
+pub use gc_states::{
+    ClusterGcStates, GcBarrier, GcState, DEFAULT_KEYSPACE_ID, NULL_KEYSPACE, NULL_KEYSPACE_ID,
+    NULL_KEYSPACE_PREFIX, NULL_KEYSPACE_SUFFIX,
+};
 use kvproto::kvrpcpb;
 pub use lock::{Lock, LockType, PessimisticLock};
 use thiserror::Error;

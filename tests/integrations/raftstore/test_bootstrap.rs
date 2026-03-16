@@ -39,7 +39,7 @@ fn test_bootstrap_idempotent<T: Simulator>(cluster: &mut Cluster<T>) {
 #[test]
 fn test_node_bootstrap_with_prepared_data() {
     // create a node
-    let pd_client = Arc::new(TestPdClient::new(0, false));
+    let pd_client = Arc::new(TestPdClient::new(0, false, None));
     let cfg = new_tikv_config(0);
 
     let raftstore_cfg = TikvConfig::compatible_adjust_to_raftstore(&cfg.raft_store);

@@ -1399,7 +1399,7 @@ pub mod tests {
         let mut store_meta = StoreMeta::new(0);
         store_meta.store_id = Some(1);
 
-        let pd_client = Arc::new(TestPdClient::new(0, true));
+        let pd_client = Arc::new(TestPdClient::new(0, true, None));
         let env = Arc::new(Environment::new(1));
         let region_read_progress = store_meta.region_read_progress.clone();
         let security_mgr = Arc::new(SecurityManager::default());

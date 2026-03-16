@@ -862,7 +862,7 @@ pub mod tests {
 
     #[test]
     fn test_simple_tso_provider() {
-        let pd_cli = Arc::new(TestPdClient::new(1, false));
+        let pd_cli = Arc::new(TestPdClient::new(1, false, None));
 
         let provider = SimpleTsoProvider::new(pd_cli.clone());
 
@@ -873,7 +873,7 @@ pub mod tests {
 
     #[test]
     fn test_batch_tso_provider() {
-        let pd_cli = Arc::new(TestPdClient::new(1, false));
+        let pd_cli = Arc::new(TestPdClient::new(1, false, None));
         pd_cli.set_tso(1000.into());
 
         // Set `renew_interval` to 0 to disable background renew. Invoke `flush()` to
@@ -941,7 +941,7 @@ pub mod tests {
 
     #[test]
     fn test_batch_tso_provider_on_failure() {
-        let pd_cli = Arc::new(TestPdClient::new(1, false));
+        let pd_cli = Arc::new(TestPdClient::new(1, false, None));
         pd_cli.set_tso(1000.into());
 
         {

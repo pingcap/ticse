@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
 use kvproto::{metapb, pdpb};
@@ -153,7 +154,9 @@ impl PdWrapper {
     ) -> Self {
         let cluster_id =
             cluster_id.unwrap_or_else(|| CLUSTER_ID_ALLOCATOR.fetch_add(1, Ordering::Relaxed));
-        let client = Arc::new(TestPdClient::new(cluster_id, false));
+        // Attention: use SYSTEM keyspace as the default keyspace prefix for next-gen.
+        let keyspace_name = Some(Vec::from(ApiV2::get_system_keyspace_start_key()));
+        let client = Arc::new(TestPdClient::new(cluster_id, false, keyspace_name));
         let server = (pd_server_count > 0).then(|| {
             let pd_service = crate::Service::new(client.clone());
             test_pd::Server::with_case(pd_server_count, Arc::new(pd_service))

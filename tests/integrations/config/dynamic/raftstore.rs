@@ -99,7 +99,7 @@ fn start_raftstore(
             cfg_track.clone(),
             engines,
             MockTransport,
-            Arc::new(TestPdClient::new(0, true)),
+            Arc::new(TestPdClient::new(0, true, None)),
             snap_mgr,
             pd_worker,
             store_meta,

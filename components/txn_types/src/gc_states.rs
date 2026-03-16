@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use collections::HashMap;
 use kvproto::pdpb;
+use lazy_static::lazy_static;
 use tikv_util::time::Instant;
 
 use crate::TimeStamp;
@@ -54,7 +55,13 @@ fn keyspace_id_from_keyspace_scope_pb(pb: Option<&pdpb::KeyspaceScope>) -> u32 {
     }
 }
 
+// Used for legacy path where is keyspace agnostic, such as bootstrapping.
 pub const NULL_KEYSPACE_ID: u32 = 0xffffffff;
+pub const NULL_KEYSPACE: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
+pub const NULL_KEYSPACE_PREFIX: u8 = NULL_KEYSPACE[0];
+lazy_static! {
+    pub static ref NULL_KEYSPACE_SUFFIX: Vec<u8> = Vec::from(&NULL_KEYSPACE[1..4]);
+}
 pub const DEFAULT_KEYSPACE_ID: u32 = 0;
 
 #[derive(Clone, Debug)]

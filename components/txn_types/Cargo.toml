@@ -12,6 +12,7 @@ collections = { workspace = true }
 error_code = { workspace = true }
 farmhash = "1.1.5"
 kvproto = { workspace = true }
+lazy_static = "1.4"
 log_wrappers = { workspace = true }
 slog = "2.3"
 thiserror = "1.0"

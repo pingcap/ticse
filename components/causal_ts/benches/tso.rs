@@ -68,7 +68,7 @@ fn bench_batch_tso_list_push(c: &mut Criterion) {
 }
 
 fn bench_batch_tso_provider_get_ts(c: &mut Criterion) {
-    let pd_cli = Arc::new(TestPdClient::new(1, false));
+    let pd_cli = Arc::new(TestPdClient::new(1, false, None));
 
     // Disable background renew by setting `renew_interval` to 0 to make test result
     // stable.
@@ -89,7 +89,7 @@ fn bench_batch_tso_provider_get_ts(c: &mut Criterion) {
 }
 
 fn bench_batch_tso_provider_flush(c: &mut Criterion) {
-    let pd_cli = Arc::new(TestPdClient::new(1, false));
+    let pd_cli = Arc::new(TestPdClient::new(1, false, None));
 
     // Disable background renew by setting `renew_interval` to 0 to make test result
     // stable.

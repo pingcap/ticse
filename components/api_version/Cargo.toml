@@ -13,6 +13,7 @@ bytes = "1.0"
 codec = { workspace = true }
 engine_traits = { workspace = true }
 kvproto = { workspace = true }
+lazy_static = "1.4"
 match-template = "0.0.1"
 thiserror = "1.0"
 tikv_alloc = { workspace = true }
