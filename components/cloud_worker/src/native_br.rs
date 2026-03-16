@@ -19,7 +19,7 @@ use std::{
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use http::{Method, StatusCode, request::Parts};
 use hyper::{Body, Response};
-use kvengine::dfs::{Dfs, S3Fs};
+use kvengine::dfs::Dfs;
 use native_br::{
     backup,
     backup::IncrementalBackupFile,
@@ -747,7 +747,6 @@ pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
     pub dfs: Arc<dyn Dfs>,
-    pub s3fs: Arc<S3Fs>,
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
@@ -1283,11 +1282,9 @@ impl NativeBrManager {
         } else {
             None
         };
-        let s3fs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
         let mut context = BrContext {
             pd_client,
             dfs,
-            s3fs,
             data_dir,
             runtime,
             restore_tasks: Default::default(),
@@ -1567,22 +1564,22 @@ pub mod v1x {
             .and_utc()
     }
 
-    struct AsyncDropS3Fs(Option<Arc<S3Fs>>);
+    struct AsyncDropDfs(Option<Arc<dyn Dfs>>);
 
-    impl From<Arc<S3Fs>> for AsyncDropS3Fs {
-        fn from(s3fs: Arc<S3Fs>) -> Self {
-            Self(Some(s3fs))
+    impl From<Arc<dyn Dfs>> for AsyncDropDfs {
+        fn from(dfs: Arc<dyn Dfs>) -> Self {
+            Self(Some(dfs))
         }
     }
 
-    impl std::ops::Deref for AsyncDropS3Fs {
-        type Target = Arc<S3Fs>;
+    impl std::ops::Deref for AsyncDropDfs {
+        type Target = Arc<dyn Dfs>;
         fn deref(&self) -> &Self::Target {
             self.0.as_ref().unwrap()
         }
     }
 
-    impl Drop for AsyncDropS3Fs {
+    impl Drop for AsyncDropDfs {
         fn drop(&mut self) {
             let ptr = self.0.take().unwrap();
             if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -1976,7 +1973,7 @@ pub mod v1x {
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
             let br_cx = &br.context;
-            let s3fs = br.overriden_storage(&req.s3_override);
+            let dfs = br.overriden_storage(&req.s3_override);
 
             let exec = async {
                 let reporter = Arc::new(ApiV1xReporter {
@@ -1984,9 +1981,8 @@ pub mod v1x {
                     id: req.id,
                 }) as Arc<dyn ReportCopyStepTrait>;
                 reporter.report_step(CopyStep::FetchMeta);
-                let s3fs_arc = Arc::clone(&*s3fs);
-                let dfs: Arc<dyn Dfs> = s3fs_arc;
-                let mig_env = MigratePackEnv::load_exotic(dfs, &req.exotic_backup).await?;
+                let mig_env =
+                    MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic_backup).await?;
                 let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
@@ -2264,6 +2260,7 @@ pub mod v1x {
         fn apply(&self, cfg: &mut DFSConfig) {
             if let Some(ref bucket) = self.bucket {
                 cfg.s3_bucket = bucket.clone();
+                cfg.azure.container = bucket.clone();
             }
             if let Some(ref prefix) = self.prefix {
                 cfg.prefix = prefix.clone();
@@ -2289,13 +2286,13 @@ pub mod v1x {
     }
 
     impl NativeBrManager {
-        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropS3Fs {
+        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropDfs {
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
                 s3_override.apply(&mut cfg);
-                Arc::new(S3Fs::new_from_config(cfg)).into()
+                kvengine::dfs::new_dfs_from_config(cfg).into()
             } else {
-                self.context.s3fs.clone().into()
+                self.context.dfs.clone().into()
             }
         }
 
