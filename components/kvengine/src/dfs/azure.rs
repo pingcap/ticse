@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use azure_core::{
     ClientOptions, Context, Error as AzureError, ExponentialRetryOptions, Policy, PolicyResult,
     Request, RetryOptions,
+    auth::TokenCredential,
     error::ErrorKind,
     prelude::{Delimiter, MaxResults, Prefix, Range},
 };
@@ -99,6 +100,9 @@ pub struct AzureFsCore {
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
+    endpoint: String,
+    exotic_endpoint: String,
+    token_credential: Option<Arc<dyn TokenCredential>>,
 }
 
 impl AzureFsCore {
@@ -133,7 +137,9 @@ impl AzureFsCore {
         }
 
         let retry_options = Self::retry_options(&conn_options);
-        let container_client = Self::build_container_client(&azure, &retry_options)?;
+        let exotic_endpoint = azure.exotic_endpoint.clone();
+        let (container_client, endpoint, token_credential) =
+            Self::build_container_client(&azure, &retry_options)?;
         if prefix.is_empty() {
             prefix.push_str("default");
         }
@@ -144,6 +150,9 @@ impl AzureFsCore {
             runtime: Some(runtime),
             read_only,
             opts: conn_options,
+            endpoint,
+            exotic_endpoint,
+            token_credential,
         };
         core.ensure_container();
         Ok(core)
@@ -169,7 +178,7 @@ impl AzureFsCore {
     fn build_container_client(
         azure: &AzureConfig,
         retry_options: &RetryOptions,
-    ) -> crate::dfs::Result<Arc<ContainerClient>> {
+    ) -> crate::dfs::Result<(Arc<ContainerClient>, String, Option<Arc<dyn TokenCredential>>)> {
         let container = azure.container.clone();
 
         // Try connection string authentication first
@@ -178,11 +187,12 @@ impl AzureFsCore {
                 .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
             if connection_string.use_development_storage == Some(true) {
                 let options = Self::client_options(retry_options);
-                return Ok(Arc::new(
+                let client = Arc::new(
                     ClientBuilder::emulator()
                         .client_options(options)
                         .container_client(container),
-                ));
+                );
+                return Ok((client, "http://127.0.0.1:10000/devstoreaccount1".to_string(), None));
             }
             let account_name = connection_string.account_name.ok_or_else(|| {
                 Error::Other("azure connection string missing account name".to_string())
@@ -192,11 +202,12 @@ impl AzureFsCore {
                 .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
             let cloud_location =
                 Self::cloud_location_from_connection_string(&connection_string, account_name);
+            let endpoint = Self::endpoint_from_cloud_location(&cloud_location);
             let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
                 .client_options(options)
                 .container_client(container);
-            return Ok(Arc::new(container_client));
+            return Ok((Arc::new(container_client), endpoint, None));
         }
 
         // Try account name/key authentication
@@ -215,11 +226,12 @@ impl AzureFsCore {
                     uri: azure.endpoint.clone(),
                 }
             };
+            let endpoint = Self::endpoint_from_cloud_location(&cloud_location);
             let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
                 .client_options(options)
                 .container_client(container);
-            return Ok(Arc::new(container_client));
+            return Ok((Arc::new(container_client), endpoint, None));
         }
 
         // Fallback to managed identity authentication if account_name is provided
@@ -254,14 +266,16 @@ impl AzureFsCore {
                 info!("AZURE_CLIENT_ID not set, will use system-assigned managed identity");
             }
 
-            let credential = DefaultAzureCredential::default();
-            let credentials = StorageCredentials::token_credential(Arc::new(credential));
+            let credential: Arc<dyn TokenCredential> =
+                Arc::new(DefaultAzureCredential::default());
+            let credentials = StorageCredentials::token_credential(credential.clone());
 
+            let endpoint = Self::endpoint_from_cloud_location(&cloud_location);
             let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
                 .client_options(options)
                 .container_client(container);
-            return Ok(Arc::new(container_client));
+            return Ok((Arc::new(container_client), endpoint, Some(credential)));
         }
 
         Err(Error::Other(
@@ -300,6 +314,16 @@ impl AzureFsCore {
         }
         CloudLocation::Public {
             account: account_name.to_string(),
+        }
+    }
+
+    fn endpoint_from_cloud_location(location: &CloudLocation) -> String {
+        match location {
+            CloudLocation::Public { account } => {
+                format!("https://{}.blob.core.windows.net", account)
+            }
+            CloudLocation::Custom { uri, .. } => uri.clone(),
+            _ => String::new(),
         }
     }
 
