@@ -418,6 +418,12 @@ def collect_runs(logs_root: Path, since: dt.datetime | None, until: dt.datetime 
     return runs
 
 
+def summarize_occurrence_paths(occ_paths: list[str]) -> tuple[str, list[str], int]:
+    if len(occ_paths) <= 6:
+        return "all occurrences", occ_paths, 0
+    return "first 3 and last 3 occurrences", occ_paths[:3] + occ_paths[-3:], len(occ_paths) - 6
+
+
 def render_report(
     logs_root: Path,
     runs: list[dict[str, object]],
@@ -502,9 +508,14 @@ def render_report(
                 append("```text")
                 append(group["first_text"])
                 append("```")
-            append("- Logs path of all occurrence:")
-            for occurrence_path in group["occ_paths"]:
+            occurrence_label, displayed_paths, omitted_occurrences = summarize_occurrence_paths(
+                group["occ_paths"]
+            )
+            append(f"- Logs path of {occurrence_label}:")
+            for occurrence_path in displayed_paths:
                 append(f"  - `{occurrence_path}`")
+            if omitted_occurrences:
+                append(f"- Omitted middle occurrences: `{omitted_occurrences}`")
 
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

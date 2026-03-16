@@ -28,8 +28,9 @@
 - Update the MAINTAINER_GUIDE.md after your changes if necessary.
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
 - Do not run multiple `cargo` commands concurrently; they contend on package cache locks and will block with `Blocking waiting for file lock on package cache`.
-- Always ensure format and lint is ok (`make format` and `make clippy`) before you finish your work.
-- Treat `make clippy` warnings as failures for submitted changes; fix warnings, do not leave them as "pass with warnings".
+- Always ensure format is ok (`make format`) before you finish your work.
+- Run `make clippy` before you finish your work when the change touches Rust-related files such as `*.rs`, `Cargo.toml`, or other Cargo/workspace project files. If there are no Rust-related file changes, skip `make clippy`.
+- Treat `make clippy` warnings as failures when `make clippy` is required for the submitted changes; fix warnings, do not leave them as "pass with warnings".
 - When changing Grafana dashboard sources (`metrics/grafana/*.dashboard.py`), regenerate the generated dashboards with `./scripts/gen-tikv-details-dashboard` and commit the resulting `.json` and `.json.sha256` files. Do not hand-edit generated dashboard JSON unless explicitly instructed.
 - **NEVER** use git to discard or revert any changes not made by you - they are proposely changed by user and you should live with that.
 
