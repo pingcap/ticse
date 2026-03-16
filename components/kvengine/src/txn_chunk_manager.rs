@@ -8,6 +8,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicI64, AtomicU64, Ordering},
+        mpsc,
     },
     time::Duration,
 };
@@ -21,7 +22,7 @@ use regex::Regex;
 use tikv_util::{
     box_err,
     config::ReadableDuration,
-    sys::thread::ThreadBuildWrapper,
+    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
@@ -419,7 +420,65 @@ impl TxnChunkManagerCore {
 
     pub fn get(&self, txn_chunk_id: u64) -> Option<TxnChunk> {
         let entry = self.txn_chunks.get(&txn_chunk_id)?.clone();
+        if let Ok(guard) = entry.chunk_data.try_read() {
+            return guard.as_ref().map(|x| x.chunk.clone());
+        }
+
+        let thread_name = std::thread::current()
+            .name()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "unnamed".to_owned());
+        info!(
+            "txn chunk get waiting for chunk_data read lock";
+            "chunk_id" => txn_chunk_id,
+            "thread" => thread_name.as_str(),
+        );
+        let wait_start = Instant::now_coarse();
+        let (wait_done_tx, wait_done_rx) = mpsc::channel();
+        let watchdog_thread_name = thread_name.clone();
+        let watchdog = match std::thread::Builder::new()
+            .name("txn-chunk-get-watchdog".to_owned())
+            .spawn_wrapper(move || {
+                let warn_interval = Duration::from_secs(10);
+                let mut waited = warn_interval;
+                loop {
+                    match wait_done_rx.recv_timeout(warn_interval) {
+                        Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            warn!(
+                                "txn chunk get is still waiting for chunk_data read lock";
+                                "chunk_id" => txn_chunk_id,
+                                "thread" => watchdog_thread_name.as_str(),
+                                "waited" => ?waited,
+                            );
+                            waited += warn_interval;
+                        }
+                    }
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                warn!(
+                    "failed to spawn txn chunk get watchdog";
+                    "chunk_id" => txn_chunk_id,
+                    "thread" => thread_name.as_str(),
+                    "err" => ?err,
+                );
+                None
+            }
+        };
         let guard = block_on(entry.chunk_data.read());
+        let waited = wait_start.saturating_elapsed();
+        let _ = wait_done_tx.send(());
+        if let Some(watchdog) = watchdog {
+            let _ = watchdog.join();
+        }
+        info!(
+            "txn chunk get acquired chunk_data read lock after wait";
+            "chunk_id" => txn_chunk_id,
+            "thread" => thread_name.as_str(),
+            "waited" => ?waited,
+        );
         guard.as_ref().map(|x| x.chunk.clone())
     }
 
