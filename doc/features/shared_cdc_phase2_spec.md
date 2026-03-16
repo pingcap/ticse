@@ -195,6 +195,9 @@ Current first runtime slice on the `cloud-engine` branch:
 - runtime now also builds a queue-level dispatch snapshot that counts queued
   batches by mode (`Empty`, `LocalOnly`, `BlockedOnly`, `Mixed`)
 - pending-ingest runtime metrics now expose those batch-mode counts directly
+- the same queue-level snapshot now also records the dispatch mode of the
+  queued head batch, so runtime can tell whether the head is `LocalOnly`,
+  `BlockedOnly`, or `Mixed`
 - fetch advancement is now deferred when the queued ingest backlog still
   contains remote-owner or unassigned keyspaces
 - the in-process dispatch queue also stops draining additional ready batches
@@ -721,6 +724,10 @@ Validation completed on the `cloud-engine` base:
   - `cargo test -p replication_worker test_ingest_dispatch_mode_counts_records_modes --lib`
   - `cargo test -p replication_worker test_collect_ingest_dispatch_queue_snapshot_counts_batch_modes --lib`
   - `cargo test -p replication_worker test_collect_report_regions_ --lib`
+  - `./scripts/clippy -p replication_worker --all-targets`
+- queued head dispatch-mode snapshot on the `cloud-engine` base:
+  - `cargo test -p replication_worker test_collect_ingest_dispatch_queue_snapshot_counts_batch_modes --lib`
+  - `cargo test -p replication_worker placement --lib`
   - `./scripts/clippy -p replication_worker --all-targets`
 - existing merged replay/recovery behavior:
   - `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`

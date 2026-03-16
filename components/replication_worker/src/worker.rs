@@ -63,10 +63,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
-    CdcMsg, Deregister, Error, IngestDispatchModeCounts, IngestDispatchPlan, IngestDispatchState,
-    KeyspacePlacementState, KeyspaceService, KeyspaceStates, OwnedKeyspaceReporting,
-    PlacementApplyResult, ReplicationScheduler, ReplicationService, ReplicationWorkerConfig,
-    Result,
+    CdcMsg, Deregister, Error, IngestDispatchMode, IngestDispatchModeCounts, IngestDispatchPlan,
+    IngestDispatchState, KeyspacePlacementState, KeyspaceService, KeyspaceStates,
+    OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler, ReplicationService,
+    ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
@@ -237,10 +237,14 @@ struct BlockedIngestQueueStats {
 struct IngestDispatchQueueSnapshot {
     state: IngestDispatchState,
     mode_counts: IngestDispatchModeCounts,
+    head_mode: Option<IngestDispatchMode>,
 }
 
 impl IngestDispatchQueueSnapshot {
     fn record_state(&mut self, state: IngestDispatchState) {
+        if self.head_mode.is_none() {
+            self.head_mode = Some(state.mode());
+        }
         self.state.merge(state);
         self.mode_counts.record(state.mode());
     }
@@ -3249,6 +3253,21 @@ impl ReplicationWorker {
         REP_RUNTIME_STATE
             .with_label_values(&["pending_mixed_ingest_batches"])
             .set(dispatch_snapshot.mode_counts.mixed_batches as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["head_local_only_ingest_batch"])
+            .set(matches!(
+                dispatch_snapshot.head_mode,
+                Some(IngestDispatchMode::LocalOnly)
+            ) as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["head_blocked_only_ingest_batch"])
+            .set(matches!(
+                dispatch_snapshot.head_mode,
+                Some(IngestDispatchMode::BlockedOnly)
+            ) as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["head_mixed_ingest_batch"])
+            .set(matches!(dispatch_snapshot.head_mode, Some(IngestDispatchMode::Mixed)) as i64);
 
         self.report_keyspace_runtime_metrics(last_update_physical);
         REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
@@ -4188,6 +4207,7 @@ mod tests {
                 mixed_batches: 1,
             }
         );
+        assert_eq!(snapshot.head_mode, Some(IngestDispatchMode::Empty));
         assert_eq!(snapshot.state.local_owner_keyspaces, 2);
         assert_eq!(snapshot.state.local_owner_regions, 3);
         assert_eq!(snapshot.state.blockers.remote_owner_keyspaces, 1);

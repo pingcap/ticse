@@ -29,6 +29,7 @@
 - [x] Count per-keyspace blocked-ingest runtime metrics using only remote-owner / unassigned routes
 - [x] Route fetch admission, local apply admission, and pending-ingest metrics through explicit queued dispatch state
 - [x] Build an explicit queue-level dispatch snapshot with queued batch-mode counts
+- [x] Record the queued head batch dispatch mode in the queue-level snapshot and runtime metrics
 - [x] Expose which route blocks the queued head batch (`remote owner` vs `unassigned`) in runtime metrics
 
 ## Owner State Shards
@@ -106,6 +107,7 @@
 - [x] Run focused validation for blocking local `sync_merged` when the queued head batch is non-local: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_collect_blocked_ingest_queue_stats --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for explicit queued dispatch state and route-aware pending metrics: `cargo test -p replication_worker placement --lib && cargo test -p replication_worker test_ingest_dispatch_state_reports_explicit_modes --lib && cargo test -p replication_worker test_accumulate_keyspace_ingest_runtime_metrics_counts_only_blocked_routes --lib && CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Run focused validation for queued batch-mode snapshot and metrics: `cargo test -p replication_worker test_ingest_dispatch_mode_counts_records_modes --lib && cargo test -p replication_worker test_collect_ingest_dispatch_queue_snapshot_counts_batch_modes --lib && cargo test -p replication_worker test_collect_report_regions_ --lib && ./scripts/clippy -p replication_worker --all-targets`
+- [x] Run focused validation for queued head dispatch-mode snapshot: `cargo test -p replication_worker test_collect_ingest_dispatch_queue_snapshot_counts_batch_modes --lib && cargo test -p replication_worker placement --lib && ./scripts/clippy -p replication_worker --all-targets`
 - [x] Clear the current `dead_code` warnings from test-only placement-controller scaffolding and unused merged-engine accessors before retrying `make clippy`
 - [x] Run targeted integration validation for merged replay/recovery behavior on the `cloud-engine` base: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p tests --test cloud_engine merged_engine::test_merged_engine -- --exact`
 - [x] Add a bytes-level manifest compatibility regression and run it: `CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo test -p merged_engine test_manifest --lib`

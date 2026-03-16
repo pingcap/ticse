@@ -101,6 +101,8 @@
 - The worker also builds a queue-level dispatch snapshot so runtime metrics can
   report queued batch counts by mode, not only aggregated keyspace/region
   counts.
+- That snapshot also records the queued head batch mode, which is the state the
+  future owner-side handoff path will care about first.
 - The worker currently uses that summary only for admission/observability:
   if queued backlog already includes `remote owner` or `unassigned` keyspaces
   under the current placement snapshot, it defers the next fetch advance
