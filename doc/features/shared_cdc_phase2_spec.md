@@ -192,6 +192,10 @@ Current first runtime slice on the `cloud-engine` branch:
 - once an appended queued batch is classified as non-local, local
   `sync_merged` stops before applying it and keeps the batch parked in the
   queue
+- blocked queued-ingest accounting now counts only remote-owner / unassigned
+  routes, instead of counting every keyspace in a blocked batch
+- runtime metrics now also expose whether the queued head is blocked by remote
+  owner or by unassigned keyspaces, including per-route keyspace/region counts
 - the queue is intentionally small and memory-only
 - it does not change WAL storage, persisted state, or CDC wire behavior
 - it makes queue depth visible in runtime metrics before any cross-process

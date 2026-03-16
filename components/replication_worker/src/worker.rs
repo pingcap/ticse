@@ -215,6 +215,10 @@ struct BlockedIngestQueueStats {
     regions: usize,
     keyspaces: usize,
     head_blocked: bool,
+    head_remote_owner_keyspaces: usize,
+    head_remote_owner_regions: usize,
+    head_unassigned_keyspaces: usize,
+    head_unassigned_regions: usize,
 }
 
 impl Drop for ReplicationWorker {
@@ -1681,6 +1685,16 @@ impl ReplicationWorker {
         }
 
         if pending.dispatch_plan.blocks_local_apply() {
+            let blockers = pending.dispatch_plan.blockers();
+            trace!(
+                "maybe_update_merged_engine: keep non-local dispatch batch parked";
+                "remote_owner_keyspaces" => blockers.remote_owner_keyspaces,
+                "remote_owner_regions" => blockers.remote_owner_regions,
+                "unassigned_keyspaces" => blockers.unassigned_keyspaces,
+                "unassigned_regions" => blockers.unassigned_regions,
+                "keyspaces" => ?pending.ingest_summary.keyspace_ids,
+                "regions" => pending.ingest_summary.region_ids.len(),
+            );
             self.ingest_dispatch_queue.push_front(pending);
             return Ok(());
         }
@@ -1786,19 +1800,31 @@ impl ReplicationWorker {
         queue: &VecDeque<PendingWalsBatch>,
     ) -> BlockedIngestQueueStats {
         let mut blocked_keyspaces = HashSet::default();
-        let mut stats = BlockedIngestQueueStats {
-            head_blocked: queue
-                .front()
-                .is_some_and(|pending| pending.dispatch_plan.blocks_local_apply()),
-            ..Default::default()
-        };
+        let mut stats = BlockedIngestQueueStats::default();
+        if let Some(head_blockers) = queue
+            .front()
+            .map(|pending| pending.dispatch_plan.blockers())
+            && !head_blockers.is_empty()
+        {
+            stats.head_blocked = true;
+            stats.head_remote_owner_keyspaces = head_blockers.remote_owner_keyspaces;
+            stats.head_remote_owner_regions = head_blockers.remote_owner_regions;
+            stats.head_unassigned_keyspaces = head_blockers.unassigned_keyspaces;
+            stats.head_unassigned_regions = head_blockers.unassigned_regions;
+        }
         for pending in queue {
-            if !pending.dispatch_plan.blocks_local_apply() {
+            let blockers = pending.dispatch_plan.blockers();
+            if blockers.is_empty() {
                 continue;
             }
             stats.batches += 1;
-            stats.regions += pending.ingest_summary.region_ids.len();
-            blocked_keyspaces.extend(pending.ingest_summary.keyspace_ids.iter().copied());
+            stats.regions += blockers.region_count();
+            blocked_keyspaces.extend(
+                pending
+                    .dispatch_plan
+                    .blocked_keyspaces()
+                    .map(|keyspace| keyspace.keyspace_id),
+            );
         }
         stats.keyspaces = blocked_keyspaces.len();
         stats
@@ -3099,6 +3125,18 @@ impl ReplicationWorker {
         REP_RUNTIME_STATE
             .with_label_values(&["head_blocked_ingest_batch"])
             .set(blocked_ingest.head_blocked as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["head_blocked_remote_owner_ingest_keyspaces"])
+            .set(blocked_ingest.head_remote_owner_keyspaces as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["head_blocked_remote_owner_ingest_regions"])
+            .set(blocked_ingest.head_remote_owner_regions as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["head_blocked_unassigned_ingest_keyspaces"])
+            .set(blocked_ingest.head_unassigned_keyspaces as i64);
+        REP_RUNTIME_STATE
+            .with_label_values(&["head_blocked_unassigned_ingest_regions"])
+            .set(blocked_ingest.head_unassigned_regions as i64);
         let dispatch_plan = self.queued_ingest_dispatch_plan(None);
         REP_RUNTIME_STATE
             .with_label_values(&["pending_local_owner_ingest_keyspaces"])
@@ -3757,18 +3795,59 @@ mod tests {
             },
         });
 
+        let mixed_summary = {
+            let mut summary = SharedIngestApplySummary::default();
+            summary.record(401, 44);
+            summary.record(402, 55);
+            summary
+        };
+        queue.push_back(PendingWalsBatch {
+            batch: FetchedWalsBatch {
+                items: vec![],
+                advance_to: None,
+            },
+            appended: true,
+            ingest_summary: mixed_summary,
+            dispatch_plan: IngestDispatchPlan {
+                keyspaces: vec![
+                    crate::IngestDispatchKeyspace {
+                        keyspace_id: 44,
+                        owner_store_id: Some(2048),
+                        owner_epoch: Some(1),
+                        region_ids: vec![401],
+                        route: IngestDispatchRoute::LocalOwner,
+                    },
+                    crate::IngestDispatchKeyspace {
+                        keyspace_id: 55,
+                        owner_store_id: Some(8192),
+                        owner_epoch: Some(2),
+                        region_ids: vec![402],
+                        route: IngestDispatchRoute::RemoteOwner,
+                    },
+                ],
+            },
+        });
+
         let blocked = ReplicationWorker::collect_blocked_ingest_queue_stats(&queue);
-        assert_eq!(blocked.batches, 1);
-        assert_eq!(blocked.regions, 2);
-        assert_eq!(blocked.keyspaces, 2);
+        assert_eq!(blocked.batches, 2);
+        assert_eq!(blocked.regions, 3);
+        assert_eq!(blocked.keyspaces, 3);
         assert!(!blocked.head_blocked);
+        assert_eq!(blocked.head_remote_owner_keyspaces, 0);
+        assert_eq!(blocked.head_remote_owner_regions, 0);
+        assert_eq!(blocked.head_unassigned_keyspaces, 0);
+        assert_eq!(blocked.head_unassigned_regions, 0);
 
         let blocked_batch = queue.pop_back().unwrap();
         queue.push_front(blocked_batch);
         let blocked = ReplicationWorker::collect_blocked_ingest_queue_stats(&queue);
-        assert_eq!(blocked.batches, 1);
-        assert_eq!(blocked.regions, 2);
-        assert_eq!(blocked.keyspaces, 2);
+        assert_eq!(blocked.batches, 2);
+        assert_eq!(blocked.regions, 3);
+        assert_eq!(blocked.keyspaces, 3);
         assert!(blocked.head_blocked);
+        assert_eq!(blocked.head_remote_owner_keyspaces, 1);
+        assert_eq!(blocked.head_remote_owner_regions, 1);
+        assert_eq!(blocked.head_unassigned_keyspaces, 0);
+        assert_eq!(blocked.head_unassigned_regions, 0);
     }
 }

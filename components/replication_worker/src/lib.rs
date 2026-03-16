@@ -334,6 +334,24 @@ pub(crate) struct IngestDispatchPlan {
     pub(crate) keyspaces: Vec<IngestDispatchKeyspace>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IngestDispatchBlockers {
+    pub(crate) remote_owner_keyspaces: usize,
+    pub(crate) remote_owner_regions: usize,
+    pub(crate) unassigned_keyspaces: usize,
+    pub(crate) unassigned_regions: usize,
+}
+
+impl IngestDispatchBlockers {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.remote_owner_keyspaces == 0 && self.unassigned_keyspaces == 0
+    }
+
+    pub(crate) fn region_count(&self) -> usize {
+        self.remote_owner_regions + self.unassigned_regions
+    }
+}
+
 impl IngestDispatchPlan {
     fn record_keyspace(&mut self, keyspace: IngestDispatchKeyspace) {
         if let Some(existing) = self
@@ -375,13 +393,35 @@ impl IngestDispatchPlan {
             .sum()
     }
 
-    pub(crate) fn has_non_local_routes(&self) -> bool {
-        self.keyspaces.iter().any(|entry| {
+    pub(crate) fn blocked_keyspaces(&self) -> impl Iterator<Item = &IngestDispatchKeyspace> + '_ {
+        self.keyspaces.iter().filter(|entry| {
             matches!(
                 entry.route,
                 IngestDispatchRoute::RemoteOwner | IngestDispatchRoute::Unassigned
             )
         })
+    }
+
+    pub(crate) fn blockers(&self) -> IngestDispatchBlockers {
+        let mut blockers = IngestDispatchBlockers::default();
+        for keyspace in self.blocked_keyspaces() {
+            match keyspace.route {
+                IngestDispatchRoute::LocalOwner => {}
+                IngestDispatchRoute::RemoteOwner => {
+                    blockers.remote_owner_keyspaces += 1;
+                    blockers.remote_owner_regions += keyspace.region_ids.len();
+                }
+                IngestDispatchRoute::Unassigned => {
+                    blockers.unassigned_keyspaces += 1;
+                    blockers.unassigned_regions += keyspace.region_ids.len();
+                }
+            }
+        }
+        blockers
+    }
+
+    pub(crate) fn has_non_local_routes(&self) -> bool {
+        !self.blockers().is_empty()
     }
 
     pub(crate) fn defers_fetch_advance(&self) -> bool {
@@ -1813,6 +1853,15 @@ mod tests {
         assert_eq!(plan.region_count(IngestDispatchRoute::LocalOwner), 1);
         assert_eq!(plan.region_count(IngestDispatchRoute::RemoteOwner), 1);
         assert_eq!(plan.region_count(IngestDispatchRoute::Unassigned), 1);
+        assert_eq!(
+            plan.blockers(),
+            IngestDispatchBlockers {
+                remote_owner_keyspaces: 1,
+                remote_owner_regions: 1,
+                unassigned_keyspaces: 1,
+                unassigned_regions: 1,
+            }
+        );
         assert!(plan.has_non_local_routes());
         assert!(plan.defers_fetch_advance());
         assert!(plan.blocks_local_apply());
@@ -1846,6 +1895,10 @@ mod tests {
         let mut local_only_summary = SharedIngestApplySummary::default();
         local_only_summary.record(401, 11);
         let local_only_plan = placements.plan_ingest_dispatch(&local_only_summary, 2048);
+        assert_eq!(
+            local_only_plan.blockers(),
+            IngestDispatchBlockers::default()
+        );
         assert!(!local_only_plan.has_non_local_routes());
         assert!(!local_only_plan.defers_fetch_advance());
         assert!(!local_only_plan.blocks_local_apply());

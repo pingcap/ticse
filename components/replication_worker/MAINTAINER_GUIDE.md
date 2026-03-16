@@ -100,6 +100,13 @@
 - When the queued head batch has already been appended and is classified as
   `remote owner` or `unassigned`, the worker also stops before local
   `sync_merged` and keeps that batch parked in the queue.
+- Blocked queue accounting is route-aware:
+  - it counts only `remote owner` / `unassigned` keyspaces and regions as
+    blocked
+  - it does not count local-owner keyspaces that happen to share the same
+    queued batch
+- Runtime metrics also distinguish whether the queued head is blocked by
+  `remote owner` or by `unassigned` routes.
 - This runtime step does not yet split apply by owner shard; it only prevents
   the local worker from pulling further ahead or applying a batch that no
   longer belongs to its owner view.
