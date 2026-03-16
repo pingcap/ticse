@@ -62,5 +62,5 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: run.log
+          name: run.log-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/run*.log
