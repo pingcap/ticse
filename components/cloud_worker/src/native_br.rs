@@ -1519,7 +1519,7 @@ pub mod v1x {
     use futures::{TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
-    use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+    use kvengine::dfs::{DFSConfig, Dfs};
     use native_br::{
         backup::{IncrementalBackupFile, backup_file_full_path},
         common::{get_all_incremental_backups, send_request_to_store},
@@ -2254,6 +2254,12 @@ pub mod v1x {
             skip_serializing_if = "Option::is_none"
         )]
         pub prefix: Option<String>,
+        #[serde(
+            default,
+            rename = "use_exotic_endpoint",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub exotic_endpoint: Option<String>,
     }
 
     impl S3Override {
@@ -2265,10 +2271,13 @@ pub mod v1x {
             if let Some(ref prefix) = self.prefix {
                 cfg.prefix = prefix.clone();
             }
+            if let Some(ref ep) = self.exotic_endpoint {
+                cfg.azure.exotic_endpoint = ep.clone();
+            }
         }
 
         fn enabled(&self) -> bool {
-            self.bucket.is_some() || self.prefix.is_some()
+            self.bucket.is_some() || self.prefix.is_some() || self.exotic_endpoint.is_some()
         }
     }
 
@@ -2961,6 +2970,7 @@ pub mod test_utils {
                 super::v1x::S3Override {
                     bucket: None,
                     prefix: None,
+                    exotic_endpoint: None,
                 },
             )
             .await
@@ -3032,6 +3042,7 @@ pub mod test_utils {
                 super::v1x::S3Override {
                     bucket: None,
                     prefix: None,
+                    exotic_endpoint: None,
                 },
             )
             .await
@@ -3074,6 +3085,7 @@ pub mod test_utils {
                 super::v1x::S3Override {
                     bucket: None,
                     prefix: None,
+                    exotic_endpoint: None,
                 },
             )
             .await
