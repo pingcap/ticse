@@ -60,6 +60,9 @@ pub enum EncryptionKeyError {
     #[error("Invalid exported key length {key_len} for type {key_type}")]
     InvalidKeyLength { key_len: usize, key_type: u8 },
 
+    #[error("Invalid encryption meta: {0}")]
+    InvalidEncryptionMeta(String),
+
     #[error("Requested data key {0} missing in keyspace {1}")]
     DataKeyMissing(u32, u32),
 
@@ -627,7 +630,14 @@ impl EncryptionKeyManager {
         keyspace_id: Option<u32>,
     ) -> Result<EncryptionKey> {
         let mut incoming = kvenginepb::EncryptionMeta::default();
-        incoming.merge_from_bytes(encryption_meta_bytes).unwrap();
+        incoming
+            .merge_from_bytes(encryption_meta_bytes)
+            .map_err(|e| {
+                EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "failed to parse encryption meta: {}",
+                    e
+                ))
+            })?;
         let incoming_keyspace_id = incoming.get_keyspace_id();
 
         let target_keyspace_id = keyspace_id
@@ -1316,6 +1326,14 @@ mod tests {
             cached_meta.get_current().get_data_key_id(),
             rotated_key.get_key_id()
         );
+    }
+
+    #[test]
+    fn test_invalid_encryption_meta_bytes_return_error() {
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let err = current_data_key_from_encryption_meta_bytes(mgr, b"not-a-valid-meta", None)
+            .expect_err("invalid bytes should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
     }
 
     #[test]

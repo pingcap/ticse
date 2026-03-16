@@ -245,7 +245,7 @@ impl CompactionClient {
                     &req.exported_encryption_meta,
                     Some(req.keyspace_id()),
                 )
-                .unwrap(),
+                .map_err(|e| -> Error { box_err!("invalid exported encryption meta: {}", e) })?,
             )
         } else if !req.exported_encryption_key.is_empty() {
             Some(
@@ -2445,14 +2445,25 @@ pub async fn handle_remote_compaction(
     };
 
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
-        Some(
-            current_data_key_from_encryption_meta_bytes(
-                encryption_key_manager,
-                &comp_req.exported_encryption_meta,
-                Some(comp_req.keyspace_id()),
-            )
-            .unwrap(),
-        )
+        match current_data_key_from_encryption_meta_bytes(
+            encryption_key_manager,
+            &comp_req.exported_encryption_meta,
+            Some(comp_req.keyspace_id()),
+        ) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                warn!(
+                    "failed to parse exported encryption meta in remote compaction request";
+                    "tag" => comp_req.get_tag(),
+                    "keyspace_id" => comp_req.keyspace_id(),
+                    "err" => %e,
+                );
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(format!("invalid exported encryption meta: {}", e).into())
+                    .unwrap());
+            }
+        }
     } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
