@@ -24,7 +24,8 @@ use tikv_util::{debug, error, info, time::Instant};
 use tokio::sync::Mutex;
 
 use crate::{
-    COLUMNAR_RETRY_COUNTER, COLUMNAR_WRITE_COUNTER, Running, request_major_compact_on_store,
+    COLUMNAR_RETRY_COUNTER, COLUMNAR_WRITE_COUNTER, REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT,
+    Running, request_major_compact_on_store,
     sql_util::{
         DEADLOCK_ERR_MSG, get_engine_hint, is_db_error_retryable,
         wait_tiflash_or_columnar_replicas_available,
@@ -254,9 +255,15 @@ async fn trigger_manual_columnar_major_compaction(pd_client: Arc<dyn PdClient>, 
     let security_mgr = pd_client.get_security_mgr();
     let stores = pd_client.get_all_stores(true).unwrap();
     for store in stores {
-        request_major_compact_on_store(security_mgr.clone(), store, keyspace_id, true)
-            .await
-            .unwrap();
+        request_major_compact_on_store(
+            security_mgr.clone(),
+            store,
+            keyspace_id,
+            true,
+            REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT,
+        )
+        .await
+        .unwrap();
     }
 }
 
