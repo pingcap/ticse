@@ -98,6 +98,9 @@
 - Fetch admission, local apply admission, and pending-ingest metrics use that
   explicit dispatch state rather than re-deriving the same decision on each
   runtime path.
+- The worker also builds a queue-level dispatch snapshot so runtime metrics can
+  report queued batch counts by mode, not only aggregated keyspace/region
+  counts.
 - The worker currently uses that summary only for admission/observability:
   if queued backlog already includes `remote owner` or `unassigned` keyspaces
   under the current placement snapshot, it defers the next fetch advance

@@ -361,6 +361,25 @@ pub(crate) enum IngestDispatchMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IngestDispatchModeCounts {
+    pub(crate) empty_batches: usize,
+    pub(crate) local_only_batches: usize,
+    pub(crate) blocked_only_batches: usize,
+    pub(crate) mixed_batches: usize,
+}
+
+impl IngestDispatchModeCounts {
+    pub(crate) fn record(&mut self, mode: IngestDispatchMode) {
+        match mode {
+            IngestDispatchMode::Empty => self.empty_batches += 1,
+            IngestDispatchMode::LocalOnly => self.local_only_batches += 1,
+            IngestDispatchMode::BlockedOnly => self.blocked_only_batches += 1,
+            IngestDispatchMode::Mixed => self.mixed_batches += 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IngestDispatchState {
     pub(crate) local_owner_keyspaces: usize,
     pub(crate) local_owner_regions: usize,
@@ -2009,6 +2028,25 @@ mod tests {
         };
         assert_eq!(mixed.mode(), IngestDispatchMode::Mixed);
         assert!(mixed.defers_fetch_advance());
+    }
+
+    #[test]
+    fn test_ingest_dispatch_mode_counts_records_modes() {
+        let mut counts = IngestDispatchModeCounts::default();
+        counts.record(IngestDispatchMode::Empty);
+        counts.record(IngestDispatchMode::LocalOnly);
+        counts.record(IngestDispatchMode::BlockedOnly);
+        counts.record(IngestDispatchMode::Mixed);
+        counts.record(IngestDispatchMode::Mixed);
+        assert_eq!(
+            counts,
+            IngestDispatchModeCounts {
+                empty_batches: 1,
+                local_only_batches: 1,
+                blocked_only_batches: 1,
+                mixed_batches: 2,
+            }
+        );
     }
 
     #[test]
