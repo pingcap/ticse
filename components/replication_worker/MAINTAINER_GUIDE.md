@@ -103,6 +103,9 @@
   counts.
 - That snapshot also records the queued head batch mode, which is the state the
   future owner-side handoff path will care about first.
+- For a blocked head batch, runtime metrics also record how many distinct
+  remote owner stores are involved, which is the first proxy for handoff
+  fanout.
 - The worker currently uses that summary only for admission/observability:
   if queued backlog already includes `remote owner` or `unassigned` keyspaces
   under the current placement snapshot, it defers the next fetch advance

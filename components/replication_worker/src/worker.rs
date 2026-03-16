@@ -64,9 +64,9 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     CdcMsg, Deregister, Error, IngestDispatchMode, IngestDispatchModeCounts, IngestDispatchPlan,
-    IngestDispatchState, KeyspacePlacementState, KeyspaceService, KeyspaceStates,
-    OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler, ReplicationService,
-    ReplicationWorkerConfig, Result,
+    IngestDispatchRoute, IngestDispatchState, KeyspacePlacementState, KeyspaceService,
+    KeyspaceStates, OwnedKeyspaceReporting, PlacementApplyResult, ReplicationScheduler,
+    ReplicationService, ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
@@ -227,6 +227,7 @@ struct BlockedIngestQueueStats {
     regions: usize,
     keyspaces: usize,
     head_blocked: bool,
+    head_remote_owner_stores: usize,
     head_remote_owner_keyspaces: usize,
     head_remote_owner_regions: usize,
     head_unassigned_keyspaces: usize,
@@ -1879,9 +1880,20 @@ impl ReplicationWorker {
     ) -> BlockedIngestQueueStats {
         let mut blocked_keyspaces = HashSet::default();
         let mut stats = BlockedIngestQueueStats::default();
-        if let Some(head_blockers) = queue.front().map(|pending| pending.dispatch_state.blockers)
-            && !head_blockers.is_empty()
+        if let Some(head_pending) = queue.front()
+            && !head_pending.dispatch_state.blockers.is_empty()
         {
+            let head_blockers = head_pending.dispatch_state.blockers;
+            let mut head_remote_owner_stores = HashSet::default();
+            head_remote_owner_stores.extend(
+                head_pending
+                    .dispatch_plan
+                    .keyspaces
+                    .iter()
+                    .filter(|keyspace| keyspace.route == IngestDispatchRoute::RemoteOwner)
+                    .filter_map(|keyspace| keyspace.owner_store_id),
+            );
+            stats.head_remote_owner_stores = head_remote_owner_stores.len();
             stats.head_blocked = true;
             stats.head_remote_owner_keyspaces = head_blockers.remote_owner_keyspaces;
             stats.head_remote_owner_regions = head_blockers.remote_owner_regions;
@@ -3214,6 +3226,9 @@ impl ReplicationWorker {
             .with_label_values(&["head_blocked_remote_owner_ingest_keyspaces"])
             .set(blocked_ingest.head_remote_owner_keyspaces as i64);
         REP_RUNTIME_STATE
+            .with_label_values(&["head_blocked_remote_owner_ingest_stores"])
+            .set(blocked_ingest.head_remote_owner_stores as i64);
+        REP_RUNTIME_STATE
             .with_label_values(&["head_blocked_remote_owner_ingest_regions"])
             .set(blocked_ingest.head_remote_owner_regions as i64);
         REP_RUNTIME_STATE
@@ -3970,6 +3985,7 @@ mod tests {
         assert_eq!(blocked.regions, 3);
         assert_eq!(blocked.keyspaces, 3);
         assert!(!blocked.head_blocked);
+        assert_eq!(blocked.head_remote_owner_stores, 0);
         assert_eq!(blocked.head_remote_owner_keyspaces, 0);
         assert_eq!(blocked.head_remote_owner_regions, 0);
         assert_eq!(blocked.head_unassigned_keyspaces, 0);
@@ -3982,6 +3998,7 @@ mod tests {
         assert_eq!(blocked.regions, 3);
         assert_eq!(blocked.keyspaces, 3);
         assert!(blocked.head_blocked);
+        assert_eq!(blocked.head_remote_owner_stores, 1);
         assert_eq!(blocked.head_remote_owner_keyspaces, 1);
         assert_eq!(blocked.head_remote_owner_regions, 1);
         assert_eq!(blocked.head_unassigned_keyspaces, 0);

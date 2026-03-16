@@ -198,6 +198,8 @@ Current first runtime slice on the `cloud-engine` branch:
 - the same queue-level snapshot now also records the dispatch mode of the
   queued head batch, so runtime can tell whether the head is `LocalOnly`,
   `BlockedOnly`, or `Mixed`
+- head-blocker metrics now also record how many distinct remote owner stores
+  appear in the blocked head batch
 - fetch advancement is now deferred when the queued ingest backlog still
   contains remote-owner or unassigned keyspaces
 - the in-process dispatch queue also stops draining additional ready batches
@@ -727,6 +729,10 @@ Validation completed on the `cloud-engine` base:
   - `./scripts/clippy -p replication_worker --all-targets`
 - queued head dispatch-mode snapshot on the `cloud-engine` base:
   - `cargo test -p replication_worker test_collect_ingest_dispatch_queue_snapshot_counts_batch_modes --lib`
+  - `cargo test -p replication_worker placement --lib`
+  - `./scripts/clippy -p replication_worker --all-targets`
+- head blocked-owner store-count metrics on the `cloud-engine` base:
+  - `cargo test -p replication_worker test_collect_blocked_ingest_queue_stats --lib`
   - `cargo test -p replication_worker placement --lib`
   - `./scripts/clippy -p replication_worker --all-targets`
 - existing merged replay/recovery behavior:
