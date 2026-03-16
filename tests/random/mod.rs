@@ -112,13 +112,18 @@ pub const TIMEOUT: Duration = Duration::from_secs(90);
 pub const WRITE_CONCURRENCY: usize = 4;
 pub const TXN_FILE_WRITE_CONCURRENCY: usize = 2;
 
-const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const KEYSPACE_CLEANUP_LOCKS_CONCURRENCY: usize = 4;
 const KEYSPACE_CLEANUP_LOCKS_TIMEOUT: Duration = Duration::from_secs(30);
 const GC_INTERVAL: Duration = Duration::from_secs(10);
 
 const DROP_TABLE_CONCURRENCY: usize = 2; // More than 1 thread to reduce the chance of blocked by other mutual-exclusive workloads for a long time.
+
+pub(crate) fn remaining_timeout(start_time: Instant, timeout: Duration) -> Option<Duration> {
+    let elapsed = start_time.saturating_elapsed();
+    (elapsed < timeout).then(|| timeout - elapsed)
+}
 
 pub(crate) fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -> JoinHandle<()> {
     std::thread::spawn(move || {
@@ -170,16 +175,20 @@ pub(crate) fn spawn_gc_worker(
     tokio::spawn(async move {
         let semaphore = Arc::new(Semaphore::new(KEYSPACE_CLEANUP_LOCKS_CONCURRENCY));
         let start_time = Instant::now();
-        while start_time.saturating_elapsed() < timeout {
+        while let Some(remaining) = remaining_timeout(start_time, timeout) {
             let safepoint = client.current_timestamp().await.unwrap();
             let all_keyspaces = keyspace_manager.get_all_keyspaces();
 
-            tokio::time::sleep(GC_INTERVAL).await;
+            tokio::time::sleep(GC_INTERVAL.min(remaining)).await;
+            let Some(remaining) = remaining_timeout(start_time, timeout) else {
+                break;
+            };
             info!(
                 "gc_worker: try advance safepoint to {}",
                 safepoint.version()
             );
 
+            let cleanup_timeout = KEYSPACE_CLEANUP_LOCKS_TIMEOUT.min(remaining);
             let mut handles = Vec::with_capacity(all_keyspaces.len());
             for &keyspace_id in &all_keyspaces {
                 let start = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -191,7 +200,7 @@ pub(crate) fn spawn_gc_worker(
                 let h = tokio::spawn(async move {
                     let permit = semaphore.acquire().await.unwrap();
                     let res = tokio::time::timeout(
-                        KEYSPACE_CLEANUP_LOCKS_TIMEOUT,
+                        cleanup_timeout,
                         inner_client.cleanup_locks(start..end, &safepoint, Default::default()),
                     )
                     .await;
@@ -282,7 +291,7 @@ pub(crate) fn spawn_major_compact(
             .unwrap();
 
         let start_time = Instant::now();
-        while start_time.saturating_elapsed() < timeout {
+        while let Some(remaining) = remaining_timeout(start_time, timeout) {
             // Manual major compact should not conform the zipf distribution.
             let keyspace_id = keyspace_manager.get_uniform_random_keyspace(&mut rng);
 
@@ -300,6 +309,7 @@ pub(crate) fn spawn_major_compact(
                         store.clone(),
                         keyspace_id,
                         false,
+                        REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT.min(remaining),
                     )));
                 }
                 for handle in handles {
@@ -308,7 +318,7 @@ pub(crate) fn spawn_major_compact(
             }
 
             MANUAL_MAJOR_COMPACT_COUNTER.fetch_add(1, Ordering::SeqCst);
-            sleep(Duration::from_secs(10));
+            sleep(Duration::from_secs(10).min(remaining));
         }
         info!("major compact worker thread exit");
     })
@@ -319,6 +329,7 @@ pub(crate) async fn request_major_compact_on_store(
     store: Store,
     keyspace_id: u32,
     columnar: bool,
+    timeout: Duration,
 ) -> Result<()> {
     let uri = security_mgr
         .build_uri(format!(
@@ -327,14 +338,7 @@ pub(crate) async fn request_major_compact_on_store(
         ))
         .unwrap();
     let req = || Request::post(&uri).body(Body::empty()).unwrap();
-    match send_request_to_store_with_retry(
-        req,
-        &store,
-        security_mgr.as_ref(),
-        REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT,
-    )
-    .await
-    {
+    match send_request_to_store_with_retry(req, &store, security_mgr.as_ref(), timeout).await {
         Ok(resp) => {
             let msg = String::from_utf8_lossy(&resp);
             info!(

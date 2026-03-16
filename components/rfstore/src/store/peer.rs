@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::VecDeque,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::ApiV2;
@@ -69,6 +69,7 @@ use tikv_util::{
     worker::Scheduler,
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::Key;
 use uuid::Uuid;
 
@@ -116,6 +117,15 @@ pub(crate) struct ProposalQueue {
 }
 
 impl ProposalQueue {
+    /// Find the trackers of given index.
+    /// Caller should check if term is matched before using trackers.
+    pub fn find_trackers(&self, index: u64) -> Option<(u64, &[TimeTracker])> {
+        self.queue
+            .binary_search_by_key(&index, |p: &Proposal| p.index)
+            .ok()
+            .map(|i| (self.queue[i].term, self.queue[i].cb.write_trackers()))
+    }
+
     fn find_propose_time(&self, term: u64, index: u64) -> Option<Timespec> {
         self.queue
             .binary_search_by_key(&(term, index), |p: &Proposal| (p.term, p.index))
@@ -1201,8 +1211,66 @@ impl Peer {
                 }
             }
         }
+        let pre_commit_index = self.raft_group.raft.raft_log.committed;
         self.raft_group.step(m)?;
+        self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         Ok(())
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries persistence is
+    // reported to raft state machine.
+    pub fn report_persist_log_duration(&self, pre_persist_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_persist_index + 1..=self.raft_group.raft.raft_log.persisted {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    for tracker in trackers {
+                        tracker.observe(now, &metrics.wf_persist_log, |t| {
+                            &mut t.metrics.wf_persist_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries are committed.
+    pub fn report_commit_log_duration(&self, pre_commit_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_commit_index + 1..=self.raft_group.raft.raft_log.committed {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    let commit_persisted = index <= self.raft_group.raft.raft_log.persisted;
+                    let hist = if commit_persisted {
+                        &metrics.wf_commit_log
+                    } else {
+                        &metrics.wf_commit_not_persist_log
+                    };
+                    for tracker in trackers {
+                        tracker.observe(now, hist, |t| {
+                            t.metrics.commit_not_persisted = !commit_persisted;
+                            &mut t.metrics.wf_commit_log_nanos
+                        });
+                    }
+                }
+            }
+        }
     }
 
     fn maybe_report_snapshot(&mut self, m: &eraftpb::Message) {
@@ -1861,6 +1929,27 @@ impl Peer {
         if ready_stats.messages > 0 {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
+
+            // Waterfall metrics: record the timestamp when raft entries are sent to other
+            // peers.
+            let now = StdInstant::now();
+            for index in raft_msgs
+                .iter()
+                .flat_map(|msg| msg.get_message().get_entries())
+                .map(|e| e.get_index())
+            {
+                if !ctx.raft_metrics.waterfall_metrics {
+                    break;
+                }
+                if let Some((_, trackers)) = self.proposals.find_trackers(index) {
+                    for tracker in trackers {
+                        tracker.observe(now, &ctx.raft_metrics.wf_send_proposal, |t| {
+                            &mut t.metrics.wf_send_proposal_nanos
+                        });
+                    }
+                }
+            }
+
             self.send_raft_messages(ctx, raft_msgs);
         }
 
@@ -1868,6 +1957,25 @@ impl Peer {
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+
+        // Waterfall metrics: record the timestamp when raft entries are sent to
+        // IoWorker's queue.
+        let mut trackers = vec![];
+        if ctx.raft_metrics.waterfall_metrics {
+            let now = StdInstant::now();
+            for entry in ready.entries() {
+                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
+                    if entry.term == term {
+                        for tracker in times {
+                            trackers.push(*tracker);
+                            tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
+                                &mut t.metrics.wf_send_to_queue_nanos
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let last_preprocessed_index = self.last_applying_idx;
         if let Some(snap_res) =
             self.mut_store()
@@ -1898,6 +2006,8 @@ impl Peer {
                 return;
             }
         }
+        ctx.raft_wb_entry_trackers.push(trackers);
+
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
                 self.heartbeat_pd(ctx)
@@ -1938,7 +2048,11 @@ impl Peer {
     pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready_number: u64) {
         // If peer is set `pending_remove`, no need to update persist index.
         if !self.pending_remove {
+            let pre_persist_index = self.raft_group.raft.raft_log.persisted;
+            let pre_commit_index = self.raft_group.raft.raft_log.committed;
             self.raft_group.on_persist_ready(ready_number);
+            self.report_persist_log_duration(pre_persist_index, &ctx.raft_metrics);
+            self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
 
         let store = self.mut_store();
@@ -2070,13 +2184,16 @@ impl Peer {
         } else {
             vec![]
         };
-        let apply_msg = ApplyMsg::Apply(MsgApply {
-            term: self.term(),
-            entries: committed_entries,
-            new_role,
-            cbs,
-            bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
-        });
+        let apply_msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply {
+                term: self.term(),
+                entries: committed_entries,
+                new_role,
+                cbs,
+                bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
+            },
+        };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
     }
@@ -2152,11 +2269,9 @@ impl PreprocessRef<'_> {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
-                    if let Err(err) = self.preprocess_change_set(ctx, entry, custom_req) {
-                        return PreprocessResult::Rejected {
-                            reason: RejectedReason::PreprocessError,
-                            report_err: Some(err),
-                        };
+                    let preprocess_result = self.preprocess_change_set(ctx, entry, custom_req);
+                    if !matches!(preprocess_result, PreprocessResult::Ok) {
+                        return preprocess_result;
                     }
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if let Err(err) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
@@ -2201,7 +2316,7 @@ impl PreprocessRef<'_> {
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
         custom_req: &CustomRequest,
-    ) -> Result<()> {
+    ) -> PreprocessResult {
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         let mut cs = custom_log.get_change_set().unwrap();
         cs.set_sequence(entry.get_index());
@@ -2210,17 +2325,18 @@ impl PreprocessRef<'_> {
         let tag = self.tag();
         let opt_parent_id = self.parent_id();
         let shard_meta = self.shard_meta();
-        let mut rejected = false;
-        let mut err: Option<Error> = None;
+        let mut rejected = None;
         if shard_meta.ver != cs.get_shard_ver() {
-            rejected = true;
-            err = Some(Error::EpochNotMatch(
-                format!(
-                    "preprocess change set: current version of region {} is {}",
-                    region_id, shard_meta.ver
-                ),
-                vec![self.region.clone()],
-            ));
+            rejected = Some(PreprocessResult::Rejected {
+                reason: RejectedReason::EpochNotMatch,
+                report_err: Some(Error::EpochNotMatch(
+                    format!(
+                        "preprocess change set: current version of region {} is {}",
+                        region_id, shard_meta.ver
+                    ),
+                    vec![self.region.clone()],
+                )),
+            });
             warn!(
                 "shard meta not match";
                 "region" => tag,
@@ -2231,7 +2347,10 @@ impl PreprocessRef<'_> {
             if self.is_leader {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
-            rejected = true;
+            rejected = Some(PreprocessResult::Rejected {
+                reason: RejectedReason::Duplicated,
+                report_err: None,
+            });
             warn!(
                 "shard meta is duplicated change set";
                 "region" => tag,
@@ -2251,11 +2370,14 @@ impl PreprocessRef<'_> {
                     "existed_file_id" => existed_file_id,
                     "ingest_file_id" => ingest_file_id,
                 );
-                return Err(Error::IngestOverlap {
-                    region_id,
-                    existed_file_id,
-                    ingest_file_id,
-                });
+                return PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(Error::IngestOverlap {
+                        region_id,
+                        existed_file_id,
+                        ingest_file_id,
+                    }),
+                };
             }
 
             let encode_key = |key: &[u8]| {
@@ -2272,7 +2394,10 @@ impl PreprocessRef<'_> {
                     "region_end_key" => ?region.get_end_key(),
                     "err" => ?err,
                 );
-                return Err(err);
+                return PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(err),
+                };
             }
         } else if cs.has_compaction() || cs.has_major_compaction() {
             // Check if compaction output overlaps with existing files
@@ -2280,29 +2405,28 @@ impl PreprocessRef<'_> {
             if let Some((existed_file_id, output_file_id)) =
                 shard_meta.check_overlap_for_compaction(&cs)
             {
-                rejected = true;
+                rejected = Some(PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(Error::CompactionOverlap {
+                        region_id,
+                        existed_file_id,
+                        output_file_id,
+                    }),
+                });
                 warn!(
                     "compaction output overlaps with existing file";
                     "region" => tag,
                     "existed_file_id" => existed_file_id,
                     "output_file_id" => output_file_id,
                 );
-                err = Some(Error::CompactionOverlap {
-                    region_id,
-                    existed_file_id,
-                    output_file_id,
-                });
             }
         }
         if let Some(kv) = ctx.kv {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
-            kv.meta_committed(&cs, rejected);
+            kv.meta_committed(&cs, rejected.is_some());
         }
-        if rejected {
-            if let Some(err) = err {
-                return Err(err);
-            }
-            return Ok(());
+        if let Some(rejected) = rejected {
+            return rejected;
         }
         if cs.has_restore_shard() {
             self.preprocess_restore_shard(ctx, entry, &mut cs);
@@ -2349,7 +2473,7 @@ impl PreprocessRef<'_> {
             reload_snap,
             prepare_type,
         });
-        Ok(())
+        PreprocessResult::Ok
     }
 
     fn preprocess_restore_shard(
@@ -2942,7 +3066,14 @@ impl Peer {
             "peer_id" => self.peer.get_id(),
         );
         RAFT_READ_INDEX_PENDING_COUNT.sub(read.cmds().len() as i64);
+        let time = monotonic_raw_now();
         for (req, cb, mut read_index) in read.take_cmds().drain(..) {
+            cb.read_tracker().map(|tracker| {
+                GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                    t.metrics.read_index_confirm_wait_nanos =
+                        (time - read.propose_time).to_std().unwrap().as_nanos() as u64;
+                })
+            });
             // leader reports key is locked
             if let Some(locked) = read.locked.take() {
                 let mut response = raft_cmdpb::Response::default();
@@ -4659,7 +4790,10 @@ impl<'a> PreprocessContext<'a> {
     }
 
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
-        let msg = ApplyMsg::Apply(MsgApply::new_for_replication(entries));
+        let msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply::new_for_replication(entries),
+        };
         self.apply_msgs.msgs.push(msg);
     }
 
