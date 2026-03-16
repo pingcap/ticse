@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{
-            AtomicU64, AtomicUsize,
+            AtomicU64,
             Ordering::{self, SeqCst},
         },
     },
@@ -48,7 +48,7 @@ use raftstore::{
     },
     store::{
         RegionReadProgressRegistry,
-        local_metrics::RaftMetrics,
+        local_metrics::{RaftMetrics, TimeTracker},
         util::{self, is_initial_msg, is_region_initialized},
     },
 };
@@ -62,10 +62,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
-    sys::{
-        disk, path_in_diff_mount_point,
-        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
-    },
+    sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::Instant,
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
@@ -84,10 +81,6 @@ use crate::{
 
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
-// When the store is started, it will take some time for applying pending
-// snapshots and delayed raft logs. Before the store is ready, it will report
-// `is_busy` to PD, so PD will not schedule operators to the store.
-const STORE_CHECK_PENDING_APPLY_DURATION: Duration = Duration::from_secs(5 * 60);
 // The minimal percent of region finishing applying pending logs.
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
@@ -113,7 +106,7 @@ pub struct RaftBatchSystem {
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
-    apply_pool: Option<tokio::runtime::Runtime>,
+    apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
 impl RaftBatchSystem {
@@ -329,37 +322,27 @@ impl RaftBatchSystem {
         // bound on the closure due to `CoprocessorHost` not being `Sync`.
         unsafe impl Sync for ApplyPoolCtx {}
 
-        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size
-            + store_ctx.cfg.apply_batch_system.low_priority_pool_size;
-        // let max_apply_pool_size = get_max_apply_pool_size();
+        let max_apply_pool_size = get_max_apply_pool_size();
+        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
+        let props = tikv_util::thread_group::current_properties();
         let apply_pool_ctx = ApplyPoolCtx {
             engine: ctx.engines.kv.clone(),
             router: ctx.router.clone(),
             host: ctx.coprocessor_host.clone(),
         };
-
-        let props = tikv_util::thread_group::current_properties();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_name_fn(move || {
-                static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
-                let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
-                format!("apply-{}", id)
-            })
-            .worker_threads(apply_pool_size)
-            .after_start_wrapper(move || {
+        let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
+            .name_prefix("apply")
+            .stack_size(10 << 20) // 10MiB)
+            .thread_count(1, apply_pool_size, max_apply_pool_size)
+            .after_start(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                tikv_util::sys::thread::add_thread_name_to_map();
-                let apply_ctx = ApplyContext::new(
-                    apply_pool_ctx.engine.clone(),
-                    Some(apply_pool_ctx.router.clone()),
-                    Some(apply_pool_ctx.host.clone()),
-                );
+                let apply_ctx = ApplyContext::new(apply_pool_ctx.engine.clone(), Some(apply_pool_ctx.router.clone()), Some(apply_pool_ctx.host.clone()));
                 APPLY_CTX_STATE.with_borrow_mut(|c| {
                     // this is safe as `after_start` is ensured to be only called once.
                     c.write(apply_ctx);
                 })
             })
-            .before_stop_wrapper(|| {
+            .before_stop(|| {
                 // SAFETY: this is safe as we always initialize it in `after_start`.
                 unsafe {
                     APPLY_CTX_STATE.with_borrow_mut(|c| {
@@ -367,10 +350,8 @@ impl RaftBatchSystem {
                     });
                 }
             })
-            .enable_all()
-            .build()
-            .unwrap();
-        self.apply_pool = Some(runtime);
+            .build_future_pool();
+        self.apply_pool = Some(apply_pool);
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
@@ -379,6 +360,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
+            ctx.cfg.value().waterfall_metrics,
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -399,7 +381,7 @@ impl RaftBatchSystem {
             io_sender,
             store_fsm,
             cpu_util_ref.clone(),
-            self.apply_pool.as_ref().unwrap().handle().clone(),
+            self.apply_pool.as_ref().unwrap().clone(),
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
@@ -425,7 +407,11 @@ impl RaftBatchSystem {
 
     pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
         assert!(self.io_sender.is_some() && self.apply_pool.is_some());
-        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.take().unwrap())
+        RfstoreConfigManager::new(
+            self.conf.clone(),
+            self.io_sender.take().unwrap(),
+            self.apply_pool.as_ref().unwrap().clone(),
+        )
     }
 
     pub fn shutdown(&mut self) {
@@ -436,6 +422,7 @@ impl RaftBatchSystem {
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }
+        self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
         // Wait all workers finish.
         workers.gc_worker.stop();
@@ -1065,6 +1052,7 @@ pub(crate) struct RaftContext {
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
+    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1152,9 +1140,10 @@ impl RaftContext {
             apply_msgs: ApplyMsgs { msgs: vec![] },
             persist_readies: vec![],
             raft_wb: rfengine::WriteBatch::new(),
+            raft_wb_entry_trackers: vec![],
             remove_dependents: vec![],
             current_time: None,
-            raft_metrics: RaftMetrics::new(false),
+            raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,
             pending_idles: vec![],
             worker_type,
@@ -1425,17 +1414,16 @@ impl<'a> StoreMsgHandler<'a> {
         if completed_apply_peers_count.is_none() || region_count == 0 {
             return false;
         }
-
         let completed_apply_peers_count = completed_apply_peers_count.unwrap();
-        let during_starting_stage = {
+        let during_check_window = {
             (time::get_time().sec as u32).saturating_sub(start_ts_sec)
-                <= STORE_CHECK_PENDING_APPLY_DURATION.as_secs() as u32
+                <= self.ctx.cfg.store_busy_apply_check_window.as_secs() as u32
         };
         // If the store is busy in handling applying logs when starting, it should not
         // be treated as a normal store for balance. Only when the store is
         // almost idle (no more pending regions on applying logs), it can be
         // regarded as the candidate for balancing leaders.
-        if during_starting_stage {
+        if during_check_window {
             let completed_target_count = (|| {
                 fail_point!("on_mock_store_completed_target_count", |_| 0);
                 std::cmp::max(

@@ -767,6 +767,9 @@ Why:
 ### 17.3 Unconverted L0 Tracking
 
 - Shards track `unconverted_l0s` for row files not yet converted.
+- Keep tracking new flushed L0s as long as `columnar_table_ids` is non-empty,
+  even if the schema file is temporarily cleared during schema refresh or
+  non-overlap handling.
 - Conversion is triggered as a compaction priority when schema is ready.
 - Columnar conversion validates row data against schema and will fail with
   `SchemaOutOfDate` (and wait for schema refresh) if the schema is too old
@@ -806,6 +809,10 @@ Why:
   or when a manual major compaction is requested from row data.
 - Table ids to add or clear are computed from schema changes.
 - Schema file version is validated to avoid rebuilding with stale schema.
+- Row-version pruning by `safe_ts` is applied on the merged MVCC stream
+  before row decode in the row-to-columnar reader path, so versions older
+  than the first `version <= safe_ts` boundary (for the same handle, across
+  all inputs) are skipped instead of being schema-checked.
 
 Why:
 
