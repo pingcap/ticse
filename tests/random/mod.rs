@@ -176,19 +176,19 @@ pub(crate) fn spawn_gc_worker(
         let semaphore = Arc::new(Semaphore::new(KEYSPACE_CLEANUP_LOCKS_CONCURRENCY));
         let start_time = Instant::now();
         while let Some(remaining) = remaining_timeout(start_time, timeout) {
+            if remaining <= GC_INTERVAL {
+                break;
+            }
+
             let safepoint = client.current_timestamp().await.unwrap();
             let all_keyspaces = keyspace_manager.get_all_keyspaces();
 
-            tokio::time::sleep(GC_INTERVAL.min(remaining)).await;
-            let Some(remaining) = remaining_timeout(start_time, timeout) else {
-                break;
-            };
+            tokio::time::sleep(GC_INTERVAL).await;
             info!(
                 "gc_worker: try advance safepoint to {}",
                 safepoint.version()
             );
 
-            let cleanup_timeout = KEYSPACE_CLEANUP_LOCKS_TIMEOUT.min(remaining);
             let mut handles = Vec::with_capacity(all_keyspaces.len());
             for &keyspace_id in &all_keyspaces {
                 let start = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -200,7 +200,7 @@ pub(crate) fn spawn_gc_worker(
                 let h = tokio::spawn(async move {
                     let permit = semaphore.acquire().await.unwrap();
                     let res = tokio::time::timeout(
-                        cleanup_timeout,
+                        KEYSPACE_CLEANUP_LOCKS_TIMEOUT,
                         inner_client.cleanup_locks(start..end, &safepoint, Default::default()),
                     )
                     .await;
@@ -309,7 +309,7 @@ pub(crate) fn spawn_major_compact(
                         store.clone(),
                         keyspace_id,
                         false,
-                        REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT.min(remaining),
+                        REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT,
                     )));
                 }
                 for handle in handles {
