@@ -2,6 +2,8 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
     fmt::Display,
     future::Future,
     iter::FromIterator,
@@ -64,6 +66,7 @@ use crate::{
         cache::CachedRequestHandler,
         config_manager::CopConfigManager,
         interceptors::*,
+        keyspace_cpu::get_keyspace_cpu_local_metric,
         metrics::*,
         remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
@@ -89,6 +92,10 @@ const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
+
+thread_local! {
+    static LOCAL_COPR_CPU_STATS: RefCell<ThreadLocalKeyspaceCpuStats> = RefCell::new(ThreadLocalKeyspaceCpuStats::new());
+}
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -695,6 +702,12 @@ impl<E: Engine> Endpoint<E> {
         }
         let (exec_details, exec_details_v2) = tracker.get_exec_details();
         tracker.on_finish_all_items();
+        LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
+            local_stats.record_cpu_time(
+                tracker.req_ctx.context.keyspace_id,
+                Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns),
+            );
+        });
 
         let mut resp = match result {
             Ok(resp) => {
@@ -1017,6 +1030,10 @@ impl<E: Engine> Endpoint<E> {
                 };
 
                 let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
+
+                LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
+                    local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
+                });
 
                 match result {
                     Err(e) => {
@@ -1773,6 +1790,71 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
 
     fn get_original_region_id(&self) -> Option<u64> {
         Some(self.req_ctx.context.get_region_id())
+    }
+}
+
+struct KeyspaceCpuCounter {
+    cpu_us: prometheus::local::LocalIntCounter,
+    last_updated_at: Instant,
+}
+
+struct ThreadLocalKeyspaceCpuStats {
+    last_flush_time: Instant,
+    cpu_metrics: HashMap<u32, KeyspaceCpuCounter>,
+}
+
+impl ThreadLocalKeyspaceCpuStats {
+    fn new() -> Self {
+        Self {
+            last_flush_time: Instant::now_coarse(),
+            cpu_metrics: HashMap::new(),
+        }
+    }
+
+    const EVICT_LOCAL_METRICS_IDLE_DUR: Duration = Duration::from_secs(600);
+    const FLUSH_METRICS_DUR: Duration = Duration::from_secs(1);
+    fn record_cpu_time(&mut self, keyspace_id: u32, dur: Duration) {
+        let now = Instant::now_coarse();
+        if let Some(entry) = self.cpu_metrics.get_mut(&keyspace_id) {
+            // if the local metrics is not updated for a long time, it may be evicted from
+            // the global register, so we should refresh it.
+            if now.saturating_duration_since(entry.last_updated_at)
+                >= Self::EVICT_LOCAL_METRICS_IDLE_DUR
+            {
+                entry.cpu_us = get_keyspace_cpu_local_metric(keyspace_id);
+            }
+            entry.cpu_us.inc_by(dur.as_micros() as u64);
+            entry.last_updated_at = now;
+        } else {
+            let cpu_us = get_keyspace_cpu_local_metric(keyspace_id);
+            cpu_us.inc_by(dur.as_micros() as u64);
+            self.cpu_metrics.insert(
+                keyspace_id,
+                KeyspaceCpuCounter {
+                    cpu_us,
+                    last_updated_at: now,
+                },
+            );
+        }
+        self.maybe_flush_metrics(now);
+    }
+
+    #[inline]
+    fn maybe_flush_metrics(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_flush_time) >= Self::FLUSH_METRICS_DUR {
+            self.cpu_metrics.retain(|_ks: &u32, metric| {
+                if now.saturating_duration_since(metric.last_updated_at)
+                    > Self::EVICT_LOCAL_METRICS_IDLE_DUR
+                {
+                    return false;
+                }
+                metric.cpu_us.flush();
+                true
+            });
+            self.cpu_metrics.shrink_to_fit();
+
+            self.last_flush_time = now;
+        }
     }
 }
 
