@@ -247,19 +247,11 @@ pub(crate) fn spawn_restore_keyspace(
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             let mut config = restore_config.clone();
-            config.timeout_wait_flush =
-                ReadableDuration(config.timeout_wait_flush.0.min(remaining));
-            config.timeout_restore_snapshot =
-                ReadableDuration(config.timeout_restore_snapshot.0.min(remaining));
-            config.timeout_fetch_wal = ReadableDuration(
-                if config.tolerate_err > backup_meta.tolerated_err as usize {
-                    FETCH_WAL_TIMEOUT_TOLERATE_ERR
-                } else {
-                    FETCH_WAL_TIMEOUT
-                }
-                .0
-                .min(remaining),
-            );
+            config.timeout_fetch_wal = if config.tolerate_err > backup_meta.tolerated_err as usize {
+                FETCH_WAL_TIMEOUT_TOLERATE_ERR
+            } else {
+                FETCH_WAL_TIMEOUT
+            };
             let config_tolerate_err = config.tolerate_err;
 
             // TODO: test without blocking write workloads.
