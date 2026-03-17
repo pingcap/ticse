@@ -4750,9 +4750,9 @@ def CoprocessorDetail() -> RowPanel:
     layout.row(
         [
             graph_panel_histogram_quantiles(
-                title="Lazy Remote Window Mean Size",
+                title="Lazy Remote Window Avg Size",
                 description=(
-                    "Sliding-window mean processed size used by lazy "
+                    "Sliding-window average processed size used by lazy "
                     "should_offload decision"
                 ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
@@ -4760,9 +4760,9 @@ def CoprocessorDetail() -> RowPanel:
                 hide_count=True,
             ),
             graph_panel_histogram_quantiles(
-                title="Lazy Remote Window Mean Duration",
+                title="Lazy Remote Window Avg Duration",
                 description=(
-                    "Sliding-window mean processed duration used by lazy "
+                    "Sliding-window average processed duration used by lazy "
                     "should_offload decision"
                 ),
                 yaxes=yaxes(left_format=UNITS.SECONDS),

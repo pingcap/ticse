@@ -49956,7 +49956,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Sliding-window mean processed size used by lazy should_offload decision",
+          "description": "Sliding-window average processed size used by lazy should_offload decision",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -50111,7 +50111,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Lazy Remote Window Mean Size",
+          "title": "Lazy Remote Window Avg Size",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -50157,7 +50157,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Sliding-window mean processed duration used by lazy should_offload decision",
+          "description": "Sliding-window average processed duration used by lazy should_offload decision",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -50312,7 +50312,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Lazy Remote Window Mean Duration",
+          "title": "Lazy Remote Window Avg Duration",
           "tooltip": {
             "msResolution": true,
             "shared": true,
