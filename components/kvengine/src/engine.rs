@@ -757,9 +757,14 @@ impl EngineCore {
     }
 
     pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
+        // Refresh states before insert. Otherwise, Peer::update_buckets will get
+        // incorrect estimated size.
+        // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4769
+        shard.refresh_states();
         self.insert_shard(shard.clone());
-        // Refresh after insert. Otherwise, compaction may fail to get the new shard.
-        self.refresh_shard_states(&shard);
+        // Trigger compact after insert. Otherwise, compaction may fail to get the new
+        // shard.
+        self.try_trigger_compact(&shard);
     }
 
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
@@ -1176,7 +1181,10 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.try_trigger_compact(shard);
+    }
 
+    fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
