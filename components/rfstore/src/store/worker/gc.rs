@@ -275,21 +275,15 @@ impl GcRunner {
     }
 
     fn collect_file_ids(&self) -> CollectFileIds {
-        loop {
-            if let Some(collect_file_ids) = self.try_collect_file_ids() {
-                return collect_file_ids;
-            }
-        }
-    }
-
-    fn try_collect_file_ids(&self) -> Option<CollectFileIds> {
         let mut collect_file_ids = CollectFileIds::default();
         let shard_id_vers = self.kv.get_all_shard_id_vers();
         // Start with existing blacklist files
         let mut skip_gc_files = (*self.kv.get_files_in_blacklist()).clone();
 
         for &id_ver in &shard_id_vers {
-            let shard = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
+            let Some(shard) = self.kv.get_shard(id_ver.id) else {
+                continue;
+            };
             let (sst_files, ia_files) = shard.get_local_sst_files();
             let (blob_file_ids, blob_ia_file_ids) = shard.get_local_blob_files();
             collect_file_ids
@@ -320,7 +314,7 @@ impl GcRunner {
         }
 
         collect_file_ids.skip_gc_file_ids = skip_gc_files;
-        Some(collect_file_ids)
+        collect_file_ids
     }
 
     /// Parse file id from file name. filename is like
