@@ -146,6 +146,7 @@ crossbeam = "0.8"
 cse-ctl = { path = "../cmd/cse-ctl" }
 dashmap = "4.0"
 encryption = { workspace = true }
+encryption_conf_change = { workspace = true }
 engine_rocks_helper = { workspace = true }
 error_code = { workspace = true }
 fail = "0.5"
