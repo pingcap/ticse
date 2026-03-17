@@ -1,16 +1,16 @@
 ---
-name: tikv-grafana-pr-check
+name: check-metrics-grafana
 description: Automate PR-driven TiKV Grafana verification for `metrics/grafana/tikv_details.json`: extract changed PromQL expressions from PR diff, parse metrics via PromQL AST, check changed `tikv_*` test coverage, boot local Docker Grafana+Prometheus, inject selector-aware synthetic metrics, and capture expanded-row layout screenshots under /tmp for review. Use when asked to validate monitoring/dashboard changes by PR.
 ---
 
-# TiKV Grafana PR Check
+# Check Metrics Grafana
 
 Use this skill when a PR changes TiKV metrics code and/or `metrics/grafana/tikv_details.json`, and you want reproducible local screenshot-based review.
 
 ## Agent Execution Contract
 
 - User interface is the skill itself, not a shell command.
-- When the user invokes `[$tikv-grafana-pr-check]` and provides a PR URL/number, the agent MUST run the workflow directly.
+- When the user invokes `[$check-metrics-grafana]` and provides a PR URL/number, the agent MUST run the workflow directly.
 - The script under `scripts/` is implementation detail for the agent.
 
 ## Input
@@ -35,8 +35,8 @@ Use this skill when a PR changes TiKV metrics code and/or `metrics/grafana/tikv_
 
 ## Trigger Examples
 
-- `[$tikv-grafana-pr-check] https://github.com/tidbcloud/cloud-storage-engine/pull/4723`
-- `[$tikv-grafana-pr-check] 4723`
+- `[$check-metrics-grafana] https://github.com/tidbcloud/cloud-storage-engine/pull/4723`
+- `[$check-metrics-grafana] 4723`
 
 Agent internal entrypoint:
 - `scripts/run-pr-check.sh <pr-url-or-number> [metrics/grafana/tikv_details.json]`
