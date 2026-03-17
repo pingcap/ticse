@@ -12,7 +12,10 @@ use encryption_conf_change::{
 use hyper::Body;
 use kvengine::{dfs::Dfs, get_shard_property, ENCRYPTION_META_KEY};
 use kvenginepb::EncryptionMeta;
-use kvproto::metapb::{Peer, Region, Store};
+use kvproto::{
+    keyspacepb::KeyspaceMeta,
+    metapb::{Peer, Region, Store},
+};
 use pd_client::PdClient;
 use protobuf::Message;
 use txn_types::Key;
@@ -80,13 +83,22 @@ pub struct ShowEncryptionArgs {
     /// Region ID to query encryption status.
     #[clap(long)]
     pub region_id: Option<u64>,
-    /// Keyspace name to query encryption status.
-    #[clap(long)]
-    pub keyspace_name: Option<String>,
-    /// Show all regions in the keyspace (only used with --keyspace-name) (may
+    #[clap(flatten)]
+    keyspace: KeyspaceArgs,
+    /// Show all regions in the keyspace (only used with keyspace selector) (may
     /// cost too much time).
     #[clap(long)]
     pub all: bool,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+struct KeyspaceArgs {
+    /// Keyspace ID.
+    #[clap(long)]
+    pub keyspace_id: Option<u32>,
+    /// Keyspace name.
+    #[clap(long)]
+    pub keyspace_name: Option<String>,
 }
 
 #[derive(Args)]
@@ -96,9 +108,8 @@ pub struct GenMetaArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace name to generate encryption meta for.
-    #[clap(long)]
-    keyspace_name: String,
+    #[clap(flatten)]
+    keyspace: KeyspaceArgs,
     /// Generation mode.
     #[clap(long, value_enum, default_value_t = GenMetaMode::RotateDataKey)]
     mode: GenMetaMode,
@@ -127,9 +138,8 @@ pub struct SyncMetaArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace name to sync encryption meta for.
-    #[clap(long)]
-    keyspace_name: String,
+    #[clap(flatten)]
+    keyspace: KeyspaceArgs,
     /// Sync mode.
     #[clap(long, value_enum, default_value = "local")]
     mode: SyncMetaMode,
@@ -145,9 +155,8 @@ pub struct StatusArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace name to check status.
-    #[clap(long)]
-    keyspace_name: String,
+    #[clap(flatten)]
+    keyspace: KeyspaceArgs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -162,7 +171,53 @@ enum GenMetaMode {
     EnableCmek,
 }
 
-fn resolve_keyspace_id(ctx: &CtlContext, keyspace_name: &str) -> u32 {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyspaceSelector {
+    Id(u32),
+    Name(String),
+    IdAndName { id: u32, name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedKeyspace {
+    id: u32,
+    name: String,
+}
+
+impl KeyspaceArgs {
+    fn parse_selector(&self) -> Result<Option<KeyspaceSelector>, String> {
+        let keyspace_name = match &self.keyspace_name {
+            Some(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err("--keyspace-name must not be empty".to_owned());
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        Ok(match (self.keyspace_id, keyspace_name) {
+            (Some(id), Some(name)) => Some(KeyspaceSelector::IdAndName { id, name }),
+            (Some(id), None) => Some(KeyspaceSelector::Id(id)),
+            (None, Some(name)) => Some(KeyspaceSelector::Name(name)),
+            (None, None) => None,
+        })
+    }
+
+    fn parse_required_selector(&self) -> Result<KeyspaceSelector, String> {
+        self.parse_selector()?
+            .ok_or_else(|| "Either --keyspace-id or --keyspace-name must be specified.".to_owned())
+    }
+}
+
+fn ensure_non_system_keyspace(keyspace_id: u32) {
+    if keyspace_id == 0 {
+        exit_with_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
+    }
+}
+
+fn load_keyspace_by_name(ctx: &CtlContext, keyspace_name: &str) -> KeyspaceMeta {
     let meta = match ctx.pd_client.load_keyspace(keyspace_name.to_owned()) {
         Ok(meta) => meta,
         Err(e) => {
@@ -172,23 +227,97 @@ fn resolve_keyspace_id(ctx: &CtlContext, keyspace_name: &str) -> u32 {
             ));
         }
     };
-    let keyspace_id = meta.get_id();
-    if keyspace_id == 0 {
-        exit_with_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
+    ensure_non_system_keyspace(meta.get_id());
+    meta
+}
+
+fn load_keyspace_by_id(ctx: &CtlContext, keyspace_id: u32) -> KeyspaceMeta {
+    ensure_non_system_keyspace(keyspace_id);
+
+    let keyspaces = match ctx.pd_client.get_all_keyspaces(Some(keyspace_id), Some(1)) {
+        Ok(keyspaces) => keyspaces,
+        Err(e) => {
+            exit_with_error(&format!(
+                "Failed to load keyspace id {} from PD: {}",
+                keyspace_id, e
+            ));
+        }
+    };
+
+    let Some(meta) = keyspaces.into_iter().next() else {
+        exit_with_error(&format!("Keyspace id {} not found in PD.", keyspace_id));
+    };
+    if meta.get_id() != keyspace_id {
+        exit_with_error(&format!("Keyspace id {} not found in PD.", keyspace_id));
     }
-    keyspace_id
+    meta
+}
+
+fn resolved_keyspace_from_meta(meta: KeyspaceMeta) -> ResolvedKeyspace {
+    let keyspace_id = meta.get_id();
+    ensure_non_system_keyspace(keyspace_id);
+    ResolvedKeyspace {
+        id: keyspace_id,
+        name: meta.get_name().to_owned(),
+    }
+}
+
+fn resolve_keyspace_selector(ctx: &CtlContext, selector: KeyspaceSelector) -> ResolvedKeyspace {
+    match selector {
+        KeyspaceSelector::Id(keyspace_id) => {
+            resolved_keyspace_from_meta(load_keyspace_by_id(ctx, keyspace_id))
+        }
+        KeyspaceSelector::Name(keyspace_name) => {
+            resolved_keyspace_from_meta(load_keyspace_by_name(ctx, &keyspace_name))
+        }
+        KeyspaceSelector::IdAndName { id, name } => {
+            let resolved = resolved_keyspace_from_meta(load_keyspace_by_name(ctx, &name));
+            if resolved.id != id {
+                exit_with_error(&format!(
+                    "--keyspace-id {} does not match --keyspace-name '{}' (resolved id={}).",
+                    id, name, resolved.id
+                ));
+            }
+            resolved
+        }
+    }
+}
+
+fn resolve_optional_keyspace(
+    ctx: &CtlContext,
+    keyspace: &KeyspaceArgs,
+) -> Option<ResolvedKeyspace> {
+    let selector = match keyspace.parse_selector() {
+        Ok(selector) => selector,
+        Err(e) => exit_with_error(&e),
+    };
+    selector.map(|selector| resolve_keyspace_selector(ctx, selector))
+}
+
+fn resolve_required_keyspace(ctx: &CtlContext, keyspace: &KeyspaceArgs) -> ResolvedKeyspace {
+    let selector = match keyspace.parse_required_selector() {
+        Ok(selector) => selector,
+        Err(e) => exit_with_error(&e),
+    };
+    resolve_keyspace_selector(ctx, selector)
 }
 
 fn execute_show_encryption(args: ShowEncryptionArgs) {
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.s3fs.get_runtime();
+    let keyspace = resolve_optional_keyspace(&ctx, &args.keyspace);
 
-    match (args.region_id, args.keyspace_name) {
-        (Some(region_id), _) => {
-            show_region_encryption(&ctx, runtime, region_id, None);
+    match (args.region_id, keyspace) {
+        (Some(region_id), keyspace) => {
+            show_region_encryption(
+                &ctx,
+                runtime,
+                region_id,
+                keyspace.map(|keyspace| keyspace.id),
+            );
         }
-        (None, Some(keyspace_name)) => {
-            let keyspace_id = resolve_keyspace_id(&ctx, &keyspace_name);
+        (None, Some(keyspace)) => {
+            let keyspace_id = keyspace.id;
             if args.all {
                 show_keyspace_all_regions_encryption(&ctx, runtime, keyspace_id);
             } else {
@@ -196,7 +325,7 @@ fn execute_show_encryption(args: ShowEncryptionArgs) {
             }
         }
         (None, None) => {
-            print_error("Either --region-id or --keyspace-name must be specified.");
+            print_error("Either --region-id, --keyspace-id, or --keyspace-name must be specified.");
             std::process::exit(1);
         }
     }
@@ -707,7 +836,8 @@ fn get_keyspace_range(keyspace_id: u32) -> Result<(Key, Key), String> {
 
 fn execute_status(args: StatusArgs) {
     let ctx = build_ctx(&args.config, &args.pd);
-    let keyspace_id = resolve_keyspace_id(&ctx, &args.keyspace_name);
+    let keyspace = resolve_required_keyspace(&ctx, &args.keyspace);
+    let keyspace_id = keyspace.id;
 
     let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
     let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
@@ -715,7 +845,7 @@ fn execute_status(args: StatusArgs) {
         Err(e) => {
             exit_with_error(&format!(
                 "Failed to load keyspace '{}' (id={}) from PD: {}",
-                args.keyspace_name, keyspace_id, e
+                keyspace.name, keyspace_id, e
             ));
         }
     };
@@ -727,7 +857,7 @@ fn execute_gen_meta(args: GenMetaArgs) {
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.s3fs.get_runtime();
 
-    let keyspace_id = resolve_keyspace_id(&ctx, &args.keyspace_name);
+    let keyspace_id = resolve_required_keyspace(&ctx, &args.keyspace).id;
     let mode = match build_gen_meta_mode(&args) {
         Ok(mode) => mode,
         Err(e) => {
@@ -758,7 +888,7 @@ fn execute_sync_meta(args: SyncMetaArgs) {
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.s3fs.get_runtime();
 
-    let keyspace_id = resolve_keyspace_id(&ctx, &args.keyspace_name);
+    let keyspace_id = resolve_required_keyspace(&ctx, &args.keyspace).id;
     let verbose = args.verbose;
     let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
     match args.mode {
@@ -872,7 +1002,10 @@ mod tests {
         GenMetaArgs {
             config: PathBuf::new(),
             pd: String::new(),
-            keyspace_name: "test".to_owned(),
+            keyspace: KeyspaceArgs {
+                keyspace_id: None,
+                keyspace_name: Some("test".to_owned()),
+            },
             mode: GenMetaMode::RotateDataKey,
             max_data_key_age: None,
             cmek_id: None,
@@ -893,6 +1026,42 @@ mod tests {
             }
             EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected enable-cmek mode"),
         }
+    }
+
+    #[test]
+    fn test_gen_meta_cli_accepts_keyspace_id() {
+        let parsed = TestGenMetaCli::parse_from(["test", "--keyspace-id", "42"]);
+        assert_eq!(
+            parsed.args.keyspace.parse_required_selector().unwrap(),
+            KeyspaceSelector::Id(42)
+        );
+    }
+
+    #[test]
+    fn test_keyspace_args_accept_both_id_and_name() {
+        let args = KeyspaceArgs {
+            keyspace_id: Some(42),
+            keyspace_name: Some("test_keyspace".to_owned()),
+        };
+        assert_eq!(
+            args.parse_required_selector().unwrap(),
+            KeyspaceSelector::IdAndName {
+                id: 42,
+                name: "test_keyspace".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_keyspace_args_require_non_empty_name() {
+        let args = KeyspaceArgs {
+            keyspace_id: None,
+            keyspace_name: Some("   ".to_owned()),
+        };
+        assert_eq!(
+            args.parse_required_selector().unwrap_err(),
+            "--keyspace-name must not be empty"
+        );
     }
 
     #[test]
