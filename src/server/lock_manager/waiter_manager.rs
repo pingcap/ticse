@@ -1035,8 +1035,8 @@ pub mod tests {
         // Test filtering.
         let mut wait_for_entries =
             wait_table.to_wait_for_entries(Some(Box::new(|e| e.get_txn() < 20)));
-        wait_for_enties.sort_by_key(|e| e.txn);
-        wait_for_enties.reverse();
+        wait_for_entries.sort_by_key(|e| e.txn);
+        wait_for_entries.reverse();
         let e = wait_for_entries.pop().unwrap();
         assert_eq!(e.get_txn(), 10);
         assert_eq!(e.get_wait_for_txn(), 1);
