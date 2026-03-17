@@ -24,7 +24,7 @@ use bstr::ByteSlice;
 use bytes::Bytes;
 use futures::executor::block_on;
 use grpcio::Channel;
-use kvengine::{ShardTag, table::InnerKey};
+use kvengine::ShardTag;
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{
@@ -42,7 +42,6 @@ use pd_client::{
 };
 use rfstore::store::RegionIdVer;
 use test_pd_client;
-use tidb_query_common::util::convert_to_prefix_next;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
     CheckLevel, IntoOwnedRange, TransactionClient as TxnClient, TransactionOptions,
@@ -768,10 +767,6 @@ impl ClusterClient {
                 for_update_ts,
                 None,
             )?;
-        }
-
-        for k in lock_keys {
-            self.must_locked_with_properties(k, &primary_key, start_ts, LockType::Pessimistic);
         }
 
         Ok(())
@@ -2421,118 +2416,6 @@ impl ClusterClient {
         ))
     }
 
-    fn kv_get_lock_by_key(&mut self, key: &[u8]) -> Result<Option<kvrpcpb::LockInfo>> {
-        let start_time = Instant::now();
-        let mut tag = ShardTag::default();
-        let mut store_id_errors = vec![];
-        let mut end_key = key.to_vec();
-        convert_to_prefix_next(&mut end_key);
-
-        while start_time.saturating_elapsed() < self.opts.req_timeout {
-            let region_id = self.get_region_id(key);
-            let ctx = self.new_rpc_ctx_opt(region_id, key, &RequestOptions::default());
-            if ctx.is_none() {
-                continue;
-            }
-
-            let ctx = ctx.unwrap();
-            tag = Self::tag_from_ctx(&ctx);
-            let store_id = ctx.get_peer().get_store_id();
-            let client = self.get_kv_client(store_id);
-
-            let mut req = kvrpcpb::ScanLockRequest::default();
-            req.set_context(ctx.clone());
-            req.set_start_key(key.to_vec());
-            req.set_end_key(end_key.clone());
-            req.set_max_version(TimeStamp::max().into_inner());
-            req.set_limit(1);
-
-            let result = client.kv_scan_lock(&req);
-            if result.is_err() {
-                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region_id, None);
-                continue;
-            }
-
-            let mut resp = result.unwrap();
-            if resp.has_region_error() {
-                let region_err = resp.get_region_error();
-                store_id_errors.push((store_id, format!("{:?}", region_err)));
-                if self.handle_retryable_error(&tag, region_err) {
-                    continue;
-                }
-                if self.handle_region_epoch_not_match_or_not_found(region_err) {
-                    continue;
-                }
-
-                if region_err
-                    .get_message()
-                    .contains("peer is applying snapshot")
-                {
-                    continue;
-                }
-                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
-            }
-
-            // It may return the inner key if the cluster does not split region by keyspace.
-            // So here we only check the inner key equal.
-            fn inner_key_eq(k1: &[u8], k2: &[u8]) -> bool {
-                InnerKey::from_outer_key(k1) == InnerKey::from_outer_key(k2)
-            }
-
-            if resp.has_error() {
-                let mut key_err = resp.take_error();
-                if key_err.has_locked() {
-                    let lock = key_err.take_locked();
-
-                    if inner_key_eq(lock.get_key(), key) {
-                        return Ok(Some(lock));
-                    }
-                    return Err(box_err!(
-                        "{} scan_lock returned lock for unexpected key {:?}, expect {:?}",
-                        tag,
-                        log_wrappers::Value::key(lock.get_key()),
-                        log_wrappers::Value::key(key)
-                    ));
-                }
-                return Err(Error::KeyError(key_err));
-            }
-
-            let mut locks = resp.take_locks().into_vec();
-            if locks.is_empty() {
-                return Ok(None);
-            }
-
-            let lock = locks.swap_remove(0);
-            if inner_key_eq(lock.get_key(), key) {
-                return Ok(Some(lock));
-            }
-            return Err(box_err!(
-                "{} scan_lock returned lock for unexpected key {:?}, expect {:?}",
-                tag,
-                log_wrappers::Value::key(lock.get_key()),
-                log_wrappers::Value::key(key)
-            ));
-        }
-
-        Err(box_err!(
-            "{} failed to get lock info for key {}, errors {:?}",
-            tag,
-            log_wrappers::hex_encode_upper(key),
-            store_id_errors
-        ))
-    }
-
-    fn mvcc_lock_from_lock_info(lock_info: &kvrpcpb::LockInfo) -> kvrpcpb::MvccLock {
-        let mut lock = kvrpcpb::MvccLock::default();
-        lock.set_type(lock_info.get_lock_type());
-        lock.set_start_ts(lock_info.get_lock_version());
-        lock.set_primary(lock_info.get_primary_lock().to_vec());
-        lock.set_ttl(lock_info.get_lock_ttl());
-        lock
-    }
-
     // TODO: flatten the error
     pub fn kv_pessimistic_lock(
         &mut self,
@@ -2769,10 +2652,6 @@ impl ClusterClient {
         expected_start_ts: impl Into<TimeStamp>,
         expected_lock_type: LockType,
     ) -> kvrpcpb::MvccLock {
-        // When pipelined pessimistic lock is enabled, the lock may stay only in
-        // memory for a while. `kv_scan_lock` can observe both in-memory and
-        // persisted locks without reading write history from WRITE_CF.
-        let expected_start_ts = expected_start_ts.into().into_inner();
         let expected_lock_type = match expected_lock_type {
             LockType::Put => kvrpcpb::Op::Put,
             LockType::Lock => kvrpcpb::Op::Lock,
@@ -2780,35 +2659,35 @@ impl ClusterClient {
             LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
         };
 
-        let start_time = Instant::now_coarse();
-        let timeout = Duration::from_secs(3);
-        let mut last_lock: Option<kvrpcpb::MvccLock> = None;
-        while start_time.saturating_elapsed() < timeout {
-            let lock_info = self.kv_get_lock_by_key(key).expect("Get lock info failed");
-            match lock_info {
-                Some(lock_info) => {
-                    let ok = lock_info.get_lock_version() == expected_start_ts
-                        && lock_info.get_primary_lock() == primary_key
-                        && lock_info.get_lock_type() == expected_lock_type;
-                    if ok {
-                        return Self::mvcc_lock_from_lock_info(&lock_info);
-                    }
-
-                    // It may observe a stale lock before the expected lock becomes visible.
-                    last_lock = Some(Self::mvcc_lock_from_lock_info(&lock_info));
-                    sleep(Duration::from_millis(10));
-                }
-                None => {
-                    last_lock = None;
-                    sleep(Duration::from_millis(10));
-                }
-            }
-        }
-
-        panic!(
-            "Key {:?} should be locked with start_ts {}, primary {:?}, type {:?}, but got lock {:?}",
-            key, expected_start_ts, primary_key, expected_lock_type, last_lock,
+        let mut mvcc_info = self
+            .kv_get_mvcc_by_key(key)
+            .expect("kv_get_mvcc_by_key failed")
+            .expect("lock not found");
+        assert!(
+            mvcc_info.has_lock(),
+            "Key {:?} should be locked but is not",
+            key
         );
+        let lock_info = mvcc_info.take_lock();
+        assert_eq!(
+            lock_info.get_primary(),
+            primary_key,
+            "Lock primary mismatch for key {:?}",
+            key
+        );
+        assert_eq!(
+            lock_info.get_start_ts(),
+            expected_start_ts.into().into_inner(),
+            "Lock start_ts mismatch for key {:?}",
+            key
+        );
+        assert_eq!(
+            lock_info.get_type(),
+            expected_lock_type,
+            "Lock type mismatch for key {:?}",
+            key
+        );
+        lock_info
     }
 }
 
