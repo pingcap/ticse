@@ -2321,6 +2321,43 @@ mod tests {
         }
     }
 
+    /// A unary `RequestHandler` that reports fixture scan statistics and
+    /// summary.
+    struct UnaryFixtureWithStats {
+        result: Option<Result<coppb::Response>>,
+        processed_size: usize,
+        process_time_ns: usize,
+    }
+
+    impl UnaryFixtureWithStats {
+        fn new(
+            result: Result<coppb::Response>,
+            processed_size: usize,
+            process_time_ns: usize,
+        ) -> Self {
+            Self {
+                result: Some(result),
+                processed_size,
+                process_time_ns,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RequestHandler for UnaryFixtureWithStats {
+        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+            self.result.take().unwrap().map(|x| x.into())
+        }
+
+        fn collect_scan_statistics(&mut self, dest: &mut crate::storage::Statistics) {
+            dest.processed_size += self.processed_size;
+        }
+
+        fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
+            dest.time_processed_ns += self.process_time_ns;
+        }
+    }
+
     /// A streaming `RequestHandler` that always produces a fixture.
     struct StreamFixture {
         result_len: usize,
@@ -2643,6 +2680,55 @@ mod tests {
                 .unwrap();
         assert_eq!(resp.get_data().len(), 0);
         assert!(!resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_handle_unary_request_lazy_remote_processed_metrics_from_source_path() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut req_ctx_inner = ReqContextInner::default_for_test();
+        req_ctx_inner.lazy_remote_pattern = Some("metrics-path".to_string());
+        let req_ctx: ReqContext = req_ctx_inner.into();
+
+        let size_count_before = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_count();
+        let dur_count_before = COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.get_sample_count();
+        let size_sum_before = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_sum();
+        let dur_sum_before = COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.get_sample_sum();
+
+        let handler_builder = Box::new(|_, _: &_| {
+            Ok(UnaryFixtureWithStats::new(
+                Ok(coppb::Response::default()),
+                4096,
+                5_000_000, // 5ms
+            )
+            .into_boxed())
+        });
+        let resp = block_on(copr.handle_unary_request(req_ctx, handler_builder)).unwrap();
+        assert!(resp.get_other_error().is_empty());
+
+        let size_count_after = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_count();
+        let dur_count_after = COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.get_sample_count();
+        let size_sum_after = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_sum();
+        let dur_sum_after = COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.get_sample_sum();
+
+        assert_eq!(size_count_after, size_count_before + 1);
+        assert_eq!(dur_count_after, dur_count_before + 1);
+        assert!(size_sum_after >= size_sum_before + 4096.0);
+        assert!(dur_sum_after >= dur_sum_before + 0.005);
     }
 
     #[test]
