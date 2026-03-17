@@ -407,8 +407,11 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
     let ticker = yatp_pool::TickerWrapper::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
     let props = tikv_util::thread_group::current_properties();
-    let total_thread_count = std::cmp::max(SysQuota::cpu_cores_quota().ceil() as usize, 1);
-    assert!(total_thread_count >= config.max_thread_count);
+    // The config thread count can exceed cpu quota when the cpu quota is low.
+    let total_thread_count = std::cmp::max(
+        SysQuota::cpu_cores_quota().ceil() as usize,
+        UNIFIED_READPOOL_MIN_CONCURRENCY,
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name_fn(move || {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -592,8 +595,13 @@ impl ReadPoolConfigRunner {
         }
     }
 
+    // only yatp support auto_adjust thread count.
+    fn support_auto_adjust(&self) -> bool {
+        matches!(&self.handle, ReadPoolHandle::Yatp { .. })
+    }
+
     fn adjust_pool_size(&mut self) {
-        if !self.auto_adjust
+        if !(self.auto_adjust && self.support_auto_adjust())
             || (self.cur_thread_count == self.max_thread_count
                 && self.core_thread_count == self.max_thread_count)
         {

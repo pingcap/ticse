@@ -25,6 +25,8 @@ const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
 const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
+// the minimal thread count of scheduler-worker-pool
+pub const SCHED_MIN_WORKER_POOL_SIZE: usize = 4;
 
 // According to "Little's law", assuming you can write 100MB per
 // second, and it takes about 100ms to process the write requests
@@ -165,7 +167,10 @@ impl Config {
             );
         };
         // max worker pool size should be at least 4.
-        let max_pool_size = std::cmp::max(4, SysQuota::cpu_cores_quota() as usize);
+        let max_pool_size = std::cmp::max(
+            SCHED_MIN_WORKER_POOL_SIZE,
+            SysQuota::cpu_cores_quota() as usize,
+        );
         if self.scheduler_worker_pool_size == 0 || self.scheduler_worker_pool_size > max_pool_size {
             return Err(
                 format!(

@@ -23,6 +23,7 @@ use tikv_util::{
 };
 
 use crate::storage::{
+    config::SCHED_MIN_WORKER_POOL_SIZE,
     kv::{Engine, FlowStatsReporter, Statistics, destroy_tls_engine, set_tls_engine},
     metrics::*,
     test_util::latest_feature_gate,
@@ -116,8 +117,10 @@ impl SchedPool {
         let engine = Arc::new(Mutex::new(engine));
         let thread_name_prefix = name_prefix.to_string();
         let props = tikv_util::thread_group::current_properties();
-        let max_pool_size = std::cmp::max(1, SysQuota::cpu_cores_quota().ceil() as usize);
-        assert!(max_pool_size >= pool_size);
+        let max_pool_size = std::cmp::max(
+            SCHED_MIN_WORKER_POOL_SIZE,
+            SysQuota::cpu_cores_quota().ceil() as usize,
+        );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name_fn(move || {
                 static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);

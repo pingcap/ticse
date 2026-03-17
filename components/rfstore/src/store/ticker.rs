@@ -152,7 +152,13 @@ impl Ticker {
             return;
         }
         // reset next run_at if the interval decreases.
-        sched.run_at = std::cmp::min(sched.run_at, self.tick + interval);
+        let new_run_at = if sched.run_at <= self.tick {
+            self.tick + interval
+        } else {
+            std::cmp::min(sched.run_at, self.tick + interval)
+        };
+
+        sched.run_at = new_run_at;
     }
 }
 
