@@ -9385,6 +9385,55 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, tidb_key);
         assert_eq!(entries[0].txn, 30);
+
+        ctx.set_api_version(ApiVersion::V1);
+        let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, tidb_key);
+        assert_eq!(entries[0].txn, 30);
+    }
+
+    #[test]
+    fn test_dump_wait_for_entries_api_v1() {
+        fn key_in_keyspace(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+            let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            key.extend_from_slice(suffix);
+            key
+        }
+
+        let keyspace_1 = 0x0002_0304;
+        let keyspace_2 = 0x0002_0305;
+        let key_1 = key_in_keyspace(keyspace_1, b"k1");
+        let key_2 = key_in_keyspace(keyspace_2, b"k2");
+        let tidb_key = b"t_a".to_vec();
+        let entries = vec![
+            make_wait_for_entry(10, 1, key_1.clone()),
+            make_wait_for_entry(20, 2, key_2.clone()),
+            make_wait_for_entry(30, 3, tidb_key.clone()),
+        ];
+
+        let storage_v1 = TestStorageBuilder::<RocksEngine, _, ApiV1>::from_engine_and_lock_mgr(
+            TestEngineBuilder::new()
+                .api_version(ApiVersion::V1)
+                .build()
+                .unwrap(),
+            DumpWaitForEntriesLockMgr::new(entries.clone()),
+        )
+        .build()
+        .unwrap();
+
+        let mut ctx = Context::default();
+        ctx.set_api_version(ApiVersion::V1);
+        ctx.set_keyspace_id(keyspace_1);
+        let dump_entries = dump_wait_for_entries(&storage_v1, &ctx).unwrap();
+        assert_eq!(dump_entries, entries);
+
+        ctx.set_api_version(ApiVersion::V2);
+        let err = dump_wait_for_entries(&storage_v1, &ctx).unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            error_code::storage::API_VERSION_NOT_MATCHED
+        );
     }
 
     // Test whether `Storage` sends right wait-for-lock msgs to `LockManager`.

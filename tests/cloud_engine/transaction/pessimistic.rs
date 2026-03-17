@@ -437,31 +437,31 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
         let key_2 = i_to_key_with_keyspace(KEYSPACE_2)(2);
         let lock_ttl = 10_000;
 
-        let holder_1_start_ts = client.get_ts();
-        let holder_1_for_update_ts = client.get_ts();
+        let txn_1_start_ts = client.get_ts();
+        let txn_1_for_update_ts = client.get_ts();
         client
             .kv_pessimistic_lock(
                 key_1.clone().into(),
                 vec![key_1.clone().into()],
-                holder_1_start_ts,
+                txn_1_start_ts,
                 lock_ttl,
-                holder_1_for_update_ts,
+                txn_1_for_update_ts,
                 None,
             )
-            .expect("holder in keyspace 1 should lock successfully");
+            .unwrap();
 
-        let holder_2_start_ts = client.get_ts();
-        let holder_2_for_update_ts = client.get_ts();
+        let txn_2_start_ts = client.get_ts();
+        let txn_2_for_update_ts = client.get_ts();
         client
             .kv_pessimistic_lock(
                 key_2.clone().into(),
                 vec![key_2.clone().into()],
-                holder_2_start_ts,
+                txn_2_start_ts,
                 lock_ttl,
-                holder_2_for_update_ts,
+                txn_2_for_update_ts,
                 None,
             )
-            .expect("holder in keyspace 2 should lock successfully");
+            .unwrap();
 
         if pipelined {
             thread::sleep(Duration::from_millis(100));
@@ -470,24 +470,24 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
             &mut client,
             &key_1,
             &key_1,
-            holder_1_start_ts,
+            txn_1_start_ts,
             LockType::Pessimistic,
         );
         must_locked_with_properties(
             &mut client,
             &key_2,
             &key_2,
-            holder_2_start_ts,
+            txn_2_start_ts,
             LockType::Pessimistic,
         );
 
-        let waiter_1 = {
-            let mut waiter_client = client.clone();
+        let txn_3 = {
+            let mut txn_3_client = client.clone();
             let key = key_1.clone();
             thread::spawn(move || {
-                let start_ts = waiter_client.get_ts();
-                let for_update_ts = waiter_client.get_ts();
-                let res = waiter_client.kv_pessimistic_lock(
+                let start_ts = txn_3_client.get_ts();
+                let for_update_ts = txn_3_client.get_ts();
+                let res = txn_3_client.kv_pessimistic_lock(
                     key.clone().into(),
                     vec![key.clone().into()],
                     start_ts,
@@ -499,13 +499,13 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
             })
         };
 
-        let waiter_2 = {
-            let mut waiter_client = client.clone();
+        let txn_4 = {
+            let mut txn_4_client = client.clone();
             let key = key_2.clone();
             thread::spawn(move || {
-                let start_ts = waiter_client.get_ts();
-                let for_update_ts = waiter_client.get_ts();
-                let res = waiter_client.kv_pessimistic_lock(
+                let start_ts = txn_4_client.get_ts();
+                let for_update_ts = txn_4_client.get_ts();
+                let res = txn_4_client.kv_pessimistic_lock(
                     key.clone().into(),
                     vec![key.clone().into()],
                     start_ts,
@@ -545,9 +545,9 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
             entries_2
         );
         assert_eq!(entries_1[0].key, key_1);
-        assert_eq!(entries_1[0].wait_for_txn, holder_1_start_ts.into_inner());
+        assert_eq!(entries_1[0].wait_for_txn, txn_1_start_ts.into_inner());
         assert_eq!(entries_2[0].key, key_2);
-        assert_eq!(entries_2[0].wait_for_txn, holder_2_start_ts.into_inner());
+        assert_eq!(entries_2[0].wait_for_txn, txn_2_start_ts.into_inner());
         assert!(get_lock_wait_info_entries(&client, store_id, NULL_KEYSPACE_ID).is_empty());
 
         client
@@ -558,9 +558,9 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
                     value: vec![].into(),
                     assertion: Assertion::None,
                 }]),
-                holder_1_start_ts,
+                txn_1_start_ts,
             )
-            .expect("holder in keyspace 1 should rollback successfully");
+            .unwrap();
         client
             .kv_rollback(
                 TxnMutations::from_normal(vec![Mutation {
@@ -569,20 +569,18 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
                     value: vec![].into(),
                     assertion: Assertion::None,
                 }]),
-                holder_2_start_ts,
+                txn_2_start_ts,
             )
-            .expect("holder in keyspace 2 should rollback successfully");
+            .unwrap();
 
-        let (_, waiter_1_res) = waiter_1.join().unwrap();
-        let (_, waiter_2_res) = waiter_2.join().unwrap();
-        let (_, waiter_1_errors) =
-            waiter_1_res.expect("waiter in keyspace 1 should wake up with conflict");
-        let (_, waiter_2_errors) =
-            waiter_2_res.expect("waiter in keyspace 2 should wake up with conflict");
-        assert_eq!(waiter_1_errors.len(), 1);
-        assert_eq!(waiter_2_errors.len(), 1);
-        assert!(waiter_1_errors[0].has_conflict(), "{:?}", waiter_1_errors);
-        assert!(waiter_2_errors[0].has_conflict(), "{:?}", waiter_2_errors);
+        let (_, txn_3_res) = txn_3.join().unwrap();
+        let (_, txn_4_res) = txn_4.join().unwrap();
+        let (_, txn_3_errors) = txn_3_res.unwrap();
+        let (_, txn_4_errors) = txn_4_res.unwrap();
+        assert_eq!(txn_3_errors.len(), 1);
+        assert_eq!(txn_4_errors.len(), 1);
+        assert!(txn_3_errors[0].has_conflict(), "{:?}", txn_3_errors);
+        assert!(txn_4_errors[0].has_conflict(), "{:?}", txn_4_errors);
 
         cluster.stop();
     }
