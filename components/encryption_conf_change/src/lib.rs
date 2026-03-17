@@ -191,18 +191,6 @@ pub struct PdKeyspaceEncryptionStatus {
     pub encryption_meta_job_owner_store_id: Option<u64>,
 }
 
-/// Prepared PD state for a gen-meta request.
-///
-/// `pd_before` is the actual state currently stored in PD and is used for the
-/// compare-and-patch update. `effective_current_file_id` is the stable
-/// encryption meta file id that rollout should treat as current. It may come
-/// from the anchor region when PD has not backfilled `current_file_id` yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PreparedGenMetaPdState {
-    pd_before: PdEncryptionMetaState,
-    effective_current_file_id: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyspaceEncryptionMetaId {
     /// Keyspace is not encrypted in the selected (stable/latest) view.
@@ -391,32 +379,15 @@ impl EncryptionConfChangeManager {
         })
     }
 
-    fn load_pd_state_for_gen_meta(
+    async fn resolve_effective_current_file_id_for_gen_meta(
         &self,
-        keyspace_id: u32,
-    ) -> Result<PdKeyspaceEncryptionStatus, EncryptionConfChangeError> {
-        let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
-        let before = status.meta_state;
-        if before.next_file_id != 0 {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "keyspace {} already has a pending conf change: current_file_id={}, next_file_id={}",
-                keyspace_id, before.current_file_id, before.next_file_id
-            )));
-        }
-
-        Ok(status)
-    }
-
-    async fn prepare_pd_state_for_gen_meta(
-        &self,
-        status: PdKeyspaceEncryptionStatus,
+        status: &PdKeyspaceEncryptionStatus,
         mode: &EncryptionMetaGenMode,
         security_mgr: &SecurityManager,
         http_client: &HttpClient,
         first_region: &KeyspaceFirstRegion,
-    ) -> Result<PreparedGenMetaPdState, EncryptionConfChangeError> {
-        let pd_before = status.meta_state;
-        let mut effective_current_file_id = pd_before.current_file_id;
+    ) -> Result<u64, EncryptionConfChangeError> {
+        let mut effective_current_file_id = status.meta_state.current_file_id;
 
         // Keyspaces created with CMEK already have shard-level encryption meta,
         // but PD may still show `current_file_id=0` until the first explicit
@@ -424,7 +395,7 @@ impl EncryptionConfChangeManager {
         // file id from the anchor region and feed that into the existing
         // current/next rollout state machine.
         if matches!(mode, EncryptionMetaGenMode::RotateDataKey { .. })
-            && pd_before.current_file_id == 0
+            && effective_current_file_id == 0
         {
             let cmek_enabled = status
                 .encryption_config
@@ -437,8 +408,8 @@ impl EncryptionConfChangeManager {
                 )));
             }
 
-            let current_meta = self
-                .load_region_encryption_meta(
+            effective_current_file_id = self
+                .request_get_region_meta(
                     security_mgr,
                     http_client,
                     &first_region.store_status_addr,
@@ -446,13 +417,9 @@ impl EncryptionConfChangeManager {
                     first_region.region_id,
                 )
                 .await?;
-            effective_current_file_id = current_meta.get_current().get_file_id();
         }
 
-        Ok(PreparedGenMetaPdState {
-            pd_before,
-            effective_current_file_id,
-        })
+        Ok(effective_current_file_id)
     }
 
     fn build_pd_http_client(&self) -> Result<PdHttpContext, EncryptionConfChangeError> {
@@ -529,14 +496,14 @@ impl EncryptionConfChangeManager {
         .await
     }
 
-    async fn load_region_encryption_meta(
+    async fn request_get_region_meta(
         &self,
         security_mgr: &SecurityManager,
         http_client: &HttpClient,
         store_status_addr: &str,
         keyspace_id: u32,
         region_id: u64,
-    ) -> Result<EncryptionMeta, EncryptionConfChangeError> {
+    ) -> Result<u64, EncryptionConfChangeError> {
         let uri = build_uri(
             security_mgr,
             store_status_addr,
@@ -576,14 +543,6 @@ impl EncryptionConfChangeManager {
                 region_id, e
             ))
         })?;
-        if meta.get_keyspace_id() != keyspace_id {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "region {} encryption meta belongs to keyspace {}, not keyspace {}",
-                region_id,
-                meta.get_keyspace_id(),
-                keyspace_id
-            )));
-        }
         if meta.get_current().get_file_id() == 0 {
             return Err(EncryptionConfChangeError::failed(format!(
                 "region {} returned encryption meta with current.file_id=0",
@@ -591,20 +550,18 @@ impl EncryptionConfChangeManager {
             )));
         }
 
-        Ok(meta)
+        Ok(meta.get_current().get_file_id())
     }
 
     async fn apply_gen_meta_to_pd(
         &self,
         keyspace_id: u32,
-        prepared_pd: PreparedGenMetaPdState,
+        pd_before: PdEncryptionMetaState,
+        effective_current_file_id: u64,
         owner_store_id: u64,
         mode: &EncryptionMetaGenMode,
         gen_resp: EncryptionMetaGenResponse,
     ) -> Result<GenMetaResult, EncryptionConfChangeError> {
-        let pd_before = prepared_pd.pd_before;
-        let effective_current_file_id = prepared_pd.effective_current_file_id;
-
         // Persist the generated file ID into PD keyspace config as `next_file_id`, and
         // record `owner_store_id` so subsequent rollout requests can be routed
         // to a single owner.
@@ -700,13 +657,21 @@ impl EncryptionConfChangeManager {
         let GenMetaRequest { keyspace_id, mode } = req;
 
         let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
-        let status = self.load_pd_state_for_gen_meta(keyspace_id)?;
+        let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
+        let pd_before = status.meta_state;
+        if pd_before.next_file_id != 0 {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "keyspace {} already has a pending conf change: current_file_id={}, next_file_id={}",
+                keyspace_id, pd_before.current_file_id, pd_before.next_file_id
+            )));
+        }
+
         let first_region = self
             .resolve_first_region_of_keyspace(pd_client.as_ref(), keyspace_id)
             .await?;
-        let prepared_pd = self
-            .prepare_pd_state_for_gen_meta(
-                status,
+        let effective_current_file_id = self
+            .resolve_effective_current_file_id_for_gen_meta(
+                &status,
                 &mode,
                 security_mgr.as_ref(),
                 &http_client,
@@ -726,7 +691,8 @@ impl EncryptionConfChangeManager {
 
         self.apply_gen_meta_to_pd(
             keyspace_id,
-            prepared_pd,
+            pd_before,
+            effective_current_file_id,
             first_region.store_id,
             &mode,
             gen_resp,
