@@ -316,6 +316,13 @@ pub(crate) fn spawn_restore_keyspace(
                         warn!("{} meet RfengineHttpError, retry", tag; "err" => ?err);
                         continue 'inner_retry;
                     }
+                    Err(Error::SpitRegionsError(err)) => {
+                        // `split_regions_with_retry` is not stable itself. Retry.
+                        // TODO: improve the stability of `split_regions_with_retry`, and remove
+                        // this retry.
+                        warn!("{} meet SpitRegionsError, retry", tag; "err" => ?err);
+                        continue 'inner_retry;
+                    }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
                 };
                 keyspace_manager.restore_keyspace(&tag, backup, target_keyspace);
