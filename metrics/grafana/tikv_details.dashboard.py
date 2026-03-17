@@ -4675,7 +4675,11 @@ def CoprocessorDetail() -> RowPanel:
         [
             graph_panel(
                 title="Remote Offload Decisions",
-                description="Remote offload decisions grouped by decision and reason",
+                description=(
+                    "Final routing decisions in try_remote_dag_handler. "
+                    "decision: local|offload; reason: final blocking/pass reason. "
+                    "Use this panel for end-result attribution."
+                ),
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
@@ -4690,7 +4694,11 @@ def CoprocessorDetail() -> RowPanel:
             ),
             graph_panel(
                 title="Lazy Should Offload Checks",
-                description="Lazy remote should_offload check results",
+                description=(
+                    "Output of lazy pattern should_offload() pre-check only. "
+                    "result: true|false from lazy history/threshold logic. "
+                    "This is not the final offload result."
+                ),
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
@@ -4725,34 +4733,38 @@ def CoprocessorDetail() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel_histogram_quantiles(
+            heatmap_panel(
                 title="Lazy Remote Processed Size",
                 description="Processed size distribution for lazy remote pattern",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                metric="tikv_coprocessor_remote_lazy_processed_size_bytes",
-                hide_count=True,
+                yaxis=yaxis(format=UNITS.BYTES_IEC),
+                metric="tikv_coprocessor_remote_lazy_processed_size_bytes_bucket",
             ),
-            graph_panel_histogram_quantiles(
+            heatmap_panel(
                 title="Lazy Remote Processed Duration",
                 description="Processed duration distribution for lazy remote pattern",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_coprocessor_remote_lazy_processed_duration_seconds",
-                hide_count=True,
+                yaxis=yaxis(format=UNITS.SECONDS),
+                metric="tikv_coprocessor_remote_lazy_processed_duration_seconds_bucket",
             ),
         ]
     )
     layout.row(
         [
             graph_panel_histogram_quantiles(
-                title="Lazy Remote Avg Size",
-                description="Average processed size distribution in lazy remote pattern stats",
+                title="Lazy Remote Window Mean Size",
+                description=(
+                    "Sliding-window mean processed size used by lazy "
+                    "should_offload decision"
+                ),
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 metric="tikv_coprocessor_remote_lazy_avg_size_bytes",
                 hide_count=True,
             ),
             graph_panel_histogram_quantiles(
-                title="Lazy Remote Avg Duration",
-                description="Average processed duration distribution in lazy remote pattern stats",
+                title="Lazy Remote Window Mean Duration",
+                description=(
+                    "Sliding-window mean processed duration used by lazy "
+                    "should_offload decision"
+                ),
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 metric="tikv_coprocessor_remote_lazy_avg_duration_seconds",
                 hide_count=True,
