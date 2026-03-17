@@ -2,12 +2,35 @@
 
 use std::{thread, time::Duration};
 
-use kvproto::kvrpcpb::{Assertion, Op};
+use kvproto::{
+    deadlock::WaitForEntry,
+    kvrpcpb::{ApiVersion, Assertion, Context, GetLockWaitInfoRequest, Op},
+};
 use test_cloud_server::{client::TxnMutations, util::Mutation, ServerCluster};
-use txn_types::{LockType, WriteType};
+use txn_types::{LockType, WriteType, NULL_KEYSPACE_ID};
 
 use super::{helper::*, util::*};
-use crate::{alloc_node_id_vec, i_to_key, i_to_val};
+use crate::{alloc_node_id_vec, i_to_key, i_to_key_with_keyspace, i_to_val};
+
+fn get_lock_wait_info_entries(
+    client: &test_cloud_server::client::ClusterClient,
+    store_id: u64,
+    keyspace_id: u32,
+) -> Vec<WaitForEntry> {
+    let kv_client = client.get_kv_client(store_id);
+    let mut ctx = Context::default();
+    ctx.set_api_version(ApiVersion::V2);
+    ctx.set_keyspace_id(keyspace_id);
+
+    let mut req = GetLockWaitInfoRequest::default();
+    req.set_context(ctx);
+
+    kv_client
+        .get_lock_wait_info(&req)
+        .unwrap()
+        .take_entries()
+        .into_vec()
+}
 
 #[test]
 fn test_pes_acquire_lock_single_new_key_then_commit() {
@@ -392,6 +415,177 @@ fn test_lock_waiting() {
         ); ok!()),
     ];
     run_test_cases(cases);
+}
+
+#[test]
+fn test_get_lock_wait_info_filters_by_keyspace() {
+    test_util::init_log_for_test();
+    const KEYSPACE_1: u32 = 42;
+    const KEYSPACE_2: u32 = 43;
+
+    for pipelined in [true, false] {
+        let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+            cfg.pessimistic_txn.pipelined = pipelined;
+        });
+        cluster.wait_region_replicated(&[], 1);
+
+        let mut client = cluster.new_client();
+        client.split_keyspace(KEYSPACE_1);
+        client.split_keyspace(KEYSPACE_2);
+
+        let key_1 = i_to_key_with_keyspace(KEYSPACE_1)(1);
+        let key_2 = i_to_key_with_keyspace(KEYSPACE_2)(2);
+        let lock_ttl = 10_000;
+
+        let holder_1_start_ts = client.get_ts();
+        let holder_1_for_update_ts = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                key_1.clone().into(),
+                vec![key_1.clone().into()],
+                holder_1_start_ts,
+                lock_ttl,
+                holder_1_for_update_ts,
+                None,
+            )
+            .expect("holder in keyspace 1 should lock successfully");
+
+        let holder_2_start_ts = client.get_ts();
+        let holder_2_for_update_ts = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                key_2.clone().into(),
+                vec![key_2.clone().into()],
+                holder_2_start_ts,
+                lock_ttl,
+                holder_2_for_update_ts,
+                None,
+            )
+            .expect("holder in keyspace 2 should lock successfully");
+
+        if pipelined {
+            thread::sleep(Duration::from_millis(100));
+        }
+        must_locked_with_properties(
+            &mut client,
+            &key_1,
+            &key_1,
+            holder_1_start_ts,
+            LockType::Pessimistic,
+        );
+        must_locked_with_properties(
+            &mut client,
+            &key_2,
+            &key_2,
+            holder_2_start_ts,
+            LockType::Pessimistic,
+        );
+
+        let waiter_1 = {
+            let mut waiter_client = client.clone();
+            let key = key_1.clone();
+            thread::spawn(move || {
+                let start_ts = waiter_client.get_ts();
+                let for_update_ts = waiter_client.get_ts();
+                let res = waiter_client.kv_pessimistic_lock(
+                    key.clone().into(),
+                    vec![key.clone().into()],
+                    start_ts,
+                    lock_ttl,
+                    for_update_ts,
+                    Some(5000),
+                );
+                (start_ts, res)
+            })
+        };
+
+        let waiter_2 = {
+            let mut waiter_client = client.clone();
+            let key = key_2.clone();
+            thread::spawn(move || {
+                let start_ts = waiter_client.get_ts();
+                let for_update_ts = waiter_client.get_ts();
+                let res = waiter_client.kv_pessimistic_lock(
+                    key.clone().into(),
+                    vec![key.clone().into()],
+                    start_ts,
+                    lock_ttl,
+                    for_update_ts,
+                    Some(5000),
+                );
+                (start_ts, res)
+            })
+        };
+
+        let store_id = client.get_stores()[0];
+        let (entries_1, entries_2) = {
+            let mut entries_1 = Vec::new();
+            let mut entries_2 = Vec::new();
+            for _ in 0..200 {
+                thread::sleep(Duration::from_millis(25));
+                entries_1 = get_lock_wait_info_entries(&client, store_id, KEYSPACE_1);
+                entries_2 = get_lock_wait_info_entries(&client, store_id, KEYSPACE_2);
+                if entries_1.len() == 1 && entries_2.len() == 1 {
+                    break;
+                }
+            }
+            (entries_1, entries_2)
+        };
+
+        assert_eq!(
+            entries_1.len(),
+            1,
+            "keyspace 1 wait entries: {:?}",
+            entries_1
+        );
+        assert_eq!(
+            entries_2.len(),
+            1,
+            "keyspace 2 wait entries: {:?}",
+            entries_2
+        );
+        assert_eq!(entries_1[0].key, key_1);
+        assert_eq!(entries_1[0].wait_for_txn, holder_1_start_ts.into_inner());
+        assert_eq!(entries_2[0].key, key_2);
+        assert_eq!(entries_2[0].wait_for_txn, holder_2_start_ts.into_inner());
+        assert!(get_lock_wait_info_entries(&client, store_id, NULL_KEYSPACE_ID).is_empty());
+
+        client
+            .kv_rollback(
+                TxnMutations::from_normal(vec![Mutation {
+                    op: Op::PessimisticLock,
+                    key: key_1.clone().into(),
+                    value: vec![].into(),
+                    assertion: Assertion::None,
+                }]),
+                holder_1_start_ts,
+            )
+            .expect("holder in keyspace 1 should rollback successfully");
+        client
+            .kv_rollback(
+                TxnMutations::from_normal(vec![Mutation {
+                    op: Op::PessimisticLock,
+                    key: key_2.clone().into(),
+                    value: vec![].into(),
+                    assertion: Assertion::None,
+                }]),
+                holder_2_start_ts,
+            )
+            .expect("holder in keyspace 2 should rollback successfully");
+
+        let (_, waiter_1_res) = waiter_1.join().unwrap();
+        let (_, waiter_2_res) = waiter_2.join().unwrap();
+        let (_, waiter_1_errors) =
+            waiter_1_res.expect("waiter in keyspace 1 should wake up with conflict");
+        let (_, waiter_2_errors) =
+            waiter_2_res.expect("waiter in keyspace 2 should wake up with conflict");
+        assert_eq!(waiter_1_errors.len(), 1);
+        assert_eq!(waiter_2_errors.len(), 1);
+        assert!(waiter_1_errors[0].has_conflict(), "{:?}", waiter_1_errors);
+        assert!(waiter_2_errors[0].has_conflict(), "{:?}", waiter_2_errors);
+
+        cluster.stop();
+    }
 }
 
 #[test]

@@ -80,6 +80,7 @@ use engine_traits::{raw_ttl::ttl_to_expire_ts, CfName, CF_DEFAULT, CF_LOCK, CF_W
 use futures::prelude::*;
 use hex;
 use kvproto::{
+    deadlock::WaitForEntry,
     kvrpcpb::{
         ApiVersion, ChecksumAlgorithm, CommandPri, Context, GetRequest, IsolationLevel, KeyRange,
         LockInfo, RawGetRequest,
@@ -120,7 +121,6 @@ pub use self::{
 };
 use crate::{
     read_pool::{ReadPool, ReadPoolHandle},
-    server::lock_manager::waiter_manager,
     storage::{
         config::Config,
         kv::{with_tls_engine, Modify, WriteData},
@@ -318,8 +318,31 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.concurrency_manager.clone()
     }
 
-    pub fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.sched.dump_wait_for_entries(cb);
+    pub fn dump_wait_for_entries(&self, ctx: &Context, cb: Callback<Vec<WaitForEntry>>) {
+        let res = Self::check_api_version(
+            self.api_version,
+            ctx.api_version,
+            CommandKind::get_lock_wait_info,
+            Vec::<&[u8]>::new(),
+        );
+        if let Err(e) = res {
+            cb(Err(e));
+            return;
+        }
+        let requested_keyspace = match self.api_version {
+            ApiVersion::V2 if ctx.keyspace_id != txn_types::NULL_KEYSPACE_ID => {
+                Some(ctx.keyspace_id)
+            }
+            _ => None,
+        };
+        let filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>> = match self.api_version {
+            ApiVersion::V2 => Some(Box::new(move |entry: &WaitForEntry| -> bool {
+                ApiV2::get_u32_keyspace_id_by_key(&entry.key) == requested_keyspace
+            })),
+            ApiVersion::V1 | ApiVersion::V1ttl => None,
+        };
+        self.sched
+            .dump_wait_for_entries(filter, Box::new(|res| cb(Ok(res))));
     }
 
     /// Get a snapshot of `engine`.
@@ -3905,6 +3928,7 @@ mod tests {
     use errors::extract_key_error;
     use futures::executor::block_on;
     use kvproto::{
+        deadlock::WaitForEntry,
         kvrpcpb::{Assertion, AssertionLevel, CommandPri, Op, PrewriteRequestPessimisticAction::*},
         metapb::RegionEpoch,
     };
@@ -3925,6 +3949,7 @@ mod tests {
     use crate::{
         config::TitanDbConfig,
         coprocessor::checksum_crc64_xor,
+        server::lock_manager::waiter_manager,
         storage::{
             config::BlockCacheConfig,
             kv::{
@@ -9224,9 +9249,142 @@ mod tests {
             self.has_waiter.load(Ordering::Relaxed)
         }
 
-        fn dump_wait_for_entries(&self, _cb: waiter_manager::Callback) {
+        fn dump_wait_for_entries(
+            &self,
+            _filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+            _cb: waiter_manager::Callback,
+        ) {
             unimplemented!()
         }
+    }
+
+    #[derive(Clone)]
+    struct DumpWaitForEntriesLockMgr {
+        entries: Arc<Mutex<Vec<WaitForEntry>>>,
+    }
+
+    impl DumpWaitForEntriesLockMgr {
+        fn new(entries: Vec<WaitForEntry>) -> Self {
+            Self {
+                entries: Arc::new(Mutex::new(entries)),
+            }
+        }
+    }
+
+    impl LockManager for DumpWaitForEntriesLockMgr {
+        fn allocate_token(&self) -> LockWaitToken {
+            LockWaitToken(Some(1))
+        }
+
+        fn wait_for(
+            &self,
+            _token: LockWaitToken,
+            _region_id: u64,
+            _region_epoch: RegionEpoch,
+            _term: u64,
+            _start_ts: TimeStamp,
+            _wait_info: KeyLockWaitInfo,
+            _is_first_lock: bool,
+            _timeout: Option<WaitTimeout>,
+            _cancel_callback: CancellationCallback,
+            _diag_ctx: DiagnosticContext,
+        ) {
+            unimplemented!()
+        }
+
+        fn update_wait_for(&self, _updated_items: Vec<UpdateWaitForEvent>) {}
+
+        fn remove_lock_wait(&self, _token: LockWaitToken) {}
+
+        fn has_waiter(&self) -> bool {
+            !self.entries.lock().is_empty()
+        }
+
+        fn dump_wait_for_entries(
+            &self,
+            filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+            cb: waiter_manager::Callback,
+        ) {
+            let entries = self
+                .entries
+                .lock()
+                .clone()
+                .into_iter()
+                .filter(|entry| filter.as_ref().map(|f| f(entry)).unwrap_or(true))
+                .collect();
+            cb(entries)
+        }
+    }
+
+    fn make_wait_for_entry(txn: u64, wait_for_txn: u64, key: Vec<u8>) -> WaitForEntry {
+        let mut entry = WaitForEntry::default();
+        entry.set_txn(txn);
+        entry.set_wait_for_txn(wait_for_txn);
+        entry.set_key(key);
+        entry
+    }
+
+    fn dump_wait_for_entries<E: Engine, L: LockManager, F: KvFormat>(
+        storage: &Storage<E, L, F>,
+        ctx: &Context,
+    ) -> Result<Vec<WaitForEntry>> {
+        let (tx, rx) = channel();
+        storage.dump_wait_for_entries(
+            ctx,
+            Box::new(move |res| {
+                tx.send(res).unwrap();
+            }),
+        );
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn test_dump_wait_for_entries_filters_by_keyspace() {
+        fn key_in_keyspace(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+            let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            key.extend_from_slice(suffix);
+            key
+        }
+
+        let keyspace_1 = 0x0002_0304;
+        let keyspace_2 = 0x0002_0305;
+        let key_1 = key_in_keyspace(keyspace_1, b"k1");
+        let key_2 = key_in_keyspace(keyspace_2, b"k2");
+        let tidb_key = b"t_a".to_vec();
+
+        let storage = TestStorageBuilder::<RocksEngine, _, ApiV2>::from_engine_and_lock_mgr(
+            TestEngineBuilder::new()
+                .api_version(ApiVersion::V2)
+                .build()
+                .unwrap(),
+            DumpWaitForEntriesLockMgr::new(vec![
+                make_wait_for_entry(10, 1, key_1.clone()),
+                make_wait_for_entry(20, 2, key_2.clone()),
+                make_wait_for_entry(30, 3, tidb_key.clone()),
+            ]),
+        )
+        .build()
+        .unwrap();
+
+        let mut ctx = Context::default();
+        ctx.set_api_version(ApiVersion::V2);
+        ctx.set_keyspace_id(keyspace_1);
+        let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, key_1);
+        assert_eq!(entries[0].txn, 10);
+
+        ctx.set_keyspace_id(keyspace_2);
+        let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, key_2);
+        assert_eq!(entries[0].txn, 20);
+
+        ctx.set_keyspace_id(txn_types::NULL_KEYSPACE_ID);
+        let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, tidb_key);
+        assert_eq!(entries[0].txn, 30);
     }
 
     // Test whether `Storage` sends right wait-for-lock msgs to `LockManager`.

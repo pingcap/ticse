@@ -42,6 +42,7 @@ use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{compat::Future01CompatExt, StreamExt};
 use kvproto::{
+    deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
     pdpb::QueryKind,
 };
@@ -469,8 +470,12 @@ impl<L: LockManager> SchedulerInner<L> {
         Ok(None)
     }
 
-    fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.lock_mgr.dump_wait_for_entries(cb);
+    fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
+        self.lock_mgr.dump_wait_for_entries(filter, cb);
     }
 
     fn scale_pool_size(&self, pool_size: usize) {
@@ -594,8 +599,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
     }
 
-    pub fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.inner.dump_wait_for_entries(cb);
+    pub fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
+        self.inner.dump_wait_for_entries(filter, cb);
     }
 
     pub fn scale_pool_size(&self, pool_size: usize) {
