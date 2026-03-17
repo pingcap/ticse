@@ -4734,6 +4734,94 @@ def CoprocessorDetail() -> RowPanel:
             metric="tikv_coprocessor_mem_lock_check_duration_seconds",
         ),
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Offload Decisions",
+                description="Remote offload decisions grouped by decision and reason",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_offload_decision_total",
+                            by_labels=["decision", "reason"],
+                        ),
+                        legend_format="{{decision}}-{{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Lazy Should Offload Checks",
+                description="Lazy remote should_offload check results",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_lazy_should_offload_total",
+                            by_labels=["result"],
+                        ),
+                        legend_format="{{result}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Remote Blocks Estimated Size",
+                description="Estimated block size distribution for remote offload",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="tikv_coprocessor_remote_blocks_estimated_size_bytes",
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Remote Blocks Threshold Size",
+                description="Threshold block size distribution for remote offload",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="tikv_coprocessor_remote_blocks_threshold_size_bytes",
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Lazy Remote Processed Size",
+                description="Processed size distribution for lazy remote pattern",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="tikv_coprocessor_remote_lazy_processed_size_bytes",
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Lazy Remote Processed Duration",
+                description="Processed duration distribution for lazy remote pattern",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_coprocessor_remote_lazy_processed_duration_seconds",
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Lazy Remote Avg Size",
+                description="Average processed size distribution in lazy remote pattern stats",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="tikv_coprocessor_remote_lazy_avg_size_bytes",
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="Lazy Remote Avg Duration",
+                description="Average processed duration distribution in lazy remote pattern stats",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_coprocessor_remote_lazy_avg_duration_seconds",
+                hide_count=True,
+            ),
+        ]
+    )
     return layout.row_panel
 
 
