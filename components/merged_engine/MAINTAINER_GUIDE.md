@@ -144,6 +144,9 @@
 - Truncation is allowed only when `synced_index` has passed the commit index
   that justified the upstream truncation.
 - Regions with dependents are not truncated to avoid breaking parent recovery.
+- If truncation is skipped because dependents still exist, the region is
+  re-queued so truncation is retried in later `sync_merged` rounds even
+  without new WAL for that region.
 - Truncation respects the persisted log index and never truncates beyond it.
 
 ### Why dependents block truncation

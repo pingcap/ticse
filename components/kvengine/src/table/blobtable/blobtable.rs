@@ -5,6 +5,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::BlobCreate;
+use schema::schema::StorageClass;
 
 use super::{BlobRef, builder::*};
 use crate::{
@@ -352,6 +353,13 @@ impl BlobTable {
         } else {
             true
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_storage_class_ia(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| file.storage_class() == StorageClass::Ia)
     }
 
     pub fn get_remote_segments(

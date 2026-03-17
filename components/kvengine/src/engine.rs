@@ -757,9 +757,14 @@ impl EngineCore {
     }
 
     pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
+        // Refresh states before insert. Otherwise, Peer::update_buckets will get
+        // incorrect estimated size.
+        // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4769
+        shard.refresh_states();
         self.insert_shard(shard.clone());
-        // Refresh after insert. Otherwise, compaction may fail to get the new shard.
-        self.refresh_shard_states(&shard);
+        // Trigger compact after insert. Otherwise, compaction may fail to get the new
+        // shard.
+        self.try_trigger_compact(&shard);
     }
 
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
@@ -1176,7 +1181,10 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.try_trigger_compact(shard);
+    }
 
+    fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
@@ -1407,7 +1415,7 @@ pub fn new_tmp_filename(file_id: u64, tmp_id: u64) -> PathBuf {
 }
 
 pub fn new_blob_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.blob", file_id))
+    PathBuf::from(format!("{:016x}{}", file_id, BLOB_FILE_SUFFIX))
 }
 
 pub fn new_schema_filename(file_id: u64) -> PathBuf {
@@ -1434,6 +1442,7 @@ pub fn new_fts_dedicated_filename(file_id: u64) -> PathBuf {
 ///
 /// This function attempts to parse file_id from various file types:
 /// - SST files: `{file_id}.sst`
+/// - Blob files: `{file_id}.blob`
 /// - Columnar files: `{file_id}.col`
 /// - Schema files: `{file_id}.schema`
 /// - Vector index files: `{file_id}.vec`
@@ -1467,6 +1476,7 @@ pub fn parse_file_id_from_path(path: &std::path::Path) -> Option<u64> {
     // Try generic suffix parsing for remaining types
     // Note: TEMP_FILE_SUFFIX is already handled above, so we don't include it here
     [
+        BLOB_FILE_SUFFIX,
         COLUMNAR_FILE_SUFFIX,
         VECTOR_INDEX_FILE_SUFFIX,
         SCHEMA_FILE_SUFFIX,
@@ -1603,6 +1613,14 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_file_id_from_path_supports_blob() {
+        assert_eq!(
+            parse_file_id_from_path(std::path::Path::new("deadbeefdeadbeef.blob")),
+            Some(0xdeadbeefdeadbeef)
+        );
+    }
 
     #[test]
     fn test_free_mem() {
