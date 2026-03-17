@@ -301,6 +301,32 @@ impl GcRunner {
         }
     }
 
+    fn handle_benign_not_found(path: &Path, err: &kvengine::Error, during_remove: bool) -> bool {
+        let Some(ctx) = Self::not_found_ctx(err) else {
+            return false;
+        };
+
+        // NotFound errors are benign race conditions, continue processing other files.
+        let file_id = kvengine::parse_file_id_from_path(path);
+        LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
+        if during_remove {
+            info!(
+                "file not found during removal, may have been deleted by another thread";
+                "path" => ?path,
+                "ctx" => ctx,
+                "file_id" => ?file_id
+            );
+        } else {
+            info!(
+                "file not found, may have been deleted by another thread";
+                "path" => ?path,
+                "ctx" => ctx,
+                "file_id" => ?file_id
+            );
+        }
+        true
+    }
+
     fn remove_garbage_files_normal(
         &mut self,
         collect_normal_files: &Vec<PathBuf>,
@@ -332,17 +358,7 @@ impl GcRunner {
             ) {
                 Ok(deleted) => pending_gc_file_count += i64::from(deleted),
                 Err(e) => {
-                    if let Some(ctx) = Self::not_found_ctx(&e) {
-                        // NotFound errors are benign race conditions, continue processing other
-                        // files.
-                        let file_id = kvengine::parse_file_id_from_path(path);
-                        LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
-                        info!(
-                            "file not found, may have been deleted by another thread";
-                            "path" => ?path,
-                            "ctx" => ctx,
-                            "file_id" => ?file_id
-                        );
+                    if Self::handle_benign_not_found(path, &e, false) {
                         continue;
                     }
                     return Err(e);
@@ -568,17 +584,7 @@ impl GcRunner {
             ) {
                 Ok(deleted) => pending_gc_file_count += i64::from(deleted),
                 Err(e) => {
-                    if let Some(ctx) = Self::not_found_ctx(&e) {
-                        // NotFound errors are benign race conditions, continue processing other
-                        // files.
-                        let file_id = kvengine::parse_file_id_from_path(path);
-                        LOCAL_FILE_GC_ERRORS.with_label_values(&["not_found"]).inc();
-                        info!(
-                            "file not found during removal, may have been deleted by another thread";
-                            "path" => ?path,
-                            "ctx" => ctx,
-                            "file_id" => ?file_id
-                        );
+                    if Self::handle_benign_not_found(path, &e, true) {
                         continue;
                     }
                     return Err(e);
