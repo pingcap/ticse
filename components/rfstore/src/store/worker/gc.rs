@@ -290,13 +290,6 @@ impl GcRunner {
             kvengine::Error::Io { err, ctx } if err.kind() == io::ErrorKind::NotFound => {
                 Some(ctx.as_str())
             }
-            // For .sst/.col/.schema/.vec paths we use `table_ctx`, so NotFound is
-            // stringified in `table::Error::Io`.
-            kvengine::Error::TableError(kvengine::table::table::Error::Io(ctx))
-                if ctx.contains("kind: NotFound") =>
-            {
-                Some(ctx.as_str())
-            }
             _ => None,
         }
     }
@@ -474,11 +467,13 @@ impl GcRunner {
         if blacklist_file_ids.contains(&id) {
             return Ok(false);
         }
-        let meta = fs::metadata(path).table_ctx(id, metadata_ctx)?;
+        let path_str = path.to_str().unwrap_or_default();
+        let meta = fs::metadata(path).with_ctx(|| format!("{metadata_ctx}:{id}: {path_str}"))?;
         if !self.is_old_file(meta) {
             return Ok(false);
         }
-        Self::remove_file(store_id, path, file_type).table_ctx(id, remove_ctx)?;
+        Self::remove_file(store_id, path, file_type)
+            .with_ctx(|| format!("{remove_ctx}:{id}: {path_str}"))?;
         Ok(true)
     }
 
@@ -685,20 +680,6 @@ mod tests {
             ctx: "gc.tmp.metadata".to_string(),
         };
         assert_eq!(GcRunner::not_found_ctx(&err), Some("gc.tmp.metadata"));
-    }
-
-    #[test]
-    fn test_not_found_ctx_for_table_error() {
-        let err = kvengine::Error::TableError(kvengine::table::table::Error::Io(
-            "gc.sst.metadata:42: Os { code: 2, kind: NotFound, message: \"No such file or directory\" }"
-                .to_string(),
-        ));
-        assert_eq!(
-            GcRunner::not_found_ctx(&err),
-            Some(
-                "gc.sst.metadata:42: Os { code: 2, kind: NotFound, message: \"No such file or directory\" }"
-            )
-        );
     }
 
     #[test]
