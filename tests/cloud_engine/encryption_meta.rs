@@ -2,13 +2,20 @@
 
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
+use encryption_conf_change::{
+    EncryptionConfChangeManager, EncryptionMetaGenMode as ConfChangeGenMetaMode, GenMetaRequest,
+    OwnerCheckMode, StartRolloutJobRequest,
+};
 use http::{Request, StatusCode};
 use hyper::{Body, Client, client::HttpConnector};
 use kvengine::dfs::{Dfs, FileType, Options};
 use kvenginepb::EncryptionMeta;
 use pd_client::PdClient;
 use protobuf::Message;
-use test_cloud_server::{ServerClusterBuilder, alloc_node_id_vec, oss::prepare_dfs, try_wait};
+use test_cloud_server::{
+    ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
+    oss::prepare_dfs, try_wait,
+};
 use tikv::config::TikvConfig;
 use tikv_util::info;
 use tokio::runtime::Runtime;
@@ -20,6 +27,15 @@ fn get_region_id_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> u64
     let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
     pd_client.get_region(&encoded_key).unwrap().get_id()
+}
+
+fn create_keyspace_meta(cluster: &ServerCluster, keyspace_id: u32, runtime: &Runtime) {
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        keyspace_id,
+        format!("ks{keyspace_id}"),
+        &CreateKeyspaceOptions::default(),
+        false,
+    ));
 }
 
 /// Test the `/encryption/gen-meta` API end-to-end with JSON body.
@@ -662,6 +678,153 @@ fn test_sync_latest_encryption_meta_initial_enable_cmek() {
 
     // Cleanup
     drop(s3_fs);
+    drop(cluster);
+    oss.graceful_shutdown();
+}
+
+#[test]
+fn test_conf_change_manager_first_rotate_backfills_pd_current_and_rolls_out() {
+    test_util::init_log_for_test();
+
+    let keyspace_id = 1u32;
+
+    let (_base_dir, mut oss, dfs_config) = prepare_dfs("test_conf_change_manager_first_rotate");
+    let nodes = alloc_node_id_vec(1);
+    let dfs_config_clone = dfs_config.clone();
+
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config_clone.clone();
+        conf.security = new_security_config();
+    })
+    .pd_server_cnt(1)
+    .build();
+
+    let runtime = Runtime::new().unwrap();
+    create_keyspace_meta(&cluster, keyspace_id, &runtime);
+
+    let node_id = nodes[0];
+    let pd_client = cluster.get_pd_client();
+
+    let encryption_cfg = KeyspaceEncryptionConfig {
+        enabled: true,
+        cmek_id: Some("random".into()),
+        vendor: Some("test".into()),
+        ..Default::default()
+    };
+    pd_client
+        .set_keyspace_encryption(keyspace_id, encryption_cfg)
+        .unwrap();
+
+    let mut client = cluster.new_client();
+    client.split_keyspaces(keyspace_id..keyspace_id + 1);
+    cluster.wait_pd_region_count(3);
+
+    let region_id = {
+        let ok = try_wait(
+            || {
+                let kvengine = cluster.get_kvengine(node_id);
+                let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+                let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
+                if let Ok(region) = pd_client.get_region(&encoded_key) {
+                    if let Some(shard) = kvengine.get_shard(region.get_id()) {
+                        return shard.get_property(kvengine::ENCRYPTION_META_KEY).is_some();
+                    }
+                }
+                false
+            },
+            30,
+        );
+        assert!(ok, "Shard should have encryption meta");
+        get_region_id_for_keyspace(pd_client.as_ref(), keyspace_id)
+    };
+
+    let initial_current_file_id = {
+        let kvengine = cluster.get_kvengine(node_id);
+        let shard = kvengine.get_shard(region_id).unwrap();
+        let meta_bytes = shard
+            .get_property(kvengine::ENCRYPTION_META_KEY)
+            .expect("Shard should have encryption meta");
+        let mut meta = EncryptionMeta::default();
+        meta.merge_from_bytes(&meta_bytes)
+            .expect("Failed to parse shard encryption meta");
+        meta.get_current().get_file_id()
+    };
+    assert!(
+        initial_current_file_id > 0,
+        "Initial current_file_id should be non-zero"
+    );
+
+    let mgr = EncryptionConfChangeManager::new(pd_client.clone(), OwnerCheckMode::Disabled);
+
+    let gen_result = runtime
+        .block_on(async {
+            mgr.handle_gen_meta(GenMetaRequest {
+                keyspace_id,
+                mode: ConfChangeGenMetaMode::RotateDataKey {
+                    max_data_key_age: None,
+                },
+            })
+            .await
+        })
+        .unwrap();
+
+    assert_eq!(gen_result.pd_before.current_file_id, 0);
+    assert_eq!(gen_result.pd_before.next_file_id, 0);
+    assert_eq!(gen_result.pd_after.current_file_id, initial_current_file_id);
+    assert_eq!(
+        gen_result.pd_after.next_file_id,
+        gen_result.gen_meta.file_id
+    );
+    assert!(gen_result.pd_updated);
+    assert!(
+        gen_result.gen_meta.file_id > initial_current_file_id,
+        "new file_id should be newer than the preexisting shard current_file_id"
+    );
+
+    let start_result = runtime
+        .block_on(async {
+            mgr.handle_start_rollout_job(StartRolloutJobRequest { keyspace_id })
+                .await
+        })
+        .unwrap();
+    assert!(start_result.response.started);
+    assert!(start_result.response.running);
+
+    runtime
+        .block_on(start_result.handle.expect("missing rollout handle").wait())
+        .unwrap();
+
+    let final_status = mgr
+        .load_keyspace_encryption_status_from_pd(keyspace_id)
+        .unwrap();
+    assert_eq!(
+        final_status.meta_state.current_file_id,
+        gen_result.gen_meta.file_id
+    );
+    assert_eq!(final_status.meta_state.next_file_id, 0);
+
+    let ok = try_wait(
+        || {
+            let kvengine = cluster.get_kvengine(node_id);
+            let Some(shard) = kvengine.get_shard(region_id) else {
+                return false;
+            };
+            let Some(meta_bytes) = shard.get_property(kvengine::ENCRYPTION_META_KEY) else {
+                return false;
+            };
+            let mut meta = EncryptionMeta::default();
+            if meta.merge_from_bytes(&meta_bytes).is_err() {
+                return false;
+            }
+            meta.get_current().get_file_id() == gen_result.gen_meta.file_id
+        },
+        30,
+    );
+    assert!(
+        ok,
+        "Shard encryption meta should be rolled out to the new file_id"
+    );
+
     drop(cluster);
     oss.graceful_shutdown();
 }
