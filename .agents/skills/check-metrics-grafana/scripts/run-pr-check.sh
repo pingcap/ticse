@@ -48,7 +48,7 @@ STRICT_PREFLIGHT=${STRICT_PREFLIGHT:-1}
 UPDATE_PR_BODY=${UPDATE_PR_BODY:-1}
 STRICT_PR_UPDATE=${STRICT_PR_UPDATE:-0}
 PR_CHECKLIST_UPDATER=${PR_CHECKLIST_UPDATER:-}
-SCREENSHOT_URLS=${SCREENSHOT_URLS:-}
+GRAFANA_SCREENSHOT_URLS=${GRAFANA_SCREENSHOT_URLS:-}
 RETRY_ATTEMPTS=${RETRY_ATTEMPTS:-3}
 RETRY_DELAY_SEC=${RETRY_DELAY_SEC:-2}
 GRAFANA_IMAGE=${GRAFANA_IMAGE:-grafana/grafana:10.2.2}
@@ -1441,14 +1441,14 @@ if [[ "$UPDATE_PR_BODY" == "1" ]]; then
             python3 "$PR_CHECKLIST_UPDATER"
             --repo "$REPO"
             --pr "$PR_NUM"
-            --manual-skill-command "> /check-metrics-grafana $PR_NUM"
+            --grafana-skill-command "> /check-metrics-grafana $PR_NUM"
         )
 
-        if [[ -n "$SCREENSHOT_URLS" ]]; then
+        if [[ -n "$GRAFANA_SCREENSHOT_URLS" ]]; then
             while IFS= read -r screenshot_url; do
                 [[ -z "$screenshot_url" ]] && continue
-                update_cmd+=(--screenshot-url "$screenshot_url")
-            done < <(python3 - <<'PY' "$SCREENSHOT_URLS"
+                update_cmd+=(--grafana-screenshot-url "$screenshot_url")
+            done < <(python3 - <<'PY' "$GRAFANA_SCREENSHOT_URLS"
 import re
 import sys
 
@@ -1464,7 +1464,7 @@ PY
         if ! "${update_cmd[@]}"; then
             echo "Failed to update PR checklist tests subsection." >&2
             echo "You can retry manually:" >&2
-            echo "python3 $PR_CHECKLIST_UPDATER --repo $REPO --pr $PR_NUM --manual-skill-command '> /check-metrics-grafana $PR_NUM'" >&2
+            echo "python3 $PR_CHECKLIST_UPDATER --repo $REPO --pr $PR_NUM --grafana-skill-command '> /check-metrics-grafana $PR_NUM'" >&2
             if [[ "$STRICT_PR_UPDATE" == "1" ]]; then
                 pr_update_exit=$EXIT_PR_UPDATE
             fi
