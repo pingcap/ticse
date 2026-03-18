@@ -9387,6 +9387,7 @@ mod tests {
         assert_eq!(entries[0].txn, 30);
 
         ctx.set_api_version(ApiVersion::V1);
+        ctx.set_keyspace_id(0);
         let entries = dump_wait_for_entries(&storage, &ctx).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, tidb_key);
@@ -9424,7 +9425,6 @@ mod tests {
 
         let mut ctx = Context::default();
         ctx.set_api_version(ApiVersion::V1);
-        ctx.set_keyspace_id(keyspace_1);
         let dump_entries = dump_wait_for_entries(&storage_v1, &ctx).unwrap();
         assert_eq!(dump_entries, entries);
 

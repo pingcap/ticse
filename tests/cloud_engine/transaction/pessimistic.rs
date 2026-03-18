@@ -15,11 +15,12 @@ use crate::{alloc_node_id_vec, i_to_key, i_to_key_with_keyspace, i_to_val};
 fn get_lock_wait_info_entries(
     client: &test_cloud_server::client::ClusterClient,
     store_id: u64,
+    api_version: ApiVersion,
     keyspace_id: u32,
 ) -> Vec<WaitForEntry> {
     let kv_client = client.get_kv_client(store_id);
     let mut ctx = Context::default();
-    ctx.set_api_version(ApiVersion::V2);
+    ctx.set_api_version(api_version);
     ctx.set_keyspace_id(keyspace_id);
 
     let mut req = GetLockWaitInfoRequest::default();
@@ -30,6 +31,27 @@ fn get_lock_wait_info_entries(
         .unwrap()
         .take_entries()
         .into_vec()
+}
+
+fn wait_for_lock_wait_info_entry(
+    client: &test_cloud_server::client::ClusterClient,
+    store_id: u64,
+    api_version: ApiVersion,
+    keyspace_id: u32,
+    expected_key: &[u8],
+) -> Vec<WaitForEntry> {
+    let mut entries = Vec::new();
+    for _ in 0..20 {
+        entries = get_lock_wait_info_entries(client, store_id, api_version, keyspace_id);
+        if entries.len() == 1 && entries[0].key == expected_key {
+            return entries;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "wait for lock wait info timeout, api_version {:?}, keyspace {}, entries {:?}",
+        api_version, keyspace_id, entries
+    );
 }
 
 #[test]
@@ -518,37 +540,32 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
         };
 
         let store_id = client.get_stores()[0];
-        let (entries_1, entries_2) = {
-            let mut entries_1 = Vec::new();
-            let mut entries_2 = Vec::new();
-            for _ in 0..200 {
-                thread::sleep(Duration::from_millis(25));
-                entries_1 = get_lock_wait_info_entries(&client, store_id, KEYSPACE_1);
-                entries_2 = get_lock_wait_info_entries(&client, store_id, KEYSPACE_2);
-                if entries_1.len() == 1 && entries_2.len() == 1 {
-                    break;
-                }
-            }
-            (entries_1, entries_2)
-        };
+        let entries_1 = wait_for_lock_wait_info_entry(
+            &client,
+            store_id,
+            ApiVersion::V2,
+            KEYSPACE_1,
+            &key_1,
+        );
+        let entries_2 = wait_for_lock_wait_info_entry(
+            &client,
+            store_id,
+            ApiVersion::V2,
+            KEYSPACE_2,
+            &key_2,
+        );
+        let entries_v1 =
+            get_lock_wait_info_entries(&client, store_id, ApiVersion::V1, 0);
 
-        assert_eq!(
-            entries_1.len(),
-            1,
-            "keyspace 1 wait entries: {:?}",
-            entries_1
-        );
-        assert_eq!(
-            entries_2.len(),
-            1,
-            "keyspace 2 wait entries: {:?}",
-            entries_2
-        );
         assert_eq!(entries_1[0].key, key_1);
         assert_eq!(entries_1[0].wait_for_txn, txn_1_start_ts.into_inner());
         assert_eq!(entries_2[0].key, key_2);
         assert_eq!(entries_2[0].wait_for_txn, txn_2_start_ts.into_inner());
-        assert!(get_lock_wait_info_entries(&client, store_id, NULL_KEYSPACE_ID).is_empty());
+        assert!(entries_v1.is_empty(), "api v1 wait entries: {:?}", entries_v1);
+        assert!(
+            get_lock_wait_info_entries(&client, store_id, ApiVersion::V2, NULL_KEYSPACE_ID)
+                .is_empty()
+        );
 
         client
             .kv_rollback(
