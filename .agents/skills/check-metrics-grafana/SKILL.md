@@ -1,6 +1,12 @@
 ---
 name: check-metrics-grafana
-description: Automate PR-driven TiKV Grafana verification for `metrics/grafana/tikv_details.json`: extract changed PromQL expressions from PR diff, parse metrics via PromQL AST, boot local Docker Grafana+Prometheus, inject selector-aware synthetic metrics, and capture expanded-row layout screenshots under /tmp for review. Use when asked to validate monitoring/dashboard changes by PR.
+description: >-
+  Automate PR-driven TiKV Grafana verification for
+  `metrics/grafana/tikv_details.json`: extract changed PromQL expressions from
+  PR diff, parse metrics via PromQL AST, boot local Docker
+  Grafana+Prometheus, inject selector-aware synthetic metrics, and capture
+  expanded-row layout screenshots under /tmp for review. Use when asked to
+  validate monitoring/dashboard changes by PR.
 ---
 
 # Check Metrics Grafana
