@@ -33,7 +33,7 @@ Use this skill when a PR changes TiKV metrics code and/or `metrics/grafana/tikv_
    - expanded changed rows (multiple panels per screenshot for layout review)
 8. Write review artifacts to `/tmp/grafana-pr-<pr>-<timestamp>/`.
 9. Automatically write back PR `### Check List` tests block by running:
-   `python3 scripts/update_pr_checklist_tests.py --repo tidbcloud/cloud-storage-engine --pr <pr-number> --grafana-skill-command '> /check-metrics-grafana <pr-number>' [--grafana-screenshot-url <uploaded-image-url>]`
+   `python3 .agents/skills/check-metrics-grafana/scripts/update_pr_checklist_grafana.py --repo tidbcloud/cloud-storage-engine --pr <pr-number> --grafana-skill-command '> /check-metrics-grafana <pr-number>' [--grafana-screenshot-url <uploaded-image-url>]`
 
 ## Trigger Examples
 
@@ -67,7 +67,7 @@ Agent internal entrypoint:
 - `STRICT_PREFLIGHT=1|0` (default `1`): fail fast on any preflight check failure.
 - `UPDATE_PR_BODY=1|0` (default `1`): auto-update PR checklist tests subsection after run.
 - `STRICT_PR_UPDATE=1|0` (default `0`): fail the run when PR checklist update fails.
-- `PR_CHECKLIST_UPDATER=/abs/path/update_pr_checklist_tests.py`: override checklist updater script path.
+- `PR_CHECKLIST_UPDATER=/abs/path/update_pr_checklist_grafana.py`: override checklist updater script path.
 - `GRAFANA_SCREENSHOT_URLS='url1,url2'` or `'url1 url2'`: uploaded screenshot URLs for PR checklist update.
 - `RETRY_ATTEMPTS` / `RETRY_DELAY_SEC`: retries for flaky network/container startup stages.
 - `OUT_DIR=/tmp/...`: override artifact output directory.
@@ -102,4 +102,4 @@ Agent internal entrypoint:
 - It does not require cluster login or real TiKV deployment.
 - This skill intentionally does not run compile/build steps.
 - This skill is independent and must update only `Manual test` subsection of checklist tests block.
-- After execution, update PR body automatically (not only print artifacts) with `scripts/update_pr_checklist_tests.py`.
+- After execution, update PR body automatically (not only print artifacts) with `.agents/skills/check-metrics-grafana/scripts/update_pr_checklist_grafana.py`.

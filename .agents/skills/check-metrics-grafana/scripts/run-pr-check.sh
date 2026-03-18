@@ -54,6 +54,7 @@ RETRY_DELAY_SEC=${RETRY_DELAY_SEC:-2}
 GRAFANA_IMAGE=${GRAFANA_IMAGE:-grafana/grafana:10.2.2}
 PROM_IMAGE=${PROM_IMAGE:-prom/prometheus:v2.52.0}
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_PR_CHECKLIST_UPDATER="$SCRIPT_DIR/update_pr_checklist_grafana.py"
 CAPTURE_JS="$SCRIPT_DIR/capture-grafana.js"
 GEN_FIXTURE_PY="$SCRIPT_DIR/gen-prom-fixture.py"
 EXTRACT_METRICS_PY="$SCRIPT_DIR/extract-promql-metrics.py"
@@ -67,8 +68,8 @@ if [[ -z "$REPO_ROOT" ]]; then
     fi
 fi
 
-if [[ -z "$PR_CHECKLIST_UPDATER" && -f "$REPO_ROOT/scripts/update_pr_checklist_tests.py" ]]; then
-    PR_CHECKLIST_UPDATER="$REPO_ROOT/scripts/update_pr_checklist_tests.py"
+if [[ -z "$PR_CHECKLIST_UPDATER" && -f "$DEFAULT_PR_CHECKLIST_UPDATER" ]]; then
+    PR_CHECKLIST_UPDATER="$DEFAULT_PR_CHECKLIST_UPDATER"
 fi
 
 if [[ "$DASHBOARD_JSON" = /* ]]; then
@@ -279,7 +280,7 @@ if [[ "$UPDATE_PR_BODY" == "1" ]]; then
     if [[ -n "$PR_CHECKLIST_UPDATER" && -f "$PR_CHECKLIST_UPDATER" ]]; then
         append_preflight_row "script:pr-checklist-updater" "ok" "$PR_CHECKLIST_UPDATER"
     else
-        append_preflight_row "script:pr-checklist-updater" "fail" "set PR_CHECKLIST_UPDATER or provide $REPO_ROOT/scripts/update_pr_checklist_tests.py"
+        append_preflight_row "script:pr-checklist-updater" "fail" "set PR_CHECKLIST_UPDATER or provide $DEFAULT_PR_CHECKLIST_UPDATER"
         preflight_failures=$((preflight_failures + 1))
     fi
 fi
