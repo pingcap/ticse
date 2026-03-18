@@ -2,6 +2,26 @@
 
 use derive_more::{Add, AddAssign};
 
+/// Executor type for RUV2 billing, distinguishing actual batch executor
+/// variants.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BatchExecType {
+    #[default]
+    Unknown,
+    TableScan,
+    IndexScan,
+    Selection,
+    TopN,
+    Limit,
+    SimpleAggr,
+    FastHashAggr,
+    SlowHashAggr,
+    StreamAggr,
+    Projection,
+    IndexLookUp,
+    PartitionTopN,
+}
+
 /// Execution summaries to support `EXPLAIN ANALYZE` statements. We don't use
 /// `ExecutorExecutionSummary` directly since it is less efficient.
 #[derive(Debug, Default, Copy, Clone, Add, AddAssign, PartialEq)]
@@ -114,6 +134,9 @@ pub struct ExecuteStats {
 
     /// For each range given in the request, how many rows are scanned.
     pub scanned_rows_per_range: Vec<usize>,
+
+    /// The executor type for each executor, aligned with summary_per_executor.
+    pub executor_types: Vec<BatchExecType>,
 }
 
 impl ExecuteStats {
@@ -125,6 +148,7 @@ impl ExecuteStats {
         Self {
             summary_per_executor: vec![ExecSummary::default(); executors_len],
             scanned_rows_per_range: Vec::new(),
+            executor_types: Vec::new(),
         }
     }
 
