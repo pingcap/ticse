@@ -649,13 +649,6 @@ impl EncryptionKeyManager {
             .filter(|keyspace_id| *keyspace_id > 0)
             .unwrap_or_else(|| incoming.get_keyspace_id());
 
-        info!(
-            "[CMEK] register encryption meta";
-            "target_keyspace_id" => target_keyspace_id,
-            "incoming_keyspace_id" => incoming_keyspace_id,
-            "meta_file_id" => incoming.get_current().get_file_id(),
-            "data_key_id" => incoming.get_current().get_data_key_id(),
-        );
         if target_keyspace_id != incoming_keyspace_id {
             warn!(
                 "[CMEK] incoming encryption meta has a mismatched keyspace id; use target keyspace id as source of truth";
@@ -864,6 +857,10 @@ impl KeyspaceEncryptionEntry {
         let cached = g.as_ref();
         let cached_file_id = cached.get_current().get_file_id();
         let incoming_file_id = incoming.get_current().get_file_id();
+        let prefer_due_to_rotation =
+            self.is_rotated_config(incoming) && incoming_file_id > cached_file_id;
+        let prefer_due_to_restore =
+            self.is_restored_config(incoming) && self.is_initial_config(cached);
         // Handle the special case where a keyspace is restored from another
         // keyspace. The target keyspace is expected to be empty, but it may
         // already have its own initial encryption config from keyspace
@@ -874,14 +871,18 @@ impl KeyspaceEncryptionEntry {
         // That restored-config override is the only special case. After it
         // happens, later metas are expected to belong to the target keyspace
         // again, so matching metas should advance this cache by file id.
-        if (self.is_rotated_config(incoming) && incoming_file_id > cached_file_id)
-            || (self.is_restored_config(incoming) && self.is_initial_config(cached))
-        {
+        if prefer_due_to_rotation || prefer_due_to_restore {
             info!(
                 "[CMEK] update cached encryption meta";
                 "keyspace_id" => self.keyspace_id,
                 "cached_meta_file_id" => cached_file_id,
                 "incoming_meta_file_id" => incoming_file_id,
+                "cached_meta_keyspace_id" => cached.get_keyspace_id(),
+                "incoming_keyspace_id" => incoming.get_keyspace_id(),
+                "cached_data_key_count" => cached.get_data_keys().len(),
+                "incoming_data_key_count" => incoming.get_data_keys().len(),
+                "prefer_due_to_rotation" => prefer_due_to_rotation,
+                "prefer_due_to_restore" => prefer_due_to_restore,
             );
             *g = Arc::new(incoming.clone());
         }

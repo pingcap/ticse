@@ -306,12 +306,13 @@ impl StatusServer {
 
         if existing_meta.get_keyspace_id() != request.keyspace_id {
             info!(
-                "[CMEK] sync_latest_encryption_meta: existing encryption meta originates from a different keyspace; allow restore follow-up sync";
+                "[CMEK] sync_latest_encryption_meta: existing encryption meta belongs to another keyspace; allow first sync after restore";
                 "region_id" => request.region_id,
                 "shard_keyspace_id" => shard_keyspace_id,
                 "request_keyspace_id" => request.keyspace_id,
                 "existing_meta_keyspace_id" => existing_meta.get_keyspace_id(),
                 "existing_meta_file_id" => current_file_id,
+                "request_current_file_id" => request.current_file_id,
                 "request_next_file_id" => request.next_file_id,
             );
             return Ok(SyncCheck::ReadyToSync);
