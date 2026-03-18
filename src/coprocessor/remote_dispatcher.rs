@@ -254,6 +254,7 @@ pub(crate) fn try_remote_dag_handler(
     remote_ctx: Option<RemoteContext>,
     paging_size: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
+    fail_point!("lazy_remote_force_local", |_| None);
     let remote_ctx = remote_ctx?;
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
@@ -680,10 +681,14 @@ pub fn decode_remote_cop_request(body: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use codec::number::NumberEncoder;
+    use engine_traits::PerfLevel;
+    use kvengine::test_engine::new_test_engine;
+    use kvproto::kvrpcpb;
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tipb::{Expr, ScalarFuncSig};
 
     use super::*;
+    use crate::coprocessor::metrics::ReqTag;
 
     #[test]
     fn test_remote_cop_coded() {
@@ -825,6 +830,176 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_allows_table_scan_small_paging() {
+        let (engine, _applier_tx) = new_test_engine();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let (_runtime, remote_ctx) = new_remote_ctx(0, 1, Duration::from_millis(10));
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1]));
+        let req_ctx = build_req_ctx(vec![make_range(0, 1)], None, TimeStamp::max());
+
+        // Table scan with small paging should NOT be blocked by the index paging gate.
+        let handler = try_remote_dag_handler(
+            Some(&snap),
+            &dag,
+            &req_ctx,
+            Some(remote_ctx),
+            Some(REMOTE_MIN_PAGING_SIZE),
+        );
+        assert!(handler.is_some());
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_rejects_small_index_paging() {
+        let (engine, _applier_tx) = new_test_engine();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let (_runtime, remote_ctx) = new_remote_ctx(0, 1, Duration::from_millis(10));
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_index_scan_executor(1, 1, vec![1]));
+        let req_ctx = build_req_ctx(vec![make_range(0, 1)], None, TimeStamp::max());
+
+        let handler = try_remote_dag_handler(
+            Some(&snap),
+            &dag,
+            &req_ctx,
+            Some(remote_ctx),
+            Some(REMOTE_MIN_PAGING_SIZE),
+        );
+        assert!(handler.is_none());
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_allows_large_index_paging() {
+        let (engine, _applier_tx) = new_test_engine();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let (_runtime, remote_ctx) = new_remote_ctx(0, 1, Duration::from_millis(10));
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_index_scan_executor(1, 1, vec![1]));
+        let req_ctx = build_req_ctx(vec![make_range(0, 1)], None, TimeStamp::max());
+
+        let handler = try_remote_dag_handler(
+            Some(&snap),
+            &dag,
+            &req_ctx,
+            Some(remote_ctx),
+            Some(REMOTE_MIN_PAGING_SIZE + 1),
+        );
+        assert!(handler.is_some());
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_rejects_limit() {
+        let (engine, _applier_tx) = new_test_engine();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let (_runtime, remote_ctx) = new_remote_ctx(0, 1, Duration::from_millis(10));
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1]));
+        dag.mut_executors().push(new_limit(10));
+        let req_ctx = build_req_ctx(vec![make_range(0, 1)], None, TimeStamp::max());
+
+        let handler = try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None);
+        assert!(handler.is_none());
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_lazy_pattern_offload() {
+        let (engine, _applier_tx) = new_test_engine();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let (_runtime, remote_ctx) = new_remote_ctx(0, 1, Duration::from_millis(10));
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1]));
+        let lazy_pattern = "lazy_pattern".to_string();
+        let req_ctx = build_req_ctx(
+            vec![make_range(0, 1)],
+            Some(lazy_pattern.clone()),
+            TimeStamp::max(),
+        );
+
+        let handler =
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx.clone()), None);
+        assert!(handler.is_none());
+
+        remote_ctx.report_lazy_remote_pattern(lazy_pattern.clone(), 1, Duration::from_millis(100));
+        remote_ctx.report_lazy_remote_pattern(lazy_pattern, 1, Duration::from_millis(100));
+
+        let handler = try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None);
+        assert!(handler.is_some());
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_rejects_below_size_threshold() {
+        let (engine, _applier_tx) = new_test_engine();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let (_runtime, remote_ctx) = new_remote_ctx(1024, 10, Duration::from_millis(10));
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1]));
+        let req_ctx = build_req_ctx(vec![make_range(0, 1)], None, TimeStamp::max());
+
+        let handler = try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None);
+        assert!(handler.is_none());
+    }
+
+    fn make_range(start: u8, end: u8) -> KeyRange {
+        KeyRange {
+            start: vec![start],
+            end: vec![end],
+            ..Default::default()
+        }
+    }
+
+    fn build_req_ctx(
+        ranges: Vec<KeyRange>,
+        lazy_remote_pattern: Option<String>,
+        start_ts: TimeStamp,
+    ) -> ReqContext {
+        let context = kvrpcpb::Context::default();
+        ReqContext::new(
+            ReqTag::test,
+            context,
+            ranges,
+            Duration::from_secs(30),
+            None,
+            Some(false),
+            start_ts,
+            None,
+            PerfLevel::EnableCount,
+            lazy_remote_pattern,
+        )
+    }
+
+    fn new_remote_ctx(
+        cop_min_blocks_size: usize,
+        cop_num_ranges: usize,
+        cop_min_process_duration: Duration,
+    ) -> (tokio::runtime::Runtime, RemoteContext) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://127.0.0.1".to_string(),
+            "http://127.0.0.1".to_string(),
+            cop_min_blocks_size,
+            cop_num_ranges,
+            cop_min_process_duration,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        (runtime, remote_ctx)
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
