@@ -66,11 +66,11 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
-        "--manual-skill-command",
+        "--grafana-skill-command",
         help="Slash command line, e.g. '> /check-metrics-grafana 4723'",
     )
     parser.add_argument(
-        "--screenshot-url",
+        "--grafana-screenshot-url",
         action="append",
         default=[],
         help="Uploaded image URL for checklist screenshot. Can be repeated.",
@@ -90,9 +90,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def validate_args(args: argparse.Namespace) -> None:
-    if not args.unit_skill_command and not args.manual_skill_command:
+    if not args.unit_skill_command and not args.grafana_skill_command:
         raise RuntimeError(
-            "at least one update target is required: --unit-skill-command or --manual-skill-command"
+            "at least one update target is required: --unit-skill-command or --grafana-skill-command"
         )
 
 
@@ -243,16 +243,16 @@ def main() -> int:
         )
 
     manual_sub = None
-    screenshot_urls = list(args.screenshot_url)
-    if args.manual_skill_command:
+    screenshot_urls = list(args.grafana_screenshot_url)
+    if args.grafana_skill_command:
         if not screenshot_urls:
             screenshot_urls = extract_uploaded_images(latest_body)
         if not screenshot_urls:
             raise RuntimeError(
-                "manual subsection update requires uploaded screenshots; pass --screenshot-url or pre-upload images to PR body"
+                "grafana subsection update requires uploaded screenshots; pass --grafana-screenshot-url or pre-upload images to PR body"
             )
         manual_sub = build_manual_subsection(
-            manual_skill_cmd=args.manual_skill_command,
+            manual_skill_cmd=args.grafana_skill_command,
             screenshot_urls=screenshot_urls,
         )
 
@@ -287,7 +287,7 @@ def main() -> int:
     if unit_sub is not None:
         updated_sections.append("unit")
     if manual_sub is not None:
-        updated_sections.append("manual")
+        updated_sections.append("grafana")
 
     print(f"Updated PR checklist tests subsection(s): {','.join(updated_sections)} for {args.repo}#{args.pr}")
     if screenshot_urls:

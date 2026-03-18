@@ -13,4 +13,4 @@
 
 - Default dashboard path: `metrics/grafana/tikv_details.json`
 - Artifacts are written to `/tmp/grafana-pr-<pr>-<timestamp>/` by default.
-- Set `SCREENSHOT_URLS` (space/comma separated) if you want automatic PR checklist update to use newly uploaded image URLs.
+- Set `GRAFANA_SCREENSHOT_URLS` (space/comma separated) if you want automatic PR checklist update to use newly uploaded image URLs.
