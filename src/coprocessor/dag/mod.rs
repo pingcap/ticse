@@ -207,6 +207,14 @@ impl RequestHandler for BatchDagHandler {
     fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
         self.runner.collect_scan_summary(dest);
     }
+
+    fn collect_executor_inputs(&self, dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
+        self.runner.collect_executor_inputs(dest);
+    }
+
+    fn collect_executor_iterations(&self) -> u64 {
+        self.runner.collect_executor_iterations()
+    }
 }
 
 fn handle_qe_response(
