@@ -695,6 +695,10 @@ impl Config {
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
+        if self.raft_base_tick_interval.as_millis() == 0 {
+            return Err(box_err!("raft base tick interval must greater than 0"));
+        }
+
         if self.raft_heartbeat_ticks == 0 {
             return Err(box_err!("heartbeat tick must greater than 0"));
         }
@@ -1133,6 +1137,26 @@ mod tests {
         cfg.inspect_kvdb_interval = ReadableDuration::millis(1);
         cfg.tune_inspector_configs(true);
         assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::millis(1));
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_raft_base_tick_interval() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::ZERO;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("raft base tick interval must greater than 0")
+        );
     }
 }
 
