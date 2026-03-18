@@ -1014,6 +1014,36 @@ impl EngineCore {
             .collect()
     }
 
+    // "Safely" collects all shards of the engine.
+    // To prevent missing shard newly split during the iteration, we loop infinitely
+    // until no version change.
+    // Do NOT use in hot path as it's an expensive operation.
+    pub fn safe_collect_all_shards(&self) -> collections::HashMap<u64, Arc<Shard>> {
+        use std::collections::hash_map::Entry;
+        let mut collected: collections::HashMap<u64, Arc<Shard>> = self
+            .shards
+            .pin()
+            .iter()
+            .map(|(id, shard)| (*id, shard.clone()))
+            .collect();
+        'OUTER: loop {
+            for (id, shard) in self.shards.pin().iter() {
+                match collected.entry(*id) {
+                    Entry::Occupied(mut e) => {
+                        if e.get().ver != shard.ver {
+                            e.insert(shard.clone());
+                            continue 'OUTER;
+                        }
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert(shard.clone());
+                    }
+                }
+            }
+            return collected;
+        }
+    }
+
     // get shards has compaction priority, return Vec<(shard_id, keyspace_id)>.
     pub fn get_pending_compaction_shards(&self) -> Vec<(u64, u32)> {
         let id_vers = self.get_all_shard_id_vers();

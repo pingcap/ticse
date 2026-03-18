@@ -276,14 +276,11 @@ impl GcRunner {
 
     fn collect_file_ids(&self) -> CollectFileIds {
         let mut collect_file_ids = CollectFileIds::default();
-        let shard_id_vers = self.kv.get_all_shard_id_vers();
+        let shards = self.kv.safe_collect_all_shards();
         // Start with existing blacklist files
         let mut skip_gc_files = (*self.kv.get_files_in_blacklist()).clone();
 
-        for &id_ver in &shard_id_vers {
-            let Some(shard) = self.kv.get_shard(id_ver.id) else {
-                continue;
-            };
+        for shard in shards.into_values() {
             let (sst_files, ia_files) = shard.get_local_sst_files();
             let (blob_file_ids, blob_ia_file_ids) = shard.get_local_blob_files();
             collect_file_ids
