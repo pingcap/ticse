@@ -5,11 +5,11 @@ use std::{convert::TryFrom, iter, sync::Arc};
 use api_version::KvFormat;
 use fail::fail_point;
 use itertools::Itertools;
-use kvproto::coprocessor::KeyRange;
+use kvproto::{coprocessor::KeyRange, kvrpcpb};
 use protobuf::Message;
 use tidb_query_common::{
     Result,
-    execute_stats::ExecSummary,
+    execute_stats::{BatchExecType, ExecSummary},
     metrics::*,
     storage::{IntervalRange, RegionStorageAccessor, Storage},
 };
@@ -263,7 +263,10 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     scan_limiter: Option<Arc<dyn ScanLimiter>>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
-) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
+) -> Result<(
+    Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
+    Vec<BatchExecType>,
+)> {
     let executors_len = executor_descriptors.len();
     let mut executor_descriptors = executor_descriptors.into_iter();
     let mut first_ed = executor_descriptors
@@ -271,6 +274,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         .ok_or_else(|| other_err!("No executors"))?;
 
     let mut summary_slot_index = 0;
+    let mut exec_types = Vec::with_capacity(executors_len);
     // Limit executor use this flag to check if its src is table/index scan.
     // Performance enhancement for plan like: limit 1 -> table/index scan.
     let mut is_src_scan_executor = true;
@@ -279,6 +283,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     {
         ExecType::TypeTableScan => {
             EXECUTOR_COUNT_METRICS.batch_table_scan.inc();
+            exec_types.push(BatchExecType::TableScan);
 
             let table_scan = first_ed.take_tbl_scan();
 
@@ -296,6 +301,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         }
         ExecType::TypeIndexScan => {
             EXECUTOR_COUNT_METRICS.batch_index_scan.inc();
+            exec_types.push(BatchExecType::IndexScan);
 
             let mut descriptor = first_ed.take_idx_scan();
             let columns_info = descriptor.take_columns().into();
@@ -348,6 +354,12 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             if children.is_empty() {
                 children.reserve(next_parent_index - summary_slot_index);
             }
+            // Record the child executor type (e.g., TableScan child of IndexLookUp).
+            exec_types.push(match item.1.get_tp() {
+                ExecType::TypeTableScan => BatchExecType::TableScan,
+                ExecType::TypeIndexScan => BatchExecType::IndexScan,
+                _ => BatchExecType::Unknown,
+            });
             children.push(item);
             continue;
         }
@@ -357,6 +369,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         executor = match ed.get_tp() {
             ExecType::TypeSelection => {
                 EXECUTOR_COUNT_METRICS.batch_selection.inc();
+                exec_types.push(BatchExecType::Selection);
 
                 Box::new(
                     BatchSelectionExecutor::new(
@@ -369,6 +382,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
+                exec_types.push(BatchExecType::Projection);
 
                 Box::new(
                     BatchProjectionExecutor::new(
@@ -383,6 +397,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                 if ed.get_aggregation().get_group_by().is_empty() =>
             {
                 EXECUTOR_COUNT_METRICS.batch_simple_aggr.inc();
+                exec_types.push(BatchExecType::SimpleAggr);
 
                 Box::new(
                     BatchSimpleAggregationExecutor::new(
@@ -396,6 +411,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeAggregation => {
                 if BatchFastHashAggregationExecutor::check_supported(ed.get_aggregation()).is_ok() {
                     EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
+                    exec_types.push(BatchExecType::FastHashAggr);
 
                     Box::new(
                         BatchFastHashAggregationExecutor::new(
@@ -408,6 +424,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     )
                 } else {
                     EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
+                    exec_types.push(BatchExecType::SlowHashAggr);
 
                     Box::new(
                         BatchSlowHashAggregationExecutor::new(
@@ -422,6 +439,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeStreamAgg => {
                 EXECUTOR_COUNT_METRICS.batch_stream_aggr.inc();
+                exec_types.push(BatchExecType::StreamAggr);
 
                 Box::new(
                     BatchStreamAggregationExecutor::new(
@@ -435,6 +453,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeLimit => {
                 EXECUTOR_COUNT_METRICS.batch_limit.inc();
+                exec_types.push(BatchExecType::Limit);
 
                 let mut d = ed.take_limit();
 
@@ -472,6 +491,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeTopN => {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
+                exec_types.push(BatchExecType::TopN);
 
                 let mut d = ed.take_top_n();
                 let order_bys = d.get_order_by().len();
@@ -514,6 +534,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeIndexLookUp => {
                 EXECUTOR_COUNT_METRICS.batch_index_lookup.inc();
+                exec_types.push(BatchExecType::IndexLookUp);
                 if children.len() != 1 {
                     return Err(other_err!(
                         "IndexLookUp should have one child executor, but got {}",
@@ -602,7 +623,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         is_src_scan_executor = false;
     }
 
-    Ok(executor)
+    Ok((executor, exec_types))
 }
 
 impl<SS: 'static> BatchExecutorsRunner<SS> {
@@ -625,7 +646,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         config.paging_size = paging_size;
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
-        let out_most_executor = build_executors::<_, F>(
+        let (out_most_executor, executor_types) = build_executors::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
             storage,
@@ -662,7 +683,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
         let output_offsets = req.take_output_offsets();
         let encode_type = get_encode_type_with_check(out_most_executor.schema(), &output_offsets)?;
-        let exec_stats = ExecuteStats::new(executors_len);
+        let mut exec_stats = ExecuteStats::new(executors_len);
+        exec_stats.executor_types = executor_types;
         let intermediate_channels = if !intermediate_output_descriptors.is_empty() {
             let mut channels = Vec::with_capacity(intermediate_output_descriptors.len());
             for (idx, mut ch) in intermediate_output_descriptors.into_iter().enumerate() {
@@ -910,6 +932,62 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         if let Some(exec_stat) = self.exec_stats.summary_per_executor.first() {
             dest.clone_from(exec_stat);
         }
+    }
+
+    pub fn collect_executor_inputs(&self, dest: &mut kvrpcpb::ExecutorInputs) {
+        for (i, summary) in self.exec_stats.summary_per_executor.iter().enumerate() {
+            let rows = summary.num_produced_rows as u64;
+            if let Some(tp) = self.exec_stats.executor_types.get(i) {
+                match tp {
+                    BatchExecType::IndexScan => {
+                        dest.set_tikv_coprocessor_executor_work_total_batch_index_scan(
+                            dest.get_tikv_coprocessor_executor_work_total_batch_index_scan() + rows,
+                        );
+                    }
+                    BatchExecType::TableScan => {
+                        dest.set_tikv_coprocessor_executor_work_total_batch_table_scan(
+                            dest.get_tikv_coprocessor_executor_work_total_batch_table_scan() + rows,
+                        );
+                    }
+                    BatchExecType::Selection => {
+                        dest.set_tikv_coprocessor_executor_work_total_batch_selection(
+                            dest.get_tikv_coprocessor_executor_work_total_batch_selection() + rows,
+                        );
+                    }
+                    BatchExecType::TopN => {
+                        dest.set_tikv_coprocessor_executor_work_total_batch_top_n(
+                            dest.get_tikv_coprocessor_executor_work_total_batch_top_n() + rows,
+                        );
+                    }
+                    BatchExecType::Limit => {
+                        dest.set_tikv_coprocessor_executor_work_total_batch_limit(
+                            dest.get_tikv_coprocessor_executor_work_total_batch_limit() + rows,
+                        );
+                    }
+                    BatchExecType::SimpleAggr => {
+                        dest.set_tikv_coprocessor_executor_work_total_batch_simple_aggr(
+                            dest.get_tikv_coprocessor_executor_work_total_batch_simple_aggr()
+                                + rows,
+                        );
+                    }
+                    BatchExecType::FastHashAggr => {
+                        dest.set_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr(
+                            dest.get_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr()
+                                + rows,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn collect_executor_iterations(&self) -> u64 {
+        self.exec_stats
+            .summary_per_executor
+            .iter()
+            .map(|s| s.num_iterations as u64)
+            .sum()
     }
 
     #[inline]
@@ -1393,7 +1471,7 @@ mod tests {
             descriptors: Vec<Executor>,
             intermediate_output_channels: &[tipb::IntermediateOutputChannel],
         ) -> Result<Box<dyn BatchExecutor<StorageStats = ()>>> {
-            build_executors::<_, ApiV1>(
+            let (executor, _types) = build_executors::<_, ApiV1>(
                 descriptors,
                 intermediate_output_channels,
                 MockStorage(Region::default(), vec![]),
@@ -1402,7 +1480,8 @@ mod tests {
                 None,
                 Arc::new(cfg.clone()),
                 None,
-            )
+            )?;
+            Ok(executor)
         }
 
         let mut executor =
