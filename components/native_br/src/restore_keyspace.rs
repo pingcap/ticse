@@ -16,7 +16,7 @@ use std::{
 use ahash::HashMapExt;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashSet};
 pub use engine_traits::ObjectCache;
@@ -37,7 +37,10 @@ use kvengine::{
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pb::PackedBackup;
-use pd_client::{pd_control::PdControl, PdClient};
+use pd_client::{
+    pd_control::{PdControl, KEYSPACE_CONFIG_ENCRYPTION_KEY},
+    PdClient,
+};
 use protobuf::Message;
 use raft::eraftpb;
 use rand::seq::SliceRandom;
@@ -251,6 +254,80 @@ pub async fn load_norm_backup_meta(
     }
 }
 
+async fn patch_target_keyspace_encryption_from_exported_meta(
+    pd_client: Arc<dyn PdClient>,
+    source_keyspace_id: u32,
+    target_keyspace_id: u32,
+    exported_encryption_meta: Option<&[u8]>,
+) -> Result<bool> {
+    if source_keyspace_id == target_keyspace_id {
+        return Ok(false);
+    }
+
+    let Some(exported_encryption_meta) = exported_encryption_meta else {
+        info!(
+            "skip patching keyspace encryption config because backup has no exported ENCRYPTION_META_KEY";
+            "source_keyspace_id" => source_keyspace_id,
+            "target_keyspace_id" => target_keyspace_id,
+        );
+        return Ok(false);
+    };
+    let mut meta = pb::EncryptionMeta::default();
+    meta.merge_from_bytes(exported_encryption_meta)
+        .map_err(|err| {
+            Error::Other(box_err!(
+                "failed to parse exported ENCRYPTION_META_KEY: {}",
+                err
+            ))
+        })?;
+    let master_key = meta.get_master_key();
+    let encryption_config = KeyspaceEncryptionConfig {
+        enabled: true,
+        cmek_id: (!master_key.get_cmek_id().is_empty()).then(|| master_key.get_cmek_id().into()),
+        vendor: (!master_key.get_vendor().is_empty()).then(|| master_key.get_vendor().into()),
+        region: (!master_key.get_region().is_empty()).then(|| master_key.get_region().into()),
+        endpoint: (!master_key.get_endpoint().is_empty())
+            .then(|| master_key.get_endpoint().into()),
+    };
+
+    let mut config = std::collections::HashMap::new();
+    config.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(),
+        Some(serde_json::to_string(&encryption_config).unwrap()),
+    );
+    pd_client
+        .patch_keyspace_config(target_keyspace_id, config)
+        .await?;
+    info!(
+        "patched target keyspace encryption config from exported ENCRYPTION_META_KEY";
+        "source_keyspace_id" => source_keyspace_id,
+        "target_keyspace_id" => target_keyspace_id,
+    );
+    Ok(true)
+}
+
+fn inherit_target_keyspace_encryption_config(
+    runtime: &Runtime,
+    pd_client: Arc<dyn PdClient>,
+    cluster: &BackupCluster,
+) -> Result<()> {
+    // For cross-keyspace restore, the target keyspace should inherit the
+    // source keyspace's encryption config so PD can see the same CMEK settings.
+    let exported_encryption_meta = cluster.get_keyspace_exported_encryption_meta();
+    if runtime.block_on(patch_target_keyspace_encryption_from_exported_meta(
+        pd_client,
+        cluster.keyspace_id,
+        cluster.target_keyspace_id,
+        exported_encryption_meta.as_deref(),
+    ))? {
+        step!(
+            "Patched target keyspace {} encryption config from exported ENCRYPTION_META_KEY",
+            cluster.target_keyspace_id
+        );
+    }
+    Ok(())
+}
+
 pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
@@ -348,7 +425,7 @@ pub fn restore_keyspace(
     let opt = BackupClusterOptions {
         cluster_meta: cluster_backup.clone(),
         path: working_path,
-        pd_client,
+        pd_client: pd_client.clone(),
         pd_control,
         dfs: s3fs.clone(),
         restore_conf: config.clone(),
@@ -411,6 +488,7 @@ pub fn restore_keyspace(
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
 
     let mut res = prepare_and_restore_cluster(&mut cluster, config, runtime, &reporter, &limiter)?;
+    inherit_target_keyspace_encryption_config(runtime, pd_client.clone(), &cluster)?;
     res.resolved_ts = resolved_ts.unwrap_or(truncate_ts).into();
     Ok(res)
 }
