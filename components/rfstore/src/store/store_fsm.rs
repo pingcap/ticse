@@ -1374,6 +1374,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_tick(&mut self) {
+        self.store.ticker.update_store_ticker(&self.ctx.cfg);
         self.store.ticker.tick_clock();
         if self.store.ticker.is_on_store_tick(STORE_TICK_PD_HEARTBEAT) {
             self.on_pd_heartbeat_tick();
