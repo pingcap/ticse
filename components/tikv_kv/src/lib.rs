@@ -584,6 +584,10 @@ pub trait SnapshotExt {
     fn get_buckets(&self) -> Option<Arc<BucketMeta>> {
         None
     }
+
+    fn get_keyspace_id(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub struct DummySnapshotExt;

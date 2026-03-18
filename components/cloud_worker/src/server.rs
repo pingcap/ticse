@@ -642,6 +642,7 @@ async fn handle_remote_coprocessor_internal(
         remaining_duration,
         ctx.config.cop_max_resp_size.0,
         ctx.quota_limiter.clone(),
+        (!ctx.config.black_list.is_empty()).then(|| ctx.config.black_list.clone()),
         snap,
     )
     .await;
