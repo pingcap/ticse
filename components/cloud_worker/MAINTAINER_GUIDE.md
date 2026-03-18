@@ -229,9 +229,9 @@ Remote cop blacklist semantics:
   [black-list.checksum]
   keyspace-ids = [4]
   ```
-- Rejected HTTP requests return `503 Service Unavailable` with a plain-text
-  body so TiKV can classify them as retryable worker unavailability.
-- Rejected gRPC delegate requests return `UNAVAILABLE` for the same reason.
+- Rejected HTTP requests return `403 Forbidden` with a plain-text body.
+- Rejected gRPC delegate requests return `PERMISSION_DENIED` with the same
+  message.
 
 --------------------------------------------------------------------------
 ## Cross-Cutting Resource Controls
