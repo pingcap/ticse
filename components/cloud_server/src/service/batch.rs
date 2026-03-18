@@ -1,4 +1,4 @@
-// Copyright 20211 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use api_version::KvFormat;
 use kvproto::kvrpcpb::*;
@@ -139,9 +139,19 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
         } else {
             match res {
                 Ok((val, statistics)) => {
-                    let scan_detail_v2 = resp.mut_exec_details_v2().mut_scan_detail_v2();
-                    statistics.write_scan_detail(scan_detail_v2);
-                    with_tls_tracker(|tracker| tracker.write_scan_detail(scan_detail_v2));
+                    let mut scan_detail = kvproto::kvrpcpb::ScanDetailV2::default();
+                    statistics.write_scan_detail(&mut scan_detail);
+
+                    let mut ru_v2 = kvproto::kvrpcpb::Ruv2::default();
+
+                    with_tls_tracker(|tracker| {
+                        tracker.write_scan_detail(&mut scan_detail);
+                        tracker.write_ru_v2(&mut ru_v2);
+                    });
+
+                    let exec_detail_v2 = resp.mut_exec_details_v2();
+                    exec_detail_v2.set_scan_detail_v2(scan_detail);
+                    exec_detail_v2.set_ru_v2(ru_v2);
                     match val {
                         Some(val) => resp.set_value(val),
                         None => resp.set_not_found(true),

@@ -629,6 +629,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     })
                 };
                 metrics::tls_collect_scan_details(CMD, &statistics);
+
+                if result.is_ok() {
+                    with_tls_tracker(|tracker| {
+                        tracker.metrics.storage_processed_keys_get =
+                            tracker.metrics.storage_processed_keys_get.saturating_add(1);
+                    });
+                }
+
                 metrics::tls_collect_read_flow(
                     ctx.get_region_id(),
                     Some(key.as_encoded()),
@@ -963,6 +971,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                     let stage_snap_recv_ts = begin_instant;
                     let mut statistics = Vec::with_capacity(keys.len());
+                    let requested_keys = keys.len() as u64;
                     let buckets = snapshot.ext().get_buckets();
                     let (result, stats) = {
                         let snap_store = CloudStore::new(
@@ -1014,6 +1023,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         (result, stats)
                     };
                     metrics::tls_collect_scan_details(CMD, &stats);
+
+                    with_tls_tracker(|tracker| {
+                        tracker.metrics.storage_processed_keys_batch_get = tracker
+                            .metrics
+                            .storage_processed_keys_batch_get
+                            .saturating_add(requested_keys);
+                    });
+
                     let now = Instant::now();
                     SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                         .get(CMD)
@@ -1565,6 +1582,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         with_tls_tracker(|tracker| {
             tracker.req_info.start_ts = cmd.ts().into_inner();
             tracker.req_info.request_type = cmd.request_type();
+            if !cmd.readonly() {
+                tracker.metrics.raftstore_store_write_trigger_wb_bytes = tracker
+                    .metrics
+                    .raftstore_store_write_trigger_wb_bytes
+                    .saturating_add(cmd.write_bytes() as u64);
+            }
         });
 
         fail_point!("storage_drop_message", |_| Ok(()));
