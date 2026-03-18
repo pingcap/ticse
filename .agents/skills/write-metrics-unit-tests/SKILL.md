@@ -43,6 +43,8 @@ Use this skill when a PR changes metrics definitions, label dimensions, or metri
 3. Add/extend unit tests in nearest existing test module.
 4. Run targeted tests and collect line coverage for target paths.
 5. Report coverage and branch matrix.
+6. Automatically write back the PR `### Check List` tests block by running:
+   `python3 scripts/update_pr_checklist_tests.py --repo tidbcloud/cloud-storage-engine --pr <pr-number> --unit-skill-command '> /write-metrics-unit-tests <pr-number>' --manual-skill-command '> /check-metrics-grafana <pr-number>' --unit-test '<fully-qualified-test-name>' [--unit-test ...] [--screenshot-url ...]`
 
 ## Validation Checklist
 
@@ -50,3 +52,37 @@ Use this skill when a PR changes metrics definitions, label dimensions, or metri
 - Assertions verify real metric deltas from source-path execution.
 - Coverage report shows 100% line coverage for target metrics paths.
 - No forbidden fake-test pattern exists in added tests.
+
+## PR Checklist Output Contract
+
+When this skill is used for a TiKV/CSE PR, the output must provide checklist-ready content for the PR template with nested details under both `Unit test` and `Manual test`.
+
+Required format:
+
+```md
+- [x] Tests (At least one of them must be included.)
+  - [x] Unit test
+    - Unit test command (write-metrics-unit-tests skill):
+      `> /write-metrics-unit-tests <pr-number>`
+    - Unit test command:
+      `cargo test -p tikv --lib coprocessor::remote_dispatcher::tests:: -- --nocapture`
+    - Unit test checklist:
+      - [x] `<fully-qualified-test-name-1>`
+      - [x] `<fully-qualified-test-name-2>`
+  - [x] Manual test (add detailed scripts or steps below)
+    - Manual test command (check-metrics-grafana skill):
+      `> /check-metrics-grafana <pr-number>`
+    - Uploaded screenshots:
+      - ![<screenshot-alt-1>](<uploaded-image-url-1>)
+      - ![<screenshot-alt-2>](<uploaded-image-url-2>)
+```
+
+Rules:
+
+- `Unit test` section must include the write-test workflow command in slash-command style (`> /write-metrics-unit-tests <pr-number>`), the real unit test command, and a checklist of tests.
+- `Unit test checklist` must list each newly added or updated relevant test, one test per line, each line checked (`[x]`).
+- `Manual test` section must include both the check-metrics-grafana slash command and embedded screenshots.
+- Screenshots must be uploaded images (Markdown image syntax), not local file paths.
+- In PR comments/checklist, use a concrete PR number directly in command lines (for example: `> /write-metrics-unit-tests 4723`); do not use URL placeholders.
+- Use real command values and real uploaded image URLs from the current run; do not use placeholders in final PR content.
+- The skill must update PR body automatically (not just print snippet text). Use `scripts/update_pr_checklist_tests.py` to patch the tests block in-place.
