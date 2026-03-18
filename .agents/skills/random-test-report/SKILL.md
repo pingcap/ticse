@@ -42,7 +42,7 @@ The generated markdown report includes:
 - fatal groups aggregated by call site plus source line
 - all call-site variants when different commits resolve to different line numbers or signatures
 - the full fatal line of the first occurrence, except `tpc` cases which list every occurrence
-- the occurrence count and source log paths for each group; groups with more than 6 occurrences list only the first 3 and last 3 paths
+- the occurrence count and source log paths for each group; groups with more than 6 occurrences list the first 3 and last 3 paths with an inline omitted-occurrences marker between them
 
 ## Review After Generation
 
