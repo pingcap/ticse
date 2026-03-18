@@ -72,7 +72,7 @@ pub(crate) fn spawn_load_data(
                 &mut rng,
                 master_key.clone(),
                 load_data_config.clone(),
-                task_timeout.min(remaining),
+                task_timeout,
             );
             if !success {
                 // table is removed by restore.
@@ -81,7 +81,7 @@ pub(crate) fn spawn_load_data(
 
             LOAD_DATA_COUNTER.fetch_add(1, Ordering::Relaxed);
             let elapsed = last_time.saturating_elapsed();
-            sleep(interval.saturating_sub(elapsed).min(remaining));
+            sleep(interval.min(remaining).saturating_sub(elapsed));
             last_time = Instant::now();
         }
         info!("load data thread exit");
