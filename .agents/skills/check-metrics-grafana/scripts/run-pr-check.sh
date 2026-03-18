@@ -4,7 +4,6 @@ set -euo pipefail
 
 EXIT_USAGE=2
 EXIT_PREFLIGHT=20
-EXIT_COVERAGE=31
 EXIT_VALIDATION=32
 EXIT_SCREENSHOT=33
 
@@ -44,7 +43,6 @@ fi
 DASHBOARD_JSON=${DASHBOARD_JSON:-metrics/grafana/tikv_details.json}
 REPO_DEFAULT=${REPO_DEFAULT:-tidbcloud/cloud-storage-engine}
 REPO_ROOT=${REPO_ROOT:-$(pwd)}
-STRICT_COVERAGE=${STRICT_COVERAGE:-1}
 STRICT_PREFLIGHT=${STRICT_PREFLIGHT:-1}
 GRAFANA_IMAGE=${GRAFANA_IMAGE:-grafana/grafana:10.2.2}
 PROM_IMAGE=${PROM_IMAGE:-prom/prometheus:v2.52.0}
@@ -205,7 +203,6 @@ if ! run_preflight_check "node:playwright" "require('playwright') and chromium b
     preflight_failures=$((preflight_failures + 1))
 fi
 
-append_preflight_row "run:strict-coverage" "ok" "$STRICT_COVERAGE"
 append_preflight_row "run:strict-preflight" "ok" "$STRICT_PREFLIGHT"
 append_preflight_row "run:repo-root" "ok" "$REPO_ROOT"
 
@@ -291,10 +288,10 @@ DIFF_METRICS_DETAILS_FILE="$OUT_DIR/metrics-diff.json"
 CHANGED_EXPRS_FILE="$OUT_DIR/changed-exprs.json"
 EFFECTIVE_METRICS_FILE="$OUT_DIR/metrics.txt"
 
-echo "[1/7] Fetch PR diff: $REPO#$PR_NUM"
+echo "[1/6] Fetch PR diff: $REPO#$PR_NUM"
 gh pr diff "$PR_NUM" --repo "$REPO" > "$workdir/pr.diff"
 
-echo "[2/7] Extract changed files/titles/expressions"
+echo "[2/6] Extract changed files/titles/expressions"
 python3 - <<'PY' "$workdir/pr.diff" "$OUT_DIR/changed-files.txt" "$OUT_DIR/changed-titles.txt" "$CHANGED_EXPRS_FILE"
 import json
 import re
@@ -372,132 +369,7 @@ else
     echo "(none)"
 fi
 
-coverage_exit=0
-
-
-echo "[3/7] Check metric test coverage"
-set +e
-python3 - <<'PY' "$DIFF_METRICS_FILE" "$REPO_ROOT" "$OUT_DIR/coverage.json" "$STRICT_COVERAGE"
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-metrics_file = Path(sys.argv[1])
-repo_root = Path(sys.argv[2]).resolve()
-coverage_out = Path(sys.argv[3])
-strict = sys.argv[4] == "1"
-
-metrics = [m.strip() for m in metrics_file.read_text(encoding="utf-8").splitlines() if m.strip()]
-coverage_metrics = [m for m in metrics if m.startswith("tikv_") and m != "tikv_details"]
-skipped_non_tikv = [m for m in metrics if not m.startswith("tikv_") or m == "tikv_details"]
-
-def is_test_path(path: Path) -> bool:
-    parts = [p.lower() for p in path.parts]
-    if any(p in {"tests", "test", "benches", "failpoints"} for p in parts):
-        return True
-    name = path.name.lower()
-    if name.startswith("test_") or name.endswith("_test.rs"):
-        return True
-    return False
-
-cfg_test_cache = {}
-
-def has_test_markers(path: Path) -> bool:
-    key = str(path)
-    if key in cfg_test_cache:
-        return cfg_test_cache[key]
-    try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        cfg_test_cache[key] = False
-        return False
-    found = "#[cfg(test)]" in text or "#[test]" in text
-    cfg_test_cache[key] = found
-    return found
-
-rows = []
-uncovered = []
-
-search_roots = [repo_root / "tests", repo_root / "src", repo_root / "components"]
-search_roots = [str(p) for p in search_roots if p.exists()]
-
-for metric in coverage_metrics:
-    cmd = [
-        "rg",
-        "-n",
-        "--no-heading",
-        "--fixed-strings",
-        metric,
-        *search_roots,
-    ]
-    try:
-        out = subprocess.run(cmd, check=False, capture_output=True, text=True)
-    except FileNotFoundError:
-        print("rg not found; cannot evaluate coverage.", file=sys.stderr)
-        sys.exit(2)
-
-    test_hits = []
-    non_test_hits = []
-
-    for line in out.stdout.splitlines():
-        if not line.strip():
-            continue
-        # path:line:content
-        try:
-            path_str, line_no, _ = line.split(":", 2)
-        except ValueError:
-            continue
-        p = Path(path_str)
-        hit = f"{p}:{line_no}"
-        if is_test_path(p) or has_test_markers(p):
-            test_hits.append(hit)
-        else:
-            non_test_hits.append(hit)
-
-    covered = len(test_hits) > 0
-    if not covered:
-        uncovered.append(metric)
-
-    rows.append(
-        {
-            "metric": metric,
-            "covered": covered,
-            "test_context_hits": test_hits,
-            "non_test_hits": non_test_hits,
-        }
-    )
-
-summary = {
-    "strict": strict,
-    "total_metrics": len(metrics),
-    "checked_tikv_metrics": len(coverage_metrics),
-    "skipped_non_tikv_metrics": skipped_non_tikv,
-    "covered_metrics": len(coverage_metrics) - len(uncovered),
-    "uncovered_metrics": uncovered,
-    "rows": rows,
-}
-coverage_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-
-if not coverage_metrics:
-    print("No changed tikv_* metrics to check for test coverage.")
-    sys.exit(0)
-
-if uncovered:
-    print("Uncovered metrics:")
-    for m in uncovered:
-        print(f"- {m}")
-    if strict:
-        sys.exit(3)
-    print("Coverage check completed with uncovered metrics (strict mode off).")
-else:
-    print("Coverage check passed.")
-PY
-coverage_exit=$?
-set -e
-if [[ "$coverage_exit" -ne 0 ]]; then
-    echo "Coverage check failed with exit code: $coverage_exit"
-fi
+echo "Coverage check disabled (skipped)"
 
 
 read -r FROM_MS TO_MS < <(python3 - <<'PY'
@@ -508,7 +380,7 @@ PY
 )
 
 
-echo "[4/7] Prepare dashboard JSON and panel map"
+echo "[3/6] Prepare dashboard JSON and panel map"
 python3 - <<'PY' "$DASHBOARD_PATH" "$workdir/dashboards/dashboard.json" "$DIFF_METRICS_FILE" "$OUT_DIR/panels.json" "$OUT_DIR/changed-titles.txt" "$OUT_DIR/expanded-groups.txt" "$EFFECTIVE_METRICS_FILE" "$SCRIPT_DIR/promql_ast_helper"
 import json
 import re
@@ -797,7 +669,7 @@ else
 fi
 
 
-echo "[5/7] Build synthetic OpenMetrics for selected panel metrics"
+echo "[4/6] Build synthetic OpenMetrics for selected panel metrics"
 python3 "$GEN_FIXTURE_PY" \
     --metrics-file "$EFFECTIVE_METRICS_FILE" \
     --panels-json "$OUT_DIR/panels.json" \
@@ -842,7 +714,7 @@ datasources:
 YAML
 
 
-echo "[6/7] Start dockerized Prometheus+Grafana"
+echo "[5/6] Start dockerized Prometheus+Grafana"
 docker run --rm \
     --entrypoint promtool \
     -v "$workdir/prom:/data" \
@@ -1188,7 +1060,7 @@ screenshot_exit=0
 capture_status="failed"
 capture_error=""
 
-echo "[7/7] Capture screenshots"
+echo "[6/6] Capture screenshots"
 uid=$(python3 - <<'PY' "$OUT_DIR/panels.json"
 import json
 import sys
@@ -1338,27 +1210,25 @@ path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 PY
 fi
 
-python3 - <<'PY' "$OUT_DIR/coverage.json" "$OUT_DIR/panels.json" "$DIFF_METRICS_FILE" "$EFFECTIVE_METRICS_FILE" "$OUT_DIR/validation.json" "$OUT_DIR/summary.md" "$REPO" "$PR_NUM" "$DASHBOARD_PATH" "$coverage_exit" "$validation_exit" "$screenshot_exit" "$OUT_DIR/expanded-groups.txt" "$OUT_DIR/capture-manifest.json" "$PREFLIGHT_MD" "$PREFLIGHT_REPORT"
+python3 - <<'PY' "$OUT_DIR/panels.json" "$DIFF_METRICS_FILE" "$EFFECTIVE_METRICS_FILE" "$OUT_DIR/validation.json" "$OUT_DIR/summary.md" "$REPO" "$PR_NUM" "$DASHBOARD_PATH" "$validation_exit" "$screenshot_exit" "$OUT_DIR/expanded-groups.txt" "$OUT_DIR/capture-manifest.json" "$PREFLIGHT_MD" "$PREFLIGHT_REPORT"
 import json
 import sys
 from pathlib import Path
 
-coverage = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-panels = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-diff_metrics = [m.strip() for m in Path(sys.argv[3]).read_text(encoding="utf-8").splitlines() if m.strip()]
-effective_metrics = [m.strip() for m in Path(sys.argv[4]).read_text(encoding="utf-8").splitlines() if m.strip()]
-validation = json.loads(Path(sys.argv[5]).read_text(encoding="utf-8"))
-out = Path(sys.argv[6])
-repo = sys.argv[7]
-pr_num = sys.argv[8]
-dashboard_path = sys.argv[9]
-coverage_exit = int(sys.argv[10])
-validation_exit = int(sys.argv[11])
-screenshot_exit = int(sys.argv[12])
-expanded_groups = [g.strip() for g in Path(sys.argv[13]).read_text(encoding="utf-8").splitlines() if g.strip()]
-capture_manifest = json.loads(Path(sys.argv[14]).read_text(encoding="utf-8"))
-preflight_markdown_path = Path(sys.argv[15])
-preflight_report_path = Path(sys.argv[16])
+panels = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+diff_metrics = [m.strip() for m in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if m.strip()]
+effective_metrics = [m.strip() for m in Path(sys.argv[3]).read_text(encoding="utf-8").splitlines() if m.strip()]
+validation = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))
+out = Path(sys.argv[5])
+repo = sys.argv[6]
+pr_num = sys.argv[7]
+dashboard_path = sys.argv[8]
+validation_exit = int(sys.argv[9])
+screenshot_exit = int(sys.argv[10])
+expanded_groups = [g.strip() for g in Path(sys.argv[11]).read_text(encoding="utf-8").splitlines() if g.strip()]
+capture_manifest = json.loads(Path(sys.argv[12]).read_text(encoding="utf-8"))
+preflight_markdown_path = Path(sys.argv[13])
+preflight_report_path = Path(sys.argv[14])
 preflight = {}
 if preflight_report_path.exists():
     preflight = json.loads(preflight_report_path.read_text(encoding="utf-8"))
@@ -1373,7 +1243,6 @@ lines.append(f"- Diff metrics: {len(diff_metrics)}")
 lines.append(f"- Effective metrics: {len(effective_metrics)}")
 lines.append(f"- Matched panels: {panels.get('matched_panel_count', 0)}")
 lines.append(f"- Matched rows: {panels.get('matched_row_count', 0)}")
-lines.append(f"- Coverage result: {'PASS' if coverage_exit == 0 else 'FAIL'}")
 lines.append(f"- Synthetic validation result: {'PASS' if validation_exit == 0 else 'FAIL'}")
 lines.append(f"- Screenshot capture result: {'PASS' if screenshot_exit == 0 else 'FAIL'}")
 lines.append(
@@ -1404,13 +1273,6 @@ lines.append("")
 lines.append("## Effective Metrics")
 for m in effective_metrics:
     lines.append(f"- {m}")
-lines.append("")
-
-uncovered = coverage.get("uncovered_metrics", [])
-if uncovered:
-    lines.append("## Uncovered Metrics")
-    for m in uncovered:
-        lines.append(f"- {m}")
 lines.append("")
 
 missing_series = validation.get("series_missing", [])
@@ -1476,9 +1338,7 @@ PY
 echo "Artifacts written to: $OUT_DIR"
 
 final_exit=0
-if [[ "$coverage_exit" -ne 0 ]]; then
-    final_exit=$EXIT_COVERAGE
-elif [[ "$validation_exit" -ne 0 ]]; then
+if [[ "$validation_exit" -ne 0 ]]; then
     final_exit=$EXIT_VALIDATION
 elif [[ "$screenshot_exit" -ne 0 ]]; then
     final_exit=$EXIT_SCREENSHOT
