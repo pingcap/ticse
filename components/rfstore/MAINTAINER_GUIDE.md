@@ -843,6 +843,8 @@ rfstore manages local file cleanup via the GC worker.
 GC worker behavior.
 - It scans local directories for orphaned files.
 - It compares file ids against shard metadata and blacklist.
+- It retries shard snapshot collection up to 20 times; if shard versions keep
+  changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
 

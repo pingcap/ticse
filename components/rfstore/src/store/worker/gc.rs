@@ -200,7 +200,7 @@ impl GcRunner {
         LOCAL_FILES
             .set((collect_fs_files.normal_files.len() + collect_fs_files.txn_files.len()) as i64);
 
-        let collect_file_ids = self.collect_file_ids();
+        let collect_file_ids = self.collect_file_ids()?;
         LOCAL_ALIVE_FILES
             .with_label_values(&[LocalFileType::Sst.label()])
             .set(collect_file_ids.sst_file_ids.len() as i64);
@@ -274,9 +274,9 @@ impl GcRunner {
         Ok(collect_files)
     }
 
-    fn collect_file_ids(&self) -> CollectFileIds {
+    fn collect_file_ids(&self) -> kvengine::Result<CollectFileIds> {
         let mut collect_file_ids = CollectFileIds::default();
-        let shards = self.kv.safe_collect_all_shards();
+        let shards = self.kv.safe_collect_all_shards()?;
         // Start with existing blacklist files
         let mut skip_gc_files = (*self.kv.get_files_in_blacklist()).clone();
 
@@ -311,7 +311,7 @@ impl GcRunner {
         }
 
         collect_file_ids.skip_gc_file_ids = skip_gc_files;
-        collect_file_ids
+        Ok(collect_file_ids)
     }
 
     /// Parse file id from file name. filename is like

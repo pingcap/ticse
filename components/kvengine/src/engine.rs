@@ -1015,22 +1015,31 @@ impl EngineCore {
     }
 
     // "Safely" collects all shards of the engine.
-    // To prevent missing shard newly split during the iteration, we loop infinitely
-    // until no version change.
+    // To prevent missing shard newly split during the iteration, we retry until
+    // no version change is observed. Return error when the shard set keeps
+    // changing and the retry budget is exhausted.
     // Do NOT use in hot path as it's an expensive operation.
-    pub fn safe_collect_all_shards(&self) -> collections::HashMap<u64, Arc<Shard>> {
+    pub fn safe_collect_all_shards(&self) -> Result<collections::HashMap<u64, Arc<Shard>>> {
         use std::collections::hash_map::Entry;
+
         let mut collected: collections::HashMap<u64, Arc<Shard>> = self
             .shards
             .pin()
             .iter()
             .map(|(id, shard)| (*id, shard.clone()))
             .collect();
+        let mut retry_count = 0;
         'OUTER: loop {
             for (id, shard) in self.shards.pin().iter() {
                 match collected.entry(*id) {
                     Entry::Occupied(mut e) => {
                         if e.get().ver != shard.ver {
+                            check_safe_collect_all_shards_retry(
+                                &mut retry_count,
+                                *id,
+                                e.get().ver,
+                                shard.ver,
+                            )?;
                             e.insert(shard.clone());
                             continue 'OUTER;
                         }
@@ -1040,7 +1049,7 @@ impl EngineCore {
                     }
                 }
             }
-            return collected;
+            return Ok(collected);
         }
     }
 
@@ -1640,6 +1649,28 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
     }
 }
 
+const SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES: usize = 20;
+
+#[inline]
+fn check_safe_collect_all_shards_retry(
+    retry_count: &mut usize,
+    shard_id: u64,
+    old_ver: u64,
+    new_ver: u64,
+) -> Result<()> {
+    if *retry_count >= SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES {
+        return Err(Error::Other(box_err!(
+            "safe_collect_all_shards exceeded max retries {}, shard {} version changed from {} to {}",
+            SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES,
+            shard_id,
+            old_ver,
+            new_ver
+        )));
+    }
+    *retry_count += 1;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1692,5 +1723,17 @@ mod tests {
 
         free_tx.send(FreeMemMsg::Stop).unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_safe_collect_all_shards_retry() {
+        let mut retry_count = SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES;
+        let result = check_safe_collect_all_shards_retry(&mut retry_count, 1, 1, 2);
+        assert!(result.is_err());
+        assert_eq!(retry_count, SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES);
+
+        let mut retry_count = SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES - 1;
+        check_safe_collect_all_shards_retry(&mut retry_count, 1, 1, 2).unwrap();
+        assert_eq!(retry_count, SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES);
     }
 }
