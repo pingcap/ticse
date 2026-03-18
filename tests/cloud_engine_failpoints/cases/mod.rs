@@ -12,6 +12,7 @@ mod test_disk_usage;
 mod test_load_data;
 mod test_merge;
 mod test_native_br;
+mod test_restore_shard;
 mod test_rfengine;
 mod test_rfstore_online_config;
 mod test_split_region;
