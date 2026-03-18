@@ -496,47 +496,6 @@ def build_fixture(args: argparse.Namespace) -> List[str]:
         has_hist_suffix = any(m.endswith(("_bucket", "_sum", "_count")) for m in metrics_by_base[base])
         is_hist = has_hist_suffix or base in known_hist or base in histogram_bases
 
-        # Preserve comprehensive type coverage for lazy remote panels.
-        if base == "tikv_coprocessor_remote_offload_decision_total":
-            local_reasons = [
-                "no_remote_ctx",
-                "no_snapshot",
-                "no_worker",
-                "not_dag",
-                "not_lazy_pattern",
-                "lazy_should_offload_false",
-                "index_small_paging_skip",
-                "blocks_too_small",
-            ]
-            for idx, reason in enumerate(local_reasons):
-                labels = add_default_labels({"decision": "local", "reason": reason}, args)
-                emit_series(lines, base, labels, increasing_series(100 + idx * 10, idx + 2, n), timestamps)
-            emit_series(
-                lines,
-                base,
-                add_default_labels({"decision": "offload", "reason": "offload"}, args),
-                increasing_series(200, 5, n),
-                timestamps,
-            )
-            continue
-
-        if base == "tikv_coprocessor_remote_lazy_should_offload_total":
-            emit_series(
-                lines,
-                base,
-                add_default_labels({"result": "false"}, args),
-                increasing_series(60, 2, n),
-                timestamps,
-            )
-            emit_series(
-                lines,
-                base,
-                add_default_labels({"result": "true"}, args),
-                increasing_series(90, 4, n),
-                timestamps,
-            )
-            continue
-
         if is_hist:
             if base.endswith("_duration_seconds"):
                 les = bucket_bounds_duration()
@@ -573,11 +532,6 @@ def build_fixture(args: argparse.Namespace) -> List[str]:
             continue
 
         for ls_idx, labels in enumerate(label_sets):
-            if base in {"tikv_thread_cpu_seconds_total", "tikv_thread_cpu_detail_seconds_total"}:
-                # Keep thread CPU rates high enough to exercise threshold panels
-                # (for example >0.8 busy-thread filters).
-                emit_series(lines, base, labels, increasing_series(100 + ls_idx * 10, 60, n), timestamps)
-                continue
             if base.endswith("_total"):
                 emit_series(lines, base, labels, increasing_series(100 + ls_idx * 10, 3, n), timestamps)
             else:
