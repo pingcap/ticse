@@ -1151,8 +1151,8 @@ mod tests {
         let dag_estimated_after = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
 
         assert_eq!(reason_after, reason_before + 1);
-        assert!(estimated_after >= estimated_before + 1);
-        assert!(threshold_after >= threshold_before + 1);
+        assert!(estimated_after > estimated_before);
+        assert!(threshold_after > threshold_before);
         assert!(dag_estimated_after >= dag_estimated_before);
     }
 
@@ -1194,9 +1194,9 @@ mod tests {
         let dag_estimated_after = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
 
         assert_eq!(reason_after, reason_before + 1);
-        assert!(estimated_after >= estimated_before + 1);
-        assert!(threshold_after >= threshold_before + 1);
-        assert!(dag_estimated_after >= dag_estimated_before + 1);
+        assert!(estimated_after > estimated_before);
+        assert!(threshold_after > threshold_before);
+        assert!(dag_estimated_after > dag_estimated_before);
     }
 
     #[test]
