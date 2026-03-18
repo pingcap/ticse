@@ -7,7 +7,7 @@ use aws::ActiveRefreshingProvider;
 use chrono::{DateTime, Utc};
 use cloud_encryption::MasterKeyConfig;
 use crypto::{hmac::Hmac, mac::Mac, sha1::Sha1};
-use hyper::{client::HttpConnector, header::HeaderValue, Body, Client, Method, Request};
+use hyper::{Body, Client, Method, Request, client::HttpConnector, header::HeaderValue};
 use hyper_tls::HttpsConnector;
 use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
 use serde_derive::{Deserialize, Serialize};
@@ -399,19 +399,13 @@ pub async fn decrypt_master_key(
 ) -> Result<Vec<u8>, CredentialsError> {
     let credential_provider = new_credential_provider()?;
     let cred = credential_provider.credentials().await?;
-    let fallback_region = if master_key_conf.region.is_empty() && master_key_conf.endpoint.is_empty()
-    {
-        Some(
-            std::env::var(REGION_ID)
-                .map_err(|_| CredentialsError::new("failed to get region id from env"))?,
-        )
-    } else {
-        None
-    };
+    let fallback_region;
     let region = if !master_key_conf.region.is_empty() {
         master_key_conf.region.as_str()
     } else {
-        fallback_region.as_deref().unwrap_or("")
+        fallback_region = std::env::var(REGION_ID)
+            .map_err(|_| CredentialsError::new("failed to get region id from env"))?;
+        fallback_region.as_str()
     };
     let resp = decrypt_key_with_credential(master_key_conf, &cred, region).await?;
     base64::decode(resp.plaintext).map_err(|_| CredentialsError::new("failed to decode base64"))
