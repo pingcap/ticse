@@ -264,7 +264,12 @@ def iter_panic_candidates(text: str):
 
 def collect_candidates(text: str) -> list[dict[str, object]]:
     candidates = list(iter_structured_candidates(text))
-    candidates.extend(iter_panic_candidates(text))
+    structured_lines = {int(candidate["line"]) for candidate in candidates}
+    candidates.extend(
+        candidate
+        for candidate in iter_panic_candidates(text)
+        if int(candidate["line"]) not in structured_lines
+    )
     candidates.sort(key=lambda candidate: (int(candidate["line"]), candidate["type"] != "structured"))
     return candidates
 
@@ -381,6 +386,11 @@ def fn_name(signature: str | None, normalized_frame_value: str | None) -> str:
 
 def short_commit(commit_hash: str | None, fallback: str) -> str:
     return commit_hash[:9] if commit_hash else fallback
+
+
+def occurrence_reference(source_log: Path, candidate_line: int) -> tuple[str, tuple[str, int]]:
+    source_log_text = str(source_log)
+    return f"{source_log_text}:{candidate_line}", (source_log_text, candidate_line)
 
 
 def determine_output_path(logs_root: Path, output: str | None) -> Path:
@@ -523,10 +533,7 @@ def render_report(
             occurrence_label, displayed_paths = summarize_occurrence_paths(group["occ_paths"])
             append(f"- Logs path of {occurrence_label}:")
             for occurrence_path in displayed_paths:
-                if occurrence_path.startswith("<omitted ") and occurrence_path.endswith(">"):
-                    append(f"  - {occurrence_path}")
-                else:
-                    append(f"  - `{occurrence_path}`")
+                append(f"  - `{occurrence_path}`")
 
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -633,6 +640,7 @@ def main() -> int:
                         "count": 0,
                         "first_dt": None,
                         "first_path": None,
+                        "first_occurrence_key": None,
                         "first_text": None,
                         "title_name": None,
                         "title_file": None,
@@ -642,7 +650,9 @@ def main() -> int:
                     }
                 group = groups[group_key]
                 fatal_dt = parsed["fatal_dt"] or run["run_dt"]
-                occurrence_path = f"{source_log}:{parsed['candidate_line']}"
+                occurrence_path, occurrence_key = occurrence_reference(
+                    source_log, int(parsed["candidate_line"])
+                )
                 group["count"] += 1
                 group["occ_paths"].append(occurrence_path)
                 if group["all_texts"] is not None:
@@ -650,10 +660,17 @@ def main() -> int:
                 if (
                     group["first_dt"] is None
                     or fatal_dt < group["first_dt"]
-                    or (fatal_dt == group["first_dt"] and occurrence_path < group["first_path"])
+                    or (
+                        fatal_dt == group["first_dt"]
+                        and (
+                            group["first_occurrence_key"] is None
+                            or occurrence_key < group["first_occurrence_key"]
+                        )
+                    )
                 ):
                     group["first_dt"] = fatal_dt
                     group["first_path"] = occurrence_path
+                    group["first_occurrence_key"] = occurrence_key
                     group["first_text"] = parsed["fatal_text"]
                     group["title_name"] = fn_name(signature, normalized_frame_value)
                     group["title_file"] = parsed["location_file"] or "<unknown-file>"

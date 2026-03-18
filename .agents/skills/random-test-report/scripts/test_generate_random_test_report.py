@@ -1,6 +1,10 @@
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -65,6 +69,19 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual(1, candidates[0]["line"])
         self.assertEqual(5, candidates[1]["line"])
 
+    def test_collect_candidates_deduplicates_structured_lines_that_contain_panicked(self) -> None:
+        text = (
+            '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] '
+            '["thread \'test-1\' panicked at src/a.rs:10:5:"] '
+            '[thread_name=t1] [location=src/a.rs:10] [backtrace="0: crate::one"]'
+        )
+
+        candidates = report.collect_candidates(text)
+
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("structured", candidates[0]["type"])
+        self.assertIn("panicked at src/a.rs:10:5", candidates[0]["text"])
+
     def test_collect_candidates_keeps_mixed_fatal_types_in_file_order(self) -> None:
         text = "\n".join(
             [
@@ -83,6 +100,97 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual("panic", candidates[1]["type"])
         self.assertEqual(1, candidates[0]["line"])
         self.assertEqual(2, candidates[1]["line"])
+
+    def test_main_uses_numeric_line_order_for_first_occurrence_ties(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            logs_root = Path(tmp_dir) / "logs-root"
+            run_dir = logs_root / "case-logs-20260317-120000-deadbeef"
+            error_dir = run_dir / "error-logs"
+            error_dir.mkdir(parents=True)
+            error_log = error_dir / "error.log"
+            error_log.write_text(
+                "\n".join(
+                    [
+                        "prefix line",
+                        "thread 'first' panicked at src/a.rs:10:5:",
+                        "stack backtrace:",
+                        "   0: crate::same",
+                        "",
+                        "padding 1",
+                        "padding 2",
+                        "padding 3",
+                        "padding 4",
+                        "thread 'second' panicked at src/a.rs:10:5:",
+                        "stack backtrace:",
+                        "   0: crate::same",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            output_path = logs_root / "report.md"
+            argv = [
+                "generate_random_test_report.py",
+                str(logs_root),
+                "--output",
+                str(output_path),
+                "--repo-root",
+                tmp_dir,
+            ]
+
+            with mock.patch.object(sys, "argv", argv):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(0, report.main())
+
+            content = output_path.read_text(encoding="utf-8")
+
+            self.assertIn("thread 'first' panicked at src/a.rs:10:5:", content)
+            self.assertNotIn("thread 'second' panicked at src/a.rs:10:5:", content)
+
+    def test_render_report_keeps_omitted_occurrence_marker_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            logs_root = Path(tmp_dir) / "logs-root"
+            logs_root.mkdir()
+            output_path = logs_root / "report.md"
+            run_dt = report.dt.datetime(2026, 3, 17, 12, 0, 0)
+            case_groups = {
+                "case": {
+                    ("crate::same", "src/a.rs", 'panic!("oops")'): {
+                        "count": 7,
+                        "first_dt": run_dt,
+                        "first_path": "error.log:1",
+                        "first_occurrence_key": ("error.log", 1),
+                        "first_text": "thread 'first' panicked at src/a.rs:10:5:",
+                        "title_name": "same",
+                        "title_file": "src/a.rs",
+                        "variants": {
+                            ("crate::same", "src/a.rs", 10, 'panic!("oops")'): {
+                                "commits": {"deadbeef"},
+                                "signature": None,
+                                "frame": "crate::same",
+                                "file": "src/a.rs",
+                                "line": 10,
+                                "source_line": 'panic!("oops")',
+                            }
+                        },
+                        "occ_paths": [f"error.log:{index}" for index in range(1, 8)],
+                        "all_texts": None,
+                    }
+                }
+            }
+
+            report.render_report(
+                logs_root,
+                [{"path": logs_root / "case-logs-20260317-120000-deadbeef", "case": "case", "run_dt": run_dt}],
+                case_groups,
+                output_path,
+                None,
+                None,
+            )
+
+            content = output_path.read_text(encoding="utf-8")
+
+            self.assertIn("`<omitted 1 occurrences>`", content)
 
 
 if __name__ == "__main__":
