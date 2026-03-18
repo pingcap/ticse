@@ -351,6 +351,8 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "tag" => self.peer.tag(),
         );
+        self.fsm.peer.adjust_cfg_if_changed(self.ctx);
+        self.fsm.ticker.update_peer_ticker(&self.ctx.cfg);
         self.ticker.tick_clock();
         if self.ticker.is_on_tick(PEER_TICK_RAFT) {
             self.on_raft_base_tick();
