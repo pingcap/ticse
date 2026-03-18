@@ -974,10 +974,6 @@ impl Iterator for SkipOpTxnFileIterator {
         self.inner.value()
     }
 
-    fn equal_version_priority(&self) -> i8 {
-        1
-    }
-
     fn valid(&self) -> bool {
         self.inner.valid()
     }

@@ -22,7 +22,7 @@ use kvengine::{
     PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta,
     WRITE_CF, WriteBatch, encode_extra_txn_status_key, get_shard_property, mvcc,
     table::{
-        BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnCtx, TxnFile, TxnFileId,
+        BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
     },
     util::PropertiesHelper,
@@ -709,6 +709,23 @@ impl Applier {
         })
     }
 
+    fn delete_pessimistic_locks_from_txn_file(
+        &self,
+        snap: &SnapAccess,
+        wb: &mut kvengine::WriteBatch,
+        txn_file: &TxnFile,
+    ) {
+        let start = Instant::now_coarse();
+        let mut checker = CollectPessimisticLockChecker::default();
+        txn_file.iter_check_entries(snap.data_bound(), &mut checker);
+        let count = checker.locks.len();
+        let dur = start.saturating_elapsed();
+        info!("apply txn_file final phase, collect pessimistic locks"; "tag" => self.tag(), "count" => count, "dur" => ?dur);
+        for lock in checker.locks {
+            wb.delete(LOCK_CF, &lock, 0);
+        }
+    }
+
     pub(crate) fn exec_txn_file_ref(
         &mut self,
         engine: &Engine,
@@ -731,6 +748,11 @@ impl Applier {
             }
             let lock_txn_file = lock_txn_file_opt.unwrap();
             let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix()).unwrap();
+            // Delay pessimistic lock cleanup until the terminal phase so prewrite
+            // does not create a same-version lock tombstone.
+            if !lock.for_update_ts.is_zero() {
+                self.delete_pessimistic_locks_from_txn_file(&snap, wb, &lock_txn_file);
+            }
             let primary_key = lock.primary.as_slice();
             let inner_primary_key = InnerKey::from_outer_key(primary_key);
             let is_primary = lock_txn_file.lower_bound() <= inner_primary_key
@@ -749,12 +771,7 @@ impl Applier {
                     );
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
-                    let primary_lock = self.must_parse_lock(
-                        item.get_value(),
-                        primary_key,
-                        start_ts,
-                        &txn_file_ref,
-                    );
+                    let primary_lock = self.must_parse_lock(item.get_value(), primary_key, start_ts, &txn_file_ref);
                     if primary_lock.lock_type == LockType::Lock {
                         let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
                         let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();
@@ -774,45 +791,6 @@ impl Applier {
                 self.record_write_stat_txn_file(&lock_txn_file);
             }
         } else {
-            // prepare for delete pessimistic lock data.
-            // both prewrite and txn_heartbeat request are transfered to txn_file_ref
-            // reqeust, but we only need to delete the pessimistic lock on the
-            // first prewrite request. The first txn_file_request with non-empty
-            // txn chunks should be the prewrite request.
-            if !txn_file_ref.get_chunk_ids().is_empty()
-                && lock_txn_file_opt.as_ref().is_none_or(|t| t.is_empty())
-            {
-                let start = Instant::now_coarse();
-                let lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
-                if !lock.for_update_ts.is_zero() {
-                    let snap = engine
-                        .get_shard(self.region_id())
-                        .unwrap()
-                        .new_snap_access();
-                    let txn_chunk_manager = engine.get_txn_chunk_manager();
-                    // this is a pessimistic txn, need to delete the pessimistic locks in this write
-                    // batch.
-                    let mut txn_chunks = vec![];
-                    for &chunk_id in &txn_file_ref.chunk_ids {
-                        let txn_chunk = txn_chunk_manager.get(chunk_id).unwrap();
-                        txn_chunks.push(txn_chunk);
-                    }
-                    let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
-                    let id = TxnFileId::new(
-                        self.region_id(),
-                        txn_file_ref.shard_ver,
-                        txn_file_ref.start_ts,
-                    );
-                    let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
-                    let mut checker = CollectPessimisticLockChecker::default();
-                    txn_file.iter_check_entries(snap.data_bound(), &mut checker);
-                    let dur = start.saturating_elapsed();
-                    info!("apply prepare txn_file, collect pessimistic locks"; "tag" => self.tag(), "count" => checker.locks.len(), "dur" => ?dur);
-                    for lock in checker.locks {
-                        wb.delete(LOCK_CF, &lock, 0);
-                    }
-                }
-            }
             // try to update the primary key ttl
             let new_lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
             if let Some(txn_ref) = lock_txn_file_opt {

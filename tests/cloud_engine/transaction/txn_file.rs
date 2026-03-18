@@ -272,7 +272,7 @@ fn test_txn_file_commands() {
 }
 
 #[test]
-fn test_txn_file_pessimistic_prewrite_cleans_in_memory_locks() {
+fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
     test_util::init_log_for_test();
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");

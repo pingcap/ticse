@@ -310,7 +310,7 @@ fn test_txn_file_multiple(
 }
 
 #[test]
-fn test_lock_iterator_handles_txn_file_and_tombstone_with_same_version() {
+fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     ::test_util::init_log_for_test();
     let (engine, tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     let kb = engine.key_builder();
@@ -334,9 +334,9 @@ fn test_lock_iterator_handles_txn_file_and_tombstone_with_same_version() {
     wb.put(LOCK_CF, &key, &pessimistic_lock, 0, &[], 0);
     write_data(wb, &tx);
 
-    // Move the pessimistic lock into an older memtable so deleting it writes a
-    // tombstone instead of removing the key from the current writable skiplist
-    // in place.
+    // Move the pessimistic lock into an older memtable so cleanup later writes
+    // a tombstone instead of removing the key from the current writable
+    // skiplist in place.
     switch_mem_table(&tx);
 
     let chunk_id = 300;
@@ -344,7 +344,6 @@ fn test_lock_iterator_handles_txn_file_and_tombstone_with_same_version() {
     engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
 
     let mut wb = WriteBatch::new(1);
-    wb.delete(LOCK_CF, &key, 0);
     wb.set_property(
         TXN_FILE_REF,
         &make_txn_file_refs(
@@ -363,6 +362,7 @@ fn test_lock_iterator_handles_txn_file_and_tombstone_with_same_version() {
     assert_eq!(lock.lock_type, txn_types::LockType::Put);
     assert_eq!(lock.for_update_ts, for_update_ts.into());
     assert_eq!(lock.short_value.unwrap(), kb.i_to_key(1).as_slice());
+    assert!(snap.get_lock_txn_file(start_ts).is_some());
 
     let mut iter = snap.new_iterator(LOCK_CF, false, false, None, false);
     iter.rewind();
@@ -371,6 +371,30 @@ fn test_lock_iterator_handles_txn_file_and_tombstone_with_same_version() {
     assert!(lock.is_txn_file);
     assert_eq!(lock.short_value.unwrap(), kb.i_to_key(1).as_slice());
     iter.next();
+    assert!(!iter.valid());
+
+    let commit_ts = start_ts + 2;
+    let mut wb = WriteBatch::new(1);
+    wb.delete(LOCK_CF, &key, 0);
+    wb.set_property(
+        TXN_FILE_REF,
+        &make_txn_file_refs(
+            start_ts,
+            vec![chunk_id],
+            vec![],
+            make_user_meta(start_ts, commit_ts),
+        ),
+    );
+    write_data(wb, &tx);
+
+    let snap = engine.get_snap_access(1).unwrap();
+    let item = snap.get(LOCK_CF, &key, 0);
+    assert!(item.is_value_empty());
+    assert!(snap.get_lock_txn_file(start_ts).is_none());
+    verify_write(&engine, 1, 2, kb);
+
+    let mut iter = snap.new_iterator(LOCK_CF, false, false, None, false);
+    iter.rewind();
     assert!(!iter.valid());
 }
 
