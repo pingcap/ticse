@@ -309,6 +309,10 @@ pub(crate) fn spawn_restore_keyspace(
                         BROKEN_BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
                         continue 'next_restore;
                     }
+                    Err(Error::RejectReplayRestore) => {
+                        warn!("{} backup is unsafe for replay restore, retry", tag);
+                        continue 'next_restore;
+                    }
                     Err(Error::RfengineHttpRequestError(err)) => {
                         // We would still meet `RfengineHttpError` even thought `tolerate_err` > 0,
                         // as there are chances that restoration is performed across the restart of

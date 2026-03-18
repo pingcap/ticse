@@ -68,9 +68,9 @@ use rfstore::{
     RaftRouter,
     store::{
         AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
-        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, RAFT_INIT_LOG_INDEX,
-        RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd, is_region_initialized,
-        load_last_raft_state_from_wb, rlog,
+        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, PreprocessScene,
+        RAFT_INIT_LOG_INDEX, RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd,
+        is_region_initialized, load_last_raft_state_from_wb, rlog,
         state::{RaftApplyState, RaftState},
         write_engine_meta,
     },
@@ -1711,14 +1711,16 @@ impl MergedEngine {
         let router = self.router.clone();
         let pre_ctx = PreprocessContext {
             store_id: self.merged_store_id(),
-            kv: None,
             raft: &raft_engine,
             raft_wb: &mut raft_wb,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
-            router: Some(&router),
             destroying: &mut destroying,
+            scene: PreprocessScene::OfflineReplay {
+                router: Some(&router),
+                reject_restore_shard: false,
+            },
         };
         let mut ctx = SyncRegionsContext {
             pre_ctx,

@@ -42,8 +42,8 @@ use rand::seq::SliceRandom;
 use rfengine::{RfEngine, convert_to_decompressed_wal_chunk};
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{
-    ApplyMsgs, PdIdAllocator, PeerTag, PreprocessContext, RegionIdVer, StoreMsg,
-    load_raft_engine_meta, parse_raft_cmd, rlog, state::RaftState,
+    ApplyMsgs, PdIdAllocator, PeerTag, PreprocessContext, PreprocessResult, PreprocessScene,
+    RegionIdVer, StoreMsg, load_raft_engine_meta, parse_raft_cmd, rlog, state::RaftState,
 };
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
@@ -354,7 +354,18 @@ pub fn restore_keyspace(
         false,
         object_cache,
         rfengine_cache,
-    )?;
+    )
+    .inspect_err(|err| {
+        if let Error::RejectReplayRestore = &err {
+            warn!(
+                "{} reject replay restore for backup {}",
+                keyspace_tag, backup_name
+            );
+            metrics::NATIVE_BR_RESTORE_ERROR
+                .with_label_values(&["reject_replay_restore"])
+                .inc();
+        }
+    })?;
     step!(
         "Keyspace {} restore {} shards from backup",
         keyspace_tag,
@@ -2007,20 +2018,38 @@ impl BackupCluster {
         let mut destroying = std::collections::HashSet::default();
         let mut ctx = PreprocessContext {
             store_id: old_shard.store_id,
-            kv: None,
             raft: rf_engine,
             raft_wb: &mut raft_wb,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
-            router: None,
             destroying: &mut destroying,
+            scene: PreprocessScene::OfflineReplay {
+                router: None,
+                reject_restore_shard: true,
+            },
         };
 
         // Preprocess
         let mut preprocess_ref = preprocessor.as_ref();
         for entry in &entries {
-            let _ = preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
+            let res = preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
+            match res {
+                PreprocessResult::Ok => {}
+                PreprocessResult::Rejected { reason, report_err } => {
+                    warn!("Keyspace {} preprocess committed entry rejected", self.tag();
+                        "region" => %old_shard.tag(),
+                        "index" => entry.get_index(),
+                        "reason" => ?reason,
+                        "report_err" => ?report_err,
+                    );
+                    if report_err.is_some_and(|x| {
+                        matches!(x, rfstore::Error::PreprocessRestoreShardRejected { .. })
+                    }) {
+                        return Err(Error::RejectReplayRestore);
+                    }
+                }
+            }
         }
 
         // Apply to rf_engine

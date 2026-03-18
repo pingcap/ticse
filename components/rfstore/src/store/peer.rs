@@ -2244,6 +2244,26 @@ pub enum RejectedReason {
     PreprocessError,
 }
 
+#[derive(Clone, Copy)]
+pub enum PreprocessScene<'a> {
+    /// Normal online preprocessing in raftstore.
+    Online {
+        kv: &'a kvengine::Engine,
+        router: &'a RaftRouter,
+    },
+    /// Offline replay of committed raft logs.
+    ///
+    /// This is used by flows such as native BR keyspace restore preprocessing
+    /// and merged-engine replay, which reuse rfstore preprocessing without
+    /// running the full online apply path.
+    OfflineReplay {
+        router: Option<&'a RaftRouter>,
+        /// Reject preprocessing `restore_shard` to avoid advancing metadata in
+        /// scenes that do not materialize snapshot tables locally.
+        reject_restore_shard: bool,
+    },
+}
+
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
     /// `preprocess_committed_entry` would process entries from applied index
@@ -2424,14 +2444,41 @@ impl PreprocessRef<'_> {
                 );
             }
         }
-        if let Some(kv) = ctx.kv {
-            // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
+        if let Some(kv) = ctx.kv() {
+            // Offline replay does not need `meta_committed`.
             kv.meta_committed(&cs, rejected.is_some());
         }
         if let Some(rejected) = rejected {
             return rejected;
         }
         if cs.has_restore_shard() {
+            if let PreprocessScene::OfflineReplay {
+                reject_restore_shard,
+                ..
+            } = ctx.scene
+            {
+                if reject_restore_shard {
+                    warn!(
+                        "{} preprocess_change_set: reject restore_shard", tag;
+                        "log_index" => entry.index, "log_term" => entry.term,
+                    );
+                    return PreprocessResult::Rejected {
+                        reason: RejectedReason::PreprocessError,
+                        report_err: Some(Error::PreprocessRestoreShardRejected {
+                            region_id,
+                            log_index: entry.index,
+                            log_term: entry.term,
+                        }),
+                    };
+                } else {
+                    // `restore_shard` can not be captured and replicated to downstream.
+                    // But we have nothing to do here.
+                    warn!("{} preprocess_change_set: offline replay restore_shard", tag;
+                       "log_index" => entry.index,
+                       "log_term" => entry.term,
+                    );
+                }
+            }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
         let shard_meta = self.mut_shard_meta();
@@ -2515,7 +2562,7 @@ impl PreprocessRef<'_> {
 
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
-        if let Some(en) = ctx.kv {
+        if let Some(en) = ctx.kv() {
             let master_key = en.get_master_key();
             let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
@@ -2697,7 +2744,7 @@ impl PreprocessRef<'_> {
         *self.preprocessed_region = Some(new_region.clone());
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
-        if let Some(en) = ctx.kv {
+        if let Some(en) = ctx.kv() {
             let master_key = en.get_master_key();
             let encryption_key = new_meta
                 .get_property(ENCRYPTION_KEY)
@@ -2937,11 +2984,10 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        if ctx.kv.is_none() {
+        let Some(kv) = ctx.kv() else {
             // kv is none in restore, we don't need to load txn file.
             return Ok(());
-        }
-        let kv = ctx.kv.unwrap();
+        };
         let chunk_manager = kv.get_txn_chunk_manager();
         #[allow(unused_mut)] // Make clippy happy when failpoint disabled
         let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
@@ -4797,10 +4843,7 @@ pub struct PreprocessContext<'a> {
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
     pub destroying: &'a mut std::collections::HashSet<u64>,
-
-    // Following fields are `None` for restore scenario.
-    pub kv: Option<&'a kvengine::Engine>,
-    pub router: Option<&'a RaftRouter>,
+    pub scene: PreprocessScene<'a>,
 }
 
 impl<'a> PreprocessContext<'a> {
@@ -4813,8 +4856,26 @@ impl<'a> PreprocessContext<'a> {
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
             destroying: &mut raft_ctx.global.destroying,
-            kv: Some(&raft_ctx.global.engines.kv),
-            router: Some(&raft_ctx.global.router),
+            scene: PreprocessScene::Online {
+                kv: &raft_ctx.global.engines.kv,
+                router: &raft_ctx.global.router,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn kv(&self) -> Option<&'a kvengine::Engine> {
+        match &self.scene {
+            PreprocessScene::Online { kv, .. } => Some(*kv),
+            PreprocessScene::OfflineReplay { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn router(&self) -> Option<&'a RaftRouter> {
+        match &self.scene {
+            PreprocessScene::Online { router, .. } => Some(*router),
+            PreprocessScene::OfflineReplay { router, .. } => *router,
         }
     }
 

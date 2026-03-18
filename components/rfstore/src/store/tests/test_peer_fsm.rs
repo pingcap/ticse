@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{thread, time::Duration};
+use std::{collections::HashSet, thread, time::Duration};
 
 use kvengine::table::{
     file::InMemFile,
@@ -18,6 +18,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
+use raft_proto::eraftpb::{Entry, EntryType};
 use tikv_util::{
     thread_group::{GroupProperties, mark_shutdown, set_properties},
     worker::Worker,
@@ -57,6 +58,32 @@ fn set_region_epoch(region: &mut metapb::Region, version: u64, conf_ver: u64) {
 
 fn append_peer(region: &mut metapb::Region, store_id: u64, peer_id: u64) {
     region.mut_peers().push(new_peer(store_id, peer_id));
+}
+
+fn build_restore_shard_entry(
+    region: &metapb::Region,
+    shard_ver: u64,
+    index: u64,
+    term: u64,
+) -> Entry {
+    let mut change_set = kvengine::new_change_set(region.get_id(), shard_ver);
+    let snap = change_set.mut_restore_shard();
+    snap.set_outer_start(raw_start_key(region));
+    snap.set_outer_end(raw_end_key(region));
+
+    let mut builder = CustomBuilder::new();
+    builder.set_change_set(&change_set);
+
+    let mut req = RaftCmdRequest::default();
+    req.set_custom_request(builder.build());
+
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(term);
+    entry.set_index(index);
+    entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+    entry.set_data(req.write_to_bytes().unwrap().into());
+    entry
 }
 
 #[test]
@@ -937,6 +964,131 @@ fn test_on_restore_shard(
         expect_proposal, proposed
     );
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_preprocess_restore_shard_respects_scene() {
+    test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+
+    let cases = [
+        ("online", true, false),
+        ("offline_allow", false, false),
+        ("offline_reject", false, true),
+    ];
+
+    for (case_name, online, reject_restore_shard) in cases {
+        let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        let region = fsm.peer.region().clone();
+        let shard_ver = region.get_region_epoch().get_version();
+        let entry_index = fsm.peer.get_store().snapshot_index() + 1;
+        let entry_term = 7;
+        let entry = build_restore_shard_entry(&region, shard_ver, entry_index, entry_term);
+
+        let raft = raft_ctx.global.engines.raft.clone();
+        let kv = raft_ctx.global.engines.kv.clone();
+        let router = raft_ctx.global.router.clone();
+        let mut raft_wb = rfengine::WriteBatch::new();
+        let mut remove_dependents = Vec::new();
+        let mut apply_msgs = ApplyMsgs::default();
+        let cfg = Config::default();
+        let mut destroying = HashSet::default();
+        let scene = if online {
+            PreprocessScene::Online {
+                kv: &kv,
+                router: &router,
+            }
+        } else {
+            PreprocessScene::OfflineReplay {
+                router: None,
+                reject_restore_shard,
+            }
+        };
+        let mut ctx = PreprocessContext {
+            store_id: fsm.peer.peer.get_store_id(),
+            raft: &raft,
+            raft_wb: &mut raft_wb,
+            remove_dependents: &mut remove_dependents,
+            apply_msgs: &mut apply_msgs,
+            cfg: &cfg,
+            destroying: &mut destroying,
+            scene,
+        };
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        let original_data_sequence = preprocess_ref.shard_meta.as_ref().unwrap().data_sequence;
+        let original_version = preprocess_ref.shard_meta.as_ref().unwrap().ver;
+
+        let result = preprocess_ref.preprocess_committed_entry(&mut ctx, &entry);
+        match (case_name, result) {
+            (
+                "offline_reject",
+                PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err:
+                        Some(Error::PreprocessRestoreShardRejected {
+                            region_id,
+                            log_index,
+                            log_term,
+                        }),
+                },
+            ) => {
+                assert_eq!(region_id, region.get_id(), "{case_name}");
+                assert_eq!(log_index, entry_index, "{case_name}");
+                assert_eq!(log_term, entry_term, "{case_name}");
+                assert_eq!(
+                    *preprocess_ref.preprocessed_index, entry_index,
+                    "{case_name}"
+                );
+                assert!(
+                    preprocess_ref.preprocessed_region.is_none(),
+                    "{}",
+                    case_name
+                );
+                assert!(preprocess_ref.pending_truncate.is_none(), "{}", case_name);
+                assert!(ctx.raft_wb.is_empty(), "{}", case_name);
+                assert!(ctx.apply_msgs.is_empty(), "{}", case_name);
+                assert_eq!(
+                    preprocess_ref.shard_meta.as_ref().unwrap().data_sequence,
+                    original_data_sequence,
+                    "{case_name}"
+                );
+                assert_eq!(
+                    preprocess_ref.shard_meta.as_ref().unwrap().ver,
+                    original_version,
+                    "{case_name}"
+                );
+            }
+            (_, PreprocessResult::Ok) => {
+                let preprocessed_region = preprocess_ref.preprocessed_region.as_ref().unwrap();
+                assert_eq!(
+                    preprocessed_region.get_region_epoch().get_version(),
+                    shard_ver + 1,
+                    "{case_name}"
+                );
+                assert_eq!(
+                    preprocess_ref.pending_truncate.as_ref(),
+                    Some(&(entry_term, entry_index)),
+                    "{case_name}"
+                );
+                assert!(!ctx.raft_wb.is_empty(), "{}", case_name);
+                assert_eq!(ctx.apply_msgs.len(), 1, "{case_name}");
+                assert_eq!(
+                    preprocess_ref.shard_meta.as_ref().unwrap().data_sequence,
+                    entry_index,
+                    "{case_name}"
+                );
+                assert_eq!(
+                    preprocess_ref.shard_meta.as_ref().unwrap().ver,
+                    shard_ver + 1,
+                    "{case_name}"
+                );
+            }
+            (_, other) => panic!("{} unexpected preprocess result: {:?}", case_name, other),
+        }
+    }
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }

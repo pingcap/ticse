@@ -473,7 +473,9 @@ When preprocess is triggered.
 
 Preprocess data structures.
 - `PreprocessRef` borrows a peer but only exposes metadata and raft state.
-- `PreprocessContext` carries rfengine write batch and router hooks.
+- `PreprocessContext` carries rfengine write batch plus an explicit
+  `PreprocessScene` describing whether the caller is online raftstore or an
+  offline replay flow.
 - `preprocessed_region` holds metadata after preprocess but before apply.
 - `preprocessed_index` prevents reprocessing already preprocessed entries.
 
@@ -482,6 +484,9 @@ Preprocess responsibilities.
 - Persist updated raft state and engine meta into rfengine write batch.
 - Schedule apply messages (`ApplyMsg`) for async apply threads.
 - Validate split and merge conditions that depend on up to date metadata.
+- Enforce scene-specific safety policy for engine-meta logs. In particular,
+  offline native BR preprocessing rejects `restore_shard` before any meta or
+  raft-state writes because that scene does not create snapshot tables locally.
 
 Why preprocess is separate from apply.
 - Apply is async and can lag behind the raft loop.
@@ -595,7 +600,7 @@ Interaction with split and merge.
 - This prevents range changes while txn file data is incomplete.
 
 Recovery interaction.
-- In restore or recovery flows, `ctx.kv` may be `None`.
+- In offline replay flows, `PreprocessScene` may not carry a kvengine handle.
 - In that case, chunk preparation is skipped and only metadata is updated.
 
 ## Read path and read index logic
