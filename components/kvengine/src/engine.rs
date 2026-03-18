@@ -1016,8 +1016,12 @@ impl EngineCore {
 
     // "Safely" collects all shards of the engine.
     // To prevent missing shard newly split during the iteration, we retry until
-    // no version change is observed. Return error when the shard set keeps
-    // changing and the retry budget is exhausted.
+    // no version change is observed. Split safety relies on `Engine::split`
+    // inserting brand-new shard ids before it replaces the old shard id; rfstore
+    // keeps that order by appending the old region last before `build_split_pb`
+    // serializes the split metadata.
+    // Return error when the shard set keeps changing and the retry budget is
+    // exhausted.
     // Do NOT use in hot path as it's an expensive operation.
     pub fn safe_collect_all_shards(&self) -> Result<collections::HashMap<u64, Arc<Shard>>> {
         use std::collections::hash_map::Entry;
