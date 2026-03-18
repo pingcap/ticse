@@ -65,6 +65,26 @@ pub const REQ_TYPE_CHECKSUM: i64 = 105;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 
+pub fn get_cop_req_tag(cop_req: &coppb::Request) -> String {
+    let cop_ctx = cop_req.get_context();
+    let keyspace_id = cop_ctx.keyspace_id;
+    let start_ts = cop_req.get_start_ts();
+    let req_type_str = match cop_req.get_tp() {
+        REQ_TYPE_DAG => "dag",
+        REQ_TYPE_ANALYZE => "analyze",
+        REQ_TYPE_CHECKSUM => "checksum",
+        _ => "",
+    };
+    format!(
+        "{} ks{}:{}:{}:{}",
+        req_type_str,
+        keyspace_id,
+        cop_ctx.get_region_id(),
+        cop_ctx.get_region_epoch().get_version(),
+        start_ts,
+    )
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 pub struct BlackListConfig {

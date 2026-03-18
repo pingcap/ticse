@@ -56,10 +56,6 @@ impl SnapshotExt for RegionSnapshotExt<'_> {
     fn get_buckets(&self) -> Option<Arc<BucketMeta>> {
         self.snapshot.bucket_meta.clone()
     }
-
-    fn get_keyspace_id(&self) -> Option<u32> {
-        Some(self.snapshot.snap.get_keyspace_id())
-    }
 }
 
 impl Snapshot for rfstore::store::RegionSnapshot {

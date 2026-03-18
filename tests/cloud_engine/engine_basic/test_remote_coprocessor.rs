@@ -2754,6 +2754,7 @@ impl<'a> DagTest<'a> {
                 self.max_handle_duration,
                 u64::MAX,
                 quota_limiter,
+                None,
                 snap,
             )
             .await;

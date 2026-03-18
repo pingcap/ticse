@@ -1238,10 +1238,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     black_list: Option<BlackListConfigWithReqTypes>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
-    if let (Some(black_list), Some(keyspace_id)) =
-        (black_list.as_ref(), snap.ext().get_keyspace_id())
-    {
+    if let Some(black_list) = black_list.as_ref() {
+        let keyspace_id = req.get_context().keyspace_id;
         if black_list.contains_keyspace_id(req.get_tp(), keyspace_id) {
+            warn!("request rejected by blacklist"; "tag" => get_cop_req_tag(&req));
             return Err(Error::RemoteServiceUnavailable(
                 "keyspace reject".to_string(),
             ));
