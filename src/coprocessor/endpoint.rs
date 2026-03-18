@@ -689,7 +689,13 @@ impl<E: Engine> Endpoint<E> {
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
         let total_size = storage_stats.total_size;
-        let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
+        let (exec_details, exec_details_v2) = tracker.get_exec_details();
+        tracker.on_finish_all_items();
+        // Using "process_wall_time_ns"(in exec_details) here is better than
+        // "time_processed_ns" (in ExecSummary) as the latter may also include
+        // task suspending duration.
+        let processed_time =
+            Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
         tracker.collect_storage_statistics(storage_stats);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
@@ -700,13 +706,8 @@ impl<E: Engine> Endpoint<E> {
                 );
             }
         }
-        let (exec_details, exec_details_v2) = tracker.get_exec_details();
-        tracker.on_finish_all_items();
         LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-            local_stats.record_cpu_time(
-                tracker.req_ctx.context.keyspace_id,
-                Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns),
-            );
+            local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, processed_time);
         });
 
         let mut resp = match result {
