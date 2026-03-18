@@ -132,6 +132,7 @@ command_version() {
         rg) out=$(rg --version 2>&1 | head -n 1 || true) ;;
         ffmpeg) out=$(ffmpeg -version 2>&1 | head -n 1 || true) ;;
         curl) out=$(curl --version 2>&1 | head -n 1 || true) ;;
+        go) out=$(go version 2>&1 | head -n 1 || true) ;;
         *) out=$("$cmd" --version 2>&1 | head -n 1 || true) ;;
     esac
     echo "${out:-version-unavailable}"
@@ -508,9 +509,10 @@ PY
 
 
 echo "[4/7] Prepare dashboard JSON and panel map"
-python3 - <<'PY' "$DASHBOARD_PATH" "$workdir/dashboards/dashboard.json" "$DIFF_METRICS_FILE" "$OUT_DIR/panels.json" "$OUT_DIR/changed-titles.txt" "$OUT_DIR/expanded-groups.txt" "$EFFECTIVE_METRICS_FILE"
+python3 - <<'PY' "$DASHBOARD_PATH" "$workdir/dashboards/dashboard.json" "$DIFF_METRICS_FILE" "$OUT_DIR/panels.json" "$OUT_DIR/changed-titles.txt" "$OUT_DIR/expanded-groups.txt" "$EFFECTIVE_METRICS_FILE" "$SCRIPT_DIR/promql_ast_helper"
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -521,6 +523,7 @@ panels_out = Path(sys.argv[4])
 changed_titles_file = Path(sys.argv[5])
 expanded_groups_out = Path(sys.argv[6])
 effective_metrics_out = Path(sys.argv[7])
+helper_dir = Path(sys.argv[8])
 
 diff_metrics = [m.strip() for m in diff_metrics_file.read_text(encoding="utf-8").splitlines() if m.strip()]
 diff_metrics_set = set(diff_metrics)
@@ -546,71 +549,83 @@ def replace_datasource(obj):
         return {k: replace_datasource(v) for k, v in obj.items()}
     return obj
 
-metric_ref_re = re.compile(r"(?<![A-Za-z0-9_:])([A-Za-z_:][A-Za-z0-9_:]*)\s*(?=\{|\[)")
-bare_metric_re = re.compile(r"(?<![A-Za-z0-9_:])([A-Za-z_:][A-Za-z0-9_:]*)\b(?!\s*=)")
-skip_tokens = {
-    "histogram_quantile",
-    "label_values",
-    "label_replace",
-    "query_result",
-    "avg_over_time",
-    "sum_over_time",
-    "count_over_time",
-    "max_over_time",
-    "min_over_time",
-    "quantile_over_time",
-}
-prefix_allow = (
-    "tikv_",
-    "tidb_",
-    "kv_",
-    "kvengine_",
-    "rfstore_",
-    "internal_",
-    "native_br_",
-    "raft_engine_",
-    "node_",
-    "process_",
-    "read_",
-    "write_",
-    "wal_",
-)
-
-def extract_metrics_from_expr(expr):
-    out = set()
-    expr_text = expr or ""
-    for metric in metric_ref_re.findall(expr_text):
-        if metric in skip_tokens:
-            continue
-        if metric.startswith("__"):
-            continue
-        if not metric.startswith(prefix_allow):
-            continue
-        if metric == "tikv_details":
-            continue
-        out.add(metric)
-
-    for m in bare_metric_re.finditer(expr_text):
-        metric = m.group(1)
-        start = m.start(1)
-        if start >= 1 and expr_text[start - 1] == "$":
-            continue
-        if start >= 2 and expr_text[start - 2 : start] == "${":
-            continue
-        if metric.endswith(":regex"):
-            continue
-        if metric in skip_tokens:
-            continue
-        if metric.startswith("__"):
-            continue
-        if not metric.startswith(prefix_allow):
-            continue
-        if "_" not in metric:
-            continue
-        if metric == "tikv_details":
-            continue
-        out.add(metric)
+def normalize_expr_for_parser(expr: str) -> str:
+    out = expr
+    replacements = {
+        "${k8s_cluster:regex}": "local",
+        "$k8s_cluster": "local",
+        "${tidb_cluster:regex}": "test",
+        "$tidb_cluster": "test",
+        "${instance:regex}": "i1",
+        "$instance": "i1",
+        "${worker_instance:regex}": "i1",
+        "$worker_instance": "i1",
+        "${db:regex}": "db1",
+        "$db": "db1",
+        "${titan_db:regex}": "db1",
+        "$titan_db": "db1",
+        "${command:regex}": "get",
+        "$command": "get",
+        "${keyspace_id:regex}": "1",
+        "$keyspace_id": "1",
+        "$optional_quantile": "0.99",
+        "$additional_groupby": "instance",
+        "$__rate_interval": "5m",
+        "$__interval": "30s",
+    }
+    for old, new in replacements.items():
+        out = out.replace(old, new)
+    out = re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_:\-]*\}", "v", out)
+    out = re.sub(r"\$[A-Za-z_][A-Za-z0-9_]*", "v", out)
     return out
+
+
+def extract_metrics_by_ast(exprs):
+    if not exprs:
+        return {}, []
+    if not helper_dir.exists():
+        raise RuntimeError(f"promql helper dir not found: {helper_dir}")
+
+    req = {
+        "exprs": [
+            {"index": idx, "expr": normalize_expr_for_parser(expr)}
+            for idx, expr in enumerate(exprs)
+        ]
+    }
+    proc = subprocess.run(
+        ["go", "run", "."],
+        cwd=str(helper_dir),
+        input=json.dumps(req),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "failed to parse panel expressions with PromQL AST helper\n"
+            f"stdout:\n{proc.stdout}\n"
+            f"stderr:\n{proc.stderr}"
+        )
+
+    payload = json.loads(proc.stdout)
+    by_expr = {expr: [] for expr in exprs}
+    parse_errors = []
+    for result in payload.get("results", []):
+        if not isinstance(result, dict):
+            continue
+        idx = result.get("index")
+        if not isinstance(idx, int) or idx < 0 or idx >= len(exprs):
+            continue
+        expr = exprs[idx]
+        error = result.get("error") if isinstance(result.get("error"), str) else ""
+        if error:
+            parse_errors.append({"expr": expr, "error": error})
+            continue
+        metrics = result.get("metrics")
+        if not isinstance(metrics, list):
+            metrics = []
+        by_expr[expr] = sorted({m for m in metrics if isinstance(m, str) and m})
+    return by_expr, parse_errors
 
 def norm_title(title):
     return re.sub(r"\s+", " ", str(title or "").strip().lower())
@@ -634,7 +649,6 @@ def walk(panel_list, row_title=None):
             walk(panel.get("panels"), this_row_title)
             continue
         exprs = []
-        metrics = set()
         for t in panel.get("targets", []) or []:
             if not isinstance(t, dict):
                 continue
@@ -642,7 +656,6 @@ def walk(panel_list, row_title=None):
             if not expr:
                 continue
             exprs.append(expr)
-            metrics |= extract_metrics_from_expr(expr)
         if not exprs:
             continue
         leaf_panels.append(
@@ -650,12 +663,19 @@ def walk(panel_list, row_title=None):
                 "id": panel.get("id"),
                 "title": panel.get("title", "panel"),
                 "row_title": this_row_title or "",
-                "metrics": sorted(metrics),
+                "metrics": [],
                 "exprs": exprs,
             }
         )
 
 walk(sanitized.get("panels"))
+all_exprs = sorted({expr for panel in leaf_panels for expr in panel.get("exprs", [])})
+metrics_by_expr, expr_parse_errors = extract_metrics_by_ast(all_exprs)
+for panel in leaf_panels:
+    panel_metrics = set()
+    for expr in panel.get("exprs", []):
+        panel_metrics.update(metrics_by_expr.get(expr, []))
+    panel["metrics"] = sorted(panel_metrics)
 
 changed_title_norm = {norm_title(t) for t in changed_titles if t.strip()}
 selected = []
@@ -674,9 +694,6 @@ for panel in leaf_panels:
         if row_norm in changed_title_norm:
             reasons.append("row_title")
 
-    if not diff_metrics_set and not changed_title_norm:
-        reasons.append("fallback")
-
     if reasons:
         selected.append(
             {
@@ -690,24 +707,12 @@ for panel in leaf_panels:
         )
 
 if not selected:
-    if diff_metrics_set or changed_title_norm:
-        print(
-            "No PR-related panels matched by exact title/metric. "
-            "Refusing to fall back to unrelated dashboard panels.",
-            file=sys.stderr,
-        )
-        sys.exit(4)
-    selected = [
-        {
-            "id": panel.get("id"),
-            "title": panel.get("title", "panel"),
-            "row_title": panel.get("row_title", ""),
-            "metrics": panel.get("metrics", []),
-            "exprs": panel.get("exprs", []),
-            "reasons": ["full_dashboard_fallback"],
-        }
-        for panel in leaf_panels
-    ]
+    print(
+        "No PR-related panels matched by exact title/metric. "
+        "Refusing to fall back to unrelated dashboard panels.",
+        file=sys.stderr,
+    )
+    sys.exit(4)
 
 def panel_sort_key(panel):
     panel_id = panel.get("id")
@@ -769,6 +774,8 @@ panels_out.write_text(
             "matched_panel_count": len(selected),
             "matched_row_count": len(matched_rows),
             "matched_rows": matched_rows,
+            "panel_expr_parse_error_count": len(expr_parse_errors),
+            "panel_expr_parse_errors": expr_parse_errors,
             "validation_queries": validation_queries,
             "panels": selected,
         },
