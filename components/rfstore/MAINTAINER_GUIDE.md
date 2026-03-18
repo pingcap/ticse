@@ -918,6 +918,7 @@ This section focuses on fields with non obvious impact.
 
 Raft timing and elections.
 - `raft_base_tick_interval` sets the base tick for all timers.
+- Non zero peer/store tick intervals are rounded up to whole base ticks, so values smaller than `raft_base_tick_interval` still run once per base tick.
 - `raft_heartbeat_ticks` and `raft_election_timeout_ticks` determine election timing.
 - `raft_store_max_leader_lease` sets the lease used for local reads.
 - `renew_leader_lease_advance_duration` controls early renewal.

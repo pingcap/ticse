@@ -205,6 +205,7 @@ fn start_server_impl(
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
+    apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
 
@@ -494,6 +495,11 @@ fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: 
     if let Some(rep_handle) = svc_handles.rep_handle {
         rep_handle.join().expect("replication worker panic");
     }
+}
+
+fn apply_redact_info_log(security: &SecurityConfig) {
+    let redact_info_log = security.redact_info_log.unwrap_or(false);
+    log_wrappers::set_redact_info_log(redact_info_log);
 }
 
 fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duration) {
@@ -1013,4 +1019,30 @@ impl Config {
 
 struct ServiceHandles {
     rep_handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_redact_info_log() {
+        let key = b"\xAB \xCD";
+
+        let mut security = SecurityConfig::default();
+        security.redact_info_log = None;
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "AB20CD");
+
+        security.redact_info_log = Some(true);
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "?");
+
+        security.redact_info_log = Some(false);
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "AB20CD");
+
+        // Reset for other tests.
+        log_wrappers::set_redact_info_log(false);
+    }
 }
