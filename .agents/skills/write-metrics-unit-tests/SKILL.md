@@ -44,7 +44,7 @@ Use this skill when a PR changes metrics definitions, label dimensions, or metri
 4. Run targeted tests and collect line coverage for target paths.
 5. Report coverage and branch matrix.
 6. Automatically write back the PR `### Check List` tests block by running:
-   `python3 scripts/update_pr_checklist_tests.py --repo tidbcloud/cloud-storage-engine --pr <pr-number> --unit-skill-command '> /write-metrics-unit-tests <pr-number>' --manual-skill-command '> /check-metrics-grafana <pr-number>' --unit-test '<fully-qualified-test-name>' [--unit-test ...] [--screenshot-url ...]`
+   `python3 scripts/update_pr_checklist_tests.py --mode unit --repo tidbcloud/cloud-storage-engine --pr <pr-number> --unit-skill-command '> /write-metrics-unit-tests <pr-number>' --unit-test '<fully-qualified-test-name>' [--unit-test ...]`
 
 ## Validation Checklist
 
@@ -83,6 +83,6 @@ Rules:
 - `Unit test checklist` must list each newly added or updated relevant test, one test per line, each line checked (`[x]`).
 - `Manual test` section must include both the check-metrics-grafana slash command and embedded screenshots.
 - Screenshots must be uploaded images (Markdown image syntax), not local file paths.
-- In PR comments/checklist, use a concrete PR number directly in command lines (for example: `> /write-metrics-unit-tests 4723`); do not use URL placeholders.
+- In PR comments/checklist, use a concrete PR number directly in command lines (for example: `> /write-metrics-unit-tests <pr-number>`); do not use URL placeholders.
 - Use real command values and real uploaded image URLs from the current run; do not use placeholders in final PR content.
-- The skill must update PR body automatically (not just print snippet text). Use `scripts/update_pr_checklist_tests.py` to patch the tests block in-place.
+- This skill is independent and must update only `Unit test` subsection. Use `scripts/update_pr_checklist_tests.py --mode unit`.

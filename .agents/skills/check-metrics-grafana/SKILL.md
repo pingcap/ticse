@@ -33,12 +33,12 @@ Use this skill when a PR changes TiKV metrics code and/or `metrics/grafana/tikv_
    - expanded changed rows (multiple panels per screenshot for layout review)
 8. Write review artifacts to `/tmp/grafana-pr-<pr>-<timestamp>/`.
 9. Automatically write back PR `### Check List` tests block by running:
-   `python3 /Users/hwy/dev/cloud-storage-engine/scripts/update_pr_checklist_tests.py --repo tidbcloud/cloud-storage-engine --pr <pr-number> --unit-skill-command '> /write-metrics-unit-tests <pr-number>' --manual-skill-command '> /check-metrics-grafana <pr-number>' [--screenshot-url <uploaded-image-url>]`
+   `python3 /Users/hwy/dev/cloud-storage-engine/scripts/update_pr_checklist_tests.py --mode manual --repo tidbcloud/cloud-storage-engine --pr <pr-number> --manual-skill-command '> /check-metrics-grafana <pr-number>' [--screenshot-url <uploaded-image-url>]`
 
 ## Trigger Examples
 
-- `[$check-metrics-grafana] https://github.com/tidbcloud/cloud-storage-engine/pull/4723`
-- `[$check-metrics-grafana] 4723`
+- `[$check-metrics-grafana] https://github.com/tidbcloud/cloud-storage-engine/pull/<pr-number>`
+- `[$check-metrics-grafana] <pr-number>`
 
 Agent internal entrypoint:
 - `scripts/run-pr-check.sh <pr-url-or-number> [metrics/grafana/tikv_details.json]`
@@ -89,4 +89,5 @@ Agent internal entrypoint:
 - This workflow is optimized for local manual panel review by screenshots.
 - It does not require cluster login or real TiKV deployment.
 - This skill intentionally does not run compile/build steps.
-- After execution, the skill must update PR body automatically (not only print artifacts) for the `Manual test` subsection of checklist tests block.
+- This skill is independent and must update only `Manual test` subsection of checklist tests block.
+- After execution, update PR body automatically (not only print artifacts) with `scripts/update_pr_checklist_tests.py --mode manual`.
