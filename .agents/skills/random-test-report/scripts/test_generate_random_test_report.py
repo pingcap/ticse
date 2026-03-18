@@ -101,6 +101,28 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual(10, parsed["location_line"])
         self.assertEqual("crate::one", parsed["frame"])
 
+    def test_collect_candidates_merges_structured_and_panic_views_across_small_gap(self) -> None:
+        text = "\n".join(
+            [
+                '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] ["panic payload"] [thread_name=t1]',
+                '[2026/03/17 12:00:00.001 +08:00] [INFO] [server.rs:2] ["interleaved log line"]',
+                "",
+                "thread 't1' panicked at src/a.rs:10:5:",
+                "stack backtrace:",
+                "   0: crate::one",
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+        parsed = report.parse_candidate_fields(candidates[0])
+
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("structured", candidates[0]["type"])
+        self.assertEqual(4, candidates[0]["panic_line"])
+        self.assertEqual("src/a.rs", parsed["location_file"])
+        self.assertEqual(10, parsed["location_line"])
+        self.assertEqual("crate::one", parsed["frame"])
+
     def test_collect_candidates_keeps_mixed_fatal_types_in_file_order(self) -> None:
         text = "\n".join(
             [

@@ -70,6 +70,8 @@ TIME_FORMATS = (
     "%Y%m%d",
 )
 
+MAX_CRASH_VIEW_GAP_LINES = 2
+
 
 class GitResolver:
     def __init__(self, repo_root: Path) -> None:
@@ -282,6 +284,12 @@ def candidate_end_line(candidate: dict[str, object]) -> int:
     return int(candidate.get("end_line", candidate["line"]))
 
 
+def candidate_view_gap_lines(
+    structured_candidate: dict[str, object], panic_candidate: dict[str, object]
+) -> int:
+    return max(0, int(panic_candidate["line"]) - candidate_end_line(structured_candidate) - 1)
+
+
 def candidate_has_metadata(fields: dict[str, object]) -> bool:
     return (
         bool(fields["location_file"] and fields["location_line"] is not None)
@@ -299,7 +307,7 @@ def candidates_describe_same_crash(
         return False
     if panic_line == structured_line:
         return True
-    if panic_line > candidate_end_line(structured_candidate) + 1:
+    if candidate_view_gap_lines(structured_candidate, panic_candidate) > MAX_CRASH_VIEW_GAP_LINES:
         return False
 
     structured_fields = parse_candidate_fields(structured_candidate)
@@ -353,7 +361,7 @@ def collect_candidates(text: str) -> list[dict[str, object]]:
                 merge_candidate_views(structured_candidate, panic_candidate)
                 merged = True
                 break
-            if candidate_end_line(structured_candidate) + 1 < int(panic_candidate["line"]):
+            if candidate_view_gap_lines(structured_candidate, panic_candidate) > MAX_CRASH_VIEW_GAP_LINES:
                 break
         if not merged:
             candidates.append(panic_candidate)
