@@ -182,24 +182,6 @@ impl PdControl {
         self.client.get(path).await.map_err(Into::into)
     }
 
-    pub async fn get_placement_rules_by_group(&self, group: &str) -> Result<Vec<Rule>> {
-        let path = format!("pd/api/v1/config/rules/group/{group}");
-        self.client.get(path).await.map_err(Into::into)
-    }
-
-    pub async fn get_placement_rule_by_group_and_id(
-        &self,
-        group: &str,
-        rule_id: &str,
-    ) -> Result<Option<Rule>> {
-        let path = format!("{PD_PLACEMENT_RULE_PATH}/{group}/{rule_id}");
-        match self.client.get::<Rule>(path).await {
-            Ok(rule) => Ok(Some(rule)),
-            Err(HttpClientError::Http(StatusCode::NOT_FOUND, _)) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
-    }
-
     pub async fn remove_tiflash_placement_rule_by_id(&self, rule_id: &str) -> Result<()> {
         let path = format!("{PD_PLACEMENT_RULE_PATH}/{TIFLASH_GROUP}/{rule_id}");
         let _ = self.client.delete(path).await?;

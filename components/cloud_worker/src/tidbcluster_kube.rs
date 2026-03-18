@@ -132,6 +132,7 @@ pub(crate) async fn prepare_target_isolated_keyspace(
                     "target_keyspace" => target_keyspace,
                     "attempt" => attempt + 1,
                 );
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
             Err(err) => return Err(Error::K8sError(err.to_string())),
         }
