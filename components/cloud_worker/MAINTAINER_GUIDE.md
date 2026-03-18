@@ -218,6 +218,17 @@ Why a single HTTP server?
 Remote cop blacklist semantics:
 - The blacklist is keyed by request type (`remote-cop`, `analyze`, `checksum`)
   and keyspace ID.
+- TOML config layout uses `black-list` as the top-level table:
+  ```toml
+  [black-list.remote-cop]
+  keyspace-ids = [1, 2]
+
+  [black-list.analyze]
+  keyspace-ids = [3]
+
+  [black-list.checksum]
+  keyspace-ids = [4]
+  ```
 - Rejected HTTP requests return `503 Service Unavailable` with a plain-text
   body so TiKV can classify them as retryable worker unavailability.
 - Rejected gRPC delegate requests return `UNAVAILABLE` for the same reason.

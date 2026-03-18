@@ -336,22 +336,23 @@ mod tests {
     }
 
     #[test]
-    fn test_black_list_config_toml_layout() {
-        let config: BlackListConfigWithReqTypes = toml::from_str(
+    fn test_worker_config_black_list_toml_layout() {
+        let config: crate::Config = toml::from_str(
             r#"
-                [remote-cop]
+                [black-list.remote-cop]
                 keyspace-ids = [3, 1, 3]
 
-                [analyze]
+                [black-list.analyze]
                 keyspace-ids = [2]
             "#,
         )
         .unwrap();
-        assert_eq!(config.remote_cop.keyspace_ids, vec![3_u32, 1_u32, 3_u32]);
-        assert_eq!(config.analyze.keyspace_ids, vec![2_u32]);
 
-        let encoded = toml::to_string(&config).unwrap();
-        assert!(encoded.contains("[remote-cop]"));
-        assert!(encoded.contains("keyspace-ids = [3, 1, 3]"));
+        assert_eq!(
+            config.black_list.remote_cop.keyspace_ids,
+            vec![3_u32, 1_u32, 3_u32]
+        );
+        assert_eq!(config.black_list.analyze.keyspace_ids, vec![2_u32]);
+        assert!(config.black_list.checksum.keyspace_ids.is_empty());
     }
 }
