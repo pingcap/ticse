@@ -1,5 +1,7 @@
 // Copyright 20211 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::collections::HashMap;
+
 use api_version::KvFormat;
 use kvproto::kvrpcpb::*;
 use tikv::{
@@ -123,6 +125,7 @@ impl BatcherBuilder {
 
 pub struct GetCommandResponseConsumer {
     tx: Sender<MeasuredSingleResponse>,
+    trackers: HashMap<u64, TrackerToken>,
 }
 
 impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponseConsumer {
@@ -139,8 +142,14 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
         } else {
             match res {
                 Ok((val, statistics)) => {
-                    let scan_detail_v2 = resp.mut_exec_details_v2().mut_scan_detail_v2();
+                    let exec_detail_v2 = resp.mut_exec_details_v2();
+                    let scan_detail_v2 = exec_detail_v2.mut_scan_detail_v2();
                     statistics.write_scan_detail(scan_detail_v2);
+                    if let Some(tracker) = self.trackers.get(&id) {
+                        let _ = GLOBAL_TRACKERS.with_tracker(*tracker, |tracker| {
+                            tracker.write_ru_v2(exec_detail_v2.mut_ru_v2());
+                        });
+                    }
                     match val {
                         Some(val) => resp.set_value(val),
                         None => resp.set_not_found(true),
@@ -210,11 +219,19 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         .zip(gets.iter())
         .map(|(id, req)| (*id, req.get_context().get_request_source().to_string()))
         .collect();
+    let trackers_by_id: HashMap<u64, TrackerToken> = requests
+        .iter()
+        .copied()
+        .zip(trackers.iter().copied())
+        .collect();
     let res = storage.batch_get_command(
         gets,
         requests,
         trackers.clone(),
-        GetCommandResponseConsumer { tx: tx.clone() },
+        GetCommandResponseConsumer {
+            tx: tx.clone(),
+            trackers: trackers_by_id,
+        },
         begin_instant,
     );
     let f = async move {

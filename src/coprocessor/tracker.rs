@@ -245,6 +245,7 @@ impl<E: Engine> Tracker<E> {
         detail_v2.set_total_versions(self.total_storage_stats.write.total_op_count() as u64);
         with_tls_tracker(|tracker| tracker.write_scan_detail(&mut detail_v2));
         exec_details_v2.set_scan_detail_v2(detail_v2);
+        with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
 
         (exec_details, exec_details_v2)
     }
@@ -358,6 +359,16 @@ impl<E: Engine> Tracker<E> {
             .get(self.req_tag)
             .processed_keys
             .observe(total_storage_stats.write.processed_keys as f64);
+
+        // Aggregated scan workload counter for CPU fitting.
+        // Fold iterator ops, processed versions and processed bytes into one
+        // low-cardinality counter.
+        let scan_work = (total_storage_stats.write.total_op_count() as u64)
+            .saturating_add(total_storage_stats.write.processed_keys as u64)
+            .saturating_add(total_storage_stats.processed_size as u64);
+        COPR_SCAN_ITERATOR_OPS_TOTAL
+            .with_label_values(&[self.req_tag.get_str()])
+            .inc_by(scan_work);
 
         tls_collect_scan_details(self.req_tag, &total_storage_stats);
 
