@@ -1,0 +1,10 @@
+{
+  "name": "check-metrics-grafana-skill",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Runtime dependencies for check-metrics-grafana skill",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "playwright": "1.53.2"
+  }
+}

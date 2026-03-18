@@ -1,6 +1,6 @@
 ---
 name: check-metrics-grafana
-description: Automate PR-driven TiKV Grafana verification for `metrics/grafana/tikv_details.json`: extract changed PromQL expressions from PR diff, parse metrics via PromQL AST, check changed `tikv_*` test coverage, boot local Docker Grafana+Prometheus, inject selector-aware synthetic metrics, and capture expanded-row layout screenshots under /tmp for review. Use when asked to validate monitoring/dashboard changes by PR.
+description: Automate PR-driven TiKV Grafana verification for `metrics/grafana/tikv_details.json`: extract changed PromQL expressions from PR diff, parse metrics via PromQL AST, boot local Docker Grafana+Prometheus, inject selector-aware synthetic metrics, and capture expanded-row layout screenshots under /tmp for review. Use when asked to validate monitoring/dashboard changes by PR.
 ---
 
 # Check Metrics Grafana
@@ -21,7 +21,7 @@ Use this skill when a PR changes TiKV metrics code and/or `metrics/grafana/tikv_
 ## What It Automates
 
 1. Extract changed metric tokens from PR diff (`gh pr diff`).
-2. Check whether changed `tikv_*` metrics appear in test contexts (test files or `#[cfg(test)]`/`#[test]` blocks).
+2. Extract changed `tikv_*` metrics from PR expressions (coverage check is currently skipped by design).
 3. Start local Docker Prometheus + Grafana.
 4. Match changed metrics/titles to dashboard panels and derive an effective metric set.
    - Matching is strict: exact title/row-title match or exact metric hit in panel expressions.
@@ -33,7 +33,7 @@ Use this skill when a PR changes TiKV metrics code and/or `metrics/grafana/tikv_
    - expanded changed rows (multiple panels per screenshot for layout review)
 8. Write review artifacts to `/tmp/grafana-pr-<pr>-<timestamp>/`.
 9. Automatically write back PR `### Check List` tests block by running:
-   `python3 /Users/hwy/dev/cloud-storage-engine/scripts/update_pr_checklist_tests.py --mode manual --repo tidbcloud/cloud-storage-engine --pr <pr-number> --manual-skill-command '> /check-metrics-grafana <pr-number>' [--screenshot-url <uploaded-image-url>]`
+   `python3 scripts/update_pr_checklist_tests.py --repo tidbcloud/cloud-storage-engine --pr <pr-number> --manual-skill-command '> /check-metrics-grafana <pr-number>' [--screenshot-url <uploaded-image-url>]`
 
 ## Trigger Examples
 
@@ -64,25 +64,37 @@ Agent internal entrypoint:
 
 ## Key Environment Knobs
 
-- `STRICT_COVERAGE=1|0` (default `1`): fail if any changed metric has no test-context hit.
 - `STRICT_PREFLIGHT=1|0` (default `1`): fail fast on any preflight check failure.
+- `UPDATE_PR_BODY=1|0` (default `1`): auto-update PR checklist tests subsection after run.
+- `STRICT_PR_UPDATE=1|0` (default `0`): fail the run when PR checklist update fails.
+- `PR_CHECKLIST_UPDATER=/abs/path/update_pr_checklist_tests.py`: override checklist updater script path.
+- `SCREENSHOT_URLS='url1,url2'` or `'url1 url2'`: uploaded screenshot URLs for PR checklist update.
+- `RETRY_ATTEMPTS` / `RETRY_DELAY_SEC`: retries for flaky network/container startup stages.
 - `OUT_DIR=/tmp/...`: override artifact output directory.
 - `GRAFANA_IMAGE` / `PROM_IMAGE`: override docker images.
+- `MIN_GO_VERSION` (default `1.24`): minimum supported Go version for PromQL AST helper.
 
 ## Exit Code Taxonomy
 
 - `0`: success
 - `20`: preflight failure
-- `31`: coverage failure
 - `32`: synthetic validation failure
 - `33`: screenshot stage failure
+- `34`: PR checklist update failure (only when `STRICT_PR_UPDATE=1`)
 
 ## Prerequisites
 
 - `gh` authenticated for `tidbcloud/cloud-storage-engine`
-- Docker available
-- Node.js with `playwright` available
+- Docker daemon available
+- Node.js + npm (`playwright` installed in skill local `scripts/package.json`)
 - Python 3
+- Go toolchain `>= 1.24`
+- `curl`, `rg`, `ffmpeg`
+
+## Setup
+
+- One-time bootstrap: `./.agents/skills/check-metrics-grafana/scripts/setup.sh`
+- See quickstart: `./.agents/skills/check-metrics-grafana/README.md`
 
 ## Notes
 
@@ -90,4 +102,4 @@ Agent internal entrypoint:
 - It does not require cluster login or real TiKV deployment.
 - This skill intentionally does not run compile/build steps.
 - This skill is independent and must update only `Manual test` subsection of checklist tests block.
-- After execution, update PR body automatically (not only print artifacts) with `scripts/update_pr_checklist_tests.py --mode manual`.
+- After execution, update PR body automatically (not only print artifacts) with `scripts/update_pr_checklist_tests.py`.

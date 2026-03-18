@@ -62,6 +62,22 @@ async function waitForDashboardStable(page, timeoutMs) {
   }
 }
 
+async function gotoWithRetry(page, url, attempts, timeoutMs) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) {
+        await page.waitForTimeout(1500 * (i + 1));
+      }
+    }
+  }
+  throw lastErr || new Error('failed to open dashboard url');
+}
+
 async function expandRows(page, preferredTitles) {
   const result = await page.evaluate((preferredTitlesRaw) => {
     function normalizeGroupTitleInner(input) {
@@ -408,7 +424,7 @@ async function main() {
     matched_panels: matchedPanels.map((p) => ({ id: p.id, title: p.title })),
   };
 
-  await page.goto(dashboardUrl, { waitUntil: 'domcontentloaded', timeout: 120000 });
+  await gotoWithRetry(page, dashboardUrl, 3, 120000);
   await page.waitForSelector('body', { timeout: 120000 });
   await waitForDashboardStable(page, 20000);
   manifest.row_expansion = await expandRows(page, expandGroups);
