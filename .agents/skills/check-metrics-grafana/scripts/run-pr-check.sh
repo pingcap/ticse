@@ -6,6 +6,7 @@ EXIT_USAGE=2
 EXIT_PREFLIGHT=20
 EXIT_VALIDATION=32
 EXIT_SCREENSHOT=33
+EXIT_PR_UPDATE=34
 
 usage() {
     echo "Usage: $0 <pr-number-or-url> [dashboard.json]" >&2
@@ -42,14 +43,33 @@ fi
 
 DASHBOARD_JSON=${DASHBOARD_JSON:-metrics/grafana/tikv_details.json}
 REPO_DEFAULT=${REPO_DEFAULT:-tidbcloud/cloud-storage-engine}
-REPO_ROOT=${REPO_ROOT:-$(pwd)}
+REPO_ROOT=${REPO_ROOT:-}
 STRICT_PREFLIGHT=${STRICT_PREFLIGHT:-1}
+UPDATE_PR_BODY=${UPDATE_PR_BODY:-1}
+STRICT_PR_UPDATE=${STRICT_PR_UPDATE:-0}
+PR_CHECKLIST_UPDATER=${PR_CHECKLIST_UPDATER:-}
+SCREENSHOT_URLS=${SCREENSHOT_URLS:-}
+RETRY_ATTEMPTS=${RETRY_ATTEMPTS:-3}
+RETRY_DELAY_SEC=${RETRY_DELAY_SEC:-2}
 GRAFANA_IMAGE=${GRAFANA_IMAGE:-grafana/grafana:10.2.2}
 PROM_IMAGE=${PROM_IMAGE:-prom/prometheus:v2.52.0}
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CAPTURE_JS="$SCRIPT_DIR/capture-grafana.js"
 GEN_FIXTURE_PY="$SCRIPT_DIR/gen-prom-fixture.py"
 EXTRACT_METRICS_PY="$SCRIPT_DIR/extract-promql-metrics.py"
+MIN_GO_VERSION=${MIN_GO_VERSION:-1.24}
+
+if [[ -z "$REPO_ROOT" ]]; then
+    if git_root=$(git rev-parse --show-toplevel 2>/dev/null); then
+        REPO_ROOT=$git_root
+    else
+        REPO_ROOT=$(pwd)
+    fi
+fi
+
+if [[ -z "$PR_CHECKLIST_UPDATER" && -f "$REPO_ROOT/scripts/update_pr_checklist_tests.py" ]]; then
+    PR_CHECKLIST_UPDATER="$REPO_ROOT/scripts/update_pr_checklist_tests.py"
+fi
 
 if [[ "$DASHBOARD_JSON" = /* ]]; then
     DASHBOARD_PATH=$DASHBOARD_JSON
@@ -136,6 +156,51 @@ command_version() {
     echo "${out:-version-unavailable}"
 }
 
+go_version_gte_min() {
+    local min_major min_minor major minor ver rest
+    min_major=${MIN_GO_VERSION%%.*}
+    min_minor=${MIN_GO_VERSION#*.}
+
+    ver=$(go env GOVERSION 2>/dev/null || true)
+    if [[ -z "$ver" ]]; then
+        ver=$(go version 2>/dev/null | awk '{print $3}' || true)
+    fi
+    ver=${ver#go}
+    major=${ver%%.*}
+    rest=${ver#*.}
+    minor=${rest%%.*}
+
+    if [[ ! "$major" =~ ^[0-9]+$ || ! "$minor" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+
+    if (( major > min_major )); then
+        return 0
+    fi
+    if (( major == min_major && minor >= min_minor )); then
+        return 0
+    fi
+    return 1
+}
+
+run_with_retry() {
+    local attempts=$1
+    local delay_sec=$2
+    shift 2
+    local attempt=1
+    while true; do
+        if "$@"; then
+            return 0
+        fi
+        if (( attempt >= attempts )); then
+            return 1
+        fi
+        echo "Retrying (${attempt}/${attempts}) after failure: $*" >&2
+        sleep "$delay_sec"
+        attempt=$((attempt + 1))
+    done
+}
+
 preflight_failures=0
 
 for cmd in gh docker python3 node curl rg ffmpeg go; do
@@ -199,12 +264,30 @@ if ! run_preflight_check "gh:pr-access" "$REPO#$PR_NUM" \
 fi
 
 if ! run_preflight_check "node:playwright" "require('playwright') and chromium binary" \
-    node -e 'const fs=require("fs"); const p=require("playwright").chromium.executablePath(); if(!p || !fs.existsSync(p)){process.exit(2);}'; then
+    node -e 'const fs=require("fs"); const path=require("path"); const mod=require("module"); const req=mod.createRequire(path.resolve(process.argv[1])); const p=req("playwright").chromium.executablePath(); if(!p || !fs.existsSync(p)){process.exit(2);} ' "$CAPTURE_JS"; then
     preflight_failures=$((preflight_failures + 1))
+fi
+
+if go_version_gte_min; then
+    append_preflight_row "go:version" "ok" "found $(command_version go), require >= ${MIN_GO_VERSION}"
+else
+    append_preflight_row "go:version" "fail" "found $(command_version go), require >= ${MIN_GO_VERSION}"
+    preflight_failures=$((preflight_failures + 1))
+fi
+
+if [[ "$UPDATE_PR_BODY" == "1" ]]; then
+    if [[ -n "$PR_CHECKLIST_UPDATER" && -f "$PR_CHECKLIST_UPDATER" ]]; then
+        append_preflight_row "script:pr-checklist-updater" "ok" "$PR_CHECKLIST_UPDATER"
+    else
+        append_preflight_row "script:pr-checklist-updater" "fail" "set PR_CHECKLIST_UPDATER or provide $REPO_ROOT/scripts/update_pr_checklist_tests.py"
+        preflight_failures=$((preflight_failures + 1))
+    fi
 fi
 
 append_preflight_row "run:strict-preflight" "ok" "$STRICT_PREFLIGHT"
 append_preflight_row "run:repo-root" "ok" "$REPO_ROOT"
+append_preflight_row "run:update-pr-body" "ok" "$UPDATE_PR_BODY"
+append_preflight_row "run:strict-pr-update" "ok" "$STRICT_PR_UPDATE"
 
 python3 - <<'PY' "$PREFLIGHT_TSV" "$PREFLIGHT_REPORT" "$PREFLIGHT_MD" "$REPO" "$PR_NUM" "$STRICT_PREFLIGHT" "$OUT_DIR"
 import json
@@ -289,7 +372,15 @@ CHANGED_EXPRS_FILE="$OUT_DIR/changed-exprs.json"
 EFFECTIVE_METRICS_FILE="$OUT_DIR/metrics.txt"
 
 echo "[1/6] Fetch PR diff: $REPO#$PR_NUM"
-gh pr diff "$PR_NUM" --repo "$REPO" > "$workdir/pr.diff"
+fetch_pr_diff() {
+    local tmp_diff="$workdir/pr.diff.tmp"
+    gh pr diff "$PR_NUM" --repo "$REPO" > "$tmp_diff"
+    mv "$tmp_diff" "$workdir/pr.diff"
+}
+if ! run_with_retry "$RETRY_ATTEMPTS" "$RETRY_DELAY_SEC" fetch_pr_diff; then
+    echo "Failed to fetch PR diff after retries: $REPO#$PR_NUM" >&2
+    exit "$EXIT_PREFLIGHT"
+fi
 
 echo "[2/6] Extract changed files/titles/expressions"
 python3 - <<'PY' "$workdir/pr.diff" "$OUT_DIR/changed-files.txt" "$OUT_DIR/changed-titles.txt" "$CHANGED_EXPRS_FILE"
@@ -715,15 +806,15 @@ YAML
 
 
 echo "[5/6] Start dockerized Prometheus+Grafana"
-docker run --rm \
+run_with_retry "$RETRY_ATTEMPTS" "$RETRY_DELAY_SEC" docker run --rm \
     --entrypoint promtool \
     -v "$workdir/prom:/data" \
     "$PROM_IMAGE" \
     tsdb create-blocks-from openmetrics /data/metrics.om /data/tsdb >/dev/null
 
-docker network create "$net_name" >/dev/null
+run_with_retry "$RETRY_ATTEMPTS" "$RETRY_DELAY_SEC" docker network create "$net_name" >/dev/null
 
-docker run -d --rm \
+run_with_retry "$RETRY_ATTEMPTS" "$RETRY_DELAY_SEC" docker run -d --rm \
     --name "$prom_name" \
     --network "$net_name" \
     --network-alias prometheus \
@@ -743,7 +834,7 @@ s.close()
 PY
 )}
 
-docker run -d --rm \
+run_with_retry "$RETRY_ATTEMPTS" "$RETRY_DELAY_SEC" docker run -d --rm \
     --name "$graf_name" \
     --network "$net_name" \
     -p "$PORT:3000" \
@@ -1337,11 +1428,57 @@ PY
 
 echo "Artifacts written to: $OUT_DIR"
 
+pr_update_exit=0
+if [[ "$UPDATE_PR_BODY" == "1" ]]; then
+    echo "[7/7] Update PR checklist tests subsection"
+    if [[ -z "$PR_CHECKLIST_UPDATER" || ! -f "$PR_CHECKLIST_UPDATER" ]]; then
+        echo "PR checklist updater script not found: $PR_CHECKLIST_UPDATER" >&2
+        if [[ "$STRICT_PR_UPDATE" == "1" ]]; then
+            pr_update_exit=$EXIT_PR_UPDATE
+        fi
+    else
+        update_cmd=(
+            python3 "$PR_CHECKLIST_UPDATER"
+            --repo "$REPO"
+            --pr "$PR_NUM"
+            --manual-skill-command "> /check-metrics-grafana $PR_NUM"
+        )
+
+        if [[ -n "$SCREENSHOT_URLS" ]]; then
+            while IFS= read -r screenshot_url; do
+                [[ -z "$screenshot_url" ]] && continue
+                update_cmd+=(--screenshot-url "$screenshot_url")
+            done < <(python3 - <<'PY' "$SCREENSHOT_URLS"
+import re
+import sys
+
+raw = sys.argv[1].strip()
+for token in re.split(r"[\s,]+", raw):
+    token = token.strip()
+    if token:
+        print(token)
+PY
+)
+        fi
+
+        if ! "${update_cmd[@]}"; then
+            echo "Failed to update PR checklist tests subsection." >&2
+            echo "You can retry manually:" >&2
+            echo "python3 $PR_CHECKLIST_UPDATER --repo $REPO --pr $PR_NUM --manual-skill-command '> /check-metrics-grafana $PR_NUM'" >&2
+            if [[ "$STRICT_PR_UPDATE" == "1" ]]; then
+                pr_update_exit=$EXIT_PR_UPDATE
+            fi
+        fi
+    fi
+fi
+
 final_exit=0
 if [[ "$validation_exit" -ne 0 ]]; then
     final_exit=$EXIT_VALIDATION
 elif [[ "$screenshot_exit" -ne 0 ]]; then
     final_exit=$EXIT_SCREENSHOT
+elif [[ "$pr_update_exit" -ne 0 ]]; then
+    final_exit=$pr_update_exit
 fi
 
 if [[ "$final_exit" -ne 0 ]]; then
