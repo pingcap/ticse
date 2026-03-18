@@ -18,6 +18,8 @@ RUN_RE = re.compile(
 FATAL_KEYWORD_RE = re.compile(r"\b(?:CRIT|FATAL|panicked)\b", re.IGNORECASE)
 STRUCTURED_PREFIX_RE = re.compile(r"\[\d{4}/\d{2}/\d{2} [^\]]+\] \[(?:CRIT|FATAL)\]")
 THREAD_NAME_RE = re.compile(r"\[thread_name=.*?\]")
+STRUCTURED_THREAD_RE = re.compile(r"\[thread_name=([^\]]+)\]")
+PANIC_THREAD_RE = re.compile(r"thread '([^']+)' panicked")
 LOCATION_RE = re.compile(r"\[location=([^\]:]+(?:/[^\]:]+)*):(\d+)\]")
 BACKTRACE_RE = re.compile(r'\[backtrace="(.*?)"\](?:(?: \[location=)|$)', re.S)
 FRAME_RE = re.compile(r"^\s*\d+:\s+(.*)$")
@@ -214,18 +216,20 @@ def iter_structured_candidates(text: str):
         if not matched:
             continue
         chunk = line[matched.start() :].rstrip()
+        end_line = index + 1
         next_index = index + 1
         while "[thread_name=" not in chunk and next_index < len(lines) and next_index < index + 20:
             next_line = lines[next_index].rstrip()
             if STRUCTURED_PREFIX_RE.search(next_line):
                 break
             chunk += " " + next_line
+            end_line = next_index + 1
             if "[thread_name=" in next_line:
                 break
             next_index += 1
         cleaned = sanitize_structured(chunk)
         if cleaned:
-            yield {"type": "structured", "text": cleaned, "line": index + 1}
+            yield {"type": "structured", "text": cleaned, "line": index + 1, "end_line": end_line}
 
 
 def iter_panic_candidates(text: str):
@@ -242,6 +246,7 @@ def iter_panic_candidates(text: str):
             thread_pos = line.find("thread ")
             chunk = line[thread_pos:].rstrip() if 0 <= thread_pos < panic_pos else line[panic_pos:].rstrip()
         suffix: list[str] = []
+        end_line = index + 1
         next_index = index + 1
         while next_index < len(lines) and next_index < index + 30:
             next_line = lines[next_index].rstrip("\n")
@@ -249,27 +254,109 @@ def iter_panic_candidates(text: str):
             if not stripped:
                 if suffix:
                     suffix.append("")
+                    end_line = next_index + 1
                 next_index += 1
                 continue
             if stripped.startswith("stack backtrace:") or stripped.startswith("note:") or FRAME_RE.match(stripped):
                 suffix.append(next_line.rstrip())
+                end_line = next_index + 1
                 next_index += 1
                 continue
             if STRUCTURED_PREFIX_RE.search(next_line) or FATAL_KEYWORD_RE.search(next_line):
                 break
             break
         full = chunk if not suffix else chunk + "\n" + "\n".join(suffix)
-        yield {"type": "panic", "text": full.strip(), "line": index + 1}
+        yield {"type": "panic", "text": full.strip(), "line": index + 1, "end_line": end_line}
+
+
+def candidate_thread_name(candidate: dict[str, object]) -> str | None:
+    text = str(candidate["text"])
+    if candidate["type"] == "structured":
+        matched = STRUCTURED_THREAD_RE.search(text)
+    else:
+        matched = PANIC_THREAD_RE.search(text.splitlines()[0])
+    return matched.group(1) if matched else None
+
+
+def candidate_end_line(candidate: dict[str, object]) -> int:
+    return int(candidate.get("end_line", candidate["line"]))
+
+
+def candidate_has_metadata(fields: dict[str, object]) -> bool:
+    return (
+        bool(fields["location_file"] and fields["location_line"] is not None)
+        or bool(fields["frame"])
+    )
+
+
+def candidates_describe_same_crash(
+    structured_candidate: dict[str, object],
+    panic_candidate: dict[str, object],
+) -> bool:
+    structured_line = int(structured_candidate["line"])
+    panic_line = int(panic_candidate["line"])
+    if panic_line < structured_line:
+        return False
+    if panic_line == structured_line:
+        return True
+    if panic_line > candidate_end_line(structured_candidate) + 1:
+        return False
+
+    structured_fields = parse_candidate_fields(structured_candidate)
+    panic_fields = parse_candidate_fields(panic_candidate)
+
+    structured_location = (
+        structured_fields["location_file"],
+        structured_fields["location_line"],
+    )
+    panic_location = (panic_fields["location_file"], panic_fields["location_line"])
+    if structured_location[0] and structured_location == panic_location:
+        return True
+
+    structured_frame = normalize_frame(structured_fields["frame"])
+    panic_frame = normalize_frame(panic_fields["frame"])
+    if structured_frame and structured_frame == panic_frame:
+        return True
+
+    structured_thread = candidate_thread_name(structured_candidate)
+    panic_thread = candidate_thread_name(panic_candidate)
+    return (
+        structured_thread is not None
+        and structured_thread == panic_thread
+        and (
+            not candidate_has_metadata(structured_fields)
+            or not candidate_has_metadata(panic_fields)
+        )
+    )
+
+
+def merge_candidate_views(
+    structured_candidate: dict[str, object], panic_candidate: dict[str, object]
+) -> None:
+    structured_candidate["panic_text"] = panic_candidate["text"]
+    structured_candidate["panic_line"] = panic_candidate["line"]
+    structured_candidate["end_line"] = max(
+        candidate_end_line(structured_candidate),
+        candidate_end_line(panic_candidate),
+    )
 
 
 def collect_candidates(text: str) -> list[dict[str, object]]:
-    candidates = list(iter_structured_candidates(text))
-    structured_lines = {int(candidate["line"]) for candidate in candidates}
-    candidates.extend(
-        candidate
-        for candidate in iter_panic_candidates(text)
-        if int(candidate["line"]) not in structured_lines
-    )
+    structured_candidates = list(iter_structured_candidates(text))
+    candidates = list(structured_candidates)
+    for panic_candidate in iter_panic_candidates(text):
+        merged = False
+        for structured_candidate in reversed(structured_candidates):
+            if int(structured_candidate["line"]) > int(panic_candidate["line"]):
+                continue
+            if candidates_describe_same_crash(structured_candidate, panic_candidate):
+                merge_candidate_views(structured_candidate, panic_candidate)
+                merged = True
+                break
+            if candidate_end_line(structured_candidate) + 1 < int(panic_candidate["line"]):
+                break
+        if not merged:
+            candidates.append(panic_candidate)
     candidates.sort(key=lambda candidate: (int(candidate["line"]), candidate["type"] != "structured"))
     return candidates
 
@@ -333,12 +420,28 @@ def parse_candidate_fields(candidate: dict[str, object]) -> dict[str, object]:
             location_line = int(matched.group(2))
         if "\n" in text:
             backtrace = text.split("\n", 1)[1]
+    frame = select_user_frame(backtrace) if backtrace else None
+    if candidate["type"] == "structured" and "panic_text" in candidate:
+        if location_file is None or location_line is None or frame is None:
+            panic_fields = parse_candidate_fields(
+                {
+                    "type": "panic",
+                    "text": candidate["panic_text"],
+                    "line": candidate.get("panic_line", candidate["line"]),
+                }
+            )
+            if location_file is None:
+                location_file = panic_fields["location_file"]
+            if location_line is None:
+                location_line = panic_fields["location_line"]
+            if frame is None:
+                frame = panic_fields["frame"]
     return {
         "fatal_text": text,
         "fatal_dt": parse_timestamp(text),
         "location_file": location_file,
         "location_line": location_line,
-        "frame": select_user_frame(backtrace) if backtrace else None,
+        "frame": frame,
         "candidate_line": int(candidate["line"]),
     }
 
