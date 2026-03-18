@@ -298,8 +298,8 @@ mod tests {
             "/tmp/key.pem",
             "encryption",
             "status",
-            "--keyspace-id",
-            "42",
+            "--keyspace-name",
+            "test_keyspace",
         ]);
 
         assert_eq!(cli.ca_path.as_deref(), Some("/tmp/ca.pem"));
@@ -316,13 +316,35 @@ mod tests {
             "/tmp/ca.pem",
             "encryption",
             "status",
-            "--keyspace-id",
-            "42",
+            "--keyspace-name",
+            "test_keyspace",
         ]);
 
         assert_eq!(
             cli.tls_override_values().unwrap_err(),
             "--ca-path, --cert-path, and --key-path must be set together"
         );
+    }
+
+    #[test]
+    fn test_cli_parses_global_tls_args_with_keyspace_id() {
+        let cli = Cli::parse_from([
+            "cse-ctl",
+            "--ca-path",
+            "/tmp/ca.pem",
+            "--cert-path",
+            "/tmp/cert.pem",
+            "--key-path",
+            "/tmp/key.pem",
+            "encryption",
+            "status",
+            "--keyspace-id",
+            "42",
+        ]);
+
+        assert_eq!(cli.ca_path.as_deref(), Some("/tmp/ca.pem"));
+        assert_eq!(cli.cert_path.as_deref(), Some("/tmp/cert.pem"));
+        assert_eq!(cli.key_path.as_deref(), Some("/tmp/key.pem"));
+        assert!(matches!(cli.command, Commands::Encryption(_)));
     }
 }
