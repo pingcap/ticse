@@ -86,7 +86,7 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         text = "\n".join(
             [
                 '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] ["panic payload"] [thread_name=t1]',
-                "thread 't1' panicked at src/a.rs:10:5:",
+                "thread 't1' panicked at 'panic payload', src/a.rs:10:5:",
                 "stack backtrace:",
                 "   0: crate::one",
             ]
@@ -107,7 +107,7 @@ class GenerateRandomTestReportTest(unittest.TestCase):
                 '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] ["panic payload"] [thread_name=t1]',
                 '[2026/03/17 12:00:00.001 +08:00] [INFO] [server.rs:2] ["interleaved log line"]',
                 "",
-                "thread 't1' panicked at src/a.rs:10:5:",
+                "thread 't1' panicked at 'panic payload', src/a.rs:10:5:",
                 "stack backtrace:",
                 "   0: crate::one",
             ]
@@ -122,6 +122,58 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual("src/a.rs", parsed["location_file"])
         self.assertEqual(10, parsed["location_line"])
         self.assertEqual("crate::one", parsed["frame"])
+
+    def test_collect_candidates_merges_at_most_one_panic_view_per_structured_fatal(self) -> None:
+        text = "\n".join(
+            [
+                '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] ["panic payload"] [thread_name=t1]',
+                "thread 't1' panicked at 'panic payload', src/a.rs:10:5:",
+                "stack backtrace:",
+                "   0: crate::one",
+                "",
+                "thread 't1' panicked at 'panic payload', src/a.rs:10:5:",
+                "stack backtrace:",
+                "   0: crate::one",
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+        first_parsed = report.parse_candidate_fields(candidates[0])
+        second_parsed = report.parse_candidate_fields(candidates[1])
+
+        self.assertEqual(2, len(candidates))
+        self.assertEqual("structured", candidates[0]["type"])
+        self.assertEqual("panic", candidates[1]["type"])
+        self.assertEqual(2, candidates[0]["panic_line"])
+        self.assertEqual(6, candidates[1]["line"])
+        self.assertEqual("src/a.rs", first_parsed["location_file"])
+        self.assertEqual(10, first_parsed["location_line"])
+        self.assertEqual("src/a.rs", second_parsed["location_file"])
+        self.assertEqual(10, second_parsed["location_line"])
+
+    def test_collect_candidates_does_not_merge_on_thread_name_alone(self) -> None:
+        text = "\n".join(
+            [
+                '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] ["structured payload"] '
+                "[thread_name=tokio-runtime-worker]",
+                '[2026/03/17 12:00:00.001 +08:00] [INFO] [server.rs:2] ["interleaved log line"]',
+                "thread 'tokio-runtime-worker' panicked at 'other payload', src/b.rs:20:7:",
+                "stack backtrace:",
+                "   0: crate::two",
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+        first_parsed = report.parse_candidate_fields(candidates[0])
+        second_parsed = report.parse_candidate_fields(candidates[1])
+
+        self.assertEqual(2, len(candidates))
+        self.assertEqual("structured", candidates[0]["type"])
+        self.assertEqual("panic", candidates[1]["type"])
+        self.assertNotIn("panic_text", candidates[0])
+        self.assertIsNone(first_parsed["location_file"])
+        self.assertEqual("src/b.rs", second_parsed["location_file"])
+        self.assertEqual(20, second_parsed["location_line"])
 
     def test_collect_candidates_keeps_mixed_fatal_types_in_file_order(self) -> None:
         text = "\n".join(

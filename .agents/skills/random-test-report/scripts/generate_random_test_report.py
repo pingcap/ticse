@@ -20,6 +20,11 @@ STRUCTURED_PREFIX_RE = re.compile(r"\[\d{4}/\d{2}/\d{2} [^\]]+\] \[(?:CRIT|FATAL
 THREAD_NAME_RE = re.compile(r"\[thread_name=.*?\]")
 STRUCTURED_THREAD_RE = re.compile(r"\[thread_name=([^\]]+)\]")
 PANIC_THREAD_RE = re.compile(r"thread '([^']+)' panicked")
+STRUCTURED_MESSAGE_RE = re.compile(r'\["((?:[^"\\]|\\.)*)"\]')
+PANIC_QUOTED_PAYLOAD_RE = re.compile(r"thread '[^']+' panicked at '(?P<payload>(?:[^'\\]|\\.)*)'(?:,|$)")
+PANIC_INLINE_PAYLOAD_RE = re.compile(
+    r"thread '[^']+' panicked at [^ ,]+\.rs:\d+(?::\d+)?: (?P<payload>.+)$"
+)
 LOCATION_RE = re.compile(r"\[location=([^\]:]+(?:/[^\]:]+)*):(\d+)\]")
 BACKTRACE_RE = re.compile(r'\[backtrace="(.*?)"\](?:(?: \[location=)|$)', re.S)
 FRAME_RE = re.compile(r"^\s*\d+:\s+(.*)$")
@@ -297,6 +302,30 @@ def candidate_has_metadata(fields: dict[str, object]) -> bool:
     )
 
 
+def normalize_candidate_message(message: str | None) -> str | None:
+    if not message:
+        return None
+    return re.sub(r"\s+", " ", message.strip()).lower() or None
+
+
+def candidate_message(candidate: dict[str, object]) -> str | None:
+    text = str(candidate["text"])
+    if candidate["type"] == "structured":
+        matched = STRUCTURED_MESSAGE_RE.search(text)
+        return normalize_candidate_message(matched.group(1) if matched else None)
+
+    first_line = text.splitlines()[0]
+    for pattern in (PANIC_QUOTED_PAYLOAD_RE, PANIC_INLINE_PAYLOAD_RE):
+        matched = pattern.search(first_line)
+        if matched:
+            return normalize_candidate_message(matched.group("payload"))
+    return None
+
+
+def structured_candidate_can_merge_panic(structured_candidate: dict[str, object]) -> bool:
+    return "panic_text" not in structured_candidate
+
+
 def candidates_describe_same_crash(
     structured_candidate: dict[str, object],
     panic_candidate: dict[str, object],
@@ -326,15 +355,20 @@ def candidates_describe_same_crash(
     if structured_frame and structured_frame == panic_frame:
         return True
 
+    if candidate_has_metadata(structured_fields) and candidate_has_metadata(panic_fields):
+        return False
+
     structured_thread = candidate_thread_name(structured_candidate)
     panic_thread = candidate_thread_name(panic_candidate)
+    if structured_thread is None or structured_thread != panic_thread:
+        return False
+
+    structured_message = candidate_message(structured_candidate)
+    panic_message = candidate_message(panic_candidate)
     return (
-        structured_thread is not None
-        and structured_thread == panic_thread
-        and (
-            not candidate_has_metadata(structured_fields)
-            or not candidate_has_metadata(panic_fields)
-        )
+        structured_message is not None
+        and panic_message is not None
+        and structured_message == panic_message
     )
 
 
@@ -355,6 +389,8 @@ def collect_candidates(text: str) -> list[dict[str, object]]:
     for panic_candidate in iter_panic_candidates(text):
         merged = False
         for structured_candidate in reversed(structured_candidates):
+            if not structured_candidate_can_merge_panic(structured_candidate):
+                continue
             if int(structured_candidate["line"]) > int(panic_candidate["line"]):
                 continue
             if candidates_describe_same_crash(structured_candidate, panic_candidate):
