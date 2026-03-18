@@ -311,7 +311,7 @@ impl<'a> AsyncMergeIterator<'a> {
                     debug_assert!(m_ver != n_ver, "ver is equal: {:?}", self);
                     m_ver > n_ver
                 }
-                (None, None) => false,
+                (None, None) => false, // To make `down()` break loop earlier.
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
             };
@@ -399,6 +399,7 @@ impl Iterator for AsyncMergeIterator<'_> {
         if self.len == 0 || self.heap[0].ver.is_none() {
             return false;
         }
+
         next_version!(self.heap[0]).await;
         self.down(0);
         self.heap[0].ver.is_some()

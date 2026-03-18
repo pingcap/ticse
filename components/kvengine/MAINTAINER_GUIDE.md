@@ -940,11 +940,6 @@ Why:
 
 - Read path checks txn files for lock CF before memtables.
 - This ensures lock visibility is correct even when lock data is offloaded.
-- Merge iterators break same-key, same-version ties with iterator-local
-  priority instead of modifying the reported version.
-- Lock txn-file iterators use a higher equal-version priority than memtable
-  tombstones so a prewrite-installed txn-file lock outranks the same-batch
-  delete of the old pessimistic lock while preserving real MVCC versions.
 
 ## 22. Split, Prepare-Merge, Commit-Merge
 

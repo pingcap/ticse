@@ -748,7 +748,7 @@ impl Applier {
             }
             let lock_txn_file = lock_txn_file_opt.unwrap();
             let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix()).unwrap();
-            // Delay pessimistic lock cleanup until the terminal phase so prewrite
+            // Cleanup pessimistic lock in the commit phase so prewrite
             // does not create a same-version lock tombstone.
             if !lock.for_update_ts.is_zero() {
                 self.delete_pessimistic_locks_from_txn_file(&snap, wb, &lock_txn_file);
@@ -771,7 +771,12 @@ impl Applier {
                     );
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
-                    let primary_lock = self.must_parse_lock(item.get_value(), primary_key, start_ts, &txn_file_ref);
+                    let primary_lock = self.must_parse_lock(
+                        item.get_value(),
+                        primary_key,
+                        start_ts,
+                        &txn_file_ref,
+                    );
                     if primary_lock.lock_type == LockType::Lock {
                         let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
                         let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();

@@ -405,7 +405,7 @@ impl ClusterClient {
         }
         let txn_muts = block_on(TxnMutations::build(
             mutations.clone(),
-            vec![], // TODO: support pessimistic
+            vec![],
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
@@ -471,7 +471,7 @@ impl ClusterClient {
 
         let txn_muts = block_on(TxnMutations::build(
             mutations.clone(),
-            vec![], // TODO: support pessimistic
+            vec![PrewriteRequestPessimisticAction::DoConstraintCheck; mutations.len()],
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
