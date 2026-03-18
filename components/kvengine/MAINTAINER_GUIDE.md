@@ -102,10 +102,22 @@ There are multiple version counters that must stay consistent:
 
 - `write_sequence`: applied Raft index for WriteBatch.
 - `meta_seq`: applied Raft index for ChangeSet.
-- `base_version`: SnapVersion offset for memtables; adjusted during split/merge
-  to avoid regressions.
-- `SnapVersion`: `base_version + data_sequence` (a single u64 used as the file
-  watermark).
+- `base_version`: per-shard offset for `SnapVersion`; it can be rebased when a
+  shard incarnation changes:
+  - Split (original shard id): unchanged.
+  - Split (new shard id): `base_version = parent.base_version + split_sequence`
+    so SnapVersion stays monotonic even when the new shard starts from
+    `initial_seq`.
+  - Commit-merge: rebase to the max memtable SnapVersion from source/target (note:
+    `source.sequence` is the `ChangeSet.sequence` carried in `source_meta` (source
+    shard's applied index after `prepare_merge`), not `data_sequence`):
+    `base_version = max(source.base_version + source.sequence, target.base_version + merge_sequence) - merge_sequence`.
+  - Restore-shard: leader adjusts the incoming snapshot `base_version` to avoid
+    regressing current memtable SnapVersion:
+    `base_version = max(old.base_version + old.write_sequence, snapshot.base_version + snapshot.data_sequence) - old.write_sequence`.
+- `SnapVersion`: `base_version + sequence` (a single u64 used as the memtable
+  snapshot version and the file watermark).
+  - Memtables use `write_sequence`, persisted files use `data_sequence`.
   - `meta_seq` can lag `write_sequence` because ChangeSets are applied by
     background workers.
 - `data_sequence` in ShardMeta tracks the Raft index of data persisted

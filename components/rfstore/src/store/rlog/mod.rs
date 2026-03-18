@@ -229,10 +229,20 @@ impl<'a> CustomRaftLog<'a> {
         Ok(txn_file_ref)
     }
 
-    pub fn is_affect_memtable(&self, tag: PeerTag, base_version: Option<u64>) -> AffectMemtable {
+    pub fn is_affect_memtable(
+        &self,
+        tag: PeerTag,
+        base_version: Option<u64>,
+        expected_shard_ver: Option<u64>,
+    ) -> AffectMemtable {
         match self.get_type() {
             CustomRaftLogType::EngineMeta => {
                 let cs = self.get_change_set().unwrap();
+                if let Some(expected_shard_ver) = expected_shard_ver
+                    && cs.get_shard_ver() != expected_shard_ver
+                {
+                    return AffectMemtable::None;
+                }
                 if let Some(snap) = get_any_snap_from_changeset(&cs) {
                     AffectMemtable::Persist {
                         data_seq: snap.data_sequence,
@@ -456,6 +466,7 @@ impl TrimOverBoundParameter {
     }
 }
 
+#[derive(Debug)]
 pub enum AffectMemtable {
     None,
     Write,
@@ -547,5 +558,31 @@ mod tests {
             });
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn test_is_affect_memtable_with_expected_shard_ver() {
+        let mut cs = kvenginepb::ChangeSet::new();
+        cs.set_shard_id(7);
+        cs.set_shard_ver(11);
+        cs.mut_flush().set_version(120);
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&cs);
+        let req = builder.build();
+        let custom_log = CustomRaftLog::new_from_data(req.get_data());
+        let tag = PeerTag::default();
+
+        assert!(matches!(
+            custom_log.is_affect_memtable(tag, Some(100), None),
+            AffectMemtable::Persist { data_seq: 20 }
+        ));
+        assert!(matches!(
+            custom_log.is_affect_memtable(tag, Some(100), Some(11)),
+            AffectMemtable::Persist { data_seq: 20 }
+        ));
+        assert!(matches!(
+            custom_log.is_affect_memtable(tag, Some(100), Some(12)),
+            AffectMemtable::None
+        ));
     }
 }

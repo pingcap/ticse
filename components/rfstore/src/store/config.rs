@@ -594,8 +594,9 @@ impl Default for Config {
             allow_remove_leader: false,
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
-                pool_size: (num_cpus / 4).max(1),
-                low_priority_pool_size: (num_cpus / 4).max(1),
+                pool_size: (num_cpus / 2).max(2),
+                // We replace the separate low-priority threads with a single async runtime.
+                low_priority_pool_size: 0,
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig {
@@ -694,6 +695,10 @@ impl Config {
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
+        if self.raft_base_tick_interval.as_millis() == 0 {
+            return Err(box_err!("raft base tick interval must greater than 0"));
+        }
+
         if self.raft_heartbeat_ticks == 0 {
             return Err(box_err!("heartbeat tick must greater than 0"));
         }
@@ -815,11 +820,21 @@ impl Config {
         // As the nextgen apply thread does not involve IO anymore, we set the pool size
         // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
         let limit = get_max_apply_pool_size();
-        if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
+        if self.apply_batch_system.pool_size == 0
+            || (self.apply_batch_system.pool_size + self.apply_batch_system.low_priority_pool_size)
+                > limit
+        {
             return Err(box_err!(
                 "apply-pool-size should be greater than 0 and less than or equal to: {}",
                 limit
             ));
+        }
+        if self.apply_batch_system.low_priority_pool_size > 0 {
+            warn!(
+                "apply_batch_system.low_priority_pool_size is larger than 0, enlarge apply pool size to also include its value"
+            );
+            self.apply_batch_system.pool_size += self.apply_batch_system.low_priority_pool_size;
+            self.apply_batch_system.low_priority_pool_size = 0;
         }
 
         if let Some(size) = self.apply_batch_system.max_batch_size {
@@ -1122,6 +1137,26 @@ mod tests {
         cfg.inspect_kvdb_interval = ReadableDuration::millis(1);
         cfg.tune_inspector_configs(true);
         assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::millis(1));
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_raft_base_tick_interval() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::ZERO;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("raft base tick interval must greater than 0")
+        );
     }
 }
 

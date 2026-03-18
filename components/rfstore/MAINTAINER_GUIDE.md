@@ -843,7 +843,7 @@ rfstore manages local file cleanup via the GC worker.
 GC worker behavior.
 - It scans local directories for orphaned files.
 - It compares file ids against shard metadata and blacklist.
-- It removes unused SST, columnar, vector, and schema files.
+- It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
 
 IA GC behavior.
@@ -916,6 +916,7 @@ This section focuses on fields with non obvious impact.
 
 Raft timing and elections.
 - `raft_base_tick_interval` sets the base tick for all timers.
+- Non zero peer/store tick intervals are rounded up to whole base ticks, so values smaller than `raft_base_tick_interval` still run once per base tick.
 - `raft_heartbeat_ticks` and `raft_election_timeout_ticks` determine election timing.
 - `raft_store_max_leader_lease` sets the lease used for local reads.
 - `renew_leader_lease_advance_duration` controls early renewal.

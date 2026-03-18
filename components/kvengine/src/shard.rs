@@ -902,6 +902,7 @@ impl Shard {
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
         let mut files = data.get_all_sst_files();
+        files.extend(data.get_all_blob_files());
         files.extend(data.get_txn_chunks());
         files.extend(data.get_all_col_files());
         files.extend(data.get_all_vec_idx_files());
@@ -915,6 +916,33 @@ impl Shard {
         data.get_all_sst_files()
     }
 
+    /// Returns all live blob table file IDs referenced by this shard.
+    pub fn get_all_blob_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_blob_files()
+    }
+
+    /// Returns all live blob table file IDs referenced by this shard, split by
+    /// storage location.
+    ///
+    /// Note: `local_files` and `ia_files` may contain duplicated file IDs.
+    pub fn get_local_blob_files(
+        &self,
+    ) -> (
+        Vec<u64>, // local_files
+        Vec<u64>, // ia_files
+    ) {
+        let data = self.get_data();
+        data.get_local_blob_files(true)
+    }
+
+    /// Returns all live SST file IDs referenced by this shard, split by storage
+    /// location.
+    ///
+    /// Note: `local_files` and `ia_files` may contain duplicated file IDs.
+    ///
+    /// Blob tables are excluded. Use [`Shard::get_all_blob_files`] to list
+    /// `.blob` files.
     pub fn get_local_sst_files(
         &self,
     ) -> (
@@ -2708,9 +2736,6 @@ impl ShardDataCore {
         for l0 in &self.l0_tbls {
             local_files.push(l0.id());
         }
-        for blob_tbl_id in self.blob_tbl_map.keys() {
-            local_files.push(*blob_tbl_id);
-        }
 
         let shard_is_sync = self.is_sync();
         self.for_each_level(|cf, lh| {
@@ -2732,6 +2757,40 @@ impl ShardDataCore {
         local_files.sort_unstable();
         ia_files.sort_unstable();
         (local_files, ia_files)
+    }
+
+    pub(crate) fn get_local_blob_files(
+        &self,
+        distinguish_ia: bool,
+    ) -> (
+        Vec<u64>, // local_files
+        Vec<u64>, // ia_files
+    ) {
+        let mut local_files = Vec::new();
+        let mut ia_files = Vec::new();
+
+        for (&file_id, tbl) in self.blob_tbl_map.iter() {
+            if !distinguish_ia || tbl.is_sync() {
+                local_files.push(file_id);
+                continue;
+            }
+
+            ia_files.push(file_id);
+            if !tbl.is_storage_class_ia() {
+                // Async tables with storage class not IA, must have local file.
+                local_files.push(file_id);
+            }
+        }
+
+        local_files.sort_unstable();
+        ia_files.sort_unstable();
+        (local_files, ia_files)
+    }
+
+    pub(crate) fn get_all_blob_files(&self) -> Vec<u64> {
+        let mut blob_file_ids = self.blob_tbl_map.keys().copied().collect::<Vec<_>>();
+        blob_file_ids.sort_unstable();
+        blob_file_ids
     }
 
     pub(crate) fn get_txn_chunks(&self) -> Vec<u64> {

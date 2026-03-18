@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{
-            AtomicU64, AtomicUsize,
+            AtomicU64,
             Ordering::{self, SeqCst},
         },
     },
@@ -62,10 +62,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
-    sys::{
-        disk, path_in_diff_mount_point,
-        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
-    },
+    sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::Instant,
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
@@ -109,7 +106,7 @@ pub struct RaftBatchSystem {
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
-    apply_pool: Option<tokio::runtime::Runtime>,
+    apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
 impl RaftBatchSystem {
@@ -325,37 +322,27 @@ impl RaftBatchSystem {
         // bound on the closure due to `CoprocessorHost` not being `Sync`.
         unsafe impl Sync for ApplyPoolCtx {}
 
-        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size
-            + store_ctx.cfg.apply_batch_system.low_priority_pool_size;
-        // let max_apply_pool_size = get_max_apply_pool_size();
+        let max_apply_pool_size = get_max_apply_pool_size();
+        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
+        let props = tikv_util::thread_group::current_properties();
         let apply_pool_ctx = ApplyPoolCtx {
             engine: ctx.engines.kv.clone(),
             router: ctx.router.clone(),
             host: ctx.coprocessor_host.clone(),
         };
-
-        let props = tikv_util::thread_group::current_properties();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_name_fn(move || {
-                static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
-                let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
-                format!("apply-{}", id)
-            })
-            .worker_threads(apply_pool_size)
-            .after_start_wrapper(move || {
+        let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
+            .name_prefix("apply")
+            .stack_size(10 << 20) // 10MiB)
+            .thread_count(1, apply_pool_size, max_apply_pool_size)
+            .after_start(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                tikv_util::sys::thread::add_thread_name_to_map();
-                let apply_ctx = ApplyContext::new(
-                    apply_pool_ctx.engine.clone(),
-                    Some(apply_pool_ctx.router.clone()),
-                    Some(apply_pool_ctx.host.clone()),
-                );
+                let apply_ctx = ApplyContext::new(apply_pool_ctx.engine.clone(), Some(apply_pool_ctx.router.clone()), Some(apply_pool_ctx.host.clone()));
                 APPLY_CTX_STATE.with_borrow_mut(|c| {
                     // this is safe as `after_start` is ensured to be only called once.
                     c.write(apply_ctx);
                 })
             })
-            .before_stop_wrapper(|| {
+            .before_stop(|| {
                 // SAFETY: this is safe as we always initialize it in `after_start`.
                 unsafe {
                     APPLY_CTX_STATE.with_borrow_mut(|c| {
@@ -363,10 +350,8 @@ impl RaftBatchSystem {
                     });
                 }
             })
-            .enable_all()
-            .build()
-            .unwrap();
-        self.apply_pool = Some(runtime);
+            .build_future_pool();
+        self.apply_pool = Some(apply_pool);
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
@@ -396,7 +381,7 @@ impl RaftBatchSystem {
             io_sender,
             store_fsm,
             cpu_util_ref.clone(),
-            self.apply_pool.as_ref().unwrap().handle().clone(),
+            self.apply_pool.as_ref().unwrap().clone(),
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
@@ -422,7 +407,11 @@ impl RaftBatchSystem {
 
     pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
         assert!(self.io_sender.is_some() && self.apply_pool.is_some());
-        RfstoreConfigManager::new(self.conf.clone(), self.io_sender.take().unwrap())
+        RfstoreConfigManager::new(
+            self.conf.clone(),
+            self.io_sender.take().unwrap(),
+            self.apply_pool.as_ref().unwrap().clone(),
+        )
     }
 
     pub fn shutdown(&mut self) {
@@ -433,6 +422,7 @@ impl RaftBatchSystem {
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }
+        self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
         // Wait all workers finish.
         workers.gc_worker.stop();
@@ -441,60 +431,6 @@ impl RaftBatchSystem {
         workers.read_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
-    }
-
-    pub fn drop_with_debug_log(self, store_id: u64) {
-        const SLOW_DROP_FIELD_THRESHOLD: Duration = Duration::from_secs(3);
-
-        info!("raft batch system drop begin"; "store_id" => store_id);
-
-        macro_rules! drop_system_field {
-            ($field:literal, $value:expr) => {{
-                let field_start = Instant::now_coarse();
-                info!(
-                    "raft batch system drop field begin";
-                    "store_id" => store_id,
-                    "field" => $field,
-                );
-                drop($value);
-                let elapsed = field_start.saturating_elapsed();
-                if elapsed >= SLOW_DROP_FIELD_THRESHOLD {
-                    warn!(
-                        "raft batch system drop field slow";
-                        "store_id" => store_id,
-                        "field" => $field,
-                        "takes" => ?elapsed,
-                    );
-                } else {
-                    info!(
-                        "raft batch system drop field done";
-                        "store_id" => store_id,
-                        "field" => $field,
-                        "takes" => ?elapsed,
-                    );
-                }
-            }};
-        }
-
-        let RaftBatchSystem {
-            conf,
-            router,
-            workers,
-            peer_receiver,
-            store_fsm,
-            join_handles,
-            io_sender,
-            ..
-        } = self;
-        drop_system_field!("conf", conf);
-        drop_system_field!("router", router);
-        drop_system_field!("workers", workers);
-        drop_system_field!("peer_receiver", peer_receiver);
-        drop_system_field!("store_fsm", store_fsm);
-        drop_system_field!("join_handles", join_handles);
-        drop_system_field!("io_sender", io_sender);
-
-        info!("raft batch system drop done"; "store_id" => store_id);
     }
 
     /// load_peers loads peers in this store. It scans the kv engine, loads all

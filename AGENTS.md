@@ -26,6 +26,7 @@
   It helps you understand the whole codebase architecture.
   It is critical to learn design decisions and invariants of each component before you plan or start changes to ensure you are on the right track.
 - Update the MAINTAINER_GUIDE.md after your changes if necessary.
+- When creating issues or pull requests, prefer the templates under `.github/` (for example, `.github/ISSUE_TEMPLATE/` and `.github/pull_request_template.md`).
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
 - Do not run multiple `cargo` commands concurrently; they contend on package cache locks and will block with `Blocking waiting for file lock on package cache`.
 - Always ensure format is ok (`make format`) before you finish your work.
