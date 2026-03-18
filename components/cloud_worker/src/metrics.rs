@@ -8,6 +8,7 @@ make_static_metric! {
     pub label_enum ServiceFailureType {
         queue_full,
         wait_timeout,
+        black_list,
     }
 
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {

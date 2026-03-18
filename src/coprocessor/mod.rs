@@ -65,58 +65,6 @@ pub const REQ_TYPE_CHECKSUM: i64 = 105;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 
-pub fn get_cop_req_tag(cop_req: &coppb::Request) -> String {
-    let cop_ctx = cop_req.get_context();
-    let keyspace_id = cop_ctx.keyspace_id;
-    let start_ts = cop_req.get_start_ts();
-    let req_type_str = match cop_req.get_tp() {
-        REQ_TYPE_DAG => "dag",
-        REQ_TYPE_ANALYZE => "analyze",
-        REQ_TYPE_CHECKSUM => "checksum",
-        _ => "",
-    };
-    format!(
-        "{} ks{}:{}:{}:{}",
-        req_type_str,
-        keyspace_id,
-        cop_ctx.get_region_id(),
-        cop_ctx.get_region_epoch().get_version(),
-        start_ts,
-    )
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
-#[serde(default)]
-pub struct BlackListConfig {
-    pub keyspace_ids: Vec<u32>,
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
-#[serde(default)]
-pub struct BlackListConfigWithReqTypes {
-    pub remote_cop: BlackListConfig,
-    pub analyze: BlackListConfig,
-    pub checksum: BlackListConfig,
-}
-
-impl BlackListConfigWithReqTypes {
-    pub fn is_empty(&self) -> bool {
-        self.remote_cop.keyspace_ids.is_empty()
-            && self.analyze.keyspace_ids.is_empty()
-            && self.checksum.keyspace_ids.is_empty()
-    }
-
-    pub fn contains_keyspace_id(&self, req_type: i64, keyspace_id: u32) -> bool {
-        let keyspace_ids = match req_type {
-            REQ_TYPE_DAG => &self.remote_cop.keyspace_ids,
-            REQ_TYPE_ANALYZE => &self.analyze.keyspace_ids,
-            REQ_TYPE_CHECKSUM => &self.checksum.keyspace_ids,
-            _ => return false,
-        };
-        keyspace_ids.contains(&keyspace_id)
-    }
-}
-
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
 /// An interface for all kind of Coprocessor request handlers.
@@ -385,30 +333,6 @@ mod tests {
         inner.context.set_task_id(0);
         let ctx: ReqContext = inner.clone().into();
         assert_eq!(ctx.build_task_id(), start_ts);
-    }
-
-    #[test]
-    fn test_black_list_config_match_request_type() {
-        let black_list = BlackListConfigWithReqTypes {
-            remote_cop: BlackListConfig {
-                keyspace_ids: vec![1],
-            },
-            analyze: BlackListConfig {
-                keyspace_ids: vec![2],
-            },
-            checksum: BlackListConfig {
-                keyspace_ids: vec![3],
-            },
-        };
-
-        assert!(black_list.contains_keyspace_id(REQ_TYPE_DAG, 1));
-        assert!(black_list.contains_keyspace_id(REQ_TYPE_ANALYZE, 2));
-        assert!(black_list.contains_keyspace_id(REQ_TYPE_CHECKSUM, 3));
-
-        assert!(!black_list.contains_keyspace_id(REQ_TYPE_DAG, 2));
-        assert!(!black_list.contains_keyspace_id(REQ_TYPE_ANALYZE, 3));
-        assert!(!black_list.contains_keyspace_id(REQ_TYPE_CHECKSUM, 1));
-        assert!(!black_list.contains_keyspace_id(0, 1));
     }
 
     #[test]

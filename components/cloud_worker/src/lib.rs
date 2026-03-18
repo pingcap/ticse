@@ -80,7 +80,7 @@ use crate::{
     load_data::LoadDataManager,
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
-    remote_cop::RemoteCopServer,
+    remote_cop::{BlackListConfigWithReqTypes, RemoteCopServer},
     txn_chunk::TxnChunkHandler,
     worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
@@ -909,7 +909,7 @@ pub struct Config {
     pub replication_worker: ReplicationWorkerConfig,
     pub memory: MemoryConfig,
     pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
-    pub black_list: tikv::coprocessor::BlackListConfigWithReqTypes,
+    pub black_list: BlackListConfigWithReqTypes,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -956,7 +956,7 @@ impl Default for Config {
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
             memory_profile_auto_dump: Default::default(),
-            black_list: tikv::coprocessor::BlackListConfigWithReqTypes::default(),
+            black_list: BlackListConfigWithReqTypes::default(),
         }
     }
 }

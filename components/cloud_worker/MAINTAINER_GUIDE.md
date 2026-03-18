@@ -195,6 +195,7 @@ This avoids blocking hyper IO threads.
 
 The worker uses consistent patterns:
 - Parse and validate inputs early.
+- Reject blacklisted keyspaces before delegate fetches or snapshot construction.
 - Enforce security and cluster id checks.
 - Enforce concurrency and memory limits before heavy work.
 - Use detailed logs and metrics for long operations.
@@ -213,6 +214,13 @@ Why a single HTTP server?
 - Most operations share common security and config context.
 - We can enforce resource limits consistently.
 - The hyper runtime can be sized to match request volume.
+
+Remote cop blacklist semantics:
+- The blacklist is keyed by request type (`remote-cop`, `analyze`, `checksum`)
+  and keyspace ID.
+- Rejected HTTP requests return `503 Service Unavailable` with a plain-text
+  body so TiKV can classify them as retryable worker unavailability.
+- Rejected gRPC delegate requests return `UNAVAILABLE` for the same reason.
 
 --------------------------------------------------------------------------
 ## Cross-Cutting Resource Controls

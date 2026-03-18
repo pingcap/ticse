@@ -1211,7 +1211,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     max_handle_duration: Duration,
     max_resp_size: u64,
     quota_limiter: Arc<QuotaLimiter>,
-    black_list: Option<BlackListConfigWithReqTypes>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
     let api_version = req.get_context().get_api_version();
@@ -1222,7 +1221,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
             max_handle_duration,
             max_resp_size,
             quota_limiter,
-            black_list,
             snap,
         )
         .await
@@ -1235,19 +1233,8 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     max_handle_duration: Duration,
     max_resp_size: u64,
     quota_limiter: Arc<QuotaLimiter>,
-    black_list: Option<BlackListConfigWithReqTypes>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
-    if let Some(black_list) = black_list.as_ref() {
-        let keyspace_id = req.get_context().keyspace_id;
-        if black_list.contains_keyspace_id(req.get_tp(), keyspace_id) {
-            warn!("request rejected by blacklist"; "tag" => get_cop_req_tag(&req));
-            return Err(Error::RemoteServiceUnavailable(
-                "keyspace reject".to_string(),
-            ));
-        }
-    }
-
     let (context, data, ranges, mut start_ts) = (
         req.take_context(),
         req.take_data(),
