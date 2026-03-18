@@ -1987,7 +1987,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     set_tls_tracker_token(tracker);
     let start = Instant::now();
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
-    let num_keys = req.get_keys().len() as u64;
+    let num_keys = keys.len() as u64;
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
     Box::pin(async move {
