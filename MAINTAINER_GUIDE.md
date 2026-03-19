@@ -741,6 +741,13 @@ Key reasons for the design:
 - Keyspace prefixing changes range boundaries and ordering.
 - Existing cluster topology must be reshaped to match restored ranges.
 - Lock resolution and consistency checks avoid silent data loss.
+- Backup-side preprocessing is intentionally stricter than online replay:
+  `restore_shard` raft entries are rejected during native BR keyspace-restore
+  preprocessing because that scene updates metadata only and does not
+  materialize snapshot tables locally.
+- If such an entry appears in the preprocessing range, restore fails fast and
+  the caller must retry with another backup rather than risking empty restore
+  snapshots.
 
 ### 13.5 Error tolerance and missing stores
 
