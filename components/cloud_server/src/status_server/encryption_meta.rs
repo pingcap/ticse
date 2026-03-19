@@ -66,9 +66,6 @@ pub enum DeriveError {
     #[error("not found: {0}")]
     NotFound(String),
 
-    #[error("bad request: {0}")]
-    BadRequest(String),
-
     #[error("conflict: {0}")]
     Conflict(String),
 
@@ -80,7 +77,6 @@ impl DeriveError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             DeriveError::NotFound(_) => StatusCode::NOT_FOUND,
-            DeriveError::BadRequest(_) => StatusCode::BAD_REQUEST,
             DeriveError::Conflict(_) => StatusCode::CONFLICT,
             DeriveError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
