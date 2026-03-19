@@ -458,7 +458,7 @@ mod tests {
         }
         let rand_range = if init_size == 0 { 10000 } else { init_size } as u64;
         b.iter(|| {
-            let ts = rand::thread_rng().gen_range(0u64, rand_range);
+            let ts = rand::thread_rng().gen_range(0u64..rand_range);
             let res = c.get_no_promote(ts.into());
             test::black_box(&res);
         })

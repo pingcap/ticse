@@ -9,8 +9,8 @@ name = "fuzz"
 path = "cli.rs"
 
 [dependencies]
-anyhow = "1.0"
-cargo_metadata = "0.9"
-lazy_static = "1.3"
-regex = "1.5"
-structopt = "0.3"
+anyhow = { workspace = true }
+cargo_metadata = { workspace = true }
+lazy_static = { workspace = true }
+regex = { workspace = true }
+structopt = { workspace = true }

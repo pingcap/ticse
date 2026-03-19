@@ -5,5 +5,5 @@ edition = "2018"
 publish = false
 
 [dependencies]
-fxhash = "0.2.1"
+fxhash = { workspace = true }
 tikv_alloc = { workspace = true }

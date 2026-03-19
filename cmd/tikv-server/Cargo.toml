@@ -22,11 +22,11 @@ pprof-fp = ["tikv/pprof-fp"]
 
 [dependencies]
 clap = "2.32"
-cloud_server = { path = "../../components/cloud_server", default-features = false }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+cloud_server = { workspace = true }
+serde_json = { workspace = true }
 tikv = { workspace = true }
-toml = "0.5"
+toml = { workspace = true }
 
 [build-dependencies]
-cc = "1.0"
-time = "0.1"
+cc = { workspace = true }
+time = { workspace = true }

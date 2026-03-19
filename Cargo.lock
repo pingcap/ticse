@@ -1989,7 +1989,7 @@ dependencies = [
  "slog",
  "slog-global",
  "sst_importer",
- "sysinfo 0.26.9",
+ "sysinfo",
  "tempfile",
  "thiserror 1.0.44",
  "tidb_query_common",
@@ -2026,7 +2026,7 @@ dependencies = [
  "cloud_server",
  "crc32c",
  "crc32fast",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "file_system",
  "flate2",
  "fs2",
@@ -2728,16 +2728,6 @@ checksum = "04d2cd9c18b9f454ed67da600630b021a8a80bf33f8c95896ab33aaf1c26b728"
 
 [[package]]
 name = "dashmap"
-version = "4.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e77a43b28d0668df09411cb0bc9a8c2adc40f9a048afe863e05fd43251e8e39c"
-dependencies = [
- "cfg-if 1.0.0",
- "num_cpus",
-]
-
-[[package]]
-name = "dashmap"
 version = "5.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
@@ -2939,12 +2929,6 @@ dependencies = [
  "redox_users",
  "winapi 0.3.9",
 ]
-
-[[package]]
-name = "doc-comment"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "923dea538cea0aa3025e8685b20d6ee21ef99c4f77e954a30febbaac5ec73a97"
 
 [[package]]
 name = "dotenv"
@@ -4992,7 +4976,7 @@ dependencies = [
  "criterion 0.3.6",
  "crossbeam",
  "crossbeam-queue",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "dyn-clone",
  "engine_traits",
  "fail 0.5.0",
@@ -5064,7 +5048,7 @@ dependencies = [
  "url",
  "usearch",
  "xorf",
- "zipf 7.0.0",
+ "zipf",
  "zstd-sys",
 ]
 
@@ -5452,7 +5436,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cloud_encryption",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "encryption",
  "futures 0.3.28",
  "hex 0.4.3",
@@ -5970,7 +5954,7 @@ dependencies = [
  "cloud_server",
  "collections",
  "concurrency_manager",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "engine_traits",
  "etcd-client",
  "fail 0.5.0",
@@ -6119,15 +6103,6 @@ dependencies = [
  "mio 0.6.23",
  "mio-extras",
  "walkdir",
- "winapi 0.3.9",
-]
-
-[[package]]
-name = "ntapi"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f26e041cd983acbc087e30fcba770380cfa352d0e392e175b2344ebaf7ea0602"
-dependencies = [
  "winapi 0.3.9",
 ]
 
@@ -6617,7 +6592,7 @@ dependencies = [
  "bytes",
  "cloud_encryption",
  "collections",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "error_code",
  "fail 0.5.0",
  "futures 0.3.28",
@@ -6633,7 +6608,7 @@ dependencies = [
  "rand 0.8.5",
  "regex",
  "security",
- "semver 0.10.0",
+ "semver 1.0.4",
  "serde",
  "serde_derive",
  "serde_json",
@@ -7859,7 +7834,7 @@ dependencies = [
  "rfstore",
  "rstest",
  "security",
- "semver 0.10.0",
+ "semver 1.0.4",
  "serde",
  "serde_derive",
  "serde_ignored",
@@ -7969,7 +7944,7 @@ dependencies = [
  "api_version",
  "async-trait",
  "bytes",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "fs2",
  "http 0.2.9",
  "hyper",
@@ -8095,7 +8070,7 @@ dependencies = [
  "concurrency_manager",
  "crc32c",
  "crossbeam",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "derivative",
  "dyn-clone",
  "encryption",
@@ -8773,15 +8748,6 @@ checksum = "1d7eb9ef2c18661902cc47e535f9bc51b78acd254da71d375c2f6720d9a40403"
 dependencies = [
  "semver-parser 0.7.0",
  "serde",
-]
-
-[[package]]
-name = "semver"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "394cec28fa623e00903caf7ba4fa6fb9a0e260280bb8cdbbba029611108a0190"
-dependencies = [
- "semver-parser 0.7.0",
 ]
 
 [[package]]
@@ -9612,29 +9578,13 @@ checksum = "20518fe4a4c9acf048008599e464deb21beeae3d3578418951a189c235a7a9a8"
 
 [[package]]
 name = "sysinfo"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c280c91abd1aed2e36be1bc8f56fbc7a2acbb2b58fbcac9641510179cc72dd9"
-dependencies = [
- "cfg-if 1.0.0",
- "core-foundation-sys",
- "doc-comment",
- "libc 0.2.174",
- "ntapi 0.3.3",
- "once_cell",
- "rayon",
- "winapi 0.3.9",
-]
-
-[[package]]
-name = "sysinfo"
 version = "0.26.9"
 source = "git+https://github.com/tikv/sysinfo?branch=0.26-fix-cpu#5a1bcf08816979624ef2ad79cfb896de432a9501"
 dependencies = [
  "cfg-if 1.0.0",
  "core-foundation-sys",
  "libc 0.2.174",
- "ntapi 0.4.1",
+ "ntapi",
  "once_cell",
  "rayon",
  "winapi 0.3.9",
@@ -9954,7 +9904,7 @@ dependencies = [
  "collections",
  "crc32c",
  "crc32fast",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "engine_traits",
  "fail 0.5.0",
  "file_system",
@@ -10010,7 +9960,7 @@ dependencies = [
  "toml",
  "txn_types",
  "url",
- "zipf 7.0.0",
+ "zipf",
 ]
 
 [[package]]
@@ -10195,7 +10145,7 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-perf-events",
  "crossbeam",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "encryption",
  "engine_rocks",
  "engine_traits",
@@ -10598,7 +10548,7 @@ dependencies = [
  "quick_cache",
  "raft",
  "raftstore",
- "rand 0.7.3",
+ "rand 0.8.5",
  "recovery",
  "regex",
  "reqwest",
@@ -10610,7 +10560,7 @@ dependencies = [
  "rstest",
  "seahash",
  "security",
- "semver 0.11.0",
+ "semver 1.0.4",
  "serde",
  "serde_derive",
  "serde_ignored",
@@ -10621,7 +10571,6 @@ dependencies = [
  "sst_importer",
  "strum 0.20.0",
  "sync_wrapper",
- "sysinfo 0.16.4",
  "tempfile",
  "test_sst_importer",
  "test_util",
@@ -10648,7 +10597,7 @@ dependencies = [
  "uuid 0.8.2",
  "walkdir",
  "yatp",
- "zipf 6.1.0",
+ "zipf",
 ]
 
 [[package]]
@@ -10850,7 +10799,7 @@ dependencies = [
  "slog-global",
  "slog-json",
  "slog-term",
- "sysinfo 0.26.9",
+ "sysinfo",
  "tempfile",
  "thiserror 1.0.44",
  "tikv_alloc",
@@ -12330,15 +12279,6 @@ name = "zeroize"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a0956f1ba7c7909bfb66c2e9e4124ab6f6482560f6628b5aaeba39207c9aad9"
-
-[[package]]
-name = "zipf"
-version = "6.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e12b8667a4fff63d236f8363be54392f93dbb13616be64a83e761a9319ab589"
-dependencies = [
- "rand 0.7.3",
-]
 
 [[package]]
 name = "zipf"

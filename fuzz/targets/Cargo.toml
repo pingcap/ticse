@@ -8,7 +8,7 @@ edition = "2018"
 path = "mod.rs"
 
 [dependencies]
-anyhow = "1.0"
-byteorder = "1"
-tidb_query_datatype = { workspace = true }
-tikv_util = { workspace = true }
+anyhow = {workspace = true}
+byteorder = {workspace = true}
+tidb_query_datatype = {workspace = true}
+tikv_util = {workspace = true}

@@ -6,12 +6,12 @@ edition = "2021"
 
 [dependencies]
 dashmap = "6.1.0"
-http = "0.2"
-hyper = "0.14"
-lazy_static = "1.4.0"
-security = { path = "../security", default-features = false }
-serde = { version = "1.0", features = ["derive"] }
-serde_derive = "1.0"
-serde_ignored = "0.1"
-serde_json = "1.0"
-url = "2"
+http = { workspace = true }
+hyper = { workspace = true }
+lazy_static = { workspace = true }
+security = { workspace = true }
+serde = { workspace = true }
+serde_derive = { workspace = true }
+serde_ignored = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }

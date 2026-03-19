@@ -5,10 +5,10 @@ edition = "2018"
 publish = false
 
 [dependencies]
-byteorder = "1.2"
+byteorder = { workspace = true }
 kvproto = { workspace = true }
 log_wrappers = { workspace = true }
-thiserror = "1.0"
+thiserror = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 

@@ -10,32 +10,32 @@ publish = false
 failpoints = ["fail/failpoints"]
 
 [dependencies]
-backtrace = "0.3"
+backtrace = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
-fail = "0.5"
+fail = { workspace = true }
 file_system = { workspace = true }
-futures = { version = "0.3", features = ["thread-pool", "compat"] }
+futures = { workspace = true }
 into_other = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
-lazy_static = "1.4"
+lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
 pd_client = { workspace = true }
-prometheus = { version = "0.13", features = ["nightly"] }
-prometheus-static-metric = "0.5"
-raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
+prometheus = { workspace = true }
+prometheus-static-metric = { workspace = true }
+raft = { workspace = true }
 raftstore = { workspace = true }
 rfstore = { workspace = true }
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
-slog_derive = "0.2"
-tempfile = "3.0"
-thiserror = "1.0"
+slog = { workspace = true }
+slog-global = { workspace = true }
+slog_derive = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
 tikv_util = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
