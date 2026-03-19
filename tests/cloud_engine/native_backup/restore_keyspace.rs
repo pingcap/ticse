@@ -64,7 +64,7 @@ use tokio::runtime::{Handle, Runtime};
 use txn_types::TimeStamp;
 
 use crate::{
-    alloc_node_id_vec, native_backup::DummyStepReporter, new_security_config,
+    alloc_node_id_vec, create_keyspace_meta, native_backup::DummyStepReporter, new_security_config,
     wait_for_keyspace_stats,
 };
 
@@ -571,6 +571,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     let mut client = cluster.new_client();
+    let runtime = Runtime::new().unwrap();
 
     pd_client.set_tso(TimeStamp::compose(
         chrono::Utc::now().timestamp_millis() as u64,
@@ -579,6 +580,9 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
 
     // Split keyspaces.
     for keyspace_id in 0..KEYSPACE_COUNT as u32 {
+        if keyspace_id != 0 {
+            create_keyspace_meta(&cluster, keyspace_id, &runtime);
+        }
         if options.enable_encryption {
             let cfg = KeyspaceEncryptionConfig {
                 enabled: true,
@@ -606,7 +610,6 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
         client.put_kv(0..BASIC_DATA_COUNT, &i_to_key, i_to_val(BASIC_DATA_LEN));
     }
 
-    let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
 
     // Run cases.
