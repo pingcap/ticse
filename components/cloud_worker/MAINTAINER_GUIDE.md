@@ -195,6 +195,7 @@ This avoids blocking hyper IO threads.
 
 The worker uses consistent patterns:
 - Parse and validate inputs early.
+- Reject blacklisted keyspaces before delegate fetches or snapshot construction.
 - Enforce security and cluster id checks.
 - Enforce concurrency and memory limits before heavy work.
 - Use detailed logs and metrics for long operations.
@@ -213,6 +214,24 @@ Why a single HTTP server?
 - Most operations share common security and config context.
 - We can enforce resource limits consistently.
 - The hyper runtime can be sized to match request volume.
+
+Remote cop blacklist semantics:
+- The blacklist is keyed by request type (`remote-cop`, `analyze`, `checksum`)
+  and keyspace ID.
+- TOML config layout uses `black-list` as the top-level table:
+  ```toml
+  [black-list.remote-cop]
+  keyspace-ids = [1, 2]
+
+  [black-list.analyze]
+  keyspace-ids = [3]
+
+  [black-list.checksum]
+  keyspace-ids = [4]
+  ```
+- Rejected HTTP requests return `403 Forbidden` with a plain-text body.
+- Rejected gRPC delegate requests return `PERMISSION_DENIED` with the same
+  message.
 
 --------------------------------------------------------------------------
 ## Cross-Cutting Resource Controls
