@@ -2032,6 +2032,7 @@ pub mod v1x {
                 let target_keyspace = pd_control.get_keyspace_by_name(&req.keyspace).await?;
                 let working_path = br_cx.working_path(req.id);
                 let br_cx = br_cx.clone();
+                let dfs = Arc::clone(&*dfs);
 
                 ReportRestoreStepTrait::report_step(reporter.as_ref(), RestoreStep::InstantBackup);
                 br_cx
