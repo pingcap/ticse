@@ -1449,9 +1449,13 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     exec_details_v2.set_time_detail_v2(time_detail_v2);
     // Fill RUV2 for remote coprocessor.
     handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
-    with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
+    write_tracker_ru_v2(tracker_token, exec_details_v2.mut_ru_v2());
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
+}
+
+fn write_tracker_ru_v2(tracker_token: TrackerToken, ru_v2: &mut kvrpcpb::Ruv2) {
+    GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| tracker.write_ru_v2(ru_v2));
 }
 
 pub async fn prefetch_ia_remote_segments(
@@ -2972,6 +2976,33 @@ mod tests {
             region_err.get_message(),
             "Coprocessor task terminated due to exceeding the deadline"
         );
+    }
+
+    #[test]
+    fn test_write_tracker_ru_v2_without_tls_binding() {
+        clear_tls_tracker_token();
+
+        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            &kvrpcpb::Context::default(),
+            RequestType::CoprocessorDag,
+            42,
+        )));
+        defer! {
+            {
+                clear_tls_tracker_token();
+                GLOBAL_TRACKERS.remove(tracker);
+            }
+        }
+
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            tracker.metrics.kv_engine_cache_miss = 7;
+        });
+
+        let mut ru_v2 = kvrpcpb::Ruv2::default();
+        write_tracker_ru_v2(tracker, &mut ru_v2);
+
+        assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
+        assert_eq!(ru_v2.get_kv_engine_cache_miss(), 7);
     }
 
     // A default ReqContext that support to access another snapshot in a
