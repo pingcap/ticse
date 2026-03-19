@@ -48,38 +48,14 @@ pub enum EncryptionKeyError {
     #[error("Invalid empty master key")]
     InvalidMasterKey,
 
-    #[error("Invalid exported key type {0}")]
-    InvalidKeyType(u8),
-
-    #[error("Invalid exported key length {key_len} for type {key_type}")]
-    InvalidKeyLength { key_len: usize, key_type: u8 },
+    #[error("Invalid exported key: {0}")]
+    InvalidExportedKey(String),
 
     #[error("Invalid encryption meta: {0}")]
     InvalidEncryptionMeta(String),
 
-    #[error("Encryption key manager is not attached to the encryption key")]
-    MissingKeyManager,
-
-    #[error("Keyspace id is not attached to the encryption key")]
-    MissingKeyspaceId,
-
-    #[error("Data key id is not attached to the encryption key")]
-    MissingDataKeyId,
-
-    #[error("Data key id {0} exceeds the 24-bit encryption header space")]
-    InvalidDataKeyId(u32),
-
-    #[error("Encryption key type {0} cannot carry a logical data key id")]
-    UnsupportedDataKeyIdBinding(u8),
-
-    #[error("Data key {0} missing in keyspace {1}")]
-    DataKeyMissing(u32, u32),
-
-    #[error("No data key found for shard {0}")]
-    NoDataKeyForShard(u64),
-
-    #[error("Encryption info unknown for keyspace {0}")]
-    EncryptionInfoUnknownForKeyspace(u32),
+    #[error("Invalid encryption state: {0}")]
+    InvalidEncryptionState(String),
 
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
@@ -164,13 +140,16 @@ impl EncryptionKey {
         if self.encryption_header() == encryption_header {
             Ok(self.clone())
         } else {
-            let m = self
-                .key_manager
-                .clone()
-                .ok_or(EncryptionKeyError::MissingKeyManager)?;
-            let keyspace_id = self
-                .keyspace_id
-                .ok_or(EncryptionKeyError::MissingKeyspaceId)?;
+            let m = self.key_manager.clone().ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "encryption key manager is not attached to the encryption key".into(),
+                )
+            })?;
+            let keyspace_id = self.keyspace_id.ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "keyspace id is not attached to the encryption key".into(),
+                )
+            })?;
             let key = m.get_data_key_by_header(keyspace_id, encryption_header)?;
             if key.encryption_header() != encryption_header {
                 return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
@@ -282,7 +261,11 @@ impl EncryptionKeyCore {
     pub fn get_key_id(&self) -> Result<u32> {
         match self.key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => Ok(0),
-            KEY_TYPE_AES_256_CTR => self.data_key_id.ok_or(EncryptionKeyError::MissingDataKeyId),
+            KEY_TYPE_AES_256_CTR => self.data_key_id.ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "data key id is not attached to the encryption key".into(),
+                )
+            }),
             _ => unreachable!(),
         }
     }
@@ -315,12 +298,16 @@ impl EncryptionKeyCore {
 
     pub fn with_key_id(&self, key_id: u32) -> Result<Self> {
         if self.key_type != KEY_TYPE_AES_256_CTR {
-            return Err(EncryptionKeyError::UnsupportedDataKeyIdBinding(
-                self.key_type,
-            ));
+            return Err(EncryptionKeyError::InvalidEncryptionState(format!(
+                "encryption key type {} cannot carry a logical data key id",
+                self.key_type
+            )));
         }
         if key_id > MAX_DATA_KEY_ID {
-            return Err(EncryptionKeyError::InvalidDataKeyId(key_id));
+            return Err(EncryptionKeyError::InvalidEncryptionState(format!(
+                "data key id {} exceeds the 24-bit encryption header space",
+                key_id
+            )));
         }
         Ok(Self {
             key_type: self.key_type,
@@ -563,18 +550,34 @@ impl MasterKeyCore {
             return Err(EncryptionKeyError::InvalidMasterKey);
         }
         let key_len = exported.len();
-        let key_type = exported.get_u8();
+        let key_type = exported.first().copied().ok_or_else(|| {
+            EncryptionKeyError::InvalidExportedKey("missing key type byte".into())
+        })?;
+        exported.advance(1);
         let expected_len = match key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => KEY_EXPORTED_SIZE_LEGACY,
             KEY_TYPE_AES_256_CTR => KEY_EXPORTED_SIZE,
-            _ => return Err(EncryptionKeyError::InvalidKeyType(key_type)),
+            _ => {
+                return Err(EncryptionKeyError::InvalidExportedKey(format!(
+                    "unsupported key type {}",
+                    key_type
+                )));
+            }
         };
         if expected_len != key_len {
-            return Err(EncryptionKeyError::InvalidKeyLength { key_len, key_type });
+            return Err(EncryptionKeyError::InvalidExportedKey(format!(
+                "invalid key length {} for key type {}",
+                key_len, key_type
+            )));
         }
         if key_type == KEY_TYPE_AES_256_CTR_LEGACY {
             let key_ver = exported.get_u32();
-            assert!(key_ver == 0);
+            if key_ver != 0 {
+                return Err(EncryptionKeyError::InvalidExportedKey(format!(
+                    "unsupported legacy key version {}",
+                    key_ver
+                )));
+            }
         }
         let cipher_text = exported.to_vec();
         let plain_text =
@@ -690,7 +693,11 @@ impl EncryptionKeyManager {
             // legacy keys.
             return Ok(());
         }
-        let keyspace_id = k.keyspace_id.ok_or(EncryptionKeyError::MissingKeyspaceId)?;
+        let keyspace_id = k.keyspace_id.ok_or_else(|| {
+            EncryptionKeyError::InvalidEncryptionState(
+                "keyspace id is not attached to the encryption key".into(),
+            )
+        })?;
         let key_ref = EncryptionKeyRef {
             keyspace_id,
             data_key_id: k.get_key_id()?,
@@ -703,15 +710,20 @@ impl EncryptionKeyManager {
     ///
     /// Might be used by TiFlash FFI.
     pub fn current_key_by_shard(&self, shard_id: u64) -> Result<EncryptionKey> {
-        let key_ref = self
-            .shard_to_current_key
-            .get(&shard_id)
-            .ok_or_else(|| EncryptionKeyError::NoDataKeyForShard(shard_id))?;
+        let key_ref = self.shard_to_current_key.get(&shard_id).ok_or_else(|| {
+            EncryptionKeyError::InvalidEncryptionState(format!(
+                "no data key found for shard {}",
+                shard_id
+            ))
+        })?;
         let entry = self
             .keyspace_to_encryption_entry
             .get(&key_ref.keyspace_id)
             .ok_or_else(|| {
-                EncryptionKeyError::EncryptionInfoUnknownForKeyspace(key_ref.keyspace_id)
+                EncryptionKeyError::InvalidEncryptionState(format!(
+                    "encryption info unknown for keyspace {}",
+                    key_ref.keyspace_id
+                ))
             })?;
         entry.get_data_key(key_ref.data_key_id)
     }
@@ -741,7 +753,10 @@ impl EncryptionKeyManager {
                     .keyspace_to_encryption_entry
                     .get(&keyspace_id)
                     .ok_or_else(|| {
-                        EncryptionKeyError::EncryptionInfoUnknownForKeyspace(keyspace_id)
+                        EncryptionKeyError::InvalidEncryptionState(format!(
+                            "encryption info unknown for keyspace {}",
+                            keyspace_id
+                        ))
                     })?;
                 entry.get_data_key(data_key_id)
             }
@@ -818,10 +833,12 @@ impl KeyspaceEncryptionEntry {
         }
 
         let m = self.meta.read().unwrap();
-        let data_key = m
-            .data_keys
-            .get(&data_key_id)
-            .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, m.keyspace_id))?;
+        let data_key = m.data_keys.get(&data_key_id).ok_or_else(|| {
+            EncryptionKeyError::InvalidEncryptionState(format!(
+                "data key {} missing in keyspace {}",
+                data_key_id, m.keyspace_id
+            ))
+        })?;
 
         let master_key = self.decrypt_master_key(&m)?;
         master_key
@@ -979,6 +996,38 @@ mod tests {
     }
 
     #[test]
+    fn test_decrypt_encryption_key_rejects_empty_exported_key() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+
+        let err = master_key
+            .decrypt_encryption_key(&[])
+            .expect_err("empty exported key should return error");
+        assert!(matches!(
+            err,
+            EncryptionKeyError::InvalidExportedKey(msg) if msg == "missing key type byte"
+        ));
+    }
+
+    #[test]
+    fn test_decrypt_encryption_key_rejects_invalid_legacy_version() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let legacy_key = master_key.generate_encryption_key();
+        let mut exported = legacy_key.export();
+        exported[1..5].copy_from_slice(&1u32.to_be_bytes());
+
+        let err = master_key
+            .decrypt_encryption_key(&exported)
+            .expect_err("legacy key with invalid version should return error");
+        assert!(matches!(
+            err,
+            EncryptionKeyError::InvalidExportedKey(msg)
+                if msg == "unsupported legacy key version 1"
+        ));
+    }
+
+    #[test]
     fn test_v2_encryption_header_requires_bound_data_key_id() {
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
@@ -987,7 +1036,7 @@ mod tests {
         let err = data_key
             .get_key_id()
             .expect_err("unbound v2 key should reject get_key_id");
-        assert!(matches!(err, EncryptionKeyError::MissingDataKeyId));
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
 
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             data_key.encryption_header()
@@ -1004,10 +1053,7 @@ mod tests {
         let err = data_key
             .with_key_id(MAX_DATA_KEY_ID + 1)
             .expect_err("out-of-range v2 data_key_id should return error");
-        assert!(matches!(
-            err,
-            EncryptionKeyError::InvalidDataKeyId(id) if id == MAX_DATA_KEY_ID + 1
-        ));
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
     }
 
     #[test]
@@ -1065,7 +1111,7 @@ mod tests {
         let err = k
             .switch_if_header_mismatch(missing_header.encryption_header())
             .unwrap_err();
-        assert!(matches!(err, EncryptionKeyError::DataKeyMissing(_, _)));
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
 
         // Ensure that `keyspace_id` is set on `data_key1`.
         let data_key1 = k
@@ -1073,7 +1119,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             mgr.current_key_by_shard(5),
-            Err(EncryptionKeyError::NoDataKeyForShard(_))
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
         ));
         mgr.register_current_key_for_shard(5, data_key1.clone())
             .unwrap();
@@ -1085,7 +1131,7 @@ mod tests {
         mgr.deregister_current_key_for_shard(5);
         assert!(matches!(
             mgr.current_key_by_shard(5),
-            Err(EncryptionKeyError::NoDataKeyForShard(_))
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
         ));
     }
 
@@ -1184,7 +1230,7 @@ mod tests {
         let err = encryption_key
             .switch_if_header_mismatch(0x01000002)
             .expect_err("missing key manager should return error");
-        assert!(matches!(err, EncryptionKeyError::MissingKeyManager));
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
     }
 
     #[test]
@@ -1197,6 +1243,6 @@ mod tests {
         let err = mgr
             .register_current_key_for_shard(9, encryption_key)
             .expect_err("missing keyspace id should return error");
-        assert!(matches!(err, EncryptionKeyError::MissingKeyspaceId));
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
     }
 }
