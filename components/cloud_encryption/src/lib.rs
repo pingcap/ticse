@@ -54,11 +54,23 @@ pub enum EncryptionKeyError {
     #[error("Invalid exported key length {key_len} for type {key_type}")]
     InvalidKeyLength { key_len: usize, key_type: u8 },
 
+    #[error("Invalid encryption meta: {0}")]
+    InvalidEncryptionMeta(String),
+
+    #[error("Encryption key manager is not attached to the encryption key")]
+    MissingKeyManager,
+
+    #[error("Keyspace id is not attached to the encryption key")]
+    MissingKeyspaceId,
+
     #[error("Data key {0} missing in keyspace {1}")]
     DataKeyMissing(u32, u32),
 
     #[error("No data key found for shard {0}")]
     NoDataKeyForShard(u64),
+
+    #[error("Encryption info unknown for keyspace {0}")]
+    EncryptionInfoUnknownForKeyspace(u32),
 
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
@@ -131,12 +143,21 @@ impl EncryptionKey {
         if self.encryption_header() == encryption_header {
             Ok(self.clone())
         } else {
-            let m = self.key_manager.clone().unwrap();
-            let key = m.get_data_key_by_header(
-                self.keyspace_id.expect("keyspace id should be set"),
-                encryption_header,
-            )?;
-            assert_eq!(key.encryption_header(), encryption_header);
+            let m = self
+                .key_manager
+                .clone()
+                .ok_or(EncryptionKeyError::MissingKeyManager)?;
+            let keyspace_id = self
+                .keyspace_id
+                .ok_or(EncryptionKeyError::MissingKeyspaceId)?;
+            let key = m.get_data_key_by_header(keyspace_id, encryption_header)?;
+            if key.encryption_header() != encryption_header {
+                return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "resolved data key header {:#010x} does not match requested header {:#010x}",
+                    key.encryption_header(),
+                    encryption_header
+                )));
+            }
             Ok(key.with_key_manager(m))
         }
     }
@@ -581,7 +602,15 @@ impl EncryptionKeyManager {
         encryption_meta_bytes: &[u8],
     ) -> Result<EncryptionKey> {
         let mut incoming = kvenginepb::EncryptionMeta::default();
-        incoming.merge_from_bytes(encryption_meta_bytes).unwrap();
+        incoming
+            .merge_from_bytes(encryption_meta_bytes)
+            .map_err(|e| {
+                EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "failed to parse encryption meta: {}",
+                    e
+                ))
+            })?;
+        validate_encryption_meta(&incoming)?;
 
         let entry = self
             .keyspace_to_encryption_entry
@@ -600,19 +629,19 @@ impl EncryptionKeyManager {
     }
 
     /// Registers the current encryption key used by a shard (region).
-    pub fn register_current_key_for_shard(&self, shard_id: u64, k: EncryptionKey) {
+    pub fn register_current_key_for_shard(&self, shard_id: u64, k: EncryptionKey) -> Result<()> {
         if k.get_type() == KEY_TYPE_AES_256_CTR_LEGACY {
             // We don't expect the EncryptionKeyManager to deal with
             // legacy keys.
-            return;
+            return Ok(());
         }
-        assert!(k.keyspace_id.is_some());
-        let keyspace_id = k.keyspace_id.unwrap();
+        let keyspace_id = k.keyspace_id.ok_or(EncryptionKeyError::MissingKeyspaceId)?;
         let key_ref = EncryptionKeyRef {
             keyspace_id,
             data_key_id: k.get_key_id(),
         };
         self.shard_to_current_key.insert(shard_id, key_ref);
+        Ok(())
     }
 
     /// Returns the current encryption key for the given shard, if available.
@@ -626,7 +655,9 @@ impl EncryptionKeyManager {
         let entry = self
             .keyspace_to_encryption_entry
             .get(&key_ref.keyspace_id)
-            .unwrap();
+            .ok_or_else(|| {
+                EncryptionKeyError::EncryptionInfoUnknownForKeyspace(key_ref.keyspace_id)
+            })?;
         entry.get_data_key(key_ref.data_key_id)
     }
 
@@ -644,18 +675,48 @@ impl EncryptionKeyManager {
         let encryption_format = (encryption_header >> 24) as u8;
         match encryption_format {
             ENCRYPTION_DATA_FORMAT_LEGACY => {
-                // We don't expect the encryption key manager to manage
-                // V1 format keys.
-                panic!("unexpected V1 encryption key format");
+                Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "legacy encryption header {:#010x} is unsupported by EncryptionKeyManager",
+                    encryption_header
+                )))
             }
             ENCRYPTION_DATA_FORMAT => {
                 let data_key_id = encryption_header & 0x00FF_FFFF;
-                let entry = self.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+                let entry = self
+                    .keyspace_to_encryption_entry
+                    .get(&keyspace_id)
+                    .ok_or_else(|| {
+                        EncryptionKeyError::EncryptionInfoUnknownForKeyspace(keyspace_id)
+                    })?;
                 entry.get_data_key(data_key_id)
             }
-            _ => unreachable!(),
+            _ => Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                "unsupported encryption header {:#010x}",
+                encryption_header
+            ))),
         }
     }
+}
+
+fn validate_encryption_meta(meta: &EncryptionMeta) -> Result<()> {
+    if !meta.has_current() {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(
+            "missing current encryption epoch".to_owned(),
+        ));
+    }
+    if !meta.has_master_key() {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(
+            "missing master key".to_owned(),
+        ));
+    }
+    let current = meta.get_current();
+    if !meta.data_keys.contains_key(&current.data_key_id) {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+            "current data key {} missing in keyspace {}",
+            current.data_key_id, meta.keyspace_id
+        )));
+    }
+    Ok(())
 }
 
 /// Holds all encryption-related info for a single keyspace.
@@ -710,10 +771,25 @@ impl KeyspaceEncryptionEntry {
         let master_key = self.decrypt_master_key(&m)?;
         master_key
             .decrypt_encryption_key(&data_key.ciphertext)
-            .map(|key| {
+            .and_then(|key| {
+                if key.get_type() != KEY_TYPE_AES_256_CTR {
+                    return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                        "unexpected data key type {} in keyspace {}",
+                        key.get_type(),
+                        m.keyspace_id
+                    )));
+                }
+                if key.get_key_id() != data_key_id {
+                    return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                        "data key id {} does not match decrypted key id {} in keyspace {}",
+                        data_key_id,
+                        key.get_key_id(),
+                        m.keyspace_id
+                    )));
+                }
                 let key = key.with_keyspace_id(m.keyspace_id);
                 self.data_key_cache.insert(data_key_id, key.clone());
-                key
+                Ok(key)
             })
     }
 
@@ -722,7 +798,13 @@ impl KeyspaceEncryptionEntry {
     /// If the decrypted master key is already cached, it is returned directly.
     /// Otherwise, it is decrypted via KMS and stored for future reuse.
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
-        let master_key = m.master_key.clone().unwrap();
+        if !m.has_master_key() {
+            return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                "missing master key in keyspace {}",
+                m.keyspace_id
+            )));
+        }
+        let master_key = m.get_master_key().clone();
         let ciphertext = master_key.ciphertext.clone();
 
         // Insert a shared mutex-protected slot for this master key if it
@@ -896,7 +978,8 @@ mod tests {
             mgr.current_key_by_shard(5),
             Err(EncryptionKeyError::NoDataKeyForShard(_))
         ));
-        mgr.register_current_key_for_shard(5, data_key1.clone());
+        mgr.register_current_key_for_shard(5, data_key1.clone())
+            .unwrap();
         mgr.current_key_by_shard(5).unwrap();
         assert_eq!(
             mgr.current_key_by_shard(5).unwrap().core.plain_text,
@@ -907,5 +990,79 @@ mod tests {
             mgr.current_key_by_shard(5),
             Err(EncryptionKeyError::NoDataKeyForShard(_))
         ));
+    }
+
+    #[test]
+    fn test_invalid_encryption_meta_bytes_return_error() {
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let err = current_data_key_from_encryption_meta_bytes(mgr, b"not-a-valid-meta")
+            .expect_err("invalid bytes should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_encryption_key_manager_rejects_missing_master_key() {
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(42);
+        meta.mut_current().data_key_id = 1;
+        meta.mut_data_keys()
+            .insert(1, kvenginepb::DataKey::default());
+
+        let err = current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap())
+            .expect_err("missing master key should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_encryption_key_manager_rejects_mismatched_data_key_id() {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let (master_key, master_key_ciphertext) = new_test_runtime()
+            .block_on(config.generate_new_master_key())
+            .unwrap();
+        let data_key = master_key.generate_encryption_key();
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(7);
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor.clone();
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        meta.set_master_key(mk);
+
+        let wrong_data_key_id = data_key.get_key_id().wrapping_add(1);
+        meta.mut_current().data_key_id = wrong_data_key_id;
+        let mut dk = kvenginepb::DataKey::default();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(wrong_data_key_id, dk);
+
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let err = current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap())
+            .expect_err("mismatched data key id should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_switch_if_header_mismatch_requires_key_manager() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let encryption_key = master_key.generate_encryption_key().with_keyspace_id(1);
+        let err = encryption_key
+            .switch_if_header_mismatch(0x01000001)
+            .expect_err("missing key manager should return error");
+        assert!(matches!(err, EncryptionKeyError::MissingKeyManager));
+    }
+
+    #[test]
+    fn test_register_current_key_for_shard_requires_keyspace_id() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let encryption_key = master_key.generate_encryption_key();
+        let mgr = EncryptionKeyManager::new();
+
+        let err = mgr
+            .register_current_key_for_shard(9, encryption_key)
+            .expect_err("missing keyspace id should return error");
+        assert!(matches!(err, EncryptionKeyError::MissingKeyspaceId));
     }
 }
