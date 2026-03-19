@@ -8,6 +8,7 @@ use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::{
     coprocessor::{KeyRange, Response},
+    kvrpcpb,
     metapb::Region,
 };
 use protobuf::Message;
@@ -223,6 +224,17 @@ impl RequestHandler for BatchDagHandler {
 
     fn collect_executor_iterations(&self) -> u64 {
         self.runner.collect_executor_iterations()
+    }
+
+    fn set_ru_v2_metrics(&mut self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
+        if !self.runner.take_streaming_ru_v2_metrics(ru_v2, resp_bytes) {
+            let iterations = self.runner.collect_executor_iterations();
+            let mut inputs = kvrpcpb::ExecutorInputs::new();
+            self.runner.collect_executor_inputs(&mut inputs);
+            ru_v2.set_coprocessor_response_bytes(resp_bytes);
+            ru_v2.set_coprocessor_executor_iterations(iterations);
+            ru_v2.set_executor_inputs(inputs);
+        }
     }
 }
 
