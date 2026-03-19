@@ -57,6 +57,88 @@ struct IntermediateOutputChannel {
     schema: Vec<FieldType>,
 }
 
+#[derive(Default)]
+struct StreamingRuStats {
+    executor_inputs: kvrpcpb::ExecutorInputs,
+    executor_iterations: u64,
+}
+
+fn collect_executor_inputs_from_stats(
+    exec_stats: &ExecuteStats,
+    dest: &mut kvrpcpb::ExecutorInputs,
+) {
+    for (i, summary) in exec_stats.summary_per_executor.iter().enumerate() {
+        let rows = summary.num_produced_rows as u64;
+        if let Some(tp) = exec_stats.executor_types.get(i) {
+            match tp {
+                BatchExecType::IndexScan => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_index_scan(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_index_scan() + rows,
+                    );
+                }
+                BatchExecType::TableScan => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_table_scan(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_table_scan() + rows,
+                    );
+                }
+                BatchExecType::Selection => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_selection(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_selection() + rows,
+                    );
+                }
+                BatchExecType::TopN => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_top_n(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_top_n() + rows,
+                    );
+                }
+                BatchExecType::Limit => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_limit(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_limit() + rows,
+                    );
+                }
+                BatchExecType::SimpleAggr => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_simple_aggr(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_simple_aggr() + rows,
+                    );
+                }
+                BatchExecType::FastHashAggr => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr() + rows,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_executor_iterations_from_stats(exec_stats: &ExecuteStats) -> u64 {
+    exec_stats
+        .summary_per_executor
+        .iter()
+        .map(|summary| summary.num_iterations as u64)
+        .sum()
+}
+
+impl StreamingRuStats {
+    fn from_exec_stats(exec_stats: &ExecuteStats) -> Self {
+        let mut executor_inputs = kvrpcpb::ExecutorInputs::new();
+        collect_executor_inputs_from_stats(exec_stats, &mut executor_inputs);
+        let executor_iterations = collect_executor_iterations_from_stats(exec_stats);
+
+        Self {
+            executor_inputs,
+            executor_iterations,
+        }
+    }
+
+    fn write_to_ru_v2(self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
+        ru_v2.set_coprocessor_response_bytes(resp_bytes);
+        ru_v2.set_coprocessor_executor_iterations(self.executor_iterations);
+        ru_v2.set_executor_inputs(self.executor_inputs);
+    }
+}
+
 pub struct BatchExecutorsRunner<SS> {
     /// The deadline of this handler. For each check point (e.g. each iteration)
     /// we need to check whether or not the deadline is exceeded and break
@@ -106,6 +188,9 @@ pub struct BatchExecutorsRunner<SS> {
     /// It is None when BatchExecutorsRunner is created
     /// and will be set to Some by the inner code by demand
     reserved_intermediate_results: Option<Vec<Vec<BatchExecuteResult>>>,
+
+    /// Streaming RUV2 stats captured before `exec_stats` is cleared.
+    last_streaming_ru_stats: Option<StreamingRuStats>,
 }
 
 // We assign a dummy type `()` so that we can omit the type when calling
@@ -721,6 +806,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             quota_limiter,
             intermediate_channels,
             reserved_intermediate_results: None,
+            last_streaming_ru_stats: None,
         })
     }
 
@@ -932,59 +1018,25 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     }
 
     pub fn collect_executor_inputs(&self, dest: &mut kvrpcpb::ExecutorInputs) {
-        for (i, summary) in self.exec_stats.summary_per_executor.iter().enumerate() {
-            let rows = summary.num_produced_rows as u64;
-            if let Some(tp) = self.exec_stats.executor_types.get(i) {
-                match tp {
-                    BatchExecType::IndexScan => {
-                        dest.set_tikv_coprocessor_executor_work_total_batch_index_scan(
-                            dest.get_tikv_coprocessor_executor_work_total_batch_index_scan() + rows,
-                        );
-                    }
-                    BatchExecType::TableScan => {
-                        dest.set_tikv_coprocessor_executor_work_total_batch_table_scan(
-                            dest.get_tikv_coprocessor_executor_work_total_batch_table_scan() + rows,
-                        );
-                    }
-                    BatchExecType::Selection => {
-                        dest.set_tikv_coprocessor_executor_work_total_batch_selection(
-                            dest.get_tikv_coprocessor_executor_work_total_batch_selection() + rows,
-                        );
-                    }
-                    BatchExecType::TopN => {
-                        dest.set_tikv_coprocessor_executor_work_total_batch_top_n(
-                            dest.get_tikv_coprocessor_executor_work_total_batch_top_n() + rows,
-                        );
-                    }
-                    BatchExecType::Limit => {
-                        dest.set_tikv_coprocessor_executor_work_total_batch_limit(
-                            dest.get_tikv_coprocessor_executor_work_total_batch_limit() + rows,
-                        );
-                    }
-                    BatchExecType::SimpleAggr => {
-                        dest.set_tikv_coprocessor_executor_work_total_batch_simple_aggr(
-                            dest.get_tikv_coprocessor_executor_work_total_batch_simple_aggr()
-                                + rows,
-                        );
-                    }
-                    BatchExecType::FastHashAggr => {
-                        dest.set_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr(
-                            dest.get_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr()
-                                + rows,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
+        collect_executor_inputs_from_stats(&self.exec_stats, dest);
     }
 
     pub fn collect_executor_iterations(&self) -> u64 {
-        self.exec_stats
-            .summary_per_executor
-            .iter()
-            .map(|s| s.num_iterations as u64)
-            .sum()
+        collect_executor_iterations_from_stats(&self.exec_stats)
+    }
+
+    pub fn take_streaming_ru_v2_metrics(
+        &mut self,
+        ru_v2: &mut kvrpcpb::Ruv2,
+        resp_bytes: u64,
+    ) -> bool {
+        match self.last_streaming_ru_stats.take() {
+            Some(stats) => {
+                stats.write_to_ru_v2(ru_v2, resp_bytes);
+                true
+            }
+            None => false,
+        }
     }
 
     #[inline]
@@ -1095,6 +1147,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     ) -> Result<StreamResponse> {
         self.out_most_executor
             .collect_exec_stats(&mut self.exec_stats);
+        self.last_streaming_ru_stats = Some(StreamingRuStats::from_exec_stats(&self.exec_stats));
 
         let mut s_resp = StreamResponse::default();
         s_resp.set_data(box_try!(chunk.write_to_bytes()));
@@ -1413,6 +1466,35 @@ mod tests {
 
     fn build_n_rows_int_result(base: i64, n: i64) -> BatchExecuteResult {
         build_int_result_for_test((0..n).map(|v| v + base).collect())
+    }
+
+    #[test]
+    fn test_streaming_ru_stats_survive_exec_stats_clear() {
+        let mut runner = build_simple_runner_for_test();
+        runner.exec_stats.summary_per_executor[0] = ExecSummary {
+            time_processed_ns: 0,
+            num_produced_rows: 7,
+            num_iterations: 3,
+        };
+        runner.exec_stats.executor_types = vec![BatchExecType::TableScan];
+
+        let _ = runner
+            .make_stream_response(Chunk::default(), EvalWarnings::default())
+            .unwrap();
+
+        assert_eq!(runner.collect_executor_iterations(), 0);
+
+        let mut ru_v2 = kvrpcpb::Ruv2::default();
+        assert!(runner.take_streaming_ru_v2_metrics(&mut ru_v2, 123));
+        assert_eq!(ru_v2.get_coprocessor_response_bytes(), 123);
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 3);
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            7
+        );
+        assert!(!runner.take_streaming_ru_v2_metrics(&mut ru_v2, 123));
     }
 
     #[test]

@@ -1032,11 +1032,7 @@ impl<E: Engine> Endpoint<E> {
         }
         // Fill RUV2 coprocessor-specific fields.
         let resp_bytes = resp.get_data().len() as u64;
-        set_coprocessor_ru_v2_metrics(
-            handler.as_ref(),
-            resp.mut_exec_details_v2().mut_ru_v2(),
-            resp_bytes,
-        );
+        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
         resp.set_latest_buckets_version(buckets_version);
         if let Some(resource_publisher) = &resource_publisher
             && !is_remote
@@ -1375,11 +1371,7 @@ impl<E: Engine> Endpoint<E> {
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
                         let resp_bytes = resp.get_data().len() as u64;
-                        set_coprocessor_ru_v2_metrics(
-                            handler.as_ref(),
-                            resp.mut_exec_details_v2().mut_ru_v2(),
-                            resp_bytes,
-                        );
+                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
                         yield resp;
                         break;
                     },
@@ -1389,11 +1381,7 @@ impl<E: Engine> Endpoint<E> {
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
                         let resp_bytes = resp.get_data().len() as u64;
-                        set_coprocessor_ru_v2_metrics(
-                            handler.as_ref(),
-                            resp.mut_exec_details_v2().mut_ru_v2(),
-                            resp_bytes,
-                        );
+                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
                         yield resp;
                         if finished {
                             break;
@@ -1529,19 +1517,6 @@ impl<E: Engine> Endpoint<E> {
             }
         }
     }
-}
-
-pub fn set_coprocessor_ru_v2_metrics(
-    handler: &dyn crate::coprocessor::RequestHandler,
-    ru_v2: &mut kvrpcpb::Ruv2,
-    resp_bytes: u64,
-) {
-    let iterations = handler.collect_executor_iterations();
-    let mut inputs = kvrpcpb::ExecutorInputs::new();
-    handler.collect_executor_inputs(&mut inputs);
-    ru_v2.set_coprocessor_response_bytes(resp_bytes);
-    ru_v2.set_coprocessor_executor_iterations(iterations);
-    ru_v2.set_executor_inputs(inputs);
 }
 
 pub async fn parse_request_and_handle_remote_cop<
@@ -1802,11 +1777,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<
     exec_details_v2.set_time_detail(time_detail);
     exec_details_v2.set_time_detail_v2(time_detail_v2);
     // Fill RUV2 for remote coprocessor.
-    set_coprocessor_ru_v2_metrics(
-        handler.as_ref(),
-        exec_details_v2.mut_ru_v2(),
-        resp.get_data().len() as u64,
-    );
+    handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
     with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
