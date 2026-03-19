@@ -15,8 +15,8 @@ use std::{
 };
 
 use ::tracker::{
-    self, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType, TrackedFuture,
-    GLOBAL_TRACKERS,
+    clear_tls_tracker_token, GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture,
+    TrackerToken, set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
 use api_version::{dispatch_api_version, KvFormat};
@@ -1584,6 +1584,17 @@ pub async fn parse_request_and_handle_remote_cop_impl<
     snap: S,
     accessor: Option<Accessor>,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    struct RemoteCopTrackerGuard {
+        token: TrackerToken,
+    }
+
+    impl Drop for RemoteCopTrackerGuard {
+        fn drop(&mut self) {
+            clear_tls_tracker_token();
+            GLOBAL_TRACKERS.remove(self.token);
+        }
+    }
+
     let (context, data, ranges, mut start_ts) = (
         req.take_context(),
         req.take_data(),
@@ -1765,6 +1776,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<
         start_ts,
     )));
     set_tls_tracker_token(tracker_token);
+    let _tracker_guard = RemoteCopTrackerGuard {
+        token: tracker_token,
+    };
     let mut resp = check_deadline(handler.handle_request(), deadline).await??;
 
     let mut exec_summary = ExecSummary::default();
@@ -1795,7 +1809,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<
     );
     with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
     resp.set_exec_details_v2(exec_details_v2);
-    GLOBAL_TRACKERS.remove(tracker_token);
     Ok(resp)
 }
 
