@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use hyper::{self, Body, Request, Response, StatusCode, header};
 use kvengine::{ENCRYPTION_META_KEY, Shard, dfs};
+use kvproto::metapb;
 use protobuf::Message;
 use rfstore::{
     RaftRouter, RaftStoreRouter,
@@ -15,8 +16,37 @@ use super::{
     EncryptionMetaSyncLatestRequest, EncryptionMetaSyncLatestResponse, StatusServer, make_response,
 };
 
-type SyncLatestError = super::encryption_meta::DeriveError;
+#[derive(Debug)]
+enum SyncLatestError {
+    NotFound(String),
+    BadRequest(String),
+    PreconditionFailed(String),
+    Internal(String),
+}
 
+impl SyncLatestError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            SyncLatestError::NotFound(_) => StatusCode::NOT_FOUND,
+            SyncLatestError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            SyncLatestError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+            SyncLatestError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl std::fmt::Display for SyncLatestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncLatestError::NotFound(msg)
+            | SyncLatestError::BadRequest(msg)
+            | SyncLatestError::PreconditionFailed(msg)
+            | SyncLatestError::Internal(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+#[derive(Debug)]
 enum SyncCheck {
     AlreadySynced { file_id: u64, data_key_id: u32 },
     ReadyToSync,
@@ -175,6 +205,12 @@ impl StatusServer {
         router.send_store_msg(StoreMsg::ProposeEngineChangeSet {
             region_id: request.region_id,
             cs,
+            expected_region_epoch: Some({
+                let mut epoch = metapb::RegionEpoch::default();
+                epoch.set_version(request.expected_region_version);
+                epoch.set_conf_ver(request.expected_region_conf_ver);
+                epoch
+            }),
             callback,
         });
 
@@ -191,6 +227,12 @@ impl StatusServer {
 
         if res.response.get_header().has_error() {
             let err = res.response.get_header().get_error();
+            if err.has_region_not_found() {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("raft propose error: {}", err.get_message()),
+                ));
+            }
             if err.has_not_leader() || err.has_epoch_not_match() {
                 return Ok(make_response(
                     StatusCode::CONFLICT,
@@ -256,6 +298,14 @@ impl StatusServer {
         shard: &Shard,
         existing_meta: Option<&kvenginepb::EncryptionMeta>,
     ) -> Result<SyncCheck, SyncLatestError> {
+        Self::validate_request_with_keyspace_id(request, shard.range.keyspace_id, existing_meta)
+    }
+
+    fn validate_request_with_keyspace_id(
+        request: &EncryptionMetaSyncLatestRequest,
+        shard_keyspace_id: u32,
+        existing_meta: Option<&kvenginepb::EncryptionMeta>,
+    ) -> Result<SyncCheck, SyncLatestError> {
         if request.next_file_id <= request.current_file_id {
             return Err(SyncLatestError::BadRequest(format!(
                 "next_file_id {} must be greater than current_file_id {}",
@@ -270,16 +320,16 @@ impl StatusServer {
         }
 
         // Validate that region_id belongs to the specified keyspace_id
-        if shard.range.keyspace_id != request.keyspace_id {
+        if shard_keyspace_id != request.keyspace_id {
             return Err(SyncLatestError::BadRequest(format!(
                 "region {} belongs to keyspace {}, not keyspace {}",
-                request.region_id, shard.range.keyspace_id, request.keyspace_id
+                request.region_id, shard_keyspace_id, request.keyspace_id
             )));
         }
 
         let Some(existing_meta) = existing_meta else {
             if request.current_file_id != 0 {
-                return Err(SyncLatestError::Conflict(format!(
+                return Err(SyncLatestError::PreconditionFailed(format!(
                     "no existing encryption meta in shard, expected current_file_id 0, got {}",
                     request.current_file_id
                 )));
@@ -305,7 +355,7 @@ impl StatusServer {
         }
 
         if current_file_id != request.current_file_id {
-            return Err(SyncLatestError::Conflict(format!(
+            return Err(SyncLatestError::PreconditionFailed(format!(
                 "file_id mismatch: expected {}, got {}",
                 request.current_file_id, current_file_id
             )));
@@ -398,5 +448,45 @@ impl StatusServer {
         }
 
         Ok(new_current_data_key_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_with_ids(
+        current_file_id: u64,
+        next_file_id: u64,
+    ) -> EncryptionMetaSyncLatestRequest {
+        EncryptionMetaSyncLatestRequest {
+            keyspace_id: 7,
+            region_id: 11,
+            current_file_id,
+            next_file_id,
+            expected_region_version: 3,
+            expected_region_conf_ver: 4,
+        }
+    }
+
+    #[test]
+    fn test_validate_request_returns_precondition_failed_when_no_existing_meta_mismatches() {
+        let request = request_with_ids(9, 10);
+        let err = StatusServer::validate_request_with_keyspace_id(&request, 7, None).unwrap_err();
+        assert!(matches!(err, SyncLatestError::PreconditionFailed(_)));
+        assert_eq!(err.status_code(), StatusCode::PRECONDITION_FAILED);
+    }
+
+    #[test]
+    fn test_validate_request_returns_precondition_failed_when_current_file_id_mismatches() {
+        let request = request_with_ids(9, 10);
+        let mut existing_meta = kvenginepb::EncryptionMeta::default();
+        existing_meta.set_keyspace_id(7);
+        existing_meta.mut_current().set_file_id(8);
+        let err =
+            StatusServer::validate_request_with_keyspace_id(&request, 7, Some(&existing_meta))
+                .unwrap_err();
+        assert!(matches!(err, SyncLatestError::PreconditionFailed(_)));
+        assert_eq!(err.status_code(), StatusCode::PRECONDITION_FAILED);
     }
 }
