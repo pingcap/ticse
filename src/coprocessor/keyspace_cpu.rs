@@ -62,7 +62,7 @@ impl KeyspaceCpuCollector {
     fn new() -> Self {
         let metrics = IntCounterVec::new(
             Opts::new(
-                "tikv_coprocessor_keyspace_cpu_total",
+                "tikv_coprocessor_keyspace_handle_duration_total",
                 "Keyspace coprocessor CPU time in micro seconds.",
             ),
             &["keyspace_id"],

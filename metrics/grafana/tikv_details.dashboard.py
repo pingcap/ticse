@@ -3031,26 +3031,6 @@ def UnifiedReadPool() -> RowPanel:
         ]
     )
 
-    # Row 4: Keyspace Coprocessor Cpu Time.
-    layout.row(
-        [
-            graph_panel(
-                title="Coprocessor CPU Time by Keyspace",
-                description="The Rate of Total CPU Time(Wall Time) Used by Keyspace",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_coprocessor_keyspace_cpu_total",
-                            by_labels=["instance", "keyspace_id"],
-                        ),
-                        legend_format="{{instance}}-{{keyspace_id}}",
-                    ),
-                ],
-            ),
-        ]
-    )
-
     return layout.row_panel
 
 
@@ -4386,6 +4366,24 @@ def CoprocessorOverview() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Request Handle Duration per Keyspace",
+                description="The Total Request  Handle Duration(Wall Time) per-Keyspace",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_keyspace_handle_duration_total",
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{instance}}-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Total Requests",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
@@ -4466,6 +4464,7 @@ def CoprocessorOverview() -> RowPanel:
             ),
         ]
     )
+
     layout.row(
         [
             graph_panel(
