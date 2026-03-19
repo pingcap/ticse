@@ -12271,7 +12271,6 @@ dependencies = [
  "deranged",
  "digest 0.10.7",
  "either",
- "fail 0.5.0",
  "flate2",
  "futures 0.3.28",
  "futures-channel",

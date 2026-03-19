@@ -25,3 +25,8 @@ platforms = [
 
 # Write out exact versions rather than a semver range. (Defaults to false.)
 # exact-versions = true
+
+[traversal-excludes]
+# Keep fail/failpoints out of workspace-hack so release-style builds do not
+# inherit failpoints transitively from the hack crate.
+third-party = [{ name = "fail" }]
