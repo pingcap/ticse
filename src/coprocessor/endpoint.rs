@@ -15,8 +15,8 @@ use std::{
 };
 
 use ::tracker::{
-    clear_tls_tracker_token, GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture,
-    TrackerToken, set_tls_tracker_token, with_tls_tracker,
+    self, clear_tls_tracker_token, set_tls_tracker_token, with_tls_tracker, RequestInfo,
+    RequestType, TrackedFuture, TrackerToken, GLOBAL_TRACKERS,
 };
 use anyhow::anyhow;
 use api_version::{dispatch_api_version, KvFormat};
