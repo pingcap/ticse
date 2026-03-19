@@ -2216,6 +2216,7 @@ mod tests {
         thread, vec,
     };
 
+    use ::tracker::get_tls_tracker_token;
     use futures::executor::{block_on, block_on_stream};
     use kvproto::kvrpcpb::{IsolationLevel, LockInfo};
     use protobuf::Message;
