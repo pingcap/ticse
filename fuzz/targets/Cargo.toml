@@ -12,3 +12,4 @@ anyhow = {workspace = true}
 byteorder = {workspace = true}
 tidb_query_datatype = {workspace = true}
 tikv_util = {workspace = true}
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

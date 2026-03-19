@@ -25,6 +25,7 @@ slog = { workspace = true }
 # better to not use slog-global, but pass in the logger
 slog-global = { workspace = true }
 tikv_util = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../../workspace-hack" }
 
 [dev-dependencies]
 rust-ini = { workspace = true }

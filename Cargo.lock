@@ -109,6 +109,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -175,6 +176,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -458,6 +460,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -966,6 +969,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1144,6 +1148,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "txn_types",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -1197,6 +1202,7 @@ dependencies = [
  "online_config",
  "serde",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1395,6 +1401,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1480,6 +1487,9 @@ dependencies = [
 [[package]]
 name = "case_macros"
 version = "0.1.0"
+dependencies = [
+ "workspace-hack",
+]
 
 [[package]]
 name = "cast"
@@ -1524,6 +1534,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1601,6 +1612,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1688,6 +1700,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1870,6 +1883,7 @@ dependencies = [
  "tantivy",
  "tempfile",
  "tipb",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1889,6 +1903,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_util",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1904,6 +1919,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "sha2 0.9.1",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2010,6 +2026,7 @@ dependencies = [
  "uuid 0.8.2",
  "vlog",
  "walkdir",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -2077,6 +2094,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2102,6 +2120,7 @@ dependencies = [
  "static_assertions",
  "thiserror 1.0.44",
  "tikv_alloc",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2120,6 +2139,7 @@ version = "0.1.0"
 dependencies = [
  "fxhash",
  "tikv_alloc",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2159,6 +2179,7 @@ dependencies = [
  "trace_event",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2548,6 +2569,7 @@ dependencies = [
  "toml",
  "txn_types",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3086,6 +3108,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3107,6 +3130,7 @@ dependencies = [
  "slog-global",
  "structopt",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3146,6 +3170,7 @@ dependencies = [
  "toml",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3172,6 +3197,7 @@ dependencies = [
  "toml",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3274,6 +3300,7 @@ dependencies = [
  "raft",
  "serde",
  "tikv_alloc",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3369,6 +3396,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3410,6 +3438,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3505,6 +3534,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3832,6 +3862,7 @@ dependencies = [
  "lazy_static",
  "regex",
  "structopt",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3842,6 +3873,7 @@ dependencies = [
  "byteorder",
  "tidb_query_datatype",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3850,6 +3882,7 @@ version = "0.0.1"
 dependencies = [
  "afl",
  "fuzz-targets",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3858,6 +3891,7 @@ version = "0.0.1"
 dependencies = [
  "fuzz-targets",
  "honggfuzz",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3866,6 +3900,7 @@ version = "0.0.1"
 dependencies = [
  "fuzz-targets",
  "libfuzzer-sys",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3913,6 +3948,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -4146,6 +4182,7 @@ dependencies = [
  "strum 0.27.2",
  "strum_macros 0.27.2",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -4614,6 +4651,7 @@ dependencies = [
  "engine_traits",
  "kvproto",
  "raft",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -4834,6 +4872,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5047,6 +5086,7 @@ dependencies = [
  "txn_types",
  "url",
  "usearch",
+ "workspace-hack",
  "xorf",
  "zipf",
  "zstd-sys",
@@ -5058,6 +5098,7 @@ version = "0.0.1"
 dependencies = [
  "protobuf",
  "protobuf-codegen-pure",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5467,6 +5508,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5493,6 +5535,7 @@ dependencies = [
  "slog",
  "slog-term",
  "tikv_alloc",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5683,6 +5726,7 @@ dependencies = [
  "slog-global",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5691,6 +5735,7 @@ version = "0.1.0"
 dependencies = [
  "quote",
  "syn 1.0.107",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5734,6 +5779,7 @@ dependencies = [
  "tikv",
  "tikv_util",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6004,6 +6050,7 @@ dependencies = [
  "txn_types",
  "url",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6356,6 +6403,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "toml",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6365,6 +6413,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.107",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6480,6 +6529,7 @@ dependencies = [
  "slog-global",
  "tikv_util",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6503,6 +6553,9 @@ dependencies = [
 [[package]]
 name = "panic_hook"
 version = "0.0.1"
+dependencies = [
+ "workspace-hack",
+]
 
 [[package]]
 name = "papaya"
@@ -6621,6 +6674,7 @@ dependencies = [
  "tokio-timer",
  "txn_types",
  "url",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -7061,6 +7115,7 @@ dependencies = [
  "lazy_static",
  "tikv_alloc",
  "valgrind_request",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7489,6 +7544,7 @@ dependencies = [
  "tracker",
  "txn_types",
  "uuid 0.8.2",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -7696,6 +7752,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7854,6 +7911,7 @@ dependencies = [
  "toml",
  "txn_types",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7935,6 +7993,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7965,6 +8024,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7991,6 +8051,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8045,6 +8106,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tracker",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8053,6 +8115,7 @@ version = "0.1.0"
 dependencies = [
  "protobuf",
  "protobuf-codegen-pure",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8129,6 +8192,7 @@ dependencies = [
  "tracker",
  "txn_types",
  "uuid 0.8.2",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -8593,6 +8657,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8705,6 +8770,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -9399,6 +9465,7 @@ dependencies = [
  "tokio",
  "txn_types",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -9857,6 +9924,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.8",
  "thiserror 1.0.44",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -9960,6 +10028,7 @@ dependencies = [
  "toml",
  "txn_types",
  "url",
+ "workspace-hack",
  "zipf",
 ]
 
@@ -9983,6 +10052,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -9999,6 +10069,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10025,6 +10096,7 @@ dependencies = [
  "tokio-timer",
  "txn_types",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10066,6 +10138,7 @@ dependencies = [
  "tokio",
  "tokio-timer",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10078,6 +10151,7 @@ dependencies = [
  "keys",
  "kvproto",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10095,6 +10169,7 @@ dependencies = [
  "tikv_util",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10116,6 +10191,7 @@ dependencies = [
  "tempfile",
  "tikv_util",
  "time 0.1.43",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10228,6 +10304,7 @@ dependencies = [
  "toml",
  "txn_types",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10307,6 +10384,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "tipb_helper",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10318,6 +10396,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.107",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10344,6 +10423,7 @@ dependencies = [
  "tikv_util",
  "time 0.1.43",
  "tokio",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -10388,6 +10468,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tipb",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10422,6 +10503,7 @@ dependencies = [
  "tipb_helper",
  "tokio",
  "txn_types",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -10461,6 +10543,7 @@ dependencies = [
  "tipb_helper",
  "twoway",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10596,6 +10679,7 @@ dependencies = [
  "url",
  "uuid 0.8.2",
  "walkdir",
+ "workspace-hack",
  "yatp",
  "zipf",
 ]
@@ -10670,6 +10754,7 @@ dependencies = [
  "tikv",
  "time 0.1.43",
  "toml",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10691,6 +10776,7 @@ dependencies = [
  "tikv_util",
  "time 0.1.43",
  "toml",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10707,6 +10793,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10744,6 +10831,7 @@ dependencies = [
  "tikv_util",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10812,6 +10900,7 @@ dependencies = [
  "tracker",
  "url",
  "utime",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -10902,6 +10991,7 @@ dependencies = [
  "codec",
  "tidb_query_datatype",
  "tipb",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -11257,6 +11347,7 @@ dependencies = [
  "log_wrappers",
  "parking_lot 0.12.5",
  "slog",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -11359,6 +11450,7 @@ dependencies = [
  "slab",
  "slog",
  "trace_event",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -11430,6 +11522,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "trace_event",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -12159,6 +12252,102 @@ name = "wit-bindgen"
 version = "0.51.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7249219f66ced02969388cf2bb044a09756a083d0fab1e566056b04d9fbcaa5"
+
+[[package]]
+name = "workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "ahash 0.8.11",
+ "aho-corasick",
+ "base64 0.21.2",
+ "bytes",
+ "cc",
+ "chrono",
+ "clap 2.34.0",
+ "clap 3.2.22",
+ "crossbeam-queue",
+ "crossbeam-utils 0.8.21",
+ "data-encoding",
+ "deranged",
+ "digest 0.10.7",
+ "either",
+ "fail 0.5.0",
+ "flate2",
+ "futures 0.3.28",
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+ "generic-array",
+ "grpcio",
+ "grpcio-sys",
+ "hashbrown 0.14.5",
+ "hashbrown 0.15.4",
+ "heck 0.4.0",
+ "indexmap 1.6.2",
+ "indexmap 2.10.0",
+ "instant",
+ "itertools 0.10.5",
+ "lazy_static",
+ "libc 0.2.174",
+ "librocksdb_sys",
+ "libtitan_sys",
+ "libz-sys",
+ "lindera-dictionary",
+ "log",
+ "memchr",
+ "multimap",
+ "nom 7.1.3",
+ "num 0.4.0",
+ "num-integer",
+ "num-iter",
+ "num-rational 0.4.2",
+ "num-traits",
+ "once_cell",
+ "openssl",
+ "openssl-sys",
+ "phf_shared 0.11.3",
+ "pprof",
+ "proc-macro2",
+ "prost 0.11.9",
+ "protobuf",
+ "protobuf-build",
+ "rand 0.8.5",
+ "rand_core 0.6.2",
+ "regex",
+ "regex-automata 0.1.8",
+ "regex-automata 0.4.9",
+ "regex-syntax 0.8.5",
+ "reqwest",
+ "rocksdb",
+ "rustls 0.21.11",
+ "serde",
+ "serde_json",
+ "slog",
+ "smallvec",
+ "strum 0.27.2",
+ "syn 1.0.107",
+ "syn 2.0.104",
+ "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
+ "tikv-jemallocator",
+ "time 0.3.41",
+ "tokio",
+ "tokio-rustls 0.24.1",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-core",
+ "unicode-bidi",
+ "unicode-normalization",
+ "url",
+ "uuid 1.2.2",
+ "zstd-sys",
+]
 
 [[package]]
 name = "ws2_32-sys"

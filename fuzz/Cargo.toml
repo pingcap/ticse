@@ -14,3 +14,4 @@ cargo_metadata = { workspace = true }
 lazy_static = { workspace = true }
 regex = { workspace = true }
 structopt = { workspace = true }
+workspace-hack = { version = "0.1", path = "../workspace-hack" }

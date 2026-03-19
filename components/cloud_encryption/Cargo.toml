@@ -14,3 +14,4 @@ serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.9.1"
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

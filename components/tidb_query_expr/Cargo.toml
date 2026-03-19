@@ -35,6 +35,7 @@ time = { workspace = true }
 tipb = { workspace = true }
 twoway = { workspace = true }
 uuid = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 bstr = { workspace = true }

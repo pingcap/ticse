@@ -17,6 +17,7 @@ protobuf = { workspace = true }
 thiserror = { workspace = true }
 tikv_util = { workspace = true }
 url = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 fail = { workspace = true }

@@ -173,6 +173,7 @@ txn_types = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 walkdir = { workspace = true }
+workspace-hack = { version = "0.1", path = "workspace-hack" }
 yatp = { workspace = true }
 
 [dev-dependencies]
@@ -300,6 +301,7 @@ members = [
     "fuzz/fuzzer-honggfuzz",
     "fuzz/fuzzer-libfuzzer",
     "tests",
+    "workspace-hack",
 ]
 default-members = ["cmd/tikv-server", "cmd/cse-ctl", "cmd/tikv-worker"]
 

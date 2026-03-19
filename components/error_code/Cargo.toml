@@ -19,3 +19,4 @@ lazy_static = { workspace = true }
 raft = { workspace = true }
 serde = { workspace = true }
 tikv_alloc = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

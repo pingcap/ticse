@@ -7,3 +7,4 @@ edition = "2024"
 [dependencies]
 fuzz-targets = { workspace = true }
 libfuzzer-sys = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

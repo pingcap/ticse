@@ -14,4 +14,5 @@ lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
 parking_lot = { workspace = true }
 slog = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 

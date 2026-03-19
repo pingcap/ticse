@@ -122,6 +122,7 @@ url = { workspace = true }
 uuid = { workspace = true }
 vlog = { workspace = true }
 walkdir = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 yatp = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

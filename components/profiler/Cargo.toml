@@ -9,6 +9,7 @@ profiling = ["lazy_static", "gperftools", "callgrind", "valgrind_request"]
 
 [dependencies]
 tikv_alloc = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]
 lazy_static = { workspace = true, optional = true }

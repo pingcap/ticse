@@ -26,6 +26,7 @@ tikv_alloc = {workspace = true}
 tikv_util = {workspace = true}
 tracker = {workspace = true}
 txn_types = {workspace = true}
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 serde_derive = {workspace = true}
