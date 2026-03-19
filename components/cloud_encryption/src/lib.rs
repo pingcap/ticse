@@ -9,7 +9,6 @@ use bytes::Buf;
 use cloud::{KmsProvider, error::KmsError};
 use dashmap::DashMap;
 use derive_more::Deref;
-use fxhash::FxHasher;
 use hmac::{Hmac, Mac, NewMac};
 use kvenginepb::EncryptionMeta;
 use openssl::{
@@ -40,6 +39,7 @@ const ENCRYPTION_DATA_FORMAT_LEGACY: u8 = 0;
 pub const KEY_TYPE_AES_256_CTR: u8 = 2;
 const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
+const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
 
 pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
 
@@ -62,6 +62,15 @@ pub enum EncryptionKeyError {
 
     #[error("Keyspace id is not attached to the encryption key")]
     MissingKeyspaceId,
+
+    #[error("Data key id is not attached to the encryption key")]
+    MissingDataKeyId,
+
+    #[error("Data key id {0} exceeds the 24-bit encryption header space")]
+    InvalidDataKeyId(u32),
+
+    #[error("Encryption key type {0} cannot carry a logical data key id")]
+    UnsupportedDataKeyIdBinding(u8),
 
     #[error("Data key {0} missing in keyspace {1}")]
     DataKeyMissing(u32, u32),
@@ -112,11 +121,10 @@ impl EncryptionKey {
             _ => unimplemented!(),
         };
 
-        let key_id = key_id_hash_24bits(cipher_text.as_ref());
         Self {
             core: Arc::new(EncryptionKeyCore {
                 keyspace_id: None,
-                key_id,
+                data_key_id: None,
                 key_type,
                 cipher_text,
                 plain_text,
@@ -135,6 +143,19 @@ impl EncryptionKey {
         EncryptionKey {
             core: Arc::new(self.core.with_key_manager(m)),
         }
+    }
+
+    /// Sets the logical data-key ID for V2 keys.
+    ///
+    /// `EncryptionMeta` owns this ID. It must stay stable across master-key
+    /// rewraps even when the wrapped ciphertext changes.
+    ///
+    /// Returns an error if the key type cannot carry a logical ID or the ID
+    /// does not fit in the 24-bit encryption header space.
+    pub fn with_key_id(&self, key_id: u32) -> Result<Self> {
+        self.core.with_key_id(key_id).map(|core| EncryptionKey {
+            core: Arc::new(core),
+        })
     }
 
     // Returns the encryption key that matches the given encryption header.
@@ -163,18 +184,12 @@ impl EncryptionKey {
     }
 }
 
-// Computes a non-cryptographic, 3-byte hash from the ciphertext of an
-// encryption key, used solely as its ID.
-fn key_id_hash_24bits(data: &[u8]) -> [u8; 3] {
-    let mut hasher = FxHasher::default();
-    hasher.write(data);
-    let h = hasher.finish();
-    let truncated = (h & 0x00FF_FFFF) as u32;
-    [
-        ((truncated >> 16) & 0xFF) as u8,
-        ((truncated >> 8) & 0xFF) as u8,
-        (truncated & 0xFF) as u8,
-    ]
+/// Generates a new 24-bit logical data-key ID for V2 `EncryptionMeta`.
+///
+/// Callers should persist the returned value in `EncryptionMeta` and treat it
+/// as the source of truth for future lookups.
+pub fn generate_data_key_id() -> u32 {
+    rand::thread_rng().next_u32() & MAX_DATA_KEY_ID
 }
 
 impl Deref for EncryptionKey {
@@ -186,7 +201,9 @@ impl Deref for EncryptionKey {
 
 pub struct EncryptionKeyCore {
     pub key_type: u8,
-    pub key_id: [u8; 3], // three-bytes id
+    // Legacy keys do not persist a logical data-key ID. V2 keys must bind one
+    // from EncryptionMeta before writing an encryption header.
+    pub data_key_id: Option<u32>,
     pub keyspace_id: Option<u32>,
     pub cipher_text: Vec<u8>,
     pub plain_text: Vec<u8>,
@@ -262,8 +279,12 @@ impl EncryptionKeyCore {
         hmac.finalize().into_bytes().to_vec()
     }
 
-    pub fn get_key_id(&self) -> u32 {
-        (self.key_id[0] as u32) << 16 | (self.key_id[1] as u32) << 8 | (self.key_id[2] as u32)
+    pub fn get_key_id(&self) -> Result<u32> {
+        match self.key_type {
+            KEY_TYPE_AES_256_CTR_LEGACY => Ok(0),
+            KEY_TYPE_AES_256_CTR => self.data_key_id.ok_or(EncryptionKeyError::MissingDataKeyId),
+            _ => unreachable!(),
+        }
     }
 
     pub fn get_type(&self) -> u8 {
@@ -273,7 +294,7 @@ impl EncryptionKeyCore {
     pub fn with_keyspace_id(&self, keyspace_id: u32) -> Self {
         Self {
             key_type: self.key_type,
-            key_id: self.key_id,
+            data_key_id: self.data_key_id,
             keyspace_id: Some(keyspace_id),
             cipher_text: self.cipher_text.clone(),
             plain_text: self.plain_text.clone(),
@@ -284,12 +305,31 @@ impl EncryptionKeyCore {
     pub fn with_key_manager(&self, key_manager: Arc<EncryptionKeyManager>) -> Self {
         Self {
             key_type: self.key_type,
-            key_id: self.key_id,
+            data_key_id: self.data_key_id,
             keyspace_id: self.keyspace_id,
             cipher_text: self.cipher_text.clone(),
             plain_text: self.plain_text.clone(),
             key_manager: Some(key_manager),
         }
+    }
+
+    pub fn with_key_id(&self, key_id: u32) -> Result<Self> {
+        if self.key_type != KEY_TYPE_AES_256_CTR {
+            return Err(EncryptionKeyError::UnsupportedDataKeyIdBinding(
+                self.key_type,
+            ));
+        }
+        if key_id > MAX_DATA_KEY_ID {
+            return Err(EncryptionKeyError::InvalidDataKeyId(key_id));
+        }
+        Ok(Self {
+            key_type: self.key_type,
+            data_key_id: Some(key_id),
+            keyspace_id: self.keyspace_id,
+            cipher_text: self.cipher_text.clone(),
+            plain_text: self.plain_text.clone(),
+            key_manager: self.key_manager.clone(),
+        })
     }
 
     /// Returns the 4-byte encryption header that identifies the data key within
@@ -301,7 +341,12 @@ impl EncryptionKeyCore {
     pub fn encryption_header(&self) -> u32 {
         match self.key_type {
             KEY_TYPE_AES_256_CTR_LEGACY => ENCRYPTION_DATA_FORMAT_LEGACY as u32,
-            KEY_TYPE_AES_256_CTR => ((ENCRYPTION_DATA_FORMAT as u32) << 24) | self.get_key_id(),
+            KEY_TYPE_AES_256_CTR => {
+                let data_key_id = self.data_key_id.expect(
+                    "v2 encryption key missing data_key_id when encoding encryption header",
+                );
+                ((ENCRYPTION_DATA_FORMAT as u32) << 24) | data_key_id
+            }
             _ => unreachable!(),
         }
     }
@@ -549,8 +594,6 @@ impl Drop for MasterKeyCore {
     }
 }
 
-use std::hash::{Hash, Hasher};
-
 use protobuf::Message;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct EncryptionKeyRef {
@@ -650,7 +693,7 @@ impl EncryptionKeyManager {
         let keyspace_id = k.keyspace_id.ok_or(EncryptionKeyError::MissingKeyspaceId)?;
         let key_ref = EncryptionKeyRef {
             keyspace_id,
-            data_key_id: k.get_key_id(),
+            data_key_id: k.get_key_id()?,
         };
         self.shard_to_current_key.insert(shard_id, key_ref);
         Ok(())
@@ -791,15 +834,9 @@ impl KeyspaceEncryptionEntry {
                         m.keyspace_id
                     )));
                 }
-                if key.get_key_id() != data_key_id {
-                    return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-                        "data key id {} does not match decrypted key id {} in keyspace {}",
-                        data_key_id,
-                        key.get_key_id(),
-                        m.keyspace_id
-                    )));
-                }
-                let key = key.with_keyspace_id(m.keyspace_id);
+                let key = key
+                    .with_key_id(data_key_id)?
+                    .with_keyspace_id(m.keyspace_id);
                 self.data_key_cache.insert(data_key_id, key.clone());
                 Ok(key)
             })
@@ -936,6 +973,44 @@ mod tests {
     }
 
     #[test]
+    fn test_generate_data_key_id_fits_header_width() {
+        let data_key_id = generate_data_key_id();
+        assert!(data_key_id <= MAX_DATA_KEY_ID);
+    }
+
+    #[test]
+    fn test_v2_encryption_header_requires_bound_data_key_id() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let data_key = master_key.generate_encryption_key_v2();
+
+        let err = data_key
+            .get_key_id()
+            .expect_err("unbound v2 key should reject get_key_id");
+        assert!(matches!(err, EncryptionKeyError::MissingDataKeyId));
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            data_key.encryption_header()
+        }));
+        panic.expect_err("unbound v2 key should panic when encoding header");
+    }
+
+    #[test]
+    fn test_with_key_id_rejects_out_of_range_ids() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let data_key = master_key.generate_encryption_key_v2();
+
+        let err = data_key
+            .with_key_id(MAX_DATA_KEY_ID + 1)
+            .expect_err("out-of-range v2 data_key_id should return error");
+        assert!(matches!(
+            err,
+            EncryptionKeyError::InvalidDataKeyId(id) if id == MAX_DATA_KEY_ID + 1
+        ));
+    }
+
+    #[test]
     fn test_encryption_key_manager() {
         let mut config = MasterKeyConfig::default();
         config.vendor = "test".to_owned();
@@ -943,8 +1018,14 @@ mod tests {
             .block_on(config.generate_new_master_key())
             .unwrap();
 
-        let data_key1 = master_key.generate_encryption_key_v2();
-        let data_key2 = master_key.generate_encryption_key_v2();
+        let data_key1 = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap();
+        let data_key2 = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(2)
+            .unwrap();
         let keyspace_id = 100;
 
         let mut m = kvenginepb::EncryptionMeta::default();
@@ -955,11 +1036,11 @@ mod tests {
         mk.ciphertext = master_key_ciphertext.to_vec();
         m.set_master_key(mk);
 
-        m.mut_current().data_key_id = data_key2.get_key_id();
+        m.mut_current().data_key_id = data_key2.get_key_id().unwrap();
         for k in [&data_key1, &data_key2] {
             let mut dk = kvenginepb::DataKey::new();
             dk.set_ciphertext(k.export());
-            m.mut_data_keys().insert(k.get_key_id(), dk);
+            m.mut_data_keys().insert(k.get_key_id().unwrap(), dk);
         }
 
         let mgr = Arc::new(EncryptionKeyManager::new());
@@ -977,8 +1058,12 @@ mod tests {
             )
         }
 
+        let missing_header = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(3)
+            .unwrap();
         let err = k
-            .switch_if_header_mismatch(master_key.generate_encryption_key_v2().encryption_header())
+            .switch_if_header_mismatch(missing_header.encryption_header())
             .unwrap_err();
         assert!(matches!(err, EncryptionKeyError::DataKeyMissing(_, _)));
 
@@ -1027,40 +1112,77 @@ mod tests {
     }
 
     #[test]
-    fn test_encryption_key_manager_rejects_mismatched_data_key_id() {
-        let mut config = MasterKeyConfig::default();
-        config.vendor = "test".to_owned();
-        let (master_key, master_key_ciphertext) = new_test_runtime()
-            .block_on(config.generate_new_master_key())
+    fn test_encryption_key_manager_uses_meta_data_key_id_for_rewrapped_key() {
+        let original_master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let original_master_key = MasterKey::new(&original_master_key_plain_text);
+
+        let mut rewrap_config = MasterKeyConfig::default();
+        rewrap_config.vendor = "test".to_owned();
+        rewrap_config.key_id = "rewrapped-master-key".to_owned();
+        let (rewrap_master_key, rewrap_master_key_ciphertext) = new_test_runtime()
+            .block_on(rewrap_config.generate_new_master_key())
             .unwrap();
-        let data_key = master_key.generate_encryption_key_v2();
+
+        let stable_data_key_id = 0x123456;
+        let data_key = original_master_key
+            .generate_encryption_key_v2()
+            .with_key_id(stable_data_key_id)
+            .unwrap();
+        let rewrapped_cipher_text = symm::encrypt(
+            Cipher::aes_256_ctr(),
+            &rewrap_master_key.export(),
+            None,
+            &data_key.plain_text,
+        )
+        .unwrap();
+        let rewrapped_data_key_without_id = EncryptionKey::new(
+            rewrapped_cipher_text,
+            data_key.plain_text.clone(),
+            KEY_TYPE_AES_256_CTR,
+        );
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rewrapped_data_key_without_id.encryption_header()
+        }));
+        panic.expect_err("rewrapped v2 key should still need an externally bound data_key_id");
 
         let mut meta = kvenginepb::EncryptionMeta::default();
         meta.set_keyspace_id(7);
         let mut mk = kvenginepb::MasterKey::default();
-        mk.vendor = config.vendor.clone();
-        mk.ciphertext = master_key_ciphertext.to_vec();
+        mk.vendor = rewrap_config.vendor.clone();
+        mk.cmek_id = rewrap_config.key_id.clone();
+        mk.ciphertext = rewrap_master_key_ciphertext.to_vec();
         meta.set_master_key(mk);
 
-        let wrong_data_key_id = data_key.get_key_id().wrapping_add(1);
-        meta.mut_current().data_key_id = wrong_data_key_id;
+        let rewrapped_data_key = rewrapped_data_key_without_id
+            .with_key_id(stable_data_key_id)
+            .unwrap();
+        meta.mut_current().data_key_id = stable_data_key_id;
         let mut dk = kvenginepb::DataKey::default();
-        dk.set_ciphertext(data_key.export());
-        meta.mut_data_keys().insert(wrong_data_key_id, dk);
+        dk.set_ciphertext(rewrapped_data_key.export());
+        meta.mut_data_keys().insert(stable_data_key_id, dk);
 
         let mgr = Arc::new(EncryptionKeyManager::new());
-        let err = current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap())
-            .expect_err("mismatched data key id should return error");
-        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+        let key = current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap())
+            .expect("metadata data_key_id should be the source of truth");
+        assert_eq!(key.get_key_id().unwrap(), stable_data_key_id);
+        assert_eq!(key.core.plain_text, data_key.core.plain_text);
+        assert_eq!(
+            key.encryption_header(),
+            rewrapped_data_key.encryption_header()
+        );
     }
 
     #[test]
     fn test_switch_if_header_mismatch_requires_key_manager() {
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
-        let encryption_key = master_key.generate_encryption_key_v2().with_keyspace_id(1);
+        let encryption_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap()
+            .with_keyspace_id(1);
         let err = encryption_key
-            .switch_if_header_mismatch(0x01000001)
+            .switch_if_header_mismatch(0x01000002)
             .expect_err("missing key manager should return error");
         assert!(matches!(err, EncryptionKeyError::MissingKeyManager));
     }
