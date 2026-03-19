@@ -4,7 +4,14 @@ mod test_columnar;
 mod test_txn_file;
 
 use std::{
-    collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, u64, vec,
+    collections::{HashMap, HashSet},
+    iter::Iterator,
+    ops::Deref,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::Duration,
+    u64, vec,
 };
 
 use bytes::{Buf, Bytes};
@@ -1386,7 +1393,7 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
     let mut iter = table::new_merge_iterator(iters, false);
     iter.seek(InnerKey::from_inner_buf(raw_key));
     assert!(iter.valid());
-    let um = UserMeta::from_slice(iter.value().user_meta());
+    let um = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
     assert_eq!(um.start_ts, 400);
     assert_eq!(um.commit_ts, 400);
     iter.next();
@@ -1736,7 +1743,7 @@ fn test_build_pruned_extra_cf_iters_concatenates_multiple_stable_survivors() {
 
     let mut metas = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
-        metas.push(UserMeta::from_slice(iter.value().user_meta()));
+            metas.push(parse_test_user_meta(iter.value().user_meta(), iter.key().deref()));
         iter.next();
     }
 
@@ -1744,6 +1751,23 @@ fn test_build_pruned_extra_cf_iters_concatenates_multiple_stable_survivors() {
     let commits: Vec<u64> = metas.iter().map(|um| um.commit_ts).collect();
     assert_eq!(starts, vec![400, 350, 200, 150]);
     assert_eq!(commits, vec![400, 350, 200, 150]);
+}
+
+#[test]
+fn test_build_pruned_extra_cf_iters_matches_full_scan_randomized() {
+    ::test_util::init_log_for_test();
+    for seed in [
+        0xC5E0_0001_u64,
+        0xC5E0_0002,
+        0xC5E0_0003,
+        0xC5E0_0004,
+        0xC5E0_0005,
+        0xC5E0_0006,
+        0xC5E0_0007,
+        0xC5E0_0008,
+    ] {
+        run_randomized_pruned_extra_cf_diff(seed, 64);
+    }
 }
 
 fn collect_pruned_extra_cf_user_metas(
@@ -1763,11 +1787,259 @@ fn collect_pruned_extra_cf_user_metas(
     let mut metas = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
         if !iter.value().is_deleted() {
-            metas.push(UserMeta::from_slice(iter.value().user_meta()));
+            metas.push(parse_test_user_meta(iter.value().user_meta(), iter.key().deref()));
         }
         iter.next();
     }
     (stats, metas)
+}
+
+fn run_randomized_pruned_extra_cf_diff(seed: u64, cases: usize) {
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let target_key = b"extra-prune-key".to_vec();
+    let other_keys = [
+        b"alpha-other-key".to_vec(),
+        b"middle-other-key".to_vec(),
+        b"omega-other-key".to_vec(),
+    ];
+    let all_keys = {
+        let mut keys = vec![target_key.clone()];
+        keys.extend(other_keys.iter().cloned());
+        keys
+    };
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut next_file_id = 80_000_u64 + seed * 1_000;
+
+    for case_idx in 0..cases {
+        let mut used_start_ts = HashSet::new();
+        let mut all_entries = Vec::new();
+
+        let mut mem_tbls = Vec::new();
+        for _ in 0..rng.gen_range(0..=3) {
+            let entries = gen_random_extra_cf_entries(&mut rng, &all_keys, &mut used_start_ts);
+            if entries.is_empty() {
+                continue;
+            }
+            let mem_tbl = CfTable::new();
+            for (raw_key, start_ts, commit_ts) in &entries {
+                put_extra_cf_memtable_record(&mem_tbl, raw_key, *start_ts, *commit_ts);
+            }
+            all_entries.extend(entries);
+            mem_tbls.push(mem_tbl);
+        }
+        if mem_tbls.is_empty() {
+            mem_tbls.push(CfTable::new());
+        }
+
+        let mut l0_tbls = Vec::new();
+        for _ in 0..rng.gen_range(0..=3) {
+            let entries = gen_random_extra_cf_entries(&mut rng, &all_keys, &mut used_start_ts);
+            if entries.is_empty() {
+                continue;
+            }
+            let l0_tbl = new_extra_cf_l0_table_entries(&engine, next_file_id, &entries);
+            next_file_id += 1;
+            all_entries.extend(entries);
+            l0_tbls.push(l0_tbl);
+        }
+
+        let stable_entries = if rng.gen_bool(0.75) {
+            gen_random_extra_cf_entries(&mut rng, &all_keys, &mut used_start_ts)
+        } else {
+            Vec::new()
+        };
+        if !stable_entries.is_empty() {
+            all_entries.extend(stable_entries.clone());
+        }
+
+        let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+        if !stable_entries.is_empty() {
+            let stable_tbl = new_extra_cf_table_entries(&engine, next_file_id, &stable_entries);
+            next_file_id += 1;
+            extra_cf_builder.add_table(stable_tbl, 1);
+        }
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        builder.set_l0_tbls(l0_tbls);
+        builder.set_cfs([
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            extra_cf_builder.build(),
+        ]);
+        shard.set_data(builder.build());
+
+        let threshold = choose_random_threshold(&mut rng, &all_entries, &target_key);
+        let snap = shard.new_snap_access();
+        let full = collect_full_extra_cf_conflicts(&snap, &target_key, threshold);
+        let pruned = collect_pruned_extra_cf_conflicts(&snap, &target_key, threshold);
+
+        assert_eq!(
+            pruned,
+            full,
+            "seed={seed} case={case_idx} threshold={threshold} entries={:?}",
+            debug_extra_cf_entries(&all_entries)
+        );
+    }
+}
+
+fn gen_random_extra_cf_entries(
+    rng: &mut StdRng,
+    keys: &[Vec<u8>],
+    used_start_ts: &mut HashSet<u64>,
+) -> Vec<(Vec<u8>, u64, u64)> {
+    let mut entries = Vec::new();
+    for key in keys {
+        let record_count = rng.gen_range(0..=3);
+        for _ in 0..record_count {
+            let start_ts = loop {
+                let candidate = rng.gen_range(1..=2_000);
+                if used_start_ts.insert(candidate) {
+                    break candidate;
+                }
+            };
+            let commit_ts = if rng.gen_bool(0.35) {
+                0
+            } else {
+                start_ts + rng.gen_range(1..=200)
+            };
+            entries.push((key.clone(), start_ts, commit_ts));
+        }
+    }
+    entries
+}
+
+fn choose_random_threshold(
+    rng: &mut StdRng,
+    entries: &[(Vec<u8>, u64, u64)],
+    target_key: &[u8],
+) -> u64 {
+    let mut versions: Vec<u64> = entries
+        .iter()
+        .filter(|(raw_key, _, _)| raw_key.as_slice() == target_key)
+        .map(|(_, start_ts, commit_ts)| {
+            if *commit_ts == 0 {
+                *start_ts
+            } else {
+                *commit_ts
+            }
+        })
+        .collect();
+    versions.sort_unstable();
+    versions.dedup();
+
+    let mut candidates = vec![0, 1, 50, 250, 500, 1_000, 2_000];
+    if let Some(min) = versions.first().copied() {
+        candidates.push(min);
+        candidates.push(min.saturating_sub(1));
+        candidates.push(min.saturating_add(1));
+    }
+    if let Some(max) = versions.last().copied() {
+        candidates.push(max);
+        candidates.push(max.saturating_add(1));
+    }
+    for version in versions.choose_multiple(rng, versions.len().min(4)) {
+        candidates.push(*version);
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates[rng.gen_range(0..candidates.len())]
+}
+
+fn collect_full_extra_cf_conflicts(
+    snap: &SnapAccess,
+    raw_key: &[u8],
+    threshold: u64,
+) -> Vec<(u64, u64)> {
+    let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+    snap.iter_tables(EXTRA_CF, |table_ref| match table_ref {
+        read::TableRef::Memtable(mem_tbl) => {
+            iters.push(mem_tbl.get_cf(EXTRA_CF).new_iterator(false))
+        }
+        read::TableRef::L0(l0_tbl) => {
+            if let Some(tbl) = l0_tbl.get_cf(EXTRA_CF) {
+                iters.push(tbl.new_iterator(false, true));
+            }
+        }
+        read::TableRef::SsTable(tbl) => iters.push(tbl.new_iterator(false, true)),
+    });
+
+    if iters.is_empty() {
+        return Vec::new();
+    }
+
+    let mut iter = table::new_merge_iterator(iters, false);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    let mut conflicts = Vec::new();
+    while iter.valid() && iter.key().starts_with(raw_key) {
+        if !iter.value().is_deleted() {
+            let user_meta = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
+            if !user_meta.is_rollback() && user_meta.commit_ts > threshold {
+                conflicts.push((user_meta.start_ts, user_meta.commit_ts));
+            }
+        }
+        iter.next();
+    }
+    conflicts
+}
+
+fn collect_pruned_extra_cf_conflicts(
+    snap: &SnapAccess,
+    raw_key: &[u8],
+    threshold: u64,
+) -> Vec<(u64, u64)> {
+    let mut stats = read::ExtraCfPrunedIterStats::default();
+    let iters = snap.build_pruned_extra_cf_iters(raw_key, threshold, true, &mut stats);
+    if iters.is_empty() {
+        return Vec::new();
+    }
+
+    let mut iter = table::new_merge_iterator(iters, false);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    let mut conflicts = Vec::new();
+    while iter.valid() && iter.key().starts_with(raw_key) {
+        if !iter.value().is_deleted() {
+            let user_meta = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
+            if !user_meta.is_rollback() && user_meta.commit_ts > threshold {
+                conflicts.push((user_meta.start_ts, user_meta.commit_ts));
+            }
+        }
+        iter.next();
+    }
+    conflicts
+}
+
+fn debug_extra_cf_entries(entries: &[(Vec<u8>, u64, u64)]) -> Vec<(String, u64, u64)> {
+    let mut debug_entries: Vec<(String, u64, u64)> = entries
+        .iter()
+        .map(|(raw_key, start_ts, commit_ts)| {
+            (
+                String::from_utf8_lossy(raw_key).into_owned(),
+                *start_ts,
+                *commit_ts,
+            )
+        })
+        .collect();
+    debug_entries.sort();
+    debug_entries
+}
+
+fn parse_test_user_meta(user_meta: &[u8], key: impl AsRef<[u8]>) -> UserMeta {
+    let key = key.as_ref();
+    assert!(
+        !user_meta.is_empty(),
+        "empty user_meta for key {:?}",
+        String::from_utf8_lossy(key)
+    );
+    assert_eq!(
+        user_meta[0],
+        USER_META_FORMAT_V1,
+        "unexpected user_meta format for key {:?}: {:?}",
+        String::from_utf8_lossy(key),
+        user_meta
+    );
+    UserMeta::from_slice(user_meta)
 }
 
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
@@ -1959,6 +2231,18 @@ fn new_extra_cf_table(
     raw_key: &[u8],
     records: &[(u64, u64)],
 ) -> SsTable {
+    let entries: Vec<(Vec<u8>, u64, u64)> = records
+        .iter()
+        .map(|(start_ts, commit_ts)| (raw_key.to_vec(), *start_ts, *commit_ts))
+        .collect();
+    new_extra_cf_table_entries(engine, id, &entries)
+}
+
+fn new_extra_cf_table_entries(
+    engine: &TestEngine,
+    id: u64,
+    entries: &[(Vec<u8>, u64, u64)],
+) -> SsTable {
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
@@ -1971,20 +2255,27 @@ fn new_extra_cf_table(
         ChecksumType::Crc32,
         None,
     );
-    for (start_ts, commit_ts) in records {
-        let key = encode_extra_txn_status_key(raw_key, *start_ts);
-        let version = if *commit_ts == 0 {
-            *start_ts
-        } else {
-            *commit_ts
-        };
-        let user_meta = UserMeta::new(*start_ts, *commit_ts).to_array();
-        let mut buf = Vec::with_capacity(user_meta.len() + 1);
-        buf.extend_from_slice(&user_meta);
-        buf.push(0);
-        let val = table::Value::new_with_meta_version(0, version, user_meta.len() as u8, &buf);
+    let mut rows: Vec<(Vec<u8>, u64, u8, Vec<u8>)> = entries
+        .iter()
+        .map(|(raw_key, start_ts, commit_ts)| {
+            let key = encode_extra_txn_status_key(raw_key, *start_ts);
+            let version = if *commit_ts == 0 {
+                *start_ts
+            } else {
+                *commit_ts
+            };
+            let user_meta = UserMeta::new(*start_ts, *commit_ts).to_array();
+            let mut buf = Vec::with_capacity(user_meta.len() + 1);
+            buf.extend_from_slice(&user_meta);
+            buf.push(0);
+            (key.to_vec(), version, user_meta.len() as u8, buf)
+        })
+        .collect();
+    rows.sort_by(|(left, ..), (right, ..)| left.cmp(right));
+    for (key, version, user_meta_len, buf) in rows {
+        let val = table::Value::new_with_meta_version(0, version, user_meta_len, &buf);
         builder
-            .add(InnerKey::from_inner_buf(key.as_ref()), &val, None)
+            .add(InnerKey::from_inner_buf(key.as_slice()), &val, None)
             .unwrap();
     }
     let mut data_buf = Vec::new();
@@ -2002,23 +2293,42 @@ fn new_extra_cf_l0_table(
     raw_key: &[u8],
     records: &[(u64, u64)],
 ) -> L0Table {
+    let entries: Vec<(Vec<u8>, u64, u64)> = records
+        .iter()
+        .map(|(start_ts, commit_ts)| (raw_key.to_vec(), *start_ts, *commit_ts))
+        .collect();
+    new_extra_cf_l0_table_entries(engine, id, &entries)
+}
+
+fn new_extra_cf_l0_table_entries(
+    engine: &TestEngine,
+    id: u64,
+    entries: &[(Vec<u8>, u64, u64)],
+) -> L0Table {
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
     let mut builder = L0Builder::new(id, block_size, 1, ChecksumType::Crc32, None);
-    for (start_ts, commit_ts) in records {
-        let key = encode_extra_txn_status_key(raw_key, *start_ts);
-        let version = if *commit_ts == 0 {
-            *start_ts
-        } else {
-            *commit_ts
-        };
-        let user_meta = UserMeta::new(*start_ts, *commit_ts).to_array();
-        let mut buf = Vec::with_capacity(user_meta.len() + 1);
-        buf.extend_from_slice(&user_meta);
-        buf.push(0);
-        let val = table::Value::new_with_meta_version(0, version, user_meta.len() as u8, &buf);
+    let mut rows: Vec<(Vec<u8>, u64, u8, Vec<u8>)> = entries
+        .iter()
+        .map(|(raw_key, start_ts, commit_ts)| {
+            let key = encode_extra_txn_status_key(raw_key, *start_ts);
+            let version = if *commit_ts == 0 {
+                *start_ts
+            } else {
+                *commit_ts
+            };
+            let user_meta = UserMeta::new(*start_ts, *commit_ts).to_array();
+            let mut buf = Vec::with_capacity(user_meta.len() + 1);
+            buf.extend_from_slice(&user_meta);
+            buf.push(0);
+            (key.to_vec(), version, user_meta.len() as u8, buf)
+        })
+        .collect();
+    rows.sort_by(|(left, ..), (right, ..)| left.cmp(right));
+    for (key, version, user_meta_len, buf) in rows {
+        let val = table::Value::new_with_meta_version(0, version, user_meta_len, &buf);
         builder
-            .add(EXTRA_CF, InnerKey::from_inner_buf(key.as_ref()), &val, None)
+            .add(EXTRA_CF, InnerKey::from_inner_buf(key.as_slice()), &val, None)
             .unwrap();
     }
     let (_, data) = builder.finish();
