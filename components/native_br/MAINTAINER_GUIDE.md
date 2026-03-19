@@ -351,10 +351,11 @@ metadata that is not fully represented in the snapshot:
 - The resulting meta may include split or merge changes.
 - If a split is detected (range changed), the shard set is reloaded
   to avoid complex in-place reconciliation.
-- `restore_shard` is intentionally rejected in this scene. Backup-side
-  preprocessing updates rfengine metadata only; it does not build snapshot
-  tables, so replaying `restore_shard` here could suppress later flush/recover
-  work and produce empty restore snapshots.
+- `restore_shard` is intentionally rejected in this scene. It is not a
+  transactional record and carries no timestamp, so offline replay cannot tell
+  whether it should survive the later `truncate_ts` step or be truncated away.
+  Rejecting it is safer than replaying a restore barrier across an unknown
+  PITR boundary.
 
 This is intentionally conservative:
 - Splits and merges are rare at the exact boundary of backup.

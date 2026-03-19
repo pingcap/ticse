@@ -486,7 +486,9 @@ Preprocess responsibilities.
 - Validate split and merge conditions that depend on up to date metadata.
 - Enforce scene-specific safety policy for engine-meta logs. In particular,
   offline native BR preprocessing rejects `restore_shard` before any meta or
-  raft-state writes because that scene does not create snapshot tables locally.
+  raft-state writes because `restore_shard` is not transactional and has no
+  timestamp, so offline replay cannot decide whether it belongs before or
+  after a later `truncate_ts` boundary.
 
 Why preprocess is separate from apply.
 - Apply is async and can lag behind the raft loop.
