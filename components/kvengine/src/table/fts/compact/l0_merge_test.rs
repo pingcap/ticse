@@ -365,16 +365,7 @@ async fn merge_keeps_tombstone_below_safe_ts_when_lp_already_in_l2() -> Result<(
     existing.insert(lp_vec);
     let tracked = tracked(&[(3, 10)]);
 
-    let mut snap_alloc = TestSnapVersionAllocator::default();
-    let outputs = merge_fts_l0_l1(
-        &[file],
-        merge_opt(),
-        200,
-        &existing,
-        &tracked,
-        &mut snap_alloc,
-    )
-    .await?;
+    let outputs = merge_files(&[file], merge_opt(), 200, &existing, &tracked).await?;
     assert!(outputs.l1_files.is_empty());
     assert_eq!(outputs.l2_files.len(), 1);
 

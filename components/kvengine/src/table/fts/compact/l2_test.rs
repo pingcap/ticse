@@ -48,13 +48,19 @@ async fn merge_l2_dedicated_files_int_pk() -> Result<()> {
 
     let files = vec![file1, file2];
 
-    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let mut snap_alloc = TestSnapVersionAllocator {
+        next: files
+            .iter()
+            .map(|f| f.props().get_snap_version())
+            .max()
+            .unwrap_or(0),
+    };
     let output = merge_fts_l2_files(
         &files,
         0,
         DedicatedFileBuilderOptions::default(),
-        &mut snap_alloc,
         false,
+        &mut snap_alloc,
     )
     .await?
     .expect("should produce merged file");
@@ -172,13 +178,19 @@ async fn merge_l2_preserves_file_order_for_tantivy_segments() -> Result<()> {
     )?;
     let files = vec![file_slow, file_fast];
 
-    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let mut snap_alloc = TestSnapVersionAllocator {
+        next: files
+            .iter()
+            .map(|f| f.props().get_snap_version())
+            .max()
+            .unwrap_or(0),
+    };
     let output = merge_fts_l2_files(
         &files,
         0,
         DedicatedFileBuilderOptions::default(),
-        &mut snap_alloc,
         false,
+        &mut snap_alloc,
     )
     .await?
     .expect("should produce merged file");
@@ -239,13 +251,20 @@ async fn merge_l2_keeps_tombstone_below_safe_ts() -> Result<()> {
         })
         .finish_as_file();
 
-    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let merge_inputs = vec![tombstone, other];
+    let mut snap_alloc = TestSnapVersionAllocator {
+        next: merge_inputs
+            .iter()
+            .map(|f| f.props().get_snap_version())
+            .max()
+            .unwrap_or(0),
+    };
     let output = merge_fts_l2_files(
-        &[tombstone, other],
+        &merge_inputs,
         SAFE_TS,
         DedicatedFileBuilderOptions::default(),
-        &mut snap_alloc,
         false,
+        &mut snap_alloc,
     )
     .await?
     .expect("should produce merged file");
@@ -324,13 +343,20 @@ async fn merge_l2_drops_tombstone_below_safe_ts_when_full_merge() -> Result<()> 
         })
         .finish_as_file();
 
-    let mut snap_alloc = TestSnapVersionAllocator::default();
+    let merge_inputs = vec![old, tombstone];
+    let mut snap_alloc = TestSnapVersionAllocator {
+        next: merge_inputs
+            .iter()
+            .map(|f| f.props().get_snap_version())
+            .max()
+            .unwrap_or(0),
+    };
     let output = merge_fts_l2_files(
-        &[old, tombstone],
+        &merge_inputs,
         SAFE_TS,
         DedicatedFileBuilderOptions::default(),
-        &mut snap_alloc,
         true,
+        &mut snap_alloc,
     )
     .await?
     .expect("should produce merged file");

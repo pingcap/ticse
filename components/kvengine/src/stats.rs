@@ -13,8 +13,8 @@ use serde::Deserialize;
 use tikv_util::set_current_region;
 
 use crate::{
-    COLUMNAR_LEVELS, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, MajorCompactionType, NUM_CFS,
-    WRITE_CF,
+    CF_LEVELS, COLUMNAR_LEVELS, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, MajorCompactionType,
+    NUM_CFS, WRITE_CF,
     metrics::{
         ENGINE_OPEN_FILES, ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM,
         ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
@@ -44,10 +44,8 @@ pub struct EngineStats {
     pub partial_l0_count: usize,
     pub partial_blob_count: usize,
     pub partial_ln_count: usize,
-    pub cfs_num_files: Vec<usize>,
-    pub cf_total_sizes: Vec<u64>,
-    pub level_num_files: Vec<usize>,
-    pub level_total_sizes: Vec<u64>,
+    pub cf_level_files: Vec<Vec<usize>>, // [cf][level] = num_files
+    pub cf_level_sizes: Vec<Vec<u64>>,   // [cf][level] = total_size
     pub index_size: u64,
     pub in_mem_index_size: u64,
     pub filter_size: u64,
@@ -69,10 +67,12 @@ pub struct EngineStats {
 impl EngineStats {
     pub fn new() -> Self {
         let mut stats = EngineStats::default();
-        stats.cfs_num_files = vec![0; 3];
-        stats.cf_total_sizes = vec![0; 3];
-        stats.level_num_files = vec![0; 3];
-        stats.level_total_sizes = vec![0; 3];
+        stats.cf_level_files = Vec::with_capacity(NUM_CFS);
+        stats.cf_level_sizes = Vec::with_capacity(NUM_CFS);
+        for cf in 0..NUM_CFS {
+            stats.cf_level_files.push(vec![0; CF_LEVELS[cf]]);
+            stats.cf_level_sizes.push(vec![0; CF_LEVELS[cf]]);
+        }
         stats.columnar_levels = vec![ColumnarLevelStats::default(); COLUMNAR_LEVELS];
         stats.fts_levels = vec![FtsLevelStats::default(); 3];
         stats
@@ -182,11 +182,9 @@ impl super::Engine {
             let mut shard_file_count = shard.l0_table_count;
             for cf in 0..NUM_CFS {
                 let shard_cf_stat = &shard.cfs[cf];
-                for (i, level_stat) in shard_cf_stat.levels.iter().enumerate() {
-                    engine_stats.level_num_files[i] += level_stat.num_tables;
-                    engine_stats.cfs_num_files[cf] += level_stat.num_tables;
-                    engine_stats.level_total_sizes[i] += level_stat.data_size;
-                    engine_stats.cf_total_sizes[cf] += level_stat.data_size;
+                for (level, level_stat) in shard_cf_stat.levels.iter().enumerate() {
+                    engine_stats.cf_level_files[cf][level] += level_stat.num_tables;
+                    engine_stats.cf_level_sizes[cf][level] += level_stat.data_size;
                     shard_file_count += level_stat.num_tables;
                 }
             }
@@ -785,7 +783,7 @@ impl super::Shard {
                 if let Some(cf_tbl) = l0_tbl.get_cf(cf) {
                     max_ts = max_ts_by_cf(max_ts, cf, cf_tbl.max_ts);
                     if cf == WRITE_CF {
-                        cf_tbl.expire_cache(0);
+                        cf_tbl.expire_cache(0, self.opt.file_ttl);
                     }
 
                     if shard_bound.contains_bound(cf_tbl.data_bound()) {
@@ -827,7 +825,7 @@ impl super::Shard {
                 level_stats.level = l.level;
                 level_stats.num_tables = l.tables.len();
                 for t in l.tables.as_slice() {
-                    t.expire_cache(l.level);
+                    t.expire_cache(l.level, self.opt.file_ttl);
                     if shard_bound.contains_bound(t.data_bound()) {
                         level_stats.data_size += t.size();
                         level_stats.index_size += t.index_size();

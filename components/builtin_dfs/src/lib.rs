@@ -477,6 +477,10 @@ impl Dfs for BuiltinDfs {
         }
     }
 
+    async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
+        unimplemented!()
+    }
+
     async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
         self.read_file_inner(file_id, opts).await
     }

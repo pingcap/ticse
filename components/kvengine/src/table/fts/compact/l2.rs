@@ -101,8 +101,8 @@ pub async fn merge_fts_l2_files(
     files: &[EDedicatedFile],
     safe_ts: u64,
     builder_opt: DedicatedFileBuilderOptions,
-    snap_version_allocator: &mut impl FtsDedSnapVersionAllocator,
     drop_delete_below_safe_ts: bool,
+    snap_version_allocator: &mut impl FtsDedSnapVersionAllocator,
 ) -> Result<Option<super::L2FileOutput>> {
     if files.is_empty() {
         return Ok(None);

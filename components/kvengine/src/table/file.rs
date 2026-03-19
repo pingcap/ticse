@@ -62,7 +62,6 @@ impl FileMmapGuard {
         }
     }
 }
-
 #[async_trait::async_trait]
 pub trait File: std::any::Any + Sync + Send {
     // id returns the id of the file.
@@ -117,6 +116,15 @@ pub trait File: std::any::Any + Sync + Send {
     /// `read_at_async` is async version of `read_at`.
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         self.read_at(buf, offset)
+    }
+
+    /// `expire_open_file` closes the file if it's idle for a long time.
+    ///
+    /// It will be reopened and cached on next read.
+    fn expire_open_file(&self, _ttl: u64) {}
+
+    fn is_open(&self) -> bool {
+        false
     }
 
     /// Deprecated. Recommend to use mmap2 instead.
@@ -323,6 +331,13 @@ impl File for LocalFile {
         Ok(())
     }
 
+    fn expire_open_file(&self, ttl: u64) {
+        self.fd_cache.expire(self.id, ttl)
+    }
+
+    fn is_open(&self) -> bool {
+        self.fd_cache.is_loaded(self.id)
+    }
     fn mmap(&self) -> table::Result<MmapData> {
         let bytes = self.mmap_cached()?;
         Ok(MmapData::Local(bytes))
@@ -553,7 +568,35 @@ impl<T> TtlCache<T> {
 
 #[derive(Clone)]
 pub struct FdCache {
-    cache: Arc<quick_cache::sync::Cache<u64, Arc<std::fs::File>>>,
+    cache: Arc<quick_cache::sync::Cache<u64, Arc<CachedFd>>>,
+}
+
+#[derive(Debug)]
+struct CachedFd {
+    access_ns: AtomicU64,
+    file: Arc<std::fs::File>,
+}
+
+impl CachedFd {
+    fn new(file: Arc<std::fs::File>, now_ns: u64) -> Self {
+        Self {
+            access_ns: AtomicU64::new(now_ns),
+            file,
+        }
+    }
+
+    fn touch(&self, now_ns: u64) {
+        self.access_ns.store(now_ns, Relaxed);
+    }
+
+    fn is_expired(&self, now_ns: u64, ttl_secs: u64) -> bool {
+        let access_ns = self.access_ns.load(Relaxed);
+        if access_ns == 0 {
+            return false;
+        }
+        let ttl_nanos = ttl_secs.saturating_mul(1_000_000_000);
+        now_ns.saturating_sub(access_ns) > ttl_nanos
+    }
 }
 
 impl FdCache {
@@ -565,23 +608,49 @@ impl FdCache {
     }
 
     pub fn get(&self, file_id: u64, path: &Path) -> table::Result<Arc<std::fs::File>> {
+        let now_ns = time::precise_time_ns();
         match self.cache.get_value_or_guard(&file_id, None) {
-            GuardResult::Value(v) => Ok(v.clone()),
+            GuardResult::Value(v) => {
+                v.touch(now_ns);
+                Ok(v.file.clone())
+            }
             GuardResult::Guard(holder) => {
                 let file = Arc::new(std::fs::File::open(path).table_ctx(file_id, "FdCache::get")?);
-                let _ = holder.insert(file.clone());
-                Ok(file)
+                let fd = Arc::new(CachedFd::new(file, now_ns));
+                let _ = holder.insert(fd.clone());
+                Ok(fd.file.clone())
             }
             GuardResult::Timeout => unreachable!(),
         }
     }
 
     pub fn insert(&self, file_id: u64, file: Arc<std::fs::File>) {
-        self.cache.insert(file_id, file);
+        let now_ns = time::precise_time_ns();
+        self.cache
+            .insert(file_id, Arc::new(CachedFd::new(file, now_ns)));
     }
 
     pub fn remove(&self, file_id: u64) {
         self.cache.remove(&file_id);
+    }
+
+    pub fn expire(&self, file_id: u64, ttl_secs: u64) {
+        if ttl_secs == 0 {
+            self.remove(file_id);
+            return;
+        }
+
+        let Some(fd) = self.cache.peek(&file_id) else {
+            return;
+        };
+        let now_ns = time::precise_time_ns();
+        if fd.is_expired(now_ns, ttl_secs) {
+            self.remove(file_id);
+        }
+    }
+
+    pub fn is_loaded(&self, file_id: u64) -> bool {
+        self.cache.contains_key(&file_id)
     }
 
     pub fn size(&self) -> usize {

@@ -5,6 +5,7 @@ mod config;
 mod metrics;
 mod remote_cached;
 mod s3;
+mod s3_overlay;
 
 use std::{
     any::Any,
@@ -32,8 +33,12 @@ use metrics::*;
 use regex::Regex;
 pub use remote_cached::*;
 pub use s3::*;
+pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
-use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    sys::thread::ThreadBuildWrapper,
+    time::{Instant, Limiter},
+};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -53,6 +58,9 @@ use crate::{
 pub trait Dfs: Any + Sync + Send {
     /// exists checks if the file exists in the DFS.
     async fn exists(&self, file_id: u64, opts: Options) -> Result<bool>;
+
+    /// size gets the total size of the file in bytes.
+    async fn size(&self, file_id: u64, opts: Options) -> Result<u64>;
 
     /// read_file reads the whole file to memory.
     /// It can be used by remote compaction server that doesn't have local disk.
@@ -77,6 +85,19 @@ pub trait Dfs: Any + Sync + Send {
 
     /// prefix returns the prefix used by the DFS.
     fn get_prefix(&self) -> String;
+
+    /// Copy object from `source_key` to `target_key`.
+    ///
+    /// "raw" means the source key will be directly put to `x-amz-copy-source`.
+    async fn raw_copy_object(
+        &self,
+        _source_key: &str,
+        _target_key: &str,
+        _target_tagging: Option<&Tagging>,
+        _target_storage_class: Option<&str>,
+    ) -> Result<()> {
+        Err(Error::Other("raw_copy_object is unsupported".to_string()))
+    }
 
     /// Lists objects in the DFS.
     ///
@@ -227,6 +248,18 @@ pub fn new_dfs_from_config(conf: DFSConfig) -> Arc<dyn Dfs> {
     }
 }
 
+fn build_read_speed_limiter(max_throughput: tikv_util::config::ReadableSize) -> Option<Limiter> {
+    if max_throughput.0 == 0 {
+        return None;
+    }
+
+    Some(
+        <Limiter>::builder(max_throughput.0 as f64)
+            .refill(Duration::from_millis(10))
+            .build(),
+    )
+}
+
 pub fn new_object_storage_from_config(conf: DFSConfig) -> Box<dyn ObjectStorage> {
     match conf.backend.to_ascii_lowercase().as_str() {
         "azure" => Box::new(AzureFs::new_from_config(conf)),
@@ -277,6 +310,13 @@ impl Dfs for InMemFs {
             } else {
                 return Ok(file.slice(opts.start_off as usize..));
             }
+        }
+        Err(Error::NotExists(file_id))
+    }
+
+    async fn size(&self, file_id: u64, _opts: Options) -> Result<u64> {
+        if let Some(file) = self.files.get(&file_id).as_deref() {
+            return Ok(file.len() as u64);
         }
         Err(Error::NotExists(file_id))
     }
@@ -597,6 +637,12 @@ impl Dfs for LocalFs {
         &self.runtime
     }
 
+    async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
+        let local_file_name = self.local_file_path(file_id, opts.file_type);
+        let meta = std::fs::metadata(local_file_name)?;
+        Ok(meta.len())
+    }
+
     fn get_prefix(&self) -> String {
         "local".to_string()
     }
@@ -794,6 +840,22 @@ mod tests {
         localfs.runtime.spawn(f_exists_before);
         assert!(!rx.recv().unwrap());
 
+        // Test size before create - should return error
+        let fs = localfs.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let f_size_before = async move {
+            match fs.size(file_id, opts).await {
+                Ok(_) => {
+                    tx.send(false).unwrap(); // Should not succeed
+                }
+                Err(_) => {
+                    tx.send(true).unwrap(); // Expected: error
+                }
+            }
+        };
+        localfs.runtime.spawn(f_size_before);
+        assert!(rx.recv().unwrap());
+
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let file_data_clone = file_data.clone();
@@ -830,6 +892,25 @@ mod tests {
         };
         localfs.runtime.spawn(f_exists_after);
         assert!(rx.recv().unwrap());
+
+        // Test size after create
+        let fs = localfs.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let expected_size = file_data.len() as u64;
+        let f_size = async move {
+            match fs.size(file_id, opts).await {
+                Ok(size) => {
+                    tx.send((true, size)).unwrap();
+                }
+                Err(_) => {
+                    tx.send((false, 0)).unwrap();
+                }
+            }
+        };
+        localfs.runtime.spawn(f_size);
+        let (success, size) = rx.recv().unwrap();
+        assert!(success);
+        assert_eq!(size, expected_size);
 
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -880,6 +961,22 @@ mod tests {
         };
         localfs.runtime.spawn(f_exists_after_remove);
         assert!(!rx.recv().unwrap());
+
+        // Test size after remove - should return error
+        let fs = localfs.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let f_size_after_remove = async move {
+            match fs.size(file_id, opts).await {
+                Ok(_) => {
+                    tx.send(false).unwrap(); // Should not succeed
+                }
+                Err(_) => {
+                    tx.send(true).unwrap(); // Expected: error
+                }
+            }
+        };
+        localfs.runtime.spawn(f_size_after_remove);
+        assert!(rx.recv().unwrap());
     }
 
     #[test]
