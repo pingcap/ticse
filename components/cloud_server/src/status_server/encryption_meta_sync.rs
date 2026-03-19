@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use hyper::{self, header, Body, Request, Response, StatusCode};
 use kvengine::{dfs, Shard, ENCRYPTION_META_KEY};
+use kvproto::metapb;
 use protobuf::Message;
 use rfstore::{
     store::{Callback, StoreMsg},
@@ -15,8 +16,37 @@ use super::{
     make_response, EncryptionMetaSyncLatestRequest, EncryptionMetaSyncLatestResponse, StatusServer,
 };
 
-type SyncLatestError = super::encryption_meta::DeriveError;
+#[derive(Debug)]
+enum SyncLatestError {
+    NotFound(String),
+    BadRequest(String),
+    PreconditionFailed(String),
+    Internal(String),
+}
 
+impl SyncLatestError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            SyncLatestError::NotFound(_) => StatusCode::NOT_FOUND,
+            SyncLatestError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            SyncLatestError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+            SyncLatestError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl std::fmt::Display for SyncLatestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncLatestError::NotFound(msg)
+            | SyncLatestError::BadRequest(msg)
+            | SyncLatestError::PreconditionFailed(msg)
+            | SyncLatestError::Internal(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+#[derive(Debug)]
 enum SyncCheck {
     AlreadySynced { file_id: u64, data_key_id: u32 },
     ReadyToSync,
@@ -175,6 +205,12 @@ impl StatusServer {
         router.send_store_msg(StoreMsg::ProposeEngineChangeSet {
             region_id: request.region_id,
             cs,
+            expected_region_epoch: Some({
+                let mut epoch = metapb::RegionEpoch::default();
+                epoch.set_version(request.expected_region_version);
+                epoch.set_conf_ver(request.expected_region_conf_ver);
+                epoch
+            }),
             callback,
         });
 
@@ -191,6 +227,12 @@ impl StatusServer {
 
         if res.response.get_header().has_error() {
             let err = res.response.get_header().get_error();
+            if err.has_region_not_found() {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("raft propose error: {}", err.get_message()),
+                ));
+            }
             if err.has_not_leader() || err.has_epoch_not_match() {
                 return Ok(make_response(
                     StatusCode::CONFLICT,
@@ -256,6 +298,14 @@ impl StatusServer {
         shard: &Shard,
         existing_meta: Option<&kvenginepb::EncryptionMeta>,
     ) -> Result<SyncCheck, SyncLatestError> {
+        Self::validate_request_with_keyspace_id(request, shard.range.keyspace_id, existing_meta)
+    }
+
+    fn validate_request_with_keyspace_id(
+        request: &EncryptionMetaSyncLatestRequest,
+        shard_keyspace_id: u32,
+        existing_meta: Option<&kvenginepb::EncryptionMeta>,
+    ) -> Result<SyncCheck, SyncLatestError> {
         if request.next_file_id <= request.current_file_id {
             return Err(SyncLatestError::BadRequest(format!(
                 "next_file_id {} must be greater than current_file_id {}",
@@ -270,14 +320,14 @@ impl StatusServer {
         }
 
         // Validate that region_id belongs to the specified keyspace_id
-        if shard.range.keyspace_id != request.keyspace_id {
+        if shard_keyspace_id != request.keyspace_id {
             return Err(SyncLatestError::BadRequest(format!(
                 "region {} belongs to keyspace {}, not keyspace {}",
-                request.region_id, shard.range.keyspace_id, request.keyspace_id
+                request.region_id, shard_keyspace_id, request.keyspace_id
             )));
         }
 
-        Self::validate_existing_meta_for_request(request, shard.range.keyspace_id, existing_meta)
+        Self::validate_existing_meta_for_request(request, shard_keyspace_id, existing_meta)
     }
 
     fn validate_existing_meta_for_request(
@@ -287,7 +337,7 @@ impl StatusServer {
     ) -> Result<SyncCheck, SyncLatestError> {
         let Some(existing_meta) = existing_meta else {
             if request.current_file_id != 0 {
-                return Err(SyncLatestError::Conflict(format!(
+                return Err(SyncLatestError::PreconditionFailed(format!(
                     "no existing encryption meta in shard, expected current_file_id 0, got {}",
                     request.current_file_id
                 )));
@@ -319,7 +369,7 @@ impl StatusServer {
         }
 
         if current_file_id != request.current_file_id {
-            return Err(SyncLatestError::Conflict(format!(
+            return Err(SyncLatestError::PreconditionFailed(format!(
                 "file_id mismatch: expected {}, got {}",
                 request.current_file_id, current_file_id
             )));
@@ -421,7 +471,7 @@ mod tests {
 
     use super::*;
 
-    fn build_request(
+    fn request_with_ids(
         keyspace_id: u32,
         region_id: u64,
         current_file_id: u64,
@@ -432,6 +482,8 @@ mod tests {
             region_id,
             current_file_id,
             next_file_id,
+            expected_region_version: 3,
+            expected_region_conf_ver: 4,
         }
     }
 
@@ -447,41 +499,35 @@ mod tests {
 
     #[test]
     fn test_validate_request_allows_restored_meta_for_sync_latest() {
-        let request = build_request(42, 100, 10, 30);
+        let request = request_with_ids(42, 100, 10, 30);
         let existing_meta = build_meta(7, 20, 99);
 
-        let check = StatusServer::validate_existing_meta_for_request(
+        let check = StatusServer::validate_request_with_keyspace_id(
             &request,
             request.keyspace_id,
             Some(&existing_meta),
         )
         .expect("restored meta should be allowed");
 
-        match check {
-            SyncCheck::ReadyToSync => {}
-            SyncCheck::AlreadySynced { .. } => {
-                panic!("restored meta should not be treated as already synced")
-            }
-        }
+        assert!(matches!(check, SyncCheck::ReadyToSync));
     }
 
     #[test]
-    fn test_validate_request_keeps_file_id_check_for_matching_meta() {
-        let request = build_request(42, 100, 10, 30);
-        let existing_meta = build_meta(42, 20, 99);
+    fn test_validate_request_returns_precondition_failed_when_no_existing_meta_mismatches() {
+        let request = request_with_ids(7, 11, 9, 10);
+        let err = StatusServer::validate_request_with_keyspace_id(&request, 7, None).unwrap_err();
+        assert!(matches!(err, SyncLatestError::PreconditionFailed(_)));
+        assert_eq!(err.status_code(), StatusCode::PRECONDITION_FAILED);
+    }
 
-        let result = StatusServer::validate_existing_meta_for_request(
-            &request,
-            request.keyspace_id,
-            Some(&existing_meta),
-        );
-
-        match result {
-            Err(SyncLatestError::Conflict(_)) => {}
-            other => panic!(
-                "matching meta should still enforce current_file_id, got {:?}",
-                other.err()
-            ),
-        }
+    #[test]
+    fn test_validate_request_returns_precondition_failed_when_current_file_id_mismatches() {
+        let request = request_with_ids(7, 11, 9, 10);
+        let existing_meta = build_meta(7, 8, 99);
+        let err =
+            StatusServer::validate_request_with_keyspace_id(&request, 7, Some(&existing_meta))
+                .unwrap_err();
+        assert!(matches!(err, SyncLatestError::PreconditionFailed(_)));
+        assert_eq!(err.status_code(), StatusCode::PRECONDITION_FAILED);
     }
 }

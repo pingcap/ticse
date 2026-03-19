@@ -19,11 +19,15 @@ use tokio::runtime::Runtime;
 
 use crate::{create_keyspace_meta, new_security_config};
 
-/// Helper function to get region_id for a keyspace
-fn get_region_id_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> u64 {
+fn get_region_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> kvproto::metapb::Region {
     let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
-    pd_client.get_region(&encoded_key).unwrap().get_id()
+    pd_client.get_region(&encoded_key).unwrap()
+}
+
+/// Helper function to get region_id for a keyspace
+fn get_region_id_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> u64 {
+    get_region_for_keyspace(pd_client, keyspace_id).get_id()
 }
 
 /// Test the `/encryption/gen-meta` API end-to-end with JSON body.
@@ -358,11 +362,14 @@ fn test_sync_latest_encryption_meta_api() {
     // Step 2: Call `/encryption/sync-latest` to apply the new meta through
     // raftstore.
     let sync_url = format!("http://{}/encryption/sync-latest", status_addr);
+    let region = get_region_for_keyspace(pd_client.as_ref(), keyspace_id);
     let sync_body = serde_json::json!({
         "keyspace_id": keyspace_id,
         "region_id": region_id,
         "current_file_id": current_file_id,
-        "next_file_id": next_file_id
+        "next_file_id": next_file_id,
+        "expected_region_version": region.get_region_epoch().get_version(),
+        "expected_region_conf_ver": region.get_region_epoch().get_conf_ver()
     });
     info!("Calling API: {} with body: {}", sync_url, sync_body);
 
@@ -577,11 +584,14 @@ fn test_sync_latest_encryption_meta_initial_enable_cmek() {
     // Step 2: Call `/encryption/sync-latest` to apply the new meta through
     // raftstore.
     let sync_url = format!("http://{}/encryption/sync-latest", status_addr);
+    let region = get_region_for_keyspace(pd_client.as_ref(), keyspace_id);
     let sync_body = serde_json::json!({
         "keyspace_id": keyspace_id,
         "region_id": region_id,
         "current_file_id": 0u64,
-        "next_file_id": next_file_id
+        "next_file_id": next_file_id,
+        "expected_region_version": region.get_region_epoch().get_version(),
+        "expected_region_conf_ver": region.get_region_epoch().get_conf_ver()
     });
     info!("Calling API: {} with body: {}", sync_url, sync_body);
 
