@@ -974,12 +974,13 @@ fn test_preprocess_restore_shard_respects_scene() {
     set_properties(Some(GroupProperties::default()));
 
     let cases = [
-        ("online", true, false),
-        ("offline_allow", false, false),
-        ("offline_reject", false, true),
+        "online",
+        "restore",
+        "merged_engine_without_router",
+        "merged_engine_with_router",
     ];
 
-    for (case_name, online, reject_restore_shard) in cases {
+    for case_name in cases {
         let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
         let region = fsm.peer.region().clone();
         let shard_ver = region.get_region_epoch().get_version();
@@ -995,16 +996,17 @@ fn test_preprocess_restore_shard_respects_scene() {
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
-        let scene = if online {
-            PreprocessScene::Online {
+        let scene = match case_name {
+            "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
-            }
-        } else {
-            PreprocessScene::OfflineReplay {
-                router: None,
-                reject_restore_shard,
-            }
+            },
+            "restore" => PreprocessScene::Restore,
+            "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
+            "merged_engine_with_router" => PreprocessScene::MergedEngine {
+                router: Some(&router),
+            },
+            _ => unreachable!("unknown case: {}", case_name),
         };
         let mut ctx = PreprocessContext {
             store_id: fsm.peer.peer.get_store_id(),
@@ -1016,6 +1018,12 @@ fn test_preprocess_restore_shard_respects_scene() {
             destroying: &mut destroying,
             scene,
         };
+        assert_eq!(ctx.kv().is_some(), case_name == "online", "{case_name}");
+        assert_eq!(
+            ctx.router().is_some(),
+            matches!(case_name, "online" | "merged_engine_with_router"),
+            "{case_name}"
+        );
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         let original_data_sequence = preprocess_ref.shard_meta.as_ref().unwrap().data_sequence;
         let original_version = preprocess_ref.shard_meta.as_ref().unwrap().ver;
@@ -1023,7 +1031,7 @@ fn test_preprocess_restore_shard_respects_scene() {
         let result = preprocess_ref.preprocess_committed_entry(&mut ctx, &entry);
         match (case_name, result) {
             (
-                "offline_reject",
+                "restore",
                 PreprocessResult::Rejected {
                     reason: RejectedReason::PreprocessError,
                     report_err:

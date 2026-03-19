@@ -351,7 +351,8 @@ metadata that is not fully represented in the snapshot:
 - The resulting meta may include split or merge changes.
 - If a split is detected (range changed), the shard set is reloaded
   to avoid complex in-place reconciliation.
-- `restore_shard` is intentionally rejected in this scene. It is not a
+- `restore_shard` is intentionally rejected in `PreprocessScene::Restore`.
+  It is not a
   transactional record and carries no timestamp, so offline replay cannot tell
   whether it should survive the later `truncate_ts` step or be truncated away.
   Rejecting it is safer than replaying a restore barrier across an unknown

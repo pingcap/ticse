@@ -2013,10 +2013,7 @@ impl BackupCluster {
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
             destroying: &mut destroying,
-            scene: PreprocessScene::OfflineReplay {
-                router: None,
-                reject_restore_shard: true,
-            },
+            scene: PreprocessScene::Restore,
         };
 
         // Preprocess

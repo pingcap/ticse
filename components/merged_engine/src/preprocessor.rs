@@ -293,10 +293,7 @@ impl<'a> RecoverTxnFileLocksContext<'a> {
             apply_msgs: &mut self.apply_msgs,
             cfg: &self.cfg,
             destroying: &mut self.destroying,
-            scene: PreprocessScene::OfflineReplay {
-                router: None,
-                reject_restore_shard: false,
-            },
+            scene: PreprocessScene::MergedEngine { router: None },
         }
     }
 }

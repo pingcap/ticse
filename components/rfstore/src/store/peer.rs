@@ -2251,17 +2251,19 @@ pub enum PreprocessScene<'a> {
         kv: &'a kvengine::Engine,
         router: &'a RaftRouter,
     },
-    /// Offline replay of committed raft logs.
+    /// Offline preprocessing for native BR keyspace restore.
     ///
-    /// This is used by flows such as native BR keyspace restore preprocessing
-    /// and merged-engine replay, which reuse rfstore preprocessing without
-    /// running the full online apply path.
-    OfflineReplay {
-        router: Option<&'a RaftRouter>,
-        /// Reject preprocessing `restore_shard` to avoid advancing metadata in
-        /// scenes that do not materialize snapshot tables locally.
-        reject_restore_shard: bool,
-    },
+    /// This scene replays committed raft logs only to rebuild metadata for the
+    /// backup-side restore flow. It must reject `restore_shard`, because that
+    /// log does not carry a timestamp and cannot be ordered safely across the
+    /// later `truncate_ts` boundary.
+    Restore,
+    /// Offline replay of committed raft logs inside merged-engine.
+    ///
+    /// This scene reuses rfstore preprocessing without running the full online
+    /// apply path. The optional router is used by merged-engine sync paths that
+    /// need peer-style routing for prepared messages.
+    MergedEngine { router: Option<&'a RaftRouter> },
 }
 
 // TODO: move to individual file.
@@ -2452,12 +2454,8 @@ impl PreprocessRef<'_> {
             return rejected;
         }
         if cs.has_restore_shard() {
-            if let PreprocessScene::OfflineReplay {
-                reject_restore_shard,
-                ..
-            } = ctx.scene
-            {
-                if reject_restore_shard {
+            match ctx.scene {
+                PreprocessScene::Restore => {
                     warn!(
                         "{} preprocess_change_set: reject restore_shard", tag;
                         "log_index" => entry.index, "log_term" => entry.term,
@@ -2470,14 +2468,16 @@ impl PreprocessRef<'_> {
                             log_term: entry.term,
                         }),
                     };
-                } else {
+                }
+                PreprocessScene::MergedEngine { .. } => {
                     // Note for CDC: `restore_shard` can not be captured and replicated to
                     // downstream. Upstream & downstream will be inconsistent.
-                    warn!("{} preprocess_change_set: offline replay restore_shard", tag;
-                       "log_index" => entry.index,
-                       "log_term" => entry.term,
+                    warn!("{} preprocess_change_set: merged-engine replay restore_shard", tag;
+                        "log_index" => entry.index,
+                        "log_term" => entry.term,
                     );
                 }
+                PreprocessScene::Online { .. } => {}
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
@@ -4867,7 +4867,7 @@ impl<'a> PreprocessContext<'a> {
     pub fn kv(&self) -> Option<&'a kvengine::Engine> {
         match &self.scene {
             PreprocessScene::Online { kv, .. } => Some(*kv),
-            PreprocessScene::OfflineReplay { .. } => None,
+            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => None,
         }
     }
 
@@ -4875,7 +4875,8 @@ impl<'a> PreprocessContext<'a> {
     pub fn router(&self) -> Option<&'a RaftRouter> {
         match &self.scene {
             PreprocessScene::Online { router, .. } => Some(*router),
-            PreprocessScene::OfflineReplay { router, .. } => *router,
+            PreprocessScene::Restore => None,
+            PreprocessScene::MergedEngine { router } => *router,
         }
     }
 

@@ -1717,9 +1717,8 @@ impl MergedEngine {
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
             destroying: &mut destroying,
-            scene: PreprocessScene::OfflineReplay {
+            scene: PreprocessScene::MergedEngine {
                 router: Some(&router),
-                reject_restore_shard: false,
             },
         };
         let mut ctx = SyncRegionsContext {
