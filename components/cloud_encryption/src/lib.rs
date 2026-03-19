@@ -430,15 +430,26 @@ impl MasterKeyConfig {
         let vendor = self.vendor.parse::<KmsVendor>();
         match vendor {
             Ok(KmsVendor::Aws) => {
+                let encrypted_key_bytes = base64::decode(&self.cipher_text).map_err(|e| {
+                    EncryptionKeyError::InvalidEncryptionMeta(format!(
+                        "invalid master key ciphertext: {}",
+                        e
+                    ))
+                })?;
+                let encrypted_key = cloud::EncryptedKey::new(encrypted_key_bytes).map_err(|e| {
+                    EncryptionKeyError::InvalidEncryptionMeta(format!(
+                        "invalid master key ciphertext: {}",
+                        e
+                    ))
+                })?;
+
                 let mut kms_cfg = MasterKeyKms::default();
                 kms_cfg.key_id = self.key_id.clone();
                 kms_cfg.vendor = self.vendor.clone();
                 kms_cfg.endpoint = self.endpoint.clone();
                 kms_cfg.region = self.region.clone();
-                let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
-                let aws_kms = aws::AwsKms::new(conf).unwrap();
-                let encrypted_key =
-                    cloud::EncryptedKey::new(base64::decode(&self.cipher_text).unwrap()).unwrap();
+                let conf = cloud::kms::Config::from_proto(kms_cfg)?;
+                let aws_kms = aws::AwsKms::new(conf)?;
                 let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
                 Ok(MasterKey::new(&master_key_plain_text))
             }
@@ -973,6 +984,22 @@ mod tests {
         config.cipher_text = base64::encode(encrypted_key.to_vec());
         let decoded_master_key = runtime.block_on(config.decrypt()).unwrap();
         assert_eq!(master_key.export(), decoded_master_key.export());
+    }
+
+    #[test]
+    fn test_master_key_config_decrypt_rejects_invalid_aws_ciphertext() {
+        let config = MasterKeyConfig {
+            vendor: "aws".to_owned(),
+            key_id: "test-key".to_owned(),
+            cipher_text: "%%%not-base64%%%".to_owned(),
+            ..Default::default()
+        };
+
+        let err = match new_test_runtime().block_on(config.decrypt()) {
+            Ok(_) => panic!("invalid aws ciphertext should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
     }
 
     #[test]
