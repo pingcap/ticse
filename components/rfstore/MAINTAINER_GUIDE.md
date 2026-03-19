@@ -473,7 +473,9 @@ When preprocess is triggered.
 
 Preprocess data structures.
 - `PreprocessRef` borrows a peer but only exposes metadata and raft state.
-- `PreprocessContext` carries rfengine write batch and router hooks.
+- `PreprocessContext` carries rfengine write batch plus an explicit
+  `PreprocessScene` describing whether the caller is online raftstore,
+  backup-side restore preprocessing, or merged-engine replay.
 - `preprocessed_region` holds metadata after preprocess but before apply.
 - `preprocessed_index` prevents reprocessing already preprocessed entries.
 
@@ -482,6 +484,11 @@ Preprocess responsibilities.
 - Persist updated raft state and engine meta into rfengine write batch.
 - Schedule apply messages (`ApplyMsg`) for async apply threads.
 - Validate split and merge conditions that depend on up to date metadata.
+- Enforce scene-specific safety policy for engine-meta logs. In particular,
+  the `Restore` scene rejects `restore_shard` before any meta or
+  raft-state writes because `restore_shard` is not transactional and has no
+  timestamp, so backup-side preprocessing cannot decide whether it belongs before or
+  after a later `truncate_ts` boundary.
 
 Why preprocess is separate from apply.
 - Apply is async and can lag behind the raft loop.
@@ -595,7 +602,8 @@ Interaction with split and merge.
 - This prevents range changes while txn file data is incomplete.
 
 Recovery interaction.
-- In restore or recovery flows, `ctx.kv` may be `None`.
+- In `Restore` and `MergedEngine` scenes, `PreprocessScene` does not carry a
+  kvengine handle.
 - In that case, chunk preparation is skipped and only metadata is updated.
 
 ## Read path and read index logic
@@ -843,6 +851,8 @@ rfstore manages local file cleanup via the GC worker.
 GC worker behavior.
 - It scans local directories for orphaned files.
 - It compares file ids against shard metadata and blacklist.
+- It retries shard snapshot collection up to 20 times; if shard versions keep
+  changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
 

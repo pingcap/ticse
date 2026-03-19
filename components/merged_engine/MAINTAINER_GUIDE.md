@@ -121,6 +121,9 @@
 
 ### Applying entries to kvengine
 - The preprocessor builds a `PreprocessContext` and generates apply messages.
+- `sync_merged` uses `PreprocessScene::MergedEngine { .. }`, so merged_engine
+  still preprocesses committed `restore_shard` entries while native BR
+  keyspace restore rejects them in its `PreprocessScene::Restore`.
 - Each region has an `Applier` that uses rfstore logic in replication mode.
 - Apply is skipped when the shard is not loaded (region outside keyspace set).
 - The applier may pause; prepared messages are buffered and replayed later.
