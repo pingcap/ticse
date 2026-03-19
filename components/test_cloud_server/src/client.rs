@@ -2444,37 +2444,45 @@ impl ClusterClient {
                 ..Default::default()
             })
             .collect();
+        let timeout = Duration::from_secs(15);
+        let start = Instant::now_coarse();
 
-        let grouped_mutations = self.group_mutations_by_region(mutations.clone(), vec![]);
+        'outer: loop {
+            let grouped_mutations = self.group_mutations_by_region(mutations.clone(), vec![]);
 
-        let mut all_results: Vec<kvrpcpb::PessimisticLockKeyResult> = Vec::new();
-        let mut all_key_errors: Vec<kvrpcpb::KeyError> = Vec::new();
+            let mut all_results: Vec<kvrpcpb::PessimisticLockKeyResult> = Vec::new();
+            let mut all_key_errors: Vec<kvrpcpb::KeyError> = Vec::new();
 
-        for (id_ver, (muts_in_region, _)) in grouped_mutations {
-            match self.kv_pessimistic_lock_single_region(
-                id_ver,
-                muts_in_region,
-                &primary_key,
-                start_ts,
-                lock_ttl,
-                for_update_ts,
-                wait_timeout,
-            ) {
-                Ok((results, key_errors)) => {
-                    all_results.extend(results);
-                    all_key_errors.extend(key_errors);
-                }
-                Err(e) => {
-                    error!(
-                        "Pessimistic lock for region {:?} failed with error: {:?}",
-                        id_ver, e
-                    );
-                    return Err(e);
+            for (id_ver, (muts_in_region, _)) in grouped_mutations {
+                match self.kv_pessimistic_lock_single_region(
+                    id_ver,
+                    muts_in_region,
+                    &primary_key,
+                    start_ts,
+                    lock_ttl,
+                    for_update_ts,
+                    wait_timeout,
+                ) {
+                    Ok((results, key_errors)) => {
+                        all_results.extend(results);
+                        all_key_errors.extend(key_errors);
+                    }
+                    Err(e) => {
+                        error!(
+                            "Pessimistic lock for region {:?} failed with error: {:?}",
+                            id_ver, e
+                        );
+                        if start.saturating_elapsed() >= timeout {
+                            return Err(e);
+                        } else {
+                            continue 'outer;
+                        }
+                    }
                 }
             }
-        }
 
-        Ok((all_results, all_key_errors))
+            return Ok((all_results, all_key_errors));
+        }
     }
 
     fn kv_pessimistic_lock_single_region(
@@ -2581,19 +2589,23 @@ impl ClusterClient {
         lock_ttl: u64,
         is_txn_file: bool,
     ) -> Result<()> {
-        let region = self.get_region_by_key(primary_key);
-        let region_id = region.id();
+        let mut region_id = 0;
+
         let mut last_err: Option<Error> = None;
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
 
         while start_time.saturating_elapsed() < timeout {
+            let region = self.get_region_by_key(primary_key);
+            region_id = region.id();
+
             let ctx = self
                 .new_rpc_ctx(region_id, primary_key)
                 .filter(|x| x.get_region_epoch().get_version() == region.epoch.get_conf_ver());
 
+            // region epoch changed, retry.
             if ctx.is_none() {
-                return Err(Error::RpcContext(region_id));
+                continue;
             }
             let ctx = ctx.unwrap();
             let tag = Self::tag_from_ctx(&ctx);

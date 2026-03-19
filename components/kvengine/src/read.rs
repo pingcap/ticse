@@ -47,8 +47,8 @@ use crate::{
     metrics::*,
     table::{
         AsyncMergeIterator, BoundedDataSet, DataBound, EntryChecker, InnerKey, IterStats,
-        Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
-        Value,
+        Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion, TxnFile,
+        TxnFileIterator, Value,
         blobtable::{
             BlobRef,
             blobtable::{BlobPrefetcher, BlobTable},
