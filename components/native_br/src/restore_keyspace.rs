@@ -354,18 +354,7 @@ pub fn restore_keyspace(
         false,
         object_cache,
         rfengine_cache,
-    )
-    .inspect_err(|err| {
-        if let Error::RejectReplayRestore = &err {
-            warn!(
-                "{} reject replay restore for backup {}",
-                keyspace_tag, backup_name
-            );
-            metrics::NATIVE_BR_RESTORE_ERROR
-                .with_label_values(&["reject_replay_restore"])
-                .inc();
-        }
-    })?;
+    )?;
     step!(
         "Keyspace {} restore {} shards from backup",
         keyspace_tag,
@@ -2037,15 +2026,27 @@ impl BackupCluster {
             match res {
                 PreprocessResult::Ok => {}
                 PreprocessResult::Rejected { reason, report_err } => {
-                    warn!("Keyspace {} preprocess committed entry rejected", self.tag();
+                    info!("Keyspace {} preprocess committed entry rejected", self.tag();
                         "region" => %old_shard.tag(),
                         "index" => entry.get_index(),
                         "reason" => ?reason,
                         "report_err" => ?report_err,
                     );
-                    if report_err.is_some_and(|x| {
-                        matches!(x, rfstore::Error::PreprocessRestoreShardRejected { .. })
-                    }) {
+                    if let Some(rfstore::Error::PreprocessRestoreShardRejected {
+                        region_id,
+                        log_index,
+                        log_term,
+                    }) = report_err
+                    {
+                        error!(
+                            "Keyspace {} reject replay restore for region {}",self.tag(), region_id;
+                            "region" => %old_shard.tag(),
+                            "log_index" => log_index,
+                            "log_term" => log_term,
+                        );
+                        metrics::NATIVE_BR_RESTORE_ERROR
+                            .with_label_values(&["reject_replay_restore"])
+                            .inc();
                         return Err(Error::RejectReplayRestore);
                     }
                 }

@@ -2471,8 +2471,8 @@ impl PreprocessRef<'_> {
                         }),
                     };
                 } else {
-                    // `restore_shard` can not be captured and replicated to downstream.
-                    // But we have nothing to do here.
+                    // Note for CDC: `restore_shard` can not be captured and replicated to
+                    // downstream. Upstream & downstream will be inconsistent.
                     warn!("{} preprocess_change_set: offline replay restore_shard", tag;
                        "log_index" => entry.index,
                        "log_term" => entry.term,
@@ -2985,7 +2985,7 @@ impl PreprocessRef<'_> {
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
         let Some(kv) = ctx.kv() else {
-            // kv is none in restore, we don't need to load txn file.
+            // kv is none, we don't need to load txn file.
             return Ok(());
         };
         let chunk_manager = kv.get_txn_chunk_manager();

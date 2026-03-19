@@ -310,7 +310,7 @@ pub(crate) fn spawn_restore_keyspace(
                         continue 'next_restore;
                     }
                     Err(Error::RejectReplayRestore) => {
-                        warn!("{} backup is unsafe for replay restore, retry", tag);
+                        warn!("{} backup is rejected for replay restore, retry", tag);
                         continue 'next_restore;
                     }
                     Err(Error::RfengineHttpRequestError(err)) => {
