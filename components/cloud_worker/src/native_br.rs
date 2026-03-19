@@ -1997,7 +1997,7 @@ pub mod v1x {
         ) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
-            let dfs = br_cx.dfs.clone();
+            let dfs = br.overriden_storage(&req.s3_override);
             let pd_cli = br_cx.pd_client.clone();
 
             let exec = async {
@@ -2194,6 +2194,8 @@ pub mod v1x {
         id: u64,
         #[serde(with = "serde_with::rust::display_fromstr")]
         cluster_id: u64,
+        #[serde(flatten)]
+        s3_override: S3Override,
         exotic_backup: String,
         keyspace: String,
         #[serde(default)]
@@ -3010,12 +3012,43 @@ pub mod test_utils {
             keyspace_name: &str,
             point_in_time: Option<DateTime<Utc>>,
         ) -> HttpResult<super::v1x::Task> {
+            self.restore_packed_backup_with_override(
+                id,
+                exotic_path,
+                keyspace_name,
+                point_in_time,
+                super::v1x::S3Override {
+                    bucket: None,
+                    prefix: None,
+                    exotic_endpoint: None,
+                },
+            )
+            .await
+        }
+
+        pub async fn restore_packed_backup_with_override(
+            &self,
+            id: u64,
+            exotic_path: &str,
+            keyspace_name: &str,
+            point_in_time: Option<DateTime<Utc>>,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Task> {
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
             ser.append_pair("cluster_id", &self.cluster_id.to_string());
             ser.append_pair("exotic_backup", exotic_path);
             ser.append_pair("keyspace", keyspace_name);
             if let Some(pt) = point_in_time {
                 ser.append_pair("point_in_time", &pt.to_rfc3339());
+            }
+            if let Some(bucket) = s3_override.bucket.as_deref() {
+                ser.append_pair("use_s3_bucket", bucket);
+            }
+            if let Some(prefix) = s3_override.prefix.as_deref() {
+                ser.append_pair("use_prefix", prefix);
+            }
+            if let Some(exotic_endpoint) = s3_override.exotic_endpoint.as_deref() {
+                ser.append_pair("use_exotic_endpoint", exotic_endpoint);
             }
             let query = ser.finish();
             Ok(box_try!(
