@@ -32,9 +32,9 @@
 // │Index Prefix│PartitionKey│Level│PrimaryKey│
 // └────────────┴────────────┴─────┴──────────┘
 // Vector KV Value:
-// ┌────────────────────────┐
-// │Encoded Vector (f32...) │
-// └────────────────────────┘
+// - Interior partitions: encoded `f32` bytes (centroid in storage/ROT space).
+// - Leaf partitions: encoded leaf payload in storage/ROT space.
+//   - Current format is SPFresh RaBitQ7 (see `quantize::rabitq`).
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -279,7 +279,11 @@ pub fn encode_index_key_prefix(keyspace_id: u32, table_id: i64, index_id: i64) -
     key
 }
 
-/// Encodes a vector value. For now, we store vectors as raw f32 bytes.
+/// Encodes a raw `f32` vector value.
+///
+/// Leaf partitions persist quantized payloads (RaBitQ7 via
+/// `quantize::rabitq`) instead of raw `f32` bytes. This helper is therefore
+/// used for interior partition values (child centroids).
 pub fn encode_vector_value(vec: VectorRef<'_>) -> Vec<u8> {
     bytemuck::cast_slice(vec.data()).to_vec()
 }

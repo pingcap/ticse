@@ -7,13 +7,14 @@ use slog_global::{debug, info};
 use tokio::time::sleep;
 
 use crate::{
+    DistanceMetric,
     childkey::ChildKey,
     fixup::worker::{FixupError, FixupResult, FixupWorker, map_store_error},
     partition::{Partition, ROOT_KEY},
-    partition_meta::{PartitionKey, PartitionMetadata, PartitionState},
+    partition_meta::{LEAF_LEVEL, PartitionKey, PartitionMetadata, PartitionState},
     store::{MoveSourceBatch, PartitionMetadataToGet},
     store_error,
-    vector::measure_distance,
+    vector::{dot, l2_squared, norm},
 };
 
 struct MergeSiblings {
@@ -296,38 +297,92 @@ impl FixupWorker {
         siblings: &[(PartitionKey, PartitionMetadata)],
     ) -> FixupResult<usize> {
         let index = self.upgrade_index()?;
+        let metric = index.distance_metric();
 
         let mut moves_by_target: HashMap<PartitionKey, Vec<ChildKey>> = HashMap::new();
-        for (vector, child_key) in source_partition
-            .vectors()
-            .iter()
-            .zip(source_partition.child_keys().iter())
-        {
-            let mut best_target = None;
-            let mut best_distance = f64::INFINITY;
-            for (sibling_key, metadata) in siblings {
-                if metadata.level != source_partition.level()
-                    || !metadata.state_details.state.allow_add()
-                {
-                    continue;
+        if source_partition.level() == LEAF_LEVEL {
+            let vectors = self
+                .get_original_vectors(source_partition.child_keys())
+                .await?;
+            for (vector, child_key) in vectors.iter().zip(source_partition.child_keys().iter()) {
+                let mut best_target = None;
+                let mut best_distance = f64::INFINITY;
+                for (sibling_key, metadata) in siblings {
+                    if metadata.level != source_partition.level()
+                        || !metadata.state_details.state.allow_add()
+                    {
+                        continue;
+                    }
+
+                    let distance = match metric {
+                        DistanceMetric::L2Squared => {
+                            l2_squared(vector.as_ref(), metadata.centroid.as_ref())
+                        }
+                        DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
+                            let mut distance = -dot(vector.as_ref(), metadata.centroid.as_ref());
+                            let centroid_norm = norm(metadata.centroid.as_ref());
+                            if centroid_norm != 0.0 {
+                                distance /= centroid_norm;
+                            }
+                            if metric == DistanceMetric::Cosine {
+                                distance += 1.0;
+                            }
+                            distance
+                        }
+                    };
+                    if distance < best_distance {
+                        best_distance = distance;
+                        best_target = Some(*sibling_key);
+                    }
                 }
 
-                let distance = measure_distance(
-                    index.distance_metric(),
-                    vector.as_ref(),
-                    metadata.centroid.as_ref(),
-                );
-                if distance < best_distance {
-                    best_distance = distance;
-                    best_target = Some(*sibling_key);
+                if let Some(target_partition_key) = best_target {
+                    moves_by_target
+                        .entry(target_partition_key)
+                        .or_default()
+                        .push(child_key.clone());
                 }
             }
+        } else {
+            let vectors = source_partition.vectors();
+            for (vector, child_key) in vectors.iter().zip(source_partition.child_keys().iter()) {
+                let mut best_target = None;
+                let mut best_distance = f64::INFINITY;
+                for (sibling_key, metadata) in siblings {
+                    if metadata.level != source_partition.level()
+                        || !metadata.state_details.state.allow_add()
+                    {
+                        continue;
+                    }
 
-            if let Some(target_partition_key) = best_target {
-                moves_by_target
-                    .entry(target_partition_key)
-                    .or_default()
-                    .push(child_key.clone());
+                    let distance = match metric {
+                        DistanceMetric::L2Squared => {
+                            l2_squared(vector.as_ref(), metadata.centroid.as_ref())
+                        }
+                        DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
+                            let mut distance = -dot(vector.as_ref(), metadata.centroid.as_ref());
+                            let centroid_norm = norm(metadata.centroid.as_ref());
+                            if centroid_norm != 0.0 {
+                                distance /= centroid_norm;
+                            }
+                            if metric == DistanceMetric::Cosine {
+                                distance += 1.0;
+                            }
+                            distance
+                        }
+                    };
+                    if distance < best_distance {
+                        best_distance = distance;
+                        best_target = Some(*sibling_key);
+                    }
+                }
+
+                if let Some(target_partition_key) = best_target {
+                    moves_by_target
+                        .entry(target_partition_key)
+                        .or_default()
+                        .push(child_key.clone());
+                }
             }
         }
 
@@ -432,7 +487,9 @@ mod tests {
         kvstore::KvStore,
         partition_meta::{LEAF_LEVEL, SECOND_LEVEL},
         store::Store,
-        test_util::{new_mock_store_arc, partition_has_vector_key},
+        test_util::{
+            new_mock_store_arc, partition_has_vector_key, put_base_table_vector_rows_for_partition,
+        },
     };
 
     struct TestContext {
@@ -458,7 +515,7 @@ mod tests {
             .await
             .unwrap();
 
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, options)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, options, 1)
             .await
             .unwrap();
         let fp = Arc::new(FixupProcessor::new(
@@ -497,6 +554,14 @@ mod tests {
                 vectors.push(Vector::copy_from_f32(&[*value as f32]));
                 child_keys.push(ChildKey::VectorKey(Bytes::from(vec![*value])));
             }
+            put_base_table_vector_rows_for_partition(
+                ctx.store.as_ref(),
+                1,
+                vectors.as_slice(),
+                child_keys.as_slice(),
+            )
+            .await
+            .unwrap();
             ctx.store
                 .try_add_to_partition(partition_key, &vectors, &child_keys, &metadata)
                 .await

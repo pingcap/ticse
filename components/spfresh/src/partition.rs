@@ -1,13 +1,22 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
+
 use bytes::Bytes;
 
 use crate::{
     DistanceMetric, Vector, VectorRef,
     childkey::ChildKey,
     partition_meta::{Level, PartitionKey, PartitionMetadata},
+    quantize::rabitq::{
+        LeafValueRabitqDecodedRef, LeafValueRabitqRef, RabitqQueryContext,
+        estimate_distance_and_bound, extend_leaf_signed_mags,
+    },
     search_set::{SearchResult, SearchSet},
-    vector::{cosine_distance_unit, dot, l2_squared, measure_distance},
+    vector::{measure_distance, norm},
 };
 
 /// RootKey is the well-known identifier for the root partition. All non-root
@@ -22,14 +31,95 @@ pub type KeyBytes = Bytes;
 /// MAX_PARTITION_SIZE is the maximum number of vectors allowed in a partition.
 pub const MAX_PARTITION_SIZE: u32 = 8192;
 
+// Leaf search is a high-QPS path. Recording Prometheus histograms per leaf scan
+// can be expensive, so we sample duration histograms while keeping the scanned
+// candidate counter exact.
+const LEAF_SEARCH_DURATION_SAMPLE_MASK: u64 = 0xff; // 1/256
+static LEAF_SEARCH_DURATION_SAMPLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_sample_leaf_search_durations() -> bool {
+    (LEAF_SEARCH_DURATION_SAMPLE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        & LEAF_SEARCH_DURATION_SAMPLE_MASK)
+        == 0
+}
+
 /// Partition contains a set of vectors that are clustered around a
 /// centroid in some level of the K-means tree. Each vector is associated with a
 /// primary key if this is a leaf partition, or a child partition key if this is
 /// a branch/root partition.
 pub struct Partition {
     metadata: PartitionMetadata,
-    vectors: Vec<Vector>,
     child_keys: Vec<ChildKey>,
+    data: PartitionData,
+}
+
+#[derive(Clone)]
+enum PartitionData {
+    Interior { vectors: Vec<Vector> },
+    LeafRabitq(LeafRabitqPartition),
+}
+
+#[derive(Clone)]
+pub(crate) struct LeafRabitqPartition {
+    dims: usize,
+    vls: Vec<f32>,
+    rough_biases: Vec<f32>,
+    rough_errors: Vec<f32>,
+    signed_mags: Vec<i8>,
+}
+
+impl LeafRabitqPartition {
+    pub(crate) fn new_empty(dims: usize) -> Self {
+        Self {
+            dims,
+            vls: Vec::new(),
+            rough_biases: Vec::new(),
+            rough_errors: Vec::new(),
+            signed_mags: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.vls.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.vls.clear();
+        self.rough_biases.clear();
+        self.rough_errors.clear();
+        self.signed_mags.clear();
+    }
+
+    pub(crate) fn reserve(&mut self, n: usize) {
+        self.vls.reserve(n);
+        self.rough_biases.reserve(n);
+        self.rough_errors.reserve(n);
+        self.signed_mags.reserve(n.saturating_mul(self.dims));
+    }
+
+    pub(crate) fn push_value(&mut self, leaf: LeafValueRabitqRef<'_>) {
+        self.vls.push(leaf.vl);
+        self.rough_biases.push(leaf.rough_bias);
+        self.rough_errors.push(leaf.rough_error);
+        extend_leaf_signed_mags(
+            &mut self.signed_mags,
+            self.dims,
+            leaf.binary_code,
+            leaf.ex_code,
+        );
+    }
+
+    pub(crate) fn value(&self, idx: usize) -> LeafValueRabitqDecodedRef<'_> {
+        let mags_start = idx * self.dims;
+        LeafValueRabitqDecodedRef {
+            vl: self.vls[idx],
+            rough_bias: self.rough_biases[idx],
+            rough_error: self.rough_errors[idx],
+            signed_mags: &self.signed_mags[mags_start..mags_start + self.dims],
+        }
+    }
 }
 
 impl Partition {
@@ -49,8 +139,27 @@ impl Partition {
         );
         Partition {
             metadata,
-            vectors,
             child_keys,
+            data: PartitionData::Interior { vectors },
+        }
+    }
+
+    pub(crate) fn new_leaf_rabitq(
+        metadata: PartitionMetadata,
+        child_keys: Vec<ChildKey>,
+        leaf: LeafRabitqPartition,
+    ) -> Self {
+        assert_eq!(
+            leaf.len(),
+            child_keys.len(),
+            "partition vectors/keys length mismatch: {} vs {}",
+            leaf.len(),
+            child_keys.len()
+        );
+        Partition {
+            metadata,
+            child_keys,
+            data: PartitionData::LeafRabitq(leaf),
         }
     }
 
@@ -59,8 +168,8 @@ impl Partition {
     pub fn clone_partition(&self) -> Partition {
         Partition {
             metadata: self.metadata.clone(),
-            vectors: self.vectors.clone(),
             child_keys: self.child_keys.clone(),
+            data: self.data.clone(),
         }
     }
 
@@ -100,20 +209,48 @@ impl Partition {
         &self.child_keys
     }
 
-    /// vectors returns the vectors in this partition.
+    /// vectors returns the in-memory vectors in this partition.
+    ///
+    /// Leaf partitions persist RaBitQ payloads and therefore do not keep full
+    /// vectors resident in memory. For leaf partitions this returns an empty
+    /// slice.
     pub fn vectors(&self) -> &[Vector] {
-        &self.vectors
+        match &self.data {
+            PartitionData::Interior { vectors } => vectors,
+            PartitionData::LeafRabitq(_) => &[],
+        }
+    }
+
+    pub(crate) fn leaf_rabitq_partition(&self) -> Option<&LeafRabitqPartition> {
+        match &self.data {
+            PartitionData::LeafRabitq(leaf) => Some(leaf),
+            PartitionData::Interior { .. } => None,
+        }
+    }
+
+    fn interior_vectors_mut(&mut self) -> &mut Vec<Vector> {
+        match &mut self.data {
+            PartitionData::Interior { vectors } => vectors,
+            PartitionData::LeafRabitq(_) => {
+                panic!("attempted to mutate leaf rabitq partition via raw vector APIs")
+            }
+        }
     }
 
     /// Takes ownership of all vectors and child keys in this partition,
     /// leaving it empty.
     ///
     /// The returned vectors and child keys preserve one-to-one ordering.
-    pub fn take_vectors_and_child_keys(&mut self) -> (Vec<Vector>, Vec<ChildKey>) {
-        (
-            std::mem::take(&mut self.vectors),
-            std::mem::take(&mut self.child_keys),
-        )
+    pub(crate) fn take_interior_vectors_and_child_keys(&mut self) -> (Vec<Vector>, Vec<ChildKey>) {
+        match &mut self.data {
+            PartitionData::Interior { vectors } => (
+                std::mem::take(vectors),
+                std::mem::take(&mut self.child_keys),
+            ),
+            PartitionData::LeafRabitq(_) => {
+                panic!("attempted to drain leaf rabitq partition via raw vector APIs")
+            }
+        }
     }
 
     /// add the given vector as part of this partition. If a vector with
@@ -132,7 +269,7 @@ impl Partition {
             }
         }
 
-        self.vectors.push(vec);
+        self.interior_vectors_mut().push(vec);
         self.child_keys.push(child_key);
 
         offset.is_none()
@@ -162,7 +299,7 @@ impl Partition {
 
         // No duplicates possible here, so add all vectors to the partition.
         let has_data = !child_keys.is_empty();
-        self.vectors.extend(vectors);
+        self.interior_vectors_mut().extend(vectors);
         self.child_keys.extend(child_keys);
         has_data
     }
@@ -171,12 +308,27 @@ impl Partition {
     /// replacing it with the last vector in the partition. The modified
     /// partition has one less element and the last vector's position changes.
     pub fn swap_remove(&mut self, offset: usize) {
-        let last_idx = self.vectors.len() - 1;
+        let last_idx = match &self.data {
+            PartitionData::Interior { vectors } => vectors.len() - 1,
+            PartitionData::LeafRabitq(_) => {
+                panic!("attempted to mutate leaf rabitq partition via raw vector APIs")
+            }
+        };
+
         if offset != last_idx {
-            self.vectors.swap(offset, last_idx);
+            match &mut self.data {
+                PartitionData::Interior { vectors } => vectors.swap(offset, last_idx),
+                PartitionData::LeafRabitq(_) => unreachable!(),
+            }
             self.child_keys.swap(offset, last_idx);
         }
-        self.vectors.pop();
+
+        match &mut self.data {
+            PartitionData::Interior { vectors } => {
+                vectors.pop();
+            }
+            PartitionData::LeafRabitq(_) => unreachable!(),
+        }
         self.child_keys.pop();
     }
 
@@ -203,7 +355,10 @@ impl Partition {
     /// vectors that were cleared. The centroid stays the same.
     pub fn clear(&mut self) -> usize {
         let count = self.child_keys.len();
-        self.vectors.clear();
+        match &mut self.data {
+            PartitionData::Interior { vectors } => vectors.clear(),
+            PartitionData::LeafRabitq(leaf) => leaf.clear(),
+        }
         self.child_keys.clear();
         count
     }
@@ -215,9 +370,9 @@ impl Partition {
     /// The caller must provide `query_vector` in the same space as this
     /// partition's stored vectors (ROT-applied, and possibly normalized).
     ///
-    /// NOTE: This implementation computes exact distances without quantization.
-    /// In a full implementation with quantization, this would
-    /// use a quantizer to estimate distances more efficiently.
+    /// NOTE: Interior partitions compute exact distances. Leaf partitions
+    /// compute approximate distances (with an error bound) from their RaBitQ
+    /// payloads.
     pub fn search(
         &self,
         partition_key: PartitionKey,
@@ -241,10 +396,48 @@ impl Partition {
         let include_vectors = search_set.include_vectors;
         let centroid = self.metadata.centroid.as_ref();
 
-        // Calculate distances for all vectors in the partition.
-        match distance_metric {
-            DistanceMetric::L2Squared => {
-                for (vector, child_key) in self.vectors.iter().zip(self.child_keys.iter()) {
+        match &self.data {
+            PartitionData::LeafRabitq(leaf) => {
+                if leaf.dims != query_vector.len() {
+                    anyhow::bail!(
+                        "leaf vector dims mismatch: leaf={}, query={}",
+                        leaf.dims,
+                        query_vector.len()
+                    );
+                }
+
+                let query_ctx = RabitqQueryContext::new(distance_metric, query_vector);
+                let centroid_ctx = if include_centroid_distances
+                    && matches!(
+                        distance_metric,
+                        DistanceMetric::L2Squared | DistanceMetric::InnerProduct
+                    ) {
+                    Some(RabitqQueryContext::new(distance_metric, centroid))
+                } else {
+                    None
+                };
+                let centroid_norm = if include_centroid_distances
+                    && matches!(distance_metric, DistanceMetric::Cosine)
+                {
+                    Some(norm(centroid))
+                } else {
+                    None
+                };
+                let centroid_dot_ctx = if include_centroid_distances
+                    && matches!(distance_metric, DistanceMetric::Cosine)
+                {
+                    Some(RabitqQueryContext::new(
+                        DistanceMetric::InnerProduct,
+                        centroid,
+                    ))
+                } else {
+                    None
+                };
+
+                let record_durations = should_sample_leaf_search_durations();
+                let leaf_search_start = record_durations.then(Instant::now);
+                let mut scanned = 0usize;
+                for (idx, child_key) in self.child_keys.iter().enumerate() {
                     if let Some(ref match_key) = match_key {
                         match child_key {
                             ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
@@ -252,36 +445,65 @@ impl Partition {
                         }
                     }
 
-                    let vector_ref = vector.as_ref();
-                    let query_distance = l2_squared(query_vector, vector_ref);
+                    let leaf_value = leaf.value(idx);
+                    let (query_distance, error_bound) =
+                        estimate_distance_and_bound(&query_ctx, &leaf_value);
 
-                    // Calculate centroid distance if needed.
                     let centroid_distance = if include_centroid_distances {
-                        l2_squared(centroid, vector_ref)
+                        match distance_metric {
+                            DistanceMetric::Cosine => {
+                                let centroid_norm =
+                                    centroid_norm.expect("centroid_norm must be computed");
+                                let centroid_dot_ctx = centroid_dot_ctx
+                                    .as_ref()
+                                    .expect("centroid_dot_ctx must be computed");
+                                let x_norm = (leaf_value.rough_bias as f64).max(0.0).sqrt();
+                                if centroid_norm == 0.0 || x_norm == 0.0 {
+                                    1.0
+                                } else {
+                                    let (dot_dist, _dot_bound) =
+                                        estimate_distance_and_bound(centroid_dot_ctx, &leaf_value);
+                                    let dot_hat = -dot_dist;
+                                    let cosine_dist = 1.0 - dot_hat / (centroid_norm * x_norm);
+                                    cosine_dist.clamp(0.0, 2.0)
+                                }
+                            }
+                            _ => {
+                                let centroid_ctx =
+                                    centroid_ctx.as_ref().expect("centroid_ctx must be present");
+                                let (dist, _bound) =
+                                    estimate_distance_and_bound(centroid_ctx, &leaf_value);
+                                dist
+                            }
+                        }
                     } else {
                         0.0
                     };
 
-                    // Create search result.
                     let result = SearchResult {
                         query_distance,
-                        error_bound: 0.0, // No error bound without quantization
+                        error_bound,
                         centroid_distance,
                         parent_partition_key: partition_key,
                         child_key: child_key.clone(),
-                        vector: if include_vectors {
-                            Some(vector.clone())
-                        } else {
-                            None
-                        },
+                        vector: None,
                     };
-
-                    // Add to search set
                     search_set.add(result);
+
+                    scanned = scanned.saturating_add(1);
+                    if match_key.is_some() {
+                        break;
+                    }
+                }
+
+                crate::metrics::SPFRESH_LEAF_SEARCH_CANDIDATES_TOTAL.inc_by(scanned as u64);
+                if let Some(leaf_search_start) = leaf_search_start {
+                    crate::metrics::SPFRESH_LEAF_SCAN_DURATION_SECONDS
+                        .observe(leaf_search_start.elapsed().as_secs_f64());
                 }
             }
-            DistanceMetric::InnerProduct => {
-                for (vector, child_key) in self.vectors.iter().zip(self.child_keys.iter()) {
+            PartitionData::Interior { vectors } => {
+                for (vector, child_key) in vectors.iter().zip(self.child_keys.iter()) {
                     if let Some(ref match_key) = match_key {
                         match child_key {
                             ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
@@ -290,19 +512,19 @@ impl Partition {
                     }
 
                     let vector_ref = vector.as_ref();
-                    let query_distance = -dot(query_vector, vector_ref);
+                    let query_distance =
+                        measure_distance(distance_metric, query_vector, vector_ref);
 
                     // Calculate centroid distance if needed.
                     let centroid_distance = if include_centroid_distances {
-                        -dot(centroid, vector_ref)
+                        measure_distance(distance_metric, centroid, vector_ref)
                     } else {
                         0.0
                     };
 
-                    // Create search result.
                     let result = SearchResult {
                         query_distance,
-                        error_bound: 0.0, // No error bound without quantization
+                        error_bound: 0.0,
                         centroid_distance,
                         parent_partition_key: partition_key,
                         child_key: child_key.clone(),
@@ -313,44 +535,6 @@ impl Partition {
                         },
                     };
 
-                    // Add to search set
-                    search_set.add(result);
-                }
-            }
-            DistanceMetric::Cosine => {
-                for (vector, child_key) in self.vectors.iter().zip(self.child_keys.iter()) {
-                    if let Some(ref match_key) = match_key {
-                        match child_key {
-                            ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
-                            _ => continue,
-                        }
-                    }
-
-                    let vector_ref = vector.as_ref();
-                    let query_distance = cosine_distance_unit(query_vector, vector_ref);
-
-                    // Calculate centroid distance if needed.
-                    let centroid_distance = if include_centroid_distances {
-                        measure_distance(DistanceMetric::Cosine, centroid, vector_ref)
-                    } else {
-                        0.0
-                    };
-
-                    // Create search result.
-                    let result = SearchResult {
-                        query_distance,
-                        error_bound: 0.0, // No error bound without quantization
-                        centroid_distance,
-                        parent_partition_key: partition_key,
-                        child_key: child_key.clone(),
-                        vector: if include_vectors {
-                            Some(vector.clone())
-                        } else {
-                            None
-                        },
-                    };
-
-                    // Add to search set
                     search_set.add(result);
                 }
             }

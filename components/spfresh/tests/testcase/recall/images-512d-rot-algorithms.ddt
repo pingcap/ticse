@@ -9,11 +9,11 @@ Created index with 1000 vectors with 512 dimensions.
 
 recall topk=10 beam-size=4 samples=20
 ----
-54.00% recall@10
+51.00% recall@10
 
 recall topk=10 beam-size=16 samples=20
 ----
-94.50% recall@10
+89.00% recall@10
 
 new-index dataset=images-512d-10k.gob train-count=1000 distance-metric=Euclidean min-partition-size=4 max-partition-size=16 beam-size=4 rot-algorithm=givens
 ----
@@ -21,8 +21,8 @@ Created index with 1000 vectors with 512 dimensions.
 
 recall topk=10 beam-size=4 samples=20
 ----
-54.00% recall@10
+57.00% recall@10
 
 recall topk=10 beam-size=16 samples=20
 ----
-94.50% recall@10
+90.00% recall@10

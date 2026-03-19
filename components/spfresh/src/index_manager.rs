@@ -52,6 +52,8 @@ pub struct IndexInitConfig {
     pub distance_metric: DistanceMetric,
     /// Per-index seed used for randomized transforms and clustering.
     pub seed: u64,
+    /// Base table vector column id (used for exact vector lookups).
+    pub vector_column_id: i64,
     /// Tunable options that affect search/write behavior.
     pub options: IndexOptions,
     /// Raw configuration value stored in TiKV under the index's metadata key.
@@ -374,6 +376,7 @@ impl IndexManager {
             dims,
             distance_metric,
             seed,
+            vector_column_id,
             options,
             index_config_value,
         } = init;
@@ -468,10 +471,17 @@ impl IndexManager {
                     }
                 }
 
-                let index = Index::new(kv_store.clone(), dims, distance_metric, seed, options)
-                    .await
-                    .context("create index")
-                    .map_err(IndexManagerError::Other)?;
+                let index = Index::new(
+                    kv_store.clone(),
+                    dims,
+                    distance_metric,
+                    seed,
+                    options,
+                    vector_column_id,
+                )
+                .await
+                .context("create index")
+                .map_err(IndexManagerError::Other)?;
 
                 metrics::register();
 
@@ -705,6 +715,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: b"cfg-a".to_vec(),
         };
@@ -724,6 +735,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: b"cfg-b".to_vec(),
         };
@@ -756,6 +768,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: b"cfg-a".to_vec(),
         };
@@ -835,6 +848,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: b"cfg-a".to_vec(),
         };
@@ -842,6 +856,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: expected_cfg.clone(),
         };
@@ -904,6 +919,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: b"cfg-a".to_vec(),
         };
@@ -949,6 +965,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: b"cfg-a".to_vec(),
         };
@@ -989,6 +1006,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: expected_cfg.clone(),
         };
@@ -1008,6 +1026,7 @@ mod tests {
             dims: 2,
             distance_metric: DistanceMetric::L2Squared,
             seed: 42,
+            vector_column_id: 1,
             options: make_index_options(),
             index_config_value: b"cfg-b".to_vec(),
         };

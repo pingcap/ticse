@@ -28,11 +28,11 @@ use spfresh::{
         INVALID_KEY, LEAF_LEVEL, PartitionKey, PartitionMetadata, PartitionState,
         PartitionStateDetails,
     },
-    search_set::{SearchSet, SearchStats},
+    search_set::{SearchResult, SearchSet, SearchStats},
     store::Store,
     store_error::Result as StoreResult,
     txn::Txn,
-    vector::normalize_in_place,
+    vector::{measure_distance, normalize_in_place},
 };
 
 use super::{
@@ -269,6 +269,8 @@ struct TestIndexState {
     rot: spfresh::rot::RandomOrthoTransformer,
     distance_metric: DistanceMetric,
     dims: usize,
+    vector_column_id: i64,
+    table_row_key_prefix: Vec<u8>,
     train_count: usize,
     dataset: Option<Dataset>,
     discard_fixups: bool,
@@ -287,6 +289,9 @@ impl TestIndexState {
         let keyspace_id = 1;
         let table_id = 1;
         let index_id = 1;
+        let vector_column_id = 1;
+        let table_row_key_prefix =
+            spfresh::tikv_row_vector::encode_table_row_key_prefix(keyspace_id, table_id);
 
         let store = KvStore::new(
             Box::new(mock_client.clone()),
@@ -319,6 +324,7 @@ impl TestIndexState {
             options.distance_metric,
             options.seed,
             index_opts,
+            1,
         )
         .await
         .context("failed to init Index")?;
@@ -336,12 +342,49 @@ impl TestIndexState {
             rot,
             distance_metric: options.distance_metric,
             dims: options.dims,
+            vector_column_id,
+            table_row_key_prefix,
             train_count: 0,
             dataset: None,
             discard_fixups: false,
             skip_fixups: false,
             vectors: HashMap::new(),
         })
+    }
+
+    fn encode_row_v1_vector_value(&self, vector: &[f32]) -> Vec<u8> {
+        use tidb_query_datatype::codec::{
+            datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
+            mysql::VectorFloat32,
+        };
+
+        let mut row = Vec::new();
+        row.write_column_id_datum(self.vector_column_id)
+            .expect("write column id");
+        row.write_evaluable_datum_vector_float32(VectorFloat32::copy_from_f32(vector).as_ref())
+            .expect("write vector datum");
+        row
+    }
+
+    async fn put_base_table_rows(&self, records: &[(KeyBytes, Vec<f32>)]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+
+        let mut pairs = Vec::with_capacity(records.len());
+        for (key, vec) in records {
+            let mut row_key =
+                Vec::with_capacity(self.table_row_key_prefix.len() + key.as_ref().len());
+            row_key.extend_from_slice(self.table_row_key_prefix.as_slice());
+            row_key.extend_from_slice(key.as_ref());
+            pairs.push((row_key, self.encode_row_v1_vector_value(vec)));
+        }
+
+        self.store
+            .batch_put_raw(pairs)
+            .await
+            .map_err(|e| anyhow!("seed base-table rows failed: {e}"))?;
+        Ok(())
     }
 
     async fn run_txn_typed<T, F>(&self, f: F) -> Result<T>
@@ -501,6 +544,8 @@ impl TestIndexState {
                 })
                 .await?;
 
+            self.put_base_table_rows(inserted.as_slice()).await?;
+
             for (key, vec) in inserted {
                 self.vectors.insert(key, vec);
             }
@@ -579,16 +624,32 @@ impl TestIndexState {
 
         let max_results = args.get_usize("max-results").unwrap_or(1);
         let beam_size = args.get_usize("beam-size").unwrap_or(0);
+        let check_bounds = args.has_flag("check-bounds");
         let query = self.parse_query_vector(&args, &case.input)?;
 
-        let (hits, stats) = self.search_internal(query, max_results, beam_size).await?;
+        let (hits, stats) = self
+            .search_internal(query.clone(), max_results, beam_size)
+            .await?;
+
+        if check_bounds {
+            self.check_search_bounds(query.as_slice(), &hits, &stats)?;
+            return Ok("ok\n".to_string());
+        }
 
         let mut out = String::new();
-        for (key, dist) in hits {
+        for hit in hits {
+            let SearchResult {
+                query_distance,
+                child_key,
+                ..
+            } = hit;
+            let ChildKey::VectorKey(key_bytes) = child_key else {
+                continue;
+            };
             out.push_str(&format!(
                 "{}: {}",
-                display_key_bytes(&key),
-                fmt_f64(dist, 4)
+                display_key_bytes(&key_bytes),
+                fmt_f64(query_distance, 4)
             ));
             out.push('\n');
         }
@@ -599,12 +660,76 @@ impl TestIndexState {
         Ok(out)
     }
 
+    fn check_search_bounds(
+        &self,
+        query: &[f32],
+        hits: &[SearchResult],
+        stats: &SearchStats,
+    ) -> Result<()> {
+        if hits.is_empty() {
+            return Err(anyhow!(
+                "check-bounds requires at least one visible search result"
+            ));
+        }
+
+        if stats.leaf_vector_count == 0 {
+            return Err(anyhow!(
+                "check-bounds expected leaf search to scan leaf vectors"
+            ));
+        }
+
+        let query_transformed = self.transform_leaf_vector(query)?;
+        const BOUND_EPS: f64 = 1e-5;
+        let mut saw_positive_bound = false;
+        for hit in hits {
+            let ChildKey::VectorKey(key_bytes) = &hit.child_key else {
+                continue;
+            };
+            let vec = self.vectors.get(key_bytes.as_ref()).ok_or_else(|| {
+                anyhow!(
+                    "check-bounds requires original vector for key {}",
+                    display_key_bytes(key_bytes)
+                )
+            })?;
+
+            let vec_transformed = self.transform_leaf_vector(vec.as_slice())?;
+            let dist_exact = measure_distance(
+                self.distance_metric,
+                VectorRef::from_f32(query_transformed.as_slice()),
+                VectorRef::from_f32(vec_transformed.as_slice()),
+            );
+            let diff = (dist_exact - hit.query_distance).abs();
+            if diff > hit.error_bound + BOUND_EPS {
+                return Err(anyhow!(
+                    "distance bound violated for key {}: exact={} rough={} bound={} diff={}",
+                    display_key_bytes(key_bytes),
+                    dist_exact,
+                    hit.query_distance,
+                    hit.error_bound,
+                    diff
+                ));
+            }
+
+            if hit.error_bound > 0.0 {
+                saw_positive_bound = true;
+            }
+        }
+
+        if !saw_positive_bound {
+            return Err(anyhow!(
+                "check-bounds expected at least one result with error_bound > 0"
+            ));
+        }
+
+        Ok(())
+    }
+
     async fn search_internal(
         &self,
         query: Vec<f32>,
         max_results: usize,
         beam_size: usize,
-    ) -> Result<(Vec<(KeyBytes, f64)>, SearchStats)> {
+    ) -> Result<(Vec<SearchResult>, SearchStats)> {
         if query.len() != self.dims {
             return Err(anyhow!(
                 "query length mismatch: expected {}, got {}",
@@ -624,7 +749,6 @@ impl TestIndexState {
                         let mut set = SearchSet::new();
                         set.max_results = max_results;
                         set.include_vectors = false;
-                        set.return_original_vectors = false;
 
                         let opts = SearchOptions::new(beam_size);
                         index
@@ -646,16 +770,12 @@ impl TestIndexState {
                 break;
             }
             for res in batch {
-                let spfresh::search_set::SearchResult {
-                    query_distance,
-                    child_key,
-                    ..
-                } = res;
-                let ChildKey::VectorKey(key_bytes) = child_key else {
-                    continue;
+                let is_visible = match &res.child_key {
+                    ChildKey::VectorKey(key_bytes) => self.vectors.contains_key(key_bytes.as_ref()),
+                    _ => false,
                 };
-                if self.vectors.contains_key(key_bytes.as_ref()) {
-                    candidates.push((key_bytes, query_distance));
+                if is_visible {
+                    candidates.push(res);
                 }
             }
         }
@@ -933,8 +1053,13 @@ impl TestIndexState {
         let args = Args::new(&case.args);
         let topk = args.get_usize("topk").unwrap_or(10);
         let beam_size = args.get_usize("beam-size").unwrap_or(0);
+        let oversample_factor = args.get_usize("oversample-factor").unwrap_or(1);
         let samples = args.get_usize("samples").unwrap_or(10);
         let use_dataset = args.get_usize("use-dataset");
+
+        if oversample_factor == 0 {
+            return Err(anyhow!("recall oversample-factor must be > 0"));
+        }
 
         let dataset = self
             .dataset
@@ -962,9 +1087,32 @@ impl TestIndexState {
         for idx in query_indices {
             let query = dataset.vector_owned(idx);
             let truth = brute_force_topk(dataset, self.distance_metric, &query, base_count, topk)?;
-            let (predicted, _stats) = self.search_internal(query, topk, beam_size).await?;
+            let rough_k = topk.saturating_mul(oversample_factor);
+            let (rough, _stats) = self
+                .search_internal(query.clone(), rough_k, beam_size)
+                .await?;
+
+            // Exact rerank using the in-memory source vectors. This matches the
+            // `/vector_search` production pipeline where rough index candidates
+            // are reranked using the base-table vectors.
+            let mut scored: Vec<(f64, Vec<u8>)> = Vec::with_capacity(rough.len());
+            for hit in rough {
+                let Some(key_bytes) = hit.child_key.key_bytes() else {
+                    continue;
+                };
+                let Some(vec) = self.vectors.get::<[u8]>(key_bytes) else {
+                    continue;
+                };
+                let dist = measure_distance(
+                    self.distance_metric,
+                    VectorRef::from_f32(&query),
+                    VectorRef::from_f32(vec),
+                );
+                scored.push((dist, key_bytes.to_vec()));
+            }
+            scored.sort_by(|(da, ka), (db, kb)| da.total_cmp(db).then_with(|| ka.cmp(kb)));
             let predicted_keys: BTreeSet<Vec<u8>> =
-                predicted.into_iter().map(|(k, _)| k.to_vec()).collect();
+                scored.into_iter().take(topk).map(|(_, k)| k).collect();
 
             for k in truth {
                 if predicted_keys.contains(&k) {
@@ -1039,6 +1187,7 @@ impl TestIndexState {
 
             let mut child_vectors: Vec<Vector> = Vec::new();
             let mut child_keys: Vec<ChildKey> = Vec::new();
+            let mut base_table_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
             for child in &node.children {
                 match child {
@@ -1048,6 +1197,13 @@ impl TestIndexState {
                         let transformed = match vector {
                             Some(v) => {
                                 self.vectors.insert(key_bytes.clone(), v.clone());
+                                let mut row_key = Vec::with_capacity(
+                                    self.table_row_key_prefix.len() + key_bytes.as_ref().len(),
+                                );
+                                row_key.extend_from_slice(self.table_row_key_prefix.as_slice());
+                                row_key.extend_from_slice(key_bytes.as_ref());
+                                base_table_pairs
+                                    .push((row_key, self.encode_row_v1_vector_value(v)));
                                 self.transform_leaf_vector(v)?
                             }
                             None => vec![0.0f32; self.dims],
@@ -1062,6 +1218,13 @@ impl TestIndexState {
                         child_vectors.push(child_centroid);
                     }
                 }
+            }
+
+            if !base_table_pairs.is_empty() {
+                self.store
+                    .batch_put_raw(base_table_pairs)
+                    .await
+                    .map_err(|e| anyhow!("seed base-table rows: {e}"))?;
             }
 
             if !child_vectors.is_empty() {

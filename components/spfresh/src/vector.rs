@@ -130,6 +130,7 @@ impl Vector {
     /// bytes-backed variant, the old bytes are dropped (without materializing a
     /// `Vec<f32>`), and an empty `Vec<f32>` is returned with capacity reserved
     /// for the previous length.
+    #[cfg(test)]
     pub(crate) fn replace_data(&mut self, data: Vec<f32>) -> Vec<f32> {
         match std::mem::replace(&mut self.data, VectorData::F32(data)) {
             VectorData::F32(vec) => vec,
@@ -289,6 +290,7 @@ pub fn measure_distance(metric: DistanceMetric, a: VectorRef<'_>, b: VectorRef<'
 /// Use [`measure_distance`] for non-unit vectors (e.g. mean centroids like
 /// [`crate::partition_meta::PartitionMetadata::centroid`]).
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn cosine_distance_unit(a: VectorRef<'_>, b: VectorRef<'_>) -> f64 {
     debug_assert_eq!(
         a.len(),

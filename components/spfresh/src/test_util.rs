@@ -13,6 +13,85 @@ use crate::{
     store::{PartitionToSearch, Store},
 };
 
+/// Encodes a TiDB row v1 value that contains a single `VECTOR_FLOAT32` datum at
+/// `vector_column_id`.
+///
+/// This is used by unit tests that need to seed base-table rows so split/merge
+/// fixups can fetch the original vectors (rather than dequantizing leaf codes).
+pub fn encode_row_v1_vector_value(vector_column_id: i64, vector: &[f32]) -> Vec<u8> {
+    use tidb_query_datatype::codec::{
+        datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
+        mysql::VectorFloat32,
+    };
+
+    let mut row = Vec::new();
+    row.write_column_id_datum(vector_column_id)
+        .expect("write column id");
+    row.write_evaluable_datum_vector_float32(VectorFloat32::copy_from_f32(vector).as_ref())
+        .expect("write vector datum");
+    row
+}
+
+/// Writes a base-table row for `handle` into the provided `store`.
+pub async fn put_base_table_vector_row(
+    store: &KvStore,
+    vector_column_id: i64,
+    handle: &[u8],
+    vector: &[f32],
+) -> crate::store_error::Result<()> {
+    let index_key = store.index_key();
+    let mut row_key = crate::tikv_row_vector::encode_table_row_key_prefix(
+        index_key.keyspace_id,
+        index_key.table_id,
+    );
+    row_key.extend_from_slice(handle);
+    store
+        .put_raw(
+            row_key,
+            encode_row_v1_vector_value(vector_column_id, vector),
+        )
+        .await
+}
+
+/// Seeds base-table rows for `(vector, child_key)` pairs.
+///
+/// `child_keys` must contain [`ChildKey::VectorKey`] entries.
+pub async fn put_base_table_vector_rows_for_partition(
+    store: &KvStore,
+    vector_column_id: i64,
+    vectors: &[Vector],
+    child_keys: &[ChildKey],
+) -> crate::store_error::Result<()> {
+    assert_eq!(
+        vectors.len(),
+        child_keys.len(),
+        "vectors/keys length mismatch: {} vs {}",
+        vectors.len(),
+        child_keys.len()
+    );
+
+    let index_key = store.index_key();
+    let row_prefix = crate::tikv_row_vector::encode_table_row_key_prefix(
+        index_key.keyspace_id,
+        index_key.table_id,
+    );
+    let mut pairs = Vec::with_capacity(child_keys.len());
+    for (vec, ck) in vectors.iter().zip(child_keys.iter()) {
+        let ChildKey::VectorKey(handle) = ck else {
+            panic!("expected vector child keys when seeding base-table rows");
+        };
+        let mut row_key = Vec::with_capacity(row_prefix.len() + handle.len());
+        row_key.extend_from_slice(row_prefix.as_slice());
+        row_key.extend_from_slice(handle.as_ref());
+        pairs.push((
+            row_key,
+            encode_row_v1_vector_value(vector_column_id, vec.as_ref().data()),
+        ));
+    }
+
+    store.batch_put_raw(pairs).await
+}
+
 /// Creates a mock `KvStore` with the given vector dimensions.
 pub async fn new_mock_store(dims: usize) -> KvStore {
     let mock_client = MockKvTxnClient::new();

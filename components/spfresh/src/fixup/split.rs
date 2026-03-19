@@ -312,10 +312,21 @@ impl FixupWorker {
         let left_partition_key = metadata.state_details.target1;
         let right_partition_key = metadata.state_details.target2;
 
+        let mut materialized_leaf_vectors: Option<(Vec<ChildKey>, Vec<Vector>)> = None;
+
         // State: Splitting -> DrainingForSplit
         let (mut left_metadata, mut right_metadata) =
             if metadata.state_details.state == PartitionState::Splitting {
-                let vectors = partition.vectors();
+                let stored_vectors = partition.vectors();
+                if partition.level() == LEAF_LEVEL {
+                    let child_keys = partition.child_keys().to_vec();
+                    let vectors = self.get_original_vectors(child_keys.as_slice()).await?;
+                    materialized_leaf_vectors = Some((child_keys, vectors));
+                }
+                let vectors = materialized_leaf_vectors
+                    .as_ref()
+                    .map(|(_keys, vectors)| vectors.as_slice())
+                    .unwrap_or(stored_vectors);
                 let dims = if vectors.is_empty() {
                     partition.centroid().as_ref().len()
                 } else {
@@ -440,37 +451,97 @@ impl FixupWorker {
                 )));
             }
 
-            let (source_vectors, source_child_keys) = partition.take_vectors_and_child_keys();
-            let (source_vectors, source_child_keys) = self
-                .reassign_to_siblings(
-                    parent_partition_key,
+            if metadata.level == LEAF_LEVEL {
+                let vectors_to_reuse =
+                    materialized_leaf_vectors
+                        .take()
+                        .and_then(|(keys, vectors)| {
+                            (keys.as_slice() == partition.child_keys()).then_some(vectors)
+                        });
+                let (left_child_keys, right_child_keys) = self
+                    .plan_leaf_split_copy(
+                        parent_partition_key,
+                        partition_key,
+                        &partition,
+                        vectors_to_reuse,
+                        &left_metadata,
+                        &right_metadata,
+                    )
+                    .await?;
+
+                self.reassign_from_same_level(
                     partition_key,
-                    source_vectors,
-                    source_child_keys,
+                    left_partition_key,
+                    right_partition_key,
                     &left_metadata,
                     &right_metadata,
                 )
                 .await?;
 
-            self.reassign_from_same_level(
-                partition_key,
-                left_partition_key,
-                right_partition_key,
-                &left_metadata,
-                &right_metadata,
-            )
-            .await?;
+                let left_copied = self
+                    .copy_to_partition(
+                        partition_key,
+                        left_partition_key,
+                        &left_child_keys,
+                        &left_metadata,
+                    )
+                    .await?;
+                if left_copied > 0 {
+                    info!(
+                        "assigned {} vectors from partition {} to left partition {}",
+                        left_copied, partition_key, left_partition_key
+                    );
+                }
 
-            self.copy_to_split_sub_partitions(
-                partition_key,
-                source_vectors,
-                source_child_keys,
-                left_partition_key,
-                right_partition_key,
-                &left_metadata,
-                &right_metadata,
-            )
-            .await?;
+                let right_copied = self
+                    .copy_to_partition(
+                        partition_key,
+                        right_partition_key,
+                        &right_child_keys,
+                        &right_metadata,
+                    )
+                    .await?;
+                if right_copied > 0 {
+                    info!(
+                        "assigned {} vectors from partition {} to right partition {}",
+                        right_copied, partition_key, right_partition_key
+                    );
+                }
+            } else {
+                let (source_vectors, source_child_keys) =
+                    partition.take_interior_vectors_and_child_keys();
+
+                let (source_vectors, source_child_keys) = self
+                    .reassign_to_siblings(
+                        parent_partition_key,
+                        partition_key,
+                        source_vectors,
+                        source_child_keys,
+                        &left_metadata,
+                        &right_metadata,
+                    )
+                    .await?;
+
+                self.reassign_from_same_level(
+                    partition_key,
+                    left_partition_key,
+                    right_partition_key,
+                    &left_metadata,
+                    &right_metadata,
+                )
+                .await?;
+
+                self.copy_to_split_sub_partitions(
+                    partition_key,
+                    source_vectors,
+                    source_child_keys,
+                    left_partition_key,
+                    right_partition_key,
+                    &left_metadata,
+                    &right_metadata,
+                )
+                .await?;
+            }
 
             // The partition data is no longer needed.
             drop(partition);
@@ -579,20 +650,16 @@ impl FixupWorker {
     /// partition/vectors.
     ///
     /// Returns the remaining source vectors/child keys after reassignment.
-    async fn reassign_to_siblings(
+    async fn load_sibling_metadatas(
         &mut self,
         parent_partition_key: PartitionKey,
         source_partition_key: PartitionKey,
-        mut source_vectors: Vec<Vector>,
-        mut source_child_keys: Vec<ChildKey>,
-        left_metadata: &PartitionMetadata,
-        right_metadata: &PartitionMetadata,
-    ) -> FixupResult<(Vec<Vector>, Vec<ChildKey>)> {
+    ) -> FixupResult<Vec<(PartitionKey, PartitionMetadata)>> {
         if parent_partition_key == INVALID_KEY {
-            return Ok((source_vectors, source_child_keys));
+            return Ok(Vec::new());
         }
-        let index = self.upgrade_index()?;
 
+        let index = self.upgrade_index()?;
         let mut parent_partition = match self.get_partition(parent_partition_key).await? {
             Some(p) => p,
             None => {
@@ -608,38 +675,51 @@ impl FixupWorker {
             )));
         }
 
-        let mut sibling_metadata_to_get: Vec<_> = parent_partition
+        let mut to_get: Vec<_> = parent_partition
             .child_keys()
             .iter()
-            .filter_map(|k| {
-                if let ChildKey::PartitionKey(pk) = k {
-                    if *pk != source_partition_key {
-                        return Some(PartitionMetadataToGet::new(*pk));
-                    }
-                }
-                None
+            .filter_map(|k| match k {
+                ChildKey::PartitionKey(pk) => Some(PartitionMetadataToGet::new(*pk)),
+                ChildKey::VectorKey(_) => None,
             })
             .collect();
-
-        if !sibling_metadata_to_get.is_empty() {
+        if !to_get.is_empty() {
             index
                 .store
-                .try_get_partition_metadata(&mut sibling_metadata_to_get)
+                .try_get_partition_metadata(&mut to_get)
                 .await
                 .map_err(map_store_error)?;
         }
 
-        let sibling_metadatas: Vec<(PartitionKey, &PartitionMetadata)> = sibling_metadata_to_get
-            .iter()
-            .map(|to_get| (to_get.key, to_get.get_metadata_ref()))
-            .collect();
+        Ok(to_get
+            .into_iter()
+            .map(|mut entry| (entry.key, entry.take_metadata()))
+            .collect())
+    }
+
+    async fn reassign_to_siblings(
+        &mut self,
+        parent_partition_key: PartitionKey,
+        source_partition_key: PartitionKey,
+        mut source_vectors: Vec<Vector>,
+        mut source_child_keys: Vec<ChildKey>,
+        left_metadata: &PartitionMetadata,
+        right_metadata: &PartitionMetadata,
+    ) -> FixupResult<(Vec<Vector>, Vec<ChildKey>)> {
+        let index = self.upgrade_index()?;
+        let sibling_metadatas = self
+            .load_sibling_metadatas(parent_partition_key, source_partition_key)
+            .await?;
+        if sibling_metadatas.is_empty() {
+            return Ok((source_vectors, source_child_keys));
+        }
 
         let sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> = sibling_metadatas
             .iter()
-            .map(|(key, metadata)| (*key, *metadata))
+            .map(|(key, metadata)| (*key, metadata))
             .collect();
 
-        let mut moves_by_sibling = HashMap::new();
+        let mut moves_by_sibling: HashMap<PartitionKey, Vec<ChildKey>> = HashMap::new();
 
         let mut i = 0;
         let mut count = 0;
@@ -670,13 +750,12 @@ impl FixupWorker {
             if let Some(sibling_idx) = best_sibling_idx {
                 let sibling_partition_key = sibling_metadatas[sibling_idx].0;
                 let child_key_to_move = source_child_keys.swap_remove(i);
-                let vector_to_move = source_vectors.swap_remove(i);
+                let _vector_to_drop = source_vectors.swap_remove(i);
 
-                let (vectors_to_move, keys_to_move) = moves_by_sibling
+                moves_by_sibling
                     .entry(sibling_partition_key)
-                    .or_insert_with(|| (Vec::new(), Vec::new()));
-                vectors_to_move.push(vector_to_move);
-                keys_to_move.push(child_key_to_move);
+                    .or_default()
+                    .push(child_key_to_move);
                 count += 1;
             } else {
                 i += 1;
@@ -685,8 +764,8 @@ impl FixupWorker {
 
         let mut batched_moves: Vec<_> = moves_by_sibling.into_iter().collect();
         batched_moves.sort_by_key(|(partition_key, _)| *partition_key);
-        for (sibling_partition_key, (vectors_to_move, child_keys_to_move)) in batched_moves {
-            if vectors_to_move.is_empty() {
+        for (sibling_partition_key, child_keys_to_move) in batched_moves {
+            if child_keys_to_move.is_empty() {
                 continue;
             }
             let Some(sibling_partition_metadata) =
@@ -698,9 +777,9 @@ impl FixupWorker {
                 )));
             };
             let _ = self
-                .add_to_partition(
+                .copy_to_partition(
+                    source_partition_key,
                     sibling_partition_key,
-                    &vectors_to_move,
                     &child_keys_to_move,
                     sibling_partition_metadata,
                 )
@@ -712,6 +791,260 @@ impl FixupWorker {
             count, source_partition_key, parent_partition_key
         );
         Ok((source_vectors, source_child_keys))
+    }
+
+    async fn plan_leaf_split_copy(
+        &mut self,
+        parent_partition_key: PartitionKey,
+        source_partition_key: PartitionKey,
+        source_partition: &Partition,
+        materialized_vectors: Option<Vec<Vector>>,
+        left_metadata: &PartitionMetadata,
+        right_metadata: &PartitionMetadata,
+    ) -> FixupResult<(Vec<ChildKey>, Vec<ChildKey>)> {
+        let index = self.upgrade_index()?;
+        let Some(leaf) = source_partition.leaf_rabitq_partition() else {
+            return Err(FixupError::Aborted(format!(
+                "expected leaf rabitq partition {}",
+                source_partition_key
+            )));
+        };
+
+        if leaf.len() != source_partition.child_keys().len() {
+            return Err(FixupError::Aborted(format!(
+                "leaf value/key length mismatch for partition {}: values={}, keys={}",
+                source_partition_key,
+                leaf.len(),
+                source_partition.child_keys().len()
+            )));
+        }
+
+        let sibling_metadatas = self
+            .load_sibling_metadatas(parent_partition_key, source_partition_key)
+            .await?;
+        let sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> = sibling_metadatas
+            .iter()
+            .map(|(key, metadata)| (*key, metadata))
+            .collect();
+
+        let metric = index.distance_metric();
+        let left_centroid = left_metadata.centroid.as_ref();
+        let right_centroid = right_metadata.centroid.as_ref();
+
+        let is_spherical = matches!(
+            metric,
+            DistanceMetric::Cosine | DistanceMetric::InnerProduct
+        );
+        let (inv_left_norm, inv_right_norm) = if is_spherical {
+            let left_norm = crate::vector::norm(left_centroid);
+            let right_norm = crate::vector::norm(right_centroid);
+            (
+                if left_norm != 0.0 {
+                    1.0 / left_norm
+                } else {
+                    0.0
+                },
+                if right_norm != 0.0 {
+                    1.0 / right_norm
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        struct SiblingCtx<'a> {
+            key: PartitionKey,
+            metadata: &'a PartitionMetadata,
+            inv_norm: f64,
+        }
+
+        let mut sibling_ctxs = Vec::with_capacity(sibling_metadatas.len());
+        for (sibling_key, sibling_metadata) in sibling_metadatas.iter() {
+            let inv_norm = if is_spherical {
+                let centroid_norm = crate::vector::norm(sibling_metadata.centroid.as_ref());
+                if centroid_norm != 0.0 {
+                    1.0 / centroid_norm
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            sibling_ctxs.push(SiblingCtx {
+                key: *sibling_key,
+                metadata: sibling_metadata,
+                inv_norm,
+            });
+        }
+
+        // Leaf partitions do not keep full vectors resident in memory. For split
+        // planning, route using original base-table vectors transformed to the
+        // storage/ROT space (exact), then reuse the persisted leaf payload bytes
+        // when copying.
+        let vectors = match materialized_vectors {
+            Some(vectors) if vectors.len() == source_partition.child_keys().len() => vectors,
+            Some(_) | None => {
+                self.get_original_vectors(source_partition.child_keys())
+                    .await?
+            }
+        };
+        if vectors.len() != source_partition.child_keys().len() {
+            return Err(FixupError::Aborted(format!(
+                "base-table vector count mismatch for partition {}: vectors={}, keys={}",
+                source_partition_key,
+                vectors.len(),
+                source_partition.child_keys().len()
+            )));
+        }
+
+        let child_keys = source_partition.child_keys().to_vec();
+        let mut moved_to_siblings = 0usize;
+        let mut moves_by_sibling: HashMap<PartitionKey, Vec<ChildKey>> = HashMap::new();
+        let mut left_candidates: Vec<(ChildKey, f64)> = Vec::new();
+        let mut right_candidates: Vec<(ChildKey, f64)> = Vec::new();
+        left_candidates.reserve(child_keys.len());
+        right_candidates.reserve(child_keys.len());
+
+        // Match the non-leaf split heuristic: if a leaf vector is closer to an
+        // existing sibling partition than to either split target, copy it to
+        // that sibling (by reusing its persisted value bytes) and exclude it
+        // from left/right assignment.
+        for (vector, child_key) in vectors.iter().zip(child_keys.into_iter()) {
+            if !matches!(child_key, ChildKey::VectorKey(_)) {
+                return Err(FixupError::Aborted(
+                    "unexpected partition child key in leaf partition".to_string(),
+                ));
+            }
+
+            let (mut left_dist, mut right_dist) = if is_spherical {
+                (
+                    -crate::vector::dot(vector.as_ref(), left_centroid) * inv_left_norm,
+                    -crate::vector::dot(vector.as_ref(), right_centroid) * inv_right_norm,
+                )
+            } else {
+                (
+                    crate::vector::l2_squared(vector.as_ref(), left_centroid),
+                    crate::vector::l2_squared(vector.as_ref(), right_centroid),
+                )
+            };
+            if !left_dist.is_finite() {
+                left_dist = f64::INFINITY;
+            }
+            if !right_dist.is_finite() {
+                right_dist = f64::INFINITY;
+            }
+            let mut min_dist = left_dist.min(right_dist);
+
+            let mut best_sibling_key: Option<PartitionKey> = None;
+            for sibling in sibling_ctxs.iter() {
+                let sibling_metadata = sibling.metadata;
+                if sibling_metadata.level != source_partition.level()
+                    || !sibling_metadata.state_details.state.allow_add()
+                {
+                    continue;
+                }
+
+                let mut dist = if is_spherical {
+                    -crate::vector::dot(vector.as_ref(), sibling_metadata.centroid.as_ref())
+                        * sibling.inv_norm
+                } else {
+                    crate::vector::l2_squared(vector.as_ref(), sibling_metadata.centroid.as_ref())
+                };
+                if !dist.is_finite() {
+                    dist = f64::INFINITY;
+                }
+                if dist < min_dist {
+                    min_dist = dist;
+                    best_sibling_key = Some(sibling.key);
+                }
+            }
+
+            if let Some(sibling_partition_key) = best_sibling_key {
+                moves_by_sibling
+                    .entry(sibling_partition_key)
+                    .or_default()
+                    .push(child_key);
+                moved_to_siblings = moved_to_siblings.saturating_add(1);
+                continue;
+            }
+
+            let choose_left = if left_dist < right_dist {
+                true
+            } else if right_dist < left_dist {
+                false
+            } else {
+                left_candidates.len() <= right_candidates.len()
+            };
+
+            if choose_left {
+                let mut move_cost = (right_dist - left_dist).max(0.0);
+                if move_cost.is_nan() {
+                    move_cost = 0.0;
+                }
+                left_candidates.push((child_key, move_cost));
+            } else {
+                let mut move_cost = (left_dist - right_dist).max(0.0);
+                if move_cost.is_nan() {
+                    move_cost = 0.0;
+                }
+                right_candidates.push((child_key, move_cost));
+            }
+        }
+
+        if !moves_by_sibling.is_empty() {
+            let mut batched_moves: Vec<_> = moves_by_sibling.into_iter().collect();
+            batched_moves.sort_by_key(|(partition_key, _)| *partition_key);
+            for (sibling_partition_key, child_keys_to_move) in batched_moves {
+                if child_keys_to_move.is_empty() {
+                    continue;
+                }
+                let Some(sibling_partition_metadata) =
+                    sibling_metadata_by_key.get(&sibling_partition_key).copied()
+                else {
+                    return Err(FixupError::Aborted(format!(
+                        "sibling metadata missing for partition {}",
+                        sibling_partition_key
+                    )));
+                };
+                let _ = self
+                    .copy_to_partition(
+                        source_partition_key,
+                        sibling_partition_key,
+                        &child_keys_to_move,
+                        sibling_partition_metadata,
+                    )
+                    .await?;
+            }
+        }
+
+        if moved_to_siblings > 0 {
+            info!(
+                "reassigning {} vectors from splitting partition {} (parent {}) to sibling partitions",
+                moved_to_siblings, source_partition_key, parent_partition_key
+            );
+        }
+
+        let min_partition_size = index.options.min_partition_size;
+        let total_assigned = left_candidates.len().saturating_add(right_candidates.len());
+        if min_partition_size > 0 && total_assigned >= min_partition_size.saturating_mul(2) {
+            if left_candidates.len() < min_partition_size {
+                let needed = min_partition_size - left_candidates.len();
+                right_candidates
+                    .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                left_candidates.extend(right_candidates.drain(0..needed));
+            } else if right_candidates.len() < min_partition_size {
+                let needed = min_partition_size - right_candidates.len();
+                left_candidates
+                    .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                right_candidates.extend(left_candidates.drain(0..needed));
+            }
+        }
+
+        let left_child_keys = left_candidates.into_iter().map(|(k, _)| k).collect();
+        let right_child_keys = right_candidates.into_iter().map(|(k, _)| k).collect();
+        Ok((left_child_keys, right_child_keys))
     }
 
     /// Searches same-level partitions for vectors that should move to the split
@@ -1500,7 +1833,10 @@ mod tests {
         partition::ROOT_KEY,
         partition_meta::{LEAF_LEVEL, SECOND_LEVEL},
         store::Store,
-        test_util::{new_mock_store_arc, search_set_with_limit},
+        test_util::{
+            new_mock_store_arc, put_base_table_vector_row,
+            put_base_table_vector_rows_for_partition, search_set_with_limit,
+        },
     };
 
     struct TestContext {
@@ -1524,7 +1860,7 @@ mod tests {
             .await
             .unwrap();
 
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, options)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, options, 1)
             .await
             .unwrap();
         const SEED: u64 = 42;
@@ -1568,6 +1904,14 @@ mod tests {
                     i as u8,
                 ])));
             }
+            put_base_table_vector_rows_for_partition(
+                store.as_ref(),
+                1,
+                vectors.as_slice(),
+                child_keys.as_slice(),
+            )
+            .await
+            .unwrap();
             store
                 .try_add_to_partition(p_key, &vectors, &child_keys, &metadata)
                 .await
@@ -1588,6 +1932,9 @@ mod tests {
     }
 
     async fn insert_vector(store: &Arc<KvStore>, index: &Arc<Index>, vec: f32, key: Bytes) {
+        put_base_table_vector_row(store.as_ref(), 1, key.as_ref(), &[vec])
+            .await
+            .unwrap();
         store
             .run_transaction_typed({
                 let index = index.clone();
@@ -1682,9 +2029,14 @@ mod tests {
             .try_get_partition(source_partition_key)
             .await
             .unwrap();
-        let vectors = source_partition.vectors();
-        let dims = vectors[0].len();
         let distance_metric = ctx.index.distance_metric();
+        let materialized_vectors = ctx
+            .worker
+            .get_original_vectors(source_partition.child_keys())
+            .await
+            .unwrap();
+        let vectors = materialized_vectors.as_slice();
+        let dims = vectors[0].len();
 
         let rng_start = ctx.worker.rng.clone();
         let mut expected_left = Vector::zeros(dims);
@@ -1730,6 +2082,14 @@ mod tests {
             vectors.push(Vector::copy_from_f32(&[i as f32]));
             child_keys.push(ChildKey::VectorKey(Bytes::from(vec![i as u8])));
         }
+        put_base_table_vector_rows_for_partition(
+            ctx.store.as_ref(),
+            1,
+            vectors.as_slice(),
+            child_keys.as_slice(),
+        )
+        .await
+        .unwrap();
         ctx.index
             .store
             .try_add_to_partition(ROOT_KEY, &vectors, &child_keys, root_partition.metadata())
@@ -2003,6 +2363,14 @@ mod tests {
             vectors.push(Vector::copy_from_f32(&[10.0]));
             child_keys.push(ChildKey::VectorKey(Bytes::from(vec![i as u8])));
         }
+        put_base_table_vector_rows_for_partition(
+            ctx.store.as_ref(),
+            1,
+            vectors.as_slice(),
+            child_keys.as_slice(),
+        )
+        .await
+        .unwrap();
         ctx.index
             .store
             .try_add_to_partition(split_key, &vectors, &child_keys, &split_meta)
@@ -2115,6 +2483,14 @@ mod tests {
             ChildKey::VectorKey(outlier_key.clone()),
             ChildKey::VectorKey(stable_key.clone()),
         ];
+        put_base_table_vector_rows_for_partition(
+            ctx.store.as_ref(),
+            1,
+            vectors.as_slice(),
+            child_keys.as_slice(),
+        )
+        .await
+        .unwrap();
         ctx.index
             .store
             .try_add_to_partition(other_key, &vectors, &child_keys, &other_meta)
@@ -2202,6 +2578,13 @@ mod tests {
             .await
             .unwrap();
 
+        let source_value_before = ctx
+            .store
+            .get_vector_value_for_tests(source_partition_key, source_metadata.level, &child_key)
+            .await
+            .unwrap()
+            .expect("source value missing");
+
         ctx.worker
             .copy_to_split_sub_partitions(
                 source_partition_key,
@@ -2222,37 +2605,24 @@ mod tests {
             .unwrap();
         assert_eq!(source_partition.count(), 1);
 
-        let left_partition = ctx
+        let left_value_after = ctx
             .store
-            .try_get_partition(left_partition_key)
+            .get_vector_value_for_tests(left_partition_key, left_metadata.level, &child_key)
             .await
             .unwrap();
-        let right_partition = ctx
+        let right_value_after = ctx
             .store
-            .try_get_partition(right_partition_key)
+            .get_vector_value_for_tests(right_partition_key, right_metadata.level, &child_key)
             .await
             .unwrap();
-        let mut copied_vec = None;
-        for partition in [&left_partition, &right_partition] {
-            if let Some(vec) = partition
-                .child_keys()
-                .iter()
-                .zip(partition.vectors().iter())
-                .find_map(|(k, v)| {
-                    if k == &child_key {
-                        Some(v.clone())
-                    } else {
-                        None
-                    }
-                })
-            {
-                copied_vec = Some(vec);
-            }
-        }
+        let target_value_after = left_value_after
+            .or(right_value_after)
+            .expect("expected copied value in one split target");
+        assert_eq!(target_value_after, source_value_before);
 
-        let copied_vec = copied_vec.expect("expected copied vector in one split target");
-        assert_eq!(copied_vec, source_vec);
-        assert_ne!(copied_vec, mismatched_vec);
+        let mismatched_encoded =
+            crate::quantize::rabitq::encode_leaf_value_rabitq(mismatched_vec.as_ref());
+        assert_ne!(target_value_after, mismatched_encoded);
     }
 
     #[tokio::test]
@@ -2819,31 +3189,36 @@ mod tests {
             .await
             .unwrap();
 
+        let vectors = vec![
+            Vector::copy_from_f32(&[1.0]),
+            Vector::copy_from_f32(&[2.0]),
+            Vector::copy_from_f32(&[3.0]),
+            Vector::copy_from_f32(&[4.0]),
+            Vector::copy_from_f32(&[5.0]),
+            Vector::copy_from_f32(&[6.0]),
+        ];
+        let child_keys = vec![
+            ChildKey::VectorKey(Bytes::from(vec![1u8])),
+            ChildKey::VectorKey(Bytes::from(vec![2u8])),
+            ChildKey::VectorKey(Bytes::from(vec![3u8])),
+            ChildKey::VectorKey(Bytes::from(vec![4u8])),
+            ChildKey::VectorKey(Bytes::from(vec![5u8])),
+            ChildKey::VectorKey(Bytes::from(vec![6u8])),
+        ];
+        put_base_table_vector_rows_for_partition(
+            store.as_ref(),
+            1,
+            vectors.as_slice(),
+            child_keys.as_slice(),
+        )
+        .await
+        .unwrap();
         store
-            .try_add_to_partition(
-                ROOT_KEY,
-                &[
-                    Vector::copy_from_f32(&[1.0]),
-                    Vector::copy_from_f32(&[2.0]),
-                    Vector::copy_from_f32(&[3.0]),
-                    Vector::copy_from_f32(&[4.0]),
-                    Vector::copy_from_f32(&[5.0]),
-                    Vector::copy_from_f32(&[6.0]),
-                ],
-                &[
-                    ChildKey::VectorKey(Bytes::from(vec![1u8])),
-                    ChildKey::VectorKey(Bytes::from(vec![2u8])),
-                    ChildKey::VectorKey(Bytes::from(vec![3u8])),
-                    ChildKey::VectorKey(Bytes::from(vec![4u8])),
-                    ChildKey::VectorKey(Bytes::from(vec![5u8])),
-                    ChildKey::VectorKey(Bytes::from(vec![6u8])),
-                ],
-                &root_meta,
-            )
+            .try_add_to_partition(ROOT_KEY, &vectors, &child_keys, &root_meta)
             .await
             .unwrap();
 
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
         let fp = index.fixups_arc();

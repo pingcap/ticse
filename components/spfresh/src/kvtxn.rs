@@ -23,12 +23,13 @@ use crate::{
     },
     index_manager::IndexKey,
     kv_txn_client::KvClientTxnTrait,
-    partition::{MAX_PARTITION_SIZE, Partition, ROOT_KEY},
+    partition::{LeafRabitqPartition, MAX_PARTITION_SIZE, Partition, ROOT_KEY},
     partition_cache::PartitionCache,
     partition_meta::{
         INVALID_LEVEL, LEAF_LEVEL, LEVEL_LEN, Level, PARTITION_KEY_LEN, PartitionKey,
         PartitionMetadata, PartitionStateDetails, SECOND_LEVEL,
     },
+    quantize::rabitq::{binary_code_len, decode_leaf_value_rabitq, ex_code_len},
     search_set::SearchSet,
     store::PartitionToSearch,
     store_error::{Error, is_key_already_exists_error},
@@ -507,7 +508,11 @@ impl Txn for KvTxn<'_> {
                 }
 
                 let vector_key = encode_vector_key(self.prefix, partition_key, &child_key, level);
-                let vector_value = encode_vector_value(vec);
+                let vector_value = if level == LEAF_LEVEL {
+                    crate::quantize::rabitq::encode_leaf_value_rabitq(vec)
+                } else {
+                    encode_vector_value(vec)
+                };
                 let data_version = self.txn.start_timestamp().version();
                 let hints_key: Key = encode_partition_meta_item_key(
                     self.prefix,
@@ -541,7 +546,11 @@ impl Txn for KvTxn<'_> {
         }
 
         let vector_key = encode_vector_key(self.prefix, partition_key, &child_key, level);
-        let vector_value = encode_vector_value(vec);
+        let vector_value = if level == LEAF_LEVEL {
+            crate::quantize::rabitq::encode_leaf_value_rabitq(vec)
+        } else {
+            encode_vector_value(vec)
+        };
         let data_version = self.txn.start_timestamp().version();
         let hints_key: Key =
             encode_partition_meta_item_key(self.prefix, partition_key, PartitionMetaItem::Hints)
@@ -1272,8 +1281,13 @@ impl KvTxn<'_> {
             // are no vectors/child keys in this fast path.
             let estimated_bytes = std::mem::size_of::<Partition>()
                 + metadata.centroid.as_ref().len() * std::mem::size_of::<f32>();
+            let dims = self.empty_vec.as_ref().len();
             return Ok((
-                Partition::new(metadata, Vec::new(), Vec::new()),
+                Partition::new_leaf_rabitq(
+                    metadata,
+                    Vec::new(),
+                    LeafRabitqPartition::new_empty(dims),
+                ),
                 estimated_bytes,
             ));
         }
@@ -1299,25 +1313,33 @@ impl KvTxn<'_> {
 
         let mut estimated_bytes = std::mem::size_of::<Partition>()
             + metadata.centroid.as_ref().len() * std::mem::size_of::<f32>()
-            + scan_result.len() * std::mem::size_of::<crate::Vector>()
             + scan_result.len() * std::mem::size_of::<ChildKey>();
+        if metadata.level != LEAF_LEVEL {
+            estimated_bytes = estimated_bytes
+                .saturating_add(scan_result.len() * std::mem::size_of::<crate::Vector>());
+        }
 
-        let mut vectors = Vec::with_capacity(scan_result.len());
-        let mut child_keys = Vec::with_capacity(scan_result.len());
+        let dims = self.empty_vec.as_ref().len();
+        let leaf_bin_len = binary_code_len(dims);
+        let leaf_ex_len = ex_code_len(dims);
+        let leaf_value_len = 12usize + leaf_bin_len + leaf_ex_len;
+
         let base_len = self.prefix.len() + PARTITION_KEY_LEN + LEVEL_LEN;
-        for tikv_client::KvPair(key, value) in scan_result {
-            // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
-            let key_bytes: Vec<u8> = key.into();
-            let key_bytes = Bytes::from(key_bytes);
-            if key_bytes.len() < base_len {
-                return Err(Error::Other(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("invalid vector key length: {}", key_bytes.len()),
-                ))));
-            }
+        if metadata.level != LEAF_LEVEL {
+            let mut vectors = Vec::with_capacity(scan_result.len());
+            let mut child_keys = Vec::with_capacity(scan_result.len());
+            for tikv_client::KvPair(key, value) in scan_result {
+                // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
+                let key_bytes: Vec<u8> = key.into();
+                let key_bytes = Bytes::from(key_bytes);
+                if key_bytes.len() < base_len {
+                    return Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid vector key length: {}", key_bytes.len()),
+                    ))));
+                }
 
-            let key_suffix = key_bytes.slice(base_len..);
-            let child_key = if metadata.level != LEAF_LEVEL {
+                let key_suffix = key_bytes.slice(base_len..);
                 if key_suffix.len() != PARTITION_KEY_LEN {
                     return Err(Error::Other(Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1330,32 +1352,65 @@ impl KvTxn<'_> {
                         .try_into()
                         .expect("key_suffix length checked above"),
                 );
-                ChildKey::PartitionKey(child_partition_key)
-            } else {
-                // `ChildKey::VectorKey` retains the underlying `Bytes` buffer
-                // (which includes the full encoded key prefix), so account for
-                // the full key bytes in the cache weight estimate.
-                estimated_bytes = estimated_bytes.saturating_add(key_bytes.len());
-                ChildKey::VectorKey(key_suffix)
-            };
+                let child_key = ChildKey::PartitionKey(child_partition_key);
+
+                let value_len = value.len();
+                estimated_bytes = estimated_bytes.saturating_add(value_len);
+
+                let vector = decode_vector_value_owned(value).map_err(|e| {
+                    Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("failed to decode vector: {}", e),
+                    )))
+                })?;
+                vectors.push(vector);
+                child_keys.push(child_key);
+            }
+            return Ok((
+                Partition::new(metadata, vectors, child_keys),
+                estimated_bytes,
+            ));
+        }
+
+        let scan_len = scan_result.len();
+        let mut leaf_partition = LeafRabitqPartition::new_empty(dims);
+        leaf_partition.reserve(scan_len);
+        let mut child_keys = Vec::with_capacity(scan_len);
+        for tikv_client::KvPair(key, value) in scan_result {
+            // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
+            let key_bytes: Vec<u8> = key.into();
+            let key_bytes = Bytes::from(key_bytes);
+            if key_bytes.len() < base_len {
+                return Err(Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid vector key length: {}", key_bytes.len()),
+                ))));
+            }
+
+            let key_suffix = key_bytes.slice(base_len..);
+            // `ChildKey::VectorKey` retains the underlying `Bytes` buffer (which
+            // includes the full encoded key prefix), so account for the full
+            // key bytes in the cache weight estimate.
+            estimated_bytes = estimated_bytes.saturating_add(key_bytes.len());
+            let child_key = ChildKey::VectorKey(key_suffix);
 
             let value_len = value.len();
             estimated_bytes = estimated_bytes.saturating_add(value_len);
-            let vector = decode_vector_value_owned(value).map_err(|e| {
+
+            let leaf_value = decode_leaf_value_rabitq(value.as_ref(), dims).map_err(|e| {
                 Error::Other(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("failed to decode vector: {}", e),
+                    format!("failed to decode leaf value: {e}"),
                 )))
             })?;
-
-            vectors.push(vector);
+            leaf_partition.push_value(leaf_value);
             child_keys.push(child_key);
         }
 
-        Ok((
-            Partition::new(metadata, vectors, child_keys),
-            estimated_bytes,
-        ))
+        let leaf_bytes = (leaf_partition.len() as u64).saturating_mul(leaf_value_len as u64);
+        crate::metrics::SPFRESH_LEAF_QUANTIZED_BYTES.observe(leaf_bytes as f64);
+        let partition = Partition::new_leaf_rabitq(metadata, child_keys, leaf_partition);
+        Ok((partition, estimated_bytes))
     }
 
     async fn batch_get_partition_metadatas_with_optional_hints(
@@ -1616,6 +1671,47 @@ mod tests {
         partition_key: PartitionKey,
     ) -> PartitionMetadata {
         create_ready_leaf_partition(store, partition_key, 3).await
+    }
+
+    #[tokio::test]
+    async fn test_load_partition_exclude_leaf_vectors_returns_leaf_rabitq_partition() {
+        let client = MockKvTxnClient::new();
+        let store = KvStore::new(Box::new(client.clone()), 1, 1, 1, 3)
+            .await
+            .unwrap();
+
+        let partition_key = 1;
+        let metadata = create_ready_partition(&store, partition_key).await;
+
+        let prefix = crate::encoding::encode_index_key_prefix(1, 1, 1);
+        let empty_vec = Vector::zeros(3);
+        let mut raw_txn = client.begin_txn().await.unwrap();
+        let mut kv_txn = KvTxn::new(
+            &mut *raw_txn,
+            &prefix,
+            &empty_vec,
+            None,
+            IndexKey {
+                keyspace_id: 0,
+                table_id: 0,
+                index_id: 0,
+            },
+            false,
+        );
+
+        let (partition, _estimated_bytes) = kv_txn
+            .load_partition(
+                partition_key,
+                true, // exclude_leaf_vectors
+                metadata,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(partition.level(), LEAF_LEVEL);
+        assert!(partition.leaf_rabitq_partition().is_some());
+        assert_eq!(partition.count(), 0);
+        assert!(partition.vectors().is_empty());
     }
 
     fn make_partition_for_cache(level: Level) -> Arc<Partition> {
@@ -1918,11 +2014,15 @@ mod tests {
             vec![
                 (
                     ChildKey::VectorKey(Bytes::from(vec![2])),
-                    crate::encoding::encode_vector_value(VectorRef::from_f32(&[4.0, 5.0, 6.0])),
+                    crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&[
+                        4.0, 5.0, 6.0,
+                    ])),
                 ),
                 (
                     ChildKey::VectorKey(Bytes::from(vec![3])),
-                    crate::encoding::encode_vector_value(VectorRef::from_f32(&[7.0, 8.0, 9.0])),
+                    crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&[
+                        7.0, 8.0, 9.0,
+                    ])),
                 ),
             ],
         )];
@@ -1980,14 +2080,18 @@ mod tests {
                 existing_partition_key,
                 vec![(
                     retry_key_existing.clone(),
-                    crate::encoding::encode_vector_value(VectorRef::from_f32(&[4.0, 5.0, 6.0])),
+                    crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&[
+                        4.0, 5.0, 6.0,
+                    ])),
                 )],
             ),
             (
                 missing_partition_key,
                 vec![(
                     retry_key_missing.clone(),
-                    crate::encoding::encode_vector_value(VectorRef::from_f32(&[7.0, 8.0, 9.0])),
+                    crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&[
+                        7.0, 8.0, 9.0,
+                    ])),
                 )],
             ),
         ];
@@ -2037,7 +2141,7 @@ mod tests {
         let res = store
             .run_transaction(Box::new(move |txn| {
                 Box::pin(async move {
-                    let vec = Vector::copy_from_f32(&[1.0]);
+                    let vec = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
                     let ckey = ChildKey::VectorKey(Bytes::from(vec![1]));
                     txn.add_to_partition(p_key, metadata.level, vec.as_ref(), ckey)
                         .await
@@ -2055,8 +2159,8 @@ mod tests {
         let metadata = create_ready_partition(&store, p_key).await;
 
         let vectors = [
-            Vector::copy_from_f32(&[1.0, 2.0]),
-            Vector::copy_from_f32(&[3.0, 4.0]),
+            Vector::copy_from_f32(&[1.0, 2.0, 3.0]),
+            Vector::copy_from_f32(&[3.0, 4.0, 5.0]),
         ];
         let child_keys = [
             ChildKey::VectorKey(Bytes::from(vec![1])),
@@ -2067,7 +2171,7 @@ mod tests {
             .await
             .unwrap();
 
-        let query_vector = Vector::copy_from_f32(&[1.1, 2.1]);
+        let query_vector = Vector::copy_from_f32(&[1.1, 2.1, 3.1]);
         let mut search_set = search_set_with_limit(10);
 
         let mut to_search = [PartitionToSearch {
@@ -2106,19 +2210,16 @@ mod tests {
         let p_key = 1;
         let metadata = create_ready_partition(&store, p_key).await;
 
-        let vectors = [Vector::copy_from_f32(&[1.0, 2.0])];
+        let vectors = [Vector::copy_from_f32(&[1.0, 2.0, 3.0])];
         let child_keys = [ChildKey::VectorKey(Bytes::from(vec![1]))];
         store
             .try_add_to_partition(p_key, &vectors, &child_keys, &metadata)
             .await
             .unwrap();
 
-        let query_vector = Vector::copy_from_f32(&[1.1, 2.1]);
+        let query_vector = Vector::copy_from_f32(&[1.1, 2.1, 3.1]);
         let mut search_set = search_set_with_limit(10);
         search_set.include_vectors = false;
-        // Make the expectation explicit: even when "return original vectors" is
-        // enabled, `include_vectors=false` must omit vectors entirely.
-        search_set.return_original_vectors = true;
 
         let mut to_search = [PartitionToSearch {
             level: metadata.level,
@@ -2158,8 +2259,8 @@ mod tests {
         let metadata = create_ready_partition(&store, p_key).await;
 
         let vectors = [
-            Vector::copy_from_f32(&[1.0, 2.0]),
-            Vector::copy_from_f32(&[3.0, 4.0]),
+            Vector::copy_from_f32(&[1.0, 2.0, 3.0]),
+            Vector::copy_from_f32(&[3.0, 4.0, 5.0]),
         ];
         let child_keys = [
             ChildKey::VectorKey(Bytes::from(vec![1])),
@@ -2187,7 +2288,7 @@ mod tests {
             true,
         );
 
-        let query_vector = Vector::copy_from_f32(&[1.1, 2.1]);
+        let query_vector = Vector::copy_from_f32(&[1.1, 2.1, 3.1]);
         let mut first_search_set = search_set_with_limit(10);
         let mut second_search_set = search_set_with_limit(10);
 
@@ -2240,7 +2341,7 @@ mod tests {
         let p_key = 1;
         let metadata = create_ready_partition(&store, p_key).await;
 
-        let vectors = [Vector::copy_from_f32(&[1.0, 2.0])];
+        let vectors = [Vector::copy_from_f32(&[1.0, 2.0, 3.0])];
         let child_keys = [ChildKey::VectorKey(Bytes::from(vec![1]))];
         store
             .try_add_to_partition(p_key, &vectors, &child_keys, &metadata)
@@ -2264,7 +2365,7 @@ mod tests {
             true,
         );
 
-        let query_vector = Vector::copy_from_f32(&[1.1, 2.1]);
+        let query_vector = Vector::copy_from_f32(&[1.1, 2.1, 3.1]);
         let mut search_set = search_set_with_limit(10);
         let mut to_search = [default_partition_to_search(p_key)];
         kv_txn
@@ -2279,7 +2380,7 @@ mod tests {
         assert_eq!(kv_txn.partition_scan_count_for_test(), 1);
 
         let new_child_key = ChildKey::VectorKey(Bytes::from(vec![2]));
-        let new_vector = Vector::copy_from_f32(&[3.0, 4.0]);
+        let new_vector = Vector::copy_from_f32(&[3.0, 4.0, 5.0]);
         kv_txn
             .add_to_partition(p_key, metadata.level, new_vector.as_ref(), new_child_key)
             .await

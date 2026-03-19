@@ -6,8 +6,8 @@ It is designed for distributed storage on top of TiKV transactions, with online 
 ## Current Status
 
 - Split fixups are implemented and used in production paths.
-- Merge fixups can be enqueued but are currently not executed by workers.
-- Vectors are stored as raw `f32` bytes in ROT space (no PQ/RabitQ compression yet).
+- Merge fixups are implemented for non-root partitions and executed by workers.
+- Leaf partition payloads are stored as RaBitQ7-quantized bytes in storage/ROT space; exact distances require fetching original vectors from the base table (rerank).
 
 ## Mental model
 
@@ -65,7 +65,6 @@ async fn demo() -> Result<()> {
     // `MockKvTxnClient` is an in-memory KV mock used by tests and examples.
     let client = MockKvTxnClient::new();
     let kv_store = Arc::new(KvStore::new(Box::new(client.clone()), 1, 1, 1, 4).await?);
-    let store_for_index: Arc<dyn Store> = kv_store.clone();
 
     let options = IndexOptions {
         rot_algorithm: RotAlgorithm::Matrix,
@@ -80,7 +79,15 @@ async fn demo() -> Result<()> {
         max_delete_attempts: IndexOptions::DEFAULT_MAX_DELETE_ATTEMPTS,
     };
 
-    let index = Index::new(store_for_index, 4, DistanceMetric::L2Squared, 42, options).await?;
+    let index = Index::new(
+        kv_store.clone(),
+        4,
+        DistanceMetric::L2Squared,
+        42,
+        options,
+        1, // vector column id in the base table.
+    )
+    .await?;
 
     // Insert in a transaction.
     kv_store
@@ -113,7 +120,6 @@ async fn demo() -> Result<()> {
                     let mut set = SearchSet::new();
                     set.max_results = 5;
                     set.include_vectors = false;
-                    set.return_original_vectors = false;
 
                     index
                         .search(
@@ -144,7 +150,7 @@ async fn demo() -> Result<()> {
 ## Important Runtime Notes
 
 - `SearchSet::max_results` defaults to `0`; set it explicitly before calling `pop_results()`.
-- `SearchSet::include_vectors` defaults to `true`. Set `include_vectors=false` (and typically `return_original_vectors=false`) when callers only need keys + distances.
+- `SearchSet::include_vectors` defaults to `false`. Interior results can include centroid vectors when enabled, but leaf results never include vectors—fetch base-table vectors when you need exact row vectors (rerank/return).
 - `SearchOptions::allow_fixups` defaults to `true`. For latency-sensitive read-only searches, set it to `false` to avoid enqueuing fixups on the hot path.
 - `IndexOptions` does not implement `Default`; provide all fields.
 - `Index::new` fills only a subset of zero values:

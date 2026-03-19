@@ -39,6 +39,8 @@ pub(crate) struct PersistedIndexConfig {
     pub(crate) dims: usize,
     pub(crate) distance_metric: String,
     pub(crate) seed: u64,
+    /// Base table vector column id.
+    pub(crate) vector_column_id: i64,
     pub(crate) index_options: IndexOptionsConfig,
 }
 

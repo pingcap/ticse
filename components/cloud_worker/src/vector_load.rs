@@ -10,7 +10,7 @@
 //! Chunk body format (little-endian):
 //! - Repeated records:
 //!   - `u16 handle_len`
-//!   - `handle_len` bytes: record handle (client-defined, typically row key)
+//!   - `handle_len` bytes: record handle (TiDB row-key suffix bytes)
 //!   - `dims * f32`: vector values (`NaN`/`Inf` rejected)
 //!
 //! Durability / recovery:
@@ -53,6 +53,7 @@ use spfresh::{
     Vector,
     index_manager::{ActiveIndex, IndexInitConfig, IndexKey, IndexManager, IndexManagerError},
     store::Store,
+    tikv_row_vector::{encode_table_row_key_prefix, validate_handle_bytes},
 };
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableSize},
@@ -76,7 +77,6 @@ use crate::{
         IndexOptionsConfig, PersistedIndexConfig, build_spfresh_index_options,
         parse_distance_metric, parse_rot_algorithm,
     },
-    spfresh_row_key::{encode_table_row_key_prefix, normalize_handle_bytes, validate_handle_bytes},
     worker_limiter::WorkerLimiter,
 };
 
@@ -327,6 +327,7 @@ struct InitTaskRequest {
     dims: usize,
     distance_metric: String,
     seed: u64,
+    vector_column_id: i64,
 
     #[serde(default)]
     index_options: IndexOptionsConfig,
@@ -842,6 +843,7 @@ impl VectorLoadManager {
                     dims: task.config.dims,
                     distance_metric: metric,
                     seed: task.config.seed,
+                    vector_column_id: task.config.vector_column_id,
                     options,
                     index_config_value,
                 },
@@ -1884,10 +1886,15 @@ fn normalize_persisted_config(req: &InitTaskRequest) -> Result<PersistedIndexCon
         return Err("max_partition_size must be >= 2".to_string());
     }
 
+    if req.vector_column_id <= 0 {
+        return Err("vector_column_id must be > 0".to_string());
+    }
+
     Ok(PersistedIndexConfig {
         dims: req.dims,
         distance_metric: req.distance_metric.clone(),
         seed: req.seed,
+        vector_column_id: req.vector_column_id,
         index_options: options,
     })
 }
@@ -1932,7 +1939,7 @@ fn parse_chunk_body(
         }
         let handle_bytes = buf.split_to(handle_len);
         validate_handle_bytes(row_prefix, handle_bytes.as_ref())?;
-        let handle = normalize_handle_bytes(row_prefix, handle_bytes)?;
+        let handle = handle_bytes;
         let vector_bytes = buf.split_to(vector_bytes);
         for val in vector_bytes.chunks_exact(4) {
             // IEEE754 f32: reject NaN/Inf by checking exponent bits are all ones.
@@ -2412,6 +2419,7 @@ mod tests {
             dims,
             distance_metric: "l2".to_string(),
             seed: 42,
+            vector_column_id: 2,
             index_options,
         }
     }
@@ -2472,15 +2480,15 @@ mod tests {
         validate_chunk_body(&body, dims, row_prefix.as_slice()).unwrap_err();
     }
 
-    #[test]
-    fn test_normalize_persisted_config_applies_defaults() {
-        let req = InitTaskRequest {
+    fn base_init_task_request() -> InitTaskRequest {
+        InitTaskRequest {
             keyspace_id: 1,
             table_id: 10,
             index_id: 3,
             dims: 4,
             distance_metric: "cosine".to_string(),
             seed: 42,
+            vector_column_id: 2,
             index_options: IndexOptionsConfig {
                 rot_algorithm: "none".to_string(),
                 min_partition_size: 0,
@@ -2491,7 +2499,12 @@ mod tests {
                 stalled_op_timeout_ms: 1,
                 max_insert_attempts: 0,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn test_normalize_persisted_config_applies_defaults() {
+        let req = base_init_task_request();
         let cfg = normalize_persisted_config(&req).unwrap();
         assert_eq!(
             cfg.index_options.min_partition_size,
@@ -2513,6 +2526,14 @@ mod tests {
             cfg.index_options.max_fixups,
             spfresh::fixup::processor::DEFAULT_MAX_FIXUPS
         );
+    }
+
+    #[test]
+    fn test_normalize_persisted_config_rejects_non_positive_vector_column_id() {
+        let mut req = base_init_task_request();
+        req.vector_column_id = 0;
+        let err = normalize_persisted_config(&req).unwrap_err();
+        assert_eq!(err, "vector_column_id must be > 0");
     }
 
     #[tokio::test]
@@ -2620,6 +2641,7 @@ mod tests {
             spfresh::DistanceMetric::L2Squared,
             42,
             options,
+            1,
         )
         .await
         .unwrap();
@@ -2693,6 +2715,7 @@ mod tests {
             spfresh::DistanceMetric::L2Squared,
             42,
             options,
+            1,
         )
         .await
         .unwrap();
@@ -2828,6 +2851,7 @@ mod tests {
             spfresh::DistanceMetric::L2Squared,
             42,
             options,
+            1,
         )
         .await
         .unwrap();
@@ -2869,6 +2893,7 @@ mod tests {
             spfresh::DistanceMetric::L2Squared,
             42,
             options,
+            1,
         )
         .await
         .unwrap();

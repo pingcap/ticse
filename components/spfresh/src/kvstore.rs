@@ -26,12 +26,13 @@ use crate::{
     index_meta::IndexMetaItem,
     kv_txn_client::{KvClientTxnTrait, KvTxnClientTrait},
     kvtxn::KvTxn,
-    partition::{MAX_PARTITION_SIZE, Partition, ROOT_KEY},
+    partition::{LeafRabitqPartition, MAX_PARTITION_SIZE, Partition, ROOT_KEY},
     partition_cache::PartitionCache,
     partition_meta::{
         INVALID_LEVEL, LEAF_LEVEL, LEVEL_LEN, Level, PARTITION_KEY_LEN, PartitionKey,
         PartitionMetadata, PartitionStateDetails,
     },
+    quantize::rabitq::{binary_code_len, decode_leaf_value_rabitq, ex_code_len},
     store::{MoveSourceBatch, PartitionMetadataToGet},
     store_error::{Error, Result, is_key_already_exists_error, map_other_error},
     txn::Txn,
@@ -278,6 +279,62 @@ pub struct KvStore {
 }
 
 impl KvStore {
+    /// Returns the `(keyspace_id, table_id, index_id)` identity for this store.
+    pub fn index_key(&self) -> IndexKey {
+        self.partition_cache_index_key
+    }
+
+    /// Fetches the current TiKV/PD timestamp.
+    pub async fn current_timestamp(&self) -> Result<Timestamp> {
+        self.client.current_timestamp().await
+    }
+
+    /// Starts a read-only snapshot transaction at `read_ts`.
+    pub async fn begin_snapshot(
+        &self,
+        read_ts: Timestamp,
+    ) -> Result<Box<dyn KvClientTxnTrait + Send>> {
+        self.client.begin_snapshot(read_ts).await
+    }
+
+    /// Writes raw KV pairs in a single transaction.
+    ///
+    /// This bypasses the SPFresh index key prefix and is intended for seeding
+    /// base-table rows in tests and other higher-level flows that need to write
+    /// non-index keys.
+    pub async fn batch_put_raw(&self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+
+        let mut txn = self.client.begin_txn().await?;
+        let res: Result<()> = async {
+            let mut mutations = Vec::with_capacity(pairs.len());
+            for (key, value) in pairs {
+                mutations.push(Mutation::Put(key.into(), value));
+            }
+            txn.batch_mutate(mutations).await?;
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                txn.commit().await?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes a single raw KV pair via [`Self::batch_put_raw`].
+    pub async fn put_raw(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        self.batch_put_raw(vec![(key, value)]).await
+    }
+
     #[inline]
     fn lock_partition_id_allocator(&self) -> std::sync::MutexGuard<'_, PartitionIdAllocator> {
         match self.partition_id_allocator.lock() {
@@ -518,6 +575,20 @@ impl KvStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn get_vector_value_for_tests(
+        &self,
+        partition_key: PartitionKey,
+        level: Level,
+        child_key: &ChildKey,
+    ) -> Result<Option<Vec<u8>>> {
+        let key: Key = encode_vector_key(&self.prefix, partition_key, child_key, level).into();
+        let mut txn = self.client.begin_txn().await?;
+        let value = txn.get(key).await;
+        let _ = txn.rollback().await;
+        value
+    }
+
     async fn allocate_partition_id_range(&self) -> Result<(PartitionKey, PartitionKey)> {
         let mut txn = self.client.begin_txn().await?;
         let value = match txn.get_for_update(self.max_partition_id_key.clone()).await {
@@ -753,24 +824,27 @@ impl crate::store::Store for KvStore {
                 )
                 .await?;
 
-            let mut vectors = Vec::with_capacity(scan_result.len());
-            let mut child_keys = Vec::with_capacity(scan_result.len());
-            let base_len = self.prefix.len() + PARTITION_KEY_LEN + LEVEL_LEN;
-            for tikv_client::KvPair(key, value) in scan_result {
-                // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
-                // Leaf partitions use raw primary key bytes; interior partitions use a u64
-                // child key.
-                let key_bytes: Vec<u8> = key.into();
-                let key_bytes = Bytes::from(key_bytes);
-                if key_bytes.len() < base_len {
-                    return Err(Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("invalid vector key length: {}", key_bytes.len()),
-                    ))));
-                }
+            let dims = self.empty_vec.as_ref().len();
+            let leaf_bin_len = binary_code_len(dims);
+            let leaf_ex_len = ex_code_len(dims);
+            let leaf_value_len = 12usize + leaf_bin_len + leaf_ex_len;
 
-                let key_suffix = key_bytes.slice(base_len..);
-                let child_key = if metadata.level != LEAF_LEVEL {
+            let base_len = self.prefix.len() + PARTITION_KEY_LEN + LEVEL_LEN;
+            if metadata.level != LEAF_LEVEL {
+                let mut vectors = Vec::with_capacity(scan_result.len());
+                let mut child_keys = Vec::with_capacity(scan_result.len());
+                for tikv_client::KvPair(key, value) in scan_result {
+                    // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
+                    let key_bytes: Vec<u8> = key.into();
+                    let key_bytes = Bytes::from(key_bytes);
+                    if key_bytes.len() < base_len {
+                        return Err(Error::Other(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid vector key length: {}", key_bytes.len()),
+                        ))));
+                    }
+
+                    let key_suffix = key_bytes.slice(base_len..);
                     // Partition key. Interior-partition child keys are always fixed-width.
                     if key_suffix.len() != PARTITION_KEY_LEN {
                         return Err(Error::Other(Box::new(std::io::Error::new(
@@ -784,24 +858,56 @@ impl crate::store::Store for KvStore {
                             .try_into()
                             .expect("key_suffix length checked above"),
                     );
-                    ChildKey::PartitionKey(pk)
-                } else {
-                    // Vector key
-                    ChildKey::VectorKey(key_suffix)
-                };
+                    let child_key = ChildKey::PartitionKey(pk);
 
-                let vector = decode_vector_value_owned(value).map_err(|e| {
+                    let vector = decode_vector_value_owned(value).map_err(|e| {
+                        Error::Other(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("failed to decode vector: {}", e),
+                        )))
+                    })?;
+                    vectors.push(vector);
+                    child_keys.push(child_key);
+                }
+                return Ok(Partition::new(metadata, vectors, child_keys));
+            }
+
+            let scan_len = scan_result.len();
+            let mut leaf_partition = LeafRabitqPartition::new_empty(dims);
+            leaf_partition.reserve(scan_len);
+            let mut child_keys = Vec::with_capacity(scan_len);
+            for tikv_client::KvPair(key, value) in scan_result {
+                // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
+                // Leaf partitions use raw primary key bytes.
+                let key_bytes: Vec<u8> = key.into();
+                let key_bytes = Bytes::from(key_bytes);
+                if key_bytes.len() < base_len {
+                    return Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid vector key length: {}", key_bytes.len()),
+                    ))));
+                }
+
+                let key_suffix = key_bytes.slice(base_len..);
+                let child_key = ChildKey::VectorKey(key_suffix);
+
+                let leaf_value = decode_leaf_value_rabitq(value.as_ref(), dims).map_err(|e| {
                     Error::Other(Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!("failed to decode vector: {}", e),
+                        format!("failed to decode leaf value: {e}"),
                     )))
                 })?;
-
-                vectors.push(vector);
+                leaf_partition.push_value(leaf_value);
                 child_keys.push(child_key);
             }
 
-            Ok(Partition::new(metadata, vectors, child_keys))
+            let leaf_bytes = (leaf_partition.len() as u64).saturating_mul(leaf_value_len as u64);
+            crate::metrics::SPFRESH_LEAF_QUANTIZED_BYTES.observe(leaf_bytes as f64);
+            Ok(Partition::new_leaf_rabitq(
+                metadata,
+                child_keys,
+                leaf_partition,
+            ))
         }
         .await;
         let _ = txn.rollback().await;
@@ -1163,7 +1269,11 @@ impl crate::store::Store for KvStore {
                 }
 
                 let key_bytes = Vec::from(key_bytes);
-                let value = encode_vector_value(vec.as_ref());
+                let value = if level == LEAF_LEVEL {
+                    crate::quantize::rabitq::encode_leaf_value_rabitq(vec.as_ref())
+                } else {
+                    encode_vector_value(vec.as_ref())
+                };
                 mutations.push(Mutation::Put(key, value));
                 existing_keys.insert(key_bytes);
             }
@@ -1820,7 +1930,7 @@ mod tests {
         store
             .run_transaction(Box::new(|txn| {
                 Box::pin(async move {
-                    let vec = Vector::copy_from_f32(&[1.0, 2.0]);
+                    let vec = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
                     let child_key = ChildKey::VectorKey(Bytes::from(vec![1]));
                     txn.add_to_partition(p_key_cloned, metadata.level, vec.as_ref(), child_key)
                         .await?;
@@ -1831,7 +1941,7 @@ mod tests {
             .unwrap();
 
         let part = store.try_get_partition(p_key).await.unwrap();
-        assert_eq!(part.vectors().len(), 1);
+        assert_eq!(part.count(), 1);
     }
 
     #[tokio::test]
@@ -1848,7 +1958,7 @@ mod tests {
         let res = store
             .run_transaction(Box::new(|txn| {
                 Box::pin(async move {
-                    let vec = Vector::copy_from_f32(&[1.0, 2.0]);
+                    let vec = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
                     let child_key = ChildKey::VectorKey(Bytes::from(vec![1]));
                     txn.add_to_partition(p_key_cloned, metadata.level, vec.as_ref(), child_key)
                         .await?;
@@ -1862,7 +1972,7 @@ mod tests {
         assert!(res.is_err());
 
         let part = store.try_get_partition(p_key).await.unwrap();
-        assert_eq!(part.vectors().len(), 0);
+        assert_eq!(part.count(), 0);
     }
 
     #[tokio::test]
@@ -2018,7 +2128,7 @@ mod tests {
         store
             .try_add_to_partition(
                 p_key,
-                &[Vector::copy_from_f32(&[1.0])],
+                &[Vector::copy_from_f32(&[1.0, 2.0, 3.0])],
                 &[ChildKey::VectorKey(Bytes::from(vec![1]))],
                 &metadata,
             )
@@ -2051,7 +2161,7 @@ mod tests {
         // Get
         let part = store.try_get_partition(p_key).await.unwrap();
         assert!(part.metadata().equal(&metadata));
-        assert_eq!(part.vectors().len(), 0);
+        assert_eq!(part.count(), 0);
         assert_eq!(part.child_keys().len(), 0);
     }
 
@@ -2066,9 +2176,9 @@ mod tests {
             .unwrap();
 
         let vectors = vec![
-            Vector::copy_from_f32(&[1.0]),
-            Vector::copy_from_f32(&[2.0]),
-            Vector::copy_from_f32(&[3.0]),
+            Vector::copy_from_f32(&[1.0, 2.0, 3.0]),
+            Vector::copy_from_f32(&[2.0, 3.0, 4.0]),
+            Vector::copy_from_f32(&[3.0, 4.0, 5.0]),
         ];
         let child_keys = vec![
             ChildKey::VectorKey(Bytes::from(vec![1])),
@@ -2082,7 +2192,8 @@ mod tests {
 
         let part = store.try_get_partition(p_key).await.unwrap();
         assert_eq!(part.child_keys(), child_keys.as_slice());
-        assert_eq!(part.vectors(), vectors.as_slice());
+        assert_eq!(part.count(), vectors.len());
+        assert!(part.vectors().is_empty());
     }
 
     #[tokio::test]
@@ -2135,6 +2246,52 @@ mod tests {
 
         let res = store.try_get_partition(p_key).await;
         assert!(matches!(res, Err(Error::Other(_))));
+    }
+
+    #[tokio::test]
+    async fn test_try_get_partition_rejects_invalid_leaf_value_encoding() {
+        let client = MockKvTxnClient::new();
+        let store = KvStore::new(Box::new(client.clone()), 1, 1, 1, 3)
+            .await
+            .unwrap();
+
+        let p_key = 1;
+        let metadata = new_metadata_for_test(p_key);
+        store
+            .try_create_empty_partition(p_key, &metadata)
+            .await
+            .unwrap();
+
+        // Write a RaBitQ-encoded leaf entry via the store API.
+        let vector = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
+        let child_key = ChildKey::VectorKey(Bytes::from(vec![1]));
+        store
+            .try_add_to_partition(
+                p_key,
+                std::slice::from_ref(&vector),
+                std::slice::from_ref(&child_key),
+                &metadata,
+            )
+            .await
+            .unwrap();
+
+        // Inject an invalid leaf value encoding for a different key.
+        let invalid_key = ChildKey::VectorKey(Bytes::from(vec![2]));
+        let key: tikv_client::Key =
+            crate::encoding::encode_vector_key(&store.prefix, p_key, &invalid_key, metadata.level)
+                .into();
+        let value =
+            crate::encoding::encode_vector_value(crate::VectorRef::from_f32(&[4.0, 5.0, 6.0]));
+        client.data.lock().unwrap().insert(key, value);
+
+        let res = store.try_get_partition(p_key).await;
+        match res {
+            Err(Error::Other(e)) => {
+                assert!(e.to_string().contains("leaf value length mismatch"));
+            }
+            Err(e) => panic!("expected leaf-encoding error, got {}", e),
+            Ok(_) => panic!("expected leaf-encoding error, got Ok"),
+        }
     }
 
     #[tokio::test]
@@ -2315,7 +2472,7 @@ mod tests {
             .await
             .unwrap();
 
-        let vectors = [Vector::copy_from_f32(&[1.0])];
+        let vectors = [Vector::copy_from_f32(&[1.0, 2.0, 3.0])];
         let child_keys = [ChildKey::VectorKey(Bytes::from(vec![1]))];
 
         // Add
@@ -2325,7 +2482,7 @@ mod tests {
             .unwrap();
         assert!(added);
         let part = store.try_get_partition(p_key).await.unwrap();
-        assert_eq!(part.vectors().len(), 1);
+        assert_eq!(part.count(), 1);
 
         // Add again, should return false
         let added = store
@@ -2341,7 +2498,7 @@ mod tests {
             .unwrap();
         assert!(removed);
         let part = store.try_get_partition(p_key).await.unwrap();
-        assert_eq!(part.vectors().len(), 0);
+        assert_eq!(part.count(), 0);
 
         // Remove again, should return false
         let removed = store
@@ -2368,8 +2525,8 @@ mod tests {
             .await
             .unwrap();
 
-        let vec1 = Vector::copy_from_f32(&[1.0]);
-        let vec2 = Vector::copy_from_f32(&[2.0]);
+        let vec1 = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
+        let vec2 = Vector::copy_from_f32(&[2.0, 3.0, 4.0]);
         let key1 = ChildKey::VectorKey(Bytes::from(vec![1]));
         let key2 = ChildKey::VectorKey(Bytes::from(vec![2]));
 
@@ -2396,9 +2553,9 @@ mod tests {
         assert_eq!(moved, 2);
 
         let part1 = store.try_get_partition(p_key1).await.unwrap();
-        assert_eq!(part1.vectors().len(), 0);
+        assert_eq!(part1.count(), 0);
         let part2 = store.try_get_partition(p_key2).await.unwrap();
-        assert_eq!(part2.vectors().len(), 2);
+        assert_eq!(part2.count(), 2);
 
         let moved_again = store
             .try_move_vectors(
@@ -2436,8 +2593,8 @@ mod tests {
             .await
             .unwrap();
 
-        let vec1 = Vector::copy_from_f32(&[1.0]);
-        let vec2 = Vector::copy_from_f32(&[2.0]);
+        let vec1 = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
+        let vec2 = Vector::copy_from_f32(&[2.0, 3.0, 4.0]);
         let key1 = ChildKey::VectorKey(Bytes::from(vec![11]));
         let key2 = ChildKey::VectorKey(Bytes::from(vec![22]));
         store
@@ -2476,11 +2633,11 @@ mod tests {
         assert_eq!(moved, 2);
 
         let source1_partition = store.try_get_partition(source1).await.unwrap();
-        assert_eq!(source1_partition.vectors().len(), 0);
+        assert_eq!(source1_partition.count(), 0);
         let source2_partition = store.try_get_partition(source2).await.unwrap();
-        assert_eq!(source2_partition.vectors().len(), 0);
+        assert_eq!(source2_partition.count(), 0);
         let target_partition = store.try_get_partition(target).await.unwrap();
-        assert_eq!(target_partition.vectors().len(), 2);
+        assert_eq!(target_partition.count(), 2);
     }
 
     #[tokio::test]
@@ -2511,8 +2668,8 @@ mod tests {
             .await
             .unwrap();
 
-        let vec1 = Vector::copy_from_f32(&[1.0]);
-        let vec2 = Vector::copy_from_f32(&[2.0]);
+        let vec1 = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
+        let vec2 = Vector::copy_from_f32(&[2.0, 3.0, 4.0]);
         let key1 = ChildKey::VectorKey(Bytes::from(vec![31]));
         let key2 = ChildKey::VectorKey(Bytes::from(vec![32]));
         store
@@ -2564,7 +2721,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_move_vectors_reuses_source_value_bytes() {
-        let store = new_mock_store().await;
+        let client = MockKvTxnClient::new();
+        let store = KvStore::new(Box::new(client.clone()), 1, 1, 1, 3)
+            .await
+            .unwrap();
         let p_key1 = 1;
         let p_key2 = 2;
         let metadata1 = new_metadata_for_test(p_key1);
@@ -2579,8 +2739,8 @@ mod tests {
             .await
             .unwrap();
 
-        let source_vec = Vector::copy_from_f32(&[1.0]);
-        let mismatched_vec = Vector::copy_from_f32(&[9.0]);
+        let source_vec = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
+        let mismatched_vec = Vector::copy_from_f32(&[9.0, 8.0, 7.0]);
         let key = ChildKey::VectorKey(Bytes::from(vec![99]));
 
         store
@@ -2592,6 +2752,18 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let source_vector_key: Key =
+            crate::encoding::encode_vector_key(&store.prefix, p_key1, &key, metadata1.level).into();
+        let target_vector_key: Key =
+            crate::encoding::encode_vector_key(&store.prefix, p_key2, &key, metadata2.level).into();
+        let source_value_before = client
+            .data
+            .lock()
+            .unwrap()
+            .get(&source_vector_key)
+            .cloned()
+            .expect("source value missing");
 
         let mismatched_ref = mismatched_vec.as_ref();
         let moved = store
@@ -2606,15 +2778,25 @@ mod tests {
             .unwrap();
         assert_eq!(moved, 1);
 
-        let target = store.try_get_partition(p_key2).await.unwrap();
-        assert_eq!(target.vectors().len(), 1);
-        assert_eq!(target.vectors()[0], source_vec);
-        assert_ne!(target.vectors()[0], mismatched_vec);
+        let target_value_after = client
+            .data
+            .lock()
+            .unwrap()
+            .get(&target_vector_key)
+            .cloned()
+            .expect("target value missing");
+        assert_eq!(target_value_after, source_value_before);
+
+        let mismatched_encoded = crate::quantize::rabitq::encode_leaf_value_rabitq(mismatched_ref);
+        assert_ne!(target_value_after, mismatched_encoded);
     }
 
     #[tokio::test]
     async fn test_try_copy_vectors_by_child_keys_reuses_source_value_bytes() {
-        let store = new_mock_store().await;
+        let client = MockKvTxnClient::new();
+        let store = KvStore::new(Box::new(client.clone()), 1, 1, 1, 3)
+            .await
+            .unwrap();
         let source_partition_key = 1;
         let target_partition_key = 2;
         let source_metadata = new_metadata_for_test(source_partition_key);
@@ -2629,7 +2811,7 @@ mod tests {
             .await
             .unwrap();
 
-        let source_vec = Vector::copy_from_f32(&[1.0]);
+        let source_vec = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
         let key = ChildKey::VectorKey(Bytes::from(vec![7]));
         store
             .try_add_to_partition(
@@ -2640,6 +2822,28 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let source_vector_key: Key = crate::encoding::encode_vector_key(
+            &store.prefix,
+            source_partition_key,
+            &key,
+            source_metadata.level,
+        )
+        .into();
+        let target_vector_key: Key = crate::encoding::encode_vector_key(
+            &store.prefix,
+            target_partition_key,
+            &key,
+            target_metadata.level,
+        )
+        .into();
+        let source_value_before = client
+            .data
+            .lock()
+            .unwrap()
+            .get(&source_vector_key)
+            .cloned()
+            .expect("source value missing");
 
         let copied = store
             .try_copy_vectors_by_child_keys(
@@ -2652,18 +2856,21 @@ mod tests {
             .unwrap();
         assert_eq!(copied, 1);
 
-        let source = store.try_get_partition(source_partition_key).await.unwrap();
-        assert_eq!(source.vectors().len(), 1);
-        let target = store.try_get_partition(target_partition_key).await.unwrap();
-        assert_eq!(target.vectors().len(), 1);
-        assert_eq!(target.vectors()[0], source_vec);
+        let target_value_after = client
+            .data
+            .lock()
+            .unwrap()
+            .get(&target_vector_key)
+            .cloned()
+            .expect("target value missing");
+        assert_eq!(target_value_after, source_value_before);
 
         let copied_again = store
             .try_copy_vectors_by_child_keys(
                 source_partition_key,
                 target_partition_key,
                 std::slice::from_ref(&key),
-                target.metadata(),
+                &target_metadata,
             )
             .await
             .unwrap();
@@ -2688,8 +2895,8 @@ mod tests {
             .unwrap();
 
         let key = ChildKey::VectorKey(Bytes::from(vec![9]));
-        let source_vec = Vector::copy_from_f32(&[1.0]);
-        let target_vec = Vector::copy_from_f32(&[9.0]);
+        let source_vec = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
+        let target_vec = Vector::copy_from_f32(&[9.0, 8.0, 7.0]);
         store
             .try_add_to_partition(
                 source_partition_key,
@@ -2720,9 +2927,26 @@ mod tests {
             .unwrap();
         assert_eq!(copied, 0);
 
-        let target = store.try_get_partition(target_partition_key).await.unwrap();
-        assert_eq!(target.vectors().len(), 1);
-        assert_eq!(target.vectors()[0], target_vec);
+        let target_vector_key: Key = crate::encoding::encode_vector_key(
+            &store.prefix,
+            target_partition_key,
+            &key,
+            target_metadata.level,
+        )
+        .into();
+        let target_value_after = store
+            .client
+            .begin_txn()
+            .await
+            .unwrap()
+            .get(target_vector_key.clone())
+            .await
+            .unwrap()
+            .expect("target value missing");
+
+        let expected_target_value =
+            crate::quantize::rabitq::encode_leaf_value_rabitq(target_vec.as_ref());
+        assert_eq!(target_value_after, expected_target_value);
     }
 
     #[tokio::test]
@@ -2746,7 +2970,7 @@ mod tests {
             .await
             .unwrap();
 
-        let vec = Vector::copy_from_f32(&[1.0]);
+        let vec = Vector::copy_from_f32(&[1.0, 2.0, 3.0]);
         let child_key = ChildKey::VectorKey(Bytes::from(vec![42]));
         store
             .try_add_to_partition(p_key2, &[vec.clone()], &[child_key.clone()], &metadata2)
@@ -2781,7 +3005,10 @@ mod tests {
             .await
             .unwrap();
 
-        let vectors = [Vector::copy_from_f32(&[1.0]), Vector::copy_from_f32(&[2.0])];
+        let vectors = [
+            Vector::copy_from_f32(&[1.0, 2.0, 3.0]),
+            Vector::copy_from_f32(&[2.0, 3.0, 4.0]),
+        ];
         let child_keys = [
             ChildKey::VectorKey(Bytes::from(vec![1])),
             ChildKey::VectorKey(Bytes::from(vec![2])),
@@ -2792,7 +3019,7 @@ mod tests {
             .unwrap();
 
         let part = store.try_get_partition(p_key).await.unwrap();
-        assert_eq!(part.vectors().len(), 2);
+        assert_eq!(part.count(), 2);
 
         let count = store
             .try_clear_partition(p_key, part.metadata())
@@ -2801,6 +3028,6 @@ mod tests {
         assert_eq!(count, 2);
 
         let part = store.try_get_partition(p_key).await.unwrap();
-        assert_eq!(part.vectors().len(), 0);
+        assert_eq!(part.count(), 0);
     }
 }

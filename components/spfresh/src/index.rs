@@ -17,6 +17,7 @@ use crate::{
     DistanceMetric, VectorRef,
     childkey::ChildKey,
     fixup::processor::{DEFAULT_MAX_FIXUPS, FixupProcessor},
+    kvstore::KvStore,
     partition::{KeyBytes, ROOT_KEY},
     partition_meta::{
         INVALID_KEY, INVALID_LEVEL, LEAF_LEVEL, Level, PartitionKey, PartitionState,
@@ -81,36 +82,6 @@ fn routing_distance_for_centroid(
     };
 
     if d1 <= d2 { target1 } else { target2 }
-}
-
-/// Helper function to decode an encoded vector and apply a function to it.
-fn with_transformed_vector_ref<R>(
-    encoded: &[u8],
-    scratch: &mut Vec<f32>,
-    f: impl FnOnce(VectorRef<'_>) -> R,
-) -> Result<R> {
-    let f32_len = std::mem::size_of::<f32>();
-    if encoded.len() % f32_len != 0 {
-        return Err(Error::Other(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "vector value length {} not divisible by {}",
-                encoded.len(),
-                f32_len
-            ),
-        ))));
-    }
-
-    if let Ok(f32_data) = bytemuck::try_cast_slice::<u8, f32>(encoded) {
-        return Ok(f(VectorRef::from_f32(f32_data)));
-    }
-
-    scratch.clear();
-    scratch.reserve(encoded.len() / f32_len);
-    for chunk in encoded.chunks_exact(f32_len) {
-        scratch.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    Ok(f(VectorRef::from_f32(scratch.as_slice())))
 }
 
 /// Helper struct for batch insert routing
@@ -332,23 +303,26 @@ impl IndexOptions {
 ///
 /// Each partition contains a cluster of vectors (typically ~100 vectors)
 /// grouped around a centroid within the K-means tree. A metadata record stores
-/// the centroid and tracks the partition's current state. Leaf partitions
-/// reference primary index rows and store the full vectors. Interior partitions
-/// reference child partitions at the next level down and store those
-/// partitions' centroids.
+/// the centroid (mean centroid in storage/ROT space) and tracks the partition's
+/// current state.
+///
+/// - Leaf partitions reference base-table rows via [`ChildKey::VectorKey`] and
+///   store quantized leaf payloads in storage/ROT space (currently RaBitQ7).
+///   Leaf search distances are approximate; callers that need exact top-k must
+///   rerank by fetching original vectors from the base table.
+/// - Interior partitions reference child partitions via
+///   [`ChildKey::PartitionKey`] and store routing centroids as raw `f32` bytes.
+///   For spherical metrics (Cosine/InnerProduct), routing centroids are stored
+///   as unit vectors.
 ///
 /// The index supports multiple distance metrics: L2Squared, Cosine, and
 /// InnerProduct. Normalization behavior varies by metric:
 ///
-///   - Cosine: Both leaf and centroid vectors are normalized before
-///     quantization since cosine similarity is magnitude-agnostic and more
-///     efficient with unit vectors. Query vectors are also normalized for
-///     similar reasons.
-///   - InnerProduct: Only centroid vectors are normalized before quantization.
-///     This converts mean centroids to spherical centroids, preventing
-///     high-magnitude centroids from attracting disproportionate numbers of
-///     vectors to their partitions.
-///   - L2Squared: No normalization is applied.
+///   - Cosine: vectors are unit-normalized in storage/ROT space; routing
+///     centroids are stored as unit vectors.
+///   - InnerProduct: routing centroids are stored as unit vectors (spherical
+///     centroids) to avoid magnitude skew during routing.
+///   - L2Squared: no normalization is applied.
 ///
 /// All query and data vectors undergo random orthogonal transformation (ROT)
 /// before searching or storage. This redistributes skew more evenly across
@@ -363,9 +337,17 @@ pub struct Index {
     pub options: IndexOptions,
     /// Storage implementation used to persist partitions and metadata.
     pub store: Arc<dyn Store>,
+    /// Concrete TiKV-backed store used by this index instance.
+    ///
+    /// This is used for base-table row lookups when exact vectors are required
+    /// by background maintenance code (e.g. split/merge fixups for quantized
+    /// leaf partitions).
+    pub(crate) kv_store: Arc<KvStore>,
     dims: usize,
     distance_metric: DistanceMetric,
     rot: RandomOrthoTransformer,
+    pub(crate) table_row_key_prefix: Vec<u8>,
+    pub(crate) vector_column_id: i64,
 
     shutdown: CancellationToken,
     fixup_close_tx: watch::Sender<()>,
@@ -590,15 +572,23 @@ impl<'txn> UpdateFn<'txn> for SearchForDeleteUpdater {
 impl Index {
     /// Creates a new index instance backed by the provided [`Store`].
     pub async fn new(
-        store: Arc<dyn Store>,
+        kv_store: Arc<KvStore>,
         dims: usize,
         distance_metric: DistanceMetric,
         seed: u64,
         mut options: IndexOptions,
+        vector_column_id: i64,
     ) -> anyhow::Result<Arc<Self>> {
         if dims == 0 {
             return Err(anyhow::anyhow!("dims must be > 0, got: {}", dims));
         }
+
+        let store: Arc<dyn Store> = kv_store.clone();
+        let index_key = kv_store.index_key();
+        let table_row_key_prefix = crate::tikv_row_vector::encode_table_row_key_prefix(
+            index_key.keyspace_id,
+            index_key.table_id,
+        );
 
         options.fill_zero_defaults();
         if options.max_partition_size < 2 {
@@ -639,9 +629,12 @@ impl Index {
         let index = Arc::new_cyclic(|weak| Index {
             options,
             store,
+            kv_store: kv_store.clone(),
             dims,
             distance_metric,
             rot,
+            table_row_key_prefix,
+            vector_column_id,
             shutdown: shutdown.clone(),
             fixup_close_tx,
             fixup_close_rx,
@@ -690,8 +683,11 @@ impl Index {
     //
     // Query and data vectors are assumed to be normalized when calculating Cosine
     // distances.
-    #[cfg(test)]
-    pub fn transform_vector(&self, original: VectorRef<'_>, randomized: &mut [f32]) -> Result<()> {
+    pub(crate) fn transform_vector(
+        &self,
+        original: VectorRef<'_>,
+        randomized: &mut [f32],
+    ) -> Result<()> {
         use crate::vector::normalize_in_place;
 
         if original.len() != self.dims || randomized.len() != self.dims {
@@ -845,6 +841,12 @@ impl Index {
             // We store already-encoded vector values so we can avoid re-running ROT
             // + normalization a second time during the write phase.
             let mut routed: BTreeMap<PartitionKey, RoutedPartitionBatch> = BTreeMap::new();
+            // Keep the original (pre-ROT) vectors around for reroute. When a
+            // batch insert write attempt races with split/merge state
+            // transitions, we must reroute records through fresh searches or
+            // split-target centroids. Reroute should use the original vectors
+            // instead of decoding approximate vectors from encoded leaf bytes.
+            let mut original_by_child_key: HashMap<ChildKey, crate::Vector> = HashMap::new();
             {
                 let _route_timer =
                     crate::metrics::SPFRESH_BATCH_INSERT_ROUTE_DURATION_SECONDS.start_timer();
@@ -871,7 +873,10 @@ impl Index {
                             )))
                         })?;
                     let partition_key = result.child_key.to_partition_key()?;
-                    let value = crate::encoding::encode_vector_value(ctx.query.transformed());
+                    let value =
+                        crate::quantize::rabitq::encode_leaf_value_rabitq(ctx.query.transformed());
+                    let child_key = ChildKey::VectorKey(key);
+                    original_by_child_key.insert(child_key.clone(), vec);
                     let entry =
                         routed
                             .entry(partition_key)
@@ -879,7 +884,7 @@ impl Index {
                                 parent_partition_key: result.parent_partition_key,
                                 records: Vec::new(),
                             });
-                    entry.records.push((ChildKey::VectorKey(key), value));
+                    entry.records.push((child_key, value));
                 }
             }
 
@@ -890,7 +895,6 @@ impl Index {
             // routing phase succeeded. Ensure we can always perform at least one
             // reroute attempt after the first write attempt.
             let mut remaining_attempts = self.options.max_insert_attempts.max(2);
-            let mut decode_scratch = Vec::new();
 
             loop {
                 // Keep ordering stable so fixup scheduling is deterministic (important for
@@ -1005,7 +1009,7 @@ impl Index {
                                     parent_partition_key,
                                     records,
                                     state_details.as_ref(),
-                                    &mut decode_scratch,
+                                    &original_by_child_key,
                                 )
                                 .await?
                             {
@@ -1018,9 +1022,8 @@ impl Index {
                                         ctx,
                                         &mut routed,
                                         &mut reroute_updater,
-                                        parent_partition_key,
                                         records,
-                                        &mut decode_scratch,
+                                        &original_by_child_key,
                                     )
                                     .await?;
                                 }
@@ -1057,7 +1060,7 @@ impl Index {
         parent_partition_key: PartitionKey,
         records: Vec<(ChildKey, Vec<u8>)>,
         state_details: Option<&PartitionStateDetails>,
-        decode_scratch: &mut Vec<f32>,
+        original_by_child_key: &HashMap<ChildKey, crate::Vector>,
     ) -> Result<Option<Vec<(ChildKey, Vec<u8>)>>> {
         let Some(state_details) = state_details else {
             return Ok(Some(records));
@@ -1079,17 +1082,22 @@ impl Index {
         match (centroid1, centroid2) {
             (Ok(c1), Ok(c2)) => {
                 for (child_key, value) in records {
-                    let target =
-                        with_transformed_vector_ref(&value, decode_scratch, |query_vector| {
-                            routing_distance_for_centroid(
-                                ctx.distance_metric,
-                                query_vector,
-                                c1.as_ref(),
-                                c2.as_ref(),
-                                target1,
-                                target2,
-                            )
-                        })?;
+                    let original = original_by_child_key.get(&child_key).ok_or_else(|| {
+                        Error::Other(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "missing original vector for batch_insert reroute",
+                        )))
+                    })?;
+                    ctx.query
+                        .init_for_insert(ctx.distance_metric, original.as_ref(), &self.rot);
+                    let target = routing_distance_for_centroid(
+                        ctx.distance_metric,
+                        ctx.query.transformed(),
+                        c1.as_ref(),
+                        c2.as_ref(),
+                        target1,
+                        target2,
+                    );
 
                     let entry = routed
                         .entry(target)
@@ -1120,14 +1128,18 @@ impl Index {
         ctx: &mut Context<'_>,
         routed: &mut std::collections::BTreeMap<PartitionKey, RoutedPartitionBatch>,
         reroute_updater: &mut BatchInsertRouteUpdater,
-        _parent_partition_key: PartitionKey,
         records: Vec<(ChildKey, Vec<u8>)>,
-        decode_scratch: &mut Vec<f32>,
+        original_by_child_key: &HashMap<ChildKey, crate::Vector>,
     ) -> Result<()> {
         for (child_key, value) in records {
-            with_transformed_vector_ref(&value, decode_scratch, |query_vector| {
-                ctx.query.init_transformed(query_vector);
+            let original = original_by_child_key.get(&child_key).ok_or_else(|| {
+                Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing original vector for batch_insert reroute",
+                )))
             })?;
+            ctx.query
+                .init_for_insert(ctx.distance_metric, original.as_ref(), &self.rot);
 
             let result = self
                 .search_for_update_helper(
@@ -1250,15 +1262,12 @@ impl Index {
                 self.start_fixup_workers().await;
             }
             self.setup_context(ctx, LEAF_LEVEL, options);
-            if search_set.include_vectors && search_set.return_original_vectors {
-                ctx.query
-                    .init_original(self.distance_metric, vec, &self.rot);
-            } else {
-                // When leaf vectors are returned in ROT space (or omitted entirely),
-                // the original query representation is not required.
-                ctx.query
-                    .init_for_insert(self.distance_metric, vec, &self.rot);
-            }
+            // Search operates in storage/ROT space. When callers need original
+            // row vectors (for exact distances / projection), they should fetch
+            // them from TiKV using the row key/handle instead of relying on
+            // quantized leaf payload reconstruction.
+            ctx.query
+                .init_for_insert(self.distance_metric, vec, &self.rot);
             self.search_helper(ctx, search_set).await
         }
         .await;
@@ -1639,7 +1648,6 @@ impl Index {
         // through the search pipeline (leaf vectors / interior centroids).
         ctx.temp_search_set.include_vectors = false;
         ctx.query.set_leaf_vectors_randomized(true);
-        ctx.temp_search_set.max_extra_results = 0;
         if ctx.for_insert {
             ctx.temp_search_set.max_results = 1;
             ctx.temp_search_set.match_key = None;
@@ -1894,9 +1902,8 @@ impl Index {
         let mut searcher = std::mem::take(&mut ctx.searcher);
 
         search_set.clear();
-        ctx.query.set_leaf_vectors_randomized(
-            !(search_set.include_vectors && search_set.return_original_vectors),
-        );
+        // Leaf vectors (when returned) are in storage/ROT space.
+        ctx.query.set_leaf_vectors_randomized(true);
         searcher.init();
 
         let search_res = searcher.next(self, ctx, search_set).await;
@@ -2039,7 +2046,9 @@ mod tests {
         kvstore::KvStore,
         partition::ROOT_KEY,
         partition_meta::{LEAF_LEVEL, PartitionMetadata, PartitionStateDetails, SECOND_LEVEL},
-        test_util::{drain_search_set, new_mock_store_arc, search_set_with_limit},
+        test_util::{
+            drain_search_set, new_mock_store_arc, put_base_table_vector_row, search_set_with_limit,
+        },
     };
 
     #[test]
@@ -2103,6 +2112,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(false, 0),
+            1,
         )
         .await
         .unwrap();
@@ -2252,6 +2262,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -2357,6 +2368,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -2382,7 +2394,7 @@ mod tests {
         options.min_partition_size = 10;
         options.max_partition_size = 4;
 
-        let err = match Index::new(store, 1, DistanceMetric::L2Squared, 0, options).await {
+        let err = match Index::new(store, 1, DistanceMetric::L2Squared, 0, options, 1).await {
             Ok(_) => panic!("expected invalid min/max partition size config to fail"),
             Err(err) => err,
         };
@@ -2403,6 +2415,7 @@ mod tests {
             DistanceMetric::Cosine,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -2431,7 +2444,7 @@ mod tests {
         let store = new_mock_store_arc(2).await;
         let mut options = IndexOptions::new_deterministic(true, 1);
         options.rot_algorithm = RotAlgorithm::Matrix;
-        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 7, options)
+        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 7, options, 1)
             .await
             .unwrap();
 
@@ -2470,17 +2483,15 @@ mod tests {
             .await
             .unwrap();
 
-        let root = store.try_get_partition(ROOT_KEY).await.unwrap();
-        assert_eq!(root.vectors().len(), 1);
-        let stored = &root.vectors()[0];
-        for (stored_value, expected_value) in stored.iter().zip(transformed.iter()) {
-            assert!(
-                (stored_value - expected_value).abs() < 1e-6,
-                "stored value {:?} did not match transformed {:?}",
-                stored_value,
-                expected_value
-            );
-        }
+        let child_key = ChildKey::VectorKey(Bytes::from(vec![1]));
+        let stored_value = store
+            .get_vector_value_for_tests(ROOT_KEY, LEAF_LEVEL, &child_key)
+            .await
+            .unwrap()
+            .expect("stored value missing");
+        let expected_value =
+            crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&transformed));
+        assert_eq!(stored_value, expected_value);
 
         let results = store
             .run_transaction_typed({
@@ -2489,6 +2500,7 @@ mod tests {
                     Box::pin(async move {
                         let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         let mut search_set = search_set_with_limit(1);
+                        search_set.include_vectors = true;
                         index
                             .search(
                                 &mut ctx,
@@ -2504,108 +2516,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
-        let result_vector = results[0].vector.as_ref().expect("expected vector");
-        for (value, expected) in result_vector.iter().zip(original.iter()) {
-            assert!(
-                (value - expected).abs() < 1e-5,
-                "search result value {:?} did not match original {:?}",
-                value,
-                expected
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_leaf_exact_distances_work_with_randomized_results() {
-        let store = new_mock_store_arc(3).await;
-        let mut options = IndexOptions::new_deterministic(true, 1);
-        options.rot_algorithm = RotAlgorithm::Matrix;
-        let index = Index::new(store.clone(), 3, DistanceMetric::L2Squared, 7, options)
-            .await
-            .unwrap();
-
-        let query = [1.0f32, 2.0f32, 3.0f32];
-        let other = [2.0f32, 2.0f32, 3.0f32];
-
-        store
-            .run_transaction_typed({
-                let index = index.clone();
-                move |txn| {
-                    Box::pin(async move {
-                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
-
-                        index
-                            .insert(&mut ctx, VectorRef::from_f32(&query), Bytes::from(vec![1]))
-                            .await?;
-                        index
-                            .insert(&mut ctx, VectorRef::from_f32(&other), Bytes::from(vec![2]))
-                            .await?;
-
-                        let mut search_set = search_set_with_limit(2);
-                        search_set.return_original_vectors = false;
-
-                        index
-                            .search(
-                                &mut ctx,
-                                VectorRef::from_f32(&query),
-                                &mut search_set,
-                                SearchOptions::default(),
-                            )
-                            .await?;
-
-                        let mut results = drain_search_set(&mut search_set);
-                        assert_eq!(results.len(), 2);
-
-                        // Leaf vectors should be randomized when returning in ROT space.
-                        for result in &results {
-                            let vector = result.vector.as_ref().expect("expected vector");
-                            let mut recovered = vec![0.0f32; 3];
-                            index
-                                .unrandomize_vector(vector.as_ref(), &mut recovered)
-                                .unwrap();
-                            let expected = match result.child_key {
-                                ChildKey::VectorKey(ref key) if key.as_ref() == [1] => &query,
-                                ChildKey::VectorKey(ref key) if key.as_ref() == [2] => &other,
-                                _ => panic!("unexpected child key: {:?}", result.child_key),
-                            };
-                            for (a, b) in recovered.iter().zip(expected.iter()) {
-                                assert!((a - b).abs() < 1e-3, "unexpected recovered vector");
-                            }
-                        }
-
-                        // Exact distance computation should operate in ROT space for
-                        // randomized leaf vectors.
-                        for result in &mut results {
-                            result.query_distance = 0.0;
-                            result.error_bound = 123.0;
-                        }
-                        ctx.query
-                            .compute_exact_distances(
-                                DistanceMetric::L2Squared,
-                                LEAF_LEVEL,
-                                &mut results,
-                            )
-                            .unwrap();
-
-                        for result in &results {
-                            match result.child_key {
-                                ChildKey::VectorKey(ref key) if key.as_ref() == [1] => {
-                                    assert!((result.query_distance - 0.0).abs() < 1e-6);
-                                }
-                                ChildKey::VectorKey(ref key) if key.as_ref() == [2] => {
-                                    assert!((result.query_distance - 1.0).abs() < 1e-6);
-                                }
-                                _ => panic!("unexpected child key: {:?}", result.child_key),
-                            }
-                            assert_eq!(result.error_bound, 0.0);
-                        }
-
-                        Ok(())
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        assert_eq!(results[0].child_key, child_key);
+        assert!(results[0].vector.is_none());
     }
 
     #[tokio::test]
@@ -2617,6 +2529,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -2681,6 +2594,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -2804,6 +2718,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -2913,6 +2828,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -2952,6 +2868,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -2985,6 +2902,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -3041,7 +2959,7 @@ mod tests {
         let mut opts = IndexOptions::new_deterministic(true, 0);
         opts.max_partition_size = 2;
         opts.min_partition_size = 2;
-        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
 
@@ -3167,7 +3085,7 @@ mod tests {
         let mut opts = IndexOptions::new_deterministic(false, 0);
         opts.max_partition_size = 2;
         opts.min_partition_size = 2;
-        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
 
@@ -3252,7 +3170,7 @@ mod tests {
         let mut opts = IndexOptions::new_deterministic(true, 0);
         opts.max_partition_size = 2;
         opts.min_partition_size = 2;
-        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
 
@@ -3318,13 +3236,16 @@ mod tests {
         opts.max_partition_size = 4;
         opts.min_partition_size = 2;
 
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
 
         // Insert 4 vectors in separate transactions so the root is eligible for
         // splitting without enqueuing split fixups via the per-insert check.
         for i in 0..4u8 {
+            put_base_table_vector_row(store.as_ref(), 1, &[i], &[i as f32])
+                .await
+                .unwrap();
             store
                 .run_transaction_typed({
                     let index = index.clone();
@@ -3484,12 +3405,15 @@ mod tests {
         let mut opts = IndexOptions::new_deterministic(true, 1);
         opts.max_partition_size = 4;
         opts.min_partition_size = 2;
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
 
         // Seed data so the root can be split into multiple leaf partitions.
         for i in 0..4u8 {
+            put_base_table_vector_row(store.as_ref(), 1, &[i], &[i as f32])
+                .await
+                .unwrap();
             store
                 .run_transaction_typed({
                     let index = index.clone();
@@ -3545,6 +3469,17 @@ mod tests {
             pk_a, pk_b,
             "expected probe vectors to route to different leaf partitions"
         );
+
+        for (key, vec) in [
+            (10u8, [0.0f32]),
+            (11u8, [3.0f32]),
+            (12u8, [3.0f32]),
+            (13u8, [0.0f32]),
+        ] {
+            put_base_table_vector_row(store.as_ref(), 1, &[key], &vec)
+                .await
+                .unwrap();
+        }
 
         // Run two concurrent batch inserts that *would* deadlock if batch_insert
         // acquired partition locks in record order.
@@ -3624,7 +3559,7 @@ mod tests {
     async fn test_insert_blocks_when_root_metadata_locked() {
         let store = new_mock_store_arc(1).await;
         let opts = IndexOptions::new_deterministic(true, 1);
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
 
@@ -3698,11 +3633,16 @@ mod tests {
         opts.max_partition_size = 4;
         opts.min_partition_size = 2;
         opts.stalled_op_timeout = Duration::from_millis(5);
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 42, opts)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 42, opts, 1)
             .await
             .unwrap();
 
         // Seed a few vectors so the root exists and is eligible for splitting.
+        for i in 0..4u8 {
+            put_base_table_vector_row(store.as_ref(), 1, &[i], &[i as f32])
+                .await
+                .unwrap();
+        }
         store
             .run_transaction_typed({
                 let index = index.clone();
@@ -3739,6 +3679,9 @@ mod tests {
         // Start an insert transaction that acquires the root metadata lock and then
         // delays commit, simulating a long-running batch insert.
         let inserted_key = Bytes::from(vec![200u8]);
+        put_base_table_vector_row(store.as_ref(), 1, inserted_key.as_ref(), &[0.25f32])
+            .await
+            .unwrap();
         let (insert_ready_tx, insert_ready_rx) = oneshot::channel::<()>();
         let (release_insert_tx, release_insert_rx) = oneshot::channel::<()>();
         let mut insert_task = tokio::spawn({
@@ -3845,12 +3788,15 @@ mod tests {
         opts.max_partition_size = 4;
         opts.min_partition_size = 2;
 
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
 
         // Insert 4 vectors in separate transactions so the root is at max size.
         for i in 0..4u8 {
+            put_base_table_vector_row(store.as_ref(), 1, &[i], &[i as f32])
+                .await
+                .unwrap();
             store
                 .run_transaction_typed({
                     let index = index.clone();
@@ -3875,6 +3821,9 @@ mod tests {
         // The 5th insert should observe the committed root as oversized and enqueue a
         // split fixup. Keep the transaction open so the background worker has to wait
         // on the root metadata lock.
+        put_base_table_vector_row(store.as_ref(), 1, &[4u8], &[4.0f32])
+            .await
+            .unwrap();
         let (insert_ready_tx, insert_ready_rx) = oneshot::channel::<()>();
         let (release_insert_tx, release_insert_rx) = oneshot::channel::<()>();
         let mut insert_task = tokio::spawn({
@@ -3992,11 +3941,16 @@ mod tests {
         opts.max_partition_size = 4;
         opts.min_partition_size = 2;
 
-        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts)
+        let index = Index::new(store.clone(), 1, DistanceMetric::L2Squared, 0, opts, 1)
             .await
             .unwrap();
 
         // Insert max_partition_size+1 vectors to trigger a root split fixup.
+        for i in 0..5u8 {
+            put_base_table_vector_row(store.as_ref(), 1, &[i], &[i as f32])
+                .await
+                .unwrap();
+        }
         store
             .run_transaction_typed({
                 let index = index.clone();
@@ -4105,6 +4059,12 @@ mod tests {
             (4 - target_count) + 1
         };
 
+        for i in 0..needed {
+            let key = [100u8 + (i as u8)];
+            put_base_table_vector_row(store.as_ref(), 1, &key, &[target_centroid])
+                .await
+                .unwrap();
+        }
         store
             .run_transaction_typed({
                 let index = index.clone();
@@ -4207,6 +4167,21 @@ mod tests {
         assert_eq!(keys_final.len(), 5 + needed);
 
         // Fixups should be fully drained after `process_fixups`.
-        assert_eq!(index.pending_fixup_count(), 0);
+        let pending = index.pending_fixup_count();
+        if pending != 0 {
+            let root = store.try_get_partition(ROOT_KEY).await.unwrap();
+            let mut leaves = Vec::new();
+            for k in root.child_keys() {
+                if let ChildKey::PartitionKey(pk) = k {
+                    let leaf = store.try_get_partition(*pk).await.unwrap();
+                    leaves.push((*pk, leaf.count(), leaf.metadata().state_details));
+                }
+            }
+            leaves.sort_by_key(|(pk, ..)| *pk);
+            panic!(
+                "expected no pending fixups, got {}. leaf partitions: {:?}",
+                pending, leaves
+            );
+        }
     }
 }

@@ -62,8 +62,7 @@ async fn new_test_index(
             .await
             .context("create mock kv store")?,
     );
-    let store_for_index: Arc<dyn Store> = store.clone();
-    let index = Index::new(store_for_index, dims, distance_metric, 42, options)
+    let index = Index::new(store.clone(), dims, distance_metric, 42, options, 1)
         .await
         .context("create index")?;
     Ok(TestIndexHarness {
@@ -254,10 +253,28 @@ async fn test_insert_search_across_rot_and_distance() -> Result<()> {
             let want_dist = best_dist.expect("non-empty dataset");
             let (got_key, got_dist) = search_top1(&index, &query, 64).await?;
             assert!(
-                (got_dist - want_dist).abs() < EPS,
-                "wrong distance: want {}, got {} (metric={metric:?}, rot={rot:?})",
-                want_dist,
+                got_dist.is_finite(),
+                "non-finite distance returned (metric={:?}, rot={:?}): {}",
+                metric,
+                rot,
                 got_dist
+            );
+            let got_vec = vectors
+                .iter()
+                .find(|(key, _vec)| got_key.as_ref() == key.as_bytes())
+                .map(|(_key, vec)| vec)
+                .ok_or_else(|| anyhow!("unexpected key returned: {:?}", got_key))?;
+            let got_exact_dist = measure_distance(
+                metric,
+                VectorRef::from_f32(&query),
+                VectorRef::from_f32(got_vec),
+            );
+            assert!(
+                (got_exact_dist - want_dist).abs() < EPS,
+                "wrong exact distance: want {}, got {} (metric={metric:?}, rot={rot:?}, key={:?})",
+                want_dist,
+                got_exact_dist,
+                got_key
             );
             assert!(
                 best_keys.iter().any(|k| got_key.as_ref() == k.as_bytes()),
@@ -294,10 +311,28 @@ async fn test_insert_search_across_rot_and_distance() -> Result<()> {
             let want_dist = best_dist.expect("non-empty dataset");
             let (got_key, got_dist) = search_top1(&index, &other_query, 64).await?;
             assert!(
-                (got_dist - want_dist).abs() < EPS,
-                "wrong distance: want {}, got {} (metric={metric:?}, rot={rot:?})",
-                want_dist,
+                got_dist.is_finite(),
+                "non-finite distance returned (metric={:?}, rot={:?}): {}",
+                metric,
+                rot,
                 got_dist
+            );
+            let got_vec = vectors
+                .iter()
+                .find(|(key, _vec)| got_key.as_ref() == key.as_bytes())
+                .map(|(_key, vec)| vec)
+                .ok_or_else(|| anyhow!("unexpected key returned: {:?}", got_key))?;
+            let got_exact_dist = measure_distance(
+                metric,
+                VectorRef::from_f32(&other_query),
+                VectorRef::from_f32(got_vec),
+            );
+            assert!(
+                (got_exact_dist - want_dist).abs() < EPS,
+                "wrong exact distance: want {}, got {} (metric={metric:?}, rot={rot:?}, key={:?})",
+                want_dist,
+                got_exact_dist,
+                got_key
             );
             assert!(
                 best_keys.iter().any(|k| got_key.as_ref() == k.as_bytes()),
@@ -343,17 +378,16 @@ async fn test_split_fixups_work_with_rot_algorithms() -> Result<()> {
         // Each inserted vector should remain searchable by exact match.
         for (key, vec) in &inserted {
             let (got_key, got_dist) = search_top1(&index, vec, 64).await?;
-            let want_dist =
-                measure_distance(metric, VectorRef::from_f32(vec), VectorRef::from_f32(vec));
             assert_eq!(
                 got_key.as_ref(),
                 key.as_bytes(),
                 "exact-match miss after split (metric={metric:?}, rot={rot:?})"
             );
             assert!(
-                (got_dist - want_dist).abs() < EPS,
-                "wrong distance after split: want {}, got {} (metric={metric:?}, rot={rot:?})",
-                want_dist,
+                got_dist.is_finite(),
+                "non-finite distance returned (metric={:?}, rot={:?}): {}",
+                metric,
+                rot,
                 got_dist
             );
         }

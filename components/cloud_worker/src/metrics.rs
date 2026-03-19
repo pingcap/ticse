@@ -309,6 +309,37 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref SPFRESH_RERANK_CANDIDATES: Histogram = register_histogram!(
+        "tikv_worker_spfresh_rerank_candidates",
+        "Bucketed histogram of rough candidates reranked per SPFresh /vector_search",
+        exponential_buckets(1.0, 2.0, 16).unwrap() // 1 ~ 32768
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_RERANK_ROWS_MISSING_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_spfresh_rerank_rows_missing_total",
+        "Total count of missing rows during exact rerank for SPFresh /vector_search",
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_RERANK_VECTOR_MISSING_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_spfresh_rerank_vector_missing_total",
+        "Total count of missing or NULL vector columns during exact rerank for SPFresh /vector_search",
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_RERANK_VECTOR_DECODE_ERRORS_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_spfresh_rerank_vector_decode_errors_total",
+        "Total count of vector payload decode errors during exact rerank for SPFresh /vector_search",
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_RERANK_DIMS_MISMATCH_TOTAL: IntCounter = register_int_counter!(
+        "tikv_worker_spfresh_rerank_dims_mismatch_total",
+        "Total count of vector dimension mismatches during exact rerank for SPFresh /vector_search",
+    )
+    .unwrap();
+
     pub static ref SPFRESH_TABLE_LOOKUP_KEYS: Histogram = register_histogram!(
         "tikv_worker_spfresh_table_lookup_keys",
         "Bucketed histogram of row keys looked up per SPFresh /vector_search",

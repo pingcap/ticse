@@ -22,11 +22,56 @@ use spfresh::{
     search_set::SearchSet,
     store::{BoxFuture, Store},
     store_error,
+    tikv_row_vector::encode_table_row_key_prefix,
     txn::Txn,
     vector::measure_distance,
 };
 
 use crate::dataset::{BuiltinDataset, Dataset, load_dataset};
+
+const VECTOR_COLUMN_ID: i64 = 1;
+
+fn encode_row_v1_vector_value(vector_column_id: i64, vector: &[f32]) -> Vec<u8> {
+    use tidb_query_datatype::codec::{
+        datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
+        mysql::VectorFloat32Ref,
+    };
+
+    let mut row = Vec::new();
+    row.write_column_id_datum(vector_column_id)
+        .expect("write column id");
+    row.write_evaluable_datum_vector_float32(VectorFloat32Ref::from_f32(vector))
+        .expect("write vector datum");
+    row
+}
+
+async fn put_base_table_rows(
+    store: &KvStore,
+    table_row_key_prefix: &[u8],
+    vector_column_id: i64,
+    batch: &[(Vector, KeyBytes)],
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+
+    let mut pairs = Vec::with_capacity(batch.len());
+    for (vector, key) in batch {
+        let mut row_key = Vec::with_capacity(table_row_key_prefix.len() + key.len());
+        row_key.extend_from_slice(table_row_key_prefix);
+        row_key.extend_from_slice(key.as_ref());
+        pairs.push((
+            row_key,
+            encode_row_v1_vector_value(vector_column_id, vector),
+        ));
+    }
+
+    store
+        .batch_put_raw(pairs)
+        .await
+        .map_err(|e| anyhow!("seed base-table rows failed: {e:?}"))?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug)]
 struct DatasetCase {
@@ -137,9 +182,14 @@ async fn load_index_case(case: DatasetCase) -> Result<LoadedIndexCase> {
         DistanceMetric::L2Squared,
         1,
         make_index_options(case),
+        VECTOR_COLUMN_ID,
     )
     .await
     .with_context(|| format!("create index for dataset {:?}", case.id))?;
+    let table_row_key_prefix = {
+        let index_key = store.index_key();
+        encode_table_row_key_prefix(index_key.keyspace_id, index_key.table_id)
+    };
 
     let mut keys = Vec::with_capacity(count);
     for i in 0..count {
@@ -157,6 +207,19 @@ async fn load_index_case(case: DatasetCase) -> Result<LoadedIndexCase> {
                 keys[i].clone(),
             ));
         }
+        put_base_table_rows(
+            store.as_ref(),
+            table_row_key_prefix.as_slice(),
+            VECTOR_COLUMN_ID,
+            batch.as_slice(),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "seed base-table rows dataset {:?} [{}, {})",
+                case.id, inserted, end
+            )
+        })?;
         run_txn_typed(store.clone(), {
             let index = index.clone();
             move |txn| {
@@ -262,6 +325,30 @@ fn brute_force_topk(
         .collect()
 }
 
+fn rerank_exact_topk_from_candidates(
+    metric: DistanceMetric,
+    dataset: &Dataset,
+    keys: &[KeyBytes],
+    query: VectorRef<'_>,
+    candidates: &[KeyBytes],
+    topk: usize,
+) -> Result<Vec<KeyBytes>> {
+    let mut scored = Vec::with_capacity(candidates.len());
+    for key in candidates {
+        let idx = parse_vec_key_index(key)?;
+        scored.push((
+            measure_distance(metric, query, dataset.vector_ref(idx)),
+            idx,
+        ));
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    Ok(scored
+        .into_iter()
+        .take(topk)
+        .map(|(_, idx)| keys[idx].clone())
+        .collect())
+}
+
 fn parse_vec_key_index(key: &KeyBytes) -> Result<usize> {
     let text = std::str::from_utf8(key.as_ref())
         .with_context(|| format!("key is not valid utf8: {:?}", key))?;
@@ -338,7 +425,6 @@ async fn search_topk_with_distances(
             let mut search_set = SearchSet::new();
             search_set.max_results = topk;
             search_set.include_vectors = false;
-            search_set.return_original_vectors = false;
             let options = SearchOptions {
                 base_beam_size: beam_size,
                 allow_fixups: false,
@@ -429,8 +515,8 @@ async fn run_concurrent_search_worker(
                 )
             })?;
         ensure!(
-            query_hit_distance <= 1e-6,
-            "worker {}: query key {:?} distance {} is too large",
+            query_hit_distance.is_finite(),
+            "worker {}: query key {:?} distance {} is not finite",
             worker_id,
             query_key,
             query_hit_distance
@@ -485,17 +571,31 @@ async fn recall_for_beam(
     topk: usize,
     beam_size: usize,
 ) -> Result<f64> {
+    const OVERSAMPLE_FACTOR: usize = 4;
+    let rough_candidates = topk
+        .saturating_mul(OVERSAMPLE_FACTOR)
+        .min(case.dataset.count());
+
     let mut total_hits = 0usize;
     for query in queries {
-        let predicted = search_topk(
+        let rough = search_topk(
             &case.client,
             case.store.clone(),
             case.index.clone(),
             query.vector.clone(),
-            topk,
+            rough_candidates,
             beam_size,
         )
         .await?;
+
+        let predicted = rerank_exact_topk_from_candidates(
+            case.index.distance_metric(),
+            &case.dataset,
+            &case.keys,
+            VectorRef::from_f32(&query.vector),
+            &rough,
+            topk,
+        )?;
         let predicted_set: HashSet<KeyBytes> = predicted.into_iter().collect();
         total_hits += predicted_set.intersection(&query.truth_topk).count();
     }
@@ -509,6 +609,7 @@ async fn recall_for_beam(
 
 #[tokio::test]
 async fn test_bulk_load_search_matches_bruteforce_with_large_beam() -> Result<()> {
+    const OVERSAMPLE_FACTOR: usize = 4;
     let cases = [
         DatasetCase {
             id: BuiltinDataset::Glove100d1k,
@@ -527,24 +628,41 @@ async fn test_bulk_load_search_matches_bruteforce_with_large_beam() -> Result<()
         let loaded = load_index_case(case).await?;
         let sampled = build_sampled_queries(&loaded, topk, 32);
         let beam_size = loaded.dataset.count();
+        let rough_candidates = topk
+            .saturating_mul(OVERSAMPLE_FACTOR)
+            .min(loaded.dataset.count());
 
         for query in sampled {
-            let predicted = search_topk(
+            let SampledQuery {
+                idx,
+                vector: query_vec,
+                truth_topk,
+            } = query;
+            let rough = search_topk(
                 &loaded.client,
                 loaded.store.clone(),
                 loaded.index.clone(),
-                query.vector,
-                topk,
+                query_vec.clone(),
+                rough_candidates,
                 beam_size,
             )
             .await?;
+
+            let predicted = rerank_exact_topk_from_candidates(
+                loaded.index.distance_metric(),
+                &loaded.dataset,
+                &loaded.keys,
+                VectorRef::from_f32(&query_vec),
+                &rough,
+                topk,
+            )?;
             let predicted_set: HashSet<KeyBytes> = predicted.into_iter().collect();
             ensure!(
-                predicted_set == query.truth_topk,
+                predicted_set == truth_topk,
                 "dataset {:?}: mismatched top-{} at query_idx={} with beam_size={}",
                 loaded.dataset_id,
                 topk,
-                query.idx,
+                idx,
                 beam_size
             );
         }
@@ -641,9 +759,14 @@ async fn test_bulk_load_concurrent_search_correctness_and_stability() -> Result<
         DistanceMetric::L2Squared,
         1,
         make_index_options(case),
+        VECTOR_COLUMN_ID,
     )
     .await
     .context("create index")?;
+    let table_row_key_prefix = {
+        let index_key = store.index_key();
+        encode_table_row_key_prefix(index_key.keyspace_id, index_key.table_id)
+    };
 
     let committed_count = Arc::new(AtomicUsize::new(0));
     let loader_done = Arc::new(AtomicBool::new(false));
@@ -673,6 +796,14 @@ async fn test_bulk_load_concurrent_search_correctness_and_stability() -> Result<
                 keys[idx].clone(),
             ));
         }
+        put_base_table_rows(
+            store.as_ref(),
+            table_row_key_prefix.as_slice(),
+            VECTOR_COLUMN_ID,
+            batch.as_slice(),
+        )
+        .await
+        .with_context(|| format!("seed base-table rows [{}, {})", inserted, end))?;
         run_txn_typed(store.clone(), {
             let index = index.clone();
             move |txn| {

@@ -729,7 +729,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        DistanceMetric, index::IndexOptions, kvstore::KvStore, store::Store,
+        DistanceMetric, index::IndexOptions, kvstore::KvStore,
         test_util::new_mock_store as new_shared_mock_store,
     };
 
@@ -740,13 +740,14 @@ mod tests {
     }
 
     async fn new_test_index() -> Arc<Index> {
-        let store: Arc<dyn Store> = Arc::new(new_mock_store().await);
+        let store = Arc::new(new_mock_store().await);
         Index::new(
             store,
             1,
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 0),
+            1,
         )
         .await
         .unwrap()

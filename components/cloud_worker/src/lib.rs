@@ -10,7 +10,6 @@ mod remote_cop;
 mod schema_manager;
 mod server;
 mod spfresh_index_config;
-mod spfresh_row_key;
 mod txn_chunk;
 mod vector_load;
 mod vector_search;
@@ -358,6 +357,7 @@ fn start_server_impl(
         vector_load_manager.index_manager(),
         coprocessor_limiter.clone(),
         config.vector_search.default_oversample_factor,
+        config.vector_search.max_rerank_candidates,
         config.vector_search.default_base_beam_size,
         config.vector_search.slow_search_log_threshold.0,
         config.vector_search.max_keys_per_batch,

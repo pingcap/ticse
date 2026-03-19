@@ -10,16 +10,22 @@
 //!
 //! # Safety contract
 //! The SPFresh leaf key (`handle_bytes`) is **row key suffix bytes**. This is
-//! enforced at `/vector_load` ingestion time (see [`crate::spfresh_row_key`]).
-//! During lookup, this handler reconstructs the full row key under the
-//! requested `(keyspace_id, table_id)` prefix, ensuring candidates cannot read
-//! arbitrary KV keys.
+//! enforced at `/vector_load` ingestion time (see
+//! [`spfresh::tikv_row_vector`]). During lookup, this handler reconstructs the
+//! full row key under the requested `(keyspace_id, table_id)` prefix, ensuring
+//! candidates cannot read arbitrary KV keys.
 
-use std::{collections::HashMap as StdHashMap, sync::Arc, time::Duration};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap as StdHashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use bytes::{Buf, Bytes};
 use collections::{HashMap, HashMapExt, HashSet};
+use dashmap::DashMap;
 use http::{Method, StatusCode, header::CONTENT_TYPE, request::Parts};
 use hyper::{Body, Response};
 use protobuf::Message;
@@ -33,6 +39,7 @@ use spfresh::{
     kvstore::KvStore,
     partition_meta::LEAF_LEVEL,
     search_set::SearchSet,
+    tikv_row_vector::encode_table_row_key_prefix,
 };
 use spfreshpb::{VectorSearchRequest, VectorSearchResponse, VectorSearchRow, VectorSearchStats};
 use tikv_client::{KvPair, Timestamp, TimestampExt, TransactionOptions, Value};
@@ -41,7 +48,10 @@ use tikv_util::{config::ReadableDuration, time::Instant, warn};
 use crate::{
     common::{get_param, make_response},
     metrics::{
-        SPFRESH_SEARCH_MICROS, SPFRESH_SEARCH_PARTITIONS_SCANNED, SPFRESH_SEARCH_REQUESTS_TOTAL,
+        SPFRESH_RERANK_CANDIDATES, SPFRESH_RERANK_DIMS_MISMATCH_TOTAL,
+        SPFRESH_RERANK_ROWS_MISSING_TOTAL, SPFRESH_RERANK_VECTOR_DECODE_ERRORS_TOTAL,
+        SPFRESH_RERANK_VECTOR_MISSING_TOTAL, SPFRESH_SEARCH_MICROS,
+        SPFRESH_SEARCH_PARTITIONS_SCANNED, SPFRESH_SEARCH_REQUESTS_TOTAL,
         SPFRESH_SEARCH_STAGE_MICROS, SPFRESH_SEARCH_TOPK, SPFRESH_SEARCH_VECTORS_SCANNED,
         SPFRESH_TABLE_LOOKUP_BATCH_GET_CALLS, SPFRESH_TABLE_LOOKUP_BYTES_TOTAL,
         SPFRESH_TABLE_LOOKUP_KEYS, SPFRESH_TIKV_CLIENT_RPC_DURATION_SECONDS,
@@ -51,7 +61,6 @@ use crate::{
         PersistedIndexConfig, build_spfresh_index_options, parse_distance_metric,
         parse_persisted_config,
     },
-    spfresh_row_key::encode_table_row_key_prefix,
     worker_limiter::WorkerLimiter,
 };
 
@@ -63,9 +72,13 @@ const MAX_TOP_K: u32 = 1024;
 const MAX_QUERY_DIMS: usize = 4096;
 const MAX_REQUIRED_COLUMNS: usize = 256;
 const MAX_OVERSAMPLE_FACTOR: u32 = 16;
-const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR: u32 = 1;
+const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR: u32 = 2;
 const DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE: u32 = 512;
-const DEFAULT_VECTOR_SEARCH_MAX_KEYS_PER_BATCH: usize = 128;
+const DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES: usize = 4096;
+// Default to a larger batch size to avoid issuing multiple sequential
+// `snapshot.batch_get` calls under common settings (e.g. top_k=100,
+// oversample_factor=2 => 200 candidates).
+const DEFAULT_VECTOR_SEARCH_MAX_KEYS_PER_BATCH: usize = 512;
 const DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD: ReadableDuration = ReadableDuration::millis(200);
 
 const TIKV_RPC_RESULT_OK: &str = "ok";
@@ -93,6 +106,10 @@ pub struct VectorSearchConfig {
     /// `VectorSearchRequest.oversample_factor` is 0.
     pub default_oversample_factor: u32,
 
+    /// Caps the number of rough candidates that will be reranked via table
+    /// lookup per request.
+    pub max_rerank_candidates: usize,
+
     /// Default search beam used when `VectorSearchRequest.base_beam_size` is 0.
     pub default_base_beam_size: u32,
 
@@ -107,6 +124,7 @@ impl Default for VectorSearchConfig {
     fn default() -> Self {
         Self {
             default_oversample_factor: DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR,
+            max_rerank_candidates: DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES,
             default_base_beam_size: DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE,
             slow_search_log_threshold: DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD,
             max_keys_per_batch: DEFAULT_VECTOR_SEARCH_MAX_KEYS_PER_BATCH,
@@ -124,6 +142,14 @@ impl VectorSearchConfig {
                 "vector_search.default_oversample_factor must be <= {MAX_OVERSAMPLE_FACTOR}"
             )
             .into());
+        }
+        if self.max_rerank_candidates == 0 {
+            return Err("vector_search.max_rerank_candidates must be > 0".into());
+        }
+        if self.max_rerank_candidates < MAX_TOP_K as usize {
+            return Err(
+                format!("vector_search.max_rerank_candidates must be >= {MAX_TOP_K}").into(),
+            );
         }
         if self.default_base_beam_size == 0 {
             return Err("vector_search.default_base_beam_size must be > 0".into());
@@ -159,9 +185,17 @@ pub(crate) struct VectorSearchManager {
     index_manager: IndexManager,
     worker_limiter: WorkerLimiter,
     default_oversample_factor: u32,
+    max_rerank_candidates: usize,
     default_base_beam_size: u32,
     slow_search_log_threshold: Duration,
     max_keys_per_batch: usize,
+
+    /// Derived parsed config cache: `(keyspace_id, table_id, index_id) ->
+    /// vector_column_id`.
+    ///
+    /// We avoid parsing the persisted JSON config for every `/vector_search`
+    /// request by caching the value after the index is first opened or loaded.
+    vector_column_id_cache: DashMap<IndexKey, i64>,
 }
 
 impl VectorSearchManager {
@@ -171,6 +205,7 @@ impl VectorSearchManager {
         index_manager: IndexManager,
         worker_limiter: WorkerLimiter,
         default_oversample_factor: u32,
+        max_rerank_candidates: usize,
         default_base_beam_size: u32,
         slow_search_log_threshold: Duration,
         max_keys_per_batch: usize,
@@ -181,9 +216,11 @@ impl VectorSearchManager {
             index_manager,
             worker_limiter,
             default_oversample_factor,
+            max_rerank_candidates,
             default_base_beam_size,
             slow_search_log_threshold,
             max_keys_per_batch,
+            vector_column_id_cache: DashMap::default(),
         }
     }
 
@@ -316,7 +353,9 @@ impl VectorSearchManager {
         let loaded_start = Instant::now_coarse();
         let loaded = self.index_manager.get_loaded(index_key).await;
 
-        let (active, metric, query_vector, read_only) = if let Some(active) = loaded {
+        let (active, metric, query_vector, read_only, vector_column_id) = if let Some(active) =
+            loaded
+        {
             let index_open_micros = duration_to_micros_u64(loaded_start.saturating_elapsed());
             stats.set_index_open_micros(index_open_micros);
             SPFRESH_SEARCH_STAGE_MICROS
@@ -326,9 +365,10 @@ impl VectorSearchManager {
             let config_start = Instant::now_coarse();
             validate_dims(active.index.dims(), query_dims)?;
 
-            let query_vector = decode_f32_le_bytes(&query_vector_f32_le, query_dims)?;
+            let query_vector = Arc::new(decode_f32_le_bytes(&query_vector_f32_le, query_dims)?);
             let read_only = req.get_read_only();
             let metric = active.index.distance_metric();
+            let vector_column_id = self.vector_column_id(index_key).await?;
 
             let config_micros = duration_to_micros_u64(config_start.saturating_elapsed());
             stats.set_config_micros(config_micros);
@@ -336,7 +376,7 @@ impl VectorSearchManager {
                 .with_label_values(&["config"])
                 .observe(config_micros as f64);
 
-            (active, metric, query_vector, read_only)
+            (active, metric, query_vector, read_only, vector_column_id)
         } else {
             // Cold path: load persisted index config (must exist) and open the
             // index in read-only mode.
@@ -351,11 +391,11 @@ impl VectorSearchManager {
 
             validate_dims(cfg.dims, query_dims)?;
 
-            let query_vector = decode_f32_le_bytes(&query_vector_f32_le, query_dims)?;
             let read_only = req.get_read_only();
 
             let metric = parse_distance_metric(&cfg.distance_metric)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let query_vector = Arc::new(decode_f32_le_bytes(&query_vector_f32_le, query_dims)?);
             let options = build_spfresh_index_options(&cfg.index_options)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let config_micros = duration_to_micros_u64(config_start.saturating_elapsed());
@@ -363,6 +403,8 @@ impl VectorSearchManager {
             SPFRESH_SEARCH_STAGE_MICROS
                 .with_label_values(&["config"])
                 .observe(config_micros as f64);
+
+            let vector_column_id = cfg.vector_column_id;
 
             let open_index_start = Instant::now_coarse();
             let active = self
@@ -372,6 +414,7 @@ impl VectorSearchManager {
                         dims: cfg.dims,
                         distance_metric: metric,
                         seed: cfg.seed,
+                        vector_column_id,
                         options,
                         index_config_value: cfg_value,
                     },
@@ -383,22 +426,26 @@ impl VectorSearchManager {
                 .with_label_values(&["index_open_miss"])
                 .observe(index_open_micros as f64);
 
-            (active, metric, query_vector, read_only)
+            self.vector_column_id_cache
+                .insert(index_key, vector_column_id);
+
+            (active, metric, query_vector, read_only, vector_column_id)
         };
 
-        let max_results = (top_k as usize)
+        let rough_candidates = (top_k as usize)
             .checked_mul(oversample_factor as usize)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "top_k overflow".to_string()))?;
+        let max_results = rough_candidates.min(self.max_rerank_candidates);
 
         let read_ts = Timestamp::from_version(req.get_start_ts());
 
         let search_start = Instant::now_coarse();
-        let (candidates, search_stats) = search_candidates(
+        let (mut candidates, search_stats) = search_candidates(
             active.kv_store.clone(),
             read_ts.clone(),
             active.index.clone(),
             metric,
-            query_vector,
+            query_vector.clone(),
             max_results,
             effective_beam as usize,
             read_only,
@@ -411,50 +458,32 @@ impl VectorSearchManager {
             .with_label_values(&["search"])
             .observe(search_micros as f64);
 
+        prune_rerank_candidates(&mut candidates, top_k as usize);
+        SPFRESH_RERANK_CANDIDATES.observe(candidates.len() as f64);
+
         let projection = RowProjection::from_required_columns(&req.required_columns)?;
-        if projection.is_none() {
-            let mut rows = Vec::with_capacity(top_k as usize);
-            for cand in candidates.iter().take(top_k as usize) {
-                let mut row = VectorSearchRow::new();
-                row.set_handle_bytes(cand.handle.to_vec());
-                row.set_distance(cand.distance);
-                rows.push(row);
-            }
 
-            let table_lookup_micros = 0;
-            stats.set_table_lookup_micros(table_lookup_micros);
-            SPFRESH_SEARCH_STAGE_MICROS
-                .with_label_values(&["table_lookup"])
-                .observe(table_lookup_micros as f64);
-
-            stats.set_partitions_scanned(search_stats.partition_count as u64);
-            stats.set_vectors_scanned(search_stats.vector_count as u64);
-            stats.set_table_lookup_keys(0);
-            stats.set_table_lookup_bytes(0);
-
-            let mut resp = VectorSearchResponse::new();
-            resp.set_rows(rows.into());
-            resp.set_stats(stats);
-            return Ok(resp);
-        }
-
-        // Table lookup (MVCC snapshot at start_ts).
+        // Table lookup (MVCC snapshot at start_ts) + exact rerank.
         let table_lookup_start = Instant::now_coarse();
         let mut snapshot = self
             .txn_client
             .snapshot(read_ts, TransactionOptions::new_pessimistic());
 
+        let mut reranker = ExactReranker::new(
+            metric,
+            query_vector.as_slice(),
+            vector_column_id,
+            top_k as usize,
+            projection.as_ref(),
+        );
+
         let row_prefix = encode_table_row_key_prefix(req.get_keyspace_id(), req.get_table_id());
-        let mut rows = Vec::with_capacity(top_k as usize);
         let mut table_lookup_keys = 0u64;
         let mut table_lookup_bytes = 0u64;
         let mut table_lookup_batch_get_calls = 0u64;
 
+        let rerank_start = Instant::now_coarse();
         for batch in candidates.chunks(self.max_keys_per_batch) {
-            if rows.len() >= top_k as usize {
-                break;
-            }
-
             // Construct row keys for this batch and map handle -> batch idx.
             let mut handle_to_idx = HashMap::with_capacity(batch.len());
             let mut keys = Vec::with_capacity(batch.len());
@@ -506,23 +535,32 @@ impl VectorSearchManager {
             }
 
             for (cand, value) in batch.iter().zip(values_by_idx.into_iter()) {
-                if rows.len() >= top_k as usize {
-                    break;
-                }
-                let Some(row_value) = value else {
-                    continue;
-                };
-
-                let column_values = project_row_values_or_empty(row_value, projection.as_ref())
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-                let mut row = VectorSearchRow::new();
-                row.set_handle_bytes(cand.handle.to_vec());
-                row.set_distance(cand.distance);
-                row.set_column_values(column_values.into());
-                rows.push(row);
+                reranker.offer_candidate(cand.handle.clone(), value);
             }
         }
+
+        let rerank_micros = duration_to_micros_u64(rerank_start.saturating_elapsed());
+        SPFRESH_SEARCH_STAGE_MICROS
+            .with_label_values(&["rerank"])
+            .observe(rerank_micros as f64);
+
+        let (rows, rerank_counters) = reranker
+            .finish()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+        if rerank_counters.rows_missing > 0 {
+            SPFRESH_RERANK_ROWS_MISSING_TOTAL.inc_by(rerank_counters.rows_missing);
+        }
+        if rerank_counters.vector_missing > 0 {
+            SPFRESH_RERANK_VECTOR_MISSING_TOTAL.inc_by(rerank_counters.vector_missing);
+        }
+        if rerank_counters.vector_decode_errors > 0 {
+            SPFRESH_RERANK_VECTOR_DECODE_ERRORS_TOTAL.inc_by(rerank_counters.vector_decode_errors);
+        }
+        if rerank_counters.dims_mismatch > 0 {
+            SPFRESH_RERANK_DIMS_MISMATCH_TOTAL.inc_by(rerank_counters.dims_mismatch);
+        }
+
         let table_lookup_micros = duration_to_micros_u64(table_lookup_start.saturating_elapsed());
         stats.set_table_lookup_micros(table_lookup_micros);
         SPFRESH_SEARCH_STAGE_MICROS
@@ -541,6 +579,30 @@ impl VectorSearchManager {
         resp.set_rows(rows.into());
         resp.set_stats(stats);
         Ok(resp)
+    }
+
+    async fn vector_column_id(&self, key: IndexKey) -> Result<i64, (StatusCode, String)> {
+        if let Some(entry) = self.vector_column_id_cache.get(&key) {
+            return Ok(*entry.value());
+        }
+
+        // Prefer the in-process IndexManager cache (populated after the index is
+        // loaded/opened) to avoid an extra TiKV read.
+        if let Some(value) = self.index_manager.get_index_config_value(key).await {
+            let cfg = parse_persisted_config(&value)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let vector_column_id = cfg.vector_column_id;
+            self.vector_column_id_cache.insert(key, vector_column_id);
+            return Ok(vector_column_id);
+        }
+
+        // Fall back to reading persisted config from TiKV (should be rare).
+        let (_value, cfg) = self
+            .load_persisted_index_config(key.keyspace_id, key.table_id, key.index_id)
+            .await?;
+        let vector_column_id = cfg.vector_column_id;
+        self.vector_column_id_cache.insert(key, vector_column_id);
+        Ok(vector_column_id)
     }
 
     async fn load_persisted_index_config(
@@ -882,9 +944,301 @@ fn decode_f32_le_bytes(bytes: &[u8], dims: usize) -> Result<Vec<f32>, (StatusCod
     Ok(out)
 }
 
-struct Candidate {
+#[derive(Clone, Debug)]
+struct RoughCandidate {
     handle: Bytes,
-    distance: f32,
+    query_distance: f64,
+    error_bound: f64,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+struct ExactRerankCounters {
+    rows_missing: u64,
+    vector_missing: u64,
+    vector_decode_errors: u64,
+    dims_mismatch: u64,
+}
+
+#[derive(Debug)]
+struct RerankHeapEntry {
+    distance: f64,
+    handle: Bytes,
+    row_value: Option<Value>,
+}
+
+impl PartialEq for RerankHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.distance == other.distance && self.handle.as_ref() == other.handle.as_ref()
+    }
+}
+
+impl Eq for RerankHeapEntry {}
+
+impl PartialOrd for RerankHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RerankHeapEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // `BinaryHeap` keeps the greatest item at the top. We use exact
+        // distance (smaller is better) so the heap head represents the current
+        // worst match and can be replaced when a better candidate arrives.
+        match self
+            .distance
+            .partial_cmp(&other.distance)
+            .unwrap_or(Ordering::Equal)
+        {
+            Ordering::Equal => self.handle.as_ref().cmp(other.handle.as_ref()),
+            ord => ord,
+        }
+    }
+}
+
+struct ExactReranker<'a> {
+    metric: DistanceMetric,
+    query: &'a [f32],
+    query_norm: f64,
+    vector_column_id: i64,
+    top_k: usize,
+    projection: Option<&'a RowProjection>,
+    heap: BinaryHeap<RerankHeapEntry>,
+    counters: ExactRerankCounters,
+}
+
+impl<'a> ExactReranker<'a> {
+    fn new(
+        metric: DistanceMetric,
+        query: &'a [f32],
+        vector_column_id: i64,
+        top_k: usize,
+        projection: Option<&'a RowProjection>,
+    ) -> Self {
+        let query_norm = match metric {
+            DistanceMetric::Cosine => spfresh::vector::norm(VectorRef::from_f32(query)),
+            _ => 0.0,
+        };
+        Self {
+            metric,
+            query,
+            query_norm,
+            vector_column_id,
+            top_k,
+            projection,
+            heap: BinaryHeap::with_capacity(top_k),
+            counters: ExactRerankCounters::default(),
+        }
+    }
+
+    fn offer_candidate(&mut self, handle: Bytes, row_value: Option<Value>) {
+        let Some(row_value) = row_value else {
+            self.counters.rows_missing = self.counters.rows_missing.saturating_add(1);
+            return;
+        };
+
+        let vector_payload = match spfresh::tikv_row_vector::extract_vector_payload(
+            &row_value,
+            self.vector_column_id,
+        ) {
+            Ok(Some(payload)) => payload,
+            Ok(None) => {
+                self.counters.vector_missing = self.counters.vector_missing.saturating_add(1);
+                return;
+            }
+            Err(_) => {
+                self.counters.vector_decode_errors =
+                    self.counters.vector_decode_errors.saturating_add(1);
+                return;
+            }
+        };
+
+        let decoded = match spfresh::tikv_row_vector::decode_vector_payload(vector_payload) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                self.counters.vector_decode_errors =
+                    self.counters.vector_decode_errors.saturating_add(1);
+                return;
+            }
+        };
+
+        if decoded.len != self.query.len() {
+            self.counters.dims_mismatch = self.counters.dims_mismatch.saturating_add(1);
+            return;
+        }
+
+        let distance = match decoded.aligned {
+            Some(aligned) => spfresh::vector::measure_distance(
+                self.metric,
+                VectorRef::from_f32(self.query),
+                VectorRef::from_f32(aligned),
+            ),
+            None => match self.metric {
+                DistanceMetric::L2Squared => {
+                    scalar_l2_squared(self.query, decoded.data_bytes).unwrap_or(f64::INFINITY)
+                }
+                DistanceMetric::InnerProduct => {
+                    scalar_inner_product_distance(self.query, decoded.data_bytes)
+                        .unwrap_or(f64::INFINITY)
+                }
+                DistanceMetric::Cosine => {
+                    scalar_cosine_distance(self.query, self.query_norm, decoded.data_bytes)
+                        .unwrap_or(f64::INFINITY)
+                }
+            },
+        };
+
+        if !distance.is_finite() {
+            self.counters.vector_decode_errors =
+                self.counters.vector_decode_errors.saturating_add(1);
+            return;
+        }
+
+        if self.heap.len() < self.top_k {
+            self.heap.push(RerankHeapEntry {
+                distance,
+                handle,
+                row_value: self.projection.is_some().then_some(row_value),
+            });
+            return;
+        }
+
+        let Some(worst) = self.heap.peek() else {
+            return;
+        };
+        if distance < worst.distance
+            || (distance == worst.distance && handle.as_ref() < worst.handle.as_ref())
+        {
+            let _ = self.heap.pop();
+            self.heap.push(RerankHeapEntry {
+                distance,
+                handle,
+                row_value: self.projection.is_some().then_some(row_value),
+            });
+        }
+    }
+
+    fn finish(self) -> Result<(Vec<VectorSearchRow>, ExactRerankCounters), String> {
+        let mut entries = self.heap.into_vec();
+        entries.sort_by(|a, b| {
+            a.distance
+                .partial_cmp(&b.distance)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.handle.as_ref().cmp(b.handle.as_ref()))
+        });
+
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in entries.into_iter() {
+            let mut row = VectorSearchRow::new();
+            row.set_handle_bytes(entry.handle.to_vec());
+            row.set_distance(entry.distance as f32);
+
+            let column_values = match self.projection {
+                Some(projection) => {
+                    let value = entry
+                        .row_value
+                        .expect("row_value must be present when projection is enabled");
+                    project_row_values(value, &projection.col_ids, projection.cols.clone())?
+                }
+                None => Vec::new(),
+            };
+            row.set_column_values(column_values.into());
+            rows.push(row);
+        }
+        Ok((rows, self.counters))
+    }
+}
+
+fn scalar_l2_squared(query: &[f32], data_bytes: &[u8]) -> Option<f64> {
+    if data_bytes.len() != query.len().saturating_mul(4) {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    for (q, chunk) in query.iter().zip(data_bytes.chunks_exact(4)) {
+        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !x.is_finite() {
+            return None;
+        }
+        let diff = (*q as f64) - (x as f64);
+        sum += diff * diff;
+    }
+    Some(sum)
+}
+
+fn scalar_inner_product_distance(query: &[f32], data_bytes: &[u8]) -> Option<f64> {
+    if data_bytes.len() != query.len().saturating_mul(4) {
+        return None;
+    }
+    let mut dot = 0.0f64;
+    for (q, chunk) in query.iter().zip(data_bytes.chunks_exact(4)) {
+        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !x.is_finite() {
+            return None;
+        }
+        dot += (*q as f64) * (x as f64);
+    }
+    Some(-dot)
+}
+
+fn scalar_cosine_distance(query: &[f32], query_norm: f64, data_bytes: &[u8]) -> Option<f64> {
+    if data_bytes.len() != query.len().saturating_mul(4) {
+        return None;
+    }
+    let mut dot = 0.0f64;
+    let mut x_norm2 = 0.0f64;
+    for (q, chunk) in query.iter().zip(data_bytes.chunks_exact(4)) {
+        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !x.is_finite() {
+            return None;
+        }
+        let xf = x as f64;
+        dot += (*q as f64) * xf;
+        x_norm2 += xf * xf;
+    }
+    if query_norm == 0.0 || x_norm2 == 0.0 {
+        return Some(1.0);
+    }
+    let x_norm = x_norm2.sqrt();
+    let dist = 1.0 - dot / (query_norm * x_norm);
+    Some(dist.clamp(0.0, 2.0))
+}
+
+/// Prunes rerank candidates using conservative distance bounds.
+///
+/// `candidates` must be sorted by increasing rough distance (as returned by
+/// `SearchSet::pop_results`). We always keep the first `top_k` candidates, then
+/// keep any additional candidates whose lower bound is within the upper bound
+/// of the rough top-k. This reduces table lookups while preserving correctness
+/// as long as bounds are sound.
+fn prune_rerank_candidates(candidates: &mut Vec<RoughCandidate>, top_k: usize) {
+    if top_k == 0 {
+        return;
+    }
+
+    let k = top_k.min(candidates.len());
+    if candidates.len() <= k {
+        return;
+    }
+
+    let mut threshold_upper = f64::NEG_INFINITY;
+    for cand in candidates.iter().take(k) {
+        let upper = cand.query_distance + cand.error_bound;
+        if upper > threshold_upper {
+            threshold_upper = upper;
+        }
+    }
+
+    let mut write = k;
+    for idx in k..candidates.len() {
+        let lower = candidates[idx].query_distance - candidates[idx].error_bound;
+        if lower <= threshold_upper {
+            if idx != write {
+                candidates.swap(write, idx);
+            }
+            write += 1;
+        }
+    }
+    candidates.truncate(write);
 }
 
 async fn search_candidates(
@@ -892,11 +1246,11 @@ async fn search_candidates(
     read_ts: Timestamp,
     index: Arc<spfresh::index::Index>,
     metric: DistanceMetric,
-    query_vector: Vec<f32>,
+    query_vector: Arc<Vec<f32>>,
     max_results: usize,
     beam_size: usize,
     read_only: bool,
-) -> Result<(Vec<Candidate>, spfresh::search_set::SearchStats), String> {
+) -> Result<(Vec<RoughCandidate>, spfresh::search_set::SearchStats), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     store
         .run_snapshot_transaction_at(
@@ -911,15 +1265,14 @@ async fn search_candidates(
                         txn.set_search_process_cache_validation(false);
                     }
 
-                    let query_vec = VectorRef::from_f32(&query_vector);
+                    let query_vec = VectorRef::from_f32(query_vector.as_slice());
                     let mut opts = SearchOptions::new(beam_size);
                     opts.allow_fixups = !read_only;
                     let mut ctx = SearchContext::new(txn, metric, LEAF_LEVEL);
                     let mut set = SearchSet::new();
-                    set.max_results = max_results;
-                    set.max_extra_results = 0;
+                    // Ask SPFresh for the best `max_results` rough candidates.
                     set.include_vectors = false;
-                    set.return_original_vectors = false;
+                    set.max_results = max_results;
 
                     index.search(&mut ctx, query_vec, &mut set, opts).await?;
 
@@ -929,9 +1282,10 @@ async fn search_candidates(
                         let ChildKey::VectorKey(handle) = res.child_key else {
                             continue;
                         };
-                        out.push(Candidate {
+                        out.push(RoughCandidate {
                             handle,
-                            distance: res.query_distance as f32,
+                            query_distance: res.query_distance,
+                            error_bound: res.error_bound,
                         });
                     }
                     // Ignore send errors (e.g. caller timed out).
@@ -991,6 +1345,7 @@ impl RowProjection {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn project_row_values_or_empty(
     row_value: Value,
@@ -1031,6 +1386,14 @@ mod tests {
 
     use super::*;
 
+    fn rough(handle: &'static [u8], query_distance: f64, error_bound: f64) -> RoughCandidate {
+        RoughCandidate {
+            handle: Bytes::from_static(handle),
+            query_distance,
+            error_bound,
+        }
+    }
+
     #[test]
     fn test_parse_query_dims_rejects_non_multiple_of_4() {
         let err = parse_query_dims(&[0, 1, 2]).err().unwrap();
@@ -1042,6 +1405,27 @@ mod tests {
         let b = f32::NAN.to_le_bytes();
         let err = decode_f32_le_bytes(&b, 1).err().unwrap();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_prune_rerank_candidates_keeps_only_maybe_topk() {
+        let mut candidates = vec![
+            rough(b"a", 1.0, 0.1),
+            rough(b"b", 1.05, 0.2),
+            rough(b"c", 1.3, 0.0),
+            rough(b"d", 1.4, 0.3),
+            rough(b"e", 2.0, 1.0),
+            rough(b"f", 2.1, 0.7),
+        ];
+
+        prune_rerank_candidates(&mut candidates, 2);
+
+        let mut handles: Vec<Vec<u8>> = candidates.iter().map(|c| c.handle.to_vec()).collect();
+        handles.sort();
+        assert_eq!(
+            handles,
+            vec![b"a".to_vec(), b"b".to_vec(), b"d".to_vec(), b"e".to_vec()]
+        );
     }
 
     #[test]
@@ -1111,10 +1495,38 @@ mod tests {
     }
 
     #[test]
-    fn test_vector_search_config_default_preserves_legacy_defaults() {
+    fn test_vector_search_config_validate_rejects_zero_max_rerank_candidates() {
+        let cfg = VectorSearchConfig {
+            max_rerank_candidates: 0,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "vector_search.max_rerank_candidates must be > 0"
+        );
+    }
+
+    #[test]
+    fn test_vector_search_config_validate_rejects_small_max_rerank_candidates() {
+        let cfg = VectorSearchConfig {
+            max_rerank_candidates: (MAX_TOP_K as usize) - 1,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            format!("vector_search.max_rerank_candidates must be >= {MAX_TOP_K}")
+        );
+    }
+
+    #[test]
+    fn test_vector_search_config_default_matches_worker_defaults() {
         assert_eq!(
             VectorSearchConfig::default().default_oversample_factor,
             DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR
+        );
+        assert_eq!(
+            VectorSearchConfig::default().max_rerank_candidates,
+            DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES
         );
         assert_eq!(
             VectorSearchConfig::default().default_base_beam_size,
@@ -1184,5 +1596,193 @@ mod tests {
         project_row_values_or_empty(invalid_row.clone(), Some(&projection)).unwrap_err();
         let values = project_row_values_or_empty(invalid_row, None).unwrap();
         assert!(values.is_empty());
+    }
+
+    #[test]
+    fn test_extract_vector_payload_from_row_v2() {
+        use tidb_query_datatype::{
+            codec::{
+                data_type::ScalarValue,
+                mysql::VectorFloat32,
+                row::v2::encoder_for_test::{Column, RowEncoder},
+            },
+            expr::EvalContext,
+        };
+
+        let vec = VectorFloat32::copy_from_f32(&[1.0, 2.0, 3.0]);
+        let cols = vec![
+            Column::new(1, 7),
+            Column::new(2, ScalarValue::VectorFloat32(Some(vec))),
+        ];
+
+        let mut row = Vec::new();
+        row.write_row(&mut EvalContext::default(), cols).unwrap();
+
+        let payload = spfresh::tikv_row_vector::extract_vector_payload(&row, 2)
+            .unwrap()
+            .unwrap();
+        let decoded = spfresh::tikv_row_vector::decode_vector_payload(payload).unwrap();
+        assert_eq!(decoded.len, 3);
+
+        let mut out = Vec::new();
+        for chunk in decoded.data_bytes.chunks_exact(4) {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        assert_eq!(out, vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn test_extract_vector_payload_from_row_v1() {
+        use tidb_query_datatype::codec::{
+            datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
+            mysql::VectorFloat32,
+        };
+
+        let vec = VectorFloat32::copy_from_f32(&[4.0, 5.0]);
+        let mut row = Vec::new();
+        row.write_column_id_datum(2).unwrap();
+        row.write_evaluable_datum_vector_float32(vec.as_ref())
+            .unwrap();
+        row.write_column_id_datum(1).unwrap();
+        row.write_evaluable_datum_int(42, false).unwrap();
+
+        let payload = spfresh::tikv_row_vector::extract_vector_payload(&row, 2)
+            .unwrap()
+            .unwrap();
+        let decoded = spfresh::tikv_row_vector::decode_vector_payload(payload).unwrap();
+        assert_eq!(decoded.len, 2);
+
+        let mut out = Vec::new();
+        for chunk in decoded.data_bytes.chunks_exact(4) {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        assert_eq!(out, vec![4.0, 5.0]);
+    }
+
+    #[test]
+    fn test_decode_vector_payload_alignment_fast_and_slow_paths() {
+        // Build an aligned payload by storing u32 words (guaranteed 4-byte
+        // alignment) and casting to bytes.
+        let words = [2u32, 1.0f32.to_bits(), 2.0f32.to_bits()]; // length prefix + data
+        let payload =
+            unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+
+        let decoded = spfresh::tikv_row_vector::decode_vector_payload(payload).unwrap();
+        assert!(decoded.aligned.is_some());
+
+        // Misalign by slicing with an odd offset.
+        let mut buf = Vec::with_capacity(payload.len() + 1);
+        buf.push(0);
+        buf.extend_from_slice(payload);
+        let decoded_misaligned =
+            spfresh::tikv_row_vector::decode_vector_payload(&buf[1..]).unwrap();
+        assert!(decoded_misaligned.aligned.is_none());
+    }
+
+    #[test]
+    fn test_exact_distance_matches_spfresh_measure_distance() {
+        use spfresh::vector::measure_distance as spfresh_measure_distance;
+
+        let query = vec![1.0f32, 2.0, 3.0];
+        let vec = vec![4.0f32, 5.0, 6.0];
+
+        let mut words = vec![vec.len() as u32];
+        words.extend(vec.iter().map(|v| v.to_bits()));
+        let payload =
+            unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+
+        // Scalar path via misaligned payload slice.
+        let mut buf = vec![0];
+        buf.extend_from_slice(payload);
+        let decoded = spfresh::tikv_row_vector::decode_vector_payload(&buf[1..]).unwrap();
+        assert!(decoded.aligned.is_none());
+
+        for metric in [
+            DistanceMetric::L2Squared,
+            DistanceMetric::InnerProduct,
+            DistanceMetric::Cosine,
+        ] {
+            let expected = spfresh_measure_distance(
+                metric,
+                VectorRef::from_f32(&query),
+                VectorRef::from_f32(&vec),
+            );
+            let got = match metric {
+                DistanceMetric::L2Squared => scalar_l2_squared(&query, decoded.data_bytes).unwrap(),
+                DistanceMetric::InnerProduct => {
+                    scalar_inner_product_distance(&query, decoded.data_bytes).unwrap()
+                }
+                DistanceMetric::Cosine => {
+                    let q_norm = spfresh::vector::norm(VectorRef::from_f32(&query));
+                    scalar_cosine_distance(&query, q_norm, decoded.data_bytes).unwrap()
+                }
+            };
+            assert!(
+                (expected - got).abs() <= 1e-6,
+                "metric={:?} expected={} got={}",
+                metric,
+                expected,
+                got
+            );
+        }
+    }
+
+    #[test]
+    fn test_reranker_projects_only_final_topk_rows() {
+        use tidb_query_datatype::codec::{
+            datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
+            mysql::VectorFloat32,
+        };
+
+        let query = vec![0.0f32, 0.0];
+        let mut c1 = tipb::ColumnInfo::new();
+        c1.set_column_id(1);
+        let cols: Arc<[tipb::ColumnInfo]> = vec![c1].into();
+        let col_ids = cols
+            .iter()
+            .map(|c| c.get_column_id())
+            .collect::<HashSet<_>>();
+        let projection = RowProjection { col_ids, cols };
+
+        // Good row: col 1 = INT(7), col 2 = VECTOR([0,0]).
+        let vec_good = VectorFloat32::copy_from_f32(&[0.0, 0.0]);
+        let mut good_row = Vec::new();
+        good_row.write_column_id_datum(1).unwrap();
+        good_row.write_evaluable_datum_int(7, false).unwrap();
+        good_row.write_column_id_datum(2).unwrap();
+        good_row
+            .write_evaluable_datum_vector_float32(vec_good.as_ref())
+            .unwrap();
+
+        // Bad row: starts with the vector column (so rerank can still decode),
+        // but then contains an invalid tail that would make `cut_row` fail if
+        // we projected it.
+        let vec_bad = VectorFloat32::copy_from_f32(&[100.0, 100.0]);
+        let mut bad_row = Vec::new();
+        bad_row.write_column_id_datum(2).unwrap();
+        bad_row
+            .write_evaluable_datum_vector_float32(vec_bad.as_ref())
+            .unwrap();
+        bad_row.write_column_id_datum(1).unwrap();
+
+        let mut reranker = ExactReranker::new(
+            DistanceMetric::L2Squared,
+            query.as_slice(),
+            2,
+            1,
+            Some(&projection),
+        );
+        reranker.offer_candidate(Bytes::from_static(b"good"), Some(good_row));
+        reranker.offer_candidate(Bytes::from_static(b"bad"), Some(bad_row));
+
+        let (rows, counters) = reranker.finish().unwrap();
+        assert_eq!(counters.rows_missing, 0);
+        assert_eq!(counters.vector_missing, 0);
+        assert_eq!(counters.vector_decode_errors, 0);
+        assert_eq!(counters.dims_mismatch, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_handle_bytes(), b"good");
+        assert_eq!(rows[0].get_column_values().len(), 1);
+        assert!(!rows[0].get_column_values()[0].is_empty());
     }
 }

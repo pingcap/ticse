@@ -56,6 +56,8 @@ use slog_global::error;
 use tokio::sync::watch::Receiver;
 
 use crate::{
+    Vector,
+    childkey::ChildKey,
     fixup::processor::{FixupProcessor, FixupType},
     index::Index,
     partition::Partition,
@@ -160,6 +162,42 @@ impl FixupWorker {
         self.index.upgrade().ok_or_else(|| {
             FixupError::Aborted("index has been dropped, aborting fixup".to_string())
         })
+    }
+
+    pub(crate) async fn get_original_vectors(
+        &self,
+        child_keys: &[ChildKey],
+    ) -> FixupResult<Vec<Vector>> {
+        let index = self.upgrade_index()?;
+        // Fixups currently fetch base-table vectors at a fresh TiKV snapshot
+        // (`current_timestamp`). This assumes the base-table vector column is
+        // immutable for the lifetime of an indexed handle (or that index +
+        // base-table updates are strictly transactionally consistent). If that
+        // invariant changes, callers should plumb a consistent `read_ts` and
+        // use `tikv_row_vector::batch_get_original_vectors_at_ts`.
+        let mut vectors = crate::tikv_row_vector::batch_get_original_vectors(
+            index.kv_store.as_ref(),
+            index.table_row_key_prefix.as_slice(),
+            index.vector_column_id,
+            index.dims(),
+            child_keys,
+        )
+        .await
+        .map_err(FixupError::Aborted)?;
+
+        if vectors.is_empty() {
+            return Ok(vectors);
+        }
+
+        let mut scratch = vec![0.0f32; index.dims()];
+        for vec in vectors.iter_mut() {
+            index
+                .transform_vector(vec.as_ref(), &mut scratch)
+                .map_err(|e| FixupError::Aborted(format!("transform base-table vector: {e}")))?;
+            vec.as_mut_slice().copy_from_slice(&scratch);
+        }
+
+        Ok(vectors)
     }
 
     /// `start` continually processes queued fixups until a shutdown signal is

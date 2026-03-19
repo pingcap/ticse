@@ -55,7 +55,7 @@ Suggested read order for new maintainers:
 Partition metadata is intentionally split across multiple keys (`encoding::PartitionMetaItem`):
 
 - `State` (`item=0`): authoritative state-machine record (`level`, state details, timestamp).
-- `Centroid` (`item=1`): centroid blob.
+- `Centroid` (`item=1`): centroid blob (raw `f32` vector in storage/ROT space; never quantized).
 - `Hints` (`item=2`): frequently updated `(data_version, count_hint)`.
 
 On-disk key/value shape (see `src/encoding.rs` for the exact encoding):
@@ -104,13 +104,23 @@ Vector entries live under the same index prefix:
   - Value: encoded `f32` bytes (centroid in storage/ROT space)
 - Leaf partitions store user vectors:
   - Key: `[index_prefix][partition_key][level][primary_key_bytes]`
-  - Value: encoded `f32` bytes (vector in storage/ROT space)
+  - Value: encoded leaf payload in storage/ROT space:
+    - Current format is SPFresh RaBitQ (see `quantize::rabitq`, encoded by
+      `encode_leaf_value_rabitq`), a fixed-size absolute-vector quantization (1-bit sign + 6-bit
+      magnitude per dim) so split/merge can move/copy raw value bytes by `child_key`.
+
+- Leaf partition payloads are stored as RaBitQ7-quantized bytes in storage/ROT space; exact distances require fetching original vectors from the base table (rerank) when needed.
 
 Read-path decoding notes:
 
 - When loading partitions via `scan`, `encoding::decode_vector_value_owned` may retain the raw value
   buffer and store vectors as bytes-backed `Vector` values when alignment permits. This avoids an
   extra `Vec<f32>` allocation and memcpy in cache-miss / warmup paths.
+- Leaf partitions that store RaBitQ payloads do not keep full vectors in memory. The in-memory
+  `Partition` representation uses `LeafRabitqPartition` (parallel arrays of quantized fields/codes).
+  Background fixups (split/merge) that need exact distances/centroids fetch base-table vectors
+  from TiKV table rows (outside the index prefix) and then transform them into storage/ROT space
+  (see `tikv_row_vector`).
 - If callers need to mutate a decoded vector, `Vector::as_mut_slice` will materialize the bytes-backed
   representation into an owned `Vec<f32>`.
 
@@ -250,7 +260,12 @@ This all-or-retry contract is critical.
 Important user-facing behavior:
 
 - `SearchSet::max_results` defaults to `0`; callers must set it.
-- Returning vectors/original vectors is controlled by `SearchSet` flags.
+- Returning vectors is controlled by `SearchSet::include_vectors` (interior results can return centroid vectors; leaf results never return vectors—fetch exact row vectors from TiKV/table storage when needed for rerank/return).
+- Leaf results may be approximate when leaf partitions store quantized payloads:
+  - `Partition::search` for quantized leaf partitions computes a rough `query_distance` plus
+    `SearchResult.error_bound`.
+  - Leaf results never include vectors; callers must fetch base-table vectors to rerank or return
+    exact row vectors.
 
 ## 7. ROT and metric invariants
 

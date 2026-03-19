@@ -160,6 +160,34 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Bucketed histogram of encoded leaf bytes loaded for RaBitQ-compressed
+    /// leaf partitions.
+    ///
+    /// This observes the total persisted leaf value bytes read per partition
+    /// load, not including the vector-key bytes.
+    pub static ref SPFRESH_LEAF_QUANTIZED_BYTES: Histogram = register_histogram!(
+        "tikv_spfresh_leaf_quantized_bytes",
+        "Bucketed histogram of RaBitQ leaf value bytes loaded per partition.",
+        exponential_buckets(256.0, 2.0, 18).unwrap() // 256B ~ 32MB
+    )
+    .unwrap();
+
+    /// Bucketed histogram of leaf RaBitQ scan duration (rough + reconstruct), in
+    /// seconds.
+    pub static ref SPFRESH_LEAF_SCAN_DURATION_SECONDS: Histogram = register_histogram!(
+        "tikv_spfresh_leaf_scan_duration_seconds",
+        "Bucketed histogram of leaf RaBitQ scan duration (rough + reconstruct), in seconds.",
+        exponential_buckets(0.000001, 2.0, 22).unwrap() // 1us ~ 4s
+    )
+    .unwrap();
+
+    /// Total number of leaf candidates scanned by RaBitQ rough searches.
+    pub static ref SPFRESH_LEAF_SEARCH_CANDIDATES_TOTAL: IntCounter = register_int_counter!(
+        "tikv_spfresh_leaf_search_candidates_total",
+        "Total number of leaf candidates scanned by spfresh RaBitQ rough searches."
+    )
+    .unwrap();
+
     /// Total number of tikv-client calls issued by spfresh, by operation and
     /// result.
     pub static ref SPFRESH_TIKV_CLIENT_RPC_TOTAL: IntCounterVec = register_int_counter_vec!(
@@ -319,6 +347,9 @@ pub(crate) fn register() {
     let _ = SPFRESH_PARTITION_CACHE_HINT_KEYS_TOTAL.get();
     let _ = SPFRESH_PARTITION_CACHE_BYTES.get();
     let _ = SPFRESH_PARTITION_CACHE_ENTRIES.get();
+    let _ = SPFRESH_LEAF_QUANTIZED_BYTES.get_sample_count();
+    let _ = SPFRESH_LEAF_SCAN_DURATION_SECONDS.get_sample_count();
+    let _ = SPFRESH_LEAF_SEARCH_CANDIDATES_TOTAL.get();
 
     for (op, result) in [
         ("insert", "ok"),

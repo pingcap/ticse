@@ -15,6 +15,14 @@ use crate::{
 /// [`Txn::add_to_partitions_batch`].
 pub type PartitionBatch = (PartitionKey, PartitionBatchRecords);
 /// `(child_key, encoded_vector_value)` pairs for a single partition.
+///
+/// `encoded_vector_value` must match the on-disk value encoding for the target
+/// partition `level` and is always for a vector already in the storage (ROT)
+/// space:
+/// - Leaf partitions: [`crate::quantize::rabitq::encode_leaf_value_rabitq`]
+///   (absolute-vector RaBitQ payload).
+/// - Interior partitions: [`crate::encoding::encode_vector_value`] (raw `f32`
+///   bytes).
 pub type PartitionBatchRecords = Vec<(ChildKey, Vec<u8>)>;
 
 /// Outcome of [`Txn::add_to_partitions_batch`].
@@ -133,10 +141,15 @@ pub trait Txn: Send {
     /// Adds multiple record batches across partitions.
     ///
     /// `partitions` contains `(partition_key, records)` pairs, where `records`
-    /// contains `(child_key, encoded_vector_value)` pairs and
-    /// `encoded_vector_value` is the result of
-    /// [`crate::encoding::encode_vector_value`] for a vector already in the
-    /// storage (ROT) space.
+    /// contains `(child_key, encoded_vector_value)` pairs.
+    ///
+    /// `encoded_vector_value` must match the on-disk value encoding for the
+    /// specified `level` and is always for a vector already in the storage
+    /// (ROT) space:
+    /// - Leaf partitions: [`crate::quantize::rabitq::encode_leaf_value_rabitq`]
+    ///   (absolute-vector RaBitQ payload).
+    /// - Interior partitions: [`crate::encoding::encode_vector_value`] (raw
+    ///   `f32` bytes).
     ///
     /// Implementations must pessimistically lock all referenced partition
     /// metadata keys (for update) in a deterministic order before applying any

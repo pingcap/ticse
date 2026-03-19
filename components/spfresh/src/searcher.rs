@@ -20,8 +20,10 @@ use crate::{
 /// vector. Using estimated distance calculations, the search finds the nearest
 /// vectors within these partitions. If at an interior level, these data vectors
 /// are the centroids in the next level down, and the search continues there. If
-/// at the leaf level, then these data vectors are the the original vectors that
-/// were inserted into the tree.
+/// at the leaf level, then these results refer to base-table rows
+/// ([`ChildKey::VectorKey`]). Leaf partitions store quantized RaBitQ payloads,
+/// so leaf distances are approximate (with an error bound); exact top-k results
+/// require an upper-layer rerank via base-table vector lookup.
 ///
 /// Searcher offers a pull iterator model that returns results in batches sorted
 /// by distance, with duplicates removed. However, this is only a partial order;
@@ -384,29 +386,6 @@ async fn process_search_results(
     Ok(level)
 }
 
-/// Converts leaf search results back into original vector space if requested.
-fn unrandomize_results(idx: &Index, search_set: &mut SearchSet) -> Result<()> {
-    let mut scratch = Vec::<f32>::new();
-    for candidate in search_set.candidates_mut() {
-        if let ChildKey::VectorKey(_) = candidate.child_key {
-            let Some(vector) = candidate.vector.as_mut() else {
-                return Err(Error::Other(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "expected leaf result vector for {:?} when unrandomizing",
-                        candidate.child_key
-                    ),
-                ))));
-            };
-            scratch.resize(vector.len(), 0.0);
-            idx.unrandomize_vector(vector.as_ref(), &mut scratch)?;
-            scratch = vector.replace_data(std::mem::take(&mut scratch));
-        }
-    }
-
-    Ok(())
-}
-
 /// Searches the child partitions of `parent_results` and populates
 /// `level_searcher.search_set`.
 async fn search_child_partitions(
@@ -455,12 +434,6 @@ async fn search_child_partitions(
         parent_results,
     )
     .await?;
-    let return_original_vectors = level_searcher.search_set.return_original_vectors
-        && level_searcher.search_set.include_vectors;
-    if return_original_vectors && level == LEAF_LEVEL {
-        unrandomize_results(idx, &mut level_searcher.search_set)?;
-    }
-
     Ok(level)
 }
 
@@ -552,11 +525,9 @@ impl LevelSearcher {
     fn new_root(ctx: &Context<'_>, target: &SearchSet) -> Self {
         let mut search_set = SearchSet::new();
         search_set.include_vectors = target.include_vectors;
-        search_set.return_original_vectors = target.return_original_vectors;
         search_set.max_results = target
             .max_results
             .max(ctx.options.base_beam_size.saturating_mul(2));
-        search_set.max_extra_results = target.max_extra_results;
 
         Self {
             level: INVALID_LEVEL,
@@ -572,7 +543,6 @@ impl LevelSearcher {
         // Only include vectors for the results produced at the target level.
         // Intermediate levels only need keys/distances for routing.
         search_set.include_vectors = target.include_vectors && level == ctx.level;
-        search_set.return_original_vectors = target.return_original_vectors;
 
         if level > ctx.level {
             // Interior level: return enough results to expand beam size.
@@ -580,7 +550,6 @@ impl LevelSearcher {
         } else {
             // Last level: respect caller's requested result limits.
             search_set.max_results = target.max_results;
-            search_set.max_extra_results = target.max_extra_results;
             search_set.match_key = target.match_key.clone();
             search_set.include_centroid_distances = target.include_centroid_distances;
             search_set.excluded_partitions = target.excluded_partitions.clone();
@@ -707,6 +676,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -745,6 +715,7 @@ mod tests {
                     ctx.query = qv;
 
                     let mut search_set = search_set_with_limit(16);
+                    search_set.include_vectors = true;
 
                     let mut searcher = Searcher::default();
                     searcher.init();
@@ -753,11 +724,7 @@ mod tests {
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
                     let batch1 = drain_search_set(&mut search_set);
                     assert!(!batch1.is_empty());
-                    assert!(
-                        batch1
-                            .iter()
-                            .all(|r| r.vector.as_ref().expect("expected vector").len() == 2)
-                    );
+                    assert!(batch1.iter().all(|r| r.vector.is_none()));
                     assert_eq!(
                         batch1.iter().filter(|r| r.child_key == shared_key).count(),
                         1
@@ -773,11 +740,7 @@ mod tests {
                     assert!(searcher.next(&index, &mut ctx, &mut search_set).await?);
                     let batch2 = drain_search_set(&mut search_set);
                     assert!(!batch2.is_empty());
-                    assert!(
-                        batch2
-                            .iter()
-                            .all(|r| r.vector.as_ref().expect("expected vector").len() == 2)
-                    );
+                    assert!(batch2.iter().all(|r| r.vector.is_none()));
                     assert_eq!(
                         batch2.iter().filter(|r| r.child_key == shared_key).count(),
                         1
@@ -823,6 +786,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -853,6 +817,7 @@ mod tests {
                     ctx.query = qv;
 
                     let mut search_set = search_set_with_limit(16);
+                    search_set.include_vectors = true;
                     search_set.excluded_partitions = vec![p2];
 
                     let mut searcher = Searcher::default();
@@ -862,7 +827,7 @@ mod tests {
                     let batch1 = drain_search_set(&mut search_set);
                     assert_eq!(batch1.len(), 1);
                     assert_eq!(batch1[0].parent_partition_key, p1);
-                    assert_eq!(batch1[0].vector.as_ref().unwrap().len(), 2);
+                    assert!(batch1[0].vector.is_none());
 
                     assert!(!searcher.next(&index, &mut ctx, &mut search_set).await?);
                     Ok(())
@@ -881,6 +846,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -946,6 +912,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -984,6 +951,7 @@ mod tests {
                     ctx.query = qv;
 
                     let mut search_set = search_set_with_limit(16);
+                    search_set.include_vectors = true;
 
                     let mut searcher = Searcher::default();
                     searcher.init();
@@ -997,11 +965,7 @@ mod tests {
                     assert_eq!(keys.len(), 2);
                     assert!(keys.contains(&vec![1]));
                     assert!(keys.contains(&vec![2]));
-                    assert!(
-                        batch
-                            .iter()
-                            .all(|r| r.vector.as_ref().expect("expected vector").len() == 2)
-                    );
+                    assert!(batch.iter().all(|r| r.vector.is_none()));
                     Ok(())
                 })
             })
@@ -1018,6 +982,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -1039,7 +1004,7 @@ mod tests {
                     let batch = drain_search_set(&mut search_set);
                     assert_eq!(batch.len(), 1);
                     assert_eq!(batch[0].child_key, ChildKey::PartitionKey(ROOT_KEY));
-                    assert_eq!(batch[0].vector, Some(Vector::copy_from_f32(&[0.0, 0.0])));
+                    assert_eq!(batch[0].vector, None);
                     assert!(!searcher.next(&index, &mut ctx, &mut search_set).await?);
                     Ok(())
                 })
@@ -1057,6 +1022,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -1094,6 +1060,7 @@ mod tests {
                     ctx.query = qv;
 
                     let mut search_set = search_set_with_limit(16);
+                    search_set.include_vectors = true;
 
                     let mut searcher = Searcher::default();
                     searcher.init();
@@ -1116,6 +1083,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -1168,6 +1136,7 @@ mod tests {
                     ctx.query = qv;
 
                     let mut search_set = search_set_with_limit(16);
+                    search_set.include_vectors = true;
 
                     let mut searcher = Searcher::default();
                     searcher.init();
@@ -1181,11 +1150,7 @@ mod tests {
                     assert_eq!(keys.len(), 2);
                     assert!(keys.contains(&vec![1]));
                     assert!(keys.contains(&vec![2]));
-                    assert!(
-                        batch
-                            .iter()
-                            .all(|r| r.vector.as_ref().expect("expected vector").len() == 2)
-                    );
+                    assert!(batch.iter().all(|r| r.vector.is_none()));
                     Ok(())
                 })
             })
@@ -1202,6 +1167,7 @@ mod tests {
             DistanceMetric::L2Squared,
             0,
             IndexOptions::new_deterministic(true, 1),
+            1,
         )
         .await
         .unwrap();
@@ -1245,6 +1211,7 @@ mod tests {
                     ctx.for_delete = true;
 
                     let mut search_set = search_set_with_limit(16);
+                    search_set.include_vectors = true;
 
                     let mut searcher = Searcher::default();
                     searcher.init();
@@ -1256,7 +1223,7 @@ mod tests {
                         batch[0].child_key,
                         ChildKey::VectorKey(Bytes::from(vec![2]))
                     );
-                    assert_eq!(batch[0].vector.as_ref().unwrap().len(), 2);
+                    assert!(batch[0].vector.is_none());
                     Ok(())
                 })
             })
@@ -1272,7 +1239,7 @@ mod tests {
         let mut options = IndexOptions::new_deterministic(true, 0);
         options.max_partition_size = 2;
         options.min_partition_size = 2;
-        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, options)
+        let index = Index::new(store.clone(), 2, DistanceMetric::L2Squared, 0, options, 1)
             .await
             .unwrap();
         let index_for_txn = index.clone();
