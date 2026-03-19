@@ -159,6 +159,8 @@ pub struct EncryptionMetaSyncLatestRequest {
     pub region_id: u64,
     pub current_file_id: u64,
     pub next_file_id: u64,
+    pub expected_region_version: u64,
+    pub expected_region_conf_ver: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
