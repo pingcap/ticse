@@ -797,7 +797,7 @@ impl Applier {
             }
         } else {
             // try to update the primary key ttl
-            let new_lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
+            let mut new_lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
             if let Some(txn_ref) = lock_txn_file_opt {
                 let exist_lock = txn_types::Lock::parse(txn_ref.get_lock_val_prefix()).unwrap();
                 if exist_lock.ttl > new_lock.ttl {
@@ -828,8 +828,10 @@ impl Applier {
                             start_ts,
                             &txn_file_ref,
                         );
+                        // update txn_file ttl if it is smaller than existing primary key's ttl.
                         if exist_lock.ttl > new_lock.ttl {
-                            txn_file_ref.lock_val_prefix = item.get_value().to_vec();
+                            new_lock.ttl = exist_lock.ttl;
+                            txn_file_ref.lock_val_prefix = new_lock.to_bytes();
                         }
                     }
                 }
