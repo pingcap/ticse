@@ -3386,7 +3386,7 @@ impl Peer {
         }
     }
 
-    fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
         if !req.has_custom_request() {
             return false;
         }
