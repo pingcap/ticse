@@ -624,6 +624,9 @@ mod profiling {
     pub fn get_arena_count() -> u32 {
         0
     }
+    pub fn is_profiling_enabled() -> bool {
+        false
+    }
     pub fn is_profiling_active() -> bool {
         false
     }

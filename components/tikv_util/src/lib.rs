@@ -604,10 +604,18 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
     //           597ad44b131132f17ed76bf94ac489274dd16c7f/\
     //           src/symbolize/libbacktrace.rs#L126-L159
     // Caching is slow, spawn it in another thread to speed up.
-    thread::Builder::new()
-        .name(thd_name!("backtrace-loader"))
-        .spawn_wrapper(::backtrace::Backtrace::new)
-        .unwrap();
+    //
+    // Skip the preload when jemalloc profiling is active. While active, profiling records
+    // allocation backtraces through libunwind, and running that concurrently with
+    // backtrace-rs symbol loading can deadlock on startup.
+    if tikv_alloc::is_profiling_enabled() && tikv_alloc::is_profiling_active() {
+        warn!("skip backtrace preload because jemalloc profiling is active");
+    } else {
+        thread::Builder::new()
+            .name(thd_name!("backtrace-loader"))
+            .spawn_wrapper(::backtrace::Backtrace::new)
+            .unwrap();
+    }
 
     let data_dir = data_dir.to_string();
 

@@ -36,6 +36,10 @@ pub fn set_thread_exclusive_arena(_enable: bool) {
     // Do nothing
 }
 
+pub fn is_profiling_enabled() -> bool {
+    false
+}
+
 pub fn is_profiling_active() -> bool {
     false
 }
