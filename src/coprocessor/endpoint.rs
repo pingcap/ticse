@@ -1410,11 +1410,16 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         RequestType::CoprocessorDag,
         start_ts,
     )));
-    set_tls_tracker_token(tracker_token);
     let _tracker_guard = RemoteCopTrackerGuard {
         token: tracker_token,
     };
-    let mut resp = check_deadline(handler.handle_request(), deadline).await??;
+    let handle_request_future = {
+        set_tls_tracker_token(tracker_token);
+        let future = TrackedFuture::new(check_deadline(handler.handle_request(), deadline));
+        clear_tls_tracker_token();
+        future
+    };
+    let mut resp = handle_request_future.await??;
 
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
