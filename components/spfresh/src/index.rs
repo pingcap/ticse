@@ -25,7 +25,7 @@ use crate::{
     rot::{QueryVector, RandomOrthoTransformer, RotAlgorithm},
     search_set::{SearchResult, SearchSet},
     searcher::Searcher,
-    store::{BoxFuture, PartitionToSearch, Store},
+    store::{BoxFuture, PartitionMetadataToGet, PartitionToSearch, Store},
     store_error::{Error, Result},
     txn::{AddToPartitionsBatchOutcome, BatchRejectedPartition, Txn},
 };
@@ -1556,6 +1556,26 @@ impl Index {
         Ok(())
     }
 
+    /// Returns true if a merge fixup should be enqueued.
+    ///
+    /// Size-based merges are only started for non-root `Ready` partitions when
+    /// the current search batch proves there is at least one sibling at the
+    /// same level. In-progress merges may still be re-enqueued once they look
+    /// stalled so another worker can continue them.
+    pub(crate) fn should_enqueue_merge_fixup(
+        &self,
+        partition_key: PartitionKey,
+        state_details: &PartitionStateDetails,
+        count: usize,
+        sibling_count: usize,
+    ) -> bool {
+        let undersized_ready = partition_key != ROOT_KEY
+            && sibling_count > 1
+            && count < self.options.min_partition_size
+            && state_details.state == PartitionState::Ready;
+        undersized_ready || state_details.maybe_merge_stalled(self.options.stalled_op_timeout)
+    }
+
     /// search_for_update_helper searches for the best partition in which to add
     /// or from which to remove a vector, and then calls the update function. If
     /// that returns ConditionFailedError, then the partition does not allow
@@ -1703,10 +1723,15 @@ impl Index {
     }
 
     /// fallback_on_targets is called when none of the partitions returned by a
-    /// search allow inserting a vector, because they are in a Draining or
-    /// Deleting state. Instead, the search needs to continue with the target
-    /// partitions of the split (or merge). fallbackOnTargets returns an ordered
-    /// list of search results for the targets.
+    /// search allow inserting a vector because they are in a transient state
+    /// that disallows adds (e.g. split draining/deleting, or merge `Merging`).
+    ///
+    /// For split states, we fall back to the two split targets recorded in the
+    /// state details. For `Merging`, we fall back to the current siblings under
+    /// the same parent (excluding the source).
+    ///
+    /// fallback_on_targets returns an ordered list of search results for the
+    /// fallback targets.
     async fn fallback_on_targets(
         &self,
         ctx: &mut Context<'_>,
@@ -1770,7 +1795,68 @@ impl Index {
                 search_set.add_all(targets);
             }
             PartitionState::Merging => {
-                // No targets to fallback on.
+                if source_partition_key == ROOT_KEY {
+                    return Ok(());
+                }
+
+                let mut sibling_keys = match self
+                    .store
+                    .try_get_partition_child_partition_keys(parent_partition_key)
+                    .await
+                {
+                    Ok(keys) => keys,
+                    Err(Error::PartitionNotFound(_)) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                sibling_keys.retain(|partition_key| *partition_key != source_partition_key);
+                if sibling_keys.is_empty() {
+                    return Ok(());
+                }
+
+                let mut to_get: Vec<_> = sibling_keys
+                    .iter()
+                    .copied()
+                    .map(PartitionMetadataToGet::new)
+                    .collect();
+                self.store.try_get_partition_metadata(&mut to_get).await?;
+
+                let mut targets = Vec::with_capacity(to_get.len());
+                for mut sibling in to_get {
+                    let sibling_key = sibling.key;
+                    let metadata = sibling.take_metadata();
+                    if !metadata.state_details.state.allow_add() {
+                        continue;
+                    }
+                    targets.push(SearchResult {
+                        query_distance: 0.0,
+                        error_bound: 0.0,
+                        centroid_distance: 0.0,
+                        parent_partition_key,
+                        child_key: ChildKey::PartitionKey(sibling_key),
+                        vector: Some(metadata.centroid),
+                    });
+                }
+
+                if targets.is_empty() {
+                    return Ok(());
+                }
+
+                ctx.query
+                    .compute_exact_distances(self.distance_metric, ctx.level, &mut targets)
+                    .map_err(|e| {
+                        Error::Other(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            e.to_string(),
+                        )))
+                    })?;
+
+                if !search_set.include_vectors {
+                    for target in &mut targets {
+                        target.vector = None;
+                    }
+                }
+
+                search_set.add_all(targets);
             }
             _ => {
                 return Err(Error::Other(Box::new(std::io::Error::new(

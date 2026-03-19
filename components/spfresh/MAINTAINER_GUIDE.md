@@ -159,11 +159,23 @@ Maintainer notes:
   to avoid deleting vectors that were not copied.
 - `single_step=true` (used in tests) advances only one protocol step and suppresses implicit recursive follow-up split enqueueing.
 
-### 4.3 Merge status (current)
+### 4.3 Merge flow (implemented for non-root partitions)
 
-- Merge fixups can be enqueued (`FixupType::Merge` exists).
-- Worker execution currently returns `FixupError::NotImplemented` for merge.
-- Keep docs and user-facing behavior aligned with this reality.
+Merge is implemented as an incremental non-root-only fixup:
+
+1. `Ready -> Merging`, but only if the source has another same-level `Ready` sibling.
+2. Move vectors (leaf payload vectors or interior centroids) to the closest same-level sibling that currently allows inserts.
+3. Once the source is empty, remove its child reference from the parent and leave the source metadata
+   tombstoned in `Merging`.
+
+Maintainer notes:
+
+- Root partitions are not mergeable; they have no same-level sibling target.
+- Insert fallback for `Merging` partitions is resolved from the current parent/sibling set rather than
+  persisting merge targets in metadata.
+- Deletes must continue to search `Merging` partitions; unlike split draining, merge moves vectors rather
+  than leaving durable duplicate coverage behind.
+- Merge fixups use the same retry/backoff pattern as split for retryable metadata conflicts.
 
 ### 4.4 Split scheduling policy
 
@@ -225,7 +237,7 @@ This all-or-retry contract is critical.
 
 - It may fail to locate a vector and return `false`.
 - Dangling references can temporarily remain under concurrency/fixup races.
-- Merge/cleanup is not implemented today, so empty partitions can remain.
+- `Merging` partitions are still searched for delete until they are empty and detached from the tree.
 
 ## 6. Search path
 

@@ -808,6 +808,81 @@ impl crate::store::Store for KvStore {
         res
     }
 
+    async fn try_get_partition_child_partition_keys(
+        &self,
+        partition_key: PartitionKey,
+    ) -> Result<Vec<PartitionKey>> {
+        let mut txn = self.client.begin_txn().await?;
+        let res: Result<Vec<PartitionKey>> = async {
+            let state_key: Key =
+                encode_partition_meta_item_key(&self.prefix, partition_key, PartitionMetaItem::State)
+                    .into();
+            let state_value = txn
+                .get(state_key)
+                .await?
+                .ok_or(Error::PartitionNotFound(partition_key))?;
+            let (level, _state_details) = decode_partition_state_value(&state_value).map_err(|e| {
+                Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to decode partition state: {}", e),
+                )))
+            })?;
+            if level == LEAF_LEVEL {
+                return Ok(Vec::new());
+            }
+
+            let start_key = encode_start_vector_key(&self.prefix, partition_key);
+            let end_key = encode_end_vector_key(&self.prefix, partition_key);
+            let scan_result = txn
+                .scan_keys(
+                    BoundRange::from(Key::from(start_key)..Key::from(end_key)),
+                    MAX_PARTITION_SIZE,
+                )
+                .await?;
+
+            // Key layout: [prefix][partition_key:u64][level:u32][child_partition_key:u64].
+            let prefix_len = self.prefix.len();
+            let base_len = prefix_len + PARTITION_KEY_LEN + LEVEL_LEN;
+            let mut child_partition_keys = Vec::with_capacity(scan_result.len());
+            for key in scan_result {
+                let key_bytes: &[u8] = (&key).into();
+                if key_bytes.len() < base_len {
+                    return Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "vector key too short in try_get_partition_child_partition_keys: {}",
+                            key_bytes.len()
+                        ),
+                    ))));
+                }
+
+                let key_suffix = &key_bytes[base_len..];
+                if key_suffix.len() != PARTITION_KEY_LEN {
+                    return Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected key suffix length {} in try_get_partition_child_partition_keys for partition {}",
+                            key_suffix.len(),
+                            partition_key
+                        ),
+                    ))));
+                }
+
+                let child_partition_key = PartitionKey::from_be_bytes(
+                    key_suffix
+                        .try_into()
+                        .expect("key_suffix length checked above"),
+                );
+                child_partition_keys.push(child_partition_key);
+            }
+
+            Ok(child_partition_keys)
+        }
+        .await;
+        let _ = txn.rollback().await;
+        res
+    }
+
     async fn try_get_partition_metadata(
         &self,
         to_get: &mut [PartitionMetadataToGet],

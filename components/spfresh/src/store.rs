@@ -163,6 +163,31 @@ pub trait Store: Send + Sync {
     /// Returns `Error::PartitionNotFound(..)` if the partition does not exist.
     async fn try_get_partition(&self, partition_key: PartitionKey) -> Result<Partition>;
 
+    /// Returns the child partition keys referenced by `partition_key`.
+    ///
+    /// This is intended for interior partitions that store child centroids
+    /// keyed by `ChildKey::PartitionKey`.
+    ///
+    /// Implementations should avoid decoding vector values and should prefer
+    /// scanning keys (e.g. `scan_keys`) to reduce CPU and allocation costs on
+    /// read/write hot paths (such as insert fallback routing).
+    ///
+    /// For leaf partitions, this returns an empty vector.
+    async fn try_get_partition_child_partition_keys(
+        &self,
+        partition_key: PartitionKey,
+    ) -> Result<Vec<PartitionKey>> {
+        let partition = self.try_get_partition(partition_key).await?;
+        Ok(partition
+            .child_keys()
+            .iter()
+            .filter_map(|child_key| match child_key {
+                ChildKey::PartitionKey(partition_key) => Some(*partition_key),
+                ChildKey::VectorKey(_) => None,
+            })
+            .collect())
+    }
+
     /// Returns the metadata of the requested partitions.
     /// If a partition does not exist, its state is set to `Missing`.
     async fn try_get_partition_metadata(&self, to_get: &mut [PartitionMetadataToGet])

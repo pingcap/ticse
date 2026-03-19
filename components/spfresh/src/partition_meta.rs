@@ -34,7 +34,7 @@ pub enum PartitionState {
 
     /// Vectors are being moved into other partitions at the same level.
     ///
-    /// Searches are allowed, but not inserts, deletes, or splits.
+    /// Searches and deletes are allowed, but not inserts or splits.
     Merging = 3,
 
     /// The partition is a target of an ongoing split or merge operation.
@@ -92,9 +92,12 @@ impl PartitionState {
     }
 
     /// Returns true if vector removal can be skipped because the partition is
-    /// draining or is about to be removed.
+    /// being replaced by split targets that already cover the same key space.
     pub fn can_skip_remove(&self) -> bool {
-        !self.allow_add()
+        matches!(
+            self,
+            PartitionState::DrainingForSplit | PartitionState::DeletingForSplit
+        )
     }
 
     /// Returns true if vectors can be removed from the partition in this state.
@@ -137,15 +140,8 @@ pub struct PartitionStateDetails {
     /// - Splitting, DrainingForSplit, DeletingForSplit, AddingLevel: key of a
     ///   new partition which will contain a subset of the vectors in the
     ///   splitting partition.
-    /// - DrainingForMerge (non-root): key of an existing partition at the same
-    ///   level where vectors can be inserted if no better partition has been
-    ///   found; this guarantees that inserts always find a target partition
-    ///   that allows inserts, even when racing with other operations.
-    /// - DrainingForMerge (root): key of the last remaining child partition
-    ///   that will be merged into the root partition.
     pub target1: PartitionKey,
-    /// Target2 is set the same way as Target1 for these states:
-    /// Splitting, DrainingForSplit, DeletingForSplit, AddingLevel.
+    /// Target2 is set the same way as Target1 for split-related states.
     pub target2: PartitionKey,
     /// Source is set differently depending on the state:
     /// - UpdatingState: key of the partition that is currently moving vectors
@@ -543,8 +539,14 @@ mod tests {
         assert!(!PartitionState::DrainingForSplit.allow_add());
         assert!(!PartitionState::DeletingForSplit.allow_add());
 
+        assert!(!PartitionState::Ready.can_skip_remove());
+        assert!(!PartitionState::Merging.can_skip_remove());
+        assert!(PartitionState::DrainingForSplit.can_skip_remove());
+        assert!(PartitionState::DeletingForSplit.can_skip_remove());
+
         assert!(!PartitionState::Missing.allow_remove());
         assert!(PartitionState::Ready.allow_remove());
+        assert!(PartitionState::Merging.allow_remove());
         assert!(PartitionState::DeletingForSplit.allow_remove());
 
         assert!(PartitionState::Ready.allow_merge());

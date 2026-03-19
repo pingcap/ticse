@@ -111,6 +111,7 @@ impl Runner {
             Command::Recall => state.cmd_recall(case).await,
             Command::Metrics => state.cmd_metrics(case).await,
             Command::ForceSplit => state.cmd_force_split(case).await,
+            Command::ForceMerge => state.cmd_force_merge(case).await,
             Command::NewIndex | Command::LoadIndex => unreachable!("handled above"),
         };
 
@@ -894,6 +895,32 @@ impl TestIndexState {
             for _ in 0..steps {
                 self.index
                     .add_split(parent_partition_key, partition_key, true)
+                    .await;
+                self.process_fixups().await;
+            }
+        }
+
+        self.format_tree(case).await
+    }
+
+    async fn cmd_force_merge(&self, case: &DdtCase) -> Result<String> {
+        let args = Args::new(&case.args);
+        let partition_key = args
+            .get_u64("partition-key")
+            .ok_or_else(|| anyhow!("force-merge requires partition-key"))?;
+        let parent_partition_key = args
+            .get_u64("parent-partition-key")
+            .ok_or_else(|| anyhow!("force-merge requires parent-partition-key"))?;
+        let steps = args.get_usize("steps").unwrap_or(0);
+        if steps == 0 {
+            self.index
+                .add_merge(parent_partition_key, partition_key, false)
+                .await;
+            self.process_fixups().await;
+        } else {
+            for _ in 0..steps {
+                self.index
+                    .add_merge(parent_partition_key, partition_key, true)
                     .await;
                 self.process_fixups().await;
             }

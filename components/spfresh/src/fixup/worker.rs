@@ -89,7 +89,6 @@ pub struct FixupWorker {
 /// - [`FixupError::Aborted`] stops the fixup and is treated as a no-op success.
 /// - [`FixupError::RetryableAborted`] is retried with backoff.
 /// - [`FixupError::StoreError`] indicates an unexpected store-layer error.
-/// - [`FixupError::NotImplemented`] indicates the fixup type is unsupported.
 pub enum FixupError {
     /// Unexpected store-layer error.
     StoreError(store_error::Error),
@@ -97,8 +96,6 @@ pub enum FixupError {
     Aborted(String),
     /// Fixup aborted due to a retryable condition failure.
     RetryableAborted(store_error::ConditionFailedReason),
-    /// Fixup type is not implemented.
-    NotImplemented,
 }
 
 impl Display for FixupError {
@@ -109,7 +106,6 @@ impl Display for FixupError {
             FixupError::RetryableAborted(reason) => {
                 write!(f, "fixup aborted (retryable): {}", reason)
             }
-            FixupError::NotImplemented => write!(f, "fixup not implemented"),
         }
     }
 }
@@ -204,7 +200,10 @@ impl FixupWorker {
                     self.split_partition(next.parent_partition_key, next.partition_key)
                         .await
                 }
-                FixupType::Merge => Err(FixupError::NotImplemented),
+                FixupType::Merge => {
+                    self.merge_partition(next.parent_partition_key, next.partition_key)
+                        .await
+                }
             };
 
             if let Err(e) = result {
@@ -216,7 +215,6 @@ impl FixupWorker {
                     FixupError::StoreError(_) => "store_error",
                     FixupError::Aborted(_) => "aborted",
                     FixupError::RetryableAborted(_) => "retryable_aborted",
-                    FixupError::NotImplemented => "not_implemented",
                 };
                 crate::metrics::SPFRESH_FIXUP_ERROR_TOTAL
                     .with_label_values(&[typ, class])

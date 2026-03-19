@@ -54,6 +54,7 @@ define_commands! {
     Recall => "recall",
     Metrics => "metrics",
     ForceSplit => "force-split",
+    ForceMerge => "force-merge",
 }
 
 #[derive(Debug, Clone)]

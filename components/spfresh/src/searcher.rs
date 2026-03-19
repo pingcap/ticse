@@ -321,6 +321,15 @@ async fn process_search_results(
     parent_results: &[SearchResult],
 ) -> Result<Level> {
     let mut level = level_searcher.level;
+    let sibling_candidates_by_parent = if allow_fixups {
+        let mut by_parent = std::collections::HashMap::<PartitionKey, usize>::new();
+        for parent in parent_results {
+            *by_parent.entry(parent.parent_partition_key).or_insert(0) += 1;
+        }
+        by_parent
+    } else {
+        std::collections::HashMap::new()
+    };
 
     for (i, to_search) in temp_to_search.iter().enumerate() {
         let partition_key = to_search.key;
@@ -354,15 +363,13 @@ async fn process_search_results(
         if allow_fixups {
             let state = &to_search.state_details;
             let need_split = idx.should_enqueue_split_fixup(state, count);
-            // let mut need_merge = count < idx.options.min_partition_size
-            //     && parent_results.len() > 1
-            //     && state.state.allow_merge();
-            // need_merge = need_merge ||
-            // state.maybe_merge_stalled(idx.options.stalled_op_timeout);
-            // TODO: support merge
-            let need_merge = false;
-
             let parent_partition_key = parent_results[i].parent_partition_key;
+            let sibling_count = sibling_candidates_by_parent
+                .get(&parent_partition_key)
+                .copied()
+                .unwrap_or(0);
+            let need_merge =
+                idx.should_enqueue_merge_fixup(partition_key, state, count, sibling_count);
             if need_split {
                 idx.add_split(parent_partition_key, partition_key, false)
                     .await;
