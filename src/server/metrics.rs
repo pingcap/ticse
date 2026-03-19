@@ -65,6 +65,7 @@ make_auto_flush_static_metric! {
         read_index,
         check_leader,
         batch_commands,
+        get_health_feedback,
     }
 
     pub label_enum GcCommandKind {
@@ -280,6 +281,14 @@ lazy_static! {
             &["source"]
         )
         .unwrap();
+    pub static ref GRPC_COMPRESSION_TYPE_FOR_MSG: IntGauge = register_int_gauge!(
+        "tikv_grpc_compression_type_for_msg",
+        "Grpc compression type for sendind/recving msgs",
+    ).unwrap();
+    pub static ref GRPC_COMPRESSION_TYPE_FOR_RAFT: IntGauge = register_int_gauge!(
+        "tikv_grpc_compression_type_for_raft",
+        "Grpc compression type for raft logs replication",
+    ).unwrap();
 }
 
 lazy_static! {
@@ -446,8 +455,6 @@ lazy_static! {
         &["name"]
     )
     .unwrap();
-    pub static ref MEMORY_USAGE_GAUGE: IntGauge =
-        register_int_gauge!("tikv_server_memory_usage", "Memory usage for the instance").unwrap();
     pub static ref RAFT_APPEND_REJECTS: IntCounter = register_int_counter!(
         "tikv_server_raft_append_rejects",
         "Count for rejected Raft append messages"
@@ -498,6 +505,14 @@ make_auto_flush_static_metric! {
     pub label_enum RequestTypeKind {
         write,
         snapshot,
+        // exclude those handled by raftstore
+        snapshot_local_read,
+        // If async snapshot is involved with read index request(due to lease
+        // expire or explicitly specified), the async snapshot duration will
+        // include the duration before raft leader proposes it (snapshot_read_index_propose_wait)
+        // and the time used for checking quorum (snapshot_read_index_confirm).
+        snapshot_read_index_propose_wait,
+        snapshot_read_index_confirm,
     }
 
     pub struct AsyncRequestsCounterVec: LocalIntCounter {

@@ -269,7 +269,7 @@ impl TableIterator {
     #[maybe_async::both]
     async fn set_block(&mut self, b_pos: i32) -> bool {
         self.b_pos = b_pos;
-        let block = self
+        let block = match self
             .t
             .load_block(
                 &self.idx,
@@ -279,14 +279,16 @@ impl TableIterator {
                 self.fill_cache,
             )
             .await
-            .unwrap_or_else(|err| {
-                panic!(
-                    "failed to load block: {:?}, file: {}, block: {:?}",
-                    err,
-                    self.t.id(),
-                    self.b_pos
-                );
-            });
+        {
+            Ok(b) => b,
+            Err(e) => {
+                self.err = Some(e);
+                self.bi.b.clear();
+                self.bi.reset_current_entry();
+                self.key_buf.clear();
+                return false;
+            }
+        };
         self.bi.set_block(block);
         true
     }
@@ -309,6 +311,8 @@ impl TableIterator {
             Ok(b) => b,
             Err(e) => {
                 self.err = Some(e);
+                self.old_bi.b.clear();
+                self.old_bi.reset_current_entry();
                 return false;
             }
         };
@@ -521,7 +525,7 @@ impl TableIterator {
         if (self.old_bi.b.is_empty() || old_b_pos != self.old_b_pos)
             && !self.set_old_block(old_b_pos).await
         {
-            return self.old_bi.err.clone();
+            return self.err.clone().or_else(|| self.old_bi.err.clone());
         }
         self.old_bi
             .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
@@ -592,7 +596,18 @@ impl table::Iterator for TableIterator {
             return true;
         }
         self.err = self.seek_old_block().await;
-        assert!(self.err.is_none());
+        assert!(
+            self.err.is_none(),
+            "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.err={:?}",
+            self.err,
+            self.t.id(),
+            self.key(),
+            self.b_pos,
+            self.old_b_pos,
+            self.bi.old_ver,
+            self.old_bi.ver,
+            self.old_bi.err,
+        );
         true
     }
 
@@ -671,7 +686,7 @@ mod tests {
         }
         let sst_fid = 123; // Example SST file ID
         let checksum_type = ChecksumType::Crc32c; // Example checksum type
-        builder.finish_block(sst_fid, checksum_type);
+        builder.finish_block(sst_fid, checksum_type).unwrap();
         let block_data = builder.get_buf()[4..].to_vec(); // Skip the first 4 bytes of the buffer, which is the checksum
         Bytes::from(block_data)
     }

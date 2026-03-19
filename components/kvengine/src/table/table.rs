@@ -630,6 +630,16 @@ pub enum Error {
     CorruptedMetaPack(String),
     #[error("out of order, previous: {:?}, current: {:?}", .0, .1)]
     OutOfOrder(Vec<u8>, Vec<u8>),
+    #[error("old-version block too large: predicted {size} bytes exceeds limit {limit} bytes")]
+    OldVersionBlockTooLarge { size: usize, limit: usize },
+    #[error("lz4 compress bound failed for input {input_size} bytes")]
+    Lz4CompressBoundFailed { input_size: usize },
+    #[error("lz4 compression failed for input {input_size} bytes")]
+    Lz4CompressionFailed { input_size: usize },
+    #[error("zstd compress bound failed for input {input_size} bytes: {reason}")]
+    ZstdCompressBoundFailed { input_size: usize, reason: String },
+    #[error("zstd compression failed for input {input_size} bytes: {reason}")]
+    ZstdCompressionFailed { input_size: usize, reason: String },
     #[error("{0}")]
     Other(String),
 }

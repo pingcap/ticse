@@ -745,7 +745,9 @@ impl ShardMeta {
         let ingest_tables = ingest_files.get_table_creates();
         for ingest_file in ingest_tables {
             for (existed_file_id, existed_file) in self.files.iter().filter(|(_, file)| {
-                file.get_cf() == WRITE_CF as i32 && file.get_level() == ingest_file.get_level()
+                file.get_cf() == WRITE_CF as i32
+                    && file.get_level() == ingest_file.get_level()
+                    && file.is_sst_file()
             }) {
                 if existed_file
                     .data_bound()
@@ -780,6 +782,7 @@ impl ShardMeta {
                     !files_to_delete.contains(id)
                         && file.get_cf() == output_file.get_cf()
                         && file.get_level() == output_file.get_level()
+                        && file.is_sst_file()
                 }) {
                     if existed_file
                         .data_bound()
@@ -837,7 +840,9 @@ impl ShardMeta {
             self.add_file(l0.id, FileMeta::from_l0_table(l0));
             new_l0s.push(l0.id);
         }
-        if self.schema.is_valid() && !self.columnar_table_ids.is_empty() {
+        if !self.columnar_table_ids.is_empty() {
+            // Persist the same invariant as live ShardData: a temporary schema-file gap
+            // must not drop pending row L0s while columnar state is still active.
             self.unconverted_l0s.extend_from_slice(&new_l0s);
         }
         let new_data_seq = flush.get_version() - self.base_version;
@@ -1141,21 +1146,22 @@ impl ShardMeta {
             if is_whole_keyspace_range(&new_shard.range.outer_start, &new_shard.range.outer_end) {
                 continue;
             }
+            let has_columnar_tables = !new_shard.columnar_table_ids.is_empty();
             let new_shard_bound = new_shard.range.data_bound();
             for (fid, fm) in &old.files {
-                if new_shard_bound.overlap_bound(fm.data_bound()) {
-                    if fm.get_level() == 0
-                        && new_shard.schema.is_valid()
-                        && old.unconverted_l0s.contains(fid)
-                        && !new_shard.columnar_table_ids.is_empty()
-                    {
-                        new_shard.unconverted_l0s.push(*fid);
-                    }
-                    if fm.is_columnar_file() && new_shard.columnar_table_ids.is_empty() {
-                        continue;
-                    }
-                    new_shard.files.insert(*fid, fm.clone());
+                if !new_shard_bound.overlap_bound(fm.data_bound()) {
+                    continue;
                 }
+
+                if has_columnar_tables && fm.get_level() == 0 && old.unconverted_l0s.contains(fid) {
+                    new_shard.unconverted_l0s.push(*fid);
+                }
+
+                if fm.is_columnar_file() && !has_columnar_tables {
+                    continue;
+                }
+
+                new_shard.files.insert(*fid, fm.clone());
             }
             for vec_idx in &old.vector_indexes {
                 if !new_shard.columnar_table_ids.contains(&vec_idx.table_id) {
@@ -1548,6 +1554,14 @@ impl ShardMeta {
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
             }
+        }
+        // Put schema file to the changeset to trigger load schema file.
+        if self.schema.file_id() > 0 {
+            let mut schema_meta = SchemaMeta::new();
+            schema_meta.file_id = self.schema.file_id();
+            schema_meta.version = self.schema.file_ver();
+            schema_meta.restore_version = self.schema.restore_ver();
+            snap.set_schema_meta(schema_meta);
         }
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
@@ -2863,6 +2877,18 @@ mod tests {
             let overlap = meta.check_overlap_for_load_data(&ingest_files);
             assert_eq!(overlap, expected, "case {}", idx);
         }
+
+        // Columnar file may share same cf/level metadata fields in `files`, but it
+        // should not participate in SST load-data overlap checks.
+        let mut meta = ShardMeta::default();
+        let mut col = kvenginepb::ColumnarCreate::new();
+        col.set_id(100);
+        col.set_level(WRITE_CF_BOTTOM_LEVEL);
+        let (smallest, biggest) = make_smallest_biggest(&(1, 1));
+        col.set_smallest(smallest);
+        col.set_biggest(biggest);
+        meta.add_file(100, FileMeta::from_columnar_table(&col));
+        assert_eq!(meta.check_overlap_for_load_data(&ingest_files), None);
     }
 
     #[test]
@@ -3451,6 +3477,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_meta_split_preserves_unconverted_l0s_when_schema_invalid_but_columnar_active() {
+        ::test_util::init_log_for_test();
+
+        let keyspace_id = 1;
+        let table_id = 70;
+        let mut parent = new_shard_meta_for_range(keyspace_id, table_id, 0, 100, 20);
+        parent.schema.clear(0);
+        assert!(
+            !parent.schema.is_valid(),
+            "test requires invalid schema meta to emulate schema-file gap"
+        );
+        parent.columnar_table_ids.push(table_id + 1);
+
+        let left_l0_id = 9000;
+        let right_l0_id = 9001;
+        let untracked_l0_id = 9002;
+        parent.unconverted_l0s = vec![left_l0_id, right_l0_id];
+
+        let left_smallest = outer_row_key(keyspace_id, table_id, 0);
+        let left_biggest = outer_row_key(keyspace_id, table_id, 40);
+        let mut left_l0 = kvenginepb::L0Create::new();
+        left_l0.set_id(left_l0_id);
+        left_l0.set_smallest(left_smallest.clone());
+        left_l0.set_biggest(left_biggest.clone());
+        left_l0.set_size(1024);
+        parent.add_file(left_l0_id, FileMeta::from_l0_table(&left_l0));
+
+        let right_smallest = outer_row_key(keyspace_id, table_id, 60);
+        let right_biggest = outer_row_key(keyspace_id, table_id, 95);
+        let mut right_l0 = kvenginepb::L0Create::new();
+        right_l0.set_id(right_l0_id);
+        right_l0.set_smallest(right_smallest.clone());
+        right_l0.set_biggest(right_biggest.clone());
+        right_l0.set_size(1024);
+        parent.add_file(right_l0_id, FileMeta::from_l0_table(&right_l0));
+
+        let untracked_smallest = outer_row_key(keyspace_id, table_id, 10);
+        let untracked_biggest = outer_row_key(keyspace_id, table_id, 20);
+        let mut untracked_l0 = kvenginepb::L0Create::new();
+        untracked_l0.set_id(untracked_l0_id);
+        untracked_l0.set_smallest(untracked_smallest.clone());
+        untracked_l0.set_biggest(untracked_biggest.clone());
+        untracked_l0.set_size(1024);
+        parent.add_file(untracked_l0_id, FileMeta::from_l0_table(&untracked_l0));
+
+        let split_key = outer_row_key(keyspace_id, table_id, 50);
+        let mut split = kvenginepb::Split::new();
+        split.mut_keys().push(split_key.clone());
+        let mut left_props = kvenginepb::Properties::new();
+        left_props.set_shard_id(parent.id + 1);
+        split.mut_new_shards().push(left_props);
+        let mut right_props = kvenginepb::Properties::new();
+        right_props.set_shard_id(parent.id);
+        split.mut_new_shards().push(right_props);
+
+        let new_shards = parent.apply_split(&split, 500, 400);
+        assert_eq!(new_shards.len(), 2);
+
+        let mut left = None;
+        let mut right = None;
+        let parent_start = parent.range.outer_start.clone();
+        for shard in &new_shards {
+            if shard.range.outer_start.as_ref() == parent_start.as_ref() {
+                left = Some(shard);
+            } else if shard.range.outer_start.as_ref() == split_key.as_slice() {
+                right = Some(shard);
+            }
+        }
+        let left = left.expect("left shard should exist");
+        let right = right.expect("right shard should exist");
+
+        assert!(!left.schema.is_valid());
+        assert!(!right.schema.is_valid());
+        assert!(!left.columnar_table_ids.is_empty());
+        assert!(!right.columnar_table_ids.is_empty());
+        assert_eq!(left.unconverted_l0s, vec![left_l0_id]);
+        assert_eq!(right.unconverted_l0s, vec![right_l0_id]);
+    }
+
     fn new_shard_meta_for_range(
         keyspace_id: u32,
         table_id: i64,
@@ -3509,7 +3615,8 @@ mod tests {
     #[test]
     fn test_check_overlap_for_compaction() {
         use kvenginepb::{
-            ChangeSet, Compaction, MajorCompaction, TableChange, TableCreate, TableDelete,
+            ChangeSet, ColumnarCreate, Compaction, MajorCompaction, TableChange, TableCreate,
+            TableDelete,
         };
 
         // Helper to create a ChangeSet with MajorCompaction
@@ -3682,6 +3789,24 @@ mod tests {
             "Major Case 5: Should detect overlap in one of multiple output files"
         );
 
+        // Major Case 6: Ignore overlap with columnar files at the same cf/level.
+        let mut meta = make_meta_with_files(&[(1, 0, 1, b"key000", b"key049")]);
+        let mut col = ColumnarCreate::new();
+        col.set_id(100);
+        col.set_level(1);
+        col.set_smallest(b"key050".to_vec());
+        col.set_biggest(b"key099".to_vec());
+        meta.add_file(100, FileMeta::from_columnar_table(&col));
+        let cs = make_major_compaction_cs(
+            &[(1, 0, 1)],
+            &[(10, 0, 1, b"key000", b"key099")], // Overlaps with columnar file 100.
+        );
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Major Case 6: Should ignore overlap with columnar files"
+        );
+
         // ===== Non-Major Compaction (L0/L1Plus) Tests =====
 
         // Non-Major Case 1: No overlap when output only overlaps with files being
@@ -3743,6 +3868,24 @@ mod tests {
             meta.check_overlap_for_compaction(&cs),
             Some((3, 10)),
             "Non-Major Case 4: Should detect overlap for L0 compaction"
+        );
+
+        // Non-Major Case 5: Ignore overlap with columnar files at output level.
+        let mut meta = make_meta_with_files(&[
+            (1, 0, 0, b"key000", b"key099"), // L0 top
+            (2, 0, 1, b"key000", b"key049"), // L1 bottom to be deleted
+        ]);
+        let mut col = ColumnarCreate::new();
+        col.set_id(101);
+        col.set_level(1);
+        col.set_smallest(b"key050".to_vec());
+        col.set_biggest(b"key099".to_vec());
+        meta.add_file(101, FileMeta::from_columnar_table(&col));
+        let cs = make_non_major_compaction_cs(0, 1, &[1], &[2], &[(10, b"key000", b"key099")]);
+        assert_eq!(
+            meta.check_overlap_for_compaction(&cs),
+            None,
+            "Non-Major Case 5: Should ignore overlap with columnar files"
         );
     }
 }

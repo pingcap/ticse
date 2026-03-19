@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+use kvproto::raft_serverpb::PeerState;
+use rfstore::store::load_last_peer_state;
 use test_cloud_server::{ServerCluster, client::ClusterClient};
 use tikv_util::{info, time::Instant};
 
@@ -93,4 +95,70 @@ fn spawn_merge(
             merge_counter.load(Ordering::Relaxed)
         );
     })
+}
+
+#[test]
+fn test_async_io_apply_before_leader_persist_merge() {
+    test_util::init_log_for_test();
+
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, _| {});
+    cluster.wait_region_replicated(&[], nodes.len());
+    cluster.get_pd_client().disable_default_operator();
+
+    let node_store_ids: Vec<(u16, u64)> = nodes
+        .iter()
+        .map(|&node_id| (node_id, cluster.get_store_id(node_id)))
+        .collect();
+    let mut client = cluster.new_client();
+
+    let prev_keyspace = i_to_key(0);
+    client.split(&prev_keyspace);
+    let split_key = i_to_key(5);
+    client.split(&split_key);
+    cluster.wait_pd_region_count(3);
+    client.put_kv(0..10, i_to_key, i_to_val);
+
+    let source_region = client.get_region_by_key(&i_to_key(0));
+    let target_region = client.get_region_by_key(&i_to_key(10));
+    assert_ne!(source_region.id, target_region.id);
+    let source_peers = source_region
+        .peers
+        .iter()
+        .map(|peer| (peer.get_store_id(), peer.get_id()))
+        .collect::<Vec<_>>();
+
+    fail::cfg("on_schedule_merge_error", "return").unwrap();
+    for _ in 0..5 {
+        client.try_merge(&i_to_key(0), &i_to_key(10));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(cluster.get_pd_client_ext().get_regions_number(), 3);
+
+    let source_leader_store_id = source_region.get_leader().get_store_id();
+    let restart_node_id = node_store_ids
+        .iter()
+        .find_map(|&(node_id, store_id)| (store_id != source_leader_store_id).then_some(node_id))
+        .unwrap();
+    cluster.stop_node(restart_node_id);
+    std::thread::sleep(Duration::from_millis(100));
+    cluster.start_node(restart_node_id, |_, _| {});
+    cluster.wait_region_replicated(&i_to_key(0), nodes.len());
+
+    fail::remove("on_schedule_merge_error");
+
+    assert!(client.try_merge_and_wait(&i_to_key(0), &i_to_key(10), 10));
+    cluster.wait_pd_region_count(2);
+    client.verify_data_with_ref_store();
+
+    for (store_id, peer_id) in source_peers {
+        let node_id = node_store_ids
+            .iter()
+            .find_map(|&(node_id, id)| (id == store_id).then_some(node_id))
+            .unwrap();
+        let state = load_last_peer_state(&cluster.get_rfengine(node_id), peer_id).unwrap();
+        assert_eq!(state.get_state(), PeerState::Tombstone, "{:?}", state);
+    }
+
+    cluster.stop();
 }

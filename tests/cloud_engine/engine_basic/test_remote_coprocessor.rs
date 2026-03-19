@@ -2012,15 +2012,75 @@ fn test_memory_limiter() {
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    // About 160000 bytes, and 74000 bytes if compacted.
-    dag_test.set_memory_limiter_cap(50000);
+    // The snapshot size is sensitive to compaction and can vary across different
+    // environments. Derive the required limiter capacity from a baseline
+    // snapshot construction to avoid brittle magic numbers.
+    let tag = cloud_worker::get_cop_req_tag(&req);
+    let required_cap = {
+        let limiter = MemoryLimiter::new(u64::MAX, None);
+        let f = tikv_util::init_task_local(async {
+            let (_snap_access, guard) = SnapAccess::construct_snapshot(
+                &tag,
+                &dag_test.snap_ctx,
+                &snapshot.memtable_rows,
+                &snapshot.cs,
+                limiter.clone(),
+            )
+            .await
+            .unwrap();
+            let required_cap = limiter.used();
+            drop(guard);
+            required_cap
+        });
+        dag_test.ctx.rt.block_on(f)
+    };
+    assert!(required_cap > 0);
+
+    dag_test.set_memory_limiter_cap(required_cap - 1);
     let err = dag_test
         .execute(snapshot.clone(), quota_limiter.clone(), req.clone())
         .unwrap_err();
     assert!(err.to_string().contains("memory limit exceeded"));
 
-    dag_test.set_memory_limiter_cap(200000);
+    dag_test.set_memory_limiter_cap(required_cap);
     dag_test.execute(snapshot, quota_limiter, req).unwrap();
+}
+
+#[test]
+fn test_deadline() {
+    test_util::init_log_for_test();
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert_rows(10000);
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
+
+    let mut req = {
+        DagSelect::from(&product)
+            .output_offsets(Some(vec![0, 1, 2]))
+            .key_ranges(vec![dag_test.get_key_range_all()])
+            .start_ts(dag_test.get_ts())
+            .build()
+    };
+    // set a long max execution duration to avoid being affected by other deadline
+    // mechanism.
+    req.mut_context().set_max_execution_duration_ms(60 * 1000);
+
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
+
+    dag_test.max_handle_duration = Duration::from_millis(1);
+    match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req.clone()) {
+        Err(CopError::DeadlineExceeded) => info!("got expected deadline exceeded error"),
+        Ok(_) | Err(_) => panic!("expected to fail due to deadline exceeded"),
+    }
+
+    dag_test.max_handle_duration = Duration::from_secs(1);
+    match dag_test.execute(snapshot, quota_limiter, req) {
+        Ok(_) => {}
+        Err(e) => panic!("unexpected error: {:?}", e),
+    }
 }
 
 pub(crate) struct RowCache<'a>(&'a Table, Vec<BTreeMap<i64, Datum>>);
@@ -2409,6 +2469,7 @@ pub(crate) struct DagTest<'a> {
     pub ctx: DagTestContext,
     snap_ctx: SnapCtx,
     mem_limiter: MemoryLimiter,
+    pub max_handle_duration: Duration,
 }
 
 impl<'a> DagTest<'a> {
@@ -2473,6 +2534,7 @@ impl<'a> DagTest<'a> {
             ctx,
             snap_ctx,
             mem_limiter,
+            max_handle_duration: Duration::from_secs(1),
         }
     }
 
@@ -2689,7 +2751,7 @@ impl<'a> DagTest<'a> {
             let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
                 req,
                 None,
-                std::time::Duration::new(1, 0),
+                self.max_handle_duration,
                 u64::MAX,
                 quota_limiter,
                 snap,

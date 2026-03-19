@@ -29,6 +29,9 @@ use ::load_data::{
     metrics::LOAD_DATA_WRU_COST_COUNTER,
     task::{LoadDataConfig, ResourceGroupConfig},
 };
+use ::memory_profile::{
+    AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER, MemoryProfileAutoDumpConfig, spawn_auto_dump_observer,
+};
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
 use kvengine::{
@@ -64,7 +67,7 @@ use tikv_util::{
     quota_limiter::QuotaLimiter,
     shutdown_runtimes,
     sys::{
-        SysQuota, record_global_memory_usage,
+        SysQuota,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     time::Instant,
@@ -202,6 +205,7 @@ fn start_server_impl(
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
+    apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
 
@@ -467,12 +471,11 @@ fn start_server_impl(
         info!("remote cop server started");
     }
 
-    thread_pool.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            record_global_memory_usage();
-        }
-    });
+    spawn_auto_dump_observer(
+        AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER,
+        ctx.config.memory_profile_auto_dump.clone(),
+        ctx.dfs.clone(),
+    );
 
     if !config.push_metrics_addr.is_empty() && !config.push_metrics_interval.is_zero() {
         run_prometheus_push(config.push_metrics_addr, config.push_metrics_interval.0);
@@ -492,6 +495,11 @@ fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: 
     if let Some(rep_handle) = svc_handles.rep_handle {
         rep_handle.join().expect("replication worker panic");
     }
+}
+
+fn apply_redact_info_log(security: &SecurityConfig) {
+    let redact_info_log = security.redact_info_log.unwrap_or(false);
+    log_wrappers::set_redact_info_log(redact_info_log);
 }
 
 fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duration) {
@@ -900,6 +908,7 @@ pub struct Config {
     pub local_gc: LocalGcConfig,
     pub replication_worker: ReplicationWorkerConfig,
     pub memory: MemoryConfig,
+    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -945,6 +954,7 @@ impl Default for Config {
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
+            memory_profile_auto_dump: Default::default(),
         }
     }
 }
@@ -992,6 +1002,7 @@ impl Config {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
+        self.memory_profile_auto_dump.validate()?;
         Ok(())
     }
 
@@ -1008,4 +1019,30 @@ impl Config {
 
 struct ServiceHandles {
     rep_handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_redact_info_log() {
+        let key = b"\xAB \xCD";
+
+        let mut security = SecurityConfig::default();
+        security.redact_info_log = None;
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "AB20CD");
+
+        security.redact_info_log = Some(true);
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "?");
+
+        security.redact_info_log = Some(false);
+        apply_redact_info_log(&security);
+        assert_eq!(format!("{}", log_wrappers::Value::key(key)), "AB20CD");
+
+        // Reset for other tests.
+        log_wrappers::set_redact_info_log(false);
+    }
 }

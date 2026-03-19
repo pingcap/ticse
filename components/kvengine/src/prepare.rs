@@ -328,20 +328,16 @@ impl EngineCore {
                 schema_meta = Some(snap.get_schema_meta());
             }
         }
-        let schema_file = if let Some(schema_meta) = schema_meta {
+        if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
-            if schema_file_id == 0 {
-                // Set schema_file to None if schema file id is 0, no need to mark tombstone.
-                None
-            } else {
-                Some(
-                    self.fs
-                        .get_runtime()
-                        .block_on(self.load_schema_file(schema_file_id))?,
-                )
+            if schema_file_id != 0 {
+                // schema file is already loaded.
+                if let Some(file) = self.schema_files.get(&schema_file_id) {
+                    cs.schema_file = Some(file.value().clone());
+                } else {
+                    ids.insert(schema_file_id, FileMeta::from_schema_meta());
+                }
             }
-        } else {
-            None
         };
 
         let tag = ShardTag::new(self.get_engine_id(), IdVer::from_change_set(&cs));
@@ -404,7 +400,6 @@ impl EngineCore {
                 "encryption_key" => ?encryption_key,
             );
         }
-        cs.schema_file = schema_file;
 
         (|| {
             fail_point!("after_load_local_files", cs.flush.is_some(), |_| {});
@@ -530,6 +525,12 @@ impl EngineCore {
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
                 )?;
+                if fm.file_type == FileType::Schema {
+                    if let Some(schema_file) = cs.schema_file.as_ref() {
+                        debug_assert_eq!(schema_file.get_file_id(), id);
+                        self.schema_files.insert(id, schema_file.clone());
+                    }
+                }
                 continue;
             }
 
@@ -671,6 +672,10 @@ impl EngineCore {
                     Arc::new(f) as _
                 })?,
         };
+        if fm.file_type == FileType::Schema {
+            let schema_file = SchemaFile::open(file.clone())?;
+            self.schema_files.insert(id, schema_file);
+        }
         cs.add_file(
             file.id(),
             file,
@@ -854,6 +859,8 @@ impl EngineCore {
                     .table_ctx(id, "write_local_file.sync_tmp")?;
             }
         }
+
+        fail_point!("before_rename_tmp_to_sst");
         let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         let end_time = Instant::now_coarse();

@@ -670,10 +670,14 @@ This surfaces the fact that WAL chunks or snapshots may be incomplete.
 
 Restore steps:
 
-1) Recreate WAL files and write a new MANIFEST for the snapshot.
-2) Rebuild rlog files from the snapshot rlog object.
-3) Filter peers by keyspace if requested.
-4) Return the restored epoch to allow WAL replay.
+1) Acquire `dir/LOCK` and fail fast if the target directory is in use.
+2) Recreate WAL files and write a new MANIFEST for the snapshot.
+   - Existing local numeric WAL slot files (e.g. `0.wal`, `1.wal`) are removed
+     first so modulo-reused WAL slots cannot keep stale epoch headers across
+     repeated restore attempts.
+3) Rebuild rlog files from the snapshot rlog object.
+4) Filter peers by keyspace if requested.
+5) Return the restored epoch to allow WAL replay.
 
 WAL replay:
 
@@ -745,7 +749,11 @@ Rationale:
 ### Rlog cache staleness
 
 - Rlog cache entries are overwritten unconditionally to avoid stale data.
-- If last_index mismatches are detected, the cache entry is ignored.
+- The cache key is `(peer_id, first_index, last_index)`.
+- rfengine can legitimately have multiple rlog files for the same peer that
+  share `first_index` but have different `last_index` (e.g.
+  overlapped/overwritten rlog files across epochs). Including `last_index` in
+  the cache key avoids collisions.
 
 ## Configuration and tuning guidance
 

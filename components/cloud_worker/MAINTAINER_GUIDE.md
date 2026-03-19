@@ -124,7 +124,8 @@ Main steps (rough order):
 15. Start HTTP server and optional gRPC remote coprocessor server.
 16. Start schema manager if enabled.
 17. Optionally register remote compactor with all stores.
-18. Spawn a background task to record global memory usage.
+18. Spawn a background task to record global memory usage and optionally
+    auto-dump heap profiles to DFS when memory usage crosses threshold.
 19. Optionally start Prometheus push loop.
 
 Design rationale:
@@ -155,6 +156,16 @@ Key categories and why they exist:
 - **Resource control**
   - `thread_pool_size_factor` scales worker runtime threads.
   - `memory_upper_threshold` caps memory usage for snapshots and compaction.
+  - `memory_profile_auto_dump.usage_threshold` controls when heap profile
+    auto-dump is triggered (default 80%).
+  - Auto dump uploads two symbolized heap profile objects per dump:
+    pprof (`.heap.pprof`) and flamegraph SVG (`.heap.svg`).
+  - `memory_profile_auto_dump.rearm_usage_threshold` controls when auto-dump is
+    re-armed after one trigger (default 60%).
+  - `memory_profile_auto_dump.trigger_hold_duration` requires sustained high
+    usage before trigger (default 10s).
+  - `memory_profile_auto_dump.min_dump_interval` enforces cooldown between
+    two dumps (default 10m).
   - `worker_limiter` throttles concurrency globally and per keyspace.
 - **Subsystem toggles**
   - `schema_manager.enabled`, `replication_worker.enabled`,
@@ -440,7 +451,8 @@ and load-data task state reporting.
 - Use a per-task scheduler running in its own OS thread.
 - Keep the HTTP API small and use task IDs as the main handle.
 - Persist task state with checkpoints if enabled.
-- Delegate to load-data worker pods for large tasks.
+- Delegate large tasks to dedicated load-data worker pods.
+- Route small tasks to a shared load-data worker pool when worker scaler is enabled.
 
 ### Load data config derivation
 
@@ -455,7 +467,7 @@ and load-data task state reporting.
 ### Task lifecycle (conceptual)
 
 1. Client sends an init request with task id and timestamps.
-2. Worker decides if it should run locally or spawn a pod.
+2. Worker decides if it should run locally, use the shared pool, or spawn a pod.
 3. Client streams chunk data via PUT requests.
 4. Client triggers flush and build phases.
 5. Client polls task state for progress.
@@ -497,8 +509,8 @@ Rationale:
 ## Worker Scaler (Kubernetes)
 
 Worker scaler is responsible for provisioning dedicated
-load-data worker pods when tasks are large or when the local
-worker is saturated.
+load-data worker pods for large tasks and managing a shared
+pool for small tasks when enabled.
 
 It is implemented directly in the worker process
 and only used when `worker_scaler.run` is enabled.
@@ -510,6 +522,7 @@ and only used when `worker_scaler.run` is enabled.
 - `spawn_data_size` threshold.
 - `spawn_running_tasks` threshold.
 - Maximum allowed task size (`max_size`).
+ - Shared pool task concurrency and pool replica limits.
 
 ### Key responsibilities
 
@@ -517,6 +530,7 @@ and only used when `worker_scaler.run` is enabled.
 - Wait for the pod to become ready.
 - Track task progress for cleanup.
 - Delete StatefulSet, Service, and PVCs when tasks finish or expire.
+- Maintain a shared pool StatefulSet and scale it based on aggregated load.
 
 ### StatefulSet creation strategy
 
@@ -539,6 +553,16 @@ Why a StatefulSet:
 - It simplifies per-task volume management.
 - Each task has stable naming for pods and PVCs.
 - It avoids complex Deployment rollouts for ephemeral pods.
+
+Shared pool specifics:
+- The pool uses a dedicated StatefulSet and headless Service.
+- Tasks are routed to a specific shared pod to preserve per-task state.
+- The pool scales based on total running tasks and per-pod capacity.
+- `worker_scaler.shared_sts_config` can override shared-pool pod resources and placement.
+  If it is unset (or invalid), shared pool creation falls back to built-in shared defaults
+  (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`,
+  `storage-size-gb=64`, `worker-num=1`).
+- Shared StatefulSet uses `persistentVolumeClaimRetentionPolicy.whenScaled=Delete` to let Kubernetes delete PVCs for scaled-down replicas.
 
 ### Per-task volume layout
 
@@ -995,6 +1019,13 @@ The worker has several loops:
 
 - Memory usage loop
   - Records global memory usage into metrics.
+  - Triggers one heap profile dump per high-water period and uploads it to
+    `diagnostics/memory-profile/` under DFS prefix, using a `cloud_worker-*`
+    object name prefix.
+  - Uploads one symbolized heap pprof object with `.heap.pprof` suffix.
+  - Uses hysteresis (`usage_threshold` and `rearm_usage_threshold`) and
+    cooldown (`min_dump_interval`) to avoid repeated dumps due to usage
+    fluctuation.
 
 - Prometheus push loop (optional)
   - Pushes select metrics to a pushgateway endpoint.
@@ -1054,6 +1085,7 @@ Key metric groups:
 - Worker scaler query failures.
 - Schema manager loop counts and errors.
 - Memory limiter current usage.
+- Shared memory profile auto-dump counter with `component` + `action` labels.
 
 Metrics are served at `/metrics` and can be pushed
 to a pushgateway if configured.
@@ -1078,6 +1110,8 @@ The worker exposes pprof endpoints:
 - `/debug/pprof/symbol`
 
 These are enabled by default in the HTTP server.
+Auto-dump decision, heap dump, and DFS upload key generation logic are shared
+in `components/memory_profile/src/lib.rs`.
 
 --------------------------------------------------------------------------
 ## Error Handling and Retry Semantics

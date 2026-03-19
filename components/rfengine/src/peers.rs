@@ -412,7 +412,7 @@ impl RaftPeers {
 
             let mut expected_idx = disk_fetch_low;
             for (range, peer_file) in read_plan {
-                info!(
+                debug!(
                     "peer {}: loading offloaded entries [{},{}] from file={:?}",
                     peer_id, range.start, range.end, peer_file
                 );

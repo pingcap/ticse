@@ -63,8 +63,8 @@ use crate::{
         columnar::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
-            ColumnarRowTableReader, ColumnarTableBuildOptions, ColumnarTableBuilder,
-            ColumnarTruncateTsReader, GLOBAL_COMMON_HANDLE_END, is_virtual_generated_column,
+            ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
+            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -4152,7 +4152,7 @@ async fn compact_destroy_range(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -4181,7 +4181,7 @@ async fn compact_destroy_range(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         let dfs_clone = dfs.clone();
@@ -4425,7 +4425,7 @@ async fn compact_truncate_ts(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -4454,7 +4454,7 @@ async fn compact_truncate_ts(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
 
@@ -4680,7 +4680,7 @@ async fn compact_trim_over_bound(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -4707,7 +4707,7 @@ async fn compact_trim_over_bound(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         let dfs_clone = dfs.clone();
@@ -4930,7 +4930,22 @@ fn persist_sst(
     opts: dfs::Options,
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
-    let res = builder.finish(0, &mut buf);
+    let res = match builder.finish(0, &mut buf) {
+        Ok(res) => res,
+        Err(err) => {
+            let err_msg = format!(
+                "persist_sst build failed: id={}, cf={}, level={}: {}",
+                id, cf, target_lvl, err
+            );
+            fs.get_runtime().spawn(async move {
+                let _ = tx
+                    .send(Err(dfs::Error::Other(err_msg)))
+                    .await
+                    .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
+            });
+            return;
+        }
+    };
     let tbl_create = new_table_create_pb(
         id,
         target_lvl,
@@ -5202,8 +5217,11 @@ async fn compact_for_cf(
                         } else {
                             Some(blob_ref.original_len)
                         };
-                        let new_blob_ref =
-                            bt_builder.add_blob(key, blob_or_compressed_blob, already_compressed);
+                        let new_blob_ref = bt_builder.add_blob(
+                            key,
+                            blob_or_compressed_blob,
+                            already_compressed,
+                        )?;
                         sst_builder.add(key, &val, Some(new_blob_ref))?;
                     } else {
                         val.fill_in_blob(blob_or_compressed_blob);
@@ -5211,7 +5229,7 @@ async fn compact_for_cf(
                     }
                 }
             } else if val.value_len() >= bt_config.min_blob_size as usize {
-                let blob_ref = bt_builder.add(key, &val);
+                let blob_ref = bt_builder.add(key, &val)?;
                 val.set_blob_ref();
                 sst_builder.add(key, &val, Some(blob_ref))?;
             } else {
@@ -5607,25 +5625,19 @@ async fn transform_for_columnar(
         let schema: Schema = schema
             .retain_columns(|col| !is_virtual_generated_column(col))
             .into();
-        let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        let mut iters: Vec<Box<dyn Iterator>> = Vec::with_capacity(tbls.len());
         for tbl in tbls {
-            let iter = tbl.new_iterator(false, false);
-            let reader = ColumnarRowTableReader::new(
-                schema.clone(),
-                iter,
-                blob_tbls.clone(),
-                true,
-                ctx.encryption_key.clone(),
-            )?;
-            columnar_readers.push(Box::new(reader));
+            iters.push(tbl.new_iterator(false, false));
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
-        let mut compact_reader = ColumnarCompactReader::new(
-            Box::new(merge_reader),
-            target_lvl,
-            &schema,
+        let mut compact_reader = RowToColumnarReader::new(
+            schema.clone(),
+            iters,
+            blob_tbls.clone(),
+            true,
+            ctx.encryption_key.clone(),
             ctx.req.safe_ts,
-        );
+            target_lvl,
+        )?;
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
@@ -6000,26 +6012,24 @@ async fn convert_row_file_to_columnar_file(
         let schema: Schema = schema
             .retain_columns(|col| !is_virtual_generated_column(col))
             .into();
-        let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        let mut iters: Vec<Box<dyn crate::table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
-                let iter = tbl.new_iterator(false, false);
-                let reader = ColumnarRowTableReader::new(
-                    schema.clone(),
-                    iter,
-                    None,
-                    true,
-                    ctx.encryption_key.clone(),
-                )?;
-                columnar_readers.push(Box::new(reader));
+                iters.push(tbl.new_iterator(false, false));
             }
         }
-        if columnar_readers.is_empty() {
+        if iters.is_empty() {
             continue;
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
-        let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 0, &schema, ctx.req.safe_ts);
+        let mut compact_reader = RowToColumnarReader::new(
+            schema.clone(),
+            iters,
+            None,
+            true,
+            ctx.encryption_key.clone(),
+            ctx.req.safe_ts,
+            0,
+        )?;
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,

@@ -392,4 +392,23 @@ mod tests {
         region_batch.encode_to(&mut buf);
         assert_eq!(buf.len(), encoded_len);
     }
+
+    // Ensure that the estimated size of a batch includes both states and raft logs.
+    #[test]
+    fn test_write_batch_size() {
+        let data = vec![b'x'; 1024]; // 1KB
+        let mut wb = WriteBatch::new();
+        for i in 1..=10 {
+            wb.append_raft_log(
+                i + 1000,
+                i,
+                1,
+                &new_raft_entry(EntryType::EntryNormal, 1, i, &data, 0),
+            );
+            wb.set_state(i + 1000, i, 1, b"meta", &data);
+        }
+
+        // 10 regions * (1KB raft log + 1KB state) ~= around 20KB
+        assert!(wb.estimated_size() > 20 * 1024);
+    }
 }

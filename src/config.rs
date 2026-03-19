@@ -30,6 +30,7 @@ use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
 use kvengine::{KvEngineConfig, dfs::DFSConfig};
 use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
+use memory_profile::MemoryProfileAutoDumpConfig;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
@@ -1435,14 +1436,11 @@ pub struct UnifiedReadPoolConfig {
 impl UnifiedReadPoolConfig {
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.min_thread_count == 0 {
-            return Err("readpool.unified.min-thread-count should be > 0"
-                .to_string()
-                .into());
+            return Err("readpool.unified.min-thread-count should be > 0".into());
         }
         if self.max_thread_count < self.min_thread_count {
             return Err(
                 "readpool.unified.max-thread-count should be >= readpool.unified.min-thread-count"
-                    .to_string()
                     .into(),
             );
         }
@@ -1458,14 +1456,14 @@ impl UnifiedReadPoolConfig {
             .into());
         }
         if self.stack_size.0 < ReadableSize::mb(2).0 {
-            return Err("readpool.unified.stack-size should be >= 2mb"
-                .to_string()
-                .into());
+            return Err("readpool.unified.stack-size should be >= 2mb".into());
         }
         if self.max_tasks_per_worker <= 1 {
-            return Err("readpool.unified.max-tasks-per-worker should be > 1"
-                .to_string()
-                .into());
+            return Err("readpool.unified.max-tasks-per-worker should be > 1".into());
+        }
+        // disable auto_adjust_pool_size when tokio is used.
+        if self.use_tokio && self.auto_adjust_pool_size {
+            return Err("aauto_adjust_pool_size is not supported when tokio is used".into());
         }
         Ok(())
     }
@@ -1477,7 +1475,7 @@ pub const UNIFIED_READPOOL_MIN_CONCURRENCY: usize = 4;
 impl Default for UnifiedReadPoolConfig {
     fn default() -> UnifiedReadPoolConfig {
         let cpu_num = SysQuota::cpu_cores_quota();
-        let mut concurrency = (cpu_num * 0.8) as usize;
+        let mut concurrency = cpu_num as usize;
         concurrency = cmp::max(UNIFIED_READPOOL_MIN_CONCURRENCY, concurrency);
         Self {
             min_thread_count: 1,
@@ -2382,7 +2380,7 @@ impl Default for LogConfig {
     fn default() -> Self {
         Self {
             level: LogLevel(slog::Level::Info),
-            txn_info_logging: false,
+            txn_info_logging: true,
             format: LogFormat::Text,
             enable_timestamp: true,
             file: File::default(),
@@ -2678,6 +2676,9 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     pub resource_control: ResourceControlConfig,
+
+    #[online_config(skip)]
+    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
 }
 
 impl Default for TikvConfig {
@@ -2725,6 +2726,7 @@ impl Default for TikvConfig {
             dfs: DFSConfig::default(),
             overload: OverloadConfig::default(),
             resource_control: ResourceControlConfig::default(),
+            memory_profile_auto_dump: MemoryProfileAutoDumpConfig::default(),
         }
     }
 }
@@ -2856,6 +2858,7 @@ impl TikvConfig {
         self.resolved_ts.validate()?;
         self.resource_metering.validate()?;
         self.quota.validate()?;
+        self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
 
         if self.storage.flow_control.enable {
@@ -4687,8 +4690,26 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_profile_auto_dump_config_validate() {
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.6;
+        cfg.memory_profile_auto_dump.rearm_usage_threshold = 0.6;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_profile_auto_dump.usage_threshold = 0.6;
+        cfg.memory_profile_auto_dump.rearm_usage_threshold = 0.5;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
     fn test_validate_tikv_wal_config() {
-        let tmp_path = tempfile::Builder::new().tempdir().unwrap().into_path();
+        let tmp_dir = tempfile::Builder::new().tempdir().unwrap();
+        let tmp_path = tmp_dir.path().to_path_buf();
         macro_rules! tmp_path_string_generate {
             ($base:expr, $($sub:expr),+) => {{
                 let mut path: ::std::path::PathBuf = $base.clone();

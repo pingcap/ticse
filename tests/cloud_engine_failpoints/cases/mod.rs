@@ -6,7 +6,9 @@ use security::SecurityConfig;
 
 mod test_async_fetch;
 mod test_busy_apply_peers;
+mod test_cdc;
 mod test_compaction;
+mod test_disk_usage;
 mod test_load_data;
 mod test_merge;
 mod test_native_br;
@@ -15,6 +17,7 @@ mod test_transaction;
 mod test_trim_over_bound;
 
 mod test_local_file_gc;
+mod test_sst_io_error;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use tidb_query_datatype::codec::table;
@@ -59,4 +62,29 @@ fn new_security_config() -> SecurityConfig {
     conf.master_key.vendor = "test".to_string();
     conf.master_key.key_id = "random".to_string();
     conf
+}
+
+struct FailpointGuard {
+    names: Vec<&'static str>,
+}
+
+impl FailpointGuard {
+    fn new() -> Self {
+        Self { names: Vec::new() }
+    }
+
+    #[must_use]
+    fn cfg(mut self, name: &'static str, actions: &str) -> Self {
+        fail::cfg(name, actions).unwrap();
+        self.names.push(name);
+        self
+    }
+}
+
+impl Drop for FailpointGuard {
+    fn drop(&mut self) {
+        for name in self.names.drain(..) {
+            fail::remove(name);
+        }
+    }
 }

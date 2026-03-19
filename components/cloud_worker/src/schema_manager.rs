@@ -381,7 +381,7 @@ pub struct SchemaManagerConfig {
 impl Default for SchemaManagerConfig {
     fn default() -> Self {
         Self {
-            dir: tempfile::tempdir().unwrap().into_path(),
+            dir: tempfile::tempdir().unwrap().keep(),
             keyspace_refresh_interval: KEYSPACE_REFRESH_INTERVAL,
             http_timeout: DEFAULT_TIMEOUT,
             scan_batch_size: SCAN_BATCH_SIZE,

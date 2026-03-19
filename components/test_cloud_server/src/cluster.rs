@@ -13,12 +13,13 @@ use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
 use causal_ts::CausalTsProviderImpl;
-use cloud_server::{TikvServer, server::GRPC_THREAD_PREFIX};
+use cloud_server::{RaftKv, TikvServer, server::GRPC_THREAD_PREFIX};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
+use health_controller::space_usage::reset_update_storage_stats_interval;
 use hyper::{Body, Request, http};
 use kvengine::{
     LOCK_CF, ShardStats, WRITE_CF, dfs,
@@ -228,6 +229,7 @@ impl ServerCluster {
             )
         };
         update_conf(node_id, &mut config);
+        info!("run node using config"; "id" => node_id, "cfg" => ?&config);
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
         config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         self.confs.insert(node_id, config.clone());
@@ -385,6 +387,10 @@ impl ServerCluster {
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
         let server = self.servers.get(&node_id).unwrap();
         server.get_kv_engine()
+    }
+
+    pub fn get_raft_kv(&self, node_id: u16) -> Option<RaftKv> {
+        self.servers.get(&node_id).map(TikvServer::get_raft_kv)
     }
 
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
@@ -649,7 +655,7 @@ impl ServerCluster {
         panic!("kvengine is not empty");
     }
 
-    fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
+    pub fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
         for (node_id, server) in &self.servers {
             if server.get_store_id() == store_id {
                 return Some(*node_id);
@@ -1517,6 +1523,9 @@ pub fn new_test_config(
         .flow_control
         .validate()
         .expect("storage.flow-control is invalid"); // To fill optional arguments.
+    // Reset the interval of updating space usages to compatible to store heartbeat
+    // interval.
+    reset_update_storage_stats_interval(config.raft_store.pd_store_heartbeat_tick_interval.0);
     config
 }
 

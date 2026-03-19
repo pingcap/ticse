@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use batch_system::Config as BatchSystemConfig;
 use fail::fail_point;
@@ -255,16 +255,16 @@ pub struct Config {
     pub check_peers_availability_interval: ReadableDuration,
 
     // Deprecated.
-    #[online_config(skip)]
     /// Maximum size of every local read task batch.
+    #[online_config(hidden)]
     pub local_read_batch_size: u64,
     // Deprecated.
     #[online_config(hidden)]
     pub cmd_batch: bool,
-    // Deprecated. This config is not used anymore.
+    // Deprecated.
     /// Capacity of the internal channel for raftstore batch processing.
     /// Larger values allow more concurrent requests but increase memory usage.
-    #[online_config(skip)]
+    #[online_config(hidden)]
     pub channel_capacity: usize,
 
     // =====================================================================
@@ -296,9 +296,7 @@ pub struct Config {
     pub raft_min_election_timeout_ticks: usize,
     #[online_config(hidden)]
     pub raft_max_election_timeout_ticks: usize,
-    #[online_config(hidden)]
     pub raft_max_size_per_msg: ReadableSize,
-    #[online_config(hidden)]
     pub raft_max_inflight_msgs: usize,
     // When the entry exceed the max size, reject to propose it.
     pub raft_entry_max_size: ReadableSize,
@@ -364,7 +362,6 @@ pub struct Config {
 
     #[online_config(skip)]
     pub store_io_notify_capacity: usize,
-
     // Deprecated! These configuration has been moved to Coprocessor.
     // They are preserved for compatibility check.
     #[doc(hidden)]
@@ -402,7 +399,6 @@ pub struct Config {
     #[online_config(hidden)]
     /// Threshold of CPU utilization to inspect for slow store detection.
     pub inspect_cpu_util_thd: f64,
-
     // =====================================================================
     // Extra configs for Next-gen
     // ---------------------------------------------------------------------
@@ -596,8 +592,9 @@ impl Default for Config {
             allow_remove_leader: false,
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
-                pool_size: (num_cpus / 4).max(1),
-                low_priority_pool_size: (num_cpus / 4).max(1),
+                pool_size: (num_cpus / 2).max(2),
+                // We replace the separate low-priority threads with a single async runtime.
+                low_priority_pool_size: 0,
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig {
@@ -696,6 +693,10 @@ impl Config {
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
+        if self.raft_base_tick_interval.as_millis() == 0 {
+            return Err(box_err!("raft base tick interval must greater than 0"));
+        }
+
         if self.raft_heartbeat_ticks == 0 {
             return Err(box_err!("heartbeat tick must greater than 0"));
         }
@@ -817,11 +818,21 @@ impl Config {
         // As the nextgen apply thread does not involve IO anymore, we set the pool size
         // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
         let limit = get_max_apply_pool_size();
-        if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
+        if self.apply_batch_system.pool_size == 0
+            || (self.apply_batch_system.pool_size + self.apply_batch_system.low_priority_pool_size)
+                > limit
+        {
             return Err(box_err!(
                 "apply-pool-size should be greater than 0 and less than or equal to: {}",
                 limit
             ));
+        }
+        if self.apply_batch_system.low_priority_pool_size > 0 {
+            warn!(
+                "apply_batch_system.low_priority_pool_size is larger than 0, enlarge apply pool size to also include its value"
+            );
+            self.apply_batch_system.pool_size += self.apply_batch_system.low_priority_pool_size;
+            self.apply_batch_system.low_priority_pool_size = 0;
         }
 
         if let Some(size) = self.apply_batch_system.max_batch_size {
@@ -952,8 +963,12 @@ impl Config {
         // For tests only.
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
-            self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
-            self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            if self.update_gc_safe_point_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
+            if self.maintenance_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 self.local_file_gc_tick_interval.0 = self.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
@@ -977,6 +992,14 @@ impl Config {
             ));
         }
 
+        let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
+        if self.aux_worker_count > cpu_cores_quota {
+            return Err(box_err!(
+                "aux_worker_count must be smaller or equal to {}",
+                cpu_cores_quota
+            ));
+        }
+
         (|| {
             fail_point!(
                 "rfstore_config_from_old_force_short_update_gc_safe_point_interval",
@@ -989,10 +1012,19 @@ impl Config {
         Ok(())
     }
 
-    pub fn optimize_for(&mut self, rf_wal_dir: &str, rfdb_dir: &str, kvdb_dir: &str) {
+    pub fn optimize_for(
+        &mut self,
+        rf_wal_dir: &str,
+        rfdb_dir: &str,
+        kvdb_dirs: &[impl AsRef<Path>],
+    ) {
         // Optimize the inspector configurations.
-        let kvengine_independent_with_rfengine = path_in_diff_mount_point(rf_wal_dir, kvdb_dir)
-            && path_in_diff_mount_point(rfdb_dir, kvdb_dir);
+        let kvengine_independent_with_rfengine = kvdb_dirs.iter().any(|dir| {
+            dir.as_ref().to_str().is_none_or(|kvdb_dir| {
+                path_in_diff_mount_point(rf_wal_dir, kvdb_dir)
+                    && path_in_diff_mount_point(rfdb_dir, kvdb_dir)
+            })
+        });
         self.tune_inspector_configs(kvengine_independent_with_rfengine);
     }
 
@@ -1085,7 +1117,7 @@ mod tests {
     fn test_config_optimization() {
         let mut cfg = Config::new();
 
-        cfg.optimize_for("./", "./", "./");
+        cfg.optimize_for("./", "./", &["./"]);
         assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::ZERO);
 
         cfg.inspect_kvdb_interval = ReadableDuration::secs(10);
@@ -1107,6 +1139,26 @@ mod tests {
         cfg.inspect_kvdb_interval = ReadableDuration::millis(1);
         cfg.tune_inspector_configs(true);
         assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::millis(1));
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_raft_base_tick_interval() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::ZERO;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("raft base tick interval must greater than 0")
+        );
     }
 }
 

@@ -145,7 +145,7 @@ fn new_lock_cf_table(
         builder.add(key.as_ref(), &val, None).unwrap();
     }
     let mut data_buf = Vec::new();
-    builder.finish(0, &mut data_buf);
+    builder.finish(0, &mut data_buf).unwrap();
     let data = Bytes::from(data_buf);
     let opts = dfs::Options::default();
     let fs = engine.fs.as_ref();

@@ -34,8 +34,12 @@ use raft::{
     StateRole,
     eraftpb::{self, MessageType},
 };
-use raftstore::coprocessor::{
-    Coprocessor, CoprocessorHost, ReadIndexObserver, dispatcher::BoxReadIndexObserver,
+use raftstore::{
+    RegionInfoAccessor,
+    coprocessor::{
+        Coprocessor, CoprocessorHost, ReadIndexObserver, RegionInfoProvider,
+        dispatcher::BoxReadIndexObserver,
+    },
 };
 use rfstore::{
     Error as RaftServerError, RaftStoreRouter, store,
@@ -58,9 +62,10 @@ use tikv::{
 use tikv_kv::{ExtraRegionOverride, OnAppliedCb, WriteEvent};
 use tikv_util::{
     callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
-    logger, time::Instant,
+    time::Instant,
 };
-use tracker::{TraceId, TrackerToken, set_tls_trace_id};
+use trace_event::types::TraceContext;
+use tracker::{GLOBAL_TRACKERS, TrackerToken, get_tls_tracker_token, set_tls_trace_ctx};
 use txn_types::{
     Key, Lock, LockType, ReqType, TxnExtra, TxnExtraScheduler, WriteBatchFlags, WriteRef, WriteType,
 };
@@ -252,6 +257,7 @@ impl WriteResFeed {
 #[derive(Clone)]
 pub struct RaftKv {
     reader: Arc<LocalReader>,
+    region_info_accessor: Option<RegionInfoAccessor>,
     txn_extra_scheduler: Option<Arc<dyn TxnExtraScheduler>>,
 }
 
@@ -300,9 +306,10 @@ fn on_read_result(mut read_resp: ReadResponse) -> Result<CmdRes> {
 
 impl RaftKv {
     /// Create a RaftKv using specified configuration.
-    pub fn new(reader: LocalReader) -> RaftKv {
+    pub fn new(reader: LocalReader, region_info_accessor: Option<RegionInfoAccessor>) -> RaftKv {
         RaftKv {
             reader: Arc::new(reader),
+            region_info_accessor,
             txn_extra_scheduler: None,
         }
     }
@@ -379,6 +386,23 @@ impl Engine for RaftKv {
         panic!();
     }
 
+    fn precheck_write_with_ctx(&self, ctx: &Context) -> tikv_kv::Result<()> {
+        let region_id = ctx.get_region_id();
+        if let Some(region_info_accessor) = self.region_info_accessor.as_ref() {
+            match region_info_accessor.find_region_by_id(region_id) {
+                Some(region_info) if region_info.is_leader() => Ok(()),
+                Some(region_info) => Err(RaftServerError::NotLeader(
+                    region_id,
+                    region_info.leader_peer().cloned(),
+                )
+                .into()),
+                None => Err(RaftServerError::NotLeader(region_id, None).into()),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
     type WriteRes = impl Stream<Item = WriteEvent> + Send + Unpin;
     fn async_write(
         &self,
@@ -428,30 +452,31 @@ impl Engine for RaftKv {
 
         self.schedule_txn_extra(txn_extra);
 
+        let trace_ctx = TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
+
         let (tx, rx) = WriteResFeed::pair();
         if res.is_ok() {
             let region_id = ctx.get_region_id();
-            let txn_info_logs = logger::txn_info_logging_enabled();
+            let create_cb_for_logging =
+                trace_ctx.category_enabled(trace_event::types::Category::WriteDetails);
             let proposed_cb = if WriteEvent::subscribed_proposed(subscribed) {
-                let trace_id = TraceId::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
                 let tx = tx.clone();
+                let trace_ctx1 = trace_ctx.clone();
                 Some(Box::new(move || {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(tikv_util::logger::TraceCategory::WriteDetails,
+                    txn_debug!(trace_ctx: trace_ctx1, trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write proposed_cb executed";
                         "region_id" => region_id, "tracker" => ?tracker
                     );
                     tx.notify_proposed()
                 }) as store::ExtCallback)
-            } else if txn_info_logs {
-                txn_debug!(tikv_util::logger::TraceCategory::WriteDetails,
+            } else if create_cb_for_logging {
+                txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
                     "RaftKv::async_write proposed_cb created (logging-only)";
                     "region_id" => region_id, "tracker" => ?tracker
                 );
-                let trace_id = TraceId::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
+                let trace_ctx1 = trace_ctx.clone();
                 Some(Box::new(move || {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(tikv_util::logger::TraceCategory::WriteDetails,
+                    txn_debug!(trace_ctx: trace_ctx1, trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write proposed_cb executed (logging-only)";
                         "region_id" => region_id, "tracker" => ?tracker
                     );
@@ -460,25 +485,23 @@ impl Engine for RaftKv {
                 None
             };
             let committed_cb = if WriteEvent::subscribed_committed(subscribed) {
-                let trace_id = TraceId::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
                 let tx = tx.clone();
+                let trace_ctx1 = trace_ctx.clone();
                 Some(Box::new(move || {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(tikv_util::logger::TraceCategory::WriteDetails,
+                    txn_debug!(trace_ctx: trace_ctx1, trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write committed_cb executed";
                         "region_id" => region_id, "tracker" => ?tracker
                     );
                     tx.notify_committed()
                 }) as store::ExtCallback)
-            } else if txn_info_logs {
-                let trace_id = TraceId::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
-                txn_debug!(tikv_util::logger::TraceCategory::WriteDetails,
+            } else if create_cb_for_logging {
+                txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
                     "RaftKv::async_write committed_cb created (logging-only)";
                     "region_id" => region_id, "tracker" => ?tracker
                 );
+                let trace_ctx1 = trace_ctx.clone();
                 Some(Box::new(move || {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(tikv_util::logger::TraceCategory::WriteDetails,
+                    txn_debug!(trace_ctx: trace_ctx1, trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write committed_cb executed (logging-only)";
                         "region_id" => region_id, "tracker" => ?tracker
                     );
@@ -487,15 +510,15 @@ impl Engine for RaftKv {
                 None
             };
             let applied_tx = tx.clone();
-            txn_debug!(tikv_util::logger::TraceCategory::WriteDetails,
+            txn_debug!(trace_event::types::Category::WriteDetails,
                 "RaftKv::async_write applied_cb created";
                 "region_id" => region_id, "tracker" => ?tracker
             );
-            let trace_id = TraceId::new(ctx.get_trace_id(), ctx.get_trace_control_flags());
             let applied_cb = must_call(
                 Box::new(move |resp: WriteResponse| {
-                    set_tls_trace_id(trace_id);
-                    txn_debug!(tikv_util::logger::TraceCategory::WriteDetails,
+                    // Set trace_ctx to tls so that it's possible to be retrieved in the inner cb.
+                    set_tls_trace_ctx(trace_ctx);
+                    txn_debug!(trace_event::types::Category::WriteDetails,
                         "RaftKv::async_write applied_cb executed";
                         "region_id" => region_id, "resp" => ?resp, "tracker" => ?tracker
                     );
@@ -579,14 +602,38 @@ impl Engine for RaftKv {
         let mut cmd = RaftCmdRequest::default();
         cmd.set_header(header);
         cmd.set_requests(vec![req].into());
+        let tracker = get_tls_tracker_token();
         if res.is_ok() {
-            self.read(
+            self.reader.read(
                 ctx.read_id,
                 cmd,
-                StoreCallback::Read(Box::new(move |resp| {
+                StoreCallback::read(Box::new(move |resp| {
                     let res = on_read_result(resp).map_err(Error::into);
                     if res.is_ok() {
                         let elapse = begin_instant.saturating_elapsed_secs();
+                        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+                            if tracker.metrics.read_index_propose_wait_nanos > 0 {
+                                ASYNC_REQUESTS_DURATIONS_VEC
+                                    .snapshot_read_index_propose_wait
+                                    .observe(
+                                        tracker.metrics.read_index_propose_wait_nanos as f64
+                                            / 1_000_000_000.0,
+                                    );
+                                // snapshot may be handled by lease read in raftstore
+                                if tracker.metrics.read_index_confirm_wait_nanos > 0 {
+                                    ASYNC_REQUESTS_DURATIONS_VEC
+                                        .snapshot_read_index_confirm
+                                        .observe(
+                                            tracker.metrics.read_index_confirm_wait_nanos as f64
+                                                / 1_000_000_000.0,
+                                        );
+                                }
+                            } else if tracker.metrics.local_read {
+                                ASYNC_REQUESTS_DURATIONS_VEC
+                                    .snapshot_local_read
+                                    .observe(elapse);
+                            }
+                        });
                         ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
                         ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
                     }

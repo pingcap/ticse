@@ -27,8 +27,7 @@ use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result,
-        metrics::{COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_PROCESSED_SIZE},
+        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result, metrics::*,
     },
     storage::txn::check_locks,
 };
@@ -235,11 +234,11 @@ impl RemoteContext {
     pub fn report_lazy_remote_pattern(
         &self,
         pattern: String,
-        processed_size: usize,
+        total_size: usize,
         processed_duration: Duration,
     ) {
         let mut stats = self.lazy_remote_patterns.entry(pattern).or_default();
-        stats.push(processed_size, processed_duration);
+        stats.push(total_size, processed_duration);
     }
 
     pub fn should_offload(&self, pattern: &str) -> bool {
@@ -428,7 +427,7 @@ impl RemoteDagDispatcher {
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
-                    error!(
+                    warn!(
                         "{} dispatch remote coprocessor error {:?}, attempts {}, {:?} until deadline",
                         self.tag,
                         err,
@@ -459,11 +458,9 @@ impl RequestHandler for RemoteDagDispatcher {
                 let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
-                let processed_size = resp
-                    .get_exec_details_v2()
-                    .get_scan_detail_v2()
-                    .get_processed_versions_size();
-                COPR_REMOTE_PROCESSED_SIZE.inc_by(processed_size);
+                let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
+                COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
+                COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }
@@ -593,14 +590,15 @@ struct RemotePatternStats {
 
 #[derive(Default, Copy, Clone)]
 struct ProcessStat {
+    // The total size of data processed by the pattern.
     size: usize,
     duration: Duration,
 }
 
 impl RemotePatternStats {
-    fn push(&mut self, processed_size: usize, process_duration: Duration) {
+    fn push(&mut self, total_size: usize, process_duration: Duration) {
         self.process_stats.push_back(ProcessStat {
-            size: processed_size,
+            size: total_size,
             duration: process_duration,
         });
         if self.process_stats.len() > 5 {

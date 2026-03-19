@@ -204,23 +204,27 @@ struct PackedFileCore {
 
     index_block: TtlCache<ftspb::PackedFileIndexBlock>,
     lp_filter: TtlCache<BinaryFuse8>,
-    props: ftspb::PackedFilePropBlock,
-    footer: PackedFileFooter,
+    meta: Arc<PackedMeta>,
     data_block_checked: RwLock<Vec<bool>>,
+}
+
+/// Packed-file metadata(footer and props) that is validated once
+#[derive(Debug)]
+pub struct PackedMeta {
+    footer: PackedFileFooter,
+    props: ftspb::PackedFilePropBlock,
 }
 
 impl PackedFile {
     /// Create a new PackedFile from a file handle.
     pub fn new(file: Arc<dyn File>, cache: FtsCache) -> Result<PackedFile> {
-        let footer = PackedFile::load_footer(file.as_ref())?;
-        let props = PackedFile::load_props(file.as_ref(), &footer)?;
+        let meta = PackedFile::load_meta_with_cache(file.as_ref(), &cache)?;
         Ok(Self(Arc::new(PackedFileCore {
             file,
             cache,
             index_block: TtlCache::default(),
             lp_filter: TtlCache::default(),
-            props,
-            footer,
+            meta,
             data_block_checked: RwLock::new(vec![]),
         })))
     }
@@ -267,6 +271,17 @@ impl PackedFile {
         Self::verify_meta_checksum(file, &footer)?;
         Self::validate_footer_offsets(file, &footer)?;
         Ok(footer)
+    }
+
+    /// Load validated metadata through cache. If cache is disabled, `FtsCache`
+    /// falls back to direct initialization.
+    fn load_meta_with_cache(file: &dyn File, cache: &FtsCache) -> Result<Arc<PackedMeta>> {
+        let meta_key = CacheKeyRef::PackedMeta { file_id: file.id() };
+        cache.get_with::<PackedMeta>(meta_key, || {
+            let footer = Self::load_footer(file)?;
+            let props = Self::load_props(file, &footer)?;
+            Ok(FtsCacheValue::new(Arc::new(PackedMeta { footer, props })))
+        })
     }
 
     /// Load the properties block from the packed file.
@@ -425,7 +440,7 @@ impl Debug for PackedFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackedFile")
             .field("file_id", &self.0.file.id())
-            .field("props", &self.0.props)
+            .field("props", &self.0.meta.props)
             .finish()
     }
 }
@@ -450,7 +465,7 @@ impl PackedFile {
     fn get_index_block(&self) -> Result<Arc<ftspb::PackedFileIndexBlock>> {
         self.0
             .index_block
-            .get(|| PackedFile::load_index_block(self.0.file.as_ref(), &self.0.footer))
+            .get(|| PackedFile::load_index_block(self.0.file.as_ref(), &self.0.meta.footer))
     }
 
     /// Get or load the LogicalPartition filter.
@@ -460,13 +475,13 @@ impl PackedFile {
     fn get_lp_filter(&self) -> Result<Arc<BinaryFuse8>> {
         self.0
             .lp_filter
-            .get(|| PackedFile::load_lp_filter(self.0.file.as_ref(), &self.0.footer))
+            .get(|| PackedFile::load_lp_filter(self.0.file.as_ref(), &self.0.meta.footer))
     }
 
     /// Returns the property block.
     #[inline]
     pub fn props(&self) -> &ftspb::PackedFilePropBlock {
-        &self.0.props
+        &self.0.meta.props
     }
 
     /// Builds a protobuf info message for a packed file based on the provided
@@ -493,8 +508,8 @@ impl PackedFile {
     pub fn build_info(&self) -> FtsPackedFileInfo {
         Self::info(
             self.id(),
-            self.0.footer.metadata_offset() as u32,
-            self.0.props.clone(),
+            self.0.meta.footer.metadata_offset() as u32,
+            self.0.meta.props.clone(),
         )
     }
 
@@ -554,7 +569,7 @@ impl PackedFile {
             data_block_checked.is_empty() || !data_block_checked[data_block_idx]
         };
         if need_checksum {
-            let checksum_type = self.0.footer.checksum_type;
+            let checksum_type = self.0.meta.footer.checksum_type;
             data_block.verify_checksum(checksum_type)?;
             {
                 let mut data_block_checked = self.0.data_block_checked.write().unwrap();
