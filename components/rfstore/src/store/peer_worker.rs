@@ -35,7 +35,6 @@ use tikv_util::{
     warn,
     yatp_pool::FuturePool,
 };
-use tracker::GLOBAL_TRACKERS;
 
 use super::*;
 use crate::{
@@ -912,18 +911,6 @@ impl IoWorker {
             }
             STORE_WRITE_RAFTDB_DURATION_HISTOGRAM.observe(duration_to_sec(write_raft_db_dur));
             STORE_WRITE_TRIGGER_SIZE_HISTOGRAM.observe(write_size as f64);
-            // Record write batch bytes for RUV2 billing on each request tracker.
-            for task in &tasks {
-                for trackers in &task.raft_wb_entry_trackers {
-                    for tracker in trackers {
-                        if let Some(token) = tracker.as_tracker_token() {
-                            GLOBAL_TRACKERS.with_tracker(token, |t| {
-                                t.metrics.store_write_trigger_wb_bytes += write_size as u64;
-                            });
-                        }
-                    }
-                }
-            }
         }
 
         // Waterfall metrics: record the timestamp when raft entries are persisted.
