@@ -74,7 +74,6 @@ impl Tracker {
 
     pub fn write_ru_v2(&self, ru_v2: &mut pb::Ruv2) {
         ru_v2.set_kv_engine_cache_miss(self.metrics.kv_engine_cache_miss);
-        ru_v2.set_raftstore_store_write_trigger_wb_bytes(self.metrics.store_write_trigger_wb_bytes);
     }
 }
 
@@ -163,5 +162,4 @@ pub struct RequestMetrics {
     pub apply_write_wal_nanos: u64,
     pub apply_write_memtable_nanos: u64,
     pub kv_engine_cache_miss: u64,
-    pub store_write_trigger_wb_bytes: u64,
 }
