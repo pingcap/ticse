@@ -175,6 +175,70 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual("src/b.rs", second_parsed["location_file"])
         self.assertEqual(20, second_parsed["location_line"])
 
+    def test_collect_candidates_does_not_merge_on_frame_when_locations_conflict(self) -> None:
+        text = "\n".join(
+            [
+                '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] ["panic payload"] '
+                '[thread_name=t1] [location=src/a.rs:10] [backtrace="0: crate::foo"]',
+                "thread 't1' panicked at src/a.rs:20:5:",
+                "stack backtrace:",
+                "   0: crate::foo",
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+        first_parsed = report.parse_candidate_fields(candidates[0])
+        second_parsed = report.parse_candidate_fields(candidates[1])
+
+        self.assertEqual(2, len(candidates))
+        self.assertEqual("structured", candidates[0]["type"])
+        self.assertEqual("panic", candidates[1]["type"])
+        self.assertEqual("src/a.rs", first_parsed["location_file"])
+        self.assertEqual(10, first_parsed["location_line"])
+        self.assertEqual("src/a.rs", second_parsed["location_file"])
+        self.assertEqual(20, second_parsed["location_line"])
+
+    def test_collect_candidates_merges_when_panic_payload_is_multiline(self) -> None:
+        text = "\n".join(
+            [
+                '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] '
+                '["assertion failed: left: 1 right: 2"] [thread_name=t1]',
+                "thread 't1' panicked at src/a.rs:10:5:",
+                "assertion failed: left: 1 right: 2",
+                "stack backtrace:",
+                "   0: crate::one",
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+        parsed = report.parse_candidate_fields(candidates[0])
+
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("structured", candidates[0]["type"])
+        self.assertIn("assertion failed: left: 1 right: 2", str(candidates[0]["panic_text"]))
+        self.assertEqual("src/a.rs", parsed["location_file"])
+        self.assertEqual(10, parsed["location_line"])
+        self.assertEqual("crate::one", parsed["frame"])
+
+    def test_collect_candidates_unescapes_structured_payload_for_message_match(self) -> None:
+        text = "\n".join(
+            [
+                '[2026/03/17 12:00:00.000 +08:00] [FATAL] [lib.rs:1] '
+                '["assertion failed: left: \\"a\\""] [thread_name=t1]',
+                "thread 't1' panicked at 'assertion failed: left: \"a\"', src/a.rs:10:5:",
+                "stack backtrace:",
+                "   0: crate::one",
+            ]
+        )
+
+        candidates = report.collect_candidates(text)
+        parsed = report.parse_candidate_fields(candidates[0])
+
+        self.assertEqual(1, len(candidates))
+        self.assertEqual("structured", candidates[0]["type"])
+        self.assertEqual("src/a.rs", parsed["location_file"])
+        self.assertEqual(10, parsed["location_line"])
+
     def test_collect_candidates_keeps_mixed_fatal_types_in_file_order(self) -> None:
         text = "\n".join(
             [
@@ -193,6 +257,84 @@ class GenerateRandomTestReportTest(unittest.TestCase):
         self.assertEqual("panic", candidates[1]["type"])
         self.assertEqual(1, candidates[0]["line"])
         self.assertEqual(2, candidates[1]["line"])
+
+    def test_main_resolves_commit_hash_per_detail_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            logs_root = Path(tmp_dir) / "logs-root"
+            run_dir = logs_root / "case-logs-20260317-120000-deadbeef"
+            error_dir = run_dir / "error-logs"
+            error_dir.mkdir(parents=True)
+            (error_dir / "error.log").write_text("no fatal in summary log\n", encoding="utf-8")
+
+            detail_dir = run_dir / "logs" / "error_tc"
+            detail_dir.mkdir(parents=True)
+            (detail_dir / "tikv-1.log").write_text(
+                "\n".join(
+                    [
+                        "Git Commit Hash: aaaaaaa",
+                        "thread 't1' panicked at src/a.rs:10:5:",
+                        "stack backtrace:",
+                        "   0: crate::one",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (detail_dir / "tikv-2.log").write_text(
+                "\n".join(
+                    [
+                        "Git Commit Hash: bbbbbbb",
+                        "thread 't2' panicked at src/a.rs:10:5:",
+                        "stack backtrace:",
+                        "   0: crate::one",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            output_path = logs_root / "report.md"
+            argv = [
+                "generate_random_test_report.py",
+                str(logs_root),
+                "--output",
+                str(output_path),
+                "--repo-root",
+                tmp_dir,
+            ]
+
+            resolver_instances = []
+
+            class FakeResolver:
+                def __init__(self, _repo_root: Path) -> None:
+                    self.source_calls = []
+                    resolver_instances.append(self)
+
+                def resolve_commit(self, value):
+                    mapping = {
+                        "aaaaaaa": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "bbbbbbb": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    }
+                    return mapping.get(value or "")
+
+                def resolve_source(self, commit_hash, rel_path, line_no):
+                    self.source_calls.append((commit_hash, rel_path, line_no))
+                    return ("panic!(\"oops\")", f"fn_for_{commit_hash}")
+
+            with mock.patch.object(report, "GitResolver", FakeResolver):
+                with mock.patch.object(sys, "argv", argv):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(0, report.main())
+
+            self.assertEqual(1, len(resolver_instances))
+            source_commits = [call[0] for call in resolver_instances[0].source_calls]
+            self.assertEqual(
+                [
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ],
+                source_commits,
+            )
 
     def test_main_uses_numeric_line_order_for_first_occurrence_ties(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

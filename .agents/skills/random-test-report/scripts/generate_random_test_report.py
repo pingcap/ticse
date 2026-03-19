@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import re
 import subprocess
 import sys
@@ -34,6 +35,7 @@ SIGNATURE_START_RE = re.compile(
 )
 FN_NAME_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 LOG_COMMIT_RE = re.compile(r"Git Commit Hash:\s+([0-9a-f]{7,40})")
+LOG_PREFIX_RE = re.compile(r"^\[\d{4}/\d{2}/\d{2} [^\]]+\] \[[A-Z]+\]")
 
 IGNORE_FRAME_PREFIXES = (
     "tikv_util::set_panic_hook",
@@ -264,14 +266,15 @@ def iter_panic_candidates(text: str):
                     end_line = next_index + 1
                 next_index += 1
                 continue
-            if stripped.startswith("stack backtrace:") or stripped.startswith("note:") or FRAME_RE.match(stripped):
-                suffix.append(next_line.rstrip())
-                end_line = next_index + 1
-                next_index += 1
-                continue
             if STRUCTURED_PREFIX_RE.search(next_line) or FATAL_KEYWORD_RE.search(next_line):
                 break
-            break
+            if PANIC_THREAD_RE.search(stripped):
+                break
+            if LOG_PREFIX_RE.match(stripped):
+                break
+            suffix.append(next_line.rstrip())
+            end_line = next_index + 1
+            next_index += 1
         full = chunk if not suffix else chunk + "\n" + "\n".join(suffix)
         yield {"type": "panic", "text": full.strip(), "line": index + 1, "end_line": end_line}
 
@@ -308,17 +311,41 @@ def normalize_candidate_message(message: str | None) -> str | None:
     return re.sub(r"\s+", " ", message.strip()).lower() or None
 
 
+def unescape_structured_message(message: str) -> str:
+    try:
+        return str(json.loads(f'"{message}"'))
+    except json.JSONDecodeError:
+        return message.replace('\\"', '"').replace("\\\\", "\\")
+
+
 def candidate_message(candidate: dict[str, object]) -> str | None:
     text = str(candidate["text"])
     if candidate["type"] == "structured":
         matched = STRUCTURED_MESSAGE_RE.search(text)
-        return normalize_candidate_message(matched.group(1) if matched else None)
+        if not matched:
+            return None
+        return normalize_candidate_message(unescape_structured_message(matched.group(1)))
 
-    first_line = text.splitlines()[0]
+    lines = text.splitlines()
+    first_line = lines[0]
     for pattern in (PANIC_QUOTED_PAYLOAD_RE, PANIC_INLINE_PAYLOAD_RE):
         matched = pattern.search(first_line)
         if matched:
             return normalize_candidate_message(matched.group("payload"))
+    if len(lines) > 1:
+        payload_lines: list[str] = []
+        for line in lines[1:]:
+            stripped = line.strip()
+            if not stripped:
+                if payload_lines:
+                    payload_lines.append("")
+                continue
+            if stripped.startswith("stack backtrace:") or stripped.startswith("note:") or FRAME_RE.match(stripped):
+                break
+            payload_lines.append(stripped)
+        if payload_lines:
+            payload = "\n".join(payload_lines)
+            return normalize_candidate_message(payload)
     return None
 
 
@@ -347,15 +374,30 @@ def candidates_describe_same_crash(
         structured_fields["location_line"],
     )
     panic_location = (panic_fields["location_file"], panic_fields["location_line"])
+    structured_frame = normalize_frame(structured_fields["frame"])
+    panic_frame = normalize_frame(panic_fields["frame"])
+    structured_message = candidate_message(structured_candidate)
+    panic_message = candidate_message(panic_candidate)
+
+    structured_has_metadata = candidate_has_metadata(structured_fields)
+    panic_has_metadata = candidate_has_metadata(panic_fields)
+    if structured_has_metadata and panic_has_metadata:
+        if structured_location[0] and panic_location[0]:
+            return structured_location == panic_location
+        if (
+            structured_message is not None
+            and panic_message is not None
+            and structured_message != panic_message
+        ):
+            return False
+
     if structured_location[0] and structured_location == panic_location:
         return True
 
-    structured_frame = normalize_frame(structured_fields["frame"])
-    panic_frame = normalize_frame(panic_fields["frame"])
     if structured_frame and structured_frame == panic_frame:
         return True
 
-    if candidate_has_metadata(structured_fields) and candidate_has_metadata(panic_fields):
+    if structured_has_metadata and panic_has_metadata:
         return False
 
     structured_thread = candidate_thread_name(structured_candidate)
@@ -363,8 +405,6 @@ def candidates_describe_same_crash(
     if structured_thread is None or structured_thread != panic_thread:
         return False
 
-    structured_message = candidate_message(structured_candidate)
-    panic_message = candidate_message(panic_candidate)
     return (
         structured_message is not None
         and panic_message is not None
@@ -495,17 +535,24 @@ def resolve_commit_from_detail_logs(run_path: Path, error_stem: str, git_resolve
     if not detail_dir.exists():
         return None
     for log_path in sorted(detail_dir.glob("tikv*.log")):
-        try:
-            lines = log_path.read_text("utf-8", errors="replace").splitlines()
-        except OSError:
+        commit = resolve_commit_from_log(log_path, git_resolver)
+        if commit:
+            return commit
+    return None
+
+
+def resolve_commit_from_log(log_path: Path, git_resolver: GitResolver) -> str | None:
+    try:
+        lines = log_path.read_text("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines[:300]:
+        matched = LOG_COMMIT_RE.search(line)
+        if not matched:
             continue
-        for line in lines[:300]:
-            matched = LOG_COMMIT_RE.search(line)
-            if not matched:
-                continue
-            commit = git_resolver.resolve_commit(matched.group(1))
-            if commit:
-                return commit
+        commit = git_resolver.resolve_commit(matched.group(1))
+        if commit:
+            return commit
     return None
 
 
@@ -757,11 +804,26 @@ def main() -> int:
                             occurrences.append((detail_file, candidate))
             if not occurrences:
                 continue
-            commit_hash = run_commit
-            if commit_hash is None:
-                commit_hash = resolve_commit_from_detail_logs(run_path, error_file.stem, git_resolver)
+            source_log_commits: dict[Path, str | None] = {}
+            error_log_commit = run_commit
+            if error_log_commit is None:
+                error_log_commit = resolve_commit_from_detail_logs(
+                    run_path, error_file.stem, git_resolver
+                )
+            for source_log, _ in occurrences:
+                if source_log in source_log_commits:
+                    continue
+                commit_hash = run_commit
+                if source_log == error_file:
+                    commit_hash = error_log_commit
+                else:
+                    detail_commit = resolve_commit_from_log(source_log, git_resolver)
+                    if detail_commit is not None:
+                        commit_hash = detail_commit
+                source_log_commits[source_log] = commit_hash
 
             for source_log, candidate in occurrences:
+                commit_hash = source_log_commits[source_log]
                 parsed = parse_candidate_fields(candidate)
 
                 source_line = None
