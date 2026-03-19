@@ -492,13 +492,25 @@ impl MasterKeyCore {
     }
 
     pub fn generate_encryption_key(&self) -> EncryptionKey {
+        self.generate_encryption_key_of_type(64, KEY_TYPE_AES_256_CTR_LEGACY)
+    }
+
+    pub fn generate_encryption_key_v2(&self) -> EncryptionKey {
+        self.generate_encryption_key_of_type(32, KEY_TYPE_AES_256_CTR)
+    }
+
+    fn generate_encryption_key_of_type(
+        &self,
+        plain_text_len: usize,
+        key_type: u8,
+    ) -> EncryptionKey {
         assert!(self.is_valid());
         let mut rng = rand::thread_rng();
-        let mut plain_text = vec![0u8; 32];
+        let mut plain_text = vec![0u8; plain_text_len];
         rng.fill_bytes(&mut plain_text[..]);
         let cipher_text =
             symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
-        EncryptionKey::new(cipher_text, plain_text, KEY_TYPE_AES_256_CTR)
+        EncryptionKey::new(cipher_text, plain_text, key_type)
     }
 
     pub fn decrypt_encryption_key(&self, mut exported: &[u8]) -> Result<EncryptionKey> {
@@ -849,20 +861,6 @@ mod tests {
 
     use super::*;
 
-    pub fn generate_encryption_key_v1(master_key: &MasterKey) -> EncryptionKey {
-        let mut rng = rand::thread_rng();
-        let mut plain_text = vec![0u8; 64];
-        rng.fill_bytes(&mut plain_text[..]);
-        let cipher_text = symm::encrypt(
-            Cipher::aes_256_ctr(),
-            &master_key.export(),
-            None,
-            &plain_text,
-        )
-        .unwrap();
-        EncryptionKey::new(cipher_text, plain_text, KEY_TYPE_AES_256_CTR_LEGACY)
-    }
-
     #[test]
     fn test_kms_vendor_parse() {
         let cases = [
@@ -884,8 +882,8 @@ mod tests {
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         for encryption_key in [
-            generate_encryption_key_v1(&master_key),
             master_key.generate_encryption_key(),
+            master_key.generate_encryption_key_v2(),
         ] {
             let mut encrypted = vec![];
             encryption_key.encrypt(b"hello", 123, 12, &mut encrypted);
@@ -924,6 +922,20 @@ mod tests {
     }
 
     #[test]
+    fn test_generate_encryption_key_default_and_v2_types() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+
+        let legacy_key = master_key.generate_encryption_key();
+        assert_eq!(legacy_key.get_type(), KEY_TYPE_AES_256_CTR_LEGACY);
+        assert_eq!(legacy_key.export().len(), KEY_EXPORTED_SIZE_LEGACY);
+
+        let v2_key = master_key.generate_encryption_key_v2();
+        assert_eq!(v2_key.get_type(), KEY_TYPE_AES_256_CTR);
+        assert_eq!(v2_key.export().len(), KEY_EXPORTED_SIZE);
+    }
+
+    #[test]
     fn test_encryption_key_manager() {
         let mut config = MasterKeyConfig::default();
         config.vendor = "test".to_owned();
@@ -931,8 +943,8 @@ mod tests {
             .block_on(config.generate_new_master_key())
             .unwrap();
 
-        let data_key1 = master_key.generate_encryption_key();
-        let data_key2 = master_key.generate_encryption_key();
+        let data_key1 = master_key.generate_encryption_key_v2();
+        let data_key2 = master_key.generate_encryption_key_v2();
         let keyspace_id = 100;
 
         let mut m = kvenginepb::EncryptionMeta::default();
@@ -966,7 +978,7 @@ mod tests {
         }
 
         let err = k
-            .switch_if_header_mismatch(master_key.generate_encryption_key().encryption_header())
+            .switch_if_header_mismatch(master_key.generate_encryption_key_v2().encryption_header())
             .unwrap_err();
         assert!(matches!(err, EncryptionKeyError::DataKeyMissing(_, _)));
 
@@ -1021,7 +1033,7 @@ mod tests {
         let (master_key, master_key_ciphertext) = new_test_runtime()
             .block_on(config.generate_new_master_key())
             .unwrap();
-        let data_key = master_key.generate_encryption_key();
+        let data_key = master_key.generate_encryption_key_v2();
 
         let mut meta = kvenginepb::EncryptionMeta::default();
         meta.set_keyspace_id(7);
@@ -1046,7 +1058,7 @@ mod tests {
     fn test_switch_if_header_mismatch_requires_key_manager() {
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
-        let encryption_key = master_key.generate_encryption_key().with_keyspace_id(1);
+        let encryption_key = master_key.generate_encryption_key_v2().with_keyspace_id(1);
         let err = encryption_key
             .switch_if_header_mismatch(0x01000001)
             .expect_err("missing key manager should return error");
@@ -1057,7 +1069,7 @@ mod tests {
     fn test_register_current_key_for_shard_requires_keyspace_id() {
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
-        let encryption_key = master_key.generate_encryption_key();
+        let encryption_key = master_key.generate_encryption_key_v2();
         let mgr = EncryptionKeyManager::new();
 
         let err = mgr
