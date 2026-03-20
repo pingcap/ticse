@@ -299,7 +299,6 @@ struct EncryptionConfChangeManagerInner {
     owner_check: OwnerCheckMode,
     pd_client: Arc<dyn PdClient>,
     jobs: Mutex<HashMap<u32, RunningJob>>,
-    stuck_jobs: Mutex<HashMap<u32, u64>>,
     next_job_id: AtomicU64,
 }
 
@@ -311,6 +310,7 @@ enum JobStatus {
 
 struct RunningJob {
     job_id: u64,
+    is_stuck: bool,
     cancel_tx: watch::Sender<bool>,
     status_rx: watch::Receiver<JobStatus>,
 }
@@ -337,7 +337,6 @@ impl EncryptionConfChangeManager {
                 owner_check,
                 pd_client,
                 jobs: Mutex::new(HashMap::new()),
-                stuck_jobs: Mutex::new(HashMap::new()),
                 next_job_id: AtomicU64::new(1),
             }),
         }
@@ -1002,11 +1001,12 @@ impl EncryptionConfChangeManager {
                 keyspace_id,
                 RunningJob {
                     job_id,
+                    is_stuck: false,
                     cancel_tx,
                     status_rx,
                 },
             );
-            update_running_job_metrics(&job_guard);
+            update_job_metrics(&job_guard);
         }
 
         let mgr = self.clone();
@@ -1306,30 +1306,14 @@ impl EncryptionConfChangeManager {
     }
 
     fn remove_job_if_match(&self, keyspace_id: u32, job_id: u64) {
-        let removed = {
-            let mut job_guard = self.inner.jobs.lock().unwrap();
-            let should_remove = job_guard
-                .get(&keyspace_id)
-                .is_some_and(|job| job.job_id == job_id);
-            if should_remove {
-                job_guard.remove(&keyspace_id);
-                update_running_job_metrics(&job_guard);
-            }
-            should_remove
-        };
-        if !removed {
-            return;
-        }
-
-        let mut stuck_jobs = self.inner.stuck_jobs.lock().unwrap();
-        if stuck_jobs
+        let mut job_guard = self.inner.jobs.lock().unwrap();
+        let should_remove = job_guard
             .get(&keyspace_id)
-            .map_or(true, |stuck_job_id| *stuck_job_id != job_id)
-        {
-            return;
+            .is_some_and(|job| job.job_id == job_id);
+        if should_remove {
+            job_guard.remove(&keyspace_id);
+            update_job_metrics(&job_guard);
         }
-        stuck_jobs.remove(&keyspace_id);
-        update_stuck_job_metrics(&stuck_jobs);
     }
 
     fn mark_job_stuck_if_needed(&self, keyspace_id: u32, job_id: u64, job_start: Instant) {
@@ -1337,31 +1321,22 @@ impl EncryptionConfChangeManager {
             return;
         }
 
-        {
-            let job_guard = self.inner.jobs.lock().unwrap();
-            if job_guard
-                .get(&keyspace_id)
-                .map_or(true, |job| job.job_id != job_id)
-            {
-                return;
-            }
-        }
-
-        let mut stuck_jobs = self.inner.stuck_jobs.lock().unwrap();
-        if stuck_jobs.get(&keyspace_id) == Some(&job_id) {
+        let mut job_guard = self.inner.jobs.lock().unwrap();
+        let Some(job) = job_guard.get_mut(&keyspace_id) else {
+            return;
+        };
+        if job.job_id != job_id || job.is_stuck {
             return;
         }
-        stuck_jobs.insert(keyspace_id, job_id);
-        update_stuck_job_metrics(&stuck_jobs);
+        job.is_stuck = true;
+        update_job_metrics(&job_guard);
     }
 }
 
-fn update_running_job_metrics(jobs: &HashMap<u32, RunningJob>) {
+fn update_job_metrics(jobs: &HashMap<u32, RunningJob>) {
     ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE.set(jobs.len() as i64);
-}
-
-fn update_stuck_job_metrics(stuck_jobs: &HashMap<u32, u64>) {
-    ENCRYPTION_CONF_CHANGE_STUCK_JOBS_GAUGE.set(stuck_jobs.len() as i64);
+    ENCRYPTION_CONF_CHANGE_STUCK_JOBS_GAUGE
+        .set(jobs.values().filter(|job| job.is_stuck).count() as i64);
 }
 
 fn validate_ids(
@@ -1859,14 +1834,11 @@ mod tests {
                 1,
                 RunningJob {
                     job_id: 2,
+                    is_stuck: true,
                     cancel_tx,
                     status_rx,
                 },
             );
-        }
-        {
-            let mut stuck_jobs = mgr.inner.stuck_jobs.lock().unwrap();
-            stuck_jobs.insert(1, 2);
         }
 
         // Wrong job id should not remove.
@@ -1875,10 +1847,7 @@ mod tests {
             let jobs = mgr.inner.jobs.lock().unwrap();
             assert!(jobs.contains_key(&1));
             assert_eq!(jobs.get(&1).unwrap().job_id, 2);
-        }
-        {
-            let stuck_jobs = mgr.inner.stuck_jobs.lock().unwrap();
-            assert_eq!(stuck_jobs.get(&1), Some(&2));
+            assert!(jobs.get(&1).unwrap().is_stuck);
         }
 
         // Correct job id should remove.
@@ -1887,10 +1856,34 @@ mod tests {
             let jobs = mgr.inner.jobs.lock().unwrap();
             assert!(!jobs.contains_key(&1));
         }
+    }
+
+    #[test]
+    fn test_mark_job_stuck_if_needed_ignores_replaced_job() {
+        let pd_client: Arc<dyn PdClient> = Arc::new(DummyPdClient);
+        let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (_status_tx, status_rx) = watch::channel::<JobStatus>(JobStatus::Running);
         {
-            let stuck_jobs = mgr.inner.stuck_jobs.lock().unwrap();
-            assert!(!stuck_jobs.contains_key(&1));
+            let mut jobs = mgr.inner.jobs.lock().unwrap();
+            jobs.insert(
+                1,
+                RunningJob {
+                    job_id: 2,
+                    is_stuck: false,
+                    cancel_tx,
+                    status_rx,
+                },
+            );
         }
+
+        mgr.mark_job_stuck_if_needed(1, 1, Instant::now() - DEFAULT_STUCK_JOB_THRESHOLD);
+
+        let jobs = mgr.inner.jobs.lock().unwrap();
+        let job = jobs.get(&1).unwrap();
+        assert_eq!(job.job_id, 2);
+        assert!(!job.is_stuck);
     }
 
     #[test]
@@ -1909,6 +1902,7 @@ mod tests {
                     keyspace_id,
                     RunningJob {
                         job_id: 1,
+                        is_stuck: false,
                         cancel_tx,
                         status_rx,
                     },
@@ -1940,6 +1934,7 @@ mod tests {
                     keyspace_id,
                     RunningJob {
                         job_id: 2,
+                        is_stuck: false,
                         cancel_tx: cancel_tx2,
                         status_rx: status_rx2,
                     },
@@ -1989,6 +1984,7 @@ mod tests {
                     7,
                     RunningJob {
                         job_id: 999,
+                        is_stuck: false,
                         cancel_tx,
                         status_rx,
                     },
