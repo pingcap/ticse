@@ -11,6 +11,7 @@ use std::{
 
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
+use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     test_utils::NativeBrSvcClient,
     v1x::{Backup, PackedBackupView, S3Override, TaskState},
@@ -54,6 +55,9 @@ use tokio::{
 use txn_types::Key;
 
 use crate::cases::{i_to_keyspace_key, new_security_config, random_value};
+
+const TEST_CMEK_ID: &str = "random";
+const TEST_CMEK_VENDOR: &str = "test";
 
 #[test]
 fn test_backup_on_scaling_up() {
@@ -513,17 +517,19 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 }
 
 #[rstest::rstest]
-#[case::trivial(false, false, false, false)]
-#[case::with_override_pack(true, false, false, false)]
-#[case::with_move(false, true, false, false)]
-#[case::with_point_in_time(false, false, true, false)]
-#[case::with_moved_point_in_time(false, true, true, false)]
-#[case::trivial_with_lightweight_backup_api(false, false, false, true)]
+#[case::trivial(false, false, false, false, false)]
+#[case::with_override_pack(true, false, false, false, false)]
+#[case::with_move(false, true, false, false, false)]
+#[case::with_point_in_time(false, false, true, false, false)]
+#[case::with_moved_point_in_time(false, true, true, false, false)]
+#[case::trivial_with_lightweight_backup_api(false, false, false, true, false)]
+#[case::trivial_with_cmek(false, false, false, false, true)]
 fn test_native_br_service_x(
     #[case] override_pack: bool,
     #[case] copy_to_another_pfx: bool,
     #[case] with_point_in_time: bool,
     #[case] use_lightweight_backup_api: bool,
+    #[case] enable_cmek: bool,
 ) {
     native_br::common::step_to_stdout();
     test_util::init_log_for_test();
@@ -540,11 +546,17 @@ fn test_native_br_service_x(
     let _enter = runtime.enter();
 
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("t_");
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let security_conf = if enable_cmek {
+        new_security_config()
+    } else {
+        SecurityConfig::default()
+    };
+    let pd_wrapper = PdWrapper::new_test(1, &security_conf, None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.raft_store.enable_inner_key_offset = true;
+        conf.security = security_conf.clone();
     })
     .pd(pd_wrapper)
     .build();
@@ -562,6 +574,21 @@ fn test_native_br_service_x(
     let cluster_id = pd_client.get_cluster_id().unwrap();
 
     let mut client = cluster.new_client();
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        KEYSPACE_ID,
+        format!("ks{KEYSPACE_ID}"),
+        &Default::default(),
+        false,
+    ));
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        2,
+        "ks2".to_owned(),
+        &Default::default(),
+        false,
+    ));
+    if enable_cmek {
+        enable_test_cmek(pd_client.clone(), KEYSPACE_ID);
+    }
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(2);
 
@@ -741,6 +768,9 @@ fn test_native_br_service_x(
     client
         .verify_data_with_given_ref_store(&ref_store0, None, &Default::default())
         .unwrap();
+    if enable_cmek {
+        assert_test_cmek(pd_client.as_ref(), 2);
+    }
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
@@ -1290,6 +1320,27 @@ impl ReportRestoreStepTrait for DummyStepReporter {
 fn generate_backup_name() -> String {
     static BACKUP_ID: AtomicUsize = AtomicUsize::new(0);
     format!("{:04}", BACKUP_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+fn enable_test_cmek(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
+    pd_client
+        .set_keyspace_encryption(
+            keyspace_id,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some(TEST_CMEK_ID.to_owned()),
+                vendor: Some(TEST_CMEK_VENDOR.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+fn assert_test_cmek(pd_client: &dyn PdClient, keyspace_id: u32) {
+    let cfg = pd_client.get_keyspace_encryption(keyspace_id).unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.cmek_id.as_deref(), Some(TEST_CMEK_ID));
+    assert_eq!(cfg.vendor.as_deref(), Some(TEST_CMEK_VENDOR));
 }
 
 fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {

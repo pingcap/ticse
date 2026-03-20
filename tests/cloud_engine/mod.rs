@@ -59,6 +59,15 @@ pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u
     }
 }
 
+pub(crate) fn create_keyspace_meta(cluster: &ServerCluster, keyspace_id: u32, runtime: &Runtime) {
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        keyspace_id,
+        format!("ks{keyspace_id}"),
+        &Default::default(),
+        false,
+    ));
+}
+
 pub(crate) fn is_region_belongs_to_keyspace(
     region: &kvproto::metapb::Region,
     keyspace_id: u32,

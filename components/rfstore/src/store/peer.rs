@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
+use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::{current_data_key_from_encryption_meta_bytes, EncryptionKey};
@@ -2168,9 +2169,11 @@ impl<'a> PreprocessRef<'a> {
                     !meta_bytes.is_empty(),
                     "empty encryption meta should have been rejected at preprocess stage"
                 );
+                let keyspace_id = self.shard_meta().range.keyspace_id;
                 match current_data_key_from_encryption_meta_bytes(
                     kv.get_encryption_key_manager(),
                     meta_bytes,
+                    Some(keyspace_id),
                 ) {
                     Ok(key) => {
                         let data_key_id = key.get_key_id();
@@ -2246,10 +2249,13 @@ impl<'a> PreprocessRef<'a> {
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
         if let Some(en) = ctx.kv {
+            let keyspace_id =
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
             let encryption_key = encryption_key_from_shard_properties(
                 snap.get_properties(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
+                Some(keyspace_id),
             );
             *self.encryption_key = encryption_key;
         }
@@ -2436,6 +2442,7 @@ impl<'a> PreprocessRef<'a> {
                 &new_meta.get_properties_pb(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
+                Some(new_meta.range.keyspace_id),
             );
             *self.encryption_key = encryption_key;
         }
