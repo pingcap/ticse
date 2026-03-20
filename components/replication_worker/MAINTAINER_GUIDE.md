@@ -126,8 +126,9 @@
 - The random replication test must install `tikv_util::set_panic_hook(false, ...)`
   before starting `LocalProvider`, otherwise a watcher-thread panic would not
   terminate the whole test process reliably during the early startup window.
-- Child spawn uses `PR_SET_PDEATHSIG=SIGKILL` so a fail-fast parent exit does
-  not leave local helper processes orphaned.
+- On Linux, child spawn uses `PR_SET_PDEATHSIG=SIGKILL` so a fail-fast parent
+  exit does not leave local helper processes orphaned. Other Unix targets skip
+  this best-effort hook because `prctl` is unavailable there.
 
 ### Add keyspace flow (high level)
 - The scheduler receives `POST /cdc/keyspace` and sends `CdcMsg::AddKeyspace`.

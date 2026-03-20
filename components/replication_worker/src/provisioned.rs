@@ -181,6 +181,10 @@ pub mod local_provider {
 
         /// Starts the local PD, TiCDC, and TiDB helper processes and waits for
         /// PD/TiDB health.
+        ///
+        /// Callers must install `tikv_util::set_panic_hook(false, ...)`
+        /// first so watcher-thread failures terminate the whole test process
+        /// instead of only surfacing later as channel or join errors.
         pub fn start(&mut self, timeout: Duration) {
             assert!(
                 self.pd.is_none() && self.cdc.is_none() && self.tidb.is_none(),

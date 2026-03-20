@@ -116,6 +116,10 @@ pub enum ProcessFailureKind {
         error: String,
         command: String,
     },
+    WatcherThreadSpawnFailed {
+        error: String,
+        thread_name: String,
+    },
     SignalFailed {
         reason: StopReason,
         signal: &'static str,
@@ -145,6 +149,9 @@ impl fmt::Display for ProcessFailureKind {
             }
             Self::SpawnFailed { error, command } => {
                 write!(f, "failed to spawn {command}: {error}")
+            }
+            Self::WatcherThreadSpawnFailed { error, thread_name } => {
+                write!(f, "failed to spawn watcher thread {thread_name}: {error}")
             }
             Self::SignalFailed {
                 reason,
@@ -274,6 +281,14 @@ enum SupervisorCmd {
 }
 
 /// A synchronous control handle for a watcher thread that owns a child process.
+///
+/// After `spawn_supervisor()` succeeds, later supervisor failures are surfaced
+/// by panicking in the watcher thread with a formatted [`ProcessFailure`].
+/// Callers that need fail-fast behavior should install
+/// `crate::set_panic_hook(false, ...)` before spawning the supervisor;
+/// otherwise the original failure may later appear only as
+/// [`ProcessFailureKind::ChannelClosed`] or [`ProcessFailureKind::JoinFailed`]
+/// when the handle is used again.
 pub struct ChildSupervisorHandle {
     owner: &'static str,
     process_name: String,
@@ -553,9 +568,16 @@ impl ChildSupervisor {
 
 /// Starts a child process and a watcher thread that owns it.
 ///
-/// Any unexpected child exit is reported as a supervisor failure. The child is
-/// also configured with `PR_SET_PDEATHSIG=SIGKILL` so it does not outlive a
-/// fail-fast parent exit.
+/// Any unexpected child exit is reported as a supervisor failure.
+///
+/// After startup, supervisor failures panic in the watcher thread instead of
+/// being returned through [`ChildSupervisorHandle`]. Callers that need those
+/// failures to terminate the process immediately should install
+/// `crate::set_panic_hook(false, ...)` before spawning the supervisor.
+///
+/// On Linux, the child is configured with `PR_SET_PDEATHSIG=SIGKILL` so it
+/// does not outlive a fail-fast parent exit. Other Unix targets skip this
+/// best-effort parent-death hook because `prctl` is unavailable there.
 pub fn spawn_supervisor(spawn_spec: ProcessSpawnSpec) -> SupervisorResult<ChildSupervisorHandle> {
     let owner = spawn_spec.owner;
     let process_name = spawn_spec.process_name.clone();
@@ -592,9 +614,9 @@ pub fn spawn_supervisor(spawn_spec: ProcessSpawnSpec) -> SupervisorResult<ChildS
             process_name: process_name.clone(),
             pid: None,
             log_file: log_file.clone(),
-            failure: ProcessFailureKind::SpawnFailed {
+            failure: ProcessFailureKind::WatcherThreadSpawnFailed {
                 error: err.to_string(),
-                command: thread_name,
+                thread_name,
             },
         })?;
 
@@ -640,6 +662,7 @@ fn pid_value(pid: &Arc<AtomicU32>) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
+#[cfg(target_os = "linux")]
 fn with_parent_death_signal(cmd: &mut Command) {
     let parent_pid = unsafe { libc::getpid() };
     unsafe {
@@ -654,6 +677,9 @@ fn with_parent_death_signal(cmd: &mut Command) {
         });
     }
 }
+
+#[cfg(not(target_os = "linux"))]
+fn with_parent_death_signal(_cmd: &mut Command) {}
 
 fn spawn_child(spawn_spec: &ProcessSpawnSpec) -> SupervisorResult<Child> {
     let cmd_text = spawn_spec.command_text();
