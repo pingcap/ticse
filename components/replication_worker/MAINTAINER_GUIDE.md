@@ -113,7 +113,9 @@
   behind `testexport`; it is used by random replication tests to run local
   `rep-pd`, `rep-cdc`, and `rep-tidb` binaries.
 - Each helper process is supervised by exactly one watcher thread that owns the
-  `Child`. `LocalProvider` only keeps synchronous supervisor handles.
+  `Child`. The shared watcher implementation now lives in
+  `tikv_util::sys::process`; `LocalProvider` only builds process-specific spawn
+  specs and keeps synchronous supervisor handles.
 - Any unexpected helper-process exit is fatal, even if the exit status is `0`.
 - `destroy()` and `restart_local_pd()` use bounded stop/restart paths:
   - they snapshot liveness with `try_wait()` before `SIGTERM`
