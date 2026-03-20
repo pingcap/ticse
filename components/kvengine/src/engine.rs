@@ -757,9 +757,14 @@ impl EngineCore {
     }
 
     pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
+        // Refresh states before insert. Otherwise, Peer::update_buckets will get
+        // incorrect estimated size.
+        // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4769
+        shard.refresh_states();
         self.insert_shard(shard.clone());
-        // Refresh after insert. Otherwise, compaction may fail to get the new shard.
-        self.refresh_shard_states(&shard);
+        // Trigger compact after insert. Otherwise, compaction may fail to get the new
+        // shard.
+        self.try_trigger_compact(&shard);
     }
 
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
@@ -1009,6 +1014,49 @@ impl EngineCore {
             .collect()
     }
 
+    // "Safely" collects all shards of the engine.
+    // To prevent missing shard newly split during the iteration, we retry until
+    // no version change is observed. Split safety relies on `Engine::split`
+    // inserting brand-new shard ids before it replaces the old shard id; rfstore
+    // keeps that order by appending the old region last before `build_split_pb`
+    // serializes the split metadata.
+    // Return error when the shard set keeps changing and the retry budget is
+    // exhausted.
+    // Do NOT use in hot path as it's an expensive operation.
+    pub fn safe_collect_all_shards(&self) -> Result<collections::HashMap<u64, Arc<Shard>>> {
+        use std::collections::hash_map::Entry;
+
+        let mut collected: collections::HashMap<u64, Arc<Shard>> = self
+            .shards
+            .pin()
+            .iter()
+            .map(|(id, shard)| (*id, shard.clone()))
+            .collect();
+        let mut retry_count = 0;
+        'OUTER: loop {
+            for (id, shard) in self.shards.pin().iter() {
+                match collected.entry(*id) {
+                    Entry::Occupied(mut e) => {
+                        if e.get().ver != shard.ver {
+                            check_safe_collect_all_shards_retry(
+                                &mut retry_count,
+                                *id,
+                                e.get().ver,
+                                shard.ver,
+                            )?;
+                            e.insert(shard.clone());
+                            continue 'OUTER;
+                        }
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert(shard.clone());
+                    }
+                }
+            }
+            return Ok(collected);
+        }
+    }
+
     // get shards has compaction priority, return Vec<(shard_id, keyspace_id)>.
     pub fn get_pending_compaction_shards(&self) -> Vec<(u64, u32)> {
         let id_vers = self.get_all_shard_id_vers();
@@ -1176,7 +1224,10 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.try_trigger_compact(shard);
+    }
 
+    fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
@@ -1407,7 +1458,7 @@ pub fn new_tmp_filename(file_id: u64, tmp_id: u64) -> PathBuf {
 }
 
 pub fn new_blob_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.blob", file_id))
+    PathBuf::from(format!("{:016x}{}", file_id, BLOB_FILE_SUFFIX))
 }
 
 pub fn new_schema_filename(file_id: u64) -> PathBuf {
@@ -1434,6 +1485,7 @@ pub fn new_fts_dedicated_filename(file_id: u64) -> PathBuf {
 ///
 /// This function attempts to parse file_id from various file types:
 /// - SST files: `{file_id}.sst`
+/// - Blob files: `{file_id}.blob`
 /// - Columnar files: `{file_id}.col`
 /// - Schema files: `{file_id}.schema`
 /// - Vector index files: `{file_id}.vec`
@@ -1467,6 +1519,7 @@ pub fn parse_file_id_from_path(path: &std::path::Path) -> Option<u64> {
     // Try generic suffix parsing for remaining types
     // Note: TEMP_FILE_SUFFIX is already handled above, so we don't include it here
     [
+        BLOB_FILE_SUFFIX,
         COLUMNAR_FILE_SUFFIX,
         VECTOR_INDEX_FILE_SUFFIX,
         SCHEMA_FILE_SUFFIX,
@@ -1600,9 +1653,39 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
     }
 }
 
+const SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES: usize = 20;
+
+#[inline]
+fn check_safe_collect_all_shards_retry(
+    retry_count: &mut usize,
+    shard_id: u64,
+    old_ver: u64,
+    new_ver: u64,
+) -> Result<()> {
+    if *retry_count >= SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES {
+        return Err(Error::Other(box_err!(
+            "safe_collect_all_shards exceeded max retries {}, shard {} version changed from {} to {}",
+            SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES,
+            shard_id,
+            old_ver,
+            new_ver
+        )));
+    }
+    *retry_count += 1;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_file_id_from_path_supports_blob() {
+        assert_eq!(
+            parse_file_id_from_path(std::path::Path::new("deadbeefdeadbeef.blob")),
+            Some(0xdeadbeefdeadbeef)
+        );
+    }
 
     #[test]
     fn test_free_mem() {
@@ -1644,5 +1727,17 @@ mod tests {
 
         free_tx.send(FreeMemMsg::Stop).unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_safe_collect_all_shards_retry() {
+        let mut retry_count = SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES;
+        let result = check_safe_collect_all_shards_retry(&mut retry_count, 1, 1, 2);
+        assert!(result.is_err());
+        assert_eq!(retry_count, SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES);
+
+        let mut retry_count = SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES - 1;
+        check_safe_collect_all_shards_retry(&mut retry_count, 1, 1, 2).unwrap();
+        assert_eq!(retry_count, SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES);
     }
 }

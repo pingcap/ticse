@@ -5,19 +5,24 @@ use std::{
     fs,
     ops::Deref,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
 };
 
 use clap::Args;
 use futures::future::join_all;
 use kvengine::{
-    IoContext,
+    CF_NAMES, EXTRA_CF, IoContext, LOCK_CF, NUM_CFS, WRITE_CF,
     dfs::{DFSConfig, FileType},
     table::{
+        Iterator, Value,
         blobtable::{blobtable::BlobTable, builder::BlobFooter},
         file::{File, InMemFile},
         sstable::{BlockCache, Footer, L0Footer, L0Table, SsTable},
     },
+};
+use tidb_query_datatype::codec::table::{
+    RECORD_ROW_KEY_LEN, check_record_key, decode_common_handle, decode_int_handle, decode_table_id,
 };
 
 use crate::common::get_file_data_from_dfs;
@@ -36,6 +41,10 @@ pub struct ShowSstArgs {
     /// DFS.
     #[clap(long)]
     pub local: Option<PathBuf>,
+    /// Dump entries in the specified CF. `--dump-cf` without a value defaults
+    /// to `0` (WRITE_CF). Supported values: 0=write, 1=lock, 2=extra.
+    #[clap(long, value_name = "CF")]
+    pub dump_cf: Option<Option<DumpCf>>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -50,6 +59,37 @@ pub(crate) fn get_file_data_from_local(local: &Path) -> bytes::Bytes {
         panic!("failed to read local file from {:?}: {:?}", local, err);
     });
     bytes::Bytes::from(data)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DumpCf(usize);
+
+impl FromStr for DumpCf {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(parse_dump_cf(value)?))
+    }
+}
+
+fn parse_dump_cf(value: &str) -> Result<usize, String> {
+    let cf = value.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid CF `{value}`, expected 0 ({}) / 1 ({}) / 2 ({})",
+            CF_NAMES[WRITE_CF], CF_NAMES[LOCK_CF], CF_NAMES[EXTRA_CF]
+        )
+    })?;
+    if cf >= NUM_CFS {
+        return Err(format!(
+            "invalid CF `{value}`, expected 0 ({}) / 1 ({}) / 2 ({})",
+            CF_NAMES[WRITE_CF], CF_NAMES[LOCK_CF], CF_NAMES[EXTRA_CF]
+        ));
+    }
+    Ok(cf)
+}
+
+fn resolve_dump_cf(dump_cf: Option<Option<DumpCf>>) -> Option<usize> {
+    dump_cf.map(|cf| cf.map_or(WRITE_CF, |cf| cf.0))
 }
 
 #[derive(Debug)]
@@ -89,6 +129,7 @@ fn detect_sst_type(file: &dyn File) -> SstType {
 }
 
 pub fn execute_show_sst(args: ShowSstArgs) {
+    let dump_cf = resolve_dump_cf(args.dump_cf);
     let mut config = ShowSstConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
@@ -108,15 +149,24 @@ pub fn execute_show_sst(args: ShowSstArgs) {
                 .unwrap()
                 .unwrap();
             print_l0_table(&l0);
+            if let Some(dump_cf) = dump_cf {
+                print_l0_cf_dump(&l0, dump_cf, 2);
+            }
         }
         SstType::Blob => {
             let blob = BlobTable::new(file).unwrap();
             print_blob_table(&blob);
+            if dump_cf.is_some() {
+                eprintln!("--dump-cf only supports SST tables");
+            }
         }
         SstType::L1Plus => {
             let ln = SsTable::new(file, BlockCache::None, None).unwrap();
             println!("[SST {}, level 1+]", ln.id());
             print_sstable(&ln, 2);
+            if let Some(dump_cf) = dump_cf {
+                print_sstable_cf_dump(&ln, dump_cf, 2);
+            }
         }
         SstType::Unknown => {
             eprintln!("Not a valid SST file");
@@ -168,6 +218,190 @@ pub(crate) fn print_blob_table(blob: &BlobTable) {
     println!("  total_blob_size: {}", blob.total_blob_size());
     println!("  compression_tp: {}", blob.compression_tp());
     println!("  min_blob_size: {}", blob.min_blob_size());
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WriteCfDumpEntry {
+    table_id: i64,
+    handle: String,
+    handle_raw: String,
+    version: u64,
+    deleted: bool,
+    tombstoned: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WriteCfDumpResult {
+    entries: Vec<WriteCfDumpEntry>,
+    skipped_non_record_keys: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RawCfDumpEntry {
+    key: String,
+    version: u64,
+    deleted: bool,
+    value_empty: bool,
+    meta: u8,
+    user_meta: String,
+    value: String,
+}
+
+fn print_l0_cf_dump(l0: &L0Table, cf: usize, indent: usize) {
+    let indent = " ".repeat(indent);
+    println!("{}[CF {} {} dump]", indent, cf, CF_NAMES[cf]);
+    let Some(tbl) = l0.get_cf(cf).as_ref() else {
+        println!("{}  None", indent);
+        return;
+    };
+    print_cf_dump_body(tbl, cf, indent.len() + 2);
+}
+
+fn print_sstable_cf_dump(tbl: &SsTable, cf: usize, indent: usize) {
+    let indent = " ".repeat(indent);
+    println!("{}[CF {} {} dump]", indent, cf, CF_NAMES[cf]);
+    print_cf_dump_body(tbl, cf, indent.len() + 2);
+}
+
+fn print_cf_dump_body(tbl: &SsTable, cf: usize, indent: usize) {
+    match cf {
+        WRITE_CF => print_write_cf_dump_body(tbl, indent),
+        LOCK_CF | EXTRA_CF => print_raw_cf_dump_body(tbl, indent),
+        _ => unreachable!("validated by clap"),
+    }
+}
+
+fn print_write_cf_dump_body(tbl: &SsTable, indent: usize) {
+    let result = collect_write_cf_dump(tbl);
+    let indent = " ".repeat(indent);
+    if result.entries.is_empty() {
+        println!("{}No row-record keys found.", indent);
+    } else {
+        for (idx, entry) in result.entries.iter().enumerate() {
+            println!(
+                "{}{}: table_id={}, handle={}, handle_raw={}, version={}, deleted={}, tombstoned={}",
+                indent,
+                idx,
+                entry.table_id,
+                entry.handle,
+                entry.handle_raw,
+                entry.version,
+                entry.deleted,
+                entry.tombstoned
+            );
+        }
+    }
+    if result.skipped_non_record_keys > 0 {
+        println!(
+            "{}skipped_non_record_keys: {}",
+            indent, result.skipped_non_record_keys
+        );
+    }
+}
+
+fn print_raw_cf_dump_body(tbl: &SsTable, indent: usize) {
+    let entries = collect_raw_cf_dump(tbl);
+    let indent = " ".repeat(indent);
+    if entries.is_empty() {
+        println!("{}No entries found.", indent);
+        return;
+    }
+    for (idx, entry) in entries.iter().enumerate() {
+        println!(
+            "{}{}: key={}, version={}, deleted={}, value_empty={}, meta=0x{:02X}, user_meta={}, value={}",
+            indent,
+            idx,
+            entry.key,
+            entry.version,
+            entry.deleted,
+            entry.value_empty,
+            entry.meta,
+            entry.user_meta,
+            entry.value
+        );
+    }
+}
+
+fn collect_write_cf_dump(tbl: &SsTable) -> WriteCfDumpResult {
+    let mut iter = tbl.new_iterator(false, true);
+    let mut result = WriteCfDumpResult::default();
+    iter.rewind();
+    while iter.valid() {
+        collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
+        while iter.next_version() {
+            collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
+        }
+        iter.next();
+    }
+    result
+}
+
+fn collect_raw_cf_dump(tbl: &SsTable) -> Vec<RawCfDumpEntry> {
+    let mut iter = tbl.new_iterator(false, true);
+    let mut entries = Vec::new();
+    iter.rewind();
+    while iter.valid() {
+        entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
+        while iter.next_version() {
+            entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
+        }
+        iter.next();
+    }
+    entries
+}
+
+fn collect_current_write_cf_entry(
+    result: &mut WriteCfDumpResult,
+    key: kvengine::table::InnerKey<'_>,
+    value: Value,
+) {
+    match parse_write_cf_dump_entry(key, value) {
+        Some(entry) => result.entries.push(entry),
+        None => result.skipped_non_record_keys += 1,
+    }
+}
+
+fn parse_write_cf_dump_entry(
+    key: kvengine::table::InnerKey<'_>,
+    value: Value,
+) -> Option<WriteCfDumpEntry> {
+    let key = key.deref();
+    if check_record_key(key).is_err() {
+        return None;
+    }
+
+    let table_id = decode_table_id(key).ok()?;
+    let handle_buf = decode_common_handle(key).ok()?;
+    let handle_raw = log_wrappers::hex_encode_upper(handle_buf);
+    let handle = if key.len() == RECORD_ROW_KEY_LEN {
+        match decode_int_handle(key) {
+            Ok(int_handle) => int_handle.to_string(),
+            Err(_) => format!("raw {}", handle_raw),
+        }
+    } else {
+        format!("raw {}", handle_raw)
+    };
+
+    Some(WriteCfDumpEntry {
+        table_id,
+        handle,
+        handle_raw,
+        version: value.version,
+        deleted: value.is_value_empty(),
+        tombstoned: value.is_deleted(),
+    })
+}
+
+fn raw_cf_dump_entry(key: kvengine::table::InnerKey<'_>, value: Value) -> RawCfDumpEntry {
+    RawCfDumpEntry {
+        key: log_wrappers::hex_encode_upper(key.deref()),
+        version: value.version,
+        deleted: value.is_deleted(),
+        value_empty: value.is_value_empty(),
+        meta: value.meta,
+        user_meta: log_wrappers::hex_encode_upper(value.user_meta()),
+        value: log_wrappers::hex_encode_upper(value.get_value()),
+    }
 }
 
 pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {

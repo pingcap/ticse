@@ -4,6 +4,7 @@
 
 mod error;
 mod manifest;
+mod metrics;
 mod preprocessor;
 mod util;
 
@@ -67,9 +68,9 @@ use rfstore::{
     RaftRouter,
     store::{
         AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
-        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, RAFT_INIT_LOG_INDEX,
-        RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd, is_region_initialized,
-        load_last_raft_state_from_wb, rlog,
+        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, PreprocessScene,
+        RAFT_INIT_LOG_INDEX, RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd,
+        is_region_initialized, load_last_raft_state_from_wb, rlog,
         state::{RaftApplyState, RaftState},
         write_engine_meta,
     },
@@ -88,6 +89,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     manifest::{Manifest, UncommittedEntries},
+    metrics::*,
     preprocessor::{Preprocessor, RecoverTxnFileLocksContext},
     util::RegionPersistProgress,
 };
@@ -556,7 +558,7 @@ impl MergedEngine {
         raft.set_engine_id(merged_store_id);
         let manifest_dir = ctx.local_dir.join("manifest");
         let mut manifest = box_try!(Manifest::open(&manifest_dir));
-        let (region_progresses, tombstone_regions) = if manifest.store_progresses.is_empty() {
+        let (mut region_progresses, tombstone_regions) = if manifest.store_progresses.is_empty() {
             let (region_progresses, store_progresses, backup_meta) =
                 box_try!(Self::recover_from_backup(&ctx, backup_meta, &raft));
             manifest.store_progresses = store_progresses;
@@ -588,6 +590,7 @@ impl MergedEngine {
         let mut pending_merge_states = HashMap::default();
         let mut preprocessors = HashMap::default();
         let mut cop_host = CoprocessorHost::default();
+        let mut updated_regions = HashSet::default();
         let region_info_accessor = RegionInfoAccessor::new(&mut cop_host);
         let mut recover_txn_file_locks_ctx =
             RecoverTxnFileLocksContext::new(merged_store_id, &raft);
@@ -610,12 +613,19 @@ impl MergedEngine {
                 pending_merge_states.insert(region_id, merge_state.clone());
             }
 
-            let progress = region_progresses.get(&region_id).unwrap_or_else(|| {
+            let progress = region_progresses.get_mut(&region_id).unwrap_or_else(|| {
                 panic!("{} no region progress", processor.tag());
             });
-            let synced_index = progress.synced_index;
             let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
-            box_try!(processor.recover_txn_file_locks(&mut recover_pre_ctx, synced_index));
+            box_try!(processor.recover(&mut recover_pre_ctx, progress));
+            if progress.data_persisted_log_index()
+                > raft
+                    .get_truncated_index(region_id)
+                    .unwrap_or(RAFT_INIT_LOG_INDEX)
+            {
+                // Trigger truncate raft logs.
+                updated_regions.insert(region_id);
+            }
 
             cop_host.on_region_changed(
                 processor.region(),
@@ -674,7 +684,7 @@ impl MergedEngine {
             ctx,
             manifest,
             region_progresses,
-            updated_regions: HashSet::default(),
+            updated_regions,
             raft,
             kv,
             recover_handler,
@@ -1343,11 +1353,6 @@ impl MergedEngine {
                 .or_insert(RegionProgress::new(keyspace_id, region_id));
             region_progress.update_commit_index(raft_state.get_commit());
             region_progress.synced_index = raft_state.get_last_preprocessed_index();
-            region_progress.persist_progress.reset(
-                merged_raft
-                    .get_truncated_index(region_id)
-                    .unwrap_or(RAFT_INIT_LOG_INDEX),
-            );
             if let Some(entries) = uncommitted_entries.get_region_entries(region_id) {
                 region_progress.entries = entries.clone();
             }
@@ -1707,14 +1712,15 @@ impl MergedEngine {
         let router = self.router.clone();
         let pre_ctx = PreprocessContext {
             store_id: self.merged_store_id(),
-            kv: None,
             raft: &raft_engine,
             raft_wb: &mut raft_wb,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
-            router: Some(&router),
             destroying: &mut destroying,
+            scene: PreprocessScene::MergedEngine {
+                router: Some(&router),
+            },
         };
         let mut ctx = SyncRegionsContext {
             pre_ctx,
@@ -1722,7 +1728,7 @@ impl MergedEngine {
             prepared_msgs: HashMap::default(),
             destroyed_regions: HashMap::default(),
         };
-        let updated_regions: Vec<u64> = self.updated_regions.drain().collect();
+        let updated_regions: HashSet<u64> = mem::take(&mut self.updated_regions);
         self.sync_merged_with_ctx(&mut ctx, updated_regions, synced_target_ts)
             .map_err(|e| {
                 debug!("sync_merged: clear context on error: {:?}", ctx; "err" => ?e);
@@ -1734,12 +1740,12 @@ impl MergedEngine {
     fn sync_merged_with_ctx(
         &mut self,
         ctx: &mut SyncRegionsContext<'_>,
-        updated_regions: Vec<u64>,
+        mut updated_regions: HashSet<u64>,
         synced_target_ts: Option<TimeStamp>,
     ) -> Result<()> {
         self.sync_merged_for_regions(ctx, &updated_regions)?;
         self.handle_prepared_msgs(ctx);
-        self.remove_dependents(ctx);
+        self.remove_dependents(ctx, &mut updated_regions);
         self.update_progress_and_truncate(&updated_regions, ctx.raft_wb);
         self.destroy_regions(ctx);
         if !ctx.raft_wb.is_empty() {
@@ -1759,11 +1765,12 @@ impl MergedEngine {
     fn sync_merged_for_regions(
         &mut self,
         ctx: &mut SyncRegionsContext<'_>,
-        updated_regions: &[u64],
+        updated_regions: &HashSet<u64>,
     ) -> Result<()> {
         let merged_store_id = self.merged_store_id();
-        info!("sync merged for regions {:?}", updated_regions; "store" => merged_store_id);
-        let mut update_queue = VecDeque::from(updated_regions.to_vec());
+        info!("sync merged for {} regions", updated_regions.len(); "store" => merged_store_id);
+        SYNC_REGIONS_COUNTER.inc_by(updated_regions.len() as u64);
+        let mut update_queue = VecDeque::from_iter(updated_regions.iter().cloned());
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;
         let mut continuous_postpone_count = 0;
@@ -1951,6 +1958,7 @@ impl MergedEngine {
             Self::update_persist_progress(
                 tag,
                 progress,
+                preprocessed_ok,
                 entry_is_empty,
                 preprocess_cmd.as_ref(),
                 log_index,
@@ -2127,10 +2135,18 @@ impl MergedEngine {
         }
     }
 
-    fn remove_dependents(&mut self, ctx: &mut SyncRegionsContext<'_>) {
+    fn remove_dependents(
+        &mut self,
+        ctx: &mut SyncRegionsContext<'_>,
+        updated_regions: &mut HashSet<u64>,
+    ) {
         for (parent_id, dependent_id) in mem::take(ctx.remove_dependents) {
             let dependent_len = self.raft.remove_dependent(parent_id, dependent_id);
             if dependent_len == 0 {
+                // Dependents became empty; the parent may now be eligible for raft-log
+                // truncation even if it has no new WAL updates in this sync
+                // round.
+                updated_regions.insert(parent_id);
                 if let Some(keyspace_id) = self.delay_destroy_regions.remove(&parent_id) {
                     ctx.destroyed_regions.insert(parent_id, keyspace_id);
                 }
@@ -2141,21 +2157,30 @@ impl MergedEngine {
     fn update_persist_progress(
         tag: PeerTag,
         progress: &mut RegionProgress,
+        preprocessed_ok: bool,
         entry_is_empty: bool,
         cmd: Option<&RaftCmdRequest>,
         log_idx: u64,
         base_version: Option<u64>,
     ) {
         debug_assert_eq!(progress.synced_index, log_idx);
-        let affect_memtable = get_affect_memtable(tag, entry_is_empty, cmd, base_version);
+        let affect_memtable = if preprocessed_ok && !entry_is_empty {
+            get_affect_memtable(tag, cmd, base_version)
+        } else {
+            // Conf changes or failed commands.
+            AffectMemtable::None
+        };
         progress.persist_progress.update(log_idx, affect_memtable);
     }
 
-    fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
+    fn update_progress_and_truncate(&mut self, regions: &HashSet<u64>, raft_wb: &mut WriteBatch) {
         for &region_id in regions {
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(self.merged_store_id(), IdVer::new(region_id, 0));
-            let progress = self.region_progresses.get_mut(&region_id).unwrap();
+            let Some(progress) = self.region_progresses.get_mut(&region_id) else {
+                warn!("{} update_progress_and_truncate: progress not found", tag);
+                continue;
+            };
             let synced_index = progress.synced_index;
             // We need to keep the not-synced logs for the next round.
             progress.entries.retain(|&index, _| index > synced_index);
@@ -2455,14 +2480,9 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
 // Depends on the logic of `update_entry`.
 fn get_affect_memtable(
     tag: PeerTag,
-    entry_is_empty: bool,
     cmd: Option<&RaftCmdRequest>,
     base_version: Option<u64>,
 ) -> AffectMemtable {
-    if entry_is_empty {
-        // Conf changes or failed commands.
-        return AffectMemtable::None;
-    }
     let Some(cmd) = cmd else {
         // Normal writes (no preprocess).
         return AffectMemtable::Write;
@@ -2471,7 +2491,7 @@ fn get_affect_memtable(
         // Admin requests.
         return AffectMemtable::None;
     };
-    custom.is_affect_memtable(tag, base_version)
+    custom.is_affect_memtable(tag, base_version, None)
 }
 
 // merged region meta has a single peer with id same as region id.

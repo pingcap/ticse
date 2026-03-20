@@ -98,6 +98,7 @@ pub const WRITE_CF_BOTTOM_LEVEL: u32 = 3;
 pub const LARGE_NUM_COLUMNAR_TABLES_IN_SHARD: usize = 256;
 pub const TEMP_FILE_SUFFIX: &str = ".tmp";
 pub const SST_FILE_SUFFIX: &str = ".sst";
+pub const BLOB_FILE_SUFFIX: &str = ".blob";
 pub const TXN_FILE_SUFFIX: &str = ".txn";
 pub const COLUMNAR_FILE_SUFFIX: &str = ".col";
 pub const SCHEMA_FILE_SUFFIX: &str = ".schema";

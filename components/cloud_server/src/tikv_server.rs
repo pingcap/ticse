@@ -79,7 +79,7 @@ use sst_importer::SstImporter;
 use tikv::{
     config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
     coprocessor,
-    read_pool::{build_tokio_pool, build_yatp_read_pool},
+    read_pool::{ReadPoolConfigManager, build_tokio_pool, build_yatp_read_pool},
     server::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, MEMORY_LIMIT_GAUGE,
         config::{Config as ServerConfig, ServerConfigManager},
@@ -696,11 +696,14 @@ impl TikvServer {
 
     fn init_raftkv(&mut self, store_meta: &Arc<Mutex<StoreMeta>>) {
         info!("init raftkv");
-        let raft_kv = RaftKv::new(LocalReader::new(
-            self.raw_engines.kv.clone(),
-            store_meta.lock().unwrap().readers.clone(),
-            self.router.clone(),
-        ));
+        let raft_kv = RaftKv::new(
+            LocalReader::new(
+                self.raw_engines.kv.clone(),
+                store_meta.lock().unwrap().readers.clone(),
+                self.router.clone(),
+            ),
+            Some(self.region_info_accessor.clone()),
+        );
         self.raft_kv = Some(raft_kv);
     }
 
@@ -758,6 +761,15 @@ impl TikvServer {
                 raft_kv.clone(),
             )
         };
+        cfg_controller.register(
+            tikv::config::Module::Readpool,
+            Box::new(ReadPoolConfigManager::new(
+                unified_read_pool.handle(),
+                &self.background_worker,
+                self.config.readpool.unified.max_thread_count,
+                self.config.readpool.unified.auto_adjust_pool_size,
+            )),
+        );
 
         // The `DebugService` and `DiagnosticsService` will share the same thread pool
         let props = tikv_util::thread_group::current_properties();
@@ -878,6 +890,8 @@ impl TikvServer {
             Box::new(StorageConfigManger::new(
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
+                storage.get_scheduler(),
+                self.config.storage.use_separated_scheduler_pool,
             )),
         );
 
@@ -1326,6 +1340,12 @@ impl TikvServer {
 
     pub fn get_kv_engine(&self) -> kvengine::Engine {
         self.raw_engines.kv.clone()
+    }
+
+    pub fn get_raft_kv(&self) -> RaftKv {
+        self.raft_kv
+            .clone()
+            .expect("raft kv should be initialized before access")
     }
 
     pub fn get_raft_engine(&self) -> rfengine::RfEngine {

@@ -108,6 +108,7 @@ dependencies = [
  "serde_derive",
  "serde_ignored",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3500,6 +3501,7 @@ dependencies = [
  "collections",
  "crc32fast",
  "crossbeam-utils 0.8.21",
+ "fail 0.5.0",
  "fs2",
  "lazy_static",
  "libc 0.2.174",
@@ -5077,7 +5079,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#b336a102cdb4e0e737059627c4dc03c24f07f02c"
+source = "git+https://github.com/pingcap/kvproto.git#1ec7a9ff0fefe0f8614927a2d83e2280a8834487"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -5721,10 +5723,12 @@ dependencies = [
  "kvengine",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "log",
  "log_wrappers",
  "native_br",
  "pd_client",
+ "prometheus",
  "protobuf",
  "raft",
  "raft-proto",
@@ -8135,6 +8139,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "smallvec",
  "sst_importer",
  "tempfile",
  "test_pd_client",
@@ -8146,6 +8151,7 @@ dependencies = [
  "time 0.1.43",
  "tokio",
  "toml",
+ "tracker",
  "txn_types",
  "uuid 0.8.2",
  "yatp",
@@ -8640,9 +8646,9 @@ dependencies = [
 
 [[package]]
 name = "scopeguard"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d29ab0c6d3fc0ee92fe66e2d99f700eab17a8d57d1c1d3b748380fb20baa78cd"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scratch"
@@ -9952,6 +9958,7 @@ dependencies = [
  "engine_traits",
  "fail 0.5.0",
  "file_system",
+ "filetime",
  "futures 0.3.28",
  "glob",
  "grpcio",

@@ -482,7 +482,8 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
     http_response!(http::StatusCode::OK, "OK")
 }
 
-const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
+const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Return `StatusCode::SERVICE_UNAVAILABLE` to indicate that the request can be
 // retried later.
@@ -505,6 +506,11 @@ async fn handle_remote_coprocessor(
     let keyspace_id = cop_ctx.keyspace_id;
     let handle_start = Instant::now_coarse();
     let tag = get_cop_req_tag(&cop_req);
+    if ctx.config.black_list.rejects_request(&cop_req) {
+        warn!("request rejected by blacklist"; "tag" => &tag);
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
+        return http_response!(http::StatusCode::FORBIDDEN, "rejected");
+    }
     let mut timeout = Duration::from_millis(cop_ctx.get_max_execution_duration_ms());
     if timeout.is_zero() {
         timeout = DEFAULT_COP_TIMEOUT;
@@ -622,10 +628,23 @@ async fn handle_remote_coprocessor_internal(
 
     let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
     let process_start = Instant::now_coarse();
+    let before_duration = process_start.saturating_duration_since(handle_start);
+    // Calculate the remaining duration of the request timeout for cop processing
+    let remaining_duration = match timeout.checked_sub(before_duration) {
+        Some(dur) => dur,
+        None => {
+            info!("before process timeout"; "tag" => tag);
+            let body = hyper::Body::from("before process timeout");
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
         cop_req,
         None,
-        Duration::from_secs(60),
+        remaining_duration,
         ctx.config.cop_max_resp_size.0,
         ctx.quota_limiter.clone(),
         snap,

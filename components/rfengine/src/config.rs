@@ -131,6 +131,15 @@ pub struct Config {
     ///
     /// Default: "4GB"
     pub rlog_soft_memory_limit: ReadableSize,
+
+    /// When set, ensure at least one WAL rotation and snapshot upload happens
+    /// within this interval.
+    ///
+    /// This helps lightweight backup avoid referencing snapshots that may have
+    /// already expired.
+    ///
+    /// Default: None
+    pub force_rotate_interval: Option<ReadableDuration>,
 }
 
 #[allow(deprecated)]
@@ -159,6 +168,7 @@ impl Default for Config {
             delay_compaction_epoches: 0,
             max_batch_size: ReadableSize::mb(256),
             rlog_soft_memory_limit: ReadableSize::gb(4),
+            force_rotate_interval: None,
         }
     }
 }
