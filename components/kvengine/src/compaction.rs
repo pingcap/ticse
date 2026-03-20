@@ -264,8 +264,9 @@ impl CompactionClient {
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
+                    Some(req.keyspace_id()),
                 )
-                .unwrap(),
+                .map_err(|e| -> Error { box_err!("invalid exported encryption meta: {}", e) })?,
             )
         } else if !req.exported_encryption_key.is_empty() {
             Some(

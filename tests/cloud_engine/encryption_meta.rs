@@ -12,15 +12,12 @@ use kvengine::dfs::{Dfs, FileType, Options};
 use kvenginepb::EncryptionMeta;
 use pd_client::PdClient;
 use protobuf::Message;
-use test_cloud_server::{
-    ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
-    oss::prepare_dfs, try_wait,
-};
+use test_cloud_server::{ServerClusterBuilder, alloc_node_id_vec, oss::prepare_dfs, try_wait};
 use tikv::config::TikvConfig;
 use tikv_util::info;
 use tokio::runtime::Runtime;
 
-use crate::new_security_config;
+use crate::{create_keyspace_meta, new_security_config};
 
 fn get_region_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> kvproto::metapb::Region {
     let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
@@ -31,15 +28,6 @@ fn get_region_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> kvprot
 /// Helper function to get region_id for a keyspace
 fn get_region_id_for_keyspace(pd_client: &dyn PdClient, keyspace_id: u32) -> u64 {
     get_region_for_keyspace(pd_client, keyspace_id).get_id()
-}
-
-fn create_keyspace_meta(cluster: &ServerCluster, keyspace_id: u32, runtime: &Runtime) {
-    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-        keyspace_id,
-        format!("ks{keyspace_id}"),
-        &CreateKeyspaceOptions::default(),
-        false,
-    ));
 }
 
 /// Test the `/encryption/gen-meta` API end-to-end with JSON body.

@@ -327,6 +327,14 @@ impl StatusServer {
             )));
         }
 
+        Self::validate_existing_meta_for_request(request, shard_keyspace_id, existing_meta)
+    }
+
+    fn validate_existing_meta_for_request(
+        request: &EncryptionMetaSyncLatestRequest,
+        shard_keyspace_id: u32,
+        existing_meta: Option<&kvenginepb::EncryptionMeta>,
+    ) -> Result<SyncCheck, SyncLatestError> {
         let Some(existing_meta) = existing_meta else {
             if request.current_file_id != 0 {
                 return Err(SyncLatestError::PreconditionFailed(format!(
@@ -337,14 +345,6 @@ impl StatusServer {
             return Ok(SyncCheck::ReadyToSync);
         };
 
-        if existing_meta.get_keyspace_id() != request.keyspace_id {
-            return Err(SyncLatestError::BadRequest(format!(
-                "existing encryption meta keyspace_id {} does not match request keyspace_id {}",
-                existing_meta.get_keyspace_id(),
-                request.keyspace_id
-            )));
-        }
-
         let current_file_id = existing_meta.get_current().get_file_id();
 
         if current_file_id == request.next_file_id {
@@ -352,6 +352,20 @@ impl StatusServer {
                 file_id: current_file_id,
                 data_key_id: existing_meta.get_current().get_data_key_id(),
             });
+        }
+
+        if existing_meta.get_keyspace_id() != request.keyspace_id {
+            info!(
+                "[CMEK] sync_latest_encryption_meta: existing encryption meta belongs to another keyspace; allow first sync after restore";
+                "region_id" => request.region_id,
+                "shard_keyspace_id" => shard_keyspace_id,
+                "request_keyspace_id" => request.keyspace_id,
+                "existing_meta_keyspace_id" => existing_meta.get_keyspace_id(),
+                "existing_meta_file_id" => current_file_id,
+                "request_current_file_id" => request.current_file_id,
+                "request_next_file_id" => request.next_file_id,
+            );
+            return Ok(SyncCheck::ReadyToSync);
         }
 
         if current_file_id != request.current_file_id {
@@ -453,15 +467,19 @@ impl StatusServer {
 
 #[cfg(test)]
 mod tests {
+    use kvenginepb::EncryptionEpoch;
+
     use super::*;
 
     fn request_with_ids(
+        keyspace_id: u32,
+        region_id: u64,
         current_file_id: u64,
         next_file_id: u64,
     ) -> EncryptionMetaSyncLatestRequest {
         EncryptionMetaSyncLatestRequest {
-            keyspace_id: 7,
-            region_id: 11,
+            keyspace_id,
+            region_id,
             current_file_id,
             next_file_id,
             expected_region_version: 3,
@@ -469,9 +487,34 @@ mod tests {
         }
     }
 
+    fn build_meta(keyspace_id: u32, file_id: u64, data_key_id: u32) -> kvenginepb::EncryptionMeta {
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        let mut current = EncryptionEpoch::default();
+        current.set_file_id(file_id);
+        current.set_data_key_id(data_key_id);
+        meta.set_current(current);
+        meta
+    }
+
+    #[test]
+    fn test_validate_request_allows_restored_meta_for_sync_latest() {
+        let request = request_with_ids(42, 100, 10, 30);
+        let existing_meta = build_meta(7, 20, 99);
+
+        let check = StatusServer::validate_request_with_keyspace_id(
+            &request,
+            request.keyspace_id,
+            Some(&existing_meta),
+        )
+        .expect("restored meta should be allowed");
+
+        assert!(matches!(check, SyncCheck::ReadyToSync));
+    }
+
     #[test]
     fn test_validate_request_returns_precondition_failed_when_no_existing_meta_mismatches() {
-        let request = request_with_ids(9, 10);
+        let request = request_with_ids(7, 11, 9, 10);
         let err = StatusServer::validate_request_with_keyspace_id(&request, 7, None).unwrap_err();
         assert!(matches!(err, SyncLatestError::PreconditionFailed(_)));
         assert_eq!(err.status_code(), StatusCode::PRECONDITION_FAILED);
@@ -479,10 +522,8 @@ mod tests {
 
     #[test]
     fn test_validate_request_returns_precondition_failed_when_current_file_id_mismatches() {
-        let request = request_with_ids(9, 10);
-        let mut existing_meta = kvenginepb::EncryptionMeta::default();
-        existing_meta.set_keyspace_id(7);
-        existing_meta.mut_current().set_file_id(8);
+        let request = request_with_ids(7, 11, 9, 10);
+        let existing_meta = build_meta(7, 8, 99);
         let err =
             StatusServer::validate_request_with_keyspace_id(&request, 7, Some(&existing_meta))
                 .unwrap_err();
