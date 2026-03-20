@@ -1937,15 +1937,7 @@ fn test_restore_packed_backup(
 
 #[rstest]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(
-        BackupType::Lightweight,
-        2,
-        true,
-        false,
-        true,
-        runtime,
-        dfs,
-    );
+    run_test_restore_packed_backup(BackupType::Lightweight, 2, true, false, true, runtime, dfs);
 }
 
 fn run_test_restore_packed_backup(
