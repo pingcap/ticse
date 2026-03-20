@@ -48,9 +48,13 @@ where
                 "region_id" => region.get_id());
             return;
         }
-        let resp = self
-            .pd_client
-            .ask_batch_split(region.clone(), split_keys.len());
+        // TODO: SplitReason here is only for code compatibility. If this part of the
+        // code is used, it must be updated.
+        let resp = self.pd_client.ask_batch_split(
+            region.clone(),
+            split_keys.len(),
+            pdpb::SplitReason::Admin,
+        );
         let router = self.router.clone();
         let logger = self.logger.clone();
         let f = async move {
