@@ -154,11 +154,7 @@ impl PackContext {
 
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
         let dfs = new_dfs_from_config(config.dfs.clone());
-        // Prefer the caller's tokio runtime handle when available (e.g. inside
-        // spawn_blocking). AzureFs skips creating its own runtime in that case,
-        // so dfs.get_runtime() would panic on unwrap.
-        let hnd = tokio::runtime::Handle::try_current()
-            .unwrap_or_else(|_| dfs.get_runtime().handle().clone());
+        let hnd = dfs.get_runtime().handle();
 
         let (backup_meta, archive_reader) =
             load_norm_backup_meta(dfs.clone(), &config.backup_name)?;

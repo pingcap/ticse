@@ -146,23 +146,19 @@ impl AzureFsCore {
             ));
         }
 
-        // When called from within an existing tokio runtime (e.g.
-        // overriden_storage in native_br), creating a new runtime would panic
-        // with "Cannot start a runtime from within a runtime".  Detect this and
-        // skip runtime creation — the caller's runtime will be used instead.
+        // Always create a dedicated runtime for synchronous DFS operations
+        // (get_object, list, etc.) which call get_runtime().block_on().
+        // Creating a runtime is always safe; only block_on() is restricted
+        // to non-async threads (spawn_blocking is fine, .await context is not).
         let in_runtime = tokio::runtime::Handle::try_current().is_ok();
-        let runtime = if in_runtime {
-            None
-        } else {
-            Some(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(8)
-                    .enable_all()
-                    .thread_name("azure")
-                    .build()
-                    .unwrap(),
-            )
-        };
+        let runtime = Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(8)
+                .enable_all()
+                .thread_name("azure")
+                .build()
+                .unwrap(),
+        );
 
         // Azure cross-region latency is much higher than same-region S3 (~1s vs
         // <10ms). Increase dispatch_timeout to 30s to avoid spurious timeouts
