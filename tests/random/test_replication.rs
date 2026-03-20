@@ -51,6 +51,10 @@ fn test_random_replication() {
     init_logger();
     logger::set_log_level(get_log_level());
     let prepare_time = Instant::now_coarse();
+    let _rep_dir_guard = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
+    let rep_dir = _rep_dir_guard.path().to_path_buf();
+    tikv_util::set_panic_hook(false, rep_dir.to_str().unwrap());
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -76,9 +80,7 @@ fn test_random_replication() {
     };
 
     // Start local provider in advance.
-    let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
-    let rep_dir = rep_dir.path();
-    let rep_dir_copy = rep_dir.to_path_buf();
+    let rep_dir_copy = rep_dir.clone();
     let rep_log_level = switches.rep_log_level.clone();
     let rep_cdc_newarch = switches.rep_cdc_newarch;
     let local_provider_task = runtime.spawn_blocking(move || {
