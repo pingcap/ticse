@@ -1116,7 +1116,12 @@ impl BlockCache {
 
     fn report_cache_miss(&self) {
         match self {
-            Self::Quick(_) => crate::metrics::ENGINE_CACHE_MISS.inc_by(1),
+            Self::Quick(_) => {
+                crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
+                tracker::with_tls_tracker(|t| {
+                    t.metrics.kv_engine_cache_miss += 1;
+                });
+            }
             Self::None => {}
         }
     }
