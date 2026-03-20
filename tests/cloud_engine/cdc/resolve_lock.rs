@@ -198,7 +198,7 @@ fn test_resolve_lock() {
                 commit_action: CommitAction::NoCommit,
                 ..Default::default()
             },
-            lock_ttl,
+            lock_ttl.clone(),
         )
         .unwrap();
 
@@ -216,7 +216,7 @@ fn test_resolve_lock() {
                 commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
                 ..Default::default()
             },
-            lock_ttl,
+            lock_ttl.clone(),
         )
         .unwrap();
 
@@ -234,7 +234,7 @@ fn test_resolve_lock() {
                 commit_action: CommitAction::SyncCommit,
                 ..Default::default()
             },
-            lock_ttl,
+            lock_ttl.clone(),
         )
         .unwrap();
     let scan_ts = tikv_client::Timestamp::from_version(commit_ts_full.into_inner());

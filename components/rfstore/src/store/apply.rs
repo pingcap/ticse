@@ -689,26 +689,6 @@ impl Applier {
         }
     }
 
-    fn must_parse_lock(
-        &self,
-        lock_bytes: &[u8],
-        primary_key: &[u8],
-        start_ts: u64,
-        txn_file_ref: &TxnFileRef,
-    ) -> txn_types::Lock {
-        txn_types::Lock::parse(lock_bytes).unwrap_or_else(|err| {
-            panic!(
-                "{} apply txn file ref: parse lock error: {:?}, value {}, primary_key {}, start_ts {}, lock_txn_file {:?}",
-                self.tag(),
-                err,
-                &Value::value(lock_bytes),
-                &Value::key(primary_key),
-                start_ts,
-                txn_file_ref,
-            );
-        })
-    }
-
     fn delete_pessimistic_locks_from_txn_file(
         &self,
         snap: &SnapAccess,
@@ -730,17 +710,17 @@ impl Applier {
         &mut self,
         engine: &Engine,
         wb: &mut kvengine::WriteBatch,
-        mut txn_file_ref: TxnFileRef,
+        txn_file_ref: TxnFileRef,
     ) {
         debug!("{} apply txn file ref {:?}", self.tag(), txn_file_ref);
-        let snap = engine
-            .get_shard(self.region_id())
-            .unwrap()
-            .new_snap_access();
-        let start_ts = txn_file_ref.start_ts;
-        let lock_txn_file_opt = snap.get_lock_txn_file(start_ts);
         if !txn_file_ref.user_meta.is_empty() {
             let txn_file_um = UserMeta::from_slice(&txn_file_ref.user_meta);
+            let snap = engine
+                .get_shard(self.region_id())
+                .unwrap()
+                .new_snap_access();
+            let start_ts = txn_file_ref.start_ts;
+            let lock_txn_file_opt = snap.get_lock_txn_file(start_ts);
             if lock_txn_file_opt.is_none() {
                 error!("{} lock txn file not found, maybe duplicated", self.tag());
                 // TODO: verify it is duplicated
@@ -748,7 +728,7 @@ impl Applier {
             }
             let lock_txn_file = lock_txn_file_opt.unwrap();
             let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix()).unwrap();
-            // Cleanup pessimistic lock in the commit phase so prewrite
+            // Cleanup pessimistic locks in the txn-file final phase so prewrite
             // does not create a same-version lock tombstone.
             if !lock.for_update_ts.is_zero() {
                 self.delete_pessimistic_locks_from_txn_file(&snap, wb, &lock_txn_file);
@@ -771,12 +751,21 @@ impl Applier {
                     );
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
-                    let primary_lock = self.must_parse_lock(
-                        item.get_value(),
-                        primary_key,
-                        start_ts,
-                        &txn_file_ref,
-                    );
+                    let primary_lock =
+                        txn_types::Lock::parse(item.get_value()).unwrap_or_else(|err| {
+                            panic!(
+                                "{} apply txn file ref: parse lock error: {:?}, value {}, primary_key {}, start_ts {}, lock_txn_file {:?}",
+                                self.tag(),
+                                err,
+                                &Value::value(item.get_value()),
+                                &Value::key(primary_key),
+                                start_ts,
+                                lock_txn_file,
+                            );
+                        });
+                    // NOTE: we only need to write the lock info for primary lock because we do not
+                    // use async_commit for txn file, so there is no need to
+                    // write the secondary locks.
                     if primary_lock.lock_type == LockType::Lock {
                         let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
                         let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();
@@ -795,48 +784,6 @@ impl Applier {
             if txn_file_um.is_commit() {
                 self.record_write_stat_txn_file(&lock_txn_file);
             }
-        } else {
-            // try to update the primary key ttl
-            let mut new_lock = txn_types::Lock::parse(txn_file_ref.get_lock_val_prefix()).unwrap();
-            if let Some(txn_ref) = lock_txn_file_opt {
-                let exist_lock = txn_types::Lock::parse(txn_ref.get_lock_val_prefix()).unwrap();
-                if exist_lock.ttl > new_lock.ttl {
-                    txn_file_ref.lock_val_prefix = txn_ref.get_lock_val_prefix().to_vec();
-                }
-                // chunk_ids is empty means it's an early arrived txn_heartbeat request before
-                // the txn_file  prewrite request has been applied. In this
-                // case, we should also update the txn_chunks.
-                if txn_file_ref.chunk_ids.is_empty() && !txn_ref.is_empty() {
-                    txn_file_ref.chunk_ids = txn_ref.chunk_ids();
-                    // also update the txn_file bound.
-                    // See: TxnFileCommand::build_txn_file_ref_from_region for the reason.
-                    txn_file_ref.inner_lower_bound = txn_ref.lower_bound().to_vec();
-                    txn_file_ref.inner_upper_bound = txn_ref.upper_bound().to_vec();
-                }
-            } else {
-                let inner_primary_key = InnerKey::from_outer_key(&new_lock.primary);
-                let is_primary = txn_file_ref.inner_lower_bound <= inner_primary_key.as_ref()
-                    && inner_primary_key.as_ref() < txn_file_ref.inner_upper_bound;
-                // txn heartbeat may already update the ttl of the primiary key's pessimistic
-                // lock.
-                if is_primary {
-                    let item = snap.get(LOCK_CF, &new_lock.primary, 0);
-                    if !item.is_value_empty() {
-                        let exist_lock = self.must_parse_lock(
-                            item.get_value(),
-                            &new_lock.primary,
-                            start_ts,
-                            &txn_file_ref,
-                        );
-                        // update txn_file ttl if it is smaller than existing primary key's ttl.
-                        if exist_lock.ttl > new_lock.ttl {
-                            new_lock.ttl = exist_lock.ttl;
-                            txn_file_ref.lock_val_prefix = new_lock.to_bytes();
-                        }
-                    }
-                }
-            }
-            info!("exec txn_file prewrite phase"; "tag" => self.tag(), "txn_file" => ?txn_file_ref);
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
@@ -3281,9 +3228,88 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use kvengine::{
+        GLOBAL_SHARD_END_KEY,
+        dfs::FileType,
+        table::{InnerKey, OP_LOCK, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder},
+    };
+    use kvenginepb::TxnFileRef;
     use raft_proto::eraftpb::Entry;
 
     use super::*;
+    use crate::store::tests::new_test_engines;
+
+    fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
+        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
+        for key in keys {
+            chunk_builder.add_entry(
+                InnerKey::from_outer_key(key),
+                OP_LOCK,
+                PessimisticAction::DoCheck as u8,
+                &[],
+            );
+        }
+
+        let mut buf = vec![];
+        chunk_builder.finish(&mut buf);
+        let runtime = engine.fs.get_runtime();
+        let fs = engine.fs.clone();
+        let opts = kvengine::dfs::Options::default().with_type(FileType::TxnChunk);
+        runtime
+            .block_on(fs.create(chunk_id, buf.into(), opts))
+            .unwrap();
+        engine
+            .get_txn_chunk_manager()
+            .prepare(chunk_id, None)
+            .unwrap();
+    }
+
+    fn make_txn_file_lock_prefix(primary: Vec<u8>, start_ts: u64, for_update_ts: u64) -> Vec<u8> {
+        let mut lock = txn_types::Lock::new(
+            LockType::Put,
+            primary,
+            start_ts.into(),
+            3000,
+            None,
+            for_update_ts.into(),
+            2,
+            (start_ts + 1).into(),
+        );
+        lock.is_txn_file = true;
+        lock.to_bytes()
+    }
+
+    fn make_txn_file_ref(
+        start_ts: u64,
+        chunk_ids: Vec<u64>,
+        lock_val_prefix: Vec<u8>,
+        user_meta: Vec<u8>,
+    ) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_shard_ver(1);
+        txn_file_ref.set_start_ts(start_ts);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        if !lock_val_prefix.is_empty() {
+            txn_file_ref.set_lock_val_prefix(lock_val_prefix);
+        }
+        if !user_meta.is_empty() {
+            txn_file_ref.set_user_meta(user_meta);
+        }
+        txn_file_ref.set_inner_lower_bound(vec![]);
+        txn_file_ref.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+        txn_file_ref
+    }
+
+    fn write_txn_file_ref(
+        applier: &mut Applier,
+        engine: &kvengine::Engine,
+        txn_file_ref: TxnFileRef,
+    ) {
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        applier.exec_txn_file_ref(engine, &mut wb, txn_file_ref);
+        engine.write(&mut wb, &[]);
+    }
 
     #[test]
     fn test_change_set_type_compaction_includes_fts_and_vector_index_update() {
@@ -3551,5 +3577,79 @@ mod tests {
         assert!(queue.pick_unpause(2, ""));
         assert!(!queue.pick_unpause(2, ""));
         assert!(queue.must_not_paused());
+    }
+
+    #[test]
+    fn test_txn_file_rollback_cleans_pessimistic_locks() {
+        ::test_util::init_log_for_test();
+
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let primary = b"k-primary".to_vec();
+        let secondary = b"k-secondary".to_vec();
+        let start_ts = 1000;
+        let for_update_ts = 1001;
+        let chunk_id = 42;
+
+        let pessimistic_lock = txn_types::Lock::new(
+            txn_types::LockType::Pessimistic,
+            primary.clone(),
+            start_ts.into(),
+            3000,
+            None,
+            for_update_ts.into(),
+            2,
+            txn_types::TimeStamp::zero(),
+        )
+        .to_bytes();
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &primary, &pessimistic_lock, 0, &[], 0);
+        wb.put(LOCK_CF, &secondary, &pessimistic_lock, 0, &[], 0);
+        engine.write(&mut wb, &[]);
+
+        build_pessimistic_txn_chunk(
+            &engine,
+            chunk_id,
+            &[primary.as_slice(), secondary.as_slice()],
+        );
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+
+        write_txn_file_ref(
+            &mut applier,
+            &engine,
+            make_txn_file_ref(
+                start_ts,
+                vec![chunk_id],
+                make_txn_file_lock_prefix(primary.clone(), start_ts, for_update_ts),
+                vec![],
+            ),
+        );
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let lock = txn_types::Lock::parse(snap.get(LOCK_CF, &secondary, 0).get_value()).unwrap();
+        assert!(lock.is_txn_file);
+        assert_eq!(lock.for_update_ts, for_update_ts.into());
+        assert!(snap.get_lock_txn_file(start_ts).is_some());
+
+        write_txn_file_ref(
+            &mut applier,
+            &engine,
+            make_txn_file_ref(
+                start_ts,
+                vec![chunk_id],
+                vec![],
+                UserMeta::new(start_ts, 0).to_array().to_vec(),
+            ),
+        );
+
+        let shard = engine.get_shard(1).unwrap();
+        let snap = shard.new_snap_access();
+        assert!(snap.get(LOCK_CF, &primary, 0).is_value_empty());
+        assert!(snap.get(LOCK_CF, &secondary, 0).is_value_empty());
+        assert!(snap.get_lock_txn_file(start_ts).is_none());
+        assert!(shard.get_property(TXN_FILE_REF).unwrap().is_empty());
     }
 }

@@ -1581,7 +1581,7 @@ impl SnapAccessCore {
         self.check_sync(WRITE_CF).await;
         let mut checker = TxnFileConstraintChecker::new(self, read_ts);
         txn_file
-            .iter_check_constraint_keys(self.data.data_bound(), &mut checker)
+            .iter_check_entries(self.data.data_bound(), &mut checker)
             .await;
         checker.already_exist_key
     }

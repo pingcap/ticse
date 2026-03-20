@@ -315,11 +315,14 @@ impl Clone for ClusterClient {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct PrewriteExt {
     pub resolve_lock: bool,
     pub lock_ttl: Duration,
     pub for_update_ts: TimeStamp,
+    // after primary region prewrite finishes, we should set `is_txn_file`
+    // to true for pessimistic txn heartbeat request.
+    pub primary_region_prewrite_finished: Arc<AtomicBool>,
 }
 
 impl Default for PrewriteExt {
@@ -328,6 +331,7 @@ impl Default for PrewriteExt {
             resolve_lock: true,
             lock_ttl: Duration::from_secs(3),
             for_update_ts: TimeStamp::zero(),
+            primary_region_prewrite_finished: Arc::default(),
         }
     }
 }
@@ -672,14 +676,14 @@ impl ClusterClient {
 
         assert!(!lock_keys.is_empty());
         // the initial value is false, this is the same as the impl in client-go.
-        let is_txn_file = Arc::new(AtomicBool::new(false));
+        let primary_prewrite_finished = Arc::new(AtomicBool::new(false));
         let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
         self.do_pessimistic_lock_keys(
             &lock_keys,
             start_ts,
             for_update_ts,
             lock_ttl,
-            is_txn_file.clone(),
+            primary_prewrite_finished.clone(),
             hb_rx,
         )?;
 
@@ -690,9 +694,8 @@ impl ClusterClient {
         let mut prewrite_ext = PrewriteExt::default();
         prewrite_ext.lock_ttl = lock_ttl;
         prewrite_ext.for_update_ts = for_update_ts;
-        if options.write_method == TxnWriteMethod::FileBased {
-            is_txn_file.store(true, Ordering::Release);
-        }
+        prewrite_ext.primary_region_prewrite_finished = primary_prewrite_finished.clone();
+
         let commit_ts = self.prewrite_pessimistic_and_commit(
             mutations,
             pessimistic_actions,
@@ -903,11 +906,23 @@ impl ClusterClient {
         txn: &mut Transaction,
         ext: PrewriteExt,
     ) -> Result<()> {
+        let primary_region_prewrite_finished = ext.primary_region_prewrite_finished.clone();
         // Don't use muts.primary() for pk & muts.secondaries() for secondary keys, as
         // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
-        for (id_ver, group_muts) in groups {
-            self.kv_prewrite_single_region(id_ver, pk.clone(), secondaries, group_muts, txn, ext)?;
+        for (idx, (id_ver, group_muts)) in groups.into_iter().enumerate() {
+            self.kv_prewrite_single_region(
+                id_ver,
+                pk.clone(),
+                secondaries,
+                group_muts,
+                txn,
+                ext.clone(),
+            )?;
+            // the first atch is primary.
+            if idx == 0 {
+                primary_region_prewrite_finished.store(true, Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -941,7 +956,7 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id, &pk)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                return self.kv_prewrite_ext(pk, secondary_keys, muts, txn, ext);
+                return self.kv_prewrite_ext(pk, secondary_keys, muts, txn, ext.clone());
             }
             let ctx = ctx.unwrap();
             let tag = Self::tag_from_ctx(&ctx);
@@ -1023,6 +1038,7 @@ impl ClusterClient {
                         "min_commit_ts" => txn.min_commit_ts, "prev_min_commit_ts" => prev_min_commit_ts);
                 }
             }
+
             return Ok(());
         }
         error!("{} prewrite failed {:?}", region_id, errors);

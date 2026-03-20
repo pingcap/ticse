@@ -344,16 +344,6 @@ impl TxnFile {
 
     /// `checker.check()`: Return false to stop iteration.
     #[maybe_async::both]
-    pub async fn iter_check_constraint_keys<C: EntryChecker>(
-        &self,
-        bound: DataBound<'_>,
-        checker: &mut C,
-    ) {
-        self.iter_check_entries(bound, checker).await;
-    }
-
-    /// `checker.check()`: Return false to stop iteration.
-    #[maybe_async::both]
     pub async fn iter_check_entries<C: EntryChecker>(&self, bound: DataBound<'_>, checker: &mut C) {
         if self.is_empty() {
             return;
@@ -543,19 +533,6 @@ impl TxnChunk {
 
     pub fn in_range(&self, range: (InnerKey<'_>, InnerKey<'_>)) -> bool {
         self.index.smallest() < range.1 && range.0 <= self.index.biggest()
-    }
-
-    /// Return false to stop outer iteration.
-    ///
-    /// `checker.check()`: Return false to stop iteration.
-    #[maybe_async::both]
-    pub async fn iter_check_constraint_keys<C: EntryChecker>(
-        &self,
-        seek_key: Option<InnerKey<'_>>,
-        bound: DataBound<'_>,
-        checker: &mut C,
-    ) -> bool {
-        self.iter_check_entries(seek_key, bound, checker).await
     }
 
     /// Return false to stop outer iteration.
@@ -2737,7 +2714,7 @@ mod tests {
                 // Test check_constraint
                 {
                     let mut checker = DummyConstraintChecker::default();
-                    txn_file.iter_check_constraint_keys(bound, &mut checker);
+                    txn_file.iter_check_entries(bound, &mut checker);
 
                     let chunk_ref = chunk_ref_check_constraint.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
                     let expected: Vec<_> = chunk_ref.iter(false).map(|r| r.key.to_vec()).collect();
