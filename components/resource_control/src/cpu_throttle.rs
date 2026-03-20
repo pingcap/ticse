@@ -1198,7 +1198,6 @@ impl Drop for CpuTokenHandle {
         }
         let keyspace_allocated = self.keyspace_allocated_us.load(Ordering::Acquire);
         let global_allocated = self.global_allocated_us.load(Ordering::Acquire);
-        let is_burst = self.is_burst.load(Ordering::Acquire);
 
         // Handle burst usage tracking
         if let Some(ref token) = self.burst_usage_token {
@@ -1211,25 +1210,17 @@ impl Drop for CpuTokenHandle {
             }
         }
 
-        // Return unused tokens based on allocation mode
-        if is_burst {
-            // Burst mode: only allocated from global bucket
-            if actual < global_allocated {
-                let global_unused = global_allocated - actual;
-                self.global_bucket.release(global_unused);
-            }
-        } else {
-            // Normal mode: return unused to global if tracked
-            if actual < global_allocated {
-                let global_unused = global_allocated - actual;
-                self.global_bucket.release(global_unused);
-            }
-            // Return unused to keyspace
-            if let Some(ref bucket) = self.keyspace_bucket {
-                if actual < keyspace_allocated {
-                    let keyspace_unused = keyspace_allocated - actual;
-                    bucket.release(keyspace_unused);
-                }
+        // A handle may start in normal mode, allocate from the keyspace bucket,
+        // and later switch to burst mode at runtime. Refund every tracked bucket
+        // independently based on the total actual CPU used.
+        if actual < global_allocated {
+            let global_unused = global_allocated - actual;
+            self.global_bucket.release(global_unused);
+        }
+        if let Some(ref bucket) = self.keyspace_bucket {
+            if actual < keyspace_allocated {
+                let keyspace_unused = keyspace_allocated - actual;
+                bucket.release(keyspace_unused);
             }
         }
 
@@ -2607,6 +2598,72 @@ mod tests {
         // After drop, unused tokens (2000) should be returned
         assert_eq!(global_bucket.available(), 9000);
         assert_eq!(keyspace_bucket.available(), 4000);
+    }
+
+    #[test]
+    fn test_token_handle_drop_after_runtime_burst_refunds_keyspace_tokens() {
+        let global_bucket = Arc::new(CpuTokenBucket::new(
+            10000,
+            10000,
+            Duration::from_millis(100),
+            0,
+        ));
+        let keyspace_bucket = Arc::new(CpuTokenBucket::new(
+            3000,
+            3000,
+            Duration::from_millis(100),
+            0,
+        ));
+        let cpu_usage_monitor = Arc::new(RwLock::new(CpuUsageMonitor {
+            global_usage_ratio: 0.5,
+            ..CpuUsageMonitor::default()
+        }));
+
+        // Simulate an initial normal allocation that later needs runtime burst.
+        assert!(global_bucket.try_allocate(3000));
+        assert!(keyspace_bucket.try_allocate(3000));
+
+        {
+            let mut config = CpuThrottleConfig::default();
+            config.enable_burst = true;
+            config.burst_threshold = 0.9;
+
+            let handle = CpuTokenHandle {
+                keyspace_id: 1,
+                allocated_us: AtomicU64::new(3000),
+                keyspace_allocated_us: AtomicU64::new(3000),
+                global_allocated_us: AtomicU64::new(3000),
+                actual_used_us: AtomicU64::new(0),
+                global_bucket: global_bucket.clone(),
+                keyspace_bucket: Some(keyspace_bucket.clone()),
+                keyspace_inflight_allocated_us: None,
+                is_burst: AtomicBool::new(false),
+                request_deadline: Instant::now() + std::time::Duration::from_secs(5),
+                skip_throttle: false,
+                keyspace_burst_allowed: true,
+                cpu_usage_monitor: Some(cpu_usage_monitor),
+                config: Some(Arc::new(config)),
+                adaptive_estimator: None,
+                burst_usage_token: None,
+                burst_usage_tracker: None,
+                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            };
+
+            assert!(handle.allocate_more(1000));
+            assert!(handle.is_burst.load(Ordering::Acquire));
+
+            handle.record_actual_usage(2000);
+
+            assert_eq!(global_bucket.available(), 6000);
+            assert_eq!(keyspace_bucket.available(), 0);
+        }
+
+        // The request only used part of the pre-burst keyspace allocation.
+        // Drop should refund both the tracked global tokens and the unused
+        // keyspace tokens allocated before switching to burst mode.
+        assert_eq!(global_bucket.available(), 8000);
+        assert_eq!(keyspace_bucket.available(), 1000);
     }
 
     #[test]
