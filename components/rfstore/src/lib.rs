@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+#![cfg_attr(test, feature(test))]
 #![feature(cell_update)]
 #![feature(div_duration)]
 #![feature(let_chains)]
@@ -9,6 +10,8 @@
 extern crate tikv_alloc;
 #[macro_use]
 extern crate derivative;
+#[cfg(test)]
+extern crate test;
 
 pub mod errors;
 pub mod router;

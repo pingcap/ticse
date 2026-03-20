@@ -7,6 +7,7 @@ mod metrics;
 mod pd;
 mod read;
 pub mod schema;
+mod split_validator;
 
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
@@ -18,4 +19,5 @@ pub use self::{
     },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
+    split_validator::SplitValidator,
 };
