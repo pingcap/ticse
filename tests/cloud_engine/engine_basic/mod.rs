@@ -20,7 +20,7 @@ use protobuf::Message;
 use replication_worker::CdcApplyObserver;
 use rfstore::store::ApplyContext;
 use test_cloud_server::{
-    client::{MutateOptions, TxnMutations},
+    client::{ClusterClient, MutateOptions, TxnMutations},
     must_wait, try_wait,
     util::Mutation,
     ServerCluster,
@@ -246,6 +246,174 @@ fn test_cloud_reader_scan_write_for_key() {
             writes
         );
     }
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_returns_self_rollback() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(11);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &i_to_val(11), Op::Put);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    client.kv_rollback(muts, start_ts).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new(snapshot, false);
+    let user_meta = reader
+        .find_extra_cf_conflict_record(&Key::from_raw(&key), Some(start_ts), None)
+        .unwrap()
+        .expect("self rollback should be found");
+
+    assert_eq!(user_meta.start_ts, start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, 0);
+    assert!(user_meta.is_rollback());
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_returns_newer_lock_conflict() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(12);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &[], Op::Lock);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new(snapshot, false);
+    let probe_ts = client.get_ts();
+    let user_meta = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(&key),
+            Some(probe_ts),
+            Some((commit_ts.into_inner() - 1).into()),
+        )
+        .unwrap()
+        .expect("newer lock conflict should be found");
+
+    assert_eq!(user_meta.start_ts, start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, commit_ts.into_inner());
+    assert!(!user_meta.is_rollback());
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_when_all_candidates_pruned() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(13);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &[], Op::Lock);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new(snapshot, false);
+    let probe_ts = client.get_ts();
+    let result = reader
+        .find_extra_cf_conflict_record(&Key::from_raw(&key), Some(probe_ts), Some(commit_ts))
+        .unwrap();
+
+    assert!(result.is_none());
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_prioritizes_self_rollback() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(14);
+
+    let rollback_start_ts = client.get_ts();
+    let rollback_muts = single_key_txn_mutations(&key, &i_to_val(14), Op::Put);
+    client
+        .kv_prewrite_with_retry(
+            rollback_muts.primary(),
+            None,
+            rollback_muts.clone(),
+            rollback_start_ts,
+        )
+        .unwrap();
+    client
+        .kv_rollback(rollback_muts, rollback_start_ts)
+        .unwrap();
+
+    let conflict_start_ts = client.get_ts();
+    let conflict_muts = single_key_txn_mutations(&key, &[], Op::Lock);
+    client
+        .kv_prewrite_with_retry(
+            conflict_muts.primary(),
+            None,
+            conflict_muts.clone(),
+            conflict_start_ts,
+        )
+        .unwrap();
+    let conflict_commit_ts = client.get_ts();
+    client
+        .kv_commit(conflict_muts, conflict_start_ts, conflict_commit_ts, false)
+        .unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new(snapshot, false);
+    let user_meta = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(&key),
+            Some(rollback_start_ts),
+            Some((conflict_commit_ts.into_inner() - 1).into()),
+        )
+        .unwrap()
+        .expect("self rollback should win over newer conflict");
+
+    assert_eq!(user_meta.start_ts, rollback_start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, 0);
+    assert!(user_meta.is_rollback());
+    cluster.stop();
+}
+
+fn new_cloud_reader_test_cluster() -> (ServerCluster, ClusterClient, u16) {
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+    cluster.wait_pd_region_count(3);
+    (cluster, client, node_id)
+}
+
+fn snapshot_for_key(
+    cluster: &ServerCluster,
+    client: &mut ClusterClient,
+    node_id: u16,
+    key: &[u8],
+) -> SnapAccess {
+    let region_id = client.get_region_id(key);
+    cluster
+        .get_kvengine(node_id)
+        .get_snap_access(region_id)
+        .unwrap()
+}
+
+fn single_key_txn_mutations(key: &[u8], value: &[u8], op: Op) -> TxnMutations {
+    TxnMutations::from_normal(vec![Mutation {
+        key: key.to_vec().into(),
+        value: value.to_vec().into(),
+        op,
+        assertion: kvproto::kvrpcpb::Assertion::None,
+    }])
 }
 
 #[test]

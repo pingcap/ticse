@@ -1620,7 +1620,12 @@ fn test_build_pruned_extra_cf_iters_keeps_l0_source_with_mixed_timestamps() {
     let shard = engine.get_shard(1).unwrap();
     let raw_key = b"extra-prune-key";
 
-    let l0_tbl = new_extra_cf_l0_table(&engine, 7371, raw_key, &[(400, 400), (200, 200), (150, 150)]);
+    let l0_tbl = new_extra_cf_l0_table(
+        &engine,
+        7371,
+        raw_key,
+        &[(400, 400), (200, 200), (150, 150)],
+    );
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_l0_tbls(vec![l0_tbl]);
@@ -1682,7 +1687,12 @@ fn test_build_pruned_extra_cf_iters_keeps_stable_source_with_mixed_timestamps() 
     let shard = engine.get_shard(1).unwrap();
     let raw_key = b"extra-prune-key";
 
-    let stable_tbl = new_extra_cf_table(&engine, 7471, raw_key, &[(400, 400), (200, 200), (150, 150)]);
+    let stable_tbl = new_extra_cf_table(
+        &engine,
+        7471,
+        raw_key,
+        &[(400, 400), (200, 200), (150, 150)],
+    );
 
     let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
     extra_cf_builder.add_table(stable_tbl, 1);
@@ -1743,7 +1753,10 @@ fn test_build_pruned_extra_cf_iters_concatenates_multiple_stable_survivors() {
 
     let mut metas = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
-            metas.push(parse_test_user_meta(iter.value().user_meta(), iter.key().deref()));
+        metas.push(parse_test_user_meta(
+            iter.value().user_meta(),
+            iter.key().deref(),
+        ));
         iter.next();
     }
 
@@ -1787,7 +1800,10 @@ fn collect_pruned_extra_cf_user_metas(
     let mut metas = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
         if !iter.value().is_deleted() {
-            metas.push(parse_test_user_meta(iter.value().user_meta(), iter.key().deref()));
+            metas.push(parse_test_user_meta(
+                iter.value().user_meta(),
+                iter.key().deref(),
+            ));
         }
         iter.next();
     }
@@ -1917,7 +1933,7 @@ fn choose_random_threshold(
 ) -> u64 {
     let mut versions: Vec<u64> = entries
         .iter()
-        .filter(|(raw_key, _, _)| raw_key.as_slice() == target_key)
+        .filter(|(raw_key, ..)| raw_key.as_slice() == target_key)
         .map(|(_, start_ts, commit_ts)| {
             if *commit_ts == 0 {
                 *start_ts
@@ -2328,7 +2344,12 @@ fn new_extra_cf_l0_table_entries(
     for (key, version, user_meta_len, buf) in rows {
         let val = table::Value::new_with_meta_version(0, version, user_meta_len, &buf);
         builder
-            .add(EXTRA_CF, InnerKey::from_inner_buf(key.as_slice()), &val, None)
+            .add(
+                EXTRA_CF,
+                InnerKey::from_inner_buf(key.as_slice()),
+                &val,
+                None,
+            )
             .unwrap();
     }
     let (_, data) = builder.finish();
