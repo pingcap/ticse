@@ -905,7 +905,19 @@ impl CpuTokenHandle {
                 self.update_available_metrics();
                 return true;
             } else {
-                // Keyspace bucket exhausted, try dynamic burst
+                // Keyspace bucket exhausted, try dynamic burst.
+                //
+                // Note: fair-share enforcement (calculate_fair_share) is not
+                // applied here. The handle lacks access to the per-keyspace
+                // quota map required to compute a keyspace's fair share, and
+                // per-keyspace burst usage is not recorded in the
+                // BurstUsageTracker for this runtime allocation. As a result,
+                // in the overlap zone where fair_allocation_threshold <=
+                // global_usage_ratio < burst_threshold, a long-running request
+                // that exhausts its keyspace quota mid-flight may consume more
+                // burst tokens than its proportional fair share for that
+                // interval. This is a known limitation; stricter enforcement
+                // would require passing keyspace quota context into the handle.
                 if self.can_dynamic_burst() {
                     let mut budget_window = None;
                     if let (Some(ref tracker), Some(ref config)) =
