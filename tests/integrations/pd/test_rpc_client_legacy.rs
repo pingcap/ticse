@@ -731,3 +731,26 @@ fn test_update_service_gc_safepoint() {
     update_gc_safepoint(43.into()).unwrap();
     assert_is_unsafe_safepoint(update_gc_safepoint(42.into()), 43, 42);
 }
+
+#[test]
+fn test_set_gc_safe_point() {
+    let server = MockServer::new(1);
+    let eps = server.bind_addrs();
+
+    let client = new_client(eps, None);
+    let get_gc_safe_point = || block_on(client.get_gc_safe_point()).unwrap();
+
+    assert_eq!(get_gc_safe_point(), 0);
+    assert_eq!(block_on(client.set_gc_safe_point(10)).unwrap(), 10);
+    assert_eq!(get_gc_safe_point(), 10);
+
+    block_on(client.update_service_safe_point(
+        "test".to_owned(),
+        15.into(),
+        Duration::from_secs(1),
+    ))
+    .unwrap();
+
+    assert_eq!(block_on(client.set_gc_safe_point(20)).unwrap(), 15);
+    assert_eq!(get_gc_safe_point(), 15);
+}

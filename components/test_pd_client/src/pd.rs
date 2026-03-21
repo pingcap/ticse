@@ -1981,6 +1981,17 @@ impl PdClient for TestPdClient {
         Box::pin(ok(safe_point))
     }
 
+    fn set_gc_safe_point(&self, safe_point: u64) -> PdFuture<u64> {
+        if let Err(e) = self.check_bootstrap() {
+            return Box::pin(err(e));
+        }
+
+        match self.cluster.wl().set_gc_safe_point(safe_point) {
+            Ok(new_safe_point) => Box::pin(ok(new_safe_point)),
+            Err(e) => Box::pin(err(e)),
+        }
+    }
+
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         let cluster = self.cluster.rl();
         let stats = cluster.store_stats.get(&store_id);

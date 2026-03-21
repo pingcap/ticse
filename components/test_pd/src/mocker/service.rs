@@ -25,6 +25,7 @@ pub struct Service {
     leaders: Mutex<HashMap<u64, Peer>>,
     feature_gate: Mutex<String>,
     tso_logical: AtomicI64,
+    gc_safe_point: AtomicU64,
     service_gc_safepoint: AtomicU64,
 }
 
@@ -40,6 +41,7 @@ impl Service {
             leaders: Mutex::new(HashMap::default()),
             feature_gate: Mutex::new(String::default()),
             tso_logical: AtomicI64::default(),
+            gc_safe_point: AtomicU64::default(),
             service_gc_safepoint: Default::default(),
         }
     }
@@ -355,6 +357,29 @@ impl PdMocker for Service {
         let mut resp = GetGcSafePointResponse::default();
         let header = self.header();
         resp.set_header(header);
+        resp.set_safe_point(self.gc_safe_point.load(Ordering::SeqCst));
+        Some(Ok(resp))
+    }
+
+    fn update_gc_safe_point(
+        &self,
+        req: &UpdateGcSafePointRequest,
+    ) -> Option<Result<UpdateGcSafePointResponse>> {
+        let service_safe_point = self.service_gc_safepoint.load(Ordering::SeqCst);
+        let allowed_safe_point = if service_safe_point == 0 {
+            req.safe_point
+        } else {
+            req.safe_point.min(service_safe_point)
+        };
+        let new_safe_point = self
+            .gc_safe_point
+            .fetch_max(allowed_safe_point, Ordering::SeqCst)
+            .max(allowed_safe_point);
+
+        let mut resp = UpdateGcSafePointResponse::default();
+        let header = self.header();
+        resp.set_header(header);
+        resp.set_new_safe_point(new_safe_point);
         Some(Ok(resp))
     }
 
@@ -371,24 +396,28 @@ impl PdMocker for Service {
         // - Remove the service safe point when request with `ttl` = 0.
         // - The safe point `gc_worker` always exists with the latest GC safe point.
 
-        let val = self
-            .service_gc_safepoint
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                if v > req.safe_point {
-                    None
-                } else {
-                    Some(req.safe_point)
-                }
-            });
-        let val = match val {
+        let service_safe_point =
+            self.service_gc_safepoint
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    if v > req.safe_point {
+                        None
+                    } else {
+                        Some(req.safe_point)
+                    }
+                });
+        let service_safe_point = match service_safe_point {
             Ok(_) => req.safe_point,
             Err(v) => v,
         };
+        let min_safe_point = self
+            .gc_safe_point
+            .load(Ordering::SeqCst)
+            .max(service_safe_point);
 
         let mut resp = UpdateServiceGcSafePointResponse::default();
         let header = self.header();
         resp.set_header(header);
-        resp.set_min_safe_point(val);
+        resp.set_min_safe_point(min_safe_point);
         resp.set_ttl(req.get_ttl());
         resp.set_service_id(req.get_service_id().to_owned());
         Some(Ok(resp))

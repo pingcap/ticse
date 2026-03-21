@@ -12,6 +12,7 @@ mod columnar;
 mod common;
 mod dfsgc;
 mod fts;
+mod global_gc;
 mod http;
 mod mvcc;
 mod pack_backup;
@@ -45,6 +46,7 @@ use crate::{
     columnar::{ShowColumnarArgs, execute_show_columnar},
     dfsgc::{DfsGcArgs, execute_dfsgc},
     fts::{ShowFtsArgs, execute_show_fts},
+    global_gc::{GlobalGcArgs, execute_global_gc},
     http::HttpArgs,
     mvcc::{MvccArgs, execute_mvcc},
     pack_backup::{PackBackupArgs, execute_pack_backup},
@@ -68,6 +70,9 @@ fn main() {
     match x.command {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
+        }
+        GlobalGc(global_gc_arg) => {
+            execute_global_gc(global_gc_arg);
         }
         UnsafeRecover(unsafe_recover) => {
             execute_unsafe_recover(unsafe_recover);
@@ -171,6 +176,9 @@ pub struct Cli {
 pub enum Commands {
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
+    /// Trigger one round of global GC by resolving stale locks and advancing
+    /// the cluster GC safepoint.
+    GlobalGc(GlobalGcArgs),
     /// Unsafely recover the cluster by directly modifying the data on the raft
     /// engine.
     UnsafeRecover(UnsafeRecoverArgs),

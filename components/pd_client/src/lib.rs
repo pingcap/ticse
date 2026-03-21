@@ -560,6 +560,14 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Set the cluster GC safe point.
+    ///
+    /// The returned safe point may be smaller than the requested one when the
+    /// advance is blocked by service safe points or other PD-side constraints.
+    fn set_gc_safe_point(&self, _safe_point: u64) -> PdFuture<u64> {
+        unimplemented!();
+    }
+
     /// Gets store state if it is not a tombstone store asynchronously.
     fn get_store_stats_async(&self, _store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         unimplemented!();
