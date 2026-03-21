@@ -42,7 +42,7 @@ pub const BLOCK_ADDR_SIZE: usize = mem::size_of::<BlockAddress>();
 /// has a very large version history, the uncompressed old block can grow very
 /// large and exceed LZ4's supported input size, causing block corruption.
 /// See https://github.com/tidbcloud/cloud-storage-engine/issues/4615.
-pub const DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT: usize = 1536 * 1024 * 1024; // 1.5 GiB
+pub const DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT: usize = 1800 * 1024 * 1024; // 1800 MiB
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct TableBuilderOptions {
