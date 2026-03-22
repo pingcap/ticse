@@ -2467,6 +2467,30 @@ pub mod v1x {
         }
     }
 
+    fn estimate_packed_backup_size(packed: &PackedBackup) -> u64 {
+        const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
+        let mut total: u64 = 0;
+        for cs in packed.get_shards() {
+            if !cs.has_snapshot() {
+                continue;
+            }
+            let snap = cs.get_snapshot();
+            for l0 in snap.get_l0_creates() {
+                total += l0.size as u64;
+            }
+            for table in snap.get_table_creates() {
+                total += (table.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            }
+            for blob in snap.get_blob_creates() {
+                total += blob.meta_offset as u64;
+            }
+            for col in snap.get_columnar_creates() {
+                total += (col.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            }
+        }
+        total
+    }
+
     async fn handle_query_exotic_backup(
         ctx: HttpRequestContext,
     ) -> HttpResult<ExoticBackupInfo> {
@@ -2479,6 +2503,7 @@ pub mod v1x {
         let dfs = ctx.br.context.dfs.clone();
         let env = MigratePackEnv::load_exotic(dfs, &req.exotic_backup).await?;
         let meta = env.get_packed_backup();
+        let backup_size = estimate_packed_backup_size(meta);
         Ok(ExoticBackupInfo {
             base: PackedBackupView {
                 cluster_id: meta.cluster_id,
@@ -2491,7 +2516,7 @@ pub mod v1x {
                 path: req.exotic_backup,
             },
             backup_time: ts_to_datetime(meta.backup_ts).to_rfc3339(),
-            backup_size: meta.engine_size,
+            backup_size,
         })
     }
 
