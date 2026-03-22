@@ -2245,6 +2245,19 @@ pub mod v1x {
         pub path: String,
     }
 
+    #[derive(Deserialize)]
+    struct QueryExoticBackupRequest {
+        exotic_backup: String,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct ExoticBackupInfo {
+        #[serde(flatten)]
+        pub base: PackedBackupView,
+        pub backup_time: String,
+        pub backup_size: u64,
+    }
+
     #[derive(Serialize, Debug, Deserialize)]
     pub struct RestoredKeyspaceView {
         pub origin_cluster_id: u64,
@@ -2454,6 +2467,34 @@ pub mod v1x {
         }
     }
 
+    async fn handle_query_exotic_backup(
+        ctx: HttpRequestContext,
+    ) -> HttpResult<ExoticBackupInfo> {
+        let req: QueryExoticBackupRequest = ctx.query_params()?;
+        if req.exotic_backup.is_empty() {
+            return Err(
+                Error::CheckError("exotic_backup path cannot be empty".to_string()).into(),
+            );
+        }
+        let dfs = ctx.br.context.dfs.clone();
+        let env = MigratePackEnv::load_exotic(dfs, &req.exotic_backup).await?;
+        let meta = env.get_packed_backup();
+        Ok(ExoticBackupInfo {
+            base: PackedBackupView {
+                cluster_id: meta.cluster_id,
+                backup_ts: meta.backup_ts,
+                safe_ts: meta.safe_ts,
+                keyspace_name: meta.get_keyspace_name().to_string(),
+                resolved_ts: meta.resolved_ts,
+                engine_size: meta.engine_size,
+                keyspace_size: meta.keyspace_size,
+                path: req.exotic_backup,
+            },
+            backup_time: ts_to_datetime(meta.backup_ts).to_rfc3339(),
+            backup_size: meta.engine_size,
+        })
+    }
+
     pub(crate) async fn serve(
         br_ctx: Arc<NativeBrManager>,
         req: Request<Body>,
@@ -2560,6 +2601,15 @@ pub mod v1x {
                         .await
                         .json_with_status(StatusCode::OK);
                     (res, "x_query_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "exotic_backup"] => match method {
+                Method::GET => {
+                    let res = handle_query_exotic_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK);
+                    (res, "x_query_exotic_backup")
                 }
                 _ => method_not_allowed(&ctx),
             },
