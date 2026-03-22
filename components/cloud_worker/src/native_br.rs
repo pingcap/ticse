@@ -1520,6 +1520,7 @@ pub mod v1x {
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, Dfs};
+    use kvenginepb::PackedBackup;
     use native_br::{
         backup::{IncrementalBackupFile, backup_file_full_path},
         common::{get_all_incremental_backups, send_request_to_store},
