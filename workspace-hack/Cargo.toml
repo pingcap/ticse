@@ -47,9 +47,6 @@ instant = { version = "0.1", default-features = false, features = ["inaccurate",
 itertools = { version = "0.10" }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
-librocksdb_sys = { git = "https://github.com/tikv/rust-rocksdb.git", features = ["encryption", "jemalloc", "portable", "sse"] }
-libtitan_sys = { git = "https://github.com/tikv/rust-rocksdb.git", features = ["portable", "sse"] }
-libz-sys = { version = "1", features = ["static"] }
 lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
 memchr = { version = "2", features = ["use_std"] }
@@ -133,9 +130,6 @@ instant = { version = "0.1", default-features = false, features = ["inaccurate",
 itertools = { version = "0.10" }
 lazy_static = { version = "1", default-features = false, features = ["spin_no_std"] }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
-librocksdb_sys = { git = "https://github.com/tikv/rust-rocksdb.git", features = ["encryption", "jemalloc", "portable", "sse"] }
-libtitan_sys = { git = "https://github.com/tikv/rust-rocksdb.git", features = ["portable", "sse"] }
-libz-sys = { version = "1", features = ["static"] }
 lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
 memchr = { version = "2", features = ["use_std"] }
