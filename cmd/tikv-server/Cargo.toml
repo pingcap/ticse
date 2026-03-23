@@ -24,7 +24,7 @@ cloud_server = { workspace = true }
 serde_json = { workspace = true }
 # TiKV default features include "jemalloc", disable it here and and choose
 # memory allocator features explicitly.
-tikv = { workspace = true, default-features = false}
+tikv = { workspace = true, default-features = false }
 toml = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
