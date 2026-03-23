@@ -13,7 +13,7 @@
 # The "X_" prefixes are to avoid polluting the "CARGO_*" namespace.
 
 # Any error -> exit 1
-set -e
+set -ex
 
 if [[ -e .cargo/config ]]; then
     rm .cargo/config

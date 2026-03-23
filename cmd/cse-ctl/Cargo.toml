@@ -41,7 +41,9 @@ slog-global = { workspace = true }
 slog-term = { workspace = true }
 test_util = { workspace = true }
 tidb_query_datatype = { workspace = true }
-tikv = { workspace = true }
+# TiKV default features include "jemalloc", disable it here and and choose
+# memory allocator features explicitly.
+tikv = { workspace = true, default-features = false}
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true }

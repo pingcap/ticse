@@ -15,7 +15,9 @@ security = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 slog-term = { workspace = true }
-tikv = { workspace = true }
+# TiKV default features include "jemalloc", disable it here and and choose
+# memory allocator features explicitly.
+tikv = { workspace = true, default-features = false}
 tikv_util = { workspace = true }
 toml = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
