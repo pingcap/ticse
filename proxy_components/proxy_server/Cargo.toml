@@ -36,7 +36,7 @@ backup-stream-debug = ["backup-stream/backup-stream-debug"]
 pprof-fp = ["tikv/pprof-fp"]
 # openssl-vendored = ["tikv/openssl-vendored", "openssl/vendored"]
 openssl-vendored = []
-external-jemalloc = ["engine_store_ffi/external-jemalloc"]
+external-jemalloc = ["engine_store_ffi/external-jemalloc", "tikv/external-jemalloc"]
 
 [dependencies]
 api_version = { workspace = true }
