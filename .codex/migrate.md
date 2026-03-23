@@ -59,11 +59,46 @@ flock /tmp/stn-tests-cargo.lock -c '<command>'
 
 ### Ported
 
+- Added `[[test]] cloud_integrations` in `tests/Cargo.toml`.
+- Added minimal dependency `test_rfstore = { workspace = true }` in `tests/Cargo.toml`.
+- Added `tests/cloud_integrations/mod.rs`.
+- Added `tests/cloud_integrations/rfstore/mod.rs` and ported:
+  - `test_conf_change.rs`
+  - `test_joint_consensus.rs`
+  - `test_lease_read.rs`
+  - `test_merge.rs`
+  - `test_prevote.rs`
+  - `test_region_heartbeat.rs`
+  - `test_split_region.rs`
+  - `test_transfer_leader.rs`
+- Added `components/cdc/tests` tree from dedicated:
+  - `tests/mod.rs`
+  - `tests/integrations/mod.rs`
+  - `tests/integrations/test_cdc.rs`
+  - `tests/integrations/test_flow_control.rs`
+  - `tests/failpoints/mod.rs`
+  - `tests/failpoints/test_endpoint.rs`
+  - `tests/failpoints/test_memory_quota.rs`
+  - `tests/failpoints/test_observe.rs`
+  - `tests/failpoints/test_register.rs`
+  - `tests/failpoints/test_resolve.rs`
+- Restored CDC test targets in `components/cdc/Cargo.toml`:
+  - `[[test]] integrations`
+  - `[[test]] failpoints` (with `required-features = ["failpoints"]`)
+- Added minimal CDC test dependency `test_rfstore = { workspace = true }`.
+
 ### Already Covered
+
+- Skipped `tests/cloud_integrations/rfstore/test_busy_apply_peers.rs` because equivalent case already exists at `tests/cloud_engine_failpoints/cases/test_busy_apply_peers.rs`.
+- Skipped `tests/cloud_integrations/rfstore/test_pd.rs` because `test_latency_inspect` is already covered by `tests/rfstore/mod.rs`.
 
 ### TODO Pending Feature
 
+- Skipped `tests/cloud_integrations/rfstore/test_in_memory_pessimistic_lock.rs` due current branch in-memory pessimistic lock support gap.
+
 ### Issues / Fixes
+
+- No additional blockers found for CDC wiring; compilation validation deferred to coordinator serial check phase.
 
 ## Worker C
 
