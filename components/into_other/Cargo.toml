@@ -7,4 +7,5 @@ publish = false
 [dependencies]
 engine_traits = { workspace = true }
 kvproto = { workspace = true }
-raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
+raft = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

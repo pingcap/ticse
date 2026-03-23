@@ -9,31 +9,32 @@ testexport = []
 
 [dependencies]
 api_version = { workspace = true }
-async-trait = { version = "0.1" }
+async-trait = { workspace = true }
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
-enum_dispatch = "0.3.8"
+enum_dispatch = { workspace = true }
 error_code = { workspace = true }
-fail = "0.5"
-futures = { version = "0.3" }
+fail = { workspace = true }
+futures = { workspace = true }
 kvproto = { workspace = true }
-lazy_static = "1.3"
+lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
-parking_lot = "0.12"
+parking_lot = { workspace = true }
 pd_client = { workspace = true }
-prometheus = { version = "0.13", features = ["nightly"] }
-prometheus-static-metric = "0.5"
-raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
-serde = "1.0"
-serde_derive = "1.0"
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+prometheus = { workspace = true }
+prometheus-static-metric = { workspace = true }
+raft = { workspace = true }
+serde = { workspace = true }
+serde_derive = { workspace = true }
+slog = { workspace = true }
+slog-global = { workspace = true }
 test_pd_client = { workspace = true }
-thiserror = "1.0"
+thiserror = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1", features = ["sync"] }
+tokio = { workspace = true }
 txn_types = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 criterion = "0.3"
