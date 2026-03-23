@@ -2189,7 +2189,7 @@ impl ShardDataCore {
         self.limiter.update_usage(
             tag,
             mem_table_size,
-            tikv_util::sys::memory_usage_reaches_throttling_level,
+            tikv_util::sys::memory_usage_over_throttling_level,
         );
     }
 

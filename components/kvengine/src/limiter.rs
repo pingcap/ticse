@@ -210,7 +210,12 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         }
     }
 
-    pub fn update_usage(&self, tag: &ShardTag, usage: u64, forcibly_throttling: impl Fn() -> bool) {
+    pub fn update_usage(
+        &self,
+        tag: &ShardTag,
+        usage: u64,
+        over_throttling_level: impl Fn() -> Option<(u64, u64)>,
+    ) {
         if !self.options.enable {
             return;
         }
@@ -221,7 +226,7 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
             self.options.hard_limit,
             self.options.max_speed_limit,
             self.options.min_speed_limit,
-            forcibly_throttling,
+            over_throttling_level,
         );
         debug!("{} ShardLimiter::update_usage", tag;
             "usage" => usage,
@@ -241,21 +246,51 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
     /// If `soft_limit` is `0`, throttling is disabled and the limiter remains
     /// unlimited.
     ///
-    /// Otherwise the throttling algorithm has five zones:
-    /// 1. When `forcibly_throttling()` is true: minimum speed limit
-    /// 2. Below soft_limit: no throttling (INFINITY)
-    /// 3. Between soft_limit and hard_limit: exponential throttling curve
-    /// 4. Between hard_limit and hard_limit * 1.1: bursting mechanism for
+    /// Otherwise the throttling algorithm has six zones:
+    /// 1. When global memory is slightly above the throttling level and local
+    ///    usage is still below `hard_limit`: use a short bursting curve
+    /// 2. When global memory is well above the throttling level, or local usage
+    ///    already reaches `hard_limit`: use `min_speed_limit`
+    /// 3. Below soft_limit: no throttling (INFINITY)
+    /// 4. Between soft_limit and hard_limit: exponential throttling curve
+    /// 5. Between hard_limit and hard_limit * 1.1: bursting mechanism for
     ///    smoother throttling
-    /// 5. Above hard_limit * 1.1: minimum speed limit (hard cutoff)
+    /// 6. Above hard_limit * 1.1: minimum speed limit (hard cutoff)
     pub(crate) fn calculate_throttle(
         usage: u64,
         soft_limit: u64,
         hard_limit: u64,
         max_speed_limit: u64,
         min_speed_limit: u64,
-        forcibly_throttling: impl Fn() -> bool,
+        over_throttling_level: impl Fn() -> Option<(u64, u64)>,
     ) -> f64 {
+        /// Calculate the speed limit for the bursting mechanism.
+        fn calculate_bursting_speed_limit(
+            min_speed_limit: u64,
+            max_speed_limit: u64,
+            excess: u64,         // excess beyond hard_limit
+            bursting_range: u64, // range beyond hard_limit
+        ) -> f64 {
+            // Calculate the throttle value at hard_limit (from the exponential curve)
+            let throttle_at_hard_limit = min_speed_limit as f64
+                + (max_speed_limit as f64 - min_speed_limit as f64) * (-2.0f64).exp(); // exp(-2.0) when normalized = 1.0
+
+            // Calculate the excess beyond hard_limit
+            let bursting_ratio = excess as f64 / (bursting_range as f64).max(1.0);
+
+            // Use a smooth sigmoid-like curve for the bursting mechanism
+            // This provides a gradual deceleration from throttle_at_hard_limit to
+            // min_speed_limit Using a cubic easing function for smoothness:
+            // 3t^2 - 2t^3
+            let t = bursting_ratio.min(1.0);
+            let smooth_factor = 3.0 * t * t - 2.0 * t * t * t;
+
+            // Interpolate smoothly from throttle_at_hard_limit to min_speed_limit
+            let throttle = throttle_at_hard_limit
+                - (throttle_at_hard_limit - min_speed_limit as f64) * smooth_factor;
+            throttle.max(min_speed_limit as f64)
+        }
+
         debug_assert!(hard_limit >= soft_limit);
         debug_assert!(max_speed_limit >= min_speed_limit);
 
@@ -267,18 +302,35 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         // Calculate the bursting threshold (110% of hard_limit)
         let bursting_threshold = (hard_limit as f64 * (1.0_f64 + DEFAULT_BURST_RATIO)) as u64;
 
-        if forcibly_throttling() {
-            // Zone 1: Forcibly throttling in emergency situation, such as high memory
-            // pressure, use minimum speed limit
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&[Lv::TAG, "forcibly_throttling"])
-                .inc();
-            min_speed_limit as f64
+        if let Some((overshoot, throttling_level)) = over_throttling_level() {
+            let overshoot_bursting_range =
+                (throttling_level as f64 * (DEFAULT_BURST_RATIO / 2.0_f64)) as u64;
+            if usage < hard_limit && overshoot <= overshoot_bursting_range {
+                // Zone 1: Even though it reaches the throttling level, the overshoot is below
+                // bursting threshold and the usage is below hard_limit, we still need to use
+                // the bursting mechanism to smooth the throttling.
+                ENGINE_THROTTLE_ACTION_COUNTER
+                    .with_label_values(&[Lv::TAG, "overshoot.bursting"])
+                    .inc();
+                calculate_bursting_speed_limit(
+                    min_speed_limit,
+                    max_speed_limit,
+                    overshoot,
+                    overshoot_bursting_range,
+                )
+            } else {
+                // Zone 2: Forcibly throttling in emergency situation, such as high memory
+                // pressure, use minimum speed limit
+                ENGINE_THROTTLE_ACTION_COUNTER
+                    .with_label_values(&[Lv::TAG, "overshoot.hard_cutoff"])
+                    .inc();
+                min_speed_limit as f64
+            }
         } else if usage < soft_limit {
-            // Zone 2: No throttling below soft_limit
+            // Zone 3: No throttling below soft_limit
             f64::INFINITY
         } else if usage < hard_limit {
-            // Zone 3: Exponential throttling curve between soft_limit and hard_limit
+            // Zone 4: Exponential throttling curve between soft_limit and hard_limit
             ENGINE_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[Lv::TAG, "smoothing"])
                 .inc();
@@ -296,35 +348,21 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
                 + (max_speed_limit as f64 - min_speed_limit as f64) * exp_factor;
             throttle.max(min_speed_limit as f64)
         } else if usage < bursting_threshold {
-            // Zone 4: Bursting mechanism between hard_limit and hard_limit * 1.1
+            // Zone 5: Bursting mechanism between hard_limit and hard_limit * 1.1
             // This provides a smoother transition from the exponential curve result
             // at hard_limit down to min_speed_limit at bursting_threshold
             ENGINE_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[Lv::TAG, "bursting"])
                 .inc();
 
-            // Calculate the throttle value at hard_limit (from the exponential curve)
-            let throttle_at_hard_limit = min_speed_limit as f64
-                + (max_speed_limit as f64 - min_speed_limit as f64) * (-2.0f64).exp(); // exp(-2.0) when normalized = 1.0
-
-            // Calculate the excess beyond hard_limit
-            let excess = (usage - hard_limit) as f64;
-            let bursting_range = (bursting_threshold - hard_limit) as f64;
-            let bursting_ratio = excess / bursting_range.max(1.0);
-
-            // Use a smooth sigmoid-like curve for the bursting mechanism
-            // This provides a gradual deceleration from throttle_at_hard_limit to
-            // min_speed_limit Using a cubic easing function for smoothness:
-            // 3t^2 - 2t^3
-            let t = bursting_ratio.min(1.0);
-            let smooth_factor = 3.0 * t * t - 2.0 * t * t * t;
-
-            // Interpolate smoothly from throttle_at_hard_limit to min_speed_limit
-            let throttle = throttle_at_hard_limit
-                - (throttle_at_hard_limit - min_speed_limit as f64) * smooth_factor;
-            throttle.max(min_speed_limit as f64)
+            calculate_bursting_speed_limit(
+                min_speed_limit,
+                max_speed_limit,
+                usage - hard_limit,
+                bursting_threshold - hard_limit,
+            )
         } else {
-            // Zone 5: Above bursting threshold, use minimum speed limit
+            // Zone 6: Above bursting threshold, use minimum speed limit
             ENGINE_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[Lv::TAG, "hard_cutoff"])
                 .inc();
@@ -419,6 +457,10 @@ impl DfsLoadLimiter {
 mod tests {
     use super::*;
 
+    fn no_global_memory_pressure() -> Option<(u64, u64)> {
+        None
+    }
+
     #[test]
     fn test_calculate_throttle() {
         let soft_limit = 256 << 20; // 256 MB
@@ -426,8 +468,6 @@ mod tests {
         let max_speed_limit = 50 << 20; // 50 MB/s
         let min_speed_limit = 1 << 20; // 1 MB/s
         let bursting_threshold = (hard_limit as f64 * 1.1) as u64; // 110% of hard_limit
-        let forcibly_throttling = || false;
-
         // Test 1: Below soft_limit - should be INFINITY
         let result_below = RegionLimiter::calculate_throttle(
             0,
@@ -435,7 +475,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert_eq!(
             result_below,
@@ -449,7 +489,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert_eq!(
             result_just_below_soft,
@@ -464,7 +504,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert!(
             result_at_soft.is_finite()
@@ -481,7 +521,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert!(
             result_mid.is_finite()
@@ -498,7 +538,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert!(
             result_at_hard >= min_speed_limit as f64,
@@ -513,7 +553,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert!(
             result_in_bursting >= min_speed_limit as f64 && result_in_bursting <= result_at_hard,
@@ -528,7 +568,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert_eq!(
             result_at_bursting_threshold, min_speed_limit as f64,
@@ -543,7 +583,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert_eq!(
             result_above_bursting, min_speed_limit as f64,
@@ -569,7 +609,7 @@ mod tests {
                 hard_limit,
                 max_speed_limit,
                 min_speed_limit,
-                forcibly_throttling,
+                no_global_memory_pressure,
             );
             assert!(
                 throttle <= prev_throttle || (prev_throttle.is_infinite() && throttle.is_finite()),
@@ -588,7 +628,7 @@ mod tests {
             512 << 20,
             50 << 20,
             1 << 20,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert!(
             result_equal >= min_speed_limit as f64 && result_equal <= max_speed_limit as f64,
@@ -603,7 +643,7 @@ mod tests {
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            no_global_memory_pressure,
         );
         assert_eq!(
             result_zero_soft,
@@ -613,90 +653,84 @@ mod tests {
     }
 
     #[test]
-    fn test_calculate_throttle_with_forcibly_throttling() {
+    fn test_calculate_throttle_with_global_memory_pressure() {
         let soft_limit = 256 << 20; // 256 MB
         let hard_limit = 768 << 20; // 768 MB
         let max_speed_limit = 50 << 20; // 50 MB/s
         let min_speed_limit = 1 << 20; // 1 MB/s
-        let bursting_threshold = (hard_limit as f64 * 1.1) as u64; // 110% of hard_limit
-        let forcibly_throttling = || true;
+        let throttling_level = 1024 << 20; // 1 GB
+        let overshoot_bursting_range =
+            (throttling_level as f64 * (DEFAULT_BURST_RATIO / 2.0_f64)) as u64;
 
-        let result_at_zero = RegionLimiter::calculate_throttle(
-            0,
-            soft_limit,
-            hard_limit,
-            max_speed_limit,
-            min_speed_limit,
-            forcibly_throttling,
-        );
-        assert_eq!(
-            result_at_zero, min_speed_limit as f64,
-            "Forced throttling should clamp even with zero usage"
-        );
-
-        let result_below_soft = RegionLimiter::calculate_throttle(
+        let result_with_small_overshoot = RegionLimiter::calculate_throttle(
             soft_limit - 1,
             soft_limit,
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            || Some((1, throttling_level)),
         );
-        assert_eq!(
-            result_below_soft, min_speed_limit as f64,
-            "Forced throttling should override the below-soft-limit zone"
+        assert!(
+            result_with_small_overshoot.is_finite()
+                && result_with_small_overshoot > min_speed_limit as f64,
+            "Small global overshoot should stay on the smoothing curve: {}",
+            result_with_small_overshoot
         );
 
-        let result_at_soft = RegionLimiter::calculate_throttle(
-            soft_limit,
+        let result_with_mid_overshoot = RegionLimiter::calculate_throttle(
+            soft_limit - 1,
             soft_limit,
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            || Some((overshoot_bursting_range / 2, throttling_level)),
         );
-        assert_eq!(
-            result_at_soft, min_speed_limit as f64,
-            "Forced throttling should clamp at soft_limit"
+        assert!(
+            result_with_mid_overshoot.is_finite()
+                && result_with_mid_overshoot >= min_speed_limit as f64
+                && result_with_mid_overshoot < result_with_small_overshoot,
+            "Larger overshoot inside the smoothing window should further reduce throttle: {} vs {}",
+            result_with_mid_overshoot,
+            result_with_small_overshoot
         );
 
-        let result_between_limits = RegionLimiter::calculate_throttle(
-            (soft_limit + hard_limit) / 2,
+        let result_at_smoothing_boundary = RegionLimiter::calculate_throttle(
+            soft_limit - 1,
             soft_limit,
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            || Some((overshoot_bursting_range, throttling_level)),
         );
         assert_eq!(
-            result_between_limits, min_speed_limit as f64,
-            "Forced throttling should override smoothing between soft_limit and hard_limit"
+            result_at_smoothing_boundary, min_speed_limit as f64,
+            "At the overshoot smoothing boundary the throttle should reach min_speed_limit"
         );
 
-        let result_in_bursting = RegionLimiter::calculate_throttle(
-            hard_limit + (bursting_threshold - hard_limit) / 2,
+        let result_above_smoothing_boundary = RegionLimiter::calculate_throttle(
+            soft_limit - 1,
             soft_limit,
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            || Some((overshoot_bursting_range + 1, throttling_level)),
         );
         assert_eq!(
-            result_in_bursting, min_speed_limit as f64,
-            "Forced throttling should override the bursting zone"
+            result_above_smoothing_boundary, min_speed_limit as f64,
+            "Above the overshoot smoothing boundary the throttle should clamp directly"
         );
 
-        let result_above_bursting = RegionLimiter::calculate_throttle(
-            bursting_threshold + (100 << 20), // 100 MB above bursting threshold
+        let result_at_local_hard_limit = RegionLimiter::calculate_throttle(
+            hard_limit,
             soft_limit,
             hard_limit,
             max_speed_limit,
             min_speed_limit,
-            forcibly_throttling,
+            || Some((1, throttling_level)),
         );
         assert_eq!(
-            result_above_bursting, min_speed_limit as f64,
-            "Forced throttling should keep the hard cutoff at min_speed_limit"
+            result_at_local_hard_limit, min_speed_limit as f64,
+            "Local usage at hard_limit should bypass overshoot smoothing"
         );
     }
 
