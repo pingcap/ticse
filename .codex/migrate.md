@@ -1,0 +1,70 @@
+# Dedicated -> Cloud-engine Test Migration Log
+
+## Usage
+
+- Each worker must append updates only in its own section.
+- Use the exact status buckets below: `Ported`, `Already Covered`, `TODO Pending Feature`, `Issues / Fixes`.
+- If a test already exists on `stn/tests`, record it under `Already Covered` and do not modify the existing test only to match dedicated layout.
+- If migration is blocked by missing implementation on cloud-engine, record the test under `TODO Pending Feature` with the missing symbol / module / behavior.
+- Before any `cargo` command, set `export CARGO_TARGET_DIR=/home/stn/premium/cloud-storage-engine.worktrees/ztarget`.
+- Serialize `cargo`, `make format`, and `make clippy` with:
+
+```bash
+flock /tmp/stn-tests-cargo.lock -c '<command>'
+```
+
+## Already Covered
+
+- `txn_types` suite from `.codex/tests.md` is already present in current `components/txn_types/src/*`; do not re-port those tests.
+- `kvengine` already contains `test_parse_file_id`, the `schema_file` test group, and the `vector_index` test group.
+- `rfengine::engine::tests::test_find_offload_index` is already present in current `components/rfengine/src/peers.rs`.
+- `tests::cloud_engine::transaction::old_value::test_old_value_pessimistic_prewrite` is already present.
+- `tests::cloud_engine_failpoints::cases::test_async_fetch::test_rfstore_async_io_apply_without_leader_persist` is already present.
+- `tests::rfstore::test_latency_inspect` already covers the dedicated `cloud_integrations` latency inspect case.
+- `tests::cloud_engine_failpoints::cases::test_busy_apply_peers::test_on_check_busy_on_apply_peers` already exists.
+
+## TODO Pending Feature
+
+- `tests/cloud_engine/encryption_meta.rs` and related `cloud_server`, `test_cloud_server`, and `cse-ctl` encryption-meta tests are blocked by missing cloud-engine implementation: current branch lacks `components/cloud_server/src/status_server/encryption_meta.rs`, `encryption_meta_gen_tests.rs`, `encryption_meta_sync.rs`, `profile.rs`, and `cmd/cse-ctl/src/encryption.rs`.
+- `tests/cloud_engine/transaction/in_memory_pessimistic_lock.rs` and the matching failpoint / cloud_integrations in-memory lock cases are blocked by missing support; current `components/rfstore/src/store/config.rs` still says in-memory pessimistic lock is not supported yet.
+- `components/rfstore` encryption-meta proposal tests are blocked by missing current-branch implementation such as `pending_encryption_meta_change`, `ENCRYPTION_META_KEY`, `build_encryption_meta`, and `prepare_and_persist_encryption_metas`.
+
+## Worker A
+
+### Ported
+
+### Already Covered
+
+### TODO Pending Feature
+
+### Issues / Fixes
+
+## Worker B
+
+### Ported
+
+### Already Covered
+
+### TODO Pending Feature
+
+### Issues / Fixes
+
+## Worker C
+
+### Ported
+
+### Already Covered
+
+### TODO Pending Feature
+
+### Issues / Fixes
+
+## Worker D
+
+### Ported
+
+### Already Covered
+
+### TODO Pending Feature
+
+### Issues / Fixes
