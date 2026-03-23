@@ -266,9 +266,9 @@ fail_release:
 dist_release:
 	make build_dist_release
 	@mkdir -p ${BIN_PATH}
-	@cp -f ${CARGO_TARGET_DIR}/release/tikv-ctl ${CARGO_TARGET_DIR}/release/tikv-server ${BIN_PATH}/
+	@cp -f ${CARGO_TARGET_DIR}/release/cse-ctl ${CARGO_TARGET_DIR}/release/tikv-server ${BIN_PATH}/
 ifeq ($(shell uname),Linux) # Macs binary isn't elf format
-	@python scripts/check-bins.py --features "${ENABLE_FEATURES}" --check-release ${BIN_PATH}/tikv-ctl ${BIN_PATH}/tikv-server
+	@python scripts/check-bins.py --features "${ENABLE_FEATURES}" --check-release ${BIN_PATH}/cse-ctl ${BIN_PATH}/tikv-server
 endif
 
 # Build with release flag as if it were for distribution, but without
@@ -281,7 +281,7 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	# FIXME: Currently errors with `Couldn't find DIE referenced by DW_AT_abstract_origin`
 	# dwz ${CARGO_TARGET_DIR}/release/tikv-server
 	# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
-	# dwz ${CARGO_TARGET_DIR}/release/tikv-ctl
+	# dwz ${CARGO_TARGET_DIR}/release/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-server
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-worker
@@ -301,7 +301,7 @@ dist_tarballs: docker
 	docker create --name tikv-binary-extraction-dummy pingcap/tikv
 	mkdir -p dist bin
 	docker cp tikv-binary-extraction-dummy:/tikv-server bin/tikv-server
-	docker cp tikv-binary-extraction-dummy:/tikv-ctl bin/tikv-ctl
+	docker cp tikv-binary-extraction-dummy:/cse-ctl bin/cse-ctl
 	tar -czf dist/tikv.tar.gz bin/*
 	docker save pingcap/tikv | gzip > dist/tikv-docker.tar.gz
 	docker rm tikv-binary-extraction-dummy
@@ -413,12 +413,12 @@ fuzz:
 ## Special targets
 ## ---------------
 
-# A special target for building just the tikv-ctl binary and release mode and copying it
+# A special target for building just the cse-ctl binary and release mode and copying it
 # into BIN_PATH. It's not clear who uses this for what. If you know please document it.
 ctl:
-	cargo build --release --no-default-features --features "${ENABLE_FEATURES}" --bin tikv-ctl
+	cargo build --release --no-default-features --features "${ENABLE_FEATURES}" --bin cse-ctl
 	@mkdir -p ${BIN_PATH}
-	@cp -f ${CARGO_TARGET_DIR}/release/tikv-ctl ${BIN_PATH}/
+	@cp -f ${CARGO_TARGET_DIR}/release/cse-ctl ${BIN_PATH}/
 
 # Actually use make to track dependencies! This saves half a second.
 error_code_files := $(shell find $(PROJECT_DIR)/components/error_code/ -type f )
@@ -461,7 +461,7 @@ x-build-dist: export X_CARGO_FEATURES=${ENABLE_FEATURES}
 x-build-dist: export X_CARGO_RELEASE=1
 x-build-dist: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
 x-build-dist: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
-x-build-dist: export X_PACKAGE=tikv-server tikv-ctl cse-ctl tikv-worker
+x-build-dist: export X_PACKAGE=tikv-server cse-ctl tikv-worker
 x-build-dist:
 	bash scripts/run-cargo.sh
 
@@ -475,9 +475,9 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	# FIXME: Currently errors with `Couldn't find DIE referenced by DW_AT_abstract_origin`
 	# dwz ${CARGO_TARGET_DIR}/debug/tikv-server
 	# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
-	# dwz ${CARGO_TARGET_DIR}/debug/tikv-ctl
+	# dwz ${CARGO_TARGET_DIR}/debug/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-server
-	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-ctl
+	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/cse-ctl
 endif
 
 x-build-dist-debug: export X_CARGO_CMD=build
@@ -485,7 +485,7 @@ x-build-dist-debug: export X_CARGO_FEATURES=${ENABLE_FEATURES}
 x-build-dist-debug: export X_CARGO_RELEASE=0
 x-build-dist-debug: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
 x-build-dist-debug: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
-x-build-dist-debug: export X_PACKAGE=tikv-server tikv-ctl cse-ctl tikv-worker
+x-build-dist-debug: export X_PACKAGE=tikv-server cse-ctl tikv-worker
 x-build-dist-debug:
 	bash scripts/run-cargo.sh
 
