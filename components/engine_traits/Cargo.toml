@@ -8,26 +8,26 @@ publish = false
 failpoints = ["fail/failpoints"]
 
 [dependencies]
-bytes = {workspace = true}
-case_macros = {workspace = true}
-error_code = {workspace = true}
-fail = {workspace = true}
-file_system = {workspace = true}
-kvproto = {workspace = true}
-log_wrappers = {workspace = true}
-protobuf = {workspace = true}
-quick_cache = {workspace = true}
-raft = {workspace = true}
-serde = {workspace = true}
-slog = {workspace = true}
-slog-global = {workspace = true}
-thiserror = {workspace = true}
-tikv_alloc = {workspace = true}
-tikv_util = {workspace = true}
-tracker = {workspace = true}
-txn_types = {workspace = true}
+bytes = { workspace = true }
+case_macros = { workspace = true }
+error_code = { workspace = true }
+fail = { workspace = true }
+file_system = { workspace = true }
+kvproto = { workspace = true }
+log_wrappers = { workspace = true }
+protobuf = { workspace = true }
+quick_cache = { workspace = true }
+raft = { workspace = true }
+serde = { workspace = true }
+slog = { workspace = true }
+slog-global = { workspace = true }
+thiserror = { workspace = true }
+tikv_alloc = { workspace = true }
+tikv_util = { workspace = true }
+tracker = { workspace = true }
+txn_types = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
-serde_derive = {workspace = true}
-toml = {workspace = true}
+serde_derive = { workspace = true }
+toml = { workspace = true }
