@@ -18,15 +18,16 @@ cloud-aws = ["tikv/cloud-aws"]
 cloud-gcp = ["tikv/cloud-gcp"]
 cloud-azure = ["tikv/cloud-azure"]
 
-pprof-fp = ["tikv/pprof-fp"]
-
 [dependencies]
 clap = "2.32"
-cloud_server = { path = "../../components/cloud_server", default-features = false }
-serde_json = { version = "1.0", features = ["preserve_order"] }
-tikv = { workspace = true }
-toml = "0.5"
+cloud_server = { workspace = true }
+serde_json = { workspace = true }
+# TiKV default features include "jemalloc" and many others, we prefer disable
+# them here and enable these features explicitly.
+tikv = { workspace = true, default-features = false }
+toml = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [build-dependencies]
-cc = "1.0"
-time = "0.1"
+cc = { workspace = true }
+time = { workspace = true }
