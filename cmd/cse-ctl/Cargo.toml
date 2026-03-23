@@ -4,6 +4,19 @@ version = "0.1.0"
 edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+default = ["cloud-aws", "cloud-gcp", "cloud-azure"]
+tcmalloc = ["tikv/tcmalloc"]
+jemalloc = ["tikv/jemalloc"]
+mimalloc = ["tikv/mimalloc"]
+portable = ["tikv/portable"]
+sse = ["tikv/sse"]
+mem-profiling = ["tikv/mem-profiling"]
+failpoints = ["tikv/failpoints"]
+cloud-aws = ["tikv/cloud-aws"]
+cloud-gcp = ["tikv/cloud-gcp"]
+cloud-azure = ["tikv/cloud-azure"]
+
 [dependencies]
 api_version = { workspace = true }
 async-trait = { workspace = true }
@@ -41,8 +54,8 @@ slog-global = { workspace = true }
 slog-term = { workspace = true }
 test_util = { workspace = true }
 tidb_query_datatype = { workspace = true }
-# TiKV default features include "jemalloc", disable it here and and choose
-# memory allocator features explicitly.
+# TiKV default features include "jemalloc" and many others, we prefer disable
+# them here and enable these features explicitly.
 tikv = { workspace = true, default-features = false }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
