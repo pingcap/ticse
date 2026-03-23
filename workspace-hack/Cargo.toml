@@ -70,7 +70,6 @@ regex-automata-9fbad63c4bcf4a8f = { package = "regex-automata", version = "0.4",
 regex-automata-c65f7effa3be6d31 = { package = "regex-automata", version = "0.1" }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "stream"] }
-rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", features = ["encryption", "jemalloc", "portable", "sse"] }
 rustls = { version = "0.21" }
 serde = { version = "1", features = ["alloc", "derive"] }
 serde_json = { version = "1", features = ["alloc", "preserve_order"] }
@@ -155,7 +154,6 @@ regex-automata-9fbad63c4bcf4a8f = { package = "regex-automata", version = "0.4",
 regex-automata-c65f7effa3be6d31 = { package = "regex-automata", version = "0.1" }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "stream"] }
-rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", features = ["encryption", "jemalloc", "portable", "sse"] }
 rustls = { version = "0.21" }
 serde = { version = "1", features = ["alloc", "derive"] }
 serde_json = { version = "1", features = ["alloc", "preserve_order"] }

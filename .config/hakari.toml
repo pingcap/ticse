@@ -31,8 +31,9 @@ third-party = [
     # Keep fail/failpoints out of workspace-hack so release-style builds do not
     # inherit failpoints transitively from the hack crate.
     { name = "fail" },
-    # Keep librocksdb_sys and libtitan_sys out of workspace-hack so we can
-    # disable "portable" and "sse" features whenever necessary.
+    # Exclude the RocksDB crates from workspace-hack so builds can opt out of
+    # the `portable` and `sse` features when needed.
+    { name = "rocksdb", git = "https://github.com/tikv/rust-rocksdb.git" },
     { name = "librocksdb_sys", git = "https://github.com/tikv/rust-rocksdb.git" },
     { name = "libtitan_sys", git = "https://github.com/tikv/rust-rocksdb.git" },
 ]
