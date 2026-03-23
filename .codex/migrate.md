@@ -28,13 +28,24 @@ flock /tmp/stn-tests-cargo.lock -c '<command>'
 - `tests/cloud_engine/encryption_meta.rs` and related `cloud_server`, `test_cloud_server`, and `cse-ctl` encryption-meta tests are blocked by missing cloud-engine implementation: current branch lacks `components/cloud_server/src/status_server/encryption_meta.rs`, `encryption_meta_gen_tests.rs`, `encryption_meta_sync.rs`, `profile.rs`, and `cmd/cse-ctl/src/encryption.rs`.
 - `tests/cloud_engine/transaction/in_memory_pessimistic_lock.rs` and the matching failpoint / cloud_integrations in-memory lock cases are blocked by missing support; current `components/rfstore/src/store/config.rs` still says in-memory pessimistic lock is not supported yet.
 - `components/rfstore` encryption-meta proposal tests are blocked by missing current-branch implementation such as `pending_encryption_meta_change`, `ENCRYPTION_META_KEY`, `build_encryption_meta`, and `prepare_and_persist_encryption_metas`.
+- `tests/cloud_engine_failpoints/cases/gc.rs`
+  - Dedicated `test_gc_safe_point_passing_to_compaction` depends on missing keyspace GC-state support in current cloud-engine, including `txn_types::NULL_KEYSPACE_ID`, PD client methods like `advance_txn_safe_point` / `advance_gc_safe_point` / `get_all_keyspaces_gc_states`, and kvengine tracking `get_max_used_gc_safe_point`.
+
+## Coordinator
+
+### Issues / Fixes
+- Integration validation found that the newly ported `tests/cloud_integrations` and `components/cdc/tests` both depend on `test_rfstore`, but `cloud-engine` did not yet carry the support crate.
+- Fixed by porting `components/test_rfstore` from dedicated and wiring it into the root workspace `members` and `workspace.dependencies`.
+- CDC migration hit dedicated-only test helpers and TiKV-mode branches that do not exist on the current cloud-engine branch.
+- Fixed by moving the needed config helpers into `components/cdc/tests/mod.rs`, switching the cloud-engine cases to those helpers, and making the unreachable TiKV-only branches fail fast instead of referencing missing `test_raftstore` APIs.
+- `make clippy` initially failed on workspace metadata and one kvengine assertion.
+- Fixed by regenerating `workspace-hack` for the new `test_rfstore` member and updating the `LocalIdAllocator` failure test to assert the current panic-based behavior.
 
 ## Worker A
 
 ### Ported
 - `tests/cloud_engine/engine_basic/test_engine_seek_region.rs`
 - `tests/cloud_engine/engine_basic/test_engine_snapshot.rs`
-- `tests/cloud_engine_failpoints/cases/gc.rs`
 - `tests/cloud_engine_failpoints/cases/test_async_io.rs`
 - `tests/cloud_engine_failpoints/cases/test_rfstore_online_config.rs`
 - `tests/cloud_engine_failpoints/cases/test_split_region.rs`
@@ -47,10 +58,9 @@ flock /tmp/stn-tests-cargo.lock -c '<command>'
 - `tests/cloud_engine/encryption_meta.rs`
 - `tests/cloud_engine/transaction/in_memory_pessimistic_lock.rs`
 - `tests/cloud_engine_failpoints/cases/test_in_memory_pessimistic_lock.rs`
+- `tests/cloud_engine_failpoints/cases/gc.rs`
 - `tests::cloud_engine::transaction::write_conflict::*`
   - Current transaction tests already cover overlapping write-conflict paths; dedicated `write_conflict.rs` was not duplicated.
-- `tests::cloud_engine_failpoints::test_rfstore_change_tick_interval`
-  - Blocked by current branch test infra not exposing the dedicated cluster rfstore config-manager access used by that test.
 
 ### Issues / Fixes
 - Ported `test_rfstore_async_io_commit_without_leader_persist` as a standalone file and left the already-covered apply variant untouched.

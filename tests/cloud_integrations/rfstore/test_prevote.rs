@@ -1,17 +1,16 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{atomic::AtomicBool, mpsc, Arc},
+    sync::{Arc, atomic::AtomicBool, mpsc},
     thread,
     time::Duration,
 };
 
 use raft::eraftpb::MessageType;
-use test_raftstore::{
-    configure_for_lease_read, new_peer, new_region_leader_cmd, new_status_request,
-};
+use test_pd_client::PdClientExt;
+use test_raftstore::{new_peer, new_region_leader_cmd, new_status_request};
 use test_rfstore::*;
-use tikv_util::{config::ReadableDuration, debug, HandyRwLock};
+use tikv_util::{HandyRwLock, config::ReadableDuration, debug};
 
 enum FailureType<'a> {
     Partition(&'a [u64], &'a [u64]),
@@ -50,7 +49,7 @@ fn test_prevote<T: Simulator>(
     cluster.cfg.raft_store.prevote = true;
     // To stable the test, we use a large election timeout to make
     // leader's readiness get handle within an election timeout
-    configure_for_lease_read(&mut cluster.cfg, Some(20), Some(10));
+    configure_for_lease_read(cluster, Some(20), Some(10));
 
     let leader_id = 1;
     let detect_during_failure = detect_during_failure.into();

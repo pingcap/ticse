@@ -7,8 +7,8 @@ use futures::executor::block_on;
 use more_asserts::assert_le;
 use pd_client::PdClient;
 use test_cloud_server::{
-    alloc_node_id_vec, keyspace::CreateKeyspaceOptions, util::request_major_compaction,
-    ServerCluster, ServerClusterBuilder,
+    ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
+    util::request_major_compaction,
 };
 use txn_types::{Key, NULL_KEYSPACE_ID};
 

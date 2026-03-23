@@ -2,8 +2,8 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -18,8 +18,8 @@ use pd_client::PdClient;
 use raft::eraftpb::{ConfChangeType, MessageType};
 use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::{
-    configure_for_lease_read, configure_for_snapshot, new_admin_request, new_change_peer_request,
-    new_learner_peer, new_peer, new_region_leader_cmd, new_status_request, sleep_ms,
+    new_admin_request, new_change_peer_request, new_learner_peer, new_peer, new_region_leader_cmd,
+    new_status_request, sleep_ms,
 };
 use test_rfstore::*;
 use tikv_util::{
@@ -671,7 +671,7 @@ fn test_node_learner_conf_change() {
 #[test]
 fn test_learner_with_slow_snapshot() {
     let mut cluster = new_node_cluster(0, 3);
-    configure_for_snapshot(&mut cluster.cfg);
+    configure_for_snapshot(&mut cluster);
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(50);
     // Set a small gc size limit to trigger log gc.
     cluster.cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize(100));
@@ -784,7 +784,7 @@ fn test_conf_change_fast() {
     // Sets heartbeat timeout to more than 5 seconds. It also changes the election
     // timeout, but it's OK as the cluster starts with only one peer, it will
     // campaigns immediately.
-    configure_for_lease_read(&mut cluster.cfg, Some(5000), None);
+    configure_for_lease_read(&mut cluster, Some(5000), None);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
     let r1 = cluster.run_conf_change();

@@ -3,14 +3,14 @@
 use std::{sync::*, time::Duration};
 
 use cdc::{Task, Validate};
-use futures::{executor::block_on, SinkExt};
+use futures::{SinkExt, executor::block_on};
 use grpcio::WriteFlags;
 use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
 
-use crate::{new_event_feed, TestSuite};
+use crate::{TestSuite, new_event_feed};
 
 fn cfg_for_mem_quota(cfg: &mut TikvConfig, memory_quota: usize) {
     TestSuite::cfg_for_cdc(cfg);

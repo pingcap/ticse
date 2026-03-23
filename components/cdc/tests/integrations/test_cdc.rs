@@ -2,23 +2,26 @@
 
 use std::{sync::*, time::Duration};
 
-use api_version::{test_kv_format_impl, KvFormat};
+use api_version::{KvFormat, test_kv_format_impl};
 use cdc::{Task, Validate};
 use concurrency_manager::ConcurrencyManager;
-use futures::{executor::block_on, SinkExt};
+use futures::{SinkExt, executor::block_on};
 use grpcio::WriteFlags;
 use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
+use test_pd_client::PdClientExt;
 use test_raftstore::{
-    configure_for_causal_ts, configure_for_lease_read, must_check_txn_status, must_kv_commit,
-    new_peer, sleep_ms, try_kv_prewrite_pessimistic,
+    must_check_txn_status, must_kv_commit, new_peer, sleep_ms, try_kv_prewrite_pessimistic,
 };
 use test_rfstore::*;
 use tikv_util::config::ReadableDuration;
 use txn_types::{Key, Lock, LockType, TimeStamp};
 
-use crate::{new_event_feed, new_event_feed_v2, CloudTestSuiteBuilder, TestSuite};
+use crate::{
+    CloudTestSuiteBuilder, TestSuite, configure_for_causal_ts, configure_for_lease_read_cfg,
+    new_event_feed, new_event_feed_v2,
+};
 
 #[test]
 fn test_cdc_basic() {
@@ -391,7 +394,7 @@ fn test_cdc_cluster_id_mismatch_impl<F: KvFormat>() {
     }
 
     // Low version request.
-    #[cfg(NGDISABLE)]
+    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
     {
         req.mut_header().set_ticdc_version("4.0.8".into());
         req.mut_header().set_cluster_id(DEFAULT_CLUSTER_ID + 1);
@@ -919,7 +922,7 @@ fn test_cdc_batch_size_limit_impl<F: KvFormat>() {
     );
 
     // Prewrite
-    #[cfg(NO_NEXT_GEN_COPMPATIBLE)]
+    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
     {
         let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
         let mut m3 = Mutation::default();
@@ -2819,7 +2822,7 @@ fn test_cdc_partial_subscription() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(1)
         .cfg_fun(|_id, cfg| {
-            configure_for_lease_read(cfg, Some(100), Some(10));
+            configure_for_lease_read_cfg(cfg, Some(100), Some(10));
             configure_for_causal_ts(cfg, "42h", 1);
         })
         .after_cluster_bootstrapped(|cluster| {
@@ -2874,7 +2877,7 @@ fn test_cdc_rollback_prewrites_with_txn_source() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(1)
         .cfg_fun(|_id, cfg| {
-            configure_for_lease_read(cfg, Some(100), Some(10));
+            configure_for_lease_read_cfg(cfg, Some(100), Some(10));
             configure_for_causal_ts(cfg, "42h", 1);
         })
         .presplit_magic_keyspace()
@@ -2955,7 +2958,7 @@ fn test_cdc_pessimistic_lock_unlock() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(1)
         .cfg_fun(|_id, cfg| {
-            configure_for_lease_read(cfg, Some(100), Some(10));
+            configure_for_lease_read_cfg(cfg, Some(100), Some(10));
             configure_for_causal_ts(cfg, "42h", 1);
         })
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())

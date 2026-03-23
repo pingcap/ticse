@@ -3,7 +3,7 @@
 //! A module contains test cases for lease read on Raft leader.
 
 use std::{
-    sync::{atomic::*, mpsc, Arc},
+    sync::{Arc, atomic::*, mpsc},
     thread,
     time::Duration,
 };
@@ -12,12 +12,13 @@ use kvproto::{metapb, raft_serverpb::RaftMessage};
 use more_asserts::assert_le;
 use pd_client::PdClient;
 use raft::eraftpb::{ConfChangeType, MessageType};
+use test_pd_client::PdClientExt;
 use test_raftstore::{
-    configure_for_lease_read, new_admin_request, new_change_peer_request, new_get_cmd, new_peer,
-    new_read_index_cmd, new_request, peer_on_store, sleep_ms,
+    new_admin_request, new_change_peer_request, new_get_cmd, new_peer, new_read_index_cmd,
+    new_request, peer_on_store, sleep_ms,
 };
 use test_rfstore::*;
-use tikv_util::{config::*, time::Instant, HandyRwLock};
+use tikv_util::{HandyRwLock, config::*, time::Instant};
 
 // A helper function for testing the lease reads and lease renewing.
 // The leader keeps a record of its leader lease, and uses the system's
@@ -39,7 +40,7 @@ fn test_renew_lease(count: usize) {
     cluster.cfg.raft_store.raft_log_gc_threshold = 100;
     // Increase the Raft tick interval to make this test case running reliably.
     // Use large election timeout to make leadership stable.
-    configure_for_lease_read(&mut cluster.cfg, Some(50), Some(10_000));
+    configure_for_lease_read(&mut cluster, Some(50), Some(10_000));
     // Override max leader lease to 2 seconds.
     let max_lease = Duration::from_secs(2);
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration(max_lease);
@@ -133,7 +134,7 @@ fn test_node_lease_expired() {
     // Avoid triggering the log compaction in this test case.
     cluster.cfg.raft_store.raft_log_gc_threshold = 100;
     // Increase the Raft tick interval to make this test case running reliably.
-    let election_timeout = configure_for_lease_read(&mut cluster.cfg, Some(50), None);
+    let election_timeout = configure_for_lease_read(&mut cluster, Some(50), None);
 
     let node_id = 3u64;
     let store_id = 3u64;
@@ -168,7 +169,7 @@ fn test_node_lease_unsafe_during_leader_transfers() {
     // Avoid triggering the log compaction in this test case.
     cluster.cfg.raft_store.raft_log_gc_threshold = 100;
     // Increase the Raft tick interval to make this test case running reliably.
-    let election_timeout = configure_for_lease_read(&mut cluster.cfg, Some(500), Some(5));
+    let election_timeout = configure_for_lease_read(&mut cluster, Some(500), Some(5));
     cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::hours(10);
     cluster.cfg.raft_store.renew_leader_lease_advance_duration = ReadableDuration::secs(0);
 
@@ -277,7 +278,7 @@ fn test_node_callback_when_destroyed() {
     let count = 3;
     let mut cluster = new_node_cluster(0, count);
     // Increase the election tick to make this test case running reliably.
-    configure_for_lease_read(&mut cluster.cfg, None, Some(50));
+    configure_for_lease_read(&mut cluster, None, Some(50));
     cluster.run();
     cluster.must_put(b"k1", b"v1");
     let leader = cluster.leader_of_region(1).unwrap();
@@ -329,7 +330,7 @@ fn test_node_callback_when_destroyed() {
 #[test]
 fn test_local_read_cache() {
     let mut cluster = new_node_cluster(0, 3);
-    configure_for_lease_read(&mut cluster.cfg, Some(50), None);
+    configure_for_lease_read(&mut cluster, Some(50), None);
     cluster.pd_client.disable_default_operator();
     cluster.run();
     let pd_client = Arc::clone(&cluster.pd_client);
@@ -375,7 +376,7 @@ fn test_not_leader_read_lease() {
     // Avoid triggering the log compaction in this test case.
     cluster.cfg.raft_store.raft_log_gc_threshold = 100;
     // Increase the Raft tick interval to make this test case running reliably.
-    configure_for_lease_read(&mut cluster.cfg, Some(50), None);
+    configure_for_lease_read(&mut cluster, Some(50), None);
     let heartbeat_interval = cluster.cfg.raft_store.raft_heartbeat_interval();
 
     cluster.run();
@@ -430,7 +431,7 @@ fn test_not_leader_read_lease() {
 #[test]
 fn test_read_index_after_write() {
     let mut cluster = new_node_cluster(0, 3);
-    configure_for_lease_read(&mut cluster.cfg, Some(50), Some(10));
+    configure_for_lease_read(&mut cluster, Some(50), Some(10));
     let heartbeat_interval = cluster.cfg.raft_store.raft_heartbeat_interval();
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
@@ -497,7 +498,7 @@ fn test_infinite_lease() {
     cluster.cfg.raft_store.raft_log_gc_threshold = 100;
     // Increase the Raft tick interval to make this test case running reliably.
     // Use large election timeout to make leadership stable.
-    configure_for_lease_read(&mut cluster.cfg, Some(50), Some(10_000));
+    configure_for_lease_read(&mut cluster, Some(50), Some(10_000));
     // Override max leader lease to 2 seconds.
     let max_lease = Duration::from_secs(2);
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration(max_lease);
@@ -552,7 +553,7 @@ fn test_node_local_read_renew_lease() {
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(500);
     let (base_tick_ms, election_ticks) = (50, 10);
-    configure_for_lease_read(&mut cluster.cfg, Some(50), Some(10));
+    configure_for_lease_read(&mut cluster, Some(50), Some(10));
     cluster.pd_client.disable_default_operator();
     let region_id = cluster.run_conf_change();
 
@@ -593,7 +594,7 @@ fn test_node_local_read_renew_lease() {
 #[ignore = "need to cherry pick https://github.com/tikv/tikv/pull/15085"]
 fn test_node_lease_restart_during_isolation() {
     let mut cluster = new_node_cluster(0, 3);
-    let election_timeout = configure_for_lease_read(&mut cluster.cfg, Some(500), Some(3));
+    let election_timeout = configure_for_lease_read(&mut cluster, Some(500), Some(3));
     cluster.run();
     sleep_ms(election_timeout.as_millis() as _);
     let mut region;

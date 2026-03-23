@@ -12,14 +12,18 @@ use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
 use raftstore::coprocessor::CoprocessorHost;
+use resource_control::ResourceController;
 use rfstore::store::{RaftBatchSystem, StoreMeta, config_manager::RfstoreConfigManager};
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use test_cloud_server::new_test_config;
 use test_pd_client::TestPdClient;
-use test_rfstore::{ChannelTransport, SimulateTransport, TempDirFs, create_test_engine};
+use test_raftstore::Config;
+use test_rfstore::{
+    ChannelTransport, SimulateTransport, TempDirFs, create_test_engine, new_node_cluster,
+};
 use tikv_util::{
-    config::VersionTrack,
+    config::{ReadableDuration, VersionTrack},
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
 
@@ -39,7 +43,10 @@ fn test_rfstore_online_config() {
         .get_runtime()
         .block_on(test_cfg.security.new_master_key());
     let security_manager = Arc::new(SecurityManager::new(&test_cfg.security).unwrap());
-    let cfg = test_raftstore::Config::new(test_cfg, true);
+    let cfg = Config {
+        tikv: test_cfg,
+        prefer_mem: true,
+    };
     let engines = create_test_engine(
         &cfg,
         dir.path(),
@@ -58,6 +65,7 @@ fn test_rfstore_online_config() {
     store.set_id(1);
     let trans = ChannelTransport::default();
     let simulate_trans = SimulateTransport::new(trans);
+    let simulate_trans_idle = simulate_trans.clone();
     let pd_worker = LazyWorker::new("test-pd-worker");
     let coprocessor_host = CoprocessorHost::default();
     let cm = ConcurrencyManager::new(1.into());
@@ -72,6 +80,7 @@ fn test_rfstore_online_config() {
             store,
             engines,
             Box::new(simulate_trans),
+            Box::new(simulate_trans_idle),
             pd_client,
             pd_worker,
             bg_worker,
@@ -80,6 +89,7 @@ fn test_rfstore_online_config() {
             importer,
             HealthController::default(),
             cm,
+            ResourceController::new(Default::default()),
         )
         .unwrap();
 
@@ -122,6 +132,8 @@ fn test_rfstore_online_config() {
 
     let apply_pool = rfstore_cfg_mgr.apply_pool();
     for size in [1, 2, 1, 2] {
+        // `apply_pool_size` is translated into `apply_batch_system.pool_size`
+        // by online-config deserialization.
         let apply_batch_change = [("pool_size".to_string(), ConfigValue::Usize(size))].into();
         update_config(
             &mut rfstore_cfg_mgr,
@@ -135,4 +147,91 @@ fn test_rfstore_online_config() {
 fn update_config(cfg_mgr: &mut RfstoreConfigManager, key: &str, val: ConfigValue) {
     let changes = [(key.to_string(), val)].into();
     cfg_mgr.dispatch(changes).unwrap();
+}
+
+fn test_change_ticker_interval(
+    rfstore_cfg_mgr: &mut RfstoreConfigManager,
+    fp: &str,
+    cfg_name: &str,
+    default_dur: Duration,
+) {
+    let (notify_sender, notify_receiver) = tikv_util::mpsc::bounded(1);
+    fail::cfg_callback(fp, move || {
+        let _ = notify_sender.try_send(());
+    })
+    .unwrap();
+    let _ = notify_receiver.try_recv();
+    notify_receiver.recv_timeout(default_dur * 2).unwrap();
+
+    update_config(rfstore_cfg_mgr, cfg_name, ConfigValue::Duration(100000));
+    let _ = notify_receiver.recv_timeout(default_dur * 2);
+    notify_receiver.recv_timeout(default_dur * 5).unwrap_err();
+    update_config(
+        rfstore_cfg_mgr,
+        cfg_name,
+        ConfigValue::Duration(default_dur.as_millis() as u64),
+    );
+    notify_receiver.recv_timeout(default_dur * 2).unwrap();
+    fail::remove(fp);
+}
+
+#[test]
+fn test_rfstore_change_tick_interval() {
+    let mut cluster = new_node_cluster(0, 1);
+    cluster.cfg.raft_store.maintenance_tick_interval = ReadableDuration::millis(200);
+    cluster.cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(200);
+    cluster.cfg.raft_store.update_gc_safe_point_interval = ReadableDuration::millis(200);
+    cluster.cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(200);
+    cluster.cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(500);
+    cluster.run();
+
+    let rfstore_cfg_mgr = cluster.mut_rfstore_config_manager(1).unwrap();
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_split_region_check_tick",
+        "split_region_check_tick_interval",
+        Duration::from_millis(100),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_pd_heartbeat_tick",
+        "pd_heartbeat_tick_interval",
+        Duration::from_millis(100),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_maintenance_tick",
+        "maintenance_tick_interval",
+        Duration::from_millis(200),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_raft_log_gc_tick",
+        "raft_log_gc_tick_interval",
+        Duration::from_millis(100),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_check_long_tick",
+        "peer_long_check_interval",
+        Duration::from_millis(200),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_store_pd_heartbeat_tick",
+        "pd_store_heartbeat_tick_interval",
+        Duration::from_millis(100),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_update_gc_safe_point",
+        "update_gc_safe_point_interval",
+        Duration::from_millis(200),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_local_file_gc",
+        "local_file_gc_tick_interval",
+        Duration::from_millis(200),
+    );
 }

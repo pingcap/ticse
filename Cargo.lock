@@ -1605,6 +1605,7 @@ dependencies = [
  "test_cloud_server",
  "test_pd_client",
  "test_raftstore",
+ "test_rfstore",
  "test_util",
  "thiserror 1.0.44",
  "tikv",
@@ -2747,6 +2748,16 @@ name = "dary_heap"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04d2cd9c18b9f454ed67da600630b021a8a80bf33f8c95896ab33aaf1c26b728"
+
+[[package]]
+name = "dashmap"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e77a43b28d0668df09411cb0bc9a8c2adc40f9a048afe863e05fd43251e8e39c"
+dependencies = [
+ "cfg-if 1.0.0",
+ "num_cpus",
+]
 
 [[package]]
 name = "dashmap"
@@ -10142,6 +10153,86 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_rfstore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "api_version",
+ "async-stream 0.2.0",
+ "async-trait",
+ "backtrace",
+ "bstr",
+ "builtin_dfs",
+ "bytes",
+ "chrono",
+ "cloud_encryption",
+ "cloud_server",
+ "cloud_worker",
+ "codec",
+ "collections",
+ "concurrency_manager",
+ "crc32c",
+ "crc32fast",
+ "crossbeam",
+ "dashmap 4.0.2",
+ "dyn-clone",
+ "encryption",
+ "engine_traits",
+ "file_system",
+ "futures 0.3.28",
+ "glob",
+ "grpcio",
+ "health_controller",
+ "hex 0.4.3",
+ "hyper",
+ "keys",
+ "kvengine",
+ "kvproto",
+ "lazy_static",
+ "load_data",
+ "log_wrappers",
+ "nix 0.24.3",
+ "pd_client",
+ "protobuf",
+ "raft",
+ "raftstore",
+ "rand 0.8.5",
+ "regex",
+ "reqwest",
+ "resource_control",
+ "rfengine",
+ "rfstore",
+ "rstest",
+ "security",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "sst_importer",
+ "tempfile",
+ "test_cloud_server",
+ "test_pd",
+ "test_pd_client",
+ "test_raftstore",
+ "test_util",
+ "thiserror 1.0.44",
+ "tidb_query_common",
+ "tidb_query_datatype",
+ "tikv",
+ "tikv-client",
+ "tikv_util",
+ "tipb",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "txn_types",
+ "url",
+ "workspace-hack",
+ "zipf",
+]
+
+[[package]]
 name = "test_sst_importer"
 version = "0.1.0"
 dependencies = [
@@ -10263,6 +10354,7 @@ dependencies = [
  "rand 0.8.5",
  "rand_xorshift",
  "replication_worker",
+ "resource_control",
  "resource_metering",
  "rfengine",
  "rfenginepb",
@@ -10285,6 +10377,7 @@ dependencies = [
  "test_pd",
  "test_pd_client",
  "test_raftstore",
+ "test_rfstore",
  "test_sst_importer",
  "test_storage",
  "test_util",

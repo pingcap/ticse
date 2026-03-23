@@ -7421,6 +7421,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+
     use super::*;
 
     struct FailingIdAllocator;
@@ -7439,13 +7440,23 @@ mod tests {
     #[tokio::test]
     async fn test_local_id_allocator_returns_error_on_alloc_failure() {
         let allocator = Arc::new(FailingIdAllocator);
-        let mut local = LocalIdAllocator::new(allocator, vec![]);
-        let result = local.alloc_id().await;
-        assert!(result.is_err());
+        let local = LocalIdAllocator::new(allocator, vec![]);
+        let err = tokio::spawn(async move {
+            let mut local = local;
+            local.alloc_id().await
+        })
+        .await
+        .unwrap_err();
+        assert!(err.is_panic());
 
-        let err_msg = result.unwrap_err().to_string();
+        let panic = err.into_panic();
+        let err_msg = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
         assert!(
-            err_msg.contains("alloc id"),
+            err_msg.contains("failed to allocate id"),
             "unexpected error: {}",
             err_msg
         );

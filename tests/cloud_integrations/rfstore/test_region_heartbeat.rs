@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{mpsc, Arc},
+    sync::{Arc, mpsc},
     thread::sleep,
     time::Duration,
 };
@@ -9,9 +9,9 @@ use std::{
 use test_raftstore::{new_peer, sleep_ms};
 use test_rfstore::*;
 use tikv_util::{
+    HandyRwLock,
     config::*,
     time::{Instant, UnixSecs as PdInstant},
-    HandyRwLock,
 };
 
 fn test_down_peers<T: Simulator>(cluster: &mut Cluster<T>) {

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use api_version::{test_kv_format_impl, KvFormat};
+use api_version::{KvFormat, test_kv_format_impl};
 use futures::{executor::block_on, sink::SinkExt};
 use grpcio::WriteFlags;
 use kvproto::{cdcpb::*, kvrpcpb::*};
@@ -11,7 +11,7 @@ use raft::eraftpb::ConfChangeType;
 use test_raftstore::*;
 use tikv_util::config::*;
 
-use crate::{must_get_equal_kvengine, new_event_feed, CloudTestSuiteBuilder, TestSuite};
+use crate::{CloudTestSuiteBuilder, TestSuite, must_get_equal_kvengine, new_event_feed};
 
 #[test]
 fn test_stale_resolver() {

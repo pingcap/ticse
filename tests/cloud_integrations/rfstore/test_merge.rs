@@ -8,19 +8,21 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use raft::eraftpb::{ConfChangeType, MessageType};
+use test_pd_client::PdClientExt;
 use test_raftstore::{
-    config_ignore_merge_target_integrity, configure_for_lease_read, configure_for_merge, find_peer,
-    new_admin_request, new_get_cmd, new_prepare_merge, new_request, peer_on_store, sleep_ms,
+    find_peer, new_admin_request, new_get_cmd, new_prepare_merge, new_request, peer_on_store,
+    sleep_ms,
 };
 use test_rfstore::{
-    must_get_equal, must_get_none, new_node_cluster, shard_must_not_exist, CloneFilterFactory,
-    Direction, IsolationFilterFactory, RegionPacketFilter, Simulator,
+    CloneFilterFactory, Direction, IsolationFilterFactory, RegionPacketFilter, Simulator,
+    configure_for_lease_read, configure_for_merge, ignore_merge_target_integrity, must_get_equal,
+    must_get_none, new_node_cluster, shard_must_not_exist,
 };
 use tikv_util::{
+    HandyRwLock,
     config::*,
     debug,
     store::{new_learner_peer, new_peer},
-    HandyRwLock,
 };
 use txn_types::Key;
 
@@ -28,7 +30,7 @@ use txn_types::Key;
 fn test_node_merge_with_slow_learner() {
     test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 2);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize(256));
     cluster.cfg.raft_store.raft_log_gc_threshold = 40;
     cluster.cfg.raft_store.raft_log_gc_count_limit = Some(40);
@@ -119,7 +121,7 @@ fn test_node_merge_with_slow_learner() {
 #[test]
 fn test_node_merge_prerequisites_check() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
 
     cluster.run();
@@ -181,8 +183,8 @@ fn test_node_merge_prerequisites_check() {
 #[test]
 fn test_node_check_merged_message() {
     let mut cluster = new_node_cluster(1, 4);
-    configure_for_merge(&mut cluster.cfg);
-    config_ignore_merge_target_integrity(&mut cluster.cfg, &cluster.pd_client);
+    configure_for_merge(&mut cluster);
+    ignore_merge_target_integrity(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
@@ -250,8 +252,8 @@ fn test_node_check_merged_message() {
 fn test_node_gc_uninitialized_peer_after_merge() {
     test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 4);
-    configure_for_merge(&mut cluster.cfg);
-    config_ignore_merge_target_integrity(&mut cluster.cfg, &cluster.pd_client);
+    configure_for_merge(&mut cluster);
+    ignore_merge_target_integrity(&mut cluster);
     cluster.cfg.raft_store.raft_election_timeout_ticks = 5;
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(40);
     cluster.cfg.raft_store.max_leader_missing_duration = ReadableDuration::millis(150);
@@ -309,8 +311,8 @@ fn test_node_gc_uninitialized_peer_after_merge() {
 fn test_node_merge_slow_split() {
     fn imp(is_right_derive: bool) {
         let mut cluster = new_node_cluster(1, 3);
-        configure_for_merge(&mut cluster.cfg);
-        config_ignore_merge_target_integrity(&mut cluster.cfg, &cluster.pd_client);
+        configure_for_merge(&mut cluster);
+        ignore_merge_target_integrity(&mut cluster);
         let pd_client = Arc::clone(&cluster.pd_client);
         pd_client.disable_default_operator();
         cluster.cfg.raft_store.right_derive_when_split = is_right_derive;
@@ -379,8 +381,8 @@ fn test_node_merge_slow_split() {
 #[test]
 fn test_node_merge_dist_isolation() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
-    config_ignore_merge_target_integrity(&mut cluster.cfg, &cluster.pd_client);
+    configure_for_merge(&mut cluster);
+    ignore_merge_target_integrity(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
@@ -457,8 +459,8 @@ fn test_node_merge_dist_isolation() {
 fn test_node_merge_brain_split() {
     test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
-    config_ignore_merge_target_integrity(&mut cluster.cfg, &cluster.pd_client);
+    configure_for_merge(&mut cluster);
+    ignore_merge_target_integrity(&mut cluster);
     cluster.cfg.raft_store.raft_log_gc_threshold = 12;
     cluster.cfg.raft_store.raft_log_gc_count_limit = Some(12);
 
@@ -564,9 +566,9 @@ fn test_node_merge_brain_split() {
 #[test]
 fn test_node_merge_update_region() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     // Election timeout and max leader lease is 1s.
-    configure_for_lease_read(&mut cluster.cfg, Some(100), Some(10));
+    configure_for_lease_read(&mut cluster, Some(100), Some(10));
 
     cluster.run();
 
@@ -648,7 +650,7 @@ fn test_node_merge_update_region() {
 #[test]
 fn test_merge_with_slow_promote() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
@@ -692,8 +694,8 @@ fn test_merge_with_slow_promote() {
 #[test]
 fn test_merge_isolated_store_with_no_target_peer() {
     let mut cluster = new_node_cluster(1, 4);
-    configure_for_merge(&mut cluster.cfg);
-    config_ignore_merge_target_integrity(&mut cluster.cfg, &cluster.pd_client);
+    configure_for_merge(&mut cluster);
+    ignore_merge_target_integrity(&mut cluster);
     cluster.cfg.raft_store.right_derive_when_split = true;
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
@@ -753,7 +755,7 @@ fn test_merge_isolated_store_with_no_target_peer() {
 #[test]
 fn test_merge_cascade_merge_isolated() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
@@ -806,7 +808,7 @@ fn test_merge_cascade_merge_isolated() {
 #[test]
 fn test_merge_isolated_not_in_merge_learner() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
@@ -853,7 +855,7 @@ fn test_merge_isolated_not_in_merge_learner() {
 #[test]
 fn test_merge_isolated_stale_learner() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.right_derive_when_split = true;
     // Do not rely on pd to remove stale peer
     cluster.cfg.raft_store.max_leader_missing_duration = ReadableDuration::hours(2);
@@ -909,7 +911,7 @@ fn test_merge_isolated_stale_learner() {
 #[test]
 fn test_merge_isolated_not_in_merge_learner_2() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.raft_election_timeout_ticks = 5;
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(40);
     cluster.cfg.raft_store.max_leader_missing_duration = ReadableDuration::millis(150);
@@ -961,7 +963,7 @@ fn test_merge_isolated_not_in_merge_learner_2() {
 #[test]
 fn test_merge_remove_target_peer_isolated() {
     let mut cluster = new_node_cluster(1, 4);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
@@ -1024,7 +1026,7 @@ fn test_merge_remove_target_peer_isolated() {
 fn test_merge_snapshot_demote() {
     test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 4);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
     cluster.cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize(1));
     // trigger flush on write to avoid blocking merge due to "over bound data"
@@ -1088,8 +1090,8 @@ fn test_merge_snapshot_demote() {
 fn test_node_merge_long_isolated() {
     test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
-    config_ignore_merge_target_integrity(&mut cluster.cfg, &cluster.pd_client);
+    configure_for_merge(&mut cluster);
+    ignore_merge_target_integrity(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
@@ -1151,7 +1153,7 @@ fn test_node_merge_long_isolated() {
 #[test]
 fn test_stale_message_after_merge() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     cluster.run();
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
@@ -1200,7 +1202,7 @@ fn test_stale_message_after_merge() {
 #[test]
 fn test_prepare_merge_with_reset_matched() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
     let r = cluster.run_conf_change();
@@ -1250,7 +1252,7 @@ fn test_prepare_merge_with_reset_matched() {
 #[test]
 fn test_prepare_merge_with_5_nodes_snapshot() {
     let mut cluster = new_node_cluster(1, 5);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
     cluster.run();

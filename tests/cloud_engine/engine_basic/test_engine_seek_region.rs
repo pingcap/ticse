@@ -5,9 +5,9 @@ use std::{sync::mpsc::channel, time::Duration};
 use kvproto::pdpb::CheckPolicy;
 use pd_client::PdClient;
 use raft::StateRole;
-use test_cloud_server::{alloc_node_id_vec, ServerCluster};
+use raftstore::coprocessor::RegionInfoProvider;
+use test_cloud_server::{ServerCluster, alloc_node_id_vec};
 use test_pd_client::PdClientExt;
-use tikv_kv::Engine;
 use tikv_util::{codec::bytes::encode_bytes, store::find_peer};
 
 #[test]
@@ -55,9 +55,9 @@ fn test_raft_engine_seek_region() {
         }
     }
 
-    let raft_engine = cluster.get_raft_kv(node_ids[0]).unwrap();
+    let region_info_accessor = cluster.get_region_info_accessor(node_ids[0]);
     let (tx, rx) = channel();
-    raft_engine
+    region_info_accessor
         .seek_region(
             &keys[1],
             Box::new(move |iter| {

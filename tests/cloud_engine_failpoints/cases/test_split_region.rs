@@ -3,8 +3,9 @@
 use std::{
     collections::HashMap,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc,
     },
     time::Duration,
 };
@@ -14,17 +15,19 @@ use pd_client::PdClient;
 use raft::eraftpb::MessageType;
 use raftstore::store::util::is_vote_msg;
 use rfstore::{
-    store::{Callback, WriteResponse},
     Result,
+    store::{Callback, WriteResponse},
 };
-use test_raftstore::{configure_for_merge, find_peer, new_peer, sleep_ms};
+use test_pd_client::PdClientExt;
+use test_raftstore::{find_peer, new_peer, sleep_ms};
 use test_rfstore::{
-    check_messages, must_get_equal, new_node_cluster, shard_must_not_exist, CloneFilterFactory,
-    Direction, Filter, IsolationFilterFactory, MessageTypeNotifier, RegionPacketFilter, Simulator,
+    CloneFilterFactory, Direction, Filter, IsolationFilterFactory, MessageTypeNotifier,
+    RegionPacketFilter, Simulator, check_messages, configure_for_merge, must_get_equal,
+    new_node_cluster, shard_must_not_exist,
 };
 use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
     HandyRwLock,
+    config::{ReadableDuration, ReadableSize},
 };
 use txn_types::Key;
 
@@ -115,7 +118,7 @@ fn test_rfstore_follower_slow_split() {
 #[test]
 fn test_split_not_to_split_existing_region() {
     let mut cluster = new_node_cluster(1, 4);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.right_derive_when_split = true;
     cluster.cfg.raft_store.apply_batch_system.max_batch_size = Some(1);
     cluster.cfg.raft_store.apply_batch_system.pool_size = 2;
@@ -198,7 +201,7 @@ fn test_split_not_to_split_existing_region() {
 #[test]
 fn test_split_not_to_split_existing_tombstone_region() {
     let mut cluster = new_node_cluster(1, 3);
-    configure_for_merge(&mut cluster.cfg);
+    configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.right_derive_when_split = true;
     cluster.cfg.raft_store.store_batch_system.max_batch_size = Some(1);
     cluster.cfg.raft_store.store_batch_system.pool_size = 2;

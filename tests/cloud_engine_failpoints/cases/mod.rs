@@ -4,9 +4,10 @@ use api_version::ApiV2;
 use rand::Rng;
 use security::SecurityConfig;
 
-mod gc;
-mod test_async_io;
+// Dedicated has an extra GC safe-point failpoint test, but current cloud-engine
+// lacks the keyspace GC-state plumbing it depends on.
 mod test_async_fetch;
+mod test_async_io;
 mod test_busy_apply_peers;
 mod test_cdc;
 mod test_compaction;

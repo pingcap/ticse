@@ -1,13 +1,13 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{mpsc, Arc},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-use api_version::{test_kv_format_impl, KvFormat};
-use cdc::{recv_timeout, Delegate, OldValueCache, Task, Validate};
+use api_version::{KvFormat, test_kv_format_impl};
+use cdc::{Delegate, OldValueCache, Task, Validate, recv_timeout};
 use futures::{executor::block_on, sink::SinkExt};
 use grpcio::WriteFlags;
 use kvproto::{cdcpb::*, kvrpcpb::*};
@@ -16,7 +16,10 @@ use test_raftstore::*;
 use tikv_util::{debug, worker::Scheduler};
 use txn_types::Key;
 
-use crate::{new_event_feed, new_event_feed_v2, ClientReceiver, CloudTestSuiteBuilder, TestSuite};
+use crate::{
+    ClientReceiver, CloudTestSuiteBuilder, TestSuite, configure_for_lease_read_cfg, new_event_feed,
+    new_event_feed_v2,
+};
 
 #[test]
 fn test_cdc_double_scan_deregister() {
@@ -622,7 +625,7 @@ fn test_delegate_fail_during_incremental_scan() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(1)
         .cfg_fun(|_, cfg| {
-            configure_for_lease_read(cfg, Some(100), Some(10));
+            configure_for_lease_read_cfg(cfg, Some(100), Some(10));
         })
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
@@ -692,7 +695,7 @@ fn test_cdc_pipeline_dml() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(1)
         .cfg_fun(|_, cfg| {
-            configure_for_lease_read(cfg, Some(100), Some(10));
+            configure_for_lease_read_cfg(cfg, Some(100), Some(10));
         })
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();

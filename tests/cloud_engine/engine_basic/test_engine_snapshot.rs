@@ -3,7 +3,7 @@ use std::assert_matches::assert_matches;
 use kvproto::{kvrpcpb, kvrpcpb::KeyRange, metapb, pdpb::CheckPolicy};
 use pd_client::{BucketMeta, PdClient};
 use rfstore::store::RegionSnapshot;
-use test_cloud_server::{alloc_node_id_vec, ServerCluster};
+use test_cloud_server::{ServerCluster, alloc_node_id_vec};
 use test_pd_client::PdClientExt;
 use test_raftstore::get_tso;
 use tikv_kv::{Engine, Error, ErrorInner, ExtraRegionOverride, SnapContext, Snapshot, SnapshotExt};

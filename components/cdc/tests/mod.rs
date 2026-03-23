@@ -8,7 +8,7 @@ use std::{
 };
 
 use causal_ts::CausalTsProvider;
-use cdc::{recv_timeout, CdcObserver, Delegate, Task, Validate};
+use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::RocksEngine;
@@ -26,22 +26,54 @@ use kvproto::{
 };
 use online_config::OnlineConfig;
 use pd_client::PdClient;
-use test_cloud_server::{alloc_node_id_vec, ServerClusterExt};
+use test_cloud_server::{ServerClusterExt, alloc_node_id_vec};
 use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
-use test_rfstore::{spawn_recv_filter, SharedFilters};
+use test_rfstore::{SharedFilters, spawn_recv_filter};
 use tikv::config::{CdcConfig, TikvConfig};
 use tikv_util::{
+    Either, HandyRwLock,
     config::ReadableDuration,
     debug, warn,
     worker::{Runnable, Scheduler},
-    Either, HandyRwLock,
 };
 use txn_types::TimeStamp;
 static INIT: Once = Once::new();
 
 pub fn init() {
     INIT.call_once(test_util::setup_for_ci);
+}
+
+pub fn configure_for_causal_ts(
+    _cfg: &mut TikvConfig,
+    _renew_interval: &str,
+    _renew_batch_min_size: u32,
+) {
+    // Current cloud-engine always builds the CDC causal-ts provider from
+    // `causal_ts::Config::default()` inside `TikvServer`; dedicated's
+    // per-test `TikvConfig::causal_ts` knobs do not exist on this branch.
+}
+
+pub fn configure_for_lease_read_cfg(
+    cfg: &mut TikvConfig,
+    base_tick_ms: Option<u64>,
+    election_ticks: Option<usize>,
+) -> Duration {
+    if let Some(base_tick_ms) = base_tick_ms {
+        cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(base_tick_ms);
+    }
+    let base_tick_interval = cfg.raft_store.raft_base_tick_interval.0;
+    if let Some(election_ticks) = election_ticks {
+        cfg.raft_store.raft_election_timeout_ticks = election_ticks;
+    }
+    let election_ticks = cfg.raft_store.raft_election_timeout_ticks as u32;
+    let election_timeout = base_tick_interval * election_ticks;
+    cfg.raft_store.raft_store_max_leader_lease =
+        ReadableDuration(election_timeout - base_tick_interval);
+    cfg.raft_store.peer_stale_state_check_interval = ReadableDuration(election_timeout * 3);
+    cfg.raft_store.abnormal_leader_missing_duration = ReadableDuration(election_timeout * 4);
+    cfg.raft_store.max_leader_missing_duration = ReadableDuration(election_timeout * 5);
+    election_timeout
 }
 
 #[derive(Clone)]
@@ -312,12 +344,12 @@ impl TestSuiteBuilder {
         self
     }
 
-    #[cfg(NGDISABLE)]
+    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
     pub fn build(self) -> TestSuite {
         self.build_with_cluster_runner(|cluster| cluster.run())
     }
 
-    #[cfg(NGDISABLE)]
+    #[cfg(NO_NEXT_GEN_COMPATIBLE)]
     pub fn build_with_cluster_runner<F>(self, mut runner: F) -> TestSuite
     where
         F: FnMut(&mut Cluster<ServerCluster>),
@@ -535,8 +567,8 @@ impl TestCluster {
 
     pub fn try_merge(&mut self, source: u64, target: u64) {
         match self {
-            TestCluster::Tikv(c) => {
-                c.try_merge(source, target);
+            TestCluster::Tikv(_) => {
+                panic!("TiKV-mode CDC merge tests are disabled on the cloud-engine branch")
             }
             TestCluster::CloudEngine { server: c, .. } => {
                 let pd = c.get_pd_client();
@@ -598,7 +630,11 @@ impl TestCluster {
 
     pub fn must_transfer_leader(&mut self, region_id: u64, leader: kvproto::metapb::Peer) {
         match self {
-            TestCluster::Tikv(c) => c.must_transfer_leader(region_id, leader),
+            TestCluster::Tikv(_) => {
+                panic!(
+                    "TiKV-mode CDC leader-transfer tests are disabled on the cloud-engine branch"
+                )
+            }
             TestCluster::CloudEngine { server: c, .. } => {
                 let timer = Instant::now();
                 let pdc = c.get_pd_client();
@@ -644,7 +680,9 @@ impl TestCluster {
 
     pub async fn flush_causal_ts(&self, store_id: u64) {
         let c = match self {
-            TestCluster::Tikv(c) => c.sim.rl().get_causal_ts_provider(store_id),
+            TestCluster::Tikv(_) => {
+                panic!("TiKV-mode CDC causal-ts tests are disabled on the cloud-engine branch")
+            }
             TestCluster::CloudEngine { server: c, .. } => {
                 c.cluster.get_causal_ts_provider(store_id).cloned()
             }
@@ -700,7 +738,9 @@ impl TestCluster {
 
     pub fn clear_recv_filters(&mut self, node_id: u64) {
         match self {
-            TestCluster::Tikv(c) => c.sim.wl().clear_recv_filters(node_id),
+            TestCluster::Tikv(_) => {
+                panic!("clear_recv_filters is not supported for TiKV mode on cloud-engine")
+            }
             TestCluster::CloudEngine { recv_filters, .. } => {
                 if let Some(filters) = recv_filters.get(&node_id) {
                     filters.wl().clear();
@@ -727,7 +767,9 @@ impl TestCluster {
 
     pub fn clear_send_filters(&mut self, node_id: u64) {
         match self {
-            TestCluster::Tikv(c) => c.sim.wl().clear_send_filters(node_id),
+            TestCluster::Tikv(_) => {
+                panic!("clear_send_filters is not supported for TiKV mode on cloud-engine")
+            }
             TestCluster::CloudEngine { send_filters, .. } => {
                 if let Some(filters) = send_filters.get(&node_id) {
                     filters.wl().clear();
@@ -765,7 +807,7 @@ impl TestSuite {
 
     pub fn cfg_for_cdc(cfg: &mut TikvConfig) {
         // Increase the Raft tick interval to make this test case running reliably.
-        configure_for_lease_read(cfg, Some(100), None);
+        configure_for_lease_read_cfg(cfg, Some(100), None);
         // Disable background renew to make timestamp predictable.
         configure_for_causal_ts(cfg, "99999999s", 1);
         cfg.cdc.hibernate_regions_compatible = false;
@@ -786,7 +828,7 @@ impl TestSuite {
     }
 
     pub fn stop(mut self) {
-        #[cfg(NGDISABLE)]
+        #[cfg(NO_NEXT_GEN_COMPATIBLE)]
         for (_, worker) in self.endpoints.drain() {
             worker.stop_worker();
         }

@@ -1,17 +1,17 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![cfg(NGDISABLE)]
+#![cfg(NO_NEXT_GEN_COMPATIBLE)]
 
 use std::{sync::*, time::Duration};
 
 use cdc::{Task, Validate};
-use futures::{executor::block_on, SinkExt};
+use futures::{SinkExt, executor::block_on};
 use grpcio::WriteFlags;
 use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use test_raftstore::*;
 
-use crate::{new_event_feed, TestSuiteBuilder};
+use crate::{TestSuiteBuilder, new_event_feed};
 
 #[test]
 fn test_cdc_congest() {

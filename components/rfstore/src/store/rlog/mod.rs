@@ -232,108 +232,182 @@ impl<'a> CustomRaftLog<'a> {
     #[allow(clippy::too_many_lines)]
     fn fmt_inner(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self.get_type() {
-            CustomRaftLogType::Prewrite => f
-                .debug_struct("Prewrite")
-                .field_with("kv_pairs", |f| {
-                    let mut list = f.debug_list();
-                    self.iterate_lock(|k, v| {
-                        list.entry(&(log_wrappers::Value::key(k), log_wrappers::Value::value(v)));
-                    });
-                    list.finish()
-                })
-                .finish(),
-            CustomRaftLogType::Commit => f
-                .debug_struct("Commit")
-                .field_with("items", |f| {
-                    let mut list = f.debug_list();
-                    self.iterate_commit(|k, commit_ts| {
-                        list.entry_with(|f| {
-                            f.debug_struct("Item")
-                                .field("key", &log_wrappers::Value::key(k))
-                                .field("commit_ts", &commit_ts)
-                                .finish()
-                        });
-                    });
-                    list.finish()
-                })
-                .finish(),
-            CustomRaftLogType::Rollback => f
-                .debug_struct("Rollback")
-                .field_with("items", |f| {
-                    let mut list = f.debug_list();
-                    self.iterate_rollback(|k, start_ts, del| {
-                        list.entry_with(|f| {
-                            f.debug_struct("Item")
-                                .field("key", &log_wrappers::Value::key(k))
-                                .field("start_ts", &start_ts)
-                                .field("del_lock", &del)
-                                .finish()
-                        });
-                    });
-                    list.finish()
-                })
-                .finish(),
-            CustomRaftLogType::PessimisticLock => f
-                .debug_struct("PessimisticLock")
-                .field_with("kv_pairs", |f| {
-                    let mut list = f.debug_list();
-                    self.iterate_lock(|k, v| {
-                        list.entry(&(log_wrappers::Value::key(k), log_wrappers::Value::value(v)));
-                    });
-                    list.finish()
-                })
-                .finish(),
-            CustomRaftLogType::PessimisticRollback => f
-                .debug_struct("PessimisticRollback")
-                .field_with("keys", |f| {
-                    let mut list = f.debug_list();
-                    self.iterate_del_lock(|k| {
-                        list.entry(&log_wrappers::Value::key(k));
-                    });
-                    list.finish()
-                })
-                .finish(),
-            CustomRaftLogType::OnePc => f
-                .debug_struct("OnePc")
-                .field_with("items", |f| {
-                    let mut list = f.debug_list();
-                    self.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
-                        list.entry_with(|f| {
-                            f.debug_struct("Item")
-                                .field("key", &log_wrappers::Value::key(k))
-                                .field("value", &log_wrappers::Value::value(v))
-                                .field("is_extra", &is_extra)
-                                .field("del_lock", &del_lock)
-                                .field("start_ts", &start_ts)
-                                .field("commit_ts", &commit_ts)
-                                .finish()
-                        });
-                    });
-                    list.finish()
-                })
-                .finish(),
+            CustomRaftLogType::Prewrite => {
+                f.write_str("Prewrite { kv_pairs: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_lock(|k, v| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "({}, {})",
+                            log_wrappers::Value::key(k),
+                            log_wrappers::Value::value(v)
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::Commit => {
+                f.write_str("Commit { items: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_commit(|k, commit_ts| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "Item {{ key: {}, commit_ts: {} }}",
+                            log_wrappers::Value::key(k),
+                            commit_ts
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::Rollback => {
+                f.write_str("Rollback { items: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_rollback(|k, start_ts, del| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "Item {{ key: {}, start_ts: {}, del_lock: {} }}",
+                            log_wrappers::Value::key(k),
+                            start_ts,
+                            del
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::PessimisticLock => {
+                f.write_str("PessimisticLock { kv_pairs: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_lock(|k, v| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "({}, {})",
+                            log_wrappers::Value::key(k),
+                            log_wrappers::Value::value(v)
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::PessimisticRollback => {
+                f.write_str("PessimisticRollback { keys: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_del_lock(|k| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(f, "{}", log_wrappers::Value::key(k))
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::OnePc => {
+                f.write_str("OnePc { items: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "Item {{ key: {}, value: {}, is_extra: {}, del_lock: {}, start_ts: {}, commit_ts: {} }}",
+                            log_wrappers::Value::key(k),
+                            log_wrappers::Value::value(v),
+                            is_extra,
+                            del_lock,
+                            start_ts,
+                            commit_ts
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
             CustomRaftLogType::EngineMeta => f.write_str("EngineMeta"),
-            CustomRaftLogType::ResolveLock => f
-                .debug_struct("ResolveLock")
-                .field_with("items", |f| {
-                    let mut list = f.debug_list();
-                    self.iterate_resolve_lock(|tp, k, ts, del| {
-                        list.entry_with(|f| {
-                            let name = match tp {
-                                CustomRaftLogType::Commit => "Commit",
-                                CustomRaftLogType::Rollback => "Rollback",
-                                _ => unreachable!(),
-                            };
-                            f.debug_struct(name)
-                                .field("key", &log_wrappers::Value::key(k))
-                                .field("ts", &ts)
-                                .field("del_lock", &del)
-                                .finish()
-                        });
-                    });
-                    list.finish()
-                })
-                .finish(),
+            CustomRaftLogType::ResolveLock => {
+                f.write_str("ResolveLock { items: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_resolve_lock(|tp, k, ts, del| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        let name = match tp {
+                            CustomRaftLogType::Commit => "Commit",
+                            CustomRaftLogType::Rollback => "Rollback",
+                            _ => unreachable!(),
+                        };
+                        write!(
+                            f,
+                            "{} {{ key: {}, ts: {}, del_lock: {} }}",
+                            name,
+                            log_wrappers::Value::key(k),
+                            ts,
+                            del
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
             CustomRaftLogType::SwitchMemTable => f.write_str("SwitchMemTable"),
             CustomRaftLogType::TriggerTrimOverBound => f.write_str("TriggerTrimOverBound"),
             CustomRaftLogType::TxnFileRef => f.write_str("TxnFileRef"),

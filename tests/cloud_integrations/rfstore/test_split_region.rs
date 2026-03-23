@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{mpsc::channel, Arc},
+    sync::{Arc, mpsc::channel},
     thread,
     time::Duration,
 };
@@ -10,12 +10,12 @@ use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
 use rfstore::{
-    store::{Callback, WriteResponse},
     Result,
+    store::{Callback, WriteResponse},
 };
+use test_pd_client::PdClientExt;
 use test_raftstore::{
-    configure_for_lease_read, find_peer, new_admin_request, new_get_cmd, new_peer, new_request,
-    peer_on_store, sleep_ms,
+    find_peer, new_admin_request, new_get_cmd, new_peer, new_request, peer_on_store, sleep_ms,
 };
 use test_rfstore::*;
 use tikv_util::{config::*, debug};
@@ -260,7 +260,7 @@ fn test_delay_split_region() {
 
     // To stable the test, we use a large hearbeat timeout 200ms(100ms * 2).
     // And to elect leader quickly, set election timeout to 1s(100ms * 10).
-    configure_for_lease_read(&mut cluster.cfg, Some(100), Some(10));
+    configure_for_lease_read(&mut cluster, Some(100), Some(10));
 
     // We use three nodes for this test.
     cluster.run();
@@ -636,7 +636,7 @@ fn test_node_quick_election_after_split() {
 fn test_node_split_update_region_right_derive() {
     let mut cluster = new_node_cluster(0, 3);
     // Election timeout and max leader lease is 1s.
-    configure_for_lease_read(&mut cluster.cfg.tikv, Some(100), Some(10));
+    configure_for_lease_read(&mut cluster, Some(100), Some(10));
 
     cluster.run();
 
