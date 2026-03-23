@@ -379,7 +379,7 @@ impl MasterKeyConfig {
             MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
         };
         let vendor = self.vendor.parse::<KmsVendor>();
-        match vendor {
+        let result = match vendor {
             Ok(KmsVendor::Aws) => {
                 let mut kms_cfg = MasterKeyKms::default();
                 kms_cfg.key_id = self.key_id.clone();
@@ -412,7 +412,11 @@ impl MasterKeyConfig {
                 Ok((MasterKey::new(&master_key), master_key_ciphertext))
             }
             _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
+        };
+        if let Err(err) = &result {
+            observe_master_key_failure("generate", &self.key_id, &self.vendor, err);
         }
+        result
     }
 
     /// Decrypts the encrypted master key using the configured KMS vendor.
@@ -430,7 +434,7 @@ impl MasterKeyConfig {
         });
 
         let vendor = self.vendor.parse::<KmsVendor>();
-        match vendor {
+        let result = match vendor {
             Ok(KmsVendor::Aws) => {
                 let mut kms_cfg = MasterKeyKms::default();
                 kms_cfg.key_id = self.key_id.clone();
@@ -466,8 +470,30 @@ impl MasterKeyConfig {
                     Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
                 }
             }
+        };
+        if let Err(err) = &result {
+            observe_master_key_failure("decrypt", &self.key_id, &self.vendor, err);
         }
+        result
     }
+}
+
+fn observe_master_key_failure(
+    operation: &'static str,
+    cmek_id: &str,
+    vendor: &str,
+    err: &EncryptionKeyError,
+) {
+    MASTER_KEY_FAILURE_COUNT
+        .with_label_values(&[operation])
+        .inc();
+    warn!(
+        "[CMEK] master key operation failed";
+        "type" => operation,
+        "cmek_id" => cmek_id,
+        "vendor" => vendor,
+        "err" => %err,
+    );
 }
 
 #[derive(Clone)]
