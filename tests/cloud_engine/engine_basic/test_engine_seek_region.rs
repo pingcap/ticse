@@ -1,0 +1,89 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{sync::mpsc::channel, time::Duration};
+
+use kvproto::pdpb::CheckPolicy;
+use pd_client::PdClient;
+use raft::StateRole;
+use test_cloud_server::{alloc_node_id_vec, ServerCluster};
+use test_pd_client::PdClientExt;
+use tikv_kv::Engine;
+use tikv_util::{codec::bytes::encode_bytes, store::find_peer};
+
+#[test]
+fn test_raft_engine_seek_region() {
+    test_util::init_log_for_test();
+    let node_ids = alloc_node_id_vec(3);
+
+    let cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
+    cluster.wait_region_replicated(&[], 3);
+
+    let store_ids = node_ids
+        .iter()
+        .map(|&node_id| cluster.get_store_id(node_id))
+        .collect::<Vec<_>>();
+
+    let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+
+    let keys: Vec<Vec<u8>> = vec![b"a", b"b", b"c", b"d"]
+        .into_iter()
+        .map(|bs| encode_bytes(bs))
+        .collect();
+    for key in keys.iter() {
+        let region = pd_client.get_region(key).unwrap();
+        pd_client.must_split_region(region.clone(), CheckPolicy::Usekey, vec![key.clone()]);
+    }
+
+    let r0 = pd_client.get_region_info(b"").unwrap();
+    let r1 = pd_client.get_region_info(&keys[0]).unwrap();
+    let r2 = pd_client.get_region_info(&keys[1]).unwrap();
+    let r3 = pd_client.get_region_info(&keys[2]).unwrap();
+    let r4 = pd_client.get_region_info(&keys[3]).unwrap();
+
+    for (i, r) in [&r0, &r1, &r2, &r3, &r4].iter().enumerate() {
+        // distribution:
+        // "" -> r0, keys[0] -> r1, keys[1] -> r2, keys[2] -> r3, keys[3] -> r4
+        // store[0]: r0-leader, r1-follower, r2-follower, r3-leader, r4-follower
+        // store[1]: r0-follower, r1-leader, r2-follower, r3-follower, r4-leader
+        // store[2]: r0-follower, r1-follower, r2-leader, r3-follower, r4-follower
+        let leader_store = store_ids[i % store_ids.len()];
+        if r.leader.is_none() || r.leader.as_ref().unwrap().store_id != leader_store {
+            let leader_peer = find_peer(r, leader_store).unwrap().clone();
+            pd_client.transfer_leader(r.get_id(), leader_peer.clone(), vec![]);
+            pd_client.region_leader_must_be(r.get_id(), leader_peer);
+        }
+    }
+
+    let raft_engine = cluster.get_raft_kv(node_ids[0]).unwrap();
+    let (tx, rx) = channel();
+    raft_engine
+        .seek_region(
+            &keys[1],
+            Box::new(move |iter| {
+                let mut regions = vec![];
+                for info in iter {
+                    regions.push(info.clone());
+                }
+                tx.send(regions).unwrap();
+            }),
+        )
+        .unwrap();
+
+    // seek_region should be available for raft engine
+    let scanned_regions = rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .iter()
+        .map(|info| (info.region.clone(), info.role))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        scanned_regions,
+        vec![
+            (r2.region.clone(), StateRole::Follower),
+            (r3.region.clone(), StateRole::Leader),
+            (r4.region.clone(), StateRole::Follower),
+        ]
+    );
+}

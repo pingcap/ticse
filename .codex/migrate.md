@@ -32,12 +32,28 @@ flock /tmp/stn-tests-cargo.lock -c '<command>'
 ## Worker A
 
 ### Ported
+- `tests/cloud_engine/engine_basic/test_engine_seek_region.rs`
+- `tests/cloud_engine/engine_basic/test_engine_snapshot.rs`
+- `tests/cloud_engine_failpoints/cases/gc.rs`
+- `tests/cloud_engine_failpoints/cases/test_async_io.rs`
+- `tests/cloud_engine_failpoints/cases/test_rfstore_online_config.rs`
+- `tests/cloud_engine_failpoints/cases/test_split_region.rs`
+- Module wiring in `tests/cloud_engine/engine_basic/mod.rs` and `tests/cloud_engine_failpoints/cases/mod.rs`
 
 ### Already Covered
+- `tests::cloud_engine_failpoints::test_rfstore_async_io_apply_without_leader_persist` already exists in `tests/cloud_engine_failpoints/cases/test_async_fetch.rs`
 
 ### TODO Pending Feature
+- `tests/cloud_engine/encryption_meta.rs`
+- `tests/cloud_engine/transaction/in_memory_pessimistic_lock.rs`
+- `tests/cloud_engine_failpoints/cases/test_in_memory_pessimistic_lock.rs`
+- `tests::cloud_engine::transaction::write_conflict::*`
+  - Current transaction tests already cover overlapping write-conflict paths; dedicated `write_conflict.rs` was not duplicated.
+- `tests::cloud_engine_failpoints::test_rfstore_change_tick_interval`
+  - Blocked by current branch test infra not exposing the dedicated cluster rfstore config-manager access used by that test.
 
 ### Issues / Fixes
+- Ported `test_rfstore_async_io_commit_without_leader_persist` as a standalone file and left the already-covered apply variant untouched.
 
 ## Worker B
 
