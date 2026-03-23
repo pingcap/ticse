@@ -609,13 +609,13 @@ impl MergedEngine {
                 debug_assert!(false);
                 continue;
             };
+            let Some(progress) = region_progresses.get_mut(&region_id) else {
+                warn!("{} no region progress", processor.tag());
+                continue;
+            };
             if let Some(merge_state) = processor.pending_merge_state() {
                 pending_merge_states.insert(region_id, merge_state.clone());
             }
-
-            let progress = region_progresses.get_mut(&region_id).unwrap_or_else(|| {
-                panic!("{} no region progress", processor.tag());
-            });
             let mut recover_pre_ctx = recover_txn_file_locks_ctx.as_ref();
             box_try!(processor.recover(&mut recover_pre_ctx, progress));
             if progress.data_persisted_log_index()
