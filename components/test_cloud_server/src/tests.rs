@@ -2,7 +2,7 @@
 
 //! Test for test_cloud_server & test_pd_client themselves.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bstr::ByteSlice;
@@ -18,7 +18,12 @@ use rand::prelude::*;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
 use tikv_client::TimestampExt;
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info, store::new_peer};
+use tikv_util::{
+    codec::bytes::encode_bytes,
+    config::ReadableDuration,
+    info,
+    store::{new_learner_peer, new_peer},
+};
 use tokio::runtime::Runtime;
 use txn_types::Key;
 
@@ -765,6 +770,106 @@ fn test_builtin_dfs() {
         let read_data = fs.read_file(42, opts).await.unwrap();
         assert_eq!(read_data, write_data);
     })
+}
+
+#[test]
+fn test_builtin_dfs_create_excludes_learner() {
+    test_util::init_log_for_test();
+    let node_ids = alloc_node_id_vec(6);
+    let mut cluster = ServerCluster::new(node_ids, |_, conf| {
+        conf.dfs.s3_endpoint = "local".to_string();
+    });
+    let pd_client = cluster.get_pd_client();
+    cluster.wait_region_replicated(&[], 3);
+    pd_client.disable_default_operator();
+    let fs = cluster.get_dfs().unwrap();
+
+    let mut region = pd_client.get_region(b"").unwrap();
+    let stores: Vec<u64> = pd_client
+        .get_stores()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.get_id())
+        .collect();
+    region_must_peer_stores(&pd_client, &region, stores[..3].to_vec());
+
+    let learner_store_id = stores[3];
+    let learner_peer = new_learner_peer(learner_store_id, pd_client.alloc_id().unwrap());
+    pd_client.must_add_peer(region.id, learner_peer);
+    cluster.wait_region_replicated_ext(b"", 4, true);
+
+    region = pd_client.get_region(b"").unwrap();
+    let voter_store_ids: Vec<u64> = region
+        .peers
+        .iter()
+        .filter(|peer| peer.get_role() != metapb::PeerRole::Learner)
+        .map(|peer| peer.get_store_id())
+        .collect();
+    assert_eq!(voter_store_ids.len(), 3, "{:?}", region);
+    assert!(region.peers.iter().any(|peer| {
+        peer.get_store_id() == learner_store_id && peer.get_role() == metapb::PeerRole::Learner
+    }));
+
+    let store_nodes: HashMap<u64, u16> = cluster
+        .get_nodes()
+        .into_iter()
+        .map(|node_id| (cluster.get_store_id(node_id), node_id))
+        .collect();
+    let has_local_file = |store_id: u64, file_id: u64| {
+        let node_id = *store_nodes.get(&store_id).unwrap();
+        cluster
+            .get_kvengine(node_id)
+            .read_local_file(file_id, dfs::FileType::Sst, 0, None, true)
+            .is_ok()
+    };
+
+    let file_ids = [142_u64, 143_u64];
+    let write_data = BytesMut::from(&b"builtin-dfs-exclude-learner"[..]).freeze();
+    let opts = dfs::Options::default()
+        .with_shard(region.id, region.get_region_epoch().version)
+        .with_type(dfs::FileType::Sst);
+    let rt = fs.get_runtime().handle().clone();
+    rt.block_on(async move {
+        // The first create refreshes `region_cache`; the second one reuses the
+        // cached peers and should still avoid the learner.
+        fs.create(file_ids[0], write_data.clone(), opts)
+            .await
+            .unwrap();
+        fs.create(file_ids[1], write_data.clone(), opts)
+            .await
+            .unwrap();
+
+        let read_data = fs.read_file(file_ids[1], opts).await.unwrap();
+        assert_eq!(read_data, write_data);
+    });
+
+    let ok = try_wait(
+        || {
+            file_ids.iter().all(|&file_id| {
+                voter_store_ids
+                    .iter()
+                    .all(|&store_id| has_local_file(store_id, file_id))
+            })
+        },
+        5,
+    );
+    assert!(
+        ok,
+        "voter stores do not have all files, region: {:?}",
+        region
+    );
+
+    let learner_has_file = try_wait(
+        || {
+            file_ids
+                .iter()
+                .any(|&file_id| has_local_file(learner_store_id, file_id))
+        },
+        2,
+    );
+    assert!(!learner_has_file, "learner store unexpectedly has file");
+
+    cluster.stop();
 }
 
 fn region_must_peer_stores(pd_client: &TestPdClient, region: &metapb::Region, store_ids: Vec<u64>) {

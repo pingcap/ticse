@@ -127,6 +127,7 @@ make_static_metric! {
 
 make_auto_flush_static_metric! {
     pub label_enum ChangeSetType {
+        clear_columnar,
         columnar_compaction,
         compaction,
         destroy_range,

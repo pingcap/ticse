@@ -42,8 +42,8 @@ use rand::seq::SliceRandom;
 use rfengine::{RfEngine, convert_to_decompressed_wal_chunk};
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{
-    ApplyMsgs, PdIdAllocator, PeerTag, PreprocessContext, RegionIdVer, StoreMsg,
-    load_raft_engine_meta, parse_raft_cmd, rlog, state::RaftState,
+    ApplyMsgs, PdIdAllocator, PeerTag, PreprocessContext, PreprocessResult, PreprocessScene,
+    RegionIdVer, StoreMsg, load_raft_engine_meta, parse_raft_cmd, rlog, state::RaftState,
 };
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
@@ -2007,20 +2007,47 @@ impl BackupCluster {
         let mut destroying = std::collections::HashSet::default();
         let mut ctx = PreprocessContext {
             store_id: old_shard.store_id,
-            kv: None,
             raft: rf_engine,
             raft_wb: &mut raft_wb,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
-            router: None,
             destroying: &mut destroying,
+            scene: PreprocessScene::Restore,
         };
 
         // Preprocess
         let mut preprocess_ref = preprocessor.as_ref();
         for entry in &entries {
-            let _ = preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
+            let res = preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
+            match res {
+                PreprocessResult::Ok => {}
+                PreprocessResult::Rejected { reason, report_err } => {
+                    info!("Keyspace {} preprocess committed entry rejected", self.tag();
+                        "region" => %old_shard.tag(),
+                        "index" => entry.get_index(),
+                        "reason" => ?reason,
+                        "report_err" => ?report_err,
+                    );
+                    if let Some(rfstore::Error::PreprocessRestoreShardRejected {
+                        region_id,
+                        log_index,
+                        log_term,
+                    }) = report_err
+                    {
+                        error!(
+                            "Keyspace {} reject replay restore for region {}",self.tag(), region_id;
+                            "region" => %old_shard.tag(),
+                            "log_index" => log_index,
+                            "log_term" => log_term,
+                        );
+                        metrics::NATIVE_BR_RESTORE_ERROR
+                            .with_label_values(&["reject_replay_restore"])
+                            .inc();
+                        return Err(Error::RejectReplayRestore);
+                    }
+                }
+            }
         }
 
         // Apply to rf_engine
