@@ -1370,6 +1370,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     let key1 = cloud_encryption::current_data_key_from_encryption_meta_bytes(
         encryption_key_manager,
         &meta1_bytes,
+        None,
     )
     .unwrap();
     fsm.peer.encryption_key = Some(key1.clone());
@@ -1445,6 +1446,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     let key1 = cloud_encryption::current_data_key_from_encryption_meta_bytes(
         encryption_key_manager,
         &meta1_bytes,
+        None,
     )
     .unwrap();
     fsm.peer.encryption_key = Some(key1.clone());

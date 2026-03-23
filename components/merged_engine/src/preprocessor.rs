@@ -42,6 +42,7 @@ impl Preprocessor {
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,
+            Some(shard_meta.range.keyspace_id),
         );
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);

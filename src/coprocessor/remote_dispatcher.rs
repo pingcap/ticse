@@ -7,7 +7,10 @@ use bytes::{Buf, BufMut, Bytes};
 use codec::number::NumberDecoder;
 use http::{header, StatusCode};
 use kvengine::{dfs::DFS_REMOTE_CACHE_ADDR_HEADER, SnapAccess, LOCK_CF};
-use kvproto::coprocessor::{KeyRange, Response};
+use kvproto::{
+    coprocessor::{KeyRange, Response},
+    kvrpcpb,
+};
 use protobuf::Message;
 use security::SecurityManager;
 use tikv_alloc::MemoryTraceGuard;
@@ -354,6 +357,7 @@ pub struct RemoteDagDispatcher {
     remote_ctx: RemoteContext,
     worker_addr: String,
     tag: String,
+    remote_ru_v2: Option<kvrpcpb::Ruv2>,
     deadline: Deadline,
 }
 
@@ -376,6 +380,7 @@ impl RemoteDagDispatcher {
             remote_ctx,
             worker_addr,
             tag,
+            remote_ru_v2: None,
             deadline,
         }
     }
@@ -458,6 +463,7 @@ impl RequestHandler for RemoteDagDispatcher {
                     .get_scan_detail_v2()
                     .get_processed_versions_size();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(processed_size);
+                self.remote_ru_v2 = Some(resp.get_exec_details_v2().get_ru_v2().clone());
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
@@ -478,6 +484,27 @@ impl RequestHandler for RemoteDagDispatcher {
     ) -> Result<(Option<kvproto::coprocessor::Response>, bool)> {
         unimplemented!()
     }
+
+    fn collect_executor_inputs(&self, dest: &mut kvrpcpb::ExecutorInputs) {
+        collect_remote_executor_inputs(self.remote_ru_v2.as_ref(), dest);
+    }
+
+    fn collect_executor_iterations(&self) -> u64 {
+        collect_remote_executor_iterations(self.remote_ru_v2.as_ref())
+    }
+}
+
+fn collect_remote_executor_inputs(
+    remote_ru_v2: Option<&kvrpcpb::Ruv2>,
+    dest: &mut kvrpcpb::ExecutorInputs,
+) {
+    if let Some(remote_ru_v2) = remote_ru_v2 {
+        *dest = remote_ru_v2.get_executor_inputs().clone();
+    }
+}
+
+fn collect_remote_executor_iterations(remote_ru_v2: Option<&kvrpcpb::Ruv2>) -> u64 {
+    remote_ru_v2.map_or(0, kvrpcpb::Ruv2::get_coprocessor_executor_iterations)
 }
 
 impl RemoteContext {
@@ -825,6 +852,24 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn test_collect_remote_ru_v2_metrics() {
+        let mut remote_ru_v2 = kvrpcpb::Ruv2::default();
+        remote_ru_v2.set_coprocessor_executor_iterations(7);
+        remote_ru_v2
+            .mut_executor_inputs()
+            .set_tikv_coprocessor_executor_work_total_batch_table_scan(11);
+
+        let mut inputs = kvrpcpb::ExecutorInputs::default();
+        collect_remote_executor_inputs(Some(&remote_ru_v2), &mut inputs);
+
+        assert_eq!(collect_remote_executor_iterations(Some(&remote_ru_v2)), 7);
+        assert_eq!(
+            inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            11
+        );
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {

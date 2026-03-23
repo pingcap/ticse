@@ -129,6 +129,7 @@ async fn load_encryption_key_from_shard_meta(
         snapshot.get_properties(),
         encryption_key_manager,
         legacy_master_key,
+        Some(keyspace_id),
     );
 
     match encryption_key.as_ref() {
@@ -216,6 +217,7 @@ pub(crate) async fn load_encryption_key_for_keyspace(
             let key = current_data_key_from_encryption_meta_bytes(
                 encryption_key_manager,
                 meta_bytes.as_ref(),
+                Some(keyspace_id),
             )?;
             info!(
                 "CMEK encryption key found for keyspace via PD/DFS";
