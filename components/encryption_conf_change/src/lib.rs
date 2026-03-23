@@ -27,13 +27,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use txn_types::Key;
 
-use crate::metrics::ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE;
+use crate::metrics::{
+    ENCRYPTION_CONF_CHANGE_FAILED_JOBS_COUNTER, ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE,
+    ENCRYPTION_CONF_CHANGE_STUCK_JOBS_GAUGE,
+};
 
 pub const DEFAULT_SYNC_LATEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_START_ROLLOUT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_GEN_META_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SYNC_REGION_RETRY_LIMIT: usize = 16;
 const DEFAULT_SYNC_REGION_RETRY_DELAY: Duration = Duration::from_millis(500);
+const DEFAULT_STUCK_JOB_THRESHOLD: Duration = Duration::from_secs(24 * 60 * 60);
 
 const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
@@ -306,6 +310,7 @@ enum JobStatus {
 
 struct RunningJob {
     job_id: u64,
+    is_stuck: bool,
     cancel_tx: watch::Sender<bool>,
     status_rx: watch::Receiver<JobStatus>,
 }
@@ -447,9 +452,12 @@ impl EncryptionConfChangeManager {
     ) -> Result<KeyspaceFirstRegion, EncryptionConfChangeError> {
         let ks_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let encoded_start_key = Key::from_raw(&ks_start_key).into_encoded();
-        let first_region_info = pd_client.get_region_info(&encoded_start_key).map_err(|e| {
-            EncryptionConfChangeError::failed(format!("failed to get first region: {}", e))
-        })?;
+        let first_region_info = pd_client
+            .get_region_info_async(&encoded_start_key)
+            .await
+            .map_err(|e| {
+                EncryptionConfChangeError::failed(format!("failed to get first region: {}", e))
+            })?;
 
         let region_id = first_region_info.region.get_id();
         let leader = first_region_info.leader.as_ref().ok_or_else(|| {
@@ -970,6 +978,7 @@ impl EncryptionConfChangeManager {
             status_rx: status_rx.clone(),
         };
         let job_id = self.inner.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let job_start = Instant::now();
 
         {
             let mut job_guard = self.inner.jobs.lock().unwrap();
@@ -990,17 +999,19 @@ impl EncryptionConfChangeManager {
                 keyspace_id,
                 RunningJob {
                     job_id,
+                    is_stuck: false,
                     cancel_tx,
                     status_rx,
                 },
             );
-            ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE.set(job_guard.len() as i64);
+            update_job_metrics(&job_guard);
         }
 
         let mgr = self.clone();
         tokio::spawn(async move {
-            let job_start = Instant::now();
-            let outcome = mgr.do_rollout(keyspace_id, meta_state, cancel_rx).await;
+            let outcome = mgr
+                .do_rollout(keyspace_id, job_id, meta_state, cancel_rx, job_start)
+                .await;
             let elapsed = job_start.elapsed();
 
             match &outcome {
@@ -1020,6 +1031,7 @@ impl EncryptionConfChangeManager {
                     );
                 }
                 Err(e) => {
+                    ENCRYPTION_CONF_CHANGE_FAILED_JOBS_COUNTER.inc();
                     error!(
                         "[CMEK] encryption conf-change job failed: keyspace_id={}, elapsed_ms={}, err={}",
                         keyspace_id,
@@ -1077,8 +1089,10 @@ impl EncryptionConfChangeManager {
     async fn do_rollout(
         &self,
         keyspace_id: u32,
+        job_id: u64,
         meta_state: PdEncryptionMetaState,
         cancel_rx: watch::Receiver<bool>,
+        job_start: Instant,
     ) -> Result<RolloutJobSummary, EncryptionConfChangeError> {
         if *cancel_rx.borrow() {
             return Err(EncryptionConfChangeError::Canceled);
@@ -1115,6 +1129,7 @@ impl EncryptionConfChangeManager {
         let mut sync_region_retry_count = 0usize;
 
         loop {
+            self.mark_job_stuck_if_needed(keyspace_id, job_id, job_start);
             let checkpoint = scanner.checkpoint();
             let Some(region_info) = (match scanner.next_region_async(pd_client.as_ref()).await {
                 Ok(region_info) => region_info,
@@ -1295,9 +1310,31 @@ impl EncryptionConfChangeManager {
             .is_some_and(|job| job.job_id == job_id);
         if should_remove {
             job_guard.remove(&keyspace_id);
-            ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE.set(job_guard.len() as i64);
+            update_job_metrics(&job_guard);
         }
     }
+
+    fn mark_job_stuck_if_needed(&self, keyspace_id: u32, job_id: u64, job_start: Instant) {
+        if job_start.elapsed() < DEFAULT_STUCK_JOB_THRESHOLD {
+            return;
+        }
+
+        let mut job_guard = self.inner.jobs.lock().unwrap();
+        let Some(job) = job_guard.get_mut(&keyspace_id) else {
+            return;
+        };
+        if job.job_id != job_id || job.is_stuck {
+            return;
+        }
+        job.is_stuck = true;
+        update_job_metrics(&job_guard);
+    }
+}
+
+fn update_job_metrics(jobs: &HashMap<u32, RunningJob>) {
+    ENCRYPTION_CONF_CHANGE_RUNNING_JOBS_GAUGE.set(jobs.len() as i64);
+    ENCRYPTION_CONF_CHANGE_STUCK_JOBS_GAUGE
+        .set(jobs.values().filter(|job| job.is_stuck).count() as i64);
 }
 
 fn validate_ids(
@@ -1795,6 +1832,7 @@ mod tests {
                 1,
                 RunningJob {
                     job_id: 2,
+                    is_stuck: true,
                     cancel_tx,
                     status_rx,
                 },
@@ -1807,6 +1845,7 @@ mod tests {
             let jobs = mgr.inner.jobs.lock().unwrap();
             assert!(jobs.contains_key(&1));
             assert_eq!(jobs.get(&1).unwrap().job_id, 2);
+            assert!(jobs.get(&1).unwrap().is_stuck);
         }
 
         // Correct job id should remove.
@@ -1815,6 +1854,34 @@ mod tests {
             let jobs = mgr.inner.jobs.lock().unwrap();
             assert!(!jobs.contains_key(&1));
         }
+    }
+
+    #[test]
+    fn test_mark_job_stuck_if_needed_ignores_replaced_job() {
+        let pd_client: Arc<dyn PdClient> = Arc::new(DummyPdClient);
+        let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (_status_tx, status_rx) = watch::channel::<JobStatus>(JobStatus::Running);
+        {
+            let mut jobs = mgr.inner.jobs.lock().unwrap();
+            jobs.insert(
+                1,
+                RunningJob {
+                    job_id: 2,
+                    is_stuck: false,
+                    cancel_tx,
+                    status_rx,
+                },
+            );
+        }
+
+        mgr.mark_job_stuck_if_needed(1, 1, Instant::now() - DEFAULT_STUCK_JOB_THRESHOLD);
+
+        let jobs = mgr.inner.jobs.lock().unwrap();
+        let job = jobs.get(&1).unwrap();
+        assert_eq!(job.job_id, 2);
+        assert!(!job.is_stuck);
     }
 
     #[test]
@@ -1833,6 +1900,7 @@ mod tests {
                     keyspace_id,
                     RunningJob {
                         job_id: 1,
+                        is_stuck: false,
                         cancel_tx,
                         status_rx,
                     },
@@ -1864,6 +1932,7 @@ mod tests {
                     keyspace_id,
                     RunningJob {
                         job_id: 2,
+                        is_stuck: false,
                         cancel_tx: cancel_tx2,
                         status_rx: status_rx2,
                     },
@@ -1913,6 +1982,7 @@ mod tests {
                     7,
                     RunningJob {
                         job_id: 999,
+                        is_stuck: false,
                         cancel_tx,
                         status_rx,
                     },
