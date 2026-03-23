@@ -1744,7 +1744,7 @@ impl MergedEngine {
         self.sync_merged_for_regions(ctx, &updated_regions)?;
         self.handle_prepared_msgs(ctx);
         self.remove_dependents(ctx, &mut updated_regions);
-        self.update_progress_and_truncate(&updated_regions, ctx.raft_wb);
+        self.update_progress_and_truncate(&updated_regions, ctx.raft_wb)?;
         self.destroy_regions(ctx);
         if !ctx.raft_wb.is_empty() {
             try_force_stop_err!(self);
@@ -2171,7 +2171,11 @@ impl MergedEngine {
         progress.persist_progress.update(log_idx, affect_memtable);
     }
 
-    fn update_progress_and_truncate(&mut self, regions: &HashSet<u64>, raft_wb: &mut WriteBatch) {
+    fn update_progress_and_truncate(
+        &mut self,
+        regions: &HashSet<u64>,
+        raft_wb: &mut WriteBatch,
+    ) -> Result<()> {
         for &region_id in regions {
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(self.merged_store_id(), IdVer::new(region_id, 0));
@@ -2191,7 +2195,13 @@ impl MergedEngine {
                 tag, synced_index, truncate_raft_log;
                 "truncate_idx" => truncate_index,
             );
+
+            if raft_wb.estimated_size() > self.ctx.config.raft_write_batch_size.0 as usize {
+                try_force_stop_err!(self);
+                self.raft.write(mem::take(raft_wb)).expect("raft write");
+            }
         }
+        Ok(())
     }
 
     fn truncate_region_raft_log(
