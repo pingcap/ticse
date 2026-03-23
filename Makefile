@@ -48,24 +48,11 @@ ROCKSDB_SYS_PORTABLE ?= 1
 # Frame pointer is enabled by default. The purpose is to provide stable and
 # reliable stack backtraces (for CPU Profiling).
 #
-# If you want to disable frame-pointer, please manually set the environment
-# variable `TIKV_FRAME_POINTER=0 make` (This will fallback to `libunwind`
-# based stack backtrace.).
-#
 # Note that enabling frame-pointer means that the Rust standard library will
 # be recompiled.
-ifndef TIKV_FRAME_POINTER
-	ifneq ($(shell uname -s),Darwin)
-		export TIKV_FRAME_POINTER=1
-	endif
-endif
-
-ifeq ($(TIKV_FRAME_POINTER),1)
 export RUSTFLAGS := $(RUSTFLAGS) -Cforce-frame-pointers=yes
 export CFLAGS := $(CFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 export CXXFLAGS := $(CXXFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
-ENABLE_FEATURES += pprof-fp
-endif
 
 # Pick an allocator
 ifeq ($(TCMALLOC),1)
@@ -493,11 +480,6 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-ctl
 endif
 
-ifeq ($(TIKV_FRAME_POINTER),1)
-x-build-dist-debug: ENABLE_FEATURES += pprof-fp
-else
-x-build-dist-debug: ENABLE_FEATURES += pprof-dwarf
-endif
 x-build-dist-debug: export X_CARGO_CMD=build
 x-build-dist-debug: export X_CARGO_FEATURES=${ENABLE_FEATURES}
 x-build-dist-debug: export X_CARGO_RELEASE=0

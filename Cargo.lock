@@ -12309,7 +12309,6 @@ dependencies = [
  "openssl",
  "openssl-sys",
  "phf_shared 0.11.3",
- "pprof",
  "proc-macro2",
  "prost 0.11.9",
  "protobuf",

@@ -18,8 +18,6 @@ cloud-aws = ["tikv/cloud-aws"]
 cloud-gcp = ["tikv/cloud-gcp"]
 cloud-azure = ["tikv/cloud-azure"]
 
-pprof-fp = ["tikv/pprof-fp"]
-
 [dependencies]
 clap = "2.32"
 cloud_server = { workspace = true }

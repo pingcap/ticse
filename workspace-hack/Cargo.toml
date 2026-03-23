@@ -64,7 +64,6 @@ once_cell = { version = "1" }
 openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", default-features = false, features = ["vendored"] }
 phf_shared = { version = "0.11" }
-pprof = { version = "0.14", default-features = false, features = ["flamegraph", "frame-pointer", "protobuf-codec"] }
 prost = { version = "0.11" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
 rand = { version = "0.8", features = ["small_rng"] }
@@ -151,7 +150,6 @@ once_cell = { version = "1" }
 openssl = { version = "0.10", features = ["vendored"] }
 openssl-sys = { version = "0.9", default-features = false, features = ["vendored"] }
 phf_shared = { version = "0.11" }
-pprof = { version = "0.14", default-features = false, features = ["flamegraph", "frame-pointer", "protobuf-codec"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { version = "0.11" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }

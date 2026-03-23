@@ -32,7 +32,6 @@ cloud-azure = ["encryption_export/cloud-azure", "sst_importer/cloud-azure"]
 testexport = ["raftstore/testexport", "api_version/testexport"]
 cloud-storage-grpc = ["sst_importer/cloud-storage-grpc"]
 cloud-storage-dylib = ["sst_importer/cloud-storage-dylib"]
-pprof-fp = ["pprof/frame-pointer"]
 
 # Usage: set environment variable RUST_LOG (e.g, export RUST_LOG="info,raft=debug")
 # Ref: https://docs.rs/env_logger/latest/env_logger/#enabling-logging
@@ -523,7 +522,7 @@ paste = { version = "1.0.15", default-features = true }
 pdqselect = { version = "0.1", default-features = true }
 pin-project = { version = "1.0", default-features = true }
 pnet_datalink = { version = "0.23", default-features = true }
-pprof = { version = "0.14", features = ["flamegraph", "protobuf-codec"], default-features = false }
+pprof = { version = "0.14", default-features = false, features = ["flamegraph", "frame-pointer", "protobuf-codec"] }
 proc-macro2 = { version = "1", default-features = true }
 prometheus = { version = "0.13", features = ["nightly", "push"], default-features = true }
 prometheus-static-metric = { version = "0.5", default-features = true }
