@@ -53,8 +53,6 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
-#[cfg(feature = "testexport")]
-use raftstore::store::TxnExt;
 use raftstore::{
     coprocessor::{
         BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
