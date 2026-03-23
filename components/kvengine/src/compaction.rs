@@ -7418,7 +7418,38 @@ fn is_compaction_blocked(keyspace_id: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
     use super::*;
+
+    struct FailingIdAllocator;
+
+    #[async_trait]
+    impl IdAllocator for FailingIdAllocator {
+        fn alloc_id(&self, _count: usize) -> Result<Vec<u64>> {
+            Err(Error::ErrAllocId("test: alloc id timeout".to_string()))
+        }
+
+        async fn alloc_id_async(&self, _count: usize) -> Result<Vec<u64>> {
+            Err(Error::ErrAllocId("test: alloc id timeout".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_id_allocator_returns_error_on_alloc_failure() {
+        let allocator = Arc::new(FailingIdAllocator);
+        let mut local = LocalIdAllocator::new(allocator, vec![]);
+        let result = local.alloc_id().await;
+        assert!(result.is_err());
+
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("alloc id"),
+            "unexpected error: {}",
+            err_msg
+        );
+    }
 
     #[test]
     fn test_compaction_request_gc_safe_point_serde_compatibility() {

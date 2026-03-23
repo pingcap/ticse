@@ -143,8 +143,22 @@ flock /tmp/stn-tests-cargo.lock -c '<command>'
 
 ### Ported
 
+- `components/kvengine/src/compaction.rs`: added `test_local_id_allocator_returns_error_on_alloc_failure` using a failing `IdAllocator` mock against current `LocalIdAllocator`.
+- `components/rfstore/src/store/read.rs`: added `test_localreader_direct_snapshot_sets_term` and updated `LocalReader::get_snapshot` fast-path to propagate snapshot term.
+- `components/rfstore/src/store/rlog/mod.rs`: added `test_custom_raft_log_display`.
 ### Already Covered
+- `txn_types` missing list from `.codex/tests.md` is already present in current `components/txn_types/src/*`.
+- `kvengine::test_l0table_ignore_lock` is already covered by current `test_l0table_write_cf_only` in `components/kvengine/src/tests/mod.rs`.
+- `load_data::test_group_ssts_by_table_id` is covered by current range-prefix grouping tests over the renamed API `group_ssts_by_range_prefix`.
+- `rfengine::test_find_offload_index` already exists in current `components/rfengine/src/peers.rs`.
 
 ### TODO Pending Feature
 
+- `kvengine::test_builder_set_l0_version` cannot be ported: current `components/kvengine/src/table/sstable/builder.rs` has no `Builder::set_l0_version` or `l0_version` field.
+- `kvengine::test_get_access_details` cannot be ported: current branch has no `get_access_details` API in kvengine snapshot access path.
+- `test_pd_client::test_gc_states` cannot be ported: current `components/test_pd_client/src/pd.rs` lacks `GcState`/`ClusterGcStates` plumbing and `get_all_keyspaces_gc_states`.
+- `rfstore::test_update_gc_safe_point_avoiding_concurrent_running` cannot be ported: dedicated test file `components/rfstore/src/store/tests/test_pd_worker.rs` has no current-branch counterpart.
+- `native_br` limiter/consistency tests from dedicated cannot be ported directly: current branch lacks dedicated symbols (`ByteLimiter`, `check_backup_meta_consistency`).
+- `rfengine::test_flush_chunk_interval::*` cannot be ported: current DFS worker config lacks `flush_chunk_interval` behavior/symbols present on dedicated.
 ### Issues / Fixes
+- Limited this worker to tests that map to current implementation; skipped larger dedicated-only feature surfaces rather than adding broken stubs.
