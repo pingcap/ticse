@@ -567,7 +567,7 @@ slog-term = { version = "2.4", default-features = true }
 slog_derive = { version = "0.2", default-features = true }
 smallvec = { version = "1.4", default-features = true }
 snmalloc-rs = { version = "0.2", default-features = true }
-sqlx = { version = "0.5", features = ["bigdecimal", "chrono", "mysql", "runtime-tokio-rustls"], default-features = true }
+sqlx = { version = "0.8", features = ["bigdecimal", "chrono", "mysql", "runtime-tokio-rustls"], default-features = true }
 stable_deref_trait = { version = "1.2.0", default-features = true }
 static_assertions = { version = "1.0", features = ["nightly"], default-features = true }
 structopt = { version = "0.3", default-features = true }
