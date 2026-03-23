@@ -21,6 +21,7 @@ snmalloc = ["tikv_alloc/snmalloc"]
 portable = ["engine_rocks/portable"]
 sse = ["engine_rocks/sse"]
 mem-profiling = ["tikv_alloc/mem-profiling"]
+external-jemalloc = ["tikv_alloc/external-jemalloc"]
 failpoints = [
   "fail/failpoints",
   "raftstore/failpoints",
