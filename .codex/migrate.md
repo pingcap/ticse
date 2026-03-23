@@ -103,12 +103,41 @@ flock /tmp/stn-tests-cargo.lock -c '<command>'
 ## Worker C
 
 ### Ported
+- `components/cloud_worker/src/lib.rs`
+  - Added `test_cop_cache_size_default` and `test_cop_cache_size_override`.
+  - Ported dedicated cache-size test intent against current branch field `cop_block_cache_size`.
 
 ### Already Covered
 
 ### TODO Pending Feature
+- `cloud_encryption` tests from `.codex/tests.md` (6):
+  - `tests::test_encryption_key_manager`
+  - `tests::test_encryption_meta_roundtrip`
+  - `tests::test_get_or_decrypt_master_key`
+  - `tests::test_kms_vendor_parse`
+  - `tests::test_master_key_gen`
+  - `tests::test_unencrypted_key`
+  - Blocked by missing current implementation in `components/cloud_encryption/src/lib.rs`:
+    no `KmsVendor`, `EncryptionKeyManager`, `get_or_decrypt_master_key`,
+    or encryption-meta parsing helpers.
+- `cloud_server` / `test_cloud_server` / `cse-ctl` encryption-meta and profile tests from `.codex/tests.md`:
+  - `status_server::encryption_meta_gen_tests::*`
+  - `status_server::profile::tests::*`
+  - `status_server::tests::test_cloud_status_service_tls_resumption`
+  - `tests::test_get_encryption_meta_by_region_unencrypted_returns_no_content`
+  - `cse-ctl` encryption CLI tests
+  - Blocked by missing files in current branch:
+    `components/cloud_server/src/status_server/encryption_meta.rs`,
+    `components/cloud_server/src/status_server/encryption_meta_gen_tests.rs`,
+    `components/cloud_server/src/status_server/encryption_meta_sync.rs`,
+    `components/cloud_server/src/status_server/profile.rs`,
+    `cmd/cse-ctl/src/encryption.rs`.
+- `cloud_worker::worker_limiter::tests::test_coprocessor_limiter_with_zero_keyspace_factor`:
+  - Not ported because zero keyspace factor disable semantics are absent in current branch.
+  - Current config validation rejects non-positive keyspace factor and limiter path always enforces at least `MIN_CONCURRENCY`.
 
 ### Issues / Fixes
+- No build or test command run in this worker by design (per migration coordination rule).
 
 ## Worker D
 
