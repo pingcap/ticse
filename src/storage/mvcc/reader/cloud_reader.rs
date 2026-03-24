@@ -250,7 +250,7 @@ impl CloudReader {
     ) -> Result<Option<UserMeta>> {
         match (start_ts, max_allowed_write) {
             (Some(start_ts), None) => self.check_self_rollback(key, start_ts),
-            _ => self.scan_extra_cf_for_write_conflict(key, start_ts, max_allowed_write),
+            _ => self.scan_extra_cf_for_write_conflict_pruned(key, start_ts, max_allowed_write),
         }
     }
 
@@ -274,9 +274,59 @@ impl CloudReader {
         Ok(user_meta.is_rollback().then_some(user_meta))
     }
 
-    /// Scan EXTRA_CF for write conflicts.
+    /// Reference implementation: scan the full EXTRA_CF key history without
+    /// dataset pruning. Kept explicit for future shadow validation and fallback.
+    ///
+    /// Does NOT check self-rollback — the caller is expected to handle that
+    /// separately before invoking this method (same as `_pruned`).
+    ///
+    /// Note: uses `SnapAccess::new_iterator` (outer-key API), so `key()` and
+    /// `starts_with` operate on outer keys directly — unlike `_pruned` which
+    /// operates on inner keys via the lower-level `table::Iterator`.
+    #[allow(dead_code)]
+    fn scan_extra_cf_for_write_conflict_full(
+        &mut self,
+        key: &Key,
+        threshold: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        let raw_key = key.to_raw()?;
+        // High-level iterator: keys are outer keys (no inner-key prefix).
+        let mut extra_iter = self
+            .snapshot
+            .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
+        extra_iter.seek(&raw_key);
+
+        while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
+            if extra_iter.key().len() != raw_key.len() + 8 {
+                error!(
+                    "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
+                    raw_key.len(),
+                    raw_key.len() + 8,
+                    extra_iter.key().len(),
+                    log_wrappers::Value::key(raw_key.as_slice()),
+                    log_wrappers::Value::value(extra_iter.key())
+                );
+            }
+
+            // High-level iterator exposes `meta()` directly; equivalent to
+            // `value().is_deleted()` in the low-level table::Iterator API.
+            if kvengine::table::is_deleted(extra_iter.meta()) {
+                extra_iter.next();
+                continue;
+            }
+
+            let um = UserMeta::from_slice(extra_iter.user_meta());
+            if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
+                return Ok(Some(um));
+            }
+            extra_iter.next();
+        }
+        Ok(None)
+    }
+
+    /// Scan EXTRA_CF for write conflicts using pruned iterator sources.
     /// Returns immediately upon finding the first conflict.
-    fn scan_extra_cf_for_write_conflict(
+    fn scan_extra_cf_for_write_conflict_pruned(
         &mut self,
         key: &Key,
         start_ts: Option<TimeStamp>,
