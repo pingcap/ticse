@@ -134,7 +134,7 @@ where
         region: &Region,
         bucket_ranges: Option<Vec<BucketRange>>,
     ) {
-        let _ = self.router.send(
+        self.router.send(
             region.get_id(),
             CasualMessage::RefreshRegionBuckets {
                 region_epoch: region.get_region_epoch().clone(),

@@ -569,6 +569,7 @@ pub(crate) struct Peer {
     pub(crate) last_bucket_update_meta_sequence: u64,
 
     pub(crate) buckets: Option<BucketStat>,
+    pub(crate) last_region_buckets: Option<BucketStat>,
     pub(crate) bucket_version: u64,
 
     pub(crate) pending_merge_state: Option<MergeState>,
@@ -716,6 +717,7 @@ impl Peer {
             lead_transferee: raft::INVALID_ID,
             last_bucket_update_meta_sequence: 0,
             buckets: None,
+            last_region_buckets: None,
             bucket_version: 0,
             pending_merge_state: None,
             want_rollback_merge_peers: Default::default(),

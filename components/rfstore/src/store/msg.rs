@@ -812,10 +812,12 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::ClearColumnar => {
                 write!(fmt, "clear columnar",)
             }
-            CasualMessage::RefreshRegionBuckets {
-                region_epoch, ..
-            } => {
-                write!(fmt, "refresh region buckets version={}", region_epoch.version)
+            CasualMessage::RefreshRegionBuckets { region_epoch, .. } => {
+                write!(
+                    fmt,
+                    "refresh region buckets version={}",
+                    region_epoch.version
+                )
             }
             CasualMessage::TriggerRefreshShardStates => {
                 write!(fmt, "trigger refresh shard states")
