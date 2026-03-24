@@ -248,10 +248,19 @@ impl CloudReader {
         start_ts: Option<TimeStamp>,
         max_allowed_write: Option<TimeStamp>,
     ) -> Result<Option<UserMeta>> {
-        match (start_ts, max_allowed_write) {
-            (Some(start_ts), None) => self.check_self_rollback(key, start_ts),
-            _ => self.scan_extra_cf_for_write_conflict_pruned(key, start_ts, max_allowed_write),
+        if let Some(start_ts) = start_ts
+            && let Some(user_meta) = self.check_self_rollback(key, start_ts)?
+        {
+            return Ok(Some(user_meta));
         }
+
+        let Some(threshold) = max_allowed_write else {
+            return Ok(None);
+        };
+
+        // Future rollout work can compare the pruned result against
+        // `scan_extra_cf_for_write_conflict_full` here before returning.
+        self.scan_extra_cf_for_write_conflict_pruned(key, threshold)
     }
 
     /// Check for self-rollback using point lookup optimization.
@@ -329,19 +338,8 @@ impl CloudReader {
     fn scan_extra_cf_for_write_conflict_pruned(
         &mut self,
         key: &Key,
-        start_ts: Option<TimeStamp>,
-        max_allowed_write: Option<TimeStamp>,
+        threshold: TimeStamp,
     ) -> Result<Option<UserMeta>> {
-        if let Some(start_ts) = start_ts
-            && let Some(user_meta) = self.check_self_rollback(key, start_ts)?
-        {
-            return Ok(Some(user_meta));
-        }
-
-        let Some(threshold) = max_allowed_write else {
-            return Ok(None);
-        };
-
         let raw_key = key.to_raw()?;
         let raw_inner_key = InnerKey::from_outer_key(&raw_key);
         let mut prune_stats = kvengine::read::TsFilterStats::default();
