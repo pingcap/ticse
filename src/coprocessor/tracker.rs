@@ -363,6 +363,23 @@ impl<E: Engine> Tracker<E> {
             .get(self.req_tag)
             .processed_keys
             .observe(total_storage_stats.write.processed_keys as f64);
+        let request_source = self.req_ctx.context.get_request_source();
+        COPR_REQUEST_SOURCE_SCAN_KEYS
+            .with_label_values(&[request_source, self.req_tag.get_str(), "total"])
+            .inc_by(total_storage_stats.write.total_op_count() as u64);
+        COPR_REQUEST_SOURCE_SCAN_KEYS
+            .with_label_values(&[request_source, self.req_tag.get_str(), "processed_keys"])
+            .inc_by(total_storage_stats.write.processed_keys as u64);
+        for (cf, details) in total_storage_stats.details() {
+            for (tag, count) in details {
+                if count == 0 {
+                    continue;
+                }
+                COPR_REQUEST_SOURCE_SCAN_DETAILS
+                    .with_label_values(&[request_source, self.req_tag.get_str(), cf, tag])
+                    .inc_by(count as u64);
+            }
+        }
 
         tls_collect_scan_details(self.req_tag, &total_storage_stats);
 

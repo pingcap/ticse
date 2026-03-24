@@ -45,6 +45,18 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+    pub static ref REQUEST_SOURCE_IMPORT_KEYS: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_import_keys_total",
+        "Number of importer keys processed by request source",
+        &["source", "type"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_IMPORT_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_import_bytes_total",
+        "Number of importer bytes processed by request source",
+        &["source", "stage"]
+    )
+    .unwrap();
     pub static ref IMPORTER_DOWNLOAD_DURATION: HistogramVec = register_histogram_vec!(
         "tikv_import_download_duration",
         "Bucketed histogram of importer download duration",

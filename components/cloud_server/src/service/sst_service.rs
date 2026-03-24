@@ -154,6 +154,7 @@ where
         label: &'static str,
         ssts: Vec<SstMeta>,
     ) -> impl Future<Output = Result<IngestResponse>> {
+        let request_source = context.get_request_source().to_owned();
         let header = make_request_header(context);
         let snapshot_res = Self::async_snapshot(self.router.clone(), header.clone());
         let router = self.router.clone();
@@ -213,6 +214,24 @@ where
                 pb_error_inc(label, header.get_error());
                 resp.set_error(header.take_error());
             } else {
+                let (imported_keys, imported_bytes) =
+                    ssts.iter().fold((0u64, 0u64), |(keys, bytes), sst| {
+                        let next_bytes = if sst.total_bytes > 0 {
+                            sst.total_bytes
+                        } else {
+                            sst.get_length()
+                        };
+                        (
+                            keys.saturating_add(sst.total_kvs),
+                            bytes.saturating_add(next_bytes),
+                        )
+                    });
+                REQUEST_SOURCE_IMPORT_KEYS
+                    .with_label_values(&[request_source.as_str(), "ingest"])
+                    .inc_by(imported_keys);
+                REQUEST_SOURCE_IMPORT_BYTES
+                    .with_label_values(&[request_source.as_str(), "ingest"])
+                    .inc_by(imported_bytes);
                 for sst in ssts.iter() {
                     if let Err(e) = importer.delete(sst) {
                         warn!("Fail to clean ingested sst file {:?}, err {:?}", sst, e);

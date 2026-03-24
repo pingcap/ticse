@@ -592,6 +592,18 @@ lazy_static! {
     .unwrap();
     pub static ref KV_COMMAND_KEYWRITE_HISTOGRAM_VEC: KvCommandKeysWrittenVec =
         auto_flush_from!(KV_COMMAND_KEYWRITE_HISTOGRAM, KvCommandKeysWrittenVec);
+    pub static ref REQUEST_SOURCE_WRITE_KEYS: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_write_keys_total",
+        "Total written keys by request source",
+        &["source", "type"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_WRITE_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_write_bytes_total",
+        "Total written bytes by request source",
+        &["source", "type"]
+    )
+    .unwrap();
     pub static ref REQUEST_EXCEED_BOUND: IntCounter = register_int_counter!(
         "tikv_request_exceed_bound",
         "Counter of request exceed bound"

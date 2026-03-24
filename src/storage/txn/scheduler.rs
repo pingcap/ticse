@@ -212,6 +212,7 @@ struct TaskContext {
     write_bytes: usize,
     keyspace_id: u32,
     tag: CommandKind,
+    source: String,
     // How long it waits on latches.
     // latch_timer: Option<Instant>,
     latch_timer: Instant,
@@ -241,6 +242,7 @@ impl TaskContext {
         } else {
             0
         };
+        let source = task.cmd.ctx().get_request_source().to_owned();
 
         TaskContext {
             task: Some(task),
@@ -252,6 +254,7 @@ impl TaskContext {
             write_bytes,
             keyspace_id,
             tag,
+            source,
             latch_timer: Instant::now(),
             _cmd_timer: CmdTimer {
                 tag,
@@ -1135,6 +1138,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         cid: u64,
         pr: Option<ProcessResult>,
         result: EngineResult<()>,
+        rows: usize,
         lock_guards: Vec<KeyHandleGuard>,
         pipelined: bool,
         async_apply_prewrite: bool,
@@ -1175,6 +1179,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let tctx = self.inner.dequeue_task_context(cid);
+        if result.is_ok() {
+            REQUEST_SOURCE_WRITE_KEYS
+                .with_label_values(&[tctx.source.as_str(), tag.get_str()])
+                .inc_by(rows as u64);
+            REQUEST_SOURCE_WRITE_BYTES
+                .with_label_values(&[tctx.source.as_str(), tag.get_str()])
+                .inc_by(tctx.write_bytes as u64);
+        }
 
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
         // If pipelined pessimistic lock or async apply prewrite takes effect, it's not
@@ -1630,6 +1642,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 cid,
                 pr,
                 Ok(()),
+                rows,
                 lock_guards,
                 false,
                 false,
@@ -1669,6 +1682,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 cid,
                 pr,
                 Ok(()),
+                rows,
                 lock_guards,
                 false,
                 false,
@@ -1900,6 +1914,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         cid,
                         pr,
                         res,
+                        rows,
                         lock_guards,
                         pipelined,
                         is_async_apply_prewrite,
