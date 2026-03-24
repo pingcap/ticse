@@ -48,10 +48,12 @@ use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::{Feature, FeatureGate};
 use raftstore::{
     RegionInfoAccessor,
-    coprocessor::RegionInfoProvider,
     store::{FlowStatsReporter, TxnExt},
 };
-use resource_metering::{FutureExt, ResourceTagFactory};
+use resource_metering::{
+    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_logical_write_bytes,
+    record_network_in_bytes,
+};
 use smallvec::{SmallVec, smallvec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
@@ -64,8 +66,8 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 use tracker::{
-    TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx,
-    set_tls_tracker_token,
+    GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
+    set_tls_trace_ctx, set_tls_tracker_token,
 };
 use txn_types::TimeStamp;
 
@@ -1449,9 +1451,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
 
             fail_point!("scheduler_process");
+            GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
+                record_network_in_bytes(tracker.metrics.grpc_req_size);
+            });
             if task.cmd.readonly() {
                 self.process_read(snapshot, task, &mut statistics).await;
+                record_logical_read_bytes(statistics.processed_size as u64);
             } else {
+                record_logical_write_bytes(task.cmd.write_bytes() as u64);
                 self.process_write(snapshot, task, &mut statistics).await;
             };
             tls_collect_scan_details(tag.get_str(), &statistics);
