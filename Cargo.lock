@@ -5105,7 +5105,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/Connor1996/kvproto?branch=scan-detail-ia-read-stats#4a7f5452b9f9e9a7c1a355fcb2ca1795f50ead85"
+source = "git+https://github.com/Connor1996/kvproto?branch=pingcap-scan-detail-ia-read-stats#5f34449f80605edd6ebb6b0d49ac03088b75d099"
 dependencies = [
  "bytes",
  "futures 0.3.28",
