@@ -35,8 +35,9 @@ use crate::{
         util::{LocalStore, new_local_store},
     },
     metrics::{
-        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_READ_SEGMENT_CACHE_MISS,
-        ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM, ENGINE_IA_SMALL_QUEUE_CAPACITY,
+        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_READ_SEGMENT_CACHE_HIT,
+        ENGINE_IA_READ_SEGMENT_CACHE_MISS, ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM,
+        ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
     table::{Error, Result, file::FdCache},
     try_some,
@@ -132,8 +133,10 @@ impl Drop for ReadSegmentStatsCollector {
         };
 
         let elapsed = self.start_time.saturating_elapsed();
-        ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
-        if !cache_hit {
+        if cache_hit {
+            ENGINE_IA_READ_SEGMENT_CACHE_HIT.inc();
+        } else {
+            ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
             ENGINE_IA_READ_SEGMENT_CACHE_MISS.inc();
         }
         debug!(
@@ -144,20 +147,20 @@ impl Drop for ReadSegmentStatsCollector {
         );
         let read_segment_nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
         with_tls_tracker(|tracker| {
-            tracker.metrics.ia_read_segment_count =
-                tracker.metrics.ia_read_segment_count.saturating_add(1);
-            tracker.metrics.ia_read_segment_bytes = tracker
-                .metrics
-                .ia_read_segment_bytes
-                .saturating_add(self.ident.size());
-            tracker.metrics.ia_read_segment_nanos = tracker
-                .metrics
-                .ia_read_segment_nanos
-                .saturating_add(read_segment_nanos);
             if cache_hit {
                 tracker.metrics.ia_cache_hit_count =
                     tracker.metrics.ia_cache_hit_count.saturating_add(1);
             } else {
+                tracker.metrics.ia_read_segment_count =
+                    tracker.metrics.ia_read_segment_count.saturating_add(1);
+                tracker.metrics.ia_read_segment_bytes = tracker
+                    .metrics
+                    .ia_read_segment_bytes
+                    .saturating_add(self.ident.size());
+                tracker.metrics.ia_read_segment_nanos = tracker
+                    .metrics
+                    .ia_read_segment_nanos
+                    .saturating_add(read_segment_nanos);
                 tracker.metrics.ia_cache_miss_count =
                     tracker.metrics.ia_cache_miss_count.saturating_add(1);
             }
@@ -586,10 +589,11 @@ impl IaManagerCore {
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
-        let total = ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.get_sample_count();
+        let hit = ENGINE_IA_READ_SEGMENT_CACHE_HIT.get();
         let miss = ENGINE_IA_READ_SEGMENT_CACHE_MISS.get();
+        let total = hit + miss;
         if total > 0 {
-            (total - miss) as f64 / total as f64
+            hit as f64 / total as f64
         } else {
             0.0
         }
