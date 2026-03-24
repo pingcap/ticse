@@ -82,12 +82,16 @@ use kvproto::{
     pdpb::QueryKind,
 };
 use pd_client::FeatureGate;
+use protobuf::Message;
 use raftstore::{
     RegionInfoAccessor,
     store::{ReadStats, TxnExt, WriteStats, util::build_key_range},
 };
 use rand::prelude::*;
-use resource_metering::{FutureExt, ResourceTagFactory};
+use resource_metering::{
+    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_network_in_bytes,
+    record_network_out_bytes,
+};
 use tikv_kv::{OnAppliedCb, SnapshotExt};
 use tikv_util::{
     future::try_poll,
@@ -559,159 +563,163 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::get;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
+        let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
+            &ctx,
+            vec![(key.as_encoded().to_vec(), key.as_encoded().to_vec())],
+        );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
 
         let quota_limiter = self.quota_limiter.clone();
         let mut sample = quota_limiter.new_sample(true);
 
-        tls_collect_query(
-            ctx.get_region_id(),
-            ctx.get_peer(),
-            key.as_encoded(),
-            key.as_encoded(),
-            false,
-            QueryKind::Get,
-        );
-        self.maybe_flush_read_stats();
-
-        KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
-        SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
-            .get(priority_tag)
-            .inc();
-        let mut engine = self.engine.clone();
-        let read_pool = self.read_pool.clone();
-        let task_id = thread_rng().next_u64();
-        async move {
-            Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
-
-            let command_duration = Instant::now();
-
-            // The bypass_locks and access_locks set will be checked at most once.
-            // `TsSet::vec` is more efficient here.
-            let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
-
-            let snap_ctx = prepare_snap_ctx(
-                &ctx,
-                iter::once(&key),
-                start_ts,
-                &bypass_locks,
-                &concurrency_manager,
-                CMD,
-            )?;
-            let snapshot = Self::snapshot(&mut engine, snap_ctx).await?;
-            let is_sync = snapshot.is_sync();
-            let task = async move {
-                let begin_instant = Instant::now();
-                let stage_snap_recv_ts = begin_instant;
-                let buckets = snapshot.ext().get_buckets();
-                let mut statistics = Statistics::default();
-                let result = {
-                    let snap_store = CloudStore::new(
-                        snapshot,
-                        start_ts.into_inner(),
-                        bypass_locks,
-                        !ctx.get_not_fill_cache(),
-                    );
-                    let res = if snap_store.is_sync() {
-                        let _guard = sample.observe_cpu();
-                        snap_store.get(&key, &mut statistics)
-                    } else {
-                        let (cpu_time, res) = sample
-                            .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
-                            .await;
-                        sample.add_cpu_time(cpu_time);
-                        res
-                    };
-                    // map storage::txn::Error -> storage::Error
-                    res.map_err(Error::from).inspect(|_| {
-                        KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
-                    })
-                };
-                metrics::tls_collect_scan_details(CMD, &statistics);
-                metrics::tls_collect_read_flow(
+        let res = self.read_pool.spawn_handle(
+            async move {
+                let stage_scheduled_ts = Instant::now();
+                tls_collect_query(
                     ctx.get_region_id(),
-                    Some(key.as_encoded()),
-                    Some(key.as_encoded()),
-                    &statistics,
-                    buckets.as_ref(),
+                    ctx.get_peer(),
+                    key.as_encoded(),
+                    key.as_encoded(),
+                    false,
+                    QueryKind::Get,
                 );
-                let now = Instant::now();
-                SCHED_PROCESSING_READ_HISTOGRAM_STATIC
-                    .get(CMD)
-                    .observe(duration_to_sec(
-                        now.saturating_duration_since(begin_instant),
-                    ));
-                SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
-                    now.saturating_duration_since(command_duration),
-                ));
+                with_tls_tracker(|tracker| {
+                    record_network_in_bytes(tracker.metrics.grpc_req_size);
+                });
 
-                let read_bytes = key.len()
-                    + result
+                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
+                    .get(priority_tag)
+                    .inc();
+
+                Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
+
+                let command_duration = Instant::now();
+
+                // The bypass_locks and access_locks set will be checked at most once.
+                // `TsSet::vec` is more efficient here.
+                let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
+
+                let snap_ctx = prepare_snap_ctx(
+                    &ctx,
+                    iter::once(&key),
+                    start_ts,
+                    &bypass_locks,
+                    &concurrency_manager,
+                    CMD,
+                )?;
+                let snapshot =
+                    Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx)).await?;
+
+                {
+                    let begin_instant = Instant::now();
+                    let stage_snap_recv_ts = begin_instant;
+                    let buckets = snapshot.ext().get_buckets();
+                    let mut statistics = Statistics::default();
+                    let result = {
+                        let snap_store = CloudStore::new(
+                            snapshot,
+                            start_ts.into_inner(),
+                            bypass_locks,
+                            !ctx.get_not_fill_cache(),
+                        );
+                        let res = if snap_store.is_sync() {
+                            let _guard = sample.observe_cpu();
+                            snap_store.get(&key, &mut statistics)
+                        } else {
+                            let (cpu_time, res) = sample
+                                .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
+                                .await;
+                            sample.add_cpu_time(cpu_time);
+                            res
+                        };
+                        // map storage::txn::Error -> storage::Error
+                        res.map_err(Error::from).map(|r| {
+                            KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
+                            r
+                        })
+                    };
+                    metrics::tls_collect_scan_details(CMD, &statistics);
+                    metrics::tls_collect_read_flow(
+                        ctx.get_region_id(),
+                        Some(key.as_encoded()),
+                        Some(key.as_encoded()),
+                        &statistics,
+                        buckets.as_ref(),
+                    );
+                    let now = Instant::now();
+                    SCHED_PROCESSING_READ_HISTOGRAM_STATIC
+                        .get(CMD)
+                        .observe(duration_to_sec(
+                            now.saturating_duration_since(begin_instant),
+                        ));
+                    SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
+                        now.saturating_duration_since(command_duration),
+                    ));
+
+                    let result_len = result
                         .as_ref()
                         .unwrap_or(&None)
                         .as_ref()
                         .map_or(0, |v| v.len());
-                sample.add_read_bytes(read_bytes);
-                let quota_delay = quota_limiter.consume_sample(sample, true).await;
-                if !quota_delay.is_zero() {
-                    TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                        .get(CMD)
-                        .inc_by(quota_delay.as_micros() as u64);
+                    record_network_out_bytes(result_len as u64);
+                    let read_bytes = key.len() + result_len;
+                    sample.add_read_bytes(read_bytes);
+                    let quota_delay = quota_limiter.consume_sample(sample, true).await;
+                    if !quota_delay.is_zero() {
+                        TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                            .get(CMD)
+                            .inc_by(quota_delay.as_micros() as u64);
+                    }
+
+                    let stage_finished_ts = Instant::now();
+                    let schedule_wait_time =
+                        stage_scheduled_ts.saturating_duration_since(stage_begin_ts);
+                    let snapshot_wait_time =
+                        stage_snap_recv_ts.saturating_duration_since(stage_scheduled_ts);
+                    let wait_wall_time =
+                        stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
+                    let process_wall_time =
+                        stage_finished_ts.saturating_duration_since(stage_snap_recv_ts);
+                    let latency_stats = StageLatencyStats {
+                        schedule_wait_time_ns: schedule_wait_time.as_nanos() as u64,
+                        snapshot_wait_time_ns: snapshot_wait_time.as_nanos() as u64,
+                        wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
+                        process_wall_time_ns: process_wall_time.as_nanos() as u64,
+                    };
+                    with_tls_tracker(|tracker| {
+                        tracker.metrics.read_pool_schedule_wait_nanos =
+                            schedule_wait_time.as_nanos() as u64;
+                    });
+                    record_logical_read_bytes(statistics.processed_size as u64);
+                    txn_debug!(trace_event::types::Category::ReqResp,
+                        "Storage::get result";
+                        "key" => %key,
+                        "start_ts" => ?start_ts,
+                        "keyspace_id" => ctx.get_keyspace_id(),
+                        "request_source" => %ctx.get_request_source(),
+                        "region_id" => ctx.get_region_id(),
+                        "peer_id" => ctx.get_peer().get_id(),
+                        "term" => ctx.get_term(),
+                        "result" => ?result.as_ref().map(|v| v.as_ref().map(|val| log_wrappers::Value::value(val)))
+                    );
+                    Ok((
+                        result?,
+                        KvGetStatistics {
+                            stats: statistics,
+                            latency_stats,
+                        },
+                    ))
                 }
-
-                let stage_finished_ts = Instant::now();
-                let snapshot_wait_time =
-                    stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
-                let wait_wall_time = stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
-                let process_wall_time =
-                    stage_finished_ts.saturating_duration_since(stage_snap_recv_ts);
-                let latency_stats = StageLatencyStats {
-                    schedule_wait_time_ns: 0,
-                    snapshot_wait_time_ns: snapshot_wait_time.as_nanos() as u64,
-                    wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
-                    process_wall_time_ns: process_wall_time.as_nanos() as u64,
-                };
-                txn_debug!(
-                    trace_event::types::Category::ReqResp,
-                    "Storage::get result";
-                    "key" => %key,
-                    "start_ts" => ?start_ts,
-                    "keyspace_id" => ctx.get_keyspace_id(),
-                    "request_source" => %ctx.get_request_source(),
-                    "region_id" => ctx.get_region_id(),
-                    "peer_id" => ctx.get_peer().get_id(),
-                    "term" => ctx.get_term(),
-                    "result" => ?result.as_ref().map(|v| v.as_ref().map(|val| log_wrappers::Value::value(val)))
-                );
-                Ok((
-                    result?,
-                    KvGetStatistics {
-                        stats: statistics,
-                        latency_stats,
-                    },
-                ))
-            };
-            if is_sync {
-                task.await
-            } else {
-                read_pool
-                    .spawn_handle(task, priority, task_id)
-                    .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
-                    .await?
             }
-        }
-    }
-
-    fn maybe_flush_read_stats(&self) {
-        if let Some(read_stats) = tls_maybe_take_read_stats() {
-            let _ = self.read_pool.spawn(
-                async move {
-                    tls_merge_read_stats(read_stats);
-                },
-                CommandPri::Normal,
-                thread_rng().next_u64(),
-            );
+            .in_resource_metering_tag(resource_tag),
+            priority,
+            thread_rng().next_u64(),
+        );
+        async move {
+            res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
+                .await?
         }
     }
 
@@ -773,6 +781,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         false,
                         QueryKind::Get,
                     );
+                    record_network_in_bytes(req.get_key().len() as u64);
 
                     Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
 
@@ -852,6 +861,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     cloud_store.get_async(&key, &mut stat).await
                                 };
                                 statistics.add(&stat);
+                                let value_size = v
+                                    .as_ref()
+                                    .map_or(0, |v| v.as_ref().map_or(0, |v1| v1.len()) as u64);
+                                record_network_out_bytes(value_size);
+                                record_logical_read_bytes(stat.processed_size as u64);
                                 consumer.consume(
                                     id,
                                     v.map_err(|e| Error::from(e)).map(|v| (v, stat)),
@@ -883,7 +897,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 .await?
         }
     }
-
     /// Get values of a set of keys in a batch from the snapshot.
     ///
     /// Only writes that are committed before `start_ts` are visible.
@@ -931,6 +944,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     key_ranges,
                     QueryKind::Get,
                 );
+                with_tls_tracker(|tracker| {
+                    record_network_in_bytes(tracker.metrics.grpc_req_size);
+                });
 
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
@@ -1009,6 +1025,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
                                 .get(CMD)
                                 .observe(kv_pairs.len() as f64);
+                            record_network_out_bytes(kv_pairs.iter().fold(0u64, |acc, r| {
+                                acc + r.as_ref().map_or(0, |(k, v)| k.len() + v.len()) as u64
+                            }));
                             kv_pairs
                         });
                         (result, stats)
@@ -1054,6 +1073,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
                         process_wall_time_ns: process_wall_time.as_nanos() as u64,
                     };
+                    record_logical_read_bytes(stats.processed_size as u64);
                     txn_debug!(trace_event::types::Category::ReqResp,
                         "Storage::batch_get result";
                         "keys_count" => keys_count,
@@ -1153,6 +1173,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         reverse_scan,
                         QueryKind::Scan,
                     );
+                    with_tls_tracker(|tracker| {
+                        record_network_in_bytes(tracker.metrics.grpc_req_size);
+                    });
                 }
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
@@ -1275,6 +1298,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                     let final_results = res.map_err(Error::from).map(|results| {
                         let result_count = results.len();
+                        record_network_out_bytes(results.iter().fold(0u64, |acc, r| {
+                            acc + r.as_ref().map_or(0, |(k, v)| k.len() + v.len()) as u64
+                        }));
+                        record_logical_read_bytes(statistics.processed_size as u64);
                         let final_results: Vec<Result<KvPair>> = results
                             .into_iter()
                             .map(|x| x.map_err(Error::from))
@@ -1374,6 +1401,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         false,
                         QueryKind::Scan,
                     );
+                    with_tls_tracker(|tracker| {
+                        record_network_in_bytes(tracker.metrics.grpc_req_size);
+                    });
                 }
 
                 KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
@@ -1467,7 +1497,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
                         now.saturating_duration_since(command_duration),
                     ));
-
+                    record_network_out_bytes(
+                        locks.iter().map(|l| l.compute_size()).sum::<u32>() as u64
+                    );
+                    record_logical_read_bytes(statistics.processed_size as u64);
                     Ok(locks)
                 };
                 txn_debug!(trace_event::types::Category::ReqResp,
