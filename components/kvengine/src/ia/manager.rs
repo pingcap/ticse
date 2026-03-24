@@ -161,8 +161,6 @@ impl Drop for ReadSegmentStatsCollector {
                     .metrics
                     .ia_read_segment_nanos
                     .saturating_add(read_segment_nanos);
-                tracker.metrics.ia_cache_miss_count =
-                    tracker.metrics.ia_cache_miss_count.saturating_add(1);
             }
         });
     }

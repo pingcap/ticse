@@ -331,13 +331,13 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         assert!(scan_detail_v2.get_ia_read_segment_bytes() > 0);
         assert!(scan_detail_v2.get_ia_read_segment_nanos() > 0);
         assert!(
-            scan_detail_v2.get_ia_cache_miss_count() + scan_detail_v2.get_ia_cache_hit_count() > 0
+            scan_detail_v2.get_ia_read_segment_count() + scan_detail_v2.get_ia_cache_hit_count()
+                > 0
         );
     } else {
         assert_eq!(scan_detail_v2.get_ia_read_segment_count(), 0);
         assert_eq!(scan_detail_v2.get_ia_read_segment_bytes(), 0);
         assert_eq!(scan_detail_v2.get_ia_read_segment_nanos(), 0);
-        assert_eq!(scan_detail_v2.get_ia_cache_miss_count(), 0);
         assert_eq!(scan_detail_v2.get_ia_cache_hit_count(), 0);
     }
 

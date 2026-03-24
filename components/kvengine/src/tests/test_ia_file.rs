@@ -221,7 +221,6 @@ fn test_ia_read_stats_follow_cache_state() {
 
     assert_eq!(first_metrics.ia_read_segment_count, 1);
     assert_eq!(first_metrics.ia_read_segment_bytes, expected_segment_bytes);
-    assert_eq!(first_metrics.ia_cache_miss_count, 1);
     assert_eq!(first_metrics.ia_cache_hit_count, 0);
 
     let token = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo {
@@ -250,7 +249,6 @@ fn test_ia_read_stats_follow_cache_state() {
     assert_eq!(second_metrics.ia_read_segment_count, 0);
     assert_eq!(second_metrics.ia_read_segment_bytes, 0);
     assert_eq!(second_metrics.ia_read_segment_nanos, 0);
-    assert_eq!(second_metrics.ia_cache_miss_count, 0);
     assert_eq!(second_metrics.ia_cache_hit_count, 1);
 }
 
@@ -300,7 +298,6 @@ fn test_ia_mmap_range_stats_follow_cache_state() {
 
     assert_eq!(first_metrics.ia_read_segment_count, 1);
     assert_eq!(first_metrics.ia_read_segment_bytes, expected_segment_bytes);
-    assert_eq!(first_metrics.ia_cache_miss_count, 1);
     assert_eq!(first_metrics.ia_cache_hit_count, 0);
 
     let token = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo {
@@ -329,7 +326,6 @@ fn test_ia_mmap_range_stats_follow_cache_state() {
     assert_eq!(second_metrics.ia_read_segment_count, 0);
     assert_eq!(second_metrics.ia_read_segment_bytes, 0);
     assert_eq!(second_metrics.ia_read_segment_nanos, 0);
-    assert_eq!(second_metrics.ia_cache_miss_count, 0);
     assert_eq!(second_metrics.ia_cache_hit_count, 1);
 }
 
@@ -391,6 +387,5 @@ fn test_ia_prefetch_and_read_track_only_remote_read_stats_once() {
 
     assert_eq!(metrics.ia_read_segment_count, 1);
     assert_eq!(metrics.ia_read_segment_bytes, expected_segment_bytes);
-    assert_eq!(metrics.ia_cache_miss_count, 1);
     assert_eq!(metrics.ia_cache_hit_count, 1);
 }

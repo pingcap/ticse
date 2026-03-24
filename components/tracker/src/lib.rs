@@ -43,7 +43,6 @@ impl Tracker {
         detail_v2.set_ia_read_segment_count(self.metrics.ia_read_segment_count);
         detail_v2.set_ia_read_segment_bytes(self.metrics.ia_read_segment_bytes);
         detail_v2.set_ia_read_segment_nanos(self.metrics.ia_read_segment_nanos);
-        detail_v2.set_ia_cache_miss_count(self.metrics.ia_cache_miss_count);
         detail_v2.set_ia_cache_hit_count(self.metrics.ia_cache_hit_count);
     }
 
@@ -162,7 +161,6 @@ pub struct RequestMetrics {
     pub ia_read_segment_count: u64,
     pub ia_read_segment_bytes: u64,
     pub ia_read_segment_nanos: u64,
-    pub ia_cache_miss_count: u64,
     pub ia_cache_hit_count: u64,
     pub pessimistic_lock_wait_nanos: u64,
     pub latch_wait_nanos: u64,

@@ -320,8 +320,6 @@ impl<E: Engine> Tracker<E> {
                         => tracker.metrics.ia_read_segment_bytes,
                     "perf_stats.ia_read_segment_nanos"
                         => tracker.metrics.ia_read_segment_nanos,
-                    "perf_stats.ia_cache_miss_count"
-                        => tracker.metrics.ia_cache_miss_count,
                     "perf_stats.ia_cache_hit_count"
                         => tracker.metrics.ia_cache_hit_count,
                 )
