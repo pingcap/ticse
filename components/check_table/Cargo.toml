@@ -8,26 +8,27 @@ publish = false
 
 [dependencies]
 api_version = { workspace = true }
-async-trait = "0.1"
-bytes = "1.0"
+async-trait = { workspace = true }
+bytes = { workspace = true }
 cloud_encryption = { workspace = true }
-farmhash = "1.1.5"
-futures = "0.3"
-hex = "0.4"
+farmhash = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
 kvengine = { workspace = true }
 kvproto = { workspace = true }
 native_br = { workspace = true }
 pd_client = { workspace = true }
-protobuf = "2.8"
+protobuf = { workspace = true }
 schema = { workspace = true }
 security = { workspace = true }
-serde = { version = "1.0", features = ["derive"] }
-serde_derive = "1.0"
-serde_json = "1.0"
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
-slog-term = "2.4"
+serde = { workspace = true }
+serde_derive = { workspace = true }
+serde_json = { workspace = true }
+slog = { workspace = true }
+slog-global = { workspace = true }
+slog-term = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.12", features = ["full"] }
+tokio = { workspace = true }
 txn_types = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

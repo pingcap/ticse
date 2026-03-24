@@ -211,7 +211,7 @@ pub fn fetch_stats() -> Result<Option<AllocStats>, Error> {
 /// will bring too many labels to the metric (and usually the memory usage
 /// should be evenly distributed among these threads).
 /// Fine-grained memory statistic is still available in the interface provided
-/// for `tikv-ctl`.
+/// for `cse-ctl`.
 fn trim_thread_suffix(s: &str) -> &str {
     s.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-')
 }

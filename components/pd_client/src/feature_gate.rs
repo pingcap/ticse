@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use semver::{SemVerError, Version};
+use semver::{Error as SemVerError, Version};
 
 /// The function assumes only major, minor and patch are considered, and they
 /// are all less than u16::MAX, which is 65535.

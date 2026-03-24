@@ -159,6 +159,18 @@ pub enum Error {
         output_file_id: u64,
     },
 
+    #[error(
+        "preprocess restore_shard rejected for region {}, log index {}, term {}",
+        .region_id,
+        .log_index,
+        .log_term
+    )]
+    PreprocessRestoreShardRejected {
+        region_id: u64,
+        log_index: u64,
+        log_term: u64,
+    },
+
     #[error("Key errors {0:?}")]
     KeyErrors(Vec<kvproto::kvrpcpb::KeyError>),
 }
@@ -329,6 +341,7 @@ impl ErrorCodeExt for Error {
             Error::TxnTypes(e) => e.error_code(),
             Error::IngestOverlap { .. } => error_code::raftstore::UNKNOWN,
             Error::CompactionOverlap { .. } => error_code::raftstore::UNKNOWN,
+            Error::PreprocessRestoreShardRejected { .. } => error_code::raftstore::UNKNOWN,
             Error::KeyErrors(_) => error_code::raftstore::UNKNOWN,
         }
     }

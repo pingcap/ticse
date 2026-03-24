@@ -10,7 +10,7 @@ use rfstore::{
     errors::Error as RfStoreError,
     store::{
         AffectMemtable, ApplyMsgs, Config, PeerTag, PreprocessContext, PreprocessRef,
-        RAFT_INIT_LOG_TERM, get_preprocess_cmd, rlog, state::RaftState,
+        PreprocessScene, RAFT_INIT_LOG_TERM, get_preprocess_cmd, rlog, state::RaftState,
     },
 };
 use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, warn};
@@ -287,14 +287,13 @@ impl<'a> RecoverTxnFileLocksContext<'a> {
     pub(crate) fn as_ref(&mut self) -> PreprocessContext<'_> {
         PreprocessContext {
             store_id: self.store_id,
-            kv: None,
             raft: self.raft,
             raft_wb: &mut self.raft_wb,
             remove_dependents: &mut self.remove_dependents,
             apply_msgs: &mut self.apply_msgs,
             cfg: &self.cfg,
-            router: None,
             destroying: &mut self.destroying,
+            scene: PreprocessScene::MergedEngine { router: None },
         }
     }
 }

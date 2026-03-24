@@ -109,6 +109,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -175,6 +176,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -458,6 +460,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -966,6 +969,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1144,6 +1148,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "txn_types",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -1197,6 +1202,7 @@ dependencies = [
  "online_config",
  "serde",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1395,6 +1401,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1480,6 +1487,9 @@ dependencies = [
 [[package]]
 name = "case_macros"
 version = "0.1.0"
+dependencies = [
+ "workspace-hack",
+]
 
 [[package]]
 name = "cast"
@@ -1524,6 +1534,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1601,6 +1612,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1688,6 +1700,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1870,6 +1883,7 @@ dependencies = [
  "tantivy",
  "tempfile",
  "tipb",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1889,6 +1903,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_util",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1904,6 +1919,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "sha2 0.9.1",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1989,7 +2005,7 @@ dependencies = [
  "slog",
  "slog-global",
  "sst_importer",
- "sysinfo 0.26.9",
+ "sysinfo",
  "tempfile",
  "thiserror 1.0.44",
  "tidb_query_common",
@@ -2010,6 +2026,7 @@ dependencies = [
  "uuid 0.8.2",
  "vlog",
  "walkdir",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -2026,7 +2043,7 @@ dependencies = [
  "cloud_server",
  "crc32c",
  "crc32fast",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "file_system",
  "flate2",
  "fs2",
@@ -2077,6 +2094,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2102,6 +2120,7 @@ dependencies = [
  "static_assertions",
  "thiserror 1.0.44",
  "tikv_alloc",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2120,6 +2139,7 @@ version = "0.1.0"
 dependencies = [
  "fxhash",
  "tikv_alloc",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2159,6 +2179,7 @@ dependencies = [
  "trace_event",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2548,6 +2569,7 @@ dependencies = [
  "toml",
  "txn_types",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -2725,16 +2747,6 @@ name = "dary_heap"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04d2cd9c18b9f454ed67da600630b021a8a80bf33f8c95896ab33aaf1c26b728"
-
-[[package]]
-name = "dashmap"
-version = "4.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e77a43b28d0668df09411cb0bc9a8c2adc40f9a048afe863e05fd43251e8e39c"
-dependencies = [
- "cfg-if 1.0.0",
- "num_cpus",
-]
 
 [[package]]
 name = "dashmap"
@@ -2941,12 +2953,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "doc-comment"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "923dea538cea0aa3025e8685b20d6ee21ef99c4f77e954a30febbaac5ec73a97"
-
-[[package]]
 name = "dotenv"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3102,6 +3108,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3123,6 +3130,7 @@ dependencies = [
  "slog-global",
  "structopt",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3162,6 +3170,7 @@ dependencies = [
  "toml",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3188,6 +3197,7 @@ dependencies = [
  "toml",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3290,6 +3300,7 @@ dependencies = [
  "raft",
  "serde",
  "tikv_alloc",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3385,6 +3396,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3426,6 +3438,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3521,6 +3534,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3848,6 +3862,7 @@ dependencies = [
  "lazy_static",
  "regex",
  "structopt",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3858,6 +3873,7 @@ dependencies = [
  "byteorder",
  "tidb_query_datatype",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3866,6 +3882,7 @@ version = "0.0.1"
 dependencies = [
  "afl",
  "fuzz-targets",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3874,6 +3891,7 @@ version = "0.0.1"
 dependencies = [
  "fuzz-targets",
  "honggfuzz",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3882,6 +3900,7 @@ version = "0.0.1"
 dependencies = [
  "fuzz-targets",
  "libfuzzer-sys",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3929,6 +3948,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -4162,6 +4182,7 @@ dependencies = [
  "strum 0.27.2",
  "strum_macros 0.27.2",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -4630,6 +4651,7 @@ dependencies = [
  "engine_traits",
  "kvproto",
  "raft",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -4850,6 +4872,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -4992,7 +5015,7 @@ dependencies = [
  "criterion 0.3.6",
  "crossbeam",
  "crossbeam-queue",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "dyn-clone",
  "engine_traits",
  "fail 0.5.0",
@@ -5063,8 +5086,9 @@ dependencies = [
  "txn_types",
  "url",
  "usearch",
+ "workspace-hack",
  "xorf",
- "zipf 7.0.0",
+ "zipf",
  "zstd-sys",
 ]
 
@@ -5074,12 +5098,13 @@ version = "0.0.1"
 dependencies = [
  "protobuf",
  "protobuf-codegen-pure",
+ "workspace-hack",
 ]
 
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#b336a102cdb4e0e737059627c4dc03c24f07f02c"
+source = "git+https://github.com/pingcap/kvproto.git#1ec7a9ff0fefe0f8614927a2d83e2280a8834487"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -5452,7 +5477,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cloud_encryption",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "encryption",
  "futures 0.3.28",
  "hex 0.4.3",
@@ -5483,6 +5508,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5509,6 +5535,7 @@ dependencies = [
  "slog",
  "slog-term",
  "tikv_alloc",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5699,6 +5726,7 @@ dependencies = [
  "slog-global",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5707,6 +5735,7 @@ version = "0.1.0"
 dependencies = [
  "quote",
  "syn 1.0.107",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5750,6 +5779,7 @@ dependencies = [
  "tikv",
  "tikv_util",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5970,7 +6000,7 @@ dependencies = [
  "cloud_server",
  "collections",
  "concurrency_manager",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "engine_traits",
  "etcd-client",
  "fail 0.5.0",
@@ -6020,6 +6050,7 @@ dependencies = [
  "txn_types",
  "url",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6119,15 +6150,6 @@ dependencies = [
  "mio 0.6.23",
  "mio-extras",
  "walkdir",
- "winapi 0.3.9",
-]
-
-[[package]]
-name = "ntapi"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f26e041cd983acbc087e30fcba770380cfa352d0e392e175b2344ebaf7ea0602"
-dependencies = [
  "winapi 0.3.9",
 ]
 
@@ -6381,6 +6403,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "toml",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6390,6 +6413,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.107",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6505,6 +6529,7 @@ dependencies = [
  "slog-global",
  "tikv_util",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6528,6 +6553,9 @@ dependencies = [
 [[package]]
 name = "panic_hook"
 version = "0.0.1"
+dependencies = [
+ "workspace-hack",
+]
 
 [[package]]
 name = "papaya"
@@ -6617,7 +6645,7 @@ dependencies = [
  "bytes",
  "cloud_encryption",
  "collections",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "error_code",
  "fail 0.5.0",
  "futures 0.3.28",
@@ -6633,7 +6661,7 @@ dependencies = [
  "rand 0.8.5",
  "regex",
  "security",
- "semver 0.10.0",
+ "semver 1.0.4",
  "serde",
  "serde_derive",
  "serde_json",
@@ -6646,6 +6674,7 @@ dependencies = [
  "tokio-timer",
  "txn_types",
  "url",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -7086,6 +7115,7 @@ dependencies = [
  "lazy_static",
  "tikv_alloc",
  "valgrind_request",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7514,6 +7544,7 @@ dependencies = [
  "tracker",
  "txn_types",
  "uuid 0.8.2",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -7721,6 +7752,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7859,7 +7891,7 @@ dependencies = [
  "rfstore",
  "rstest",
  "security",
- "semver 0.10.0",
+ "semver 1.0.4",
  "serde",
  "serde_derive",
  "serde_ignored",
@@ -7879,6 +7911,7 @@ dependencies = [
  "toml",
  "txn_types",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7960,6 +7993,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -7969,7 +8003,7 @@ dependencies = [
  "api_version",
  "async-trait",
  "bytes",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "fs2",
  "http 0.2.9",
  "hyper",
@@ -7990,6 +8024,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8016,6 +8051,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8070,6 +8106,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tracker",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8078,6 +8115,7 @@ version = "0.1.0"
 dependencies = [
  "protobuf",
  "protobuf-codegen-pure",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8095,7 +8133,7 @@ dependencies = [
  "concurrency_manager",
  "crc32c",
  "crossbeam",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "derivative",
  "dyn-clone",
  "encryption",
@@ -8155,6 +8193,7 @@ dependencies = [
  "tracker",
  "txn_types",
  "uuid 0.8.2",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -8619,6 +8658,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8731,6 +8771,7 @@ dependencies = [
  "thiserror 1.0.44",
  "tikv_util",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -8774,15 +8815,6 @@ checksum = "1d7eb9ef2c18661902cc47e535f9bc51b78acd254da71d375c2f6720d9a40403"
 dependencies = [
  "semver-parser 0.7.0",
  "serde",
-]
-
-[[package]]
-name = "semver"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "394cec28fa623e00903caf7ba4fa6fb9a0e260280bb8cdbbba029611108a0190"
-dependencies = [
- "semver-parser 0.7.0",
 ]
 
 [[package]]
@@ -9434,6 +9466,7 @@ dependencies = [
  "tokio",
  "txn_types",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -9613,29 +9646,13 @@ checksum = "20518fe4a4c9acf048008599e464deb21beeae3d3578418951a189c235a7a9a8"
 
 [[package]]
 name = "sysinfo"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c280c91abd1aed2e36be1bc8f56fbc7a2acbb2b58fbcac9641510179cc72dd9"
-dependencies = [
- "cfg-if 1.0.0",
- "core-foundation-sys",
- "doc-comment",
- "libc 0.2.174",
- "ntapi 0.3.3",
- "once_cell",
- "rayon",
- "winapi 0.3.9",
-]
-
-[[package]]
-name = "sysinfo"
 version = "0.26.9"
 source = "git+https://github.com/tikv/sysinfo?branch=0.26-fix-cpu#5a1bcf08816979624ef2ad79cfb896de432a9501"
 dependencies = [
  "cfg-if 1.0.0",
  "core-foundation-sys",
  "libc 0.2.174",
- "ntapi 0.4.1",
+ "ntapi",
  "once_cell",
  "rayon",
  "winapi 0.3.9",
@@ -9908,6 +9925,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.8",
  "thiserror 1.0.44",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -9955,7 +9973,7 @@ dependencies = [
  "collections",
  "crc32c",
  "crc32fast",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "engine_traits",
  "fail 0.5.0",
  "file_system",
@@ -10011,7 +10029,8 @@ dependencies = [
  "toml",
  "txn_types",
  "url",
- "zipf 7.0.0",
+ "workspace-hack",
+ "zipf",
 ]
 
 [[package]]
@@ -10034,6 +10053,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10050,6 +10070,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10076,6 +10097,7 @@ dependencies = [
  "tokio-timer",
  "txn_types",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10117,6 +10139,7 @@ dependencies = [
  "tokio",
  "tokio-timer",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10129,6 +10152,7 @@ dependencies = [
  "keys",
  "kvproto",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10146,6 +10170,7 @@ dependencies = [
  "tikv_util",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10167,6 +10192,7 @@ dependencies = [
  "tempfile",
  "tikv_util",
  "time 0.1.43",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10196,7 +10222,7 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-perf-events",
  "crossbeam",
- "dashmap 4.0.2",
+ "dashmap 5.5.3",
  "encryption",
  "engine_rocks",
  "engine_traits",
@@ -10279,6 +10305,7 @@ dependencies = [
  "toml",
  "txn_types",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10358,6 +10385,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "tipb_helper",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10369,6 +10397,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.107",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10395,6 +10424,7 @@ dependencies = [
  "tikv_util",
  "time 0.1.43",
  "tokio",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -10439,6 +10469,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "tipb",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10473,6 +10504,7 @@ dependencies = [
  "tipb_helper",
  "tokio",
  "txn_types",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -10512,6 +10544,7 @@ dependencies = [
  "tipb_helper",
  "twoway",
  "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10599,7 +10632,7 @@ dependencies = [
  "quick_cache",
  "raft",
  "raftstore",
- "rand 0.7.3",
+ "rand 0.8.5",
  "recovery",
  "regex",
  "reqwest",
@@ -10611,7 +10644,7 @@ dependencies = [
  "rstest",
  "seahash",
  "security",
- "semver 0.11.0",
+ "semver 1.0.4",
  "serde",
  "serde_derive",
  "serde_ignored",
@@ -10622,7 +10655,6 @@ dependencies = [
  "sst_importer",
  "strum 0.20.0",
  "sync_wrapper",
- "sysinfo 0.16.4",
  "tempfile",
  "test_sst_importer",
  "test_util",
@@ -10648,8 +10680,9 @@ dependencies = [
  "url",
  "uuid 0.8.2",
  "walkdir",
+ "workspace-hack",
  "yatp",
- "zipf 6.1.0",
+ "zipf",
 ]
 
 [[package]]
@@ -10722,6 +10755,7 @@ dependencies = [
  "tikv",
  "time 0.1.43",
  "toml",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10743,6 +10777,7 @@ dependencies = [
  "tikv_util",
  "time 0.1.43",
  "toml",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10759,6 +10794,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10796,6 +10832,7 @@ dependencies = [
  "tikv_util",
  "tracker",
  "txn_types",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -10851,7 +10888,7 @@ dependencies = [
  "slog-global",
  "slog-json",
  "slog-term",
- "sysinfo 0.26.9",
+ "sysinfo",
  "tempfile",
  "thiserror 1.0.44",
  "tikv_alloc",
@@ -10864,6 +10901,7 @@ dependencies = [
  "tracker",
  "url",
  "utime",
+ "workspace-hack",
  "yatp",
 ]
 
@@ -10954,6 +10992,7 @@ dependencies = [
  "codec",
  "tidb_query_datatype",
  "tipb",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -11309,6 +11348,7 @@ dependencies = [
  "log_wrappers",
  "parking_lot 0.12.5",
  "slog",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -11411,6 +11451,7 @@ dependencies = [
  "slab",
  "slog",
  "trace_event",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -11482,6 +11523,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_util",
  "trace_event",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -12213,6 +12255,96 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7249219f66ced02969388cf2bb044a09756a083d0fab1e566056b04d9fbcaa5"
 
 [[package]]
+name = "workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "ahash 0.8.11",
+ "aho-corasick",
+ "base64 0.21.2",
+ "bytes",
+ "cc",
+ "chrono",
+ "clap 2.34.0",
+ "clap 3.2.22",
+ "crossbeam-queue",
+ "crossbeam-utils 0.8.21",
+ "data-encoding",
+ "deranged",
+ "digest 0.10.7",
+ "either",
+ "flate2",
+ "futures 0.3.28",
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+ "generic-array",
+ "grpcio",
+ "grpcio-sys",
+ "hashbrown 0.14.5",
+ "hashbrown 0.15.4",
+ "heck 0.4.0",
+ "indexmap 1.6.2",
+ "indexmap 2.10.0",
+ "instant",
+ "itertools 0.10.5",
+ "lazy_static",
+ "libc 0.2.174",
+ "lindera-dictionary",
+ "log",
+ "memchr",
+ "multimap",
+ "nom 7.1.3",
+ "num 0.4.0",
+ "num-integer",
+ "num-iter",
+ "num-rational 0.4.2",
+ "num-traits",
+ "once_cell",
+ "openssl",
+ "openssl-sys",
+ "phf_shared 0.11.3",
+ "proc-macro2",
+ "prost 0.11.9",
+ "protobuf",
+ "protobuf-build",
+ "rand 0.8.5",
+ "rand_core 0.6.2",
+ "regex",
+ "regex-automata 0.1.8",
+ "regex-automata 0.4.9",
+ "regex-syntax 0.8.5",
+ "reqwest",
+ "rustls 0.21.11",
+ "serde",
+ "serde_json",
+ "slog",
+ "smallvec",
+ "strum 0.27.2",
+ "syn 1.0.107",
+ "syn 2.0.104",
+ "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
+ "tikv-jemallocator",
+ "time 0.3.41",
+ "tokio",
+ "tokio-rustls 0.24.1",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-core",
+ "unicode-bidi",
+ "unicode-normalization",
+ "url",
+ "uuid 1.2.2",
+ "zstd-sys",
+]
+
+[[package]]
 name = "ws2_32-sys"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12331,15 +12463,6 @@ name = "zeroize"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a0956f1ba7c7909bfb66c2e9e4124ab6f6482560f6628b5aaeba39207c9aad9"
-
-[[package]]
-name = "zipf"
-version = "6.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e12b8667a4fff63d236f8363be54392f93dbb13616be64a83e761a9319ab589"
-dependencies = [
- "rand 0.7.3",
-]
 
 [[package]]
 name = "zipf"
