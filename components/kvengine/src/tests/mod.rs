@@ -359,6 +359,8 @@ async fn test_read_iterator_all_versions() {
 // Build two versions of the same key range and verify:
 // - since_ts = 0 returns both versions (2x keys)
 // - since_ts > older_version returns only the newer version (1x keys)
+// - at the equality boundary, stable sources are kept conservatively, so the raw
+//   delta iterator may still surface entries whose version == since_ts
 #[test]
 fn test_delta_iterator_basic() {
     let (engine, _) = new_test_engine_api_v2();
@@ -410,6 +412,26 @@ fn test_delta_iterator_basic() {
         it2.next();
     }
     assert_eq!(cnt2, 50);
+
+    // since_ts = 100 -> conservative stable filtering keeps version 100 source too
+    let mut it3 = snap.new_delta_iterator(false, 100);
+    it3.set_range(lower.clone(), upper.clone());
+    let mut cnt3 = 0;
+    while it3.valid() {
+        cnt3 += 1;
+        it3.next();
+    }
+    assert_eq!(cnt3, 100);
+
+    // since_ts = 200 -> conservative stable filtering still keeps version 200 source
+    let mut it4 = snap.new_delta_iterator(false, 200);
+    it4.set_range(lower, upper);
+    let mut cnt4 = 0;
+    while it4.valid() {
+        cnt4 += 1;
+        it4.next();
+    }
+    assert_eq!(cnt4, 50);
 }
 
 #[test]
@@ -1336,12 +1358,13 @@ fn test_build_pruned_extra_cf_iters_prunes_writable_memtable() {
 
     let snap = shard.new_snap_access();
     let mut stats = read::ExtraCfPrunedIterStats::default();
-    let iters = snap.build_pruned_extra_cf_iters(raw_key, 30, true, &mut stats);
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 30, true, &mut stats);
 
     assert_eq!(stats.candidate_memtables, 1);
     assert_eq!(stats.pruned_memtables_by_max_ts, 1);
     assert_eq!(stats.surviving_memtables, 0);
-    assert!(iters.is_empty());
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    assert!(!iter.valid());
 }
 
 #[test]
@@ -1377,7 +1400,7 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
 
     let snap = shard.new_snap_access();
     let mut stats = read::ExtraCfPrunedIterStats::default();
-    let iters = snap.build_pruned_extra_cf_iters(raw_key, 250, true, &mut stats);
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 250, true, &mut stats);
 
     assert_eq!(stats.candidate_memtables, 2);
     assert_eq!(stats.pruned_memtables_by_max_ts, 1);
@@ -1388,9 +1411,6 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
     assert_eq!(stats.candidate_stables, 1);
     assert_eq!(stats.pruned_stables_by_max_ts, 1);
     assert_eq!(stats.surviving_stables, 0);
-    assert_eq!(iters.len(), 1);
-
-    let mut iter = table::new_merge_iterator(iters, false);
     iter.seek(InnerKey::from_inner_buf(raw_key));
     assert!(iter.valid());
     let um = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
@@ -1401,7 +1421,7 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
 }
 
 #[test]
-fn test_build_pruned_extra_cf_iters_prunes_all_sources_when_max_ts_equals_threshold() {
+fn test_build_pruned_extra_cf_iters_keeps_stable_source_when_max_ts_equals_threshold() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
@@ -1436,9 +1456,11 @@ fn test_build_pruned_extra_cf_iters_prunes_all_sources_when_max_ts_equals_thresh
     assert_eq!(stats.pruned_l0s_by_max_ts, 1);
     assert_eq!(stats.surviving_l0s, 0);
     assert_eq!(stats.candidate_stables, 1);
-    assert_eq!(stats.pruned_stables_by_max_ts, 1);
-    assert_eq!(stats.surviving_stables, 0);
-    assert!(metas.is_empty());
+    assert_eq!(stats.pruned_stables_by_max_ts, 0);
+    assert_eq!(stats.surviving_stables, 1);
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0].start_ts, 30);
+    assert_eq!(metas[0].commit_ts, 30);
 }
 
 #[test]
@@ -1452,7 +1474,7 @@ fn test_build_pruned_extra_cf_iters_keeps_only_l0_survivor_above_threshold() {
     put_extra_cf_memtable_record(&writable, raw_key, 250, 250);
 
     let l0_tbl = new_extra_cf_l0_table(&engine, 7201, raw_key, &[(251, 251)]);
-    let stable_tbl = new_extra_cf_table(&engine, 7202, raw_key, &[(250, 250)]);
+    let stable_tbl = new_extra_cf_table(&engine, 7202, raw_key, &[(249, 249)]);
 
     let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
     extra_cf_builder.add_table(stable_tbl, 1);
@@ -1495,7 +1517,7 @@ fn test_build_pruned_extra_cf_iters_keeps_only_memtable_survivor_at_threshold_pl
     put_extra_cf_memtable_record(&writable, raw_key, 251, 251);
 
     let l0_tbl = new_extra_cf_l0_table(&engine, 7251, raw_key, &[(250, 250)]);
-    let stable_tbl = new_extra_cf_table(&engine, 7252, raw_key, &[(250, 250)]);
+    let stable_tbl = new_extra_cf_table(&engine, 7252, raw_key, &[(249, 249)]);
 
     let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
     extra_cf_builder.add_table(stable_tbl, 1);
@@ -1581,7 +1603,7 @@ fn test_build_pruned_extra_cf_iters_skips_non_overlapping_l0_from_candidates() {
     put_extra_cf_memtable_record(&writable, raw_key, 251, 251);
 
     let l0_tbl = new_extra_cf_l0_table(&engine, 7351, b"other-extra-key", &[(999, 999)]);
-    let stable_tbl = new_extra_cf_table(&engine, 7352, raw_key, &[(250, 250)]);
+    let stable_tbl = new_extra_cf_table(&engine, 7352, raw_key, &[(249, 249)]);
 
     let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
     extra_cf_builder.add_table(stable_tbl, 1);
@@ -1741,14 +1763,11 @@ fn test_build_pruned_extra_cf_iters_concatenates_multiple_stable_survivors() {
 
     let snap = shard.new_snap_access();
     let mut stats = read::ExtraCfPrunedIterStats::default();
-    let iters = snap.build_pruned_extra_cf_iters(raw_key, 100, true, &mut stats);
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 100, true, &mut stats);
 
     assert_eq!(stats.candidate_stables, 2);
     assert_eq!(stats.pruned_stables_by_max_ts, 0);
     assert_eq!(stats.surviving_stables, 2);
-    assert_eq!(iters.len(), 1);
-
-    let mut iter = table::new_merge_iterator(iters, false);
     iter.seek(InnerKey::from_inner_buf(raw_key));
 
     let mut metas = Vec::new();
@@ -1789,13 +1808,11 @@ fn collect_pruned_extra_cf_user_metas(
     threshold: u64,
 ) -> (read::ExtraCfPrunedIterStats, Vec<UserMeta>) {
     let mut stats = read::ExtraCfPrunedIterStats::default();
-    let iters = snap.build_pruned_extra_cf_iters(raw_key, threshold, true, &mut stats);
-    if iters.is_empty() {
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    if !iter.valid() {
         return (stats, Vec::new());
     }
-
-    let mut iter = table::new_merge_iterator(iters, false);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
 
     let mut metas = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
@@ -2006,13 +2023,11 @@ fn collect_pruned_extra_cf_conflicts(
     threshold: u64,
 ) -> Vec<(u64, u64)> {
     let mut stats = read::ExtraCfPrunedIterStats::default();
-    let iters = snap.build_pruned_extra_cf_iters(raw_key, threshold, true, &mut stats);
-    if iters.is_empty() {
+    let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
+    iter.seek(InnerKey::from_inner_buf(raw_key));
+    if !iter.valid() {
         return Vec::new();
     }
-
-    let mut iter = table::new_merge_iterator(iters, false);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
     let mut conflicts = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
         if !iter.value().is_deleted() {

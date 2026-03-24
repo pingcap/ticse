@@ -4,7 +4,7 @@ use std::{ops::Deref, sync::Arc};
 
 use bytes::Bytes;
 use kvengine::{
-    table::{self, InnerKey},
+    table::InnerKey,
     UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF,
 };
 use kvproto::errorpb::{self, EpochNotMatch, StaleCommand};
@@ -76,7 +76,7 @@ impl CloudReader {
         }
     }
 
-    fn observe_extra_cf_pruned_iter_stats(stats: &kvengine::read::ExtraCfPrunedIterStats) {
+    fn observe_extra_cf_pruned_iter_stats(stats: &kvengine::read::TsFilterStats) {
         EXTRA_CF_CANDIDATE_DATASETS_COUNTER
             .memtable
             .inc_by(stats.candidate_memtables as u64);
@@ -294,8 +294,8 @@ impl CloudReader {
 
         let raw_key = key.to_raw()?;
         let raw_inner_key = InnerKey::from_outer_key(&raw_key);
-        let mut prune_stats = kvengine::read::ExtraCfPrunedIterStats::default();
-        let iters = self.snapshot.build_pruned_extra_cf_iters(
+        let mut prune_stats = kvengine::read::TsFilterStats::default();
+        let mut extra_iter = self.snapshot.build_pruned_extra_cf_iter(
             &raw_key,
             threshold.into_inner(),
             self.fill_cache,
@@ -303,13 +303,12 @@ impl CloudReader {
         );
         Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
 
-        if iters.is_empty() {
+        extra_iter.seek(raw_inner_key);
+
+        if !extra_iter.valid() {
             Self::observe_extra_cf_scan_iterations(0);
             return Ok(None);
         }
-
-        let mut extra_iter = table::new_merge_iterator(iters, false);
-        extra_iter.seek(raw_inner_key);
 
         let mut iterations = 0usize;
         // Raw keys can interleave in the EXTRA CF.
