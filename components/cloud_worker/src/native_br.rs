@@ -3111,6 +3111,9 @@ pub mod test_utils {
             if let Some(prefix) = s3_override.prefix.as_deref() {
                 ser.append_pair("use_prefix", prefix);
             }
+            if let Some(exotic_endpoint) = s3_override.exotic_endpoint.as_deref() {
+                ser.append_pair("use_exotic_endpoint", exotic_endpoint);
+            }
             let query = ser.finish();
             Ok(box_try!(
                 self.inner
@@ -3259,6 +3262,9 @@ pub mod test_utils {
             }
             if let Some(prefix) = s3_override.prefix.as_deref() {
                 ser.append_pair("use_prefix", prefix);
+            }
+            if let Some(exotic_endpoint) = s3_override.exotic_endpoint.as_deref() {
+                ser.append_pair("use_exotic_endpoint", exotic_endpoint);
             }
             let query = ser.finish();
             Ok(box_try!(
