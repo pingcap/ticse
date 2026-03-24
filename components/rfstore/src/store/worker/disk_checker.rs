@@ -100,7 +100,11 @@ impl Runner {
         // recent request; older requests become stale and irrelevant. To avoid
         // unnecessary accumulation of multiple requests, we set a small
         // `capacity` for the disk check worker.
-        let (notifier, receiver) = bounded(3);
+        // The queue capacity is set to 16 to allow for 16 concurrent inspections
+        // since the default disk check interval is 100ms, that is, the maximum
+        // number of inspections that can be performed in 1 second is 10, which is
+        // enough to cover the default disk check interval.
+        let (notifier, receiver) = bounded(16);
         // Create an inner pool with one worker thread per target. Each
         // worker listens for a oneshot Sender<Option<Duration>> which it
         // uses to return the measurement result.
@@ -268,6 +272,8 @@ impl Runnable for Runner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use tikv_util::worker::Builder;
 
     use super::*;
@@ -311,5 +317,26 @@ mod tests {
             }
         }
         drop(runner);
+    }
+
+    #[test]
+    fn test_disk_check_runner_queue_capacity() {
+        let callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runner = Runner::dummy();
+        runner.bg_worker = None;
+
+        for i in 0..20 {
+            let callback_count = callback_count.clone();
+            let inspector = LatencyInspector::new(
+                i,
+                Box::new(move |_, _| {
+                    callback_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+            );
+            runner.run(Task::InspectLatency { inspector });
+        }
+
+        assert_eq!(runner.receiver.len(), 16);
+        assert_eq!(callback_count.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
