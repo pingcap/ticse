@@ -140,6 +140,33 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
     }
 }
 
+/// Calculate the speed limit for the bursting mechanism.
+fn calculate_bursting_speed_limit(
+    min_speed_limit: u64,
+    max_speed_limit: u64,
+    excess: u64,         // excess beyond hard_limit
+    bursting_range: u64, // range beyond hard_limit
+) -> f64 {
+    // Calculate the throttle value at hard_limit (from the exponential curve)
+    let throttle_at_hard_limit = min_speed_limit as f64
+        + (max_speed_limit as f64 - min_speed_limit as f64) * (-2.0f64).exp(); // exp(-2.0) when normalized = 1.0
+
+    // Calculate the excess beyond hard_limit
+    let bursting_ratio = excess as f64 / (bursting_range as f64).max(1.0);
+
+    // Use a smooth sigmoid-like curve for the bursting mechanism
+    // This provides a gradual deceleration from throttle_at_hard_limit to
+    // min_speed_limit Using a cubic easing function for smoothness:
+    // 3t^2 - 2t^3
+    let t = bursting_ratio.min(1.0);
+    let smooth_factor = 3.0 * t * t - 2.0 * t * t * t;
+
+    // Interpolate smoothly from throttle_at_hard_limit to min_speed_limit
+    let throttle =
+        throttle_at_hard_limit - (throttle_at_hard_limit - min_speed_limit as f64) * smooth_factor;
+    throttle.max(min_speed_limit as f64)
+}
+
 impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
     fn new_impl(options: LimiterOptions, speed_metric: Option<IntGauge>) -> Self {
         let limiter = Arc::new(
@@ -264,33 +291,6 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
         min_speed_limit: u64,
         over_throttling_level: impl Fn() -> Option<(u64, u64)>,
     ) -> f64 {
-        /// Calculate the speed limit for the bursting mechanism.
-        fn calculate_bursting_speed_limit(
-            min_speed_limit: u64,
-            max_speed_limit: u64,
-            excess: u64,         // excess beyond hard_limit
-            bursting_range: u64, // range beyond hard_limit
-        ) -> f64 {
-            // Calculate the throttle value at hard_limit (from the exponential curve)
-            let throttle_at_hard_limit = min_speed_limit as f64
-                + (max_speed_limit as f64 - min_speed_limit as f64) * (-2.0f64).exp(); // exp(-2.0) when normalized = 1.0
-
-            // Calculate the excess beyond hard_limit
-            let bursting_ratio = excess as f64 / (bursting_range as f64).max(1.0);
-
-            // Use a smooth sigmoid-like curve for the bursting mechanism
-            // This provides a gradual deceleration from throttle_at_hard_limit to
-            // min_speed_limit Using a cubic easing function for smoothness:
-            // 3t^2 - 2t^3
-            let t = bursting_ratio.min(1.0);
-            let smooth_factor = 3.0 * t * t - 2.0 * t * t * t;
-
-            // Interpolate smoothly from throttle_at_hard_limit to min_speed_limit
-            let throttle = throttle_at_hard_limit
-                - (throttle_at_hard_limit - min_speed_limit as f64) * smooth_factor;
-            throttle.max(min_speed_limit as f64)
-        }
-
         debug_assert!(hard_limit >= soft_limit);
         debug_assert!(max_speed_limit >= min_speed_limit);
 
@@ -299,9 +299,35 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
             return f64::INFINITY;
         }
 
-        // Calculate the bursting threshold (110% of hard_limit)
-        let bursting_threshold = (hard_limit as f64 * (1.0_f64 + DEFAULT_BURST_RATIO)) as u64;
+        // If there is global memory pressure, calculate the overshoot speed limit.
+        // Otherwise, calculate the normal speed limit.
+        let overshoot_speed_limit = Self::calculdate_overshoot_speed_limit(
+            usage,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+            over_throttling_level,
+        );
+        if overshoot_speed_limit.is_finite() {
+            return overshoot_speed_limit;
+        }
+        Self::calculate_normal_speed_limit(
+            usage,
+            soft_limit,
+            hard_limit,
+            max_speed_limit,
+            min_speed_limit,
+        )
+    }
 
+    /// Calculate the speed limit for the overshoot mechanism.
+    fn calculdate_overshoot_speed_limit(
+        usage: u64,
+        hard_limit: u64,
+        max_speed_limit: u64,
+        min_speed_limit: u64,
+        over_throttling_level: impl Fn() -> Option<(u64, u64)>,
+    ) -> f64 {
         if let Some((overshoot, throttling_level)) = over_throttling_level() {
             let overshoot_bursting_range =
                 (throttling_level as f64 * (DEFAULT_BURST_RATIO / 2.0_f64)) as u64;
@@ -326,7 +352,22 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
                     .inc();
                 min_speed_limit as f64
             }
-        } else if usage < soft_limit {
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// Calculate the speed limit for the normal mechanism.
+    fn calculate_normal_speed_limit(
+        usage: u64,
+        soft_limit: u64,
+        hard_limit: u64,
+        max_speed_limit: u64,
+        min_speed_limit: u64,
+    ) -> f64 {
+        // Calculate the bursting threshold (110% of hard_limit)
+        let bursting_threshold = (hard_limit as f64 * (1.0_f64 + DEFAULT_BURST_RATIO)) as u64;
+        if usage < soft_limit {
             // Zone 3: No throttling below soft_limit
             f64::INFINITY
         } else if usage < hard_limit {
