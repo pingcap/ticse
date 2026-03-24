@@ -1779,6 +1779,8 @@ pub mod v1x {
             default = "default_max_count"
         )]
         max_count: u64,
+        #[serde(flatten)]
+        s3_override: S3Override,
     }
 
     fn default_max_count() -> u64 {
@@ -2249,6 +2251,8 @@ pub mod v1x {
     #[derive(Deserialize)]
     struct QueryExoticBackupRequest {
         exotic_backup: String,
+        #[serde(flatten)]
+        s3_override: S3Override,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
@@ -2501,8 +2505,8 @@ pub mod v1x {
                 Error::CheckError("exotic_backup path cannot be empty".to_string()).into(),
             );
         }
-        let dfs = ctx.br.context.dfs.clone();
-        let env = MigratePackEnv::load_exotic(dfs, &req.exotic_backup).await?;
+        let dfs = ctx.br.overriden_storage(&req.s3_override);
+        let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic_backup).await?;
         let meta = env.get_packed_backup();
         let backup_size = estimate_packed_backup_size(meta);
         Ok(ExoticBackupInfo {
@@ -2822,23 +2826,21 @@ pub mod v1x {
         let cluster_id = ctx.br.get_cluster_id()?;
 
         let params: ListBackupRequest = ctx.query_params()?;
+        let dfs = ctx.br.overriden_storage(&params.s3_override);
         let backup_prefix = "backup/";
-        let (files, more, _) = ctx
-            .br
-            .context
-            .dfs
+        let (files, more, _) = dfs
             .list(
                 &params.from_prefix,
                 Some(backup_prefix),
                 Some(params.max_count as _),
             )
             .await?;
-        let full_prefix = format!("{}/{}", ctx.br.context.dfs.get_prefix(), backup_prefix);
+        let full_prefix = format!("{}/{}", dfs.get_prefix(), backup_prefix);
 
         let mut backups = Vec::with_capacity(files.len());
         let max_conc = 128;
 
-        let br_ctx = ctx.br.context.as_ref();
+        let dfs_ref = dfs.as_ref();
         let full_prefix = &full_prefix;
         let load_details = params.load_details;
         {
@@ -2851,7 +2853,7 @@ pub mod v1x {
                         name: name.clone(),
                         last_modify_time: v.last_modified,
                         details: if load_details {
-                            Some(fetch_backup_details(br_ctx.dfs.as_ref(), &v.key).await?)
+                            Some(fetch_backup_details(dfs_ref, &v.key).await?)
                         } else {
                             None
                         },
