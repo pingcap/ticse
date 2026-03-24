@@ -332,7 +332,21 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_check_leader(shard_ver, callback),
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::RefreshRegionBuckets {
+                region_epoch,
+                buckets,
+                bucket_ranges,
+                cb,
+            } => {
+                self.on_refresh_region_buckets(region_epoch, buckets, bucket_ranges, None, cb);
+            }
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
+            CasualMessage::RegionApproximateSize { size } => {
+                self.on_approximate_region_size(size);
+            }
+            CasualMessage::RegionApproximateKeys { keys } => {
+                self.on_approximate_region_keys(keys);
+            }
         }
     }
 
@@ -1565,6 +1579,19 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
+    fn on_approximate_region_size(&mut self, size: u64) {
+        self.peer.peer_stat.approximate_size = size;
+        self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+        self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
+        fail::fail_point!("on_approximate_region_size");
+    }
+
+    fn on_approximate_region_keys(&mut self, keys: u64) {
+        self.peer.peer_stat.approximate_keys = keys;
+        self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+        self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
+    }
+
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
         fail::fail_point!("on_split_region_check_tick");
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
@@ -2248,6 +2275,17 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }));
         self.propose_raft_command(cmd, TraceContext::default(), cb, None);
+    }
+
+    fn on_refresh_region_buckets(
+        &mut self,
+        _region_epoch: kvproto::metapb::RegionEpoch,
+        _buckets: Vec<raftstore::store::Bucket>,
+        _bucket_ranges: Option<Vec<raftstore::store::BucketRange>>,
+        _store_meta: Option<&mut crate::store::StoreMeta>,
+        _cb: Callback,
+    ) {
+        // Implemented in commit 2
     }
 
     fn on_trigger_refresh_shard_states(&mut self) {
