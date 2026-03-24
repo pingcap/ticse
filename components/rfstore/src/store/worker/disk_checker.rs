@@ -100,10 +100,10 @@ impl Runner {
         // recent request; older requests become stale and irrelevant. To avoid
         // unnecessary accumulation of multiple requests, we set a small
         // `capacity` for the disk check worker.
-        // The queue capacity is set to 16 to allow for 16 concurrent inspections
-        // since the default disk check interval is 100ms, that is, the maximum
-        // number of inspections that can be performed in 1 second is 10, which is
-        // enough to cover the default disk check interval.
+        // The queue capacity is set to 16. This provides a reasonable buffer for
+        // inspection tasks, which are generated at up to 10 per second by default
+        // (100ms interval). This is especially useful under high load where
+        // processing may be delayed.
         let (notifier, receiver) = bounded(16);
         // Create an inner pool with one worker thread per target. Each
         // worker listens for a oneshot Sender<Option<Duration>> which it
