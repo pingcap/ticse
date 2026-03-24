@@ -14,7 +14,7 @@ use kvengine::{
     dfs,
     dfs::{Dfs, FileType, Options},
 };
-use kvproto::metapb::{Region, Store};
+use kvproto::metapb::{PeerRole, Region, Store};
 use pd_client::PdClient;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,22 @@ pub struct BuiltinDfsFileMeta {
 const PD_CLIENT_INTERVAL: Duration = Duration::from_secs(2);
 const PD_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy)]
+enum RegionStoreMode {
+    Read,
+    Write,
+}
+
+impl RegionStoreMode {
+    fn should_exclude_learner(self) -> bool {
+        matches!(self, Self::Write)
+    }
+
+    fn should_retry(self) -> bool {
+        matches!(self, Self::Write)
+    }
+}
+
 pub struct BuiltinDfs {
     pd: Arc<dyn PdClient>,
     runtime: Runtime,
@@ -44,6 +60,19 @@ pub struct BuiltinDfs {
     region_cache: RwLock<HashMap<u64, Region>>,
     // update_all_stores_single_flight ensure update_all_stores is not executed concurrently.
     update_all_stores_single_flight: tokio::sync::Mutex<dfs::Result<()>>,
+}
+
+fn collect_region_stores(region: &Region, mode: RegionStoreMode) -> Vec<u64> {
+    if mode.should_exclude_learner() {
+        region
+            .get_peers()
+            .iter()
+            .filter(|p| p.role != PeerRole::Learner)
+            .map(|p| p.store_id)
+            .collect()
+    } else {
+        region.get_peers().iter().map(|p| p.store_id).collect()
+    }
 }
 
 impl BuiltinDfs {
@@ -162,8 +191,22 @@ impl BuiltinDfs {
         Ok(store_ids)
     }
 
-    async fn get_region_stores(&self, opts: &Options, retry: bool) -> dfs::Result<Vec<u64>> {
-        if opts.shard_id == 0 {
+    async fn get_read_region_stores(&self, opts: &Options) -> dfs::Result<Vec<u64>> {
+        self.get_region_stores(opts, RegionStoreMode::Read).await
+    }
+
+    async fn get_write_region_stores(&self, opts: &Options) -> dfs::Result<Vec<u64>> {
+        self.get_region_stores(opts, RegionStoreMode::Write).await
+    }
+
+    async fn get_region_stores(
+        &self,
+        opts: &Options,
+        mode: RegionStoreMode,
+    ) -> dfs::Result<Vec<u64>> {
+        let region_id = opts.shard_id;
+
+        if region_id == 0 {
             // opts.end_off.is_some(): IA segments.
             debug_assert!(
                 opts.file_type == FileType::TxnChunk
@@ -179,19 +222,16 @@ impl BuiltinDfs {
         }
 
         {
-            let guard = self.region_cache.read().unwrap();
-            if let Some(region) = guard.get(&opts.shard_id) {
+            let guard = self.region_cache.rl();
+            if let Some(region) = guard.get(&region_id) {
                 let region_ver = region.get_region_epoch().get_version();
                 if region_ver >= opts.shard_ver {
-                    return Ok(region.get_peers().iter().map(|p| p.store_id).collect());
+                    return Ok(collect_region_stores(region, mode));
                 }
             }
         }
 
-        self.update_region(opts.shard_id, retry).await
-    }
-
-    async fn update_region(&self, region_id: u64, retry: bool) -> dfs::Result<Vec<u64>> {
+        // update region cache
         let start_time = Instant::now_coarse();
         let mut retry_count = 0;
         loop {
@@ -202,18 +242,17 @@ impl BuiltinDfs {
                         region_id, err, retry_count
                     );
                 }
-                Ok(region_opt) => {
-                    if region_opt.is_none() {
-                        return Err(dfs::Error::Other(format!("region {} not found", region_id)));
-                    }
-                    let region = region_opt.unwrap();
-                    let mut guard = self.region_cache.wl();
-                    guard.insert(region_id, region.clone());
-                    return Ok(region.get_peers().iter().map(|p| p.store_id).collect());
+                Ok(None) => {
+                    return Err(dfs::Error::Other(format!("region {} not found", region_id)));
+                }
+                Ok(Some(region)) => {
+                    let result = collect_region_stores(&region, mode);
+                    self.region_cache.wl().insert(region_id, region);
+                    return Ok(result);
                 }
             }
 
-            if !retry || start_time.saturating_elapsed() > PD_CLIENT_TIMEOUT {
+            if !mode.should_retry() || start_time.saturating_elapsed() > PD_CLIENT_TIMEOUT {
                 break;
             }
 
@@ -258,7 +297,7 @@ impl BuiltinDfs {
     async fn read_file_inner(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
         let mut errs = vec![];
         // First try to read the file from the store where the peer is located
-        match self.get_region_stores(&opts, false).await {
+        match self.get_read_region_stores(&opts).await {
             Ok(mut stores) => {
                 stores.shuffle(&mut rand::thread_rng());
                 for &store_id in &stores {
@@ -321,7 +360,7 @@ impl BuiltinDfs {
     }
 
     async fn create_file_inner(&self, file_id: u64, data: Bytes, opts: Options) -> dfs::Result<()> {
-        let stores = match self.get_region_stores(&opts, true).await {
+        let stores = match self.get_write_region_stores(&opts).await {
             Ok(stores) => stores,
             Err(_) => {
                 warn!(
@@ -390,7 +429,7 @@ impl BuiltinDfs {
 impl BuiltinDfs {
     /// Query file metadata from the status server.
     async fn query_meta(&self, file_id: u64, opts: &Options) -> dfs::Result<BuiltinDfsFileMeta> {
-        let mut stores = match self.get_region_stores(opts, false).await {
+        let mut stores = match self.get_read_region_stores(opts).await {
             Ok(stores) => stores,
             Err(_) => self.get_all_stores(true).await?,
         };
@@ -446,7 +485,7 @@ impl BuiltinDfs {
 #[async_trait]
 impl Dfs for BuiltinDfs {
     async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
-        let mut stores = match self.get_region_stores(&opts, false).await {
+        let mut stores = match self.get_read_region_stores(&opts).await {
             Ok(stores) => stores,
             Err(_) => self.get_all_stores(true).await?,
         };
@@ -521,5 +560,30 @@ impl Dfs for BuiltinDfs {
 
     fn get_prefix(&self) -> String {
         "builtin_dfs".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::metapb::Region;
+    use tikv_util::store::{new_learner_peer, new_peer};
+
+    use super::{RegionStoreMode, collect_region_stores};
+
+    #[test]
+    fn test_collect_region_stores_can_filter_by_access() {
+        let mut region = Region::default();
+        region.mut_peers().push(new_peer(11, 101));
+        region.mut_peers().push(new_learner_peer(12, 102));
+        region.mut_peers().push(new_peer(13, 103));
+
+        assert_eq!(
+            collect_region_stores(&region, RegionStoreMode::Read),
+            vec![11, 12, 13]
+        );
+        assert_eq!(
+            collect_region_stores(&region, RegionStoreMode::Write),
+            vec![11, 13]
+        );
     }
 }

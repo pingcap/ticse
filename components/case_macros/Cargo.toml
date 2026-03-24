@@ -7,3 +7,4 @@ edition = "2018"
 proc-macro = true
 
 [dependencies]
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

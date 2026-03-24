@@ -566,7 +566,7 @@ impl EngineCore {
             ENGINE_APPLY_CHANGE_SET_COUNTER.update_schema_meta.inc();
             self.apply_update_schema_meta(&shard, cs);
         } else if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
-            ENGINE_APPLY_CHANGE_SET_COUNTER.update_vector_index.inc();
+            ENGINE_APPLY_CHANGE_SET_COUNTER.clear_columnar.inc();
             self.apply_clear_columnar(&shard, cs);
         } else if cs.get_property_key() == STORAGE_CLASS_KEY {
             ENGINE_APPLY_CHANGE_SET_COUNTER.update_storage_class.inc();

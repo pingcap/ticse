@@ -457,6 +457,8 @@ pub(crate) struct Peer {
     pub(crate) peer: metapb::Peer,
     /// The Raft state machine of this Peer.
     pub(crate) raft_group: raft::RawNode<PeerStorage>,
+    /// The online configurable Raft configurations
+    raft_max_inflight_msgs: usize,
     /// The cache of meta information for Region's other Peers.
     peer_cache: RefCell<HashMap<u64, metapb::Peer>>,
     /// Record the last instant of each peer's heartbeat response.
@@ -664,6 +666,7 @@ impl Peer {
             region_id: region.get_id(),
             keyspace_id,
             raft_group,
+            raft_max_inflight_msgs: cfg.raft_max_inflight_msgs,
             proposals: ProposalQueue::default(),
             pending_reads: Default::default(),
             pending_apply_results: Default::default(),
@@ -2241,6 +2244,28 @@ pub enum RejectedReason {
     PreprocessError,
 }
 
+#[derive(Clone, Copy)]
+pub enum PreprocessScene<'a> {
+    /// Normal online preprocessing in raftstore.
+    Online {
+        kv: &'a kvengine::Engine,
+        router: &'a RaftRouter,
+    },
+    /// Offline preprocessing for native BR keyspace restore.
+    ///
+    /// This scene replays committed raft logs only to rebuild metadata for the
+    /// backup-side restore flow. It must reject `restore_shard`, because that
+    /// log does not carry a timestamp and cannot be ordered safely across the
+    /// later `truncate_ts` boundary.
+    Restore,
+    /// Offline replay of committed raft logs inside merged-engine.
+    ///
+    /// This scene reuses rfstore preprocessing without running the full online
+    /// apply path. The optional router is used by merged-engine sync paths that
+    /// need peer-style routing for prepared messages.
+    MergedEngine { router: Option<&'a RaftRouter> },
+}
+
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
     /// `preprocess_committed_entry` would process entries from applied index
@@ -2421,14 +2446,39 @@ impl PreprocessRef<'_> {
                 );
             }
         }
-        if let Some(kv) = ctx.kv {
-            // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
+        if let Some(kv) = ctx.kv() {
+            // Offline replay does not need `meta_committed`.
             kv.meta_committed(&cs, rejected.is_some());
         }
         if let Some(rejected) = rejected {
             return rejected;
         }
         if cs.has_restore_shard() {
+            match ctx.scene {
+                PreprocessScene::Restore => {
+                    warn!(
+                        "{} preprocess_change_set: reject restore_shard", tag;
+                        "log_index" => entry.index, "log_term" => entry.term,
+                    );
+                    return PreprocessResult::Rejected {
+                        reason: RejectedReason::PreprocessError,
+                        report_err: Some(Error::PreprocessRestoreShardRejected {
+                            region_id,
+                            log_index: entry.index,
+                            log_term: entry.term,
+                        }),
+                    };
+                }
+                PreprocessScene::MergedEngine { .. } => {
+                    // Note for CDC: `restore_shard` can not be captured and replicated to
+                    // downstream. Upstream & downstream will be inconsistent.
+                    warn!("{} preprocess_change_set: merged-engine replay restore_shard", tag;
+                        "log_index" => entry.index,
+                        "log_term" => entry.term,
+                    );
+                }
+                PreprocessScene::Online { .. } => {}
+            }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
         let shard_meta = self.mut_shard_meta();
@@ -2512,7 +2562,7 @@ impl PreprocessRef<'_> {
 
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
-        if let Some(en) = ctx.kv {
+        if let Some(en) = ctx.kv() {
             let master_key = en.get_master_key();
             let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
@@ -2694,7 +2744,7 @@ impl PreprocessRef<'_> {
         *self.preprocessed_region = Some(new_region.clone());
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
-        if let Some(en) = ctx.kv {
+        if let Some(en) = ctx.kv() {
             let master_key = en.get_master_key();
             let encryption_key = new_meta
                 .get_property(ENCRYPTION_KEY)
@@ -2934,11 +2984,10 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        if ctx.kv.is_none() {
-            // kv is none in restore, we don't need to load txn file.
+        let Some(kv) = ctx.kv() else {
+            // kv is none, we don't need to load txn file.
             return Ok(());
-        }
-        let kv = ctx.kv.unwrap();
+        };
         let chunk_manager = kv.get_txn_chunk_manager();
         #[allow(unused_mut)] // Make clippy happy when failpoint disabled
         let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
@@ -4417,6 +4466,39 @@ impl Peer {
             STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.dec();
         }
     }
+
+    pub fn adjust_cfg_if_changed(&mut self, ctx: &RaftContext) {
+        let raft_max_inflight_msgs = ctx.cfg.raft_max_inflight_msgs;
+        if self.is_leader() && (raft_max_inflight_msgs != self.raft_max_inflight_msgs) {
+            let peers: Vec<_> = self.region().get_peers().into();
+            for p in peers {
+                if p != self.peer {
+                    self.raft_group
+                        .raft
+                        .adjust_max_inflight_msgs(p.get_id(), raft_max_inflight_msgs);
+                }
+            }
+            self.raft_max_inflight_msgs = raft_max_inflight_msgs;
+        }
+        self.raft_group.raft.r.max_msg_size = ctx.cfg.raft_max_size_per_msg.0;
+        self.max_apply_unpersisted_log_limit = ctx.cfg.max_apply_unpersisted_log_limit;
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .max_apply_unpersisted_log_limit
+            != self.max_apply_unpersisted_log_limit
+        {
+            if self.max_apply_unpersisted_log_limit == 0 {
+                self.disable_apply_unpersisted_log(0);
+            } else if self.is_leader() {
+                // Currently only enable unpersisted apply on leader.
+                self.maybe_update_apply_unpersisted_log_state(
+                    self.raft_group.raft.raft_log.applied,
+                );
+            }
+        }
+    }
 }
 
 /// `RequestPolicy` decides how we handle a request.
@@ -4761,10 +4843,7 @@ pub struct PreprocessContext<'a> {
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
     pub destroying: &'a mut std::collections::HashSet<u64>,
-
-    // Following fields are `None` for restore scenario.
-    pub kv: Option<&'a kvengine::Engine>,
-    pub router: Option<&'a RaftRouter>,
+    pub scene: PreprocessScene<'a>,
 }
 
 impl<'a> PreprocessContext<'a> {
@@ -4777,8 +4856,27 @@ impl<'a> PreprocessContext<'a> {
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
             destroying: &mut raft_ctx.global.destroying,
-            kv: Some(&raft_ctx.global.engines.kv),
-            router: Some(&raft_ctx.global.router),
+            scene: PreprocessScene::Online {
+                kv: &raft_ctx.global.engines.kv,
+                router: &raft_ctx.global.router,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn kv(&self) -> Option<&'a kvengine::Engine> {
+        match &self.scene {
+            PreprocessScene::Online { kv, .. } => Some(*kv),
+            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn router(&self) -> Option<&'a RaftRouter> {
+        match &self.scene {
+            PreprocessScene::Online { router, .. } => Some(*router),
+            PreprocessScene::Restore => None,
+            PreprocessScene::MergedEngine { router } => *router,
         }
     }
 

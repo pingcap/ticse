@@ -7,31 +7,32 @@ publish = false
 [dependencies]
 aliyun = { workspace = true }
 aws = { workspace = true }
-base64 = "0.13"
-bstr = "0.2"
-bytes = "1.0"
+base64 = { workspace = true }
+bstr = { workspace = true }
+bytes = { workspace = true }
 cloud = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 encryption = { workspace = true }
 grpcio = { workspace = true }
-http = "0.2.8"
-hyper = { version = "0.14", features = ["full"] }
-hyper-rustls = "0.24.1"
+http = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
 kvproto = { workspace = true }
-lazy_static = "1.5.0"
-prometheus = { version = "0.13", default-features = false, features = ["nightly"] }
-rustls = "0.21.8"
-rustls-pemfile = "1.0.3"
-serde = { version = "1.0", features = ["derive"] }
-serde_derive = "1.0"
-serde_json = "1.0"
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+lazy_static = { workspace = true }
+prometheus = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+serde = { workspace = true }
+serde_derive = { workspace = true }
+serde_json = { workspace = true }
+slog = { workspace = true }
+slog-global = { workspace = true }
 tencentcloud = { workspace = true }
-thiserror = "1.0"
+thiserror = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1", features = ["time"] }
+tokio = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
-tempfile = "3.0"
+tempfile = { workspace = true }

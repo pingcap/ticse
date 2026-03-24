@@ -13,6 +13,7 @@ use std::{
 
 use aligned_vec::{AVec, ConstAlign};
 use bytes::Bytes;
+use fail::fail_point;
 use memmap2::Mmap;
 use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
@@ -317,6 +318,9 @@ impl File for LocalFile {
     }
 
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        fail_point!("local_file_read_io_error", |_| {
+            Err(table::Error::Io("injected EIO".to_string()))
+        });
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
         fd.read_exact_at(&mut buf, off)

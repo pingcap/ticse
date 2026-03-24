@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -240,6 +240,14 @@ impl S3Fs {
             )),
         }
     }
+
+    /// Set whether to move removed files to STANDARD_IA storage class.
+    /// If false, removed files will keep their current storage class.
+    pub fn set_removed_files_to_ia(&self, removed_files_to_ia: bool) {
+        self.core
+            .removed_files_to_ia
+            .store(removed_files_to_ia, Ordering::Relaxed);
+    }
 }
 
 impl Deref for S3Fs {
@@ -266,6 +274,9 @@ pub struct S3FsCore {
     read_only: bool, // For safety when used for recovery.
     read_speed_limiter: Option<Limiter>,
     verifier: OperationVerifier,
+    // Whether to move removed files to STANDARD_IA storage class.
+    // If false, removed files will keep their current storage class.
+    removed_files_to_ia: AtomicBool,
 }
 
 impl S3FsCore {
@@ -385,6 +396,7 @@ impl S3FsCore {
             read_only,
             read_speed_limiter: None,
             verifier: OperationVerifier::new(1000),
+            removed_files_to_ia: AtomicBool::new(false),
         }
     }
 
@@ -1384,6 +1396,11 @@ impl S3FsCore {
 
     /// Choose proper storage class for removed files.
     fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
+        // If removed_files_to_ia is disabled, keep the current storage class (use
+        // default).
+        if !self.removed_files_to_ia.load(Ordering::Relaxed) {
+            return STORAGE_CLASS_DEFAULT;
+        }
         // STORAGE_CLASS_STANDARD_IA is more cost efficient than STORAGE_CLASS_STANDARD
         // for NOT small files.
         if file_len.is_some() && file_len.unwrap() > SMALL_FILE_THRESHOLD_BYTES {
