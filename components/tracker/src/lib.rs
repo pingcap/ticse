@@ -40,9 +40,9 @@ impl Tracker {
         detail_v2.set_read_index_propose_wait_nanos(self.metrics.read_index_propose_wait_nanos);
         detail_v2.set_read_index_confirm_wait_nanos(self.metrics.read_index_confirm_wait_nanos);
         detail_v2.set_read_pool_schedule_wait_nanos(self.metrics.read_pool_schedule_wait_nanos);
-        detail_v2.set_ia_read_segment_count(self.metrics.ia_read_segment_count);
-        detail_v2.set_ia_read_segment_bytes(self.metrics.ia_read_segment_bytes);
-        detail_v2.set_ia_read_segment_nanos(self.metrics.ia_read_segment_nanos);
+        detail_v2.set_ia_remote_read_segment_count(self.metrics.ia_remote_read_segment_count);
+        detail_v2.set_ia_remote_read_segment_bytes(self.metrics.ia_remote_read_segment_bytes);
+        detail_v2.set_ia_remote_read_segment_nanos(self.metrics.ia_remote_read_segment_nanos);
         detail_v2.set_ia_cache_hit_count(self.metrics.ia_cache_hit_count);
     }
 
@@ -158,9 +158,9 @@ pub struct RequestMetrics {
     pub block_read_nanos: u64,
     pub internal_key_skipped_count: u64,
     pub deleted_key_skipped_count: u64,
-    pub ia_read_segment_count: u64,
-    pub ia_read_segment_bytes: u64,
-    pub ia_read_segment_nanos: u64,
+    pub ia_remote_read_segment_count: u64,
+    pub ia_remote_read_segment_bytes: u64,
+    pub ia_remote_read_segment_nanos: u64,
     pub ia_cache_hit_count: u64,
     pub pessimistic_lock_wait_nanos: u64,
     pub latch_wait_nanos: u64,

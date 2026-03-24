@@ -314,12 +314,12 @@ impl<E: Engine> Tracker<E> {
                         => tracker.metrics.internal_key_skipped_count,
                     "perf_stats.internal_delete_skipped_count"
                         => tracker.metrics.deleted_key_skipped_count,
-                    "perf_stats.ia_read_segment_count"
-                        => tracker.metrics.ia_read_segment_count,
-                    "perf_stats.ia_read_segment_bytes"
-                        => tracker.metrics.ia_read_segment_bytes,
-                    "perf_stats.ia_read_segment_nanos"
-                        => tracker.metrics.ia_read_segment_nanos,
+                    "perf_stats.ia_remote_read_segment_count"
+                        => tracker.metrics.ia_remote_read_segment_count,
+                    "perf_stats.ia_remote_read_segment_bytes"
+                        => tracker.metrics.ia_remote_read_segment_bytes,
+                    "perf_stats.ia_remote_read_segment_nanos"
+                        => tracker.metrics.ia_remote_read_segment_nanos,
                     "perf_stats.ia_cache_hit_count"
                         => tracker.metrics.ia_cache_hit_count,
                 )

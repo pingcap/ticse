@@ -5976,11 +5976,11 @@ def KvEngine() -> RowPanel:
                     target(
                         expr=expr_operator(
                             expr_sum_rate(
-                                "kv_engine_ia_read_segment_duration_seconds_count",
+                                "kv_engine_ia_remote_read_segment_duration_seconds_count",
                             ),
                             "-",
                             expr_sum_rate(
-                                "kv_engine_ia_read_segment_cache_miss",
+                                "kv_engine_ia_remote_read_segment_cache_miss",
                             ),
                         ),
                         legend_format="count-{{instance}}",
@@ -5998,12 +5998,12 @@ def KvEngine() -> RowPanel:
                             "-",
                             expr_operator(
                                 expr_sum_rate(
-                                    "kv_engine_ia_read_segment_cache_miss",
+                                    "kv_engine_ia_remote_read_segment_cache_miss",
                                     by_labels=["instance"],
                                 ),
                                 "/",
                                 expr_sum_rate(
-                                    "kv_engine_ia_read_segment_duration_seconds_count",
+                                    "kv_engine_ia_remote_read_segment_duration_seconds_count",
                                     by_labels=["instance"],
                                 ),
                             ),
@@ -6024,7 +6024,7 @@ def KvEngine() -> RowPanel:
             graph_by_labels=["instance"],
             graph_hides=["count", "avg"],
             yaxis_format=UNITS.SECONDS,
-            metric="kv_engine_ia_read_segment_duration_seconds",
+            metric="kv_engine_ia_remote_read_segment_duration_seconds",
         )
     )
     layout.row(

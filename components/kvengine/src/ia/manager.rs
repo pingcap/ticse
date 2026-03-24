@@ -35,8 +35,8 @@ use crate::{
         util::{LocalStore, new_local_store},
     },
     metrics::{
-        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_READ_SEGMENT_CACHE_HIT,
-        ENGINE_IA_READ_SEGMENT_CACHE_MISS, ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM,
+        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
         ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
     table::{Error, Result, file::FdCache},
@@ -134,10 +134,10 @@ impl Drop for ReadSegmentStatsCollector {
 
         let elapsed = self.start_time.saturating_elapsed();
         if cache_hit {
-            ENGINE_IA_READ_SEGMENT_CACHE_HIT.inc();
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.inc();
         } else {
-            ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
-            ENGINE_IA_READ_SEGMENT_CACHE_MISS.inc();
+            ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.inc();
         }
         debug!(
             "read segment finished";
@@ -145,22 +145,24 @@ impl Drop for ReadSegmentStatsCollector {
             "elapsed" => ?elapsed,
             "cache_hit" => cache_hit
         );
-        let read_segment_nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        let remote_read_segment_nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
         with_tls_tracker(|tracker| {
             if cache_hit {
                 tracker.metrics.ia_cache_hit_count =
                     tracker.metrics.ia_cache_hit_count.saturating_add(1);
             } else {
-                tracker.metrics.ia_read_segment_count =
-                    tracker.metrics.ia_read_segment_count.saturating_add(1);
-                tracker.metrics.ia_read_segment_bytes = tracker
+                tracker.metrics.ia_remote_read_segment_count = tracker
                     .metrics
-                    .ia_read_segment_bytes
+                    .ia_remote_read_segment_count
+                    .saturating_add(1);
+                tracker.metrics.ia_remote_read_segment_bytes = tracker
+                    .metrics
+                    .ia_remote_read_segment_bytes
                     .saturating_add(self.ident.size());
-                tracker.metrics.ia_read_segment_nanos = tracker
+                tracker.metrics.ia_remote_read_segment_nanos = tracker
                     .metrics
-                    .ia_read_segment_nanos
-                    .saturating_add(read_segment_nanos);
+                    .ia_remote_read_segment_nanos
+                    .saturating_add(remote_read_segment_nanos);
             }
         });
     }
@@ -411,10 +413,10 @@ impl IaManagerCore {
             )));
         }
 
-        let collect_ia_read_stats = ReadSegmentStatsCollector::new(ident);
+        let collect_ia_remote_read_stats = ReadSegmentStatsCollector::new(ident);
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
         if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
-            collect_ia_read_stats.hit();
+            collect_ia_remote_read_stats.hit();
             return Ok(());
         }
 
@@ -423,7 +425,7 @@ impl IaManagerCore {
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
-                collect_ia_read_stats.hit();
+                collect_ia_remote_read_stats.hit();
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());
@@ -443,7 +445,7 @@ impl IaManagerCore {
         self.fifo.read(ident, false)?;
 
         read_at.read_from_segment_bytes(ident, &data);
-        collect_ia_read_stats.miss();
+        collect_ia_remote_read_stats.miss();
         Ok(())
     }
 
@@ -587,8 +589,8 @@ impl IaManagerCore {
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
-        let hit = ENGINE_IA_READ_SEGMENT_CACHE_HIT.get();
-        let miss = ENGINE_IA_READ_SEGMENT_CACHE_MISS.get();
+        let hit = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.get();
+        let miss = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.get();
         let total = hit + miss;
         if total > 0 {
             hit as f64 / total as f64
