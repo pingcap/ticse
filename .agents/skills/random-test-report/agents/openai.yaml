@@ -1,0 +1,4 @@
+interface:
+  display_name: "Random Test Report"
+  short_description: "Parse random-test logs into reports"
+  default_prompt: "Use $random-test-report to parse random test logs and write a markdown fatal-error report."

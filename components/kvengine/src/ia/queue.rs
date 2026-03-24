@@ -522,6 +522,7 @@ pub enum QueueItemPos {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(any(test, feature = "testexport"))]
 pub struct QueueItem {
     // For debug info.
     #[allow(dead_code)]

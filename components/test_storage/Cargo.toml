@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 api_version = { workspace = true }
 collections = { workspace = true }
-futures = "0.3"
+futures = { workspace = true }
 kvproto = { workspace = true }
 pd_client = { workspace = true }
 raftstore = { workspace = true }
@@ -18,3 +18,4 @@ tikv = { workspace = true }
 tikv_util = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

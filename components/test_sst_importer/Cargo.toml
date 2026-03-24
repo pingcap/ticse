@@ -9,9 +9,10 @@ description = "test helpers for sst_importer"
 test = false
 
 [dependencies]
-crc32fast = "1.2"
+crc32fast = { workspace = true }
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 keys = { workspace = true }
 kvproto = { workspace = true }
-uuid = { version = "0.8.1", features = ["serde", "v4"] }
+uuid = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }

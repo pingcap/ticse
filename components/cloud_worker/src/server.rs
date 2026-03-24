@@ -507,6 +507,11 @@ async fn handle_remote_coprocessor(
     let keyspace_id = cop_ctx.keyspace_id;
     let handle_start = Instant::now_coarse();
     let tag = get_cop_req_tag(&cop_req);
+    if ctx.config.black_list.rejects_request(&cop_req) {
+        warn!("request rejected by blacklist"; "tag" => &tag);
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
+        return http_response!(http::StatusCode::FORBIDDEN, "rejected");
+    }
     let mut timeout = Duration::from_millis(cop_ctx.get_max_execution_duration_ms());
     if timeout.is_zero() {
         timeout = DEFAULT_COP_TIMEOUT;

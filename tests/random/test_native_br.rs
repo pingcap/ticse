@@ -247,19 +247,11 @@ pub(crate) fn spawn_restore_keyspace(
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             let mut config = restore_config.clone();
-            config.timeout_wait_flush =
-                ReadableDuration(config.timeout_wait_flush.0.min(remaining));
-            config.timeout_restore_snapshot =
-                ReadableDuration(config.timeout_restore_snapshot.0.min(remaining));
-            config.timeout_fetch_wal = ReadableDuration(
-                if config.tolerate_err > backup_meta.tolerated_err as usize {
-                    FETCH_WAL_TIMEOUT_TOLERATE_ERR
-                } else {
-                    FETCH_WAL_TIMEOUT
-                }
-                .0
-                .min(remaining),
-            );
+            config.timeout_fetch_wal = if config.tolerate_err > backup_meta.tolerated_err as usize {
+                FETCH_WAL_TIMEOUT_TOLERATE_ERR
+            } else {
+                FETCH_WAL_TIMEOUT
+            };
             let config_tolerate_err = config.tolerate_err;
 
             // TODO: test without blocking write workloads.
@@ -317,11 +309,22 @@ pub(crate) fn spawn_restore_keyspace(
                         BROKEN_BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
                         continue 'next_restore;
                     }
+                    Err(Error::RejectReplayRestore) => {
+                        warn!("{} backup is rejected for replay restore, retry", tag);
+                        continue 'next_restore;
+                    }
                     Err(Error::RfengineHttpRequestError(err)) => {
                         // We would still meet `RfengineHttpError` even thought `tolerate_err` > 0,
                         // as there are chances that restoration is performed across the restart of
                         // more than one store.
                         warn!("{} meet RfengineHttpError, retry", tag; "err" => ?err);
+                        continue 'inner_retry;
+                    }
+                    Err(Error::SpitRegionsError(err)) => {
+                        // `split_regions_with_retry` is not stable itself. Retry.
+                        // TODO: improve the stability of `split_regions_with_retry`, and remove
+                        // this retry.
+                        warn!("{} meet SpitRegionsError, retry", tag; "err" => ?err);
                         continue 'inner_retry;
                     }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
