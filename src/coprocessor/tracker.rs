@@ -213,6 +213,11 @@ impl<E: Engine> Tracker<E> {
         }
     }
 
+    #[inline]
+    pub fn req_tag_str(&self) -> &'static str {
+        self.req_tag.get_str()
+    }
+
     fn exec_details(
         &self,
         process_time: Duration,

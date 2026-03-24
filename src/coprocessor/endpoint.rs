@@ -702,7 +702,7 @@ impl<E: Engine> Endpoint<E> {
                 COPR_REQUEST_SOURCE_RESP_BYTES
                     .with_label_values(&[
                         tracker.req_ctx.context.get_request_source(),
-                        tracker.req_tag.get_str(),
+                        tracker.req_tag_str(),
                     ])
                     .inc_by(resp.data.len() as u64);
                 resp
