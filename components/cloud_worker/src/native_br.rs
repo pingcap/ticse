@@ -2089,21 +2089,6 @@ pub mod v1x {
             pcfg.keyspace_name = req.keyspace;
             pcfg.data_dir = Some(Path::new(&cfg.data_dir).to_owned());
             req.s3_override.apply(&mut pcfg.dfs);
-            // For cross-account pack: point the entire DFS to the exotic account.
-            // copy/restore use exotic_endpoint only for raw_copy_object, but pack
-            // needs regular DFS ops (get_object/list) to read from the remote account.
-            if let Some(ref ep) = req.s3_override.exotic_endpoint {
-                if let Some(account) = parse_azure_account_name(ep) {
-                    pcfg.dfs.azure.account_name = account;
-                } else {
-                    warn!("failed to parse account name from exotic endpoint"; "endpoint" => ep.as_str());
-                }
-                pcfg.dfs.azure.endpoint = ep.clone();
-                // Force MI auth: clear local credentials so build_container_client
-                // falls through to DefaultAzureCredential.
-                pcfg.dfs.azure.connection_string.clear();
-                pcfg.dfs.azure.account_key.clear();
-            }
             let reporter = ApiV1xReporter {
                 cx: Arc::clone(br_cx),
                 id: req.id,
