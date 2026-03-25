@@ -1335,7 +1335,7 @@ impl<'a> StoreMsgHandler<'a> {
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
                     if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
-                        start_ts: TiInstant::now(),
+                        start_ts: Instant::now(),
                         inspector,
                     }) {
                         warn!(

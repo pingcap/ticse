@@ -146,14 +146,24 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
 fn calculate_bursting_speed_limit(
     min_speed_limit: u64,
     max_speed_limit: u64,
-    excess: u64,
-    bursting_range: u64,
+    excess: u64,         // excess beyond hard_limit
+    bursting_range: u64, // range beyond hard_limit
 ) -> f64 {
+    // Calculate the throttle value at hard_limit (from the exponential curve)
     let throttle_at_hard_limit = min_speed_limit as f64
-        + (max_speed_limit as f64 - min_speed_limit as f64) * (-2.0f64).exp();
+        + (max_speed_limit as f64 - min_speed_limit as f64) * (-2.0f64).exp(); // exp(-2.0) when normalized = 1.0
+
+    // Calculate the excess beyond hard_limit
     let bursting_ratio = excess as f64 / (bursting_range as f64).max(1.0);
+
+    // Use a smooth sigmoid-like curve for the bursting mechanism
+    // This provides a gradual deceleration from throttle_at_hard_limit to
+    // min_speed_limit Using a cubic easing function for smoothness:
+    // 3t^2 - 2t^3
     let t = bursting_ratio.min(1.0);
     let smooth_factor = 3.0 * t * t - 2.0 * t * t * t;
+
+    // Interpolate smoothly from throttle_at_hard_limit to min_speed_limit
     let throttle =
         throttle_at_hard_limit - (throttle_at_hard_limit - min_speed_limit as f64) * smooth_factor;
     throttle.max(min_speed_limit as f64)
@@ -745,7 +755,7 @@ mod tests {
         let overshoot_bursting_range =
             (throttling_level as f64 * (DEFAULT_BURST_RATIO / 2.0_f64)) as u64;
 
-        let result_with_small_overshoot = RegionLimiter::calculate_throttle(
+        let result_with_small_overshoot = StoreLimiter::calculate_throttle(
             soft_limit - 1,
             soft_limit,
             hard_limit,
@@ -760,7 +770,7 @@ mod tests {
             result_with_small_overshoot
         );
 
-        let result_with_mid_overshoot = RegionLimiter::calculate_throttle(
+        let result_with_mid_overshoot = StoreLimiter::calculate_throttle(
             soft_limit - 1,
             soft_limit,
             hard_limit,
@@ -777,7 +787,7 @@ mod tests {
             result_with_small_overshoot
         );
 
-        let result_at_smoothing_boundary = RegionLimiter::calculate_throttle(
+        let result_at_smoothing_boundary = StoreLimiter::calculate_throttle(
             soft_limit - 1,
             soft_limit,
             hard_limit,
@@ -790,7 +800,7 @@ mod tests {
             "At the overshoot smoothing boundary the throttle should reach min_speed_limit"
         );
 
-        let result_above_smoothing_boundary = RegionLimiter::calculate_throttle(
+        let result_above_smoothing_boundary = StoreLimiter::calculate_throttle(
             soft_limit - 1,
             soft_limit,
             hard_limit,
@@ -803,7 +813,7 @@ mod tests {
             "Above the overshoot smoothing boundary the throttle should clamp directly"
         );
 
-        let result_at_local_hard_limit = RegionLimiter::calculate_throttle(
+        let result_at_local_hard_limit = StoreLimiter::calculate_throttle(
             hard_limit,
             soft_limit,
             hard_limit,
