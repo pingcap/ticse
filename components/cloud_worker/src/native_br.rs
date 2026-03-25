@@ -2995,6 +2995,21 @@ pub mod test_utils {
     #[serde(default)]
     struct DummyRequest {}
 
+    fn append_s3_override(
+        ser: &mut url::form_urlencoded::Serializer<'_, String>,
+        s3: &super::v1x::S3Override,
+    ) {
+        if let Some(bucket) = s3.bucket.as_deref() {
+            ser.append_pair("use_s3_bucket", bucket);
+        }
+        if let Some(prefix) = s3.prefix.as_deref() {
+            ser.append_pair("use_prefix", prefix);
+        }
+        if let Some(exotic_endpoint) = s3.exotic_endpoint.as_deref() {
+            ser.append_pair("use_exotic_endpoint", exotic_endpoint);
+        }
+    }
+
     pub struct NativeBrSvcClient {
         cluster_id: u64,
         inner: RestfulClient,
@@ -3087,15 +3102,7 @@ pub mod test_utils {
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
             ser.append_pair("backup_name", backup_name);
             ser.append_pair("keyspace", keyspace_name);
-            if let Some(bucket) = s3_override.bucket.as_deref() {
-                ser.append_pair("use_s3_bucket", bucket);
-            }
-            if let Some(prefix) = s3_override.prefix.as_deref() {
-                ser.append_pair("use_prefix", prefix);
-            }
-            if let Some(exotic_endpoint) = s3_override.exotic_endpoint.as_deref() {
-                ser.append_pair("use_exotic_endpoint", exotic_endpoint);
-            }
+            append_s3_override(&mut ser, &s3_override);
             let query = ser.finish();
             Ok(box_try!(
                 self.inner
@@ -3143,15 +3150,7 @@ pub mod test_utils {
             if let Some(pt) = point_in_time {
                 ser.append_pair("point_in_time", &pt.to_rfc3339());
             }
-            if let Some(bucket) = s3_override.bucket.as_deref() {
-                ser.append_pair("use_s3_bucket", bucket);
-            }
-            if let Some(prefix) = s3_override.prefix.as_deref() {
-                ser.append_pair("use_prefix", prefix);
-            }
-            if let Some(exotic_endpoint) = s3_override.exotic_endpoint.as_deref() {
-                ser.append_pair("use_exotic_endpoint", exotic_endpoint);
-            }
+            append_s3_override(&mut ser, &s3_override);
             let query = ser.finish();
             Ok(box_try!(
                 self.inner
@@ -3193,15 +3192,7 @@ pub mod test_utils {
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
             ser.append_pair("exotic_backup", exotic_path);
             ser.append_pair("copy_to", copy_to);
-            if let Some(bucket) = s3_override.bucket.as_deref() {
-                ser.append_pair("use_s3_bucket", bucket);
-            }
-            if let Some(prefix) = s3_override.prefix.as_deref() {
-                ser.append_pair("use_prefix", prefix);
-            }
-            if let Some(exotic_endpoint) = s3_override.exotic_endpoint.as_deref() {
-                ser.append_pair("use_exotic_endpoint", exotic_endpoint);
-            }
+            append_s3_override(&mut ser, &s3_override);
             let query = ser.finish();
             Ok(box_try!(
                 self.inner
@@ -3239,15 +3230,7 @@ pub mod test_utils {
             // match GetBackupQuery::ForPointInTimeRestore { .. }
             ser.append_pair("query", "for-pitr");
             ser.append_pair("point_in_time", &point_in_time.to_rfc3339());
-            if let Some(bucket) = s3_override.bucket.as_deref() {
-                ser.append_pair("use_s3_bucket", bucket);
-            }
-            if let Some(prefix) = s3_override.prefix.as_deref() {
-                ser.append_pair("use_prefix", prefix);
-            }
-            if let Some(exotic_endpoint) = s3_override.exotic_endpoint.as_deref() {
-                ser.append_pair("use_exotic_endpoint", exotic_endpoint);
-            }
+            append_s3_override(&mut ser, &s3_override);
             let query = ser.finish();
             Ok(box_try!(
                 self.inner.get(format!("api/v1/x/backup?{query}")).await
