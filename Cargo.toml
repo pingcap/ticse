@@ -178,7 +178,6 @@ yatp = { workspace = true }
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
 cloud_server = { workspace = true, features = ["testexport"] }
-example_coprocessor_plugin = { workspace = true }                              # should be a binary dependency
 hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }
