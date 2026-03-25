@@ -8,6 +8,7 @@ make_static_metric! {
     pub label_enum ServiceFailureType {
         queue_full,
         wait_timeout,
+        black_list,
     }
 
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {
@@ -44,7 +45,7 @@ lazy_static! {
     pub static ref REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC: RemoteCopFailedRequestsCounterVec = register_static_int_counter_vec!(
         RemoteCopFailedRequestsCounterVec,
         "tikv_worker_remote_cop_failed_requests_counter",
-        "Number of remote coprocessor requests that failed to acquire permit, by failure reason",
+        "Number of remote coprocessor requests that failed, by failure reason",
         &["type"]
     )
     .unwrap();

@@ -5,21 +5,22 @@ edition = "2018"
 publish = false
 
 [dependencies]
-async-trait = "0.1"
-azure_core = { version = "0.18", default-features = false, features = ["enable_reqwest", "hmac_openssl"] }
-azure_identity = "0.18"
-azure_storage = { version = "0.18", default-features = false, features = ["enable_reqwest", "hmac_openssl"] }
-azure_storage_blobs = { version = "0.18", default-features = false, features = ["enable_reqwest", "hmac_openssl"] }
-base64 = "0.13"
-bytes = "1.0"
-chrono = "0.4"
+async-trait = { workspace = true }
+azure_core = { workspace = true }
+azure_identity = { workspace = true }
+azure_storage = { workspace = true }
+azure_storage_blobs = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
 cloud = { workspace = true }
-futures = "0.3"
-futures-util = { version = "0.3", default-features = false, features = ["io"] }
+futures = { workspace = true }
+futures-util = { workspace = true }
 kvproto = { workspace = true }
-oauth2 = { version = "4.4", default-features = false }
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+oauth2 = { workspace = true }
+slog = { workspace = true }
+slog-global = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.5", features = ["time"] }
-url = "2.0"
+tokio = { workspace = true }
+url = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../../workspace-hack" }
