@@ -86,10 +86,47 @@ use crate::{
 /// execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 
+// Minimum interval between warning logs about additional CPU token checks.
+const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
+// Last warning log timestamp used to rate-limit warning log emission.
+static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
+
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
 
+fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) -> ReqTag {
+    if matches!(
+        scan_kind,
+        kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex
+            | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
+            | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList
+    ) {
+        ReqTag::db9_index
+    } else {
+        ReqTag::db9_select
+    }
+}
+
+#[inline]
+fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
+    let mut last = LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.load(Ordering::Relaxed);
+    loop {
+        if now_secs.saturating_sub(last) < ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS {
+            return false;
+        }
+        match LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.compare_exchange_weak(
+            last,
+            now_secs,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => last = current,
+        }
+    }
+}
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -437,19 +474,7 @@ impl<E: Engine> Endpoint<E> {
             REQ_TYPE_DB9_DAG => {
                 let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
                 box_try!(db9.merge_from(&mut input));
-
-                let is_index = matches!(
-                    db9.get_scan().get_kind(),
-                    kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex
-                        | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
-                        | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
-                        | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList
-                );
-                let tag = if is_index {
-                    ReqTag::index
-                } else {
-                    ReqTag::select
-                };
+                let tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
                 req_ctx = ReqContext::new(
                     tag,
                     context,
@@ -1371,18 +1396,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 box_try!(db9.merge_from(&mut input));
                 db9
             };
-            let is_index = matches!(
-                db9.get_scan().get_kind(),
-                kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex
-                    | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
-                    | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
-                    | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList
-            );
-            let tag = if is_index {
-                ReqTag::index
-            } else {
-                ReqTag::select
-            };
+            let tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
             let mut req_ctx_inner = ReqContextInner::new(
                 tag,
                 context,
@@ -3015,6 +3029,34 @@ mod tests {
             responses[0]
                 .get_other_error()
                 .contains(crate::coprocessor::db9::STREAMING_DB9_DAG_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn test_db9_scan_kind_uses_dedicated_req_tags() {
+        assert_eq!(
+            db9_req_tag_from_scan_kind(kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindTable),
+            ReqTag::db9_select
+        );
+        assert_eq!(
+            db9_req_tag_from_scan_kind(kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex),
+            ReqTag::db9_index
+        );
+        assert_eq!(
+            db9_req_tag_from_scan_kind(
+                kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
+            ),
+            ReqTag::db9_index
+        );
+        assert_eq!(
+            db9_req_tag_from_scan_kind(
+                kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
+            ),
+            ReqTag::db9_index
+        );
+        assert_eq!(
+            db9_req_tag_from_scan_kind(kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList),
+            ReqTag::db9_index
         );
     }
 
