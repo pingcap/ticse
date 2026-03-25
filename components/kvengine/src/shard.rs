@@ -3121,7 +3121,7 @@ impl ShardDataCore {
             tag,
             mem_table_size,
             l0_table_size,
-            tikv_util::sys::memory_usage_reaches_throttling_level,
+            tikv_util::sys::memory_usage_over_throttling_level,
         );
     }
 
