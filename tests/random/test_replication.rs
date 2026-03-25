@@ -274,7 +274,11 @@ fn test_random_replication() {
         },
     };
     let add_task_body = serde_json::to_string(&task_params).unwrap();
-    let add_task_tolerated_errs = ["replication worker not ready", "start_ts too large"];
+    let add_task_tolerated_errs = [
+        "replication worker not ready",
+        "start_ts too large",
+        "coordinator is not fully initialized, wait a moment",
+    ];
     let resp = must_wait_result(
         || {
             // Wait for replication worker to initialize (recover from backup).
@@ -285,8 +289,11 @@ fn test_random_replication() {
                 add_task_body.clone(),
             )
             .map_err(|err| {
-                info!("add task failed: {:?}", err);
-                assert!(add_task_tolerated_errs.iter().any(|x| err.contains(x)),);
+                assert!(
+                    add_task_tolerated_errs.iter().any(|x| err.contains(x)),
+                    "add task failed: {:?}",
+                    err
+                );
                 err
             })
         },
