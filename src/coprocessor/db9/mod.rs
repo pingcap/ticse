@@ -2,13 +2,13 @@
 
 use std::{cmp::Ordering, convert::TryFrom};
 
-use api_version::ApiV1;
+use api_version::{ApiV1, ApiV2};
 use async_trait::async_trait;
 use kvproto::{
     coprocessor::Response,
     db9_coprocessor::{
-        Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9Null, Db9Row, Db9ScanKind,
-        Db9SelectResponse, Db9UnaryOp, Db9Value,
+        Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9IndexInfo, Db9Null, Db9Row,
+        Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
     },
 };
 use protobuf::Message;
@@ -18,10 +18,11 @@ use tidb_query_common::storage::{
     Range,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
+use txn_types::Key;
 
 use crate::{
     coprocessor::{dag::TikvStorage, Error, ReqContext, RequestHandler, Result},
-    storage::{txn::CloudStore, Snapshot, Statistics},
+    storage::{txn::CloudStore, Snapshot, Statistics, Store},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
@@ -30,11 +31,11 @@ pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
     "streaming DB9 DAG requests are not supported";
 
 const DB9_CODEC_VERSION: u32 = 1;
-#[cfg(test)]
 const DB9_DATA_PREFIX: &[u8] = b"d_";
-#[cfg(test)]
 const DB9_TABLE_DATA_PREFIX: &[u8] = b"t_";
-const INDEX_SCAN_NOT_IMPLEMENTED: &str = "DB9 index scan kinds are not implemented yet";
+const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
+const INDEX_ENTRY_PK_SENTINEL: &[u8] = &[0x01];
+const INDEX_SCAN_ROW_FETCH_REQUIRED: &str = "DB9 index scan requires row fetch for the engine MVP";
 const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MVP";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,8 +129,9 @@ impl StoredValue {
 /// Minimal DB9 cop handler for the MVP table scan path.
 pub struct Db9DagHandler<S: Snapshot> {
     req: Db9DagRequest,
-    snap: Option<S>,
+    scanner_snap: Option<S>,
     req_ctx: ReqContext,
+    row_fetch_store: CloudStore<S>,
     scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
 }
 
@@ -137,8 +139,14 @@ impl<S: Snapshot> Db9DagHandler<S> {
     pub fn new(req: Db9DagRequest, snap: S, req_ctx: &ReqContext) -> Result<Self> {
         Ok(Self {
             req,
-            snap: Some(snap),
+            scanner_snap: Some(snap.clone()),
             req_ctx: req_ctx.clone(),
+            row_fetch_store: CloudStore::new(
+                snap,
+                req_ctx.txn_start_ts.into_inner(),
+                req_ctx.bypass_locks.clone(),
+                !req_ctx.context.get_not_fill_cache(),
+            ),
             scanner: None,
         })
     }
@@ -155,11 +163,17 @@ impl<S: Snapshot> Db9DagHandler<S> {
             Db9ScanKind::Db9ScanKindIndex
             | Db9ScanKind::Db9ScanKindIndexRange
             | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList => {
-                Err(Error::Other(INDEX_SCAN_NOT_IMPLEMENTED.to_owned()))
-            }
+            | Db9ScanKind::Db9ScanKindInList => self.validate_index_scan_request(),
             _ => Err(Error::Other(TABLE_SCAN_REQUIRED.to_owned())),
         }
+    }
+
+    fn validate_index_scan_request(&self) -> Result<()> {
+        if !self.req.get_scan().get_require_row_fetch() {
+            return Err(Error::Other(INDEX_SCAN_ROW_FETCH_REQUIRED.to_owned()));
+        }
+        find_index_info(&self.req)?;
+        Ok(())
     }
 
     fn limit(&self) -> Result<Option<usize>> {
@@ -174,7 +188,7 @@ impl<S: Snapshot> Db9DagHandler<S> {
     fn scanner(&mut self) -> Result<&mut RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>> {
         if self.scanner.is_none() {
             let snap = self
-                .snap
+                .scanner_snap
                 .take()
                 .ok_or_else(|| Error::Other("DB9 scanner was already initialized".to_owned()))?;
             let store = CloudStore::new(
@@ -197,6 +211,52 @@ impl<S: Snapshot> Db9DagHandler<S> {
             }));
         }
         Ok(self.scanner.as_mut().unwrap())
+    }
+
+    fn uses_index_row_fetch(&self) -> bool {
+        matches!(
+            self.req.get_scan().get_kind(),
+            Db9ScanKind::Db9ScanKindIndex
+                | Db9ScanKind::Db9ScanKindIndexRange
+                | Db9ScanKind::Db9ScanKindIndexBoundedRange
+                | Db9ScanKind::Db9ScanKindInList
+        )
+    }
+
+    async fn fetch_row_for_index_entry(
+        &mut self,
+        index_key: &[u8],
+        index_value: &[u8],
+    ) -> Result<Vec<u8>> {
+        let table_row_key =
+            build_table_row_key_from_index_entry(&self.req, index_key, index_value)?;
+        let snapshot_row_key = self.snapshot_scoped_txn_raw_key(&table_row_key);
+        self.row_fetch_store
+            .incremental_get(&Key::from_raw(&snapshot_row_key))
+            ?
+            .ok_or_else(|| {
+                let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
+                    .unwrap_or_default();
+                Error::Other(format!(
+                    "DB9 index entry resolved to missing table row for db_id={} table_id={} index_id={} index_key={} index_value={} pk_bytes={} row_key={} snapshot_row_key={}",
+                    self.req.get_db_id(),
+                    self.req.get_table().get_table_id(),
+                    self.req.get_scan().get_index_id(),
+                    hex::encode(index_key),
+                    hex::encode(index_value),
+                    hex::encode(&pk_bytes),
+                    hex::encode(&table_row_key),
+                    hex::encode(&snapshot_row_key),
+                ))
+            })
+    }
+
+    fn snapshot_scoped_txn_raw_key(&self, raw_key: &[u8]) -> Vec<u8> {
+        self.row_fetch_store
+            .get_kvengine_snap()
+            .as_ref()
+            .map(|snap| encode_snapshot_scoped_txn_raw_key(snap.get_start_key(), raw_key))
+            .unwrap_or_else(|| raw_key.to_vec())
     }
 }
 
@@ -303,7 +363,6 @@ fn encode_response_value(value: StoredValue) -> Result<Db9Value> {
     Ok(out)
 }
 
-#[cfg(test)]
 fn encode_database_data_prefix(db_id: u64) -> Vec<u8> {
     let mut key = Vec::with_capacity(DB9_DATA_PREFIX.len() + 8 + 1);
     key.extend_from_slice(DB9_DATA_PREFIX);
@@ -312,14 +371,80 @@ fn encode_database_data_prefix(db_id: u64) -> Vec<u8> {
     key
 }
 
-#[cfg(test)]
-pub(crate) fn test_encode_table_data_key(db_id: u64, table_id: u64, row_key: &[u8]) -> Vec<u8> {
+fn encode_table_data_key(db_id: u64, table_id: u64, row_key: &[u8]) -> Vec<u8> {
     let mut key = encode_database_data_prefix(db_id);
     key.extend_from_slice(DB9_TABLE_DATA_PREFIX);
     key.extend_from_slice(&table_id.to_be_bytes());
     key.push(b'_');
     key.extend_from_slice(row_key);
     key
+}
+
+fn encode_snapshot_scoped_txn_raw_key(snapshot_start_key: &[u8], raw_key: &[u8]) -> Vec<u8> {
+    if let Some(prefix) = ApiV2::get_keyspace_prefix(snapshot_start_key) {
+        let mut scoped_key = Vec::with_capacity(prefix.len() + raw_key.len());
+        scoped_key.extend_from_slice(prefix);
+        scoped_key.extend_from_slice(raw_key);
+        scoped_key
+    } else {
+        raw_key.to_vec()
+    }
+}
+
+fn encode_index_key_prefix(db_id: u64, table_id: u64, index_id: u64) -> Vec<u8> {
+    let mut key = encode_database_data_prefix(db_id);
+    key.extend_from_slice(DB9_TABLE_INDEX_PREFIX);
+    key.extend_from_slice(&table_id.to_be_bytes());
+    key.push(b'_');
+    key.extend_from_slice(&index_id.to_be_bytes());
+    key.push(b'_');
+    key
+}
+
+#[cfg(test)]
+pub(crate) fn test_encode_table_data_key(db_id: u64, table_id: u64, row_key: &[u8]) -> Vec<u8> {
+    encode_table_data_key(db_id, table_id, row_key)
+}
+
+#[cfg(test)]
+pub(crate) fn test_encode_snapshot_scoped_txn_raw_key(
+    snapshot_start_key: &[u8],
+    raw_key: &[u8],
+) -> Vec<u8> {
+    encode_snapshot_scoped_txn_raw_key(snapshot_start_key, raw_key)
+}
+
+#[cfg(test)]
+pub(crate) fn test_encode_index_key(
+    db_id: u64,
+    table_id: u64,
+    index_id: u64,
+    values: Vec<TestStoredValue>,
+    pk_bytes: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut key = encode_index_key_prefix(db_id, table_id, index_id);
+    for value in values {
+        test_encode_index_value(value, &mut key);
+    }
+    if let Some(pk_bytes) = pk_bytes {
+        key.push(INDEX_ENTRY_PK_SENTINEL[0]);
+        key.extend_from_slice(pk_bytes);
+    }
+    key
+}
+
+#[cfg(test)]
+pub(crate) fn test_encode_pk_bytes(values: Vec<TestStoredValue>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for value in values {
+        test_encode_index_value(value, &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_prefix_end(prefix: &[u8]) -> Vec<u8> {
+    encode_prefix_end(prefix)
 }
 
 #[cfg(test)]
@@ -356,6 +481,263 @@ pub(crate) fn test_encode_row(values: Vec<TestStoredValue>) -> Vec<u8> {
         values: values.into_iter().map(StoredValue::from).collect(),
     };
     bincode::serialize(&row).expect("DB9 test row encoding should succeed")
+}
+
+#[cfg(test)]
+fn test_encode_index_value(value: TestStoredValue, out: &mut Vec<u8>) {
+    use tikv_util::codec::number::NumberEncoder;
+
+    match value {
+        TestStoredValue::Null => out.push(0x00),
+        TestStoredValue::Boolean(value) => {
+            out.push(0x01);
+            out.push(u8::from(value));
+        }
+        TestStoredValue::Int32(value) => {
+            out.push(0x01);
+            out.extend_from_slice(&(((value as u32) ^ 0x8000_0000).to_be_bytes()));
+        }
+        TestStoredValue::Int64(value) => {
+            out.push(0x01);
+            out.encode_i64(value)
+                .expect("DB9 test int64 encoding should succeed");
+        }
+        TestStoredValue::Float64(value) => {
+            out.push(0x01);
+            out.encode_f64(value)
+                .expect("DB9 test float64 encoding should succeed");
+        }
+        TestStoredValue::Text(value) => {
+            out.push(0x01);
+            test_encode_db9_var_bytes_payload(value.as_bytes(), out);
+        }
+        TestStoredValue::Bytes(value) => {
+            out.push(0x01);
+            test_encode_db9_var_bytes_payload(&value, out);
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_encode_db9_var_bytes_payload(value: &[u8], out: &mut Vec<u8>) {
+    out.push(u8::from(!value.is_empty()));
+    if value.is_empty() {
+        return;
+    }
+
+    let mut encoded = 0;
+    for chunk in value.chunks(8) {
+        out.extend_from_slice(chunk);
+        if chunk.len() != 8 {
+            out.resize(out.len() + (8 - chunk.len()), 0);
+        }
+        encoded += chunk.len();
+        out.push(if encoded == value.len() {
+            chunk.len() as u8
+        } else {
+            9
+        });
+    }
+}
+
+#[cfg(test)]
+fn encode_prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    for idx in (0..end.len()).rev() {
+        if end[idx] != 0xFF {
+            end[idx] = end[idx].wrapping_add(1);
+            end.truncate(idx + 1);
+            return end;
+        }
+    }
+
+    let mut end = prefix.to_vec();
+    end.push(0xFF);
+    end
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_scoped_txn_raw_key_adds_keyspace_prefix_from_snapshot_bounds() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let snapshot_start_key = ApiV2::get_txn_keyspace_prefix(42);
+
+    let scoped = encode_snapshot_scoped_txn_raw_key(&snapshot_start_key, &raw_key);
+
+    let mut expected = snapshot_start_key;
+    expected.extend_from_slice(&raw_key);
+    assert_eq!(scoped, expected);
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_scoped_txn_raw_key_leaves_unprefixed_snapshots_unchanged() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+
+    let scoped = encode_snapshot_scoped_txn_raw_key(b"", &raw_key);
+
+    assert_eq!(scoped, raw_key);
+}
+
+fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
+    request
+        .get_table()
+        .get_indexes()
+        .iter()
+        .find(|index| index.get_index_id() == request.get_scan().get_index_id())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 index metadata missing for index_id={}",
+                request.get_scan().get_index_id()
+            ))
+        })
+}
+
+fn find_column_type<'a>(table: &'a Db9TableInfo, column_name: &str) -> Result<&'a Db9Type> {
+    table
+        .get_columns()
+        .iter()
+        .find(|column| column.get_name() == column_name)
+        .map(|column| column.get_data_type())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column metadata missing for indexed column '{}'",
+                column_name
+            ))
+        })
+}
+
+fn encoded_db9_value_len(encoded: &[u8], data_type: &Db9Type) -> Result<usize> {
+    if encoded.is_empty() {
+        return Err(Error::Other(
+            "DB9 index entry is truncated while decoding key columns".to_owned(),
+        ));
+    }
+    if encoded[0] == 0x00 {
+        return Ok(1);
+    }
+
+    let payload = &encoded[1..];
+    let payload_len = match data_type.get_kind() {
+        Db9TypeKind::Db9TypeKindBoolean => 1,
+        Db9TypeKind::Db9TypeKindInt32 | Db9TypeKind::Db9TypeKindDate => 4,
+        Db9TypeKind::Db9TypeKindInt64
+        | Db9TypeKind::Db9TypeKindFloat64
+        | Db9TypeKind::Db9TypeKindTimestamp
+        | Db9TypeKind::Db9TypeKindTimestamptz
+        | Db9TypeKind::Db9TypeKindTime => 8,
+        Db9TypeKind::Db9TypeKindInterval => 12,
+        Db9TypeKind::Db9TypeKindText
+        | Db9TypeKind::Db9TypeKindBytes
+        | Db9TypeKind::Db9TypeKindUuid
+        | Db9TypeKind::Db9TypeKindJson
+        | Db9TypeKind::Db9TypeKindJsonb
+        | Db9TypeKind::Db9TypeKindName
+        | Db9TypeKind::Db9TypeKindVarchar
+        | Db9TypeKind::Db9TypeKindUserDefined
+        | Db9TypeKind::Db9TypeKindTsvector
+        | Db9TypeKind::Db9TypeKindTsquery => encoded_db9_var_bytes_payload_len(payload)?,
+        Db9TypeKind::Db9TypeKindNumeric => 32,
+        Db9TypeKind::Db9TypeKindArray => {
+            return Err(Error::Other(format!(
+                "DB9 index key decoding does not support {:?} index columns yet",
+                data_type.get_kind()
+            )));
+        }
+        Db9TypeKind::Db9TypeKindUnspecified => {
+            return Err(Error::Other(
+                "DB9 indexed column type is unspecified".to_owned(),
+            ));
+        }
+    };
+
+    Ok(1 + payload_len)
+}
+
+fn encoded_db9_var_bytes_payload_len(encoded: &[u8]) -> Result<usize> {
+    const DB9_BYTES_CHUNK_SIZE: usize = 8;
+    const DB9_BYTES_CHUNK_UNIT_SIZE: usize = DB9_BYTES_CHUNK_SIZE + 1;
+
+    let Some(&presence_marker) = encoded.first() else {
+        return Err(Error::Other(
+            "DB9 variable-length index value is truncated".to_owned(),
+        ));
+    };
+
+    match presence_marker {
+        0 => Ok(1),
+        1 => {
+            let mut offset = 1;
+            loop {
+                let chunk_end = offset + DB9_BYTES_CHUNK_UNIT_SIZE;
+                let chunk = encoded.get(offset..chunk_end).ok_or_else(|| {
+                    Error::Other("DB9 variable-length index value is truncated".to_owned())
+                })?;
+
+                match chunk[DB9_BYTES_CHUNK_SIZE] {
+                    1..=8 => return Ok(chunk_end),
+                    9 => offset = chunk_end,
+                    marker => {
+                        return Err(Error::Other(format!(
+                            "DB9 variable-length index value has invalid chunk marker {}",
+                            marker
+                        )));
+                    }
+                }
+            }
+        }
+        marker => Err(Error::Other(format!(
+            "DB9 variable-length index value has invalid presence marker {}",
+            marker
+        ))),
+    }
+}
+
+fn extract_pk_bytes_from_index_entry(
+    request: &Db9DagRequest,
+    index_key: &[u8],
+    index_value: &[u8],
+) -> Result<Vec<u8>> {
+    if !index_value.is_empty() && index_value != INDEX_ENTRY_PK_SENTINEL {
+        return Ok(index_value.to_vec());
+    }
+
+    let table = request.get_table();
+    let index = find_index_info(request)?;
+    let mut offset = encode_index_key_prefix(
+        request.get_db_id(),
+        table.get_table_id(),
+        index.get_index_id(),
+    )
+    .len();
+
+    for column_name in index.get_columns() {
+        let data_type = find_column_type(table, column_name)?;
+        offset += encoded_db9_value_len(&index_key[offset..], data_type)?;
+    }
+
+    if index_key.get(offset) != Some(&INDEX_ENTRY_PK_SENTINEL[0]) {
+        return Err(Error::Other(format!(
+            "DB9 index entry missing PK separator for table_id={} index_id={}",
+            table.get_table_id(),
+            index.get_index_id()
+        )));
+    }
+
+    Ok(index_key[offset + 1..].to_vec())
+}
+
+fn build_table_row_key_from_index_entry(
+    request: &Db9DagRequest,
+    index_key: &[u8],
+    index_value: &[u8],
+) -> Result<Vec<u8>> {
+    let pk_bytes = extract_pk_bytes_from_index_entry(request, index_key, index_value)?;
+    Ok(encode_table_data_key(
+        request.get_db_id(),
+        request.get_table().get_table_id(),
+        &pk_bytes,
+    ))
 }
 
 fn row_matches_selection(selection: &Db9Expr, row: &StoredRow) -> Result<bool> {
@@ -599,6 +981,7 @@ impl<S: Snapshot> RequestHandler for Db9DagHandler<S> {
 
         let limit = self.limit()?;
         let mut out = Db9SelectResponse::default();
+        let uses_index_row_fetch = self.uses_index_row_fetch();
 
         if matches!(limit, Some(0)) {
             let data = box_try!(out.write_to_bytes());
@@ -615,10 +998,20 @@ impl<S: Snapshot> RequestHandler for Db9DagHandler<S> {
             {
                 let stats = out.mut_stats();
                 stats.set_scanned_keys(stats.get_scanned_keys() + 1);
-                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
             }
 
-            let row = decode_stored_row(kv.value())?;
+            let row_bytes = if uses_index_row_fetch {
+                let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
+                let stats = out.mut_stats();
+                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                row_bytes
+            } else {
+                let stats = out.mut_stats();
+                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                kv.value().to_vec()
+            };
+
+            let row = decode_stored_row(&row_bytes)?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
@@ -644,6 +1037,7 @@ impl<S: Snapshot> RequestHandler for Db9DagHandler<S> {
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+        dest.add(&self.row_fetch_store.incremental_get_take_statistics());
         if let Some(scanner) = &mut self.scanner {
             scanner.collect_storage_stats(dest);
         }
