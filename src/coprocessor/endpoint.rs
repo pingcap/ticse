@@ -1910,8 +1910,8 @@ mod tests {
     use kvproto::{
         db9_coprocessor::{
             Db9BinaryExpr, Db9BinaryOp, Db9ColumnInfo, Db9ColumnRefExpr, Db9ConstantExpr,
-            Db9DagRequest, Db9Expr, Db9IndexInfo, Db9NamedExpr, Db9ScanKind, Db9SelectResponse,
-            Db9Type, Db9TypeKind, Db9Value,
+            Db9DagRequest, Db9Expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9ScanKind,
+            Db9SelectResponse, Db9Type, Db9TypeKind, Db9Value,
         },
         kvrpcpb::{IsolationLevel, LockInfo},
     };
@@ -2341,6 +2341,27 @@ mod tests {
         expr
     }
 
+    fn db9_text_const_expr(value: &str) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(Db9TypeKind::Db9TypeKindText));
+        let mut constant = Db9ConstantExpr::default();
+        let mut wire = Db9Value::default();
+        wire.set_text_value(value.to_owned());
+        constant.set_value(wire);
+        expr.set_constant(constant);
+        expr
+    }
+
+    fn db9_func_expr(name: &str, return_kind: Db9TypeKind, args: Vec<Db9Expr>) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(return_kind));
+        let mut func = Db9FuncCallExpr::default();
+        func.set_function_name(name.to_owned());
+        func.set_args(args.into());
+        expr.set_func_call(func);
+        expr
+    }
+
     fn db9_named_expr(name: &str, expr: Db9Expr) -> Db9NamedExpr {
         let mut out = Db9NamedExpr::default();
         out.set_output_name(name.to_owned());
@@ -2557,6 +2578,153 @@ mod tests {
         assert_eq!(row.get_values().len(), 2);
         assert_eq!(row.get_values()[0].get_int64_value(), 2);
         assert_eq!(row.get_values()[1].get_text_value(), "bravo");
+    }
+
+    #[test]
+    fn test_db9_function_filter_and_projection_are_applied() {
+        let db_id = 18;
+        let table_id = 52;
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(1),
+                crate::coprocessor::db9::TestStoredValue::Text("Alpha".to_owned()),
+                crate::coprocessor::db9::TestStoredValue::Int64(-3),
+                crate::coprocessor::db9::TestStoredValue::Null,
+            ]),
+            180,
+            181,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(2),
+                crate::coprocessor::db9::TestStoredValue::Text("Bravo".to_owned()),
+                crate::coprocessor::db9::TestStoredValue::Int64(-7),
+                crate::coprocessor::db9::TestStoredValue::Null,
+            ]),
+            190,
+            191,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("delta", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("note", Db9TypeKind::Db9TypeKindText));
+
+        let mut selection = Db9Expr::default();
+        selection.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
+        let mut binary = Db9BinaryExpr::default();
+        binary.set_left(db9_func_expr(
+            "lower",
+            Db9TypeKind::Db9TypeKindText,
+            vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+        ));
+        binary.set_op(Db9BinaryOp::Db9BinaryOpEq);
+        binary.set_right(db9_text_const_expr("bravo"));
+        selection.set_binary(binary);
+        dag.set_selection(selection);
+
+        dag.mut_projections().push(db9_named_expr(
+            "lower_name",
+            db9_func_expr(
+                "lower",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "upper_name",
+            db9_func_expr(
+                "upper",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_len",
+            db9_func_expr(
+                "length",
+                Db9TypeKind::Db9TypeKindInt32,
+                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "abs_delta",
+            db9_func_expr(
+                "abs",
+                Db9TypeKind::Db9TypeKindInt64,
+                vec![db9_column_expr(2, "delta", Db9TypeKind::Db9TypeKindInt64)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "note_or_default",
+            db9_func_expr(
+                "coalesce",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_column_expr(3, "note", Db9TypeKind::Db9TypeKindText),
+                    db9_text_const_expr("fallback"),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "same_name_becomes_null",
+            db9_func_expr(
+                "nullif",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+                    db9_text_const_expr("Bravo"),
+                ],
+            ),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+
+        let row = &db9_resp.get_rows()[0];
+        assert_eq!(row.get_values().len(), 6);
+        assert_eq!(row.get_values()[0].get_text_value(), "bravo");
+        assert_eq!(row.get_values()[1].get_text_value(), "BRAVO");
+        assert_eq!(row.get_values()[2].get_int32_value(), 5);
+        assert_eq!(row.get_values()[3].get_int64_value(), 7);
+        assert_eq!(row.get_values()[4].get_text_value(), "fallback");
+        assert!(row.get_values()[5].has_null_value());
     }
 
     #[test]
