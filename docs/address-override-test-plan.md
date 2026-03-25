@@ -166,11 +166,11 @@
 按层执行，不要并发跑多个 `cargo`：
 
 ```bash
-cargo test -p cloud_worker native_br::tests -- --nocapture
+cargo test -p cloud_worker request_tests -- --nocapture
 ```
 
 ```bash
-cargo test --package tests --test cloud_engine_failpoints --features testexport test_native_br -- --nocapture
+cargo test --package tests --test cloud_engine_failpoints --features testexport test_native_br_service_x -- --nocapture
 ```
 
 ## 9. 最终落地标准
