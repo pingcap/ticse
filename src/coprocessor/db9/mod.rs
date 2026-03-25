@@ -693,6 +693,34 @@ fn encoded_db9_var_bytes_payload_len(encoded: &[u8]) -> Result<usize> {
     }
 }
 
+fn scan_visible_prefix_len<'a>(
+    expected_prefix: &[u8],
+    scanned_key: &'a [u8],
+) -> Result<(&'a [u8], usize)> {
+    let visible_key = if let Some(prefix) = ApiV2::get_keyspace_prefix(scanned_key) {
+        &scanned_key[prefix.len()..]
+    } else {
+        scanned_key
+    };
+
+    if visible_key.starts_with(expected_prefix) {
+        return Ok((visible_key, expected_prefix.len()));
+    }
+
+    for trimmed in 1..expected_prefix.len() {
+        let visible_prefix = &expected_prefix[trimmed..];
+        if visible_key.starts_with(visible_prefix) {
+            return Ok((visible_key, visible_prefix.len()));
+        }
+    }
+
+    Err(Error::Other(format!(
+        "DB9 scan returned key with unexpected prefix: expected_prefix={} scanned_key={}",
+        hex::encode(expected_prefix),
+        hex::encode(scanned_key),
+    )))
+}
+
 fn extract_pk_bytes_from_index_entry(
     request: &Db9DagRequest,
     index_key: &[u8],
@@ -704,19 +732,19 @@ fn extract_pk_bytes_from_index_entry(
 
     let table = request.get_table();
     let index = find_index_info(request)?;
-    let mut offset = encode_index_key_prefix(
+    let index_prefix = encode_index_key_prefix(
         request.get_db_id(),
         table.get_table_id(),
         index.get_index_id(),
-    )
-    .len();
+    );
+    let (visible_key, mut offset) = scan_visible_prefix_len(&index_prefix, index_key)?;
 
     for column_name in index.get_columns() {
         let data_type = find_column_type(table, column_name)?;
-        offset += encoded_db9_value_len(&index_key[offset..], data_type)?;
+        offset += encoded_db9_value_len(&visible_key[offset..], data_type)?;
     }
 
-    if index_key.get(offset) != Some(&INDEX_ENTRY_PK_SENTINEL[0]) {
+    if visible_key.get(offset) != Some(&INDEX_ENTRY_PK_SENTINEL[0]) {
         return Err(Error::Other(format!(
             "DB9 index entry missing PK separator for table_id={} index_id={}",
             table.get_table_id(),
@@ -724,7 +752,7 @@ fn extract_pk_bytes_from_index_entry(
         )));
     }
 
-    Ok(index_key[offset + 1..].to_vec())
+    Ok(visible_key[offset + 1..].to_vec())
 }
 
 fn build_table_row_key_from_index_entry(
