@@ -12,6 +12,7 @@ use raftstore::store::TxnExt;
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::{
+    config::current_extra_cf_pruning_enabled,
     kv::Error as KvError,
     mvcc::{
         metrics::{
@@ -22,6 +23,9 @@ use crate::storage::{
         Result, TxnCommitRecord,
     },
 };
+
+#[cfg(any(test, feature = "testexport"))]
+use crate::storage::config::extra_cf_shadow_validate_enabled;
 
 // context for scanning in-memory pessimistic locks.
 #[derive(Clone)]
@@ -64,14 +68,24 @@ pub(crate) struct LockSourceProbe {
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
     fill_cache: bool,
+    extra_cf_pruning_enabled: bool,
     pub statistics: tikv_kv::Statistics,
 }
 
 impl CloudReader {
     pub fn new(snapshot: kvengine::SnapAccess, fill_cache: bool) -> Self {
+        Self::new_with_pruning_enabled(snapshot, fill_cache, current_extra_cf_pruning_enabled())
+    }
+
+    pub fn new_with_pruning_enabled(
+        snapshot: kvengine::SnapAccess,
+        fill_cache: bool,
+        extra_cf_pruning_enabled: bool,
+    ) -> Self {
         Self {
             snapshot,
             fill_cache,
+            extra_cf_pruning_enabled,
             statistics: tikv_kv::Statistics::default(),
         }
     }
@@ -258,9 +272,31 @@ impl CloudReader {
             return Ok(None);
         };
 
-        // Future rollout work can compare the pruned result against
-        // `scan_extra_cf_for_write_conflict_full` here before returning.
-        self.scan_extra_cf_for_write_conflict_pruned(key, threshold)
+        let result = if self.extra_cf_pruning_enabled {
+            self.scan_extra_cf_for_write_conflict_pruned(key, threshold)?
+        } else {
+            self.scan_extra_cf_for_write_conflict_full(key, threshold)?
+        };
+
+        #[cfg(any(test, feature = "testexport"))]
+        if extra_cf_shadow_validate_enabled() {
+            let full = self.scan_extra_cf_for_write_conflict_full(key, threshold)?;
+            let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, threshold)?;
+            if pruned.is_none() && full.is_some() {
+                panic!(
+                    "EXTRA_CF shadow validation found false negative: pruned={:?}, full={:?}",
+                    pruned, full
+                );
+            }
+            if pruned.is_some() && full.is_none() {
+                warn!(
+                    "EXTRA_CF shadow validation found false positive: pruned={:?}, full={:?}",
+                    pruned, full
+                );
+            }
+        }
+
+        Ok(result)
     }
 
     /// Check for self-rollback using point lookup optimization.
@@ -292,7 +328,6 @@ impl CloudReader {
     /// Note: uses `SnapAccess::new_iterator` (outer-key API), so `key()` and
     /// `starts_with` operate on outer keys directly — unlike `_pruned` which
     /// operates on inner keys via the lower-level `table::Iterator`.
-    #[allow(dead_code)]
     fn scan_extra_cf_for_write_conflict_full(
         &mut self,
         key: &Key,

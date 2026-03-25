@@ -2,7 +2,13 @@
 
 //! Storage configuration.
 
-use std::{borrow::ToOwned, cmp::max, convert::TryFrom, error::Error};
+use std::{
+    borrow::ToOwned,
+    cmp::max,
+    convert::TryFrom,
+    error::Error,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
@@ -49,6 +55,68 @@ pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
+const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "legacy";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraCfScanMode {
+    Legacy = 0,
+    Pruned = 1,
+}
+
+impl ExtraCfScanMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Pruned => "pruned",
+        }
+    }
+}
+
+impl TryFrom<&str> for ExtraCfScanMode {
+    type Error = Box<dyn Error>;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "pruned" => Ok(Self::Pruned),
+            _ => Err(format!(
+                "storage.extra-cf-scan-mode must be either \"legacy\" or \"pruned\", got {value}"
+            )
+            .into()),
+        }
+    }
+}
+
+impl TryFrom<String> for ExtraCfScanMode {
+    type Error = Box<dyn Error>;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+
+static EXTRA_CF_PRUNING_ENABLED_RUNTIME: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, feature = "testexport"))]
+static EXTRA_CF_SHADOW_VALIDATE_RUNTIME: AtomicBool = AtomicBool::new(false);
+
+pub fn current_extra_cf_pruning_enabled() -> bool {
+    EXTRA_CF_PRUNING_ENABLED_RUNTIME.load(Ordering::Acquire)
+}
+
+pub fn set_current_extra_cf_pruning_enabled(enabled: bool) {
+    EXTRA_CF_PRUNING_ENABLED_RUNTIME.store(enabled, Ordering::Release);
+}
+
+#[cfg(any(test, feature = "testexport"))]
+pub fn extra_cf_shadow_validate_enabled() -> bool {
+    EXTRA_CF_SHADOW_VALIDATE_RUNTIME.load(Ordering::Acquire)
+}
+
+#[cfg(any(test, feature = "testexport"))]
+pub fn set_extra_cf_shadow_validate_for_tests(enabled: bool) {
+    EXTRA_CF_SHADOW_VALIDATE_RUNTIME.store(enabled, Ordering::Release);
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
@@ -89,6 +157,7 @@ pub struct Config {
     pub api_version: u8,
     #[online_config(skip)]
     pub enable_ttl: bool,
+    pub extra_cf_scan_mode: String,
     #[online_config(skip)]
     pub background_error_recovery_window: ReadableDuration,
     // Deprecated for nextgen.
@@ -130,6 +199,7 @@ impl Default for Config {
             check_backup_ts: false,
             api_version: 1,
             enable_ttl: false,
+            extra_cf_scan_mode: DEFAULT_EXTRA_CF_SCAN_MODE.to_owned(),
             ttl_check_poll_interval: ReadableDuration::hours(12),
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
@@ -157,6 +227,7 @@ impl Config {
         if !matches!(self.api_version, 1 | 2) {
             return Err("storage.api_version can only be set to 1 or 2.".into());
         }
+        ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())?;
         if self.api_version == 2 && !self.enable_ttl {
             return Err(
                 "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."
@@ -220,6 +291,15 @@ impl Config {
                 self.enable_ttl = true;
             }
         }
+    }
+
+    pub fn extra_cf_scan_mode(&self) -> ExtraCfScanMode {
+        ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())
+            .expect("storage.extra_cf_scan_mode should be validated before use")
+    }
+
+    pub fn extra_cf_pruning_enabled(&self) -> bool {
+        matches!(self.extra_cf_scan_mode(), ExtraCfScanMode::Pruned)
     }
 }
 
@@ -567,6 +647,13 @@ mod tests {
         cfg.validate().unwrap_err();
 
         cfg.scheduler_worker_pool_size = max_pool_size + 1;
+        cfg.validate().unwrap_err();
+
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "pruned".to_owned();
+        cfg.validate().unwrap();
+
+        cfg.extra_cf_scan_mode = "invalid".to_owned();
         cfg.validate().unwrap_err();
     }
 

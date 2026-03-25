@@ -26,7 +26,11 @@ use test_cloud_server::{
     ServerCluster,
 };
 use test_util::init_log_for_test;
-use tikv::storage::{mvcc::CloudReader, txn::CloudStoreScanner, Scanner};
+use tikv::storage::{
+    mvcc::CloudReader,
+    txn::CloudStoreScanner,
+    Scanner,
+};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
 use txn_types::{Key, TsSet};
 
@@ -262,7 +266,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_self_rollback() {
     client.kv_rollback(muts, start_ts).unwrap();
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new(snapshot, false);
+    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
     let user_meta = reader
         .find_extra_cf_conflict_record(&Key::from_raw(&key), Some(start_ts), None)
         .unwrap()
@@ -289,7 +293,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_newer_lock_conflict()
     client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new(snapshot, false);
+    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
     let probe_ts = client.get_ts();
     let user_meta = reader
         .find_extra_cf_conflict_record(
@@ -321,7 +325,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_when_all_candida
     client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new(snapshot, false);
+    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
     let probe_ts = client.get_ts();
     let result = reader
         .find_extra_cf_conflict_record(&Key::from_raw(&key), Some(probe_ts), Some(commit_ts))
@@ -367,7 +371,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_prioritizes_self_rollback() {
         .unwrap();
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new(snapshot, false);
+    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
     let user_meta = reader
         .find_extra_cf_conflict_record(
             &Key::from_raw(&key),
@@ -391,7 +395,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_for_exact_non_ro
     let start_ts = commit_single_extra_cf_record(&mut client, &key, Op::Lock);
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new(snapshot, false);
+    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
     let result = reader
         .find_extra_cf_conflict_record(&Key::from_raw(&key), Some(start_ts), None)
         .unwrap();
@@ -418,7 +422,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_when_surviving_s
     assert!(other_commit_ts > target_commit_ts);
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &target_key);
-    let mut reader = CloudReader::new(snapshot, false);
+    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
     let probe_ts = client.get_ts();
     let result = reader
         .find_extra_cf_conflict_record(
@@ -450,7 +454,7 @@ fn test_cloud_reader_find_extra_cf_conflict_record_ignores_commit_ts_equal_to_th
     assert!(other_commit_ts > target_commit_ts);
 
     let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &target_key);
-    let mut reader = CloudReader::new(snapshot, false);
+    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
     let probe_ts = client.get_ts();
     let result = reader
         .find_extra_cf_conflict_record(&Key::from_raw(&target_key), Some(probe_ts), Some(target_commit_ts))
@@ -460,6 +464,70 @@ fn test_cloud_reader_find_extra_cf_conflict_record_ignores_commit_ts_equal_to_th
         result.is_none(),
         "commit_ts equal to threshold must not be reported as conflict"
     );
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_legacy_mode_returns_newer_lock_conflict() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(20);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &[], Op::Lock);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, false);
+    let probe_ts = client.get_ts();
+    let user_meta = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(&key),
+            Some(probe_ts),
+            Some((commit_ts.into_inner() - 1).into()),
+        )
+        .unwrap()
+        .expect("legacy mode should still find newer lock conflict");
+
+    assert_eq!(user_meta.start_ts, start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, commit_ts.into_inner());
+    assert!(!user_meta.is_rollback());
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_reader_find_extra_cf_conflict_record_default_mode_uses_runtime_config() {
+    test_util::init_log_for_test();
+    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
+    let key = i_to_key(21);
+    let start_ts = client.get_ts();
+    let muts = single_key_txn_mutations(&key, &[], Op::Lock);
+
+    client
+        .kv_prewrite_with_retry(muts.primary(), None, muts.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    client.kv_commit(muts, start_ts, commit_ts, false).unwrap();
+
+    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
+    let mut reader = CloudReader::new(snapshot, false);
+    let probe_ts = client.get_ts();
+    let user_meta = reader
+        .find_extra_cf_conflict_record(
+            &Key::from_raw(&key),
+            Some(probe_ts),
+            Some((commit_ts.into_inner() - 1).into()),
+        )
+        .unwrap()
+        .expect("default CloudReader mode should follow runtime config");
+
+    assert_eq!(user_meta.start_ts, start_ts.into_inner());
+    assert_eq!(user_meta.commit_ts, commit_ts.into_inner());
+    assert!(!user_meta.is_rollback());
     cluster.stop();
 }
 

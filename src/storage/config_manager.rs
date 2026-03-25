@@ -11,7 +11,11 @@ use strum::IntoEnumIterator;
 use tikv_kv::Engine;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-use crate::storage::{lock_manager::LockManager, TxnScheduler};
+use crate::storage::{
+    config::{set_current_extra_cf_pruning_enabled, ExtraCfScanMode},
+    lock_manager::LockManager,
+    TxnScheduler,
+};
 
 pub struct StorageConfigManger<E: Engine, L: LockManager> {
     concurrency_manager: ConcurrencyManager,
@@ -85,7 +89,56 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
                 self.concurrency_manager.set_max_ts_drift_allowance(dur_v.0);
             }
         }
+        if let Some(v) = change.remove("extra_cf_scan_mode") {
+            let mode: ExtraCfScanMode = String::from(v).try_into()?;
+            set_current_extra_cf_pruning_enabled(matches!(mode, ExtraCfScanMode::Pruned));
+        }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{
+        config::{
+            current_extra_cf_pruning_enabled, set_current_extra_cf_pruning_enabled, Config,
+        },
+        lock_manager::MockLockManager,
+        TestStorageBuilderApiV1,
+    };
+
+    #[test]
+    fn test_dispatch_updates_extra_cf_scan_mode_runtime() {
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(Config::default())
+            .build()
+            .unwrap();
+        let mut mgr = StorageConfigManger::new(
+            storage.get_concurrency_manager(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            storage.get_scheduler(),
+            false,
+        );
+
+        set_current_extra_cf_pruning_enabled(false);
+        assert!(!current_extra_cf_pruning_enabled());
+
+        let mut change = ConfigChange::default();
+        change.insert(
+            "extra_cf_scan_mode".to_owned(),
+            ConfigValue::String("pruned".to_owned()),
+        );
+        mgr.dispatch(change).unwrap();
+        assert!(current_extra_cf_pruning_enabled());
+
+        let mut change = ConfigChange::default();
+        change.insert(
+            "extra_cf_scan_mode".to_owned(),
+            ConfigValue::String("legacy".to_owned()),
+        );
+        mgr.dispatch(change).unwrap();
+        assert!(!current_extra_cf_pruning_enabled());
     }
 }

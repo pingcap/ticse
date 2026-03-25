@@ -294,6 +294,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         info!("Storage started.");
 
+        crate::storage::config::set_current_extra_cf_pruning_enabled(
+            config.extra_cf_pruning_enabled(),
+        );
+
         Ok(Storage {
             engine,
             sched,
