@@ -153,7 +153,7 @@ impl AzureFsCore {
         let in_runtime = tokio::runtime::Handle::try_current().is_ok();
         let runtime = Some(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(8)
+                .worker_threads(2)
                 .enable_all()
                 .thread_name("azure")
                 .build()
