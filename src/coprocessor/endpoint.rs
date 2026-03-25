@@ -473,7 +473,11 @@ impl<E: Engine> Endpoint<E> {
             }
             REQ_TYPE_DB9_DAG => {
                 let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
-                box_try!(db9.merge_from(&mut input));
+                if let Err(err) = db9.merge_from(&mut input) {
+                    let err = Error::Other(err.to_string());
+                    db9::observe_db9_request_parse_error(&err);
+                    return Err(err);
+                }
                 let tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
                 req_ctx = ReqContext::new(
                     tag,
@@ -1393,7 +1397,11 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 let mut input = CodedInputStream::from_bytes(&data);
                 input.set_recursion_limit(1000);
                 let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
-                box_try!(db9.merge_from(&mut input));
+                if let Err(err) = db9.merge_from(&mut input) {
+                    let err = Error::Other(err.to_string());
+                    db9::observe_db9_request_parse_error(&err);
+                    return Err(err);
+                }
                 db9
             };
             let tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
@@ -2995,8 +3003,31 @@ mod tests {
         req.set_tp(REQ_TYPE_DB9_DAG);
         req.set_data(vec![1, 2, 3]);
 
+        let request_errors_before = DB9_COP_REQUESTS
+            .get_metric_with_label_values(&["db9_unknown", "error"])
+            .unwrap()
+            .get();
+        let decode_errors_before = DB9_COP_EVAL_ERRORS
+            .get_metric_with_label_values(&["db9_unknown", "decode_request"])
+            .unwrap()
+            .get();
+
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(!resp.get_other_error().is_empty());
+        assert!(
+            DB9_COP_REQUESTS
+                .get_metric_with_label_values(&["db9_unknown", "error"])
+                .unwrap()
+                .get()
+                >= request_errors_before + 1
+        );
+        assert!(
+            DB9_COP_EVAL_ERRORS
+                .get_metric_with_label_values(&["db9_unknown", "decode_request"])
+                .unwrap()
+                .get()
+                >= decode_errors_before + 1
+        );
     }
 
     #[test]
@@ -3029,6 +3060,152 @@ mod tests {
             responses[0]
                 .get_other_error()
                 .contains(crate::coprocessor::db9::STREAMING_DB9_DAG_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn test_db9_success_metrics_are_recorded() {
+        let db_id = 31;
+        let table_id = 41;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            11,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(22),
+            ]),
+            20,
+            21,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let requests_before = DB9_COP_REQUESTS
+            .get_metric_with_label_values(&["db9_select", "ok"])
+            .unwrap()
+            .get();
+        let scanned_before = DB9_COP_ROWS_SCANNED
+            .get_metric_with_label_values(&["db9_select"])
+            .unwrap()
+            .get();
+        let returned_before = DB9_COP_ROWS_RETURNED
+            .get_metric_with_label_values(&["db9_select"])
+            .unwrap()
+            .get();
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+
+        assert!(
+            DB9_COP_REQUESTS
+                .get_metric_with_label_values(&["db9_select", "ok"])
+                .unwrap()
+                .get()
+                >= requests_before + 1
+        );
+        assert!(
+            DB9_COP_ROWS_SCANNED
+                .get_metric_with_label_values(&["db9_select"])
+                .unwrap()
+                .get()
+                >= scanned_before + 2
+        );
+        assert!(
+            DB9_COP_ROWS_RETURNED
+                .get_metric_with_label_values(&["db9_select"])
+                .unwrap()
+                .get()
+                >= returned_before + 2
+        );
+    }
+
+    #[test]
+    fn test_db9_projection_eval_errors_are_recorded() {
+        let db_id = 32;
+        let table_id = 42;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_projections().push(db9_named_expr(
+            "unsupported",
+            db9_func_expr(
+                "substr",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_column_expr(0, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+
+        let request_errors_before = DB9_COP_REQUESTS
+            .get_metric_with_label_values(&["db9_select", "error"])
+            .unwrap()
+            .get();
+        let projection_errors_before = DB9_COP_EVAL_ERRORS
+            .get_metric_with_label_values(&["db9_select", "projection"])
+            .unwrap()
+            .get();
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("DB9 function 'substr' is not supported yet"),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(
+            DB9_COP_REQUESTS
+                .get_metric_with_label_values(&["db9_select", "error"])
+                .unwrap()
+                .get()
+                >= request_errors_before + 1
+        );
+        assert!(
+            DB9_COP_EVAL_ERRORS
+                .get_metric_with_label_values(&["db9_select", "projection"])
+                .unwrap()
+                .get()
+                >= projection_errors_before + 1
         );
     }
 

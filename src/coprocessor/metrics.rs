@@ -137,6 +137,30 @@ lazy_static! {
         &["reason"]
     )
     .unwrap();
+    pub static ref DB9_COP_REQUESTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_db9_cop_requests_total",
+        "Total number of DB9 cop requests grouped by request kind and status.",
+        &["req", "status"]
+    )
+    .unwrap();
+    pub static ref DB9_COP_ROWS_SCANNED: IntCounterVec = register_int_counter_vec!(
+        "tikv_db9_cop_rows_scanned_total",
+        "Total number of rows scanned by DB9 cop requests.",
+        &["req"]
+    )
+    .unwrap();
+    pub static ref DB9_COP_ROWS_RETURNED: IntCounterVec = register_int_counter_vec!(
+        "tikv_db9_cop_rows_returned_total",
+        "Total number of rows returned by DB9 cop requests.",
+        &["req"]
+    )
+    .unwrap();
+    pub static ref DB9_COP_EVAL_ERRORS: IntCounterVec = register_int_counter_vec!(
+        "tikv_db9_cop_eval_errors_total",
+        "Total number of DB9 cop evaluation/runtime errors grouped by request kind and stage.",
+        &["req", "stage"]
+    )
+    .unwrap();
     pub static ref COPR_SCAN_KEYS: HistogramVec = register_histogram_vec!(
         "tikv_coprocessor_scan_keys",
         "Bucketed histogram of coprocessor per request scan keys",
