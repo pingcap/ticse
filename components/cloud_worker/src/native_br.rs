@@ -2302,14 +2302,7 @@ pub mod v1x {
         fn apply(&self, cfg: &mut DFSConfig) {
             if let Some(ref bucket) = self.bucket {
                 cfg.s3_bucket = bucket.clone();
-                if let Some((account, container)) = bucket.split_once('/') {
-                    cfg.azure.account_name = account.to_string();
-                    cfg.azure.endpoint =
-                        format!("https://{}.blob.core.windows.net", account);
-                    cfg.azure.container = container.to_string();
-                } else {
-                    cfg.azure.container = bucket.clone();
-                }
+                cfg.azure.container = bucket.clone();
             }
             if let Some(ref prefix) = self.prefix {
                 cfg.prefix = prefix.clone();
@@ -2320,6 +2313,10 @@ pub mod v1x {
                 if let Some(account) = parse_azure_account_name(ep) {
                     cfg.azure.account_name = account;
                 }
+                // Switching accounts: clear local credentials so
+                // build_container_client falls through to Managed Identity.
+                cfg.azure.connection_string.clear();
+                cfg.azure.account_key.clear();
             }
         }
 
