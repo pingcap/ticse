@@ -434,6 +434,45 @@ impl<E: Engine> Endpoint<E> {
                     .build::<F>()
                 });
             }
+            REQ_TYPE_DB9_DAG => {
+                let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
+                box_try!(db9.merge_from(&mut input));
+
+                let is_index = matches!(
+                    db9.get_scan().get_kind(),
+                    kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex
+                        | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
+                        | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
+                        | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList
+                );
+                let tag = if is_index {
+                    ReqTag::index
+                } else {
+                    ReqTag::select
+                };
+                req_ctx = ReqContext::new(
+                    tag,
+                    context,
+                    ranges,
+                    self.max_handle_duration,
+                    peer,
+                    Some(db9.get_scan().get_desc()),
+                    start_ts.into(),
+                    cache_match_version,
+                    self.perf_level,
+                    None,
+                );
+                with_tls_tracker(|tracker| {
+                    tracker.req_info.request_type = RequestType::CoprocessorDag;
+                    tracker.req_info.start_ts = start_ts;
+                });
+
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx, None)?;
+
+                builder = Box::new(move |snap, req_ctx| {
+                    db9::Db9DagHandler::new(db9, snap, req_ctx).map(|h| h.into_boxed())
+                });
+            }
             REQ_TYPE_ANALYZE => {
                 let mut analyze = AnalyzeReq::default();
                 box_try!(analyze.merge_from(&mut input));
@@ -1324,6 +1363,47 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             .data_version(data_version)
             .build::<F>()?
         }
+        REQ_TYPE_DB9_DAG => {
+            let db9 = {
+                let mut input = CodedInputStream::from_bytes(&data);
+                input.set_recursion_limit(1000);
+                let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
+                box_try!(db9.merge_from(&mut input));
+                db9
+            };
+            let is_index = matches!(
+                db9.get_scan().get_kind(),
+                kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex
+                    | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
+                    | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
+                    | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList
+            );
+            let tag = if is_index {
+                ReqTag::index
+            } else {
+                ReqTag::select
+            };
+            let mut req_ctx_inner = ReqContextInner::new(
+                tag,
+                context,
+                ranges,
+                max_handle_duration,
+                peer,
+                Some(db9.get_scan().get_desc()),
+                start_ts.into(),
+                cache_match_version,
+                PerfLevel::Uninitialized,
+                None,
+            );
+            req_ctx_inner.bypass_locks = TsSet::All;
+
+            req_ctx = req_ctx_inner.into();
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorDag;
+                tracker.req_info.start_ts = start_ts;
+            });
+            Box::new(db9::Db9DagHandler::new(db9, snap, &req_ctx)?)
+        }
         REQ_TYPE_ANALYZE => {
             let analyze = {
                 let mut input = CodedInputStream::from_bytes(&data);
@@ -1826,7 +1906,10 @@ mod tests {
     };
 
     use futures::executor::{block_on, block_on_stream};
-    use kvproto::kvrpcpb::{IsolationLevel, LockInfo};
+    use kvproto::{
+        db9_coprocessor::{Db9DagRequest, Db9SelectResponse},
+        kvrpcpb::{IsolationLevel, LockInfo},
+    };
     use more_asserts::{assert_ge, assert_lt};
     use protobuf::Message;
     use raft::StateRole;
@@ -2129,6 +2212,98 @@ mod tests {
 
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(!resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_db9_unary_stub_response() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_data(Db9DagRequest::default().write_to_bytes().unwrap());
+
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(resp.get_other_error().is_empty());
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 0);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 0);
+        assert_eq!(db9_resp.get_warnings().len(), 0);
+    }
+
+    #[test]
+    fn test_db9_invalid_req_body() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_data(vec![1, 2, 3]);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(!resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_db9_streaming_request_is_rejected() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_data(Db9DagRequest::default().write_to_bytes().unwrap());
+
+        let responses =
+            block_on_stream(copr.parse_and_handle_stream_request(req, None)).collect::<Vec<_>>();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].get_data().len(), 0);
+        assert!(
+            responses[0]
+                .get_other_error()
+                .contains(crate::coprocessor::db9::STREAMING_DB9_DAG_UNSUPPORTED)
+        );
     }
 
     #[test]
