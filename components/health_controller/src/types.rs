@@ -22,7 +22,9 @@ impl InspectDuration {
     pub fn sum(&self, include_wait_duration: bool) -> std::time::Duration {
         let duration = self.process_duration.unwrap_or_default();
         if include_wait_duration {
-            duration + self.wait_duration.unwrap_or_default()
+            duration
+                + self.wait_duration.unwrap_or_default()
+                + self.process_wait_duration.unwrap_or_default()
         } else {
             duration
         }
