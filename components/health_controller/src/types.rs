@@ -9,6 +9,9 @@ use strum_macros::EnumIter;
 #[derive(Clone, Default, Debug)]
 pub struct InspectDuration {
     pub wait_duration: Option<std::time::Duration>,
+    /// Duration spent in waiting for handling in queue, for example, waiting
+    /// for the disk check task to be processed.
+    pub process_wait_duration: Option<std::time::Duration>,
     /// Duration spent in processing stages, for example flushing Raft entries
     /// to the WAL or applying write batches into the KV engine.
     pub process_duration: Option<std::time::Duration>,
@@ -74,6 +77,10 @@ impl LatencyInspector {
 
     pub fn record_wait_duration(&mut self, duration: std::time::Duration) {
         self.duration.wait_duration = Some(duration);
+    }
+
+    pub fn record_process_wait_duration(&mut self, duration: std::time::Duration) {
+        self.duration.process_wait_duration = Some(duration);
     }
 
     pub fn record_process_duration(&mut self, duration: std::time::Duration) {
