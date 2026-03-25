@@ -22,7 +22,10 @@ use tikv_util::{
 
 #[derive(Debug)]
 pub enum Task {
-    InspectLatency { inspector: LatencyInspector },
+    InspectLatency {
+        start_ts: Instant,
+        inspector: LatencyInspector,
+    },
 }
 
 impl Display for Task {
@@ -238,7 +241,11 @@ impl Runner {
     fn execute(&self) {
         if let Ok(task) = self.receiver.try_recv() {
             match task {
-                Task::InspectLatency { mut inspector } => {
+                Task::InspectLatency {
+                    start_ts,
+                    mut inspector,
+                } => {
+                    inspector.record_process_wait_duration(start_ts.saturating_elapsed());
                     if let Some(latency) = self.inspect() {
                         inspector.record_process_duration(latency);
                         inspector.finish();
@@ -298,7 +305,10 @@ mod tests {
                     tx_1.send(dur).unwrap();
                 }),
             );
-            runner.run(Task::InspectLatency { inspector });
+            runner.run(Task::InspectLatency {
+                start_ts: Instant::now(),
+                inspector,
+            });
             let latency = rx.recv().unwrap();
             assert!(latency > Duration::from_secs(0));
         }
@@ -314,7 +324,10 @@ mod tests {
                         tx_2.send(dur).unwrap();
                     }),
                 );
-                runner.run(Task::InspectLatency { inspector });
+                runner.run(Task::InspectLatency {
+                    start_ts: Instant::now(),
+                    inspector,
+                });
                 rx.recv_timeout(Duration::from_secs(1)).unwrap_err();
             }
         }
@@ -335,7 +348,10 @@ mod tests {
                     callback_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }),
             );
-            runner.run(Task::InspectLatency { inspector });
+            runner.run(Task::InspectLatency {
+                start_ts: Instant::now(),
+                inspector,
+            });
         }
 
         assert_eq!(runner.receiver.len(), 16);
