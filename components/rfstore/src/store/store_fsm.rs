@@ -1334,8 +1334,10 @@ impl<'a> StoreMsgHandler<'a> {
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
-                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency { inspector })
-                    {
+                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
+                        start_ts: TiInstant::now(),
+                        inspector,
+                    }) {
                         warn!(
                             "failed to schedule disk check task";
                             "error" => ?e,
