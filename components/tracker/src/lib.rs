@@ -182,4 +182,7 @@ pub struct RequestMetrics {
     pub apply_write_wal_nanos: u64,
     pub apply_write_memtable_nanos: u64,
     pub kv_engine_cache_miss: u64,
+
+    // recorded outside the read_pool thread, accessed inside the read_pool thread for topsql usage
+    pub grpc_req_size: u64,
 }
