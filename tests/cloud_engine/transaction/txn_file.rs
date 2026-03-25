@@ -280,12 +280,14 @@ fn test_txn_file_basic() {
     test_util::init_log_for_test();
 
     let cases = vec![
-        // size_factor, write_method, enable_encryption
-        (10, TxnWriteMethod::FileBased, false),
-        (10, TxnWriteMethod::FileBased, true),
+        // keyspace_id, size_factor, write_method, enable_encryption
+        // Use distinct keyspace ids because cloud_worker keeps a process-global
+        // keyspace encryption cache.
+        (KEYSPACE_ID, 10, TxnWriteMethod::FileBased, false),
+        (KEYSPACE_ID + 1, 10, TxnWriteMethod::FileBased, true),
         // Regression tests:
-        (1, TxnWriteMethod::FileBased, false),
-        (1, TxnWriteMethod::Normal, false),
+        (KEYSPACE_ID + 2, 1, TxnWriteMethod::FileBased, false),
+        (KEYSPACE_ID + 3, 1, TxnWriteMethod::Normal, false),
     ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -295,15 +297,21 @@ fn test_txn_file_basic() {
         .build()
         .unwrap();
     let mut handles = Vec::with_capacity(cases.len());
-    for (size_factor, txn_write_method, enable_encryption) in cases {
+    for (keyspace_id, size_factor, txn_write_method, enable_encryption) in cases {
         handles.push(rt.spawn_blocking(move || {
-            test_txn_file_basic_impl(size_factor, txn_write_method, enable_encryption)
+            test_txn_file_basic_impl(
+                keyspace_id,
+                size_factor,
+                txn_write_method,
+                enable_encryption,
+            )
         }));
     }
     rt.block_on(join_all(handles));
 }
 
 fn test_txn_file_basic_impl(
+    keyspace_id: u32,
     size_factor: usize,
     write_method: TxnWriteMethod,
     enable_encryption: bool,
@@ -314,6 +322,7 @@ fn test_txn_file_basic_impl(
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_basic";
+        "keyspace_id" => keyspace_id,
         "size_factor" => size_factor,
         "enable_encryption" => enable_encryption,
         "write_method" => ?write_method,
@@ -327,7 +336,7 @@ fn test_txn_file_basic_impl(
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
-    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let gen_key = generate_keyspace_key(keyspace_id);
 
     let mut verify_data = {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -365,7 +374,7 @@ fn test_txn_file_basic_impl(
         };
         cluster
             .get_pd_client()
-            .set_keyspace_encryption(KEYSPACE_ID, cfg)
+            .set_keyspace_encryption(keyspace_id, cfg)
             .unwrap();
     }
 
@@ -374,7 +383,7 @@ fn test_txn_file_basic_impl(
         ..Default::default()
     });
 
-    client.split_keyspace(KEYSPACE_ID);
+    client.split_keyspace(keyspace_id);
 
     {
         // To work around that data not existed in ref store will not be checked.
