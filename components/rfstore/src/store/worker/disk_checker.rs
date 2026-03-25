@@ -258,7 +258,10 @@ impl Runnable for Runner {
     fn run(&mut self, task: Task) {
         // Send the task to the limited capacity channel.
         if let Err(e) = self.notifier.try_send(task) {
-            debug!("failed to send task to disk check bg_worker: {:?}", e);
+            warn!(
+                "failed to send task to disk check bg_worker: {:?}, the queue is full",
+                e
+            );
         } else {
             let runner = self.clone();
             if let Some(bg_worker) = self.bg_worker.as_ref() {
