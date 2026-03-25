@@ -3156,19 +3156,48 @@ pub mod test_utils {
     #[serde(default)]
     struct DummyRequest {}
 
-    fn append_s3_override(
+    #[derive(Clone, Copy)]
+    enum OverrideQueryNames {
+        Canonical,
+        Legacy,
+    }
+
+    fn append_s3_override_with_names(
         ser: &mut url::form_urlencoded::Serializer<'_, String>,
         s3: &super::v1x::S3Override,
+        names: OverrideQueryNames,
     ) {
+        let bucket_name = match names {
+            OverrideQueryNames::Canonical => "use_bucket",
+            OverrideQueryNames::Legacy => "use_s3_bucket",
+        };
+        let endpoint_name = match names {
+            OverrideQueryNames::Canonical => "use_endpoint",
+            OverrideQueryNames::Legacy => "use_exotic_endpoint",
+        };
         if let Some(bucket) = s3.bucket.as_deref() {
-            ser.append_pair("use_bucket", bucket);
+            ser.append_pair(bucket_name, bucket);
         }
         if let Some(prefix) = s3.prefix.as_deref() {
             ser.append_pair("use_prefix", prefix);
         }
         if let Some(exotic_endpoint) = s3.exotic_endpoint.as_deref() {
-            ser.append_pair("use_endpoint", exotic_endpoint);
+            ser.append_pair(endpoint_name, exotic_endpoint);
         }
+    }
+
+    fn append_s3_override(
+        ser: &mut url::form_urlencoded::Serializer<'_, String>,
+        s3: &super::v1x::S3Override,
+    ) {
+        append_s3_override_with_names(ser, s3, OverrideQueryNames::Canonical);
+    }
+
+    fn append_s3_override_legacy(
+        ser: &mut url::form_urlencoded::Serializer<'_, String>,
+        s3: &super::v1x::S3Override,
+    ) {
+        append_s3_override_with_names(ser, s3, OverrideQueryNames::Legacy);
     }
 
     pub struct NativeBrSvcClient {
@@ -3275,6 +3304,28 @@ pub mod test_utils {
             ))
         }
 
+        pub async fn pack_backup_with_legacy_override(
+            &self,
+            id: u64,
+            backup_name: &str,
+            keyspace_name: &str,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("backup_name", backup_name);
+            ser.append_pair("keyspace", keyspace_name);
+            append_s3_override_legacy(&mut ser, &s3_override);
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/pack_backup/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
         pub async fn restore_packed_backup(
             &self,
             id: u64,
@@ -3312,6 +3363,33 @@ pub mod test_utils {
                 ser.append_pair("point_in_time", &pt.to_rfc3339());
             }
             append_s3_override(&mut ser, &s3_override);
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/restore_packed/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        pub async fn restore_packed_backup_with_legacy_override(
+            &self,
+            id: u64,
+            exotic_path: &str,
+            keyspace_name: &str,
+            point_in_time: Option<DateTime<Utc>>,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("cluster_id", &self.cluster_id.to_string());
+            ser.append_pair("exotic_backup", exotic_path);
+            ser.append_pair("keyspace", keyspace_name);
+            if let Some(pt) = point_in_time {
+                ser.append_pair("point_in_time", &pt.to_rfc3339());
+            }
+            append_s3_override_legacy(&mut ser, &s3_override);
             let query = ser.finish();
             Ok(box_try!(
                 self.inner
@@ -3365,6 +3443,28 @@ pub mod test_utils {
             ))
         }
 
+        pub async fn copy_packed_backup_with_legacy_override(
+            &self,
+            id: u64,
+            exotic_path: &str,
+            copy_to: &str,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("exotic_backup", exotic_path);
+            ser.append_pair("copy_to", copy_to);
+            append_s3_override_legacy(&mut ser, &s3_override);
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/copy_backup/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
         // Query a suitable backup for point-in-time restore via API v1x.
         pub async fn get_backup_for_pitr(
             &self,
@@ -3392,6 +3492,21 @@ pub mod test_utils {
             ser.append_pair("query", "for-pitr");
             ser.append_pair("point_in_time", &point_in_time.to_rfc3339());
             append_s3_override(&mut ser, &s3_override);
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner.get(format!("api/v1/x/backup?{query}")).await
+            ))
+        }
+
+        pub async fn get_backup_for_pitr_with_legacy_override(
+            &self,
+            point_in_time: DateTime<Utc>,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Backup> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("query", "for-pitr");
+            ser.append_pair("point_in_time", &point_in_time.to_rfc3339());
+            append_s3_override_legacy(&mut ser, &s3_override);
             let query = ser.finish();
             Ok(box_try!(
                 self.inner.get(format!("api/v1/x/backup?{query}")).await
