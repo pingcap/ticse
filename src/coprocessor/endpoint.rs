@@ -2287,6 +2287,14 @@ mod tests {
         )
     }
 
+    fn db9_test_scope_raw_key(engine: &TestKvEngine, raw_key: Vec<u8>) -> Vec<u8> {
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        crate::coprocessor::db9::test_encode_snapshot_scoped_txn_raw_key(
+            snap.clone_start_key().as_ref(),
+            &raw_key,
+        )
+    }
+
     fn db9_type(kind: Db9TypeKind) -> Db9Type {
         let mut out = Db9Type::default();
         out.set_kind(kind);
@@ -2305,8 +2313,9 @@ mod tests {
         let mut out = Db9IndexInfo::default();
         out.set_index_id(index_id);
         out.set_index_name(index_name.to_owned());
-        out.mut_columns()
-            .extend(columns.iter().map(|column| (*column).to_owned()));
+        for column in columns {
+            out.mut_columns().push((*column).to_owned());
+        }
         out.set_unique(unique);
         out
     }
@@ -2605,8 +2614,11 @@ mod tests {
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(
                 dag,
-                index_key.clone(),
-                crate::coprocessor::db9::test_prefix_end(&index_key),
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
             ),
             None,
         ));
@@ -2695,7 +2707,7 @@ mod tests {
                 )],
                 Some(&alpha_pk),
             ),
-            Vec::new(),
+            vec![0x01],
             160,
             161,
         );
@@ -2744,12 +2756,18 @@ mod tests {
                 dag,
                 vec![
                     (
-                        alpha_prefix.clone(),
-                        crate::coprocessor::db9::test_prefix_end(&alpha_prefix),
+                        db9_test_scope_raw_key(&engine, alpha_prefix.clone()),
+                        db9_test_scope_raw_key(
+                            &engine,
+                            crate::coprocessor::db9::test_prefix_end(&alpha_prefix),
+                        ),
                     ),
                     (
-                        bravo_prefix.clone(),
-                        crate::coprocessor::db9::test_prefix_end(&bravo_prefix),
+                        db9_test_scope_raw_key(&engine, bravo_prefix.clone()),
+                        db9_test_scope_raw_key(
+                            &engine,
+                            crate::coprocessor::db9::test_prefix_end(&bravo_prefix),
+                        ),
                     ),
                 ],
             ),
