@@ -8,8 +8,8 @@ use kvproto::{
     coprocessor::Response,
     db9_coprocessor::{
         Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo,
-        Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind,
-        Db9UnaryOp, Db9Value,
+        Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type,
+        Db9TypeKind, Db9UnaryOp, Db9Value,
     },
 };
 use protobuf::Message;
@@ -392,23 +392,43 @@ fn decode_stored_row(data: &[u8]) -> Result<StoredRow> {
         .map_err(|err| Error::Other(format!("failed to decode DB9 row: {err}")))
 }
 
-fn encode_response_row(row: StoredRow) -> Result<Db9Row> {
+fn encode_response_row(table: &Db9TableInfo, row: StoredRow) -> Result<Db9Row> {
+    if row.values.len() != table.get_columns().len() {
+        return Err(Error::Other(format!(
+            "DB9 full-row projection width {} does not match table schema width {}",
+            row.values.len(),
+            table.get_columns().len()
+        )));
+    }
+
     let mut out = Db9Row::default();
-    for value in row.values {
-        out.mut_values().push(encode_response_value(value)?);
+    for (value, column) in row.values.into_iter().zip(table.get_columns().iter()) {
+        out.mut_values()
+            .push(encode_response_value(value, column.get_data_type())?);
     }
     Ok(out)
 }
 
-fn encode_projected_row(values: Vec<StoredValue>) -> Result<Db9Row> {
+fn encode_projected_row(projections: &[Db9NamedExpr], values: Vec<StoredValue>) -> Result<Db9Row> {
+    if values.len() != projections.len() {
+        return Err(Error::Other(format!(
+            "DB9 projected row width {} does not match projection width {}",
+            values.len(),
+            projections.len()
+        )));
+    }
+
     let mut out = Db9Row::default();
-    for value in values {
-        out.mut_values().push(encode_response_value(value)?);
+    for (value, projection) in values.into_iter().zip(projections.iter()) {
+        out.mut_values().push(encode_response_value(
+            value,
+            projection.get_expr().get_return_type(),
+        )?);
     }
     Ok(out)
 }
 
-fn encode_response_value(value: StoredValue) -> Result<Db9Value> {
+fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9Value> {
     let mut out = Db9Value::default();
     match value {
         StoredValue::Null => out.set_null_value(Db9Null::default()),
@@ -418,11 +438,16 @@ fn encode_response_value(value: StoredValue) -> Result<Db9Value> {
         StoredValue::Float64(value) => out.set_float64_value(value),
         StoredValue::Text(value) => out.set_text_value(value),
         StoredValue::Bytes(value) => out.set_bytes_value(value),
-        StoredValue::Timestamp(_) => {
-            return Err(Error::Other(
-                "DB9 value type timestamp is not supported yet".to_owned(),
-            ));
-        }
+        StoredValue::Timestamp(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindTimestamp => out.set_timestamp_value(value),
+            Db9TypeKind::Db9TypeKindTimestamptz => out.set_timestamptz_value(value),
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 timestamp value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
         StoredValue::Interval(StoredIntervalValue { months, millis }) => {
             return Err(Error::Other(format!(
                 "DB9 value type interval is not supported yet ({months} months, {millis} millis)"
@@ -706,6 +731,74 @@ fn snapshot_scoped_txn_raw_key_leaves_unprefixed_snapshots_unchanged() {
     assert_eq!(scoped, raw_key);
 }
 
+#[cfg(test)]
+fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
+    let mut data_type = Db9Type::default();
+    data_type.set_kind(kind);
+    data_type
+}
+
+#[cfg(test)]
+#[test]
+fn encode_response_value_supports_timestamp_and_timestamptz() {
+    let timestamp = encode_response_value(
+        StoredValue::Timestamp(1_700_000_000_000),
+        &test_db9_type(Db9TypeKind::Db9TypeKindTimestamp),
+    )
+    .unwrap();
+    assert!(timestamp.has_timestamp_value());
+    assert_eq!(timestamp.get_timestamp_value(), 1_700_000_000_000);
+
+    let timestamptz = encode_response_value(
+        StoredValue::Timestamp(1_700_000_000_001),
+        &test_db9_type(Db9TypeKind::Db9TypeKindTimestamptz),
+    )
+    .unwrap();
+    assert!(timestamptz.has_timestamptz_value());
+    assert_eq!(timestamptz.get_timestamptz_value(), 1_700_000_000_001);
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_supports_timestamp_and_timestamptz() {
+    let timestamp_type = test_db9_type(Db9TypeKind::Db9TypeKindTimestamp);
+    let mut timestamp = Db9Value::default();
+    timestamp.set_timestamp_value(1_700_000_000_000);
+    assert_eq!(
+        decode_wire_value(&timestamp, &timestamp_type).unwrap(),
+        StoredValue::Timestamp(1_700_000_000_000)
+    );
+
+    let timestamptz_type = test_db9_type(Db9TypeKind::Db9TypeKindTimestamptz);
+    let mut timestamptz = Db9Value::default();
+    timestamptz.set_timestamptz_value(1_700_000_000_001);
+    assert_eq!(
+        decode_wire_value(&timestamptz, &timestamptz_type).unwrap(),
+        StoredValue::Timestamp(1_700_000_000_001)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn timestamp_values_support_equality_and_ordering() {
+    assert_eq!(
+        values_equal(
+            &StoredValue::Timestamp(1_700_000_000_000),
+            &StoredValue::Timestamp(1_700_000_000_000),
+        )
+        .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        compare_values(
+            &StoredValue::Timestamp(1_700_000_000_000),
+            &StoredValue::Timestamp(1_700_000_000_001),
+        )
+        .unwrap(),
+        Some(Ordering::Less)
+    );
+}
+
 fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
     request
         .get_table()
@@ -904,7 +997,7 @@ fn row_matches_selection(selection: &Db9Expr, row: &StoredRow) -> Result<bool> {
 
 fn project_row(request: &Db9DagRequest, row: &StoredRow) -> Result<Db9Row> {
     if request.get_projections().is_empty() {
-        return encode_response_row(row.clone());
+        return encode_response_row(request.get_table(), row.clone());
     }
 
     let values = request
@@ -912,12 +1005,14 @@ fn project_row(request: &Db9DagRequest, row: &StoredRow) -> Result<Db9Row> {
         .iter()
         .map(|projection| eval_expr(projection.get_expr(), row))
         .collect::<Result<Vec<_>>>()?;
-    encode_projected_row(values)
+    encode_projected_row(request.get_projections(), values)
 }
 
 fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
     match expr.expr.as_ref() {
-        Some(Db9Expr_oneof_expr::Constant(constant)) => decode_wire_value(constant.get_value()),
+        Some(Db9Expr_oneof_expr::Constant(constant)) => {
+            decode_wire_value(constant.get_value(), expr.get_return_type())
+        }
         Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => row
             .values
             .get(column_ref.get_column_index() as usize)
@@ -1121,6 +1216,7 @@ fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>>
         (StoredValue::Float64(left), StoredValue::Float64(right)) => left == right,
         (StoredValue::Text(left), StoredValue::Text(right)) => left == right,
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left == right,
+        (StoredValue::Timestamp(left), StoredValue::Timestamp(right)) => left == right,
         _ => {
             return Err(Error::Other(format!(
                 "DB9 cannot compare {} with {}",
@@ -1161,6 +1257,7 @@ fn compare_values(left: &StoredValue, right: &StoredValue) -> Result<Option<Orde
             .ok_or_else(|| Error::Other("DB9 float comparison failed".to_owned()))?,
         (StoredValue::Text(left), StoredValue::Text(right)) => left.cmp(right),
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left.cmp(right),
+        (StoredValue::Timestamp(left), StoredValue::Timestamp(right)) => left.cmp(right),
         _ => {
             return Err(Error::Other(format!(
                 "DB9 cannot order-compare {} with {}",
@@ -1173,7 +1270,7 @@ fn compare_values(left: &StoredValue, right: &StoredValue) -> Result<Option<Orde
     Ok(Some(ordering))
 }
 
-fn decode_wire_value(value: &Db9Value) -> Result<StoredValue> {
+fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<StoredValue> {
     if value.has_null_value() || value.kind.is_none() {
         return Ok(StoredValue::Null);
     }
@@ -1184,7 +1281,12 @@ fn decode_wire_value(value: &Db9Value) -> Result<StoredValue> {
         return Ok(StoredValue::Int32(value.get_int32_value()));
     }
     if value.has_int64_value() {
-        return Ok(StoredValue::Int64(value.get_int64_value()));
+        return Ok(match expected_type.get_kind() {
+            Db9TypeKind::Db9TypeKindTimestamp | Db9TypeKind::Db9TypeKindTimestamptz => {
+                StoredValue::Timestamp(value.get_int64_value())
+            }
+            _ => StoredValue::Int64(value.get_int64_value()),
+        });
     }
     if value.has_float64_value() {
         return Ok(StoredValue::Float64(value.get_float64_value()));
@@ -1194,6 +1296,12 @@ fn decode_wire_value(value: &Db9Value) -> Result<StoredValue> {
     }
     if value.has_bytes_value() {
         return Ok(StoredValue::Bytes(value.get_bytes_value().to_vec()));
+    }
+    if value.has_timestamp_value() {
+        return Ok(StoredValue::Timestamp(value.get_timestamp_value()));
+    }
+    if value.has_timestamptz_value() {
+        return Ok(StoredValue::Timestamp(value.get_timestamptz_value()));
     }
     Err(Error::Other(
         "DB9 constant contains an unsupported wire value".to_owned(),
