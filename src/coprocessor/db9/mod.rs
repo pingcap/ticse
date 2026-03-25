@@ -393,9 +393,9 @@ fn decode_stored_row(data: &[u8]) -> Result<StoredRow> {
 }
 
 fn encode_response_row(table: &Db9TableInfo, row: StoredRow) -> Result<Db9Row> {
-    if row.values.len() != table.get_columns().len() {
+    if row.values.len() > table.get_columns().len() {
         return Err(Error::Other(format!(
-            "DB9 full-row projection width {} does not match table schema width {}",
+            "DB9 full-row projection width {} exceeds table schema width {}",
             row.values.len(),
             table.get_columns().len()
         )));
@@ -736,6 +736,34 @@ fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
     let mut data_type = Db9Type::default();
     data_type.set_kind(kind);
     data_type
+}
+
+#[cfg(test)]
+fn test_db9_table(columns: &[Db9TypeKind]) -> Db9TableInfo {
+    let mut table = Db9TableInfo::default();
+    for (idx, kind) in columns.iter().enumerate() {
+        let mut column = kvproto::db9_coprocessor::Db9ColumnInfo::default();
+        column.set_name(format!("c{idx}"));
+        column.set_data_type(test_db9_type(*kind));
+        table.mut_columns().push(column);
+    }
+    table
+}
+
+#[cfg(test)]
+#[test]
+fn encode_response_row_allows_short_physical_rows() {
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(7)],
+    };
+    let encoded = encode_response_row(
+        &test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindText]),
+        row,
+    )
+    .unwrap();
+
+    assert_eq!(encoded.get_values().len(), 1);
+    assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
 }
 
 #[cfg(test)]
