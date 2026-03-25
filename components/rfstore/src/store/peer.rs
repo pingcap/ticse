@@ -1598,9 +1598,6 @@ impl Peer {
                     // A more recent read may happen on the old leader. So max ts should
                     // be updated after a peer becomes leader.
                     self.require_updating_max_ts(&ctx.global.pd_scheduler);
-                    // Activate in-memory pessimistic locks so the scheduler can write
-                    // pessimistic locks to this peer's lock table.
-                    self.activate_in_memory_pessimistic_locks();
                     self.heartbeat_pd(ctx, true);
                 }
                 StateRole::Follower => {
