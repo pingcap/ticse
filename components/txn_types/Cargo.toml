@@ -5,19 +5,21 @@ edition = "2018"
 publish = false
 
 [dependencies]
-bitflags = "1.0.1"
-byteorder = "1.2"
+bitflags = { workspace = true }
+byteorder = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
 error_code = { workspace = true }
-farmhash = "1.1.5"
+farmhash = { workspace = true }
 kvproto = { workspace = true }
 log_wrappers = { workspace = true }
-slog = "2.3"
-thiserror = "1.0"
+slog = { workspace = true }
+thiserror = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
+trace_event = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 panic_hook = { workspace = true }
-rand = "0.8"
+rand = { workspace = true }

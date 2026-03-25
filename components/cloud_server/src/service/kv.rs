@@ -1,6 +1,12 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use api_version::KvFormat;
 use futures::{
@@ -10,9 +16,10 @@ use futures::{
     stream::{StreamExt, TryStreamExt},
 };
 use grpcio::{
-    ClientStreamingSink, DuplexSink, RequestStream, Result as GrpcResult, RpcContext, RpcStatus,
-    RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
+    ClientStreamingSink, DuplexSink, Error as GrpcError, RequestStream, Result as GrpcResult,
+    RpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
 };
+use health_controller::HealthController;
 use kvproto::{
     coprocessor::*,
     kvrpcpb::*,
@@ -28,7 +35,7 @@ use log_wrappers::hex_encode;
 use rfstore::{
     Error as RaftStoreError,
     router::RaftStoreRouter,
-    store::{Callback, CasualMessage, PeerTag},
+    store::{Callback, CasualMessage, CheckLeaderTask, PeerTag},
 };
 use tikv::{
     coprocessor::Endpoint,
@@ -48,7 +55,12 @@ use tikv_kv::StageLatencyStats;
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
     mpsc::future::{BatchReceiver, Sender, WakePolicy, unbounded},
-    time::Instant,
+    time::{Instant, nanos_to_secs},
+    worker::Scheduler,
+};
+use trace_event::types::TraceContext;
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, RequestType, Tracker, set_tls_trace_ctx, set_tls_tracker_token,
 };
 use txn_types::{self, Key};
 
@@ -84,6 +96,14 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
     grpc_thread_load: Arc<ThreadLoadPool>,
 
     proxy: Proxy,
+
+    // For handling `CheckLeader` request.
+    check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
+
+    // For returning health status to clients.
+    health_controller: HealthController,
+    health_feedback_interval: Option<Duration>,
+    health_feedback_seq: Arc<AtomicU64>,
 }
 
 impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat + Clone> Clone
@@ -98,6 +118,10 @@ impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat +
             enable_req_batch: self.enable_req_batch,
             grpc_thread_load: self.grpc_thread_load.clone(),
             proxy: self.proxy.clone(),
+            check_leader_scheduler: self.check_leader_scheduler.clone(),
+            health_controller: self.health_controller.clone(),
+            health_feedback_seq: self.health_feedback_seq.clone(),
+            health_feedback_interval: self.health_feedback_interval,
         }
     }
 }
@@ -112,7 +136,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         grpc_thread_load: Arc<ThreadLoadPool>,
         enable_req_batch: bool,
         proxy: Proxy,
+        check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
+        health_controller: HealthController,
+        health_feedback_interval: Option<Duration>,
     ) -> Self {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         Service {
             store_id,
             storage,
@@ -121,23 +152,33 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             enable_req_batch,
             grpc_thread_load,
             proxy,
+            check_leader_scheduler,
+            health_controller,
+            health_feedback_interval,
+            health_feedback_seq: Arc::new(AtomicU64::new(now_unix)),
         }
     }
 }
 
 macro_rules! handle_request {
     ($fn_name: ident, $future_name: ident, $req_ty: ident, $resp_ty: ident) => {
+        handle_request!($fn_name, $future_name, $req_ty, $resp_ty, no_time_detail);
+    };
+    ($fn_name: ident, $future_name: ident, $req_ty: ident, $resp_ty: ident, $time_detail: tt) => {
         fn $fn_name(&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: UnarySink<$resp_ty>) {
             forward_unary!(self.proxy, $fn_name, ctx, req, sink);
             let begin_instant = Instant::now_coarse();
-
+            // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
+            // That's because there are batch commands, and future_xxx are the common entry for both.
             let resp = $future_name(&self.storage, req);
             let task = async move {
                 let resp = resp.await?;
+                let elapsed = begin_instant.saturating_elapsed();
+                set_total_time!(resp, elapsed, $time_detail);
                 sink.success(resp).await?;
                 GRPC_MSG_HISTOGRAM_STATIC
                     .$fn_name
-                    .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                    .observe(elapsed.as_secs_f64());
                 ServerResult::Ok(())
             }
             .map_err(|e| {
@@ -165,28 +206,52 @@ macro_rules! fail_unimplemented {
     }};
 }
 
+macro_rules! set_total_time {
+    ($resp:ident, $duration:expr,no_time_detail) => {};
+    ($resp:ident, $duration:expr,has_time_detail) => {
+        let mut $resp = $resp;
+        $resp
+            .mut_exec_details_v2()
+            .mut_time_detail()
+            .set_total_rpc_wall_time_ns($duration.as_nanos() as u64);
+        $resp
+            .mut_exec_details_v2()
+            .mut_time_detail_v2()
+            .set_total_rpc_wall_time_ns($duration.as_nanos() as u64);
+    };
+}
+
 impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service<T, L, F> {
-    handle_request!(kv_get, future_get, GetRequest, GetResponse);
+    handle_request!(kv_get, future_get, GetRequest, GetResponse, has_time_detail);
     handle_request!(kv_scan, future_scan, ScanRequest, ScanResponse);
     handle_request!(
         kv_prewrite,
         future_prewrite,
         PrewriteRequest,
-        PrewriteResponse
+        PrewriteResponse,
+        has_time_detail
     );
     handle_request!(
         kv_pessimistic_lock,
         future_acquire_pessimistic_lock,
         PessimisticLockRequest,
-        PessimisticLockResponse
+        PessimisticLockResponse,
+        has_time_detail
     );
     handle_request!(
         kv_pessimistic_rollback,
         future_pessimistic_rollback,
         PessimisticRollbackRequest,
-        PessimisticRollbackResponse
+        PessimisticRollbackResponse,
+        has_time_detail
     );
-    handle_request!(kv_commit, future_commit, CommitRequest, CommitResponse);
+    handle_request!(
+        kv_commit,
+        future_commit,
+        CommitRequest,
+        CommitResponse,
+        has_time_detail
+    );
     handle_request!(kv_cleanup, future_cleanup, CleanupRequest, CleanupResponse);
     handle_request!(
         kv_batch_get,
@@ -198,37 +263,43 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         kv_batch_rollback,
         future_batch_rollback,
         BatchRollbackRequest,
-        BatchRollbackResponse
+        BatchRollbackResponse,
+        has_time_detail
     );
     handle_request!(
         kv_txn_heart_beat,
         future_txn_heart_beat,
         TxnHeartBeatRequest,
-        TxnHeartBeatResponse
+        TxnHeartBeatResponse,
+        has_time_detail
     );
     handle_request!(
         kv_check_txn_status,
         future_check_txn_status,
         CheckTxnStatusRequest,
-        CheckTxnStatusResponse
+        CheckTxnStatusResponse,
+        has_time_detail
     );
     handle_request!(
         kv_check_secondary_locks,
         future_check_secondary_locks,
         CheckSecondaryLocksRequest,
-        CheckSecondaryLocksResponse
+        CheckSecondaryLocksResponse,
+        has_time_detail
     );
     handle_request!(
         kv_scan_lock,
         future_scan_lock,
         ScanLockRequest,
-        ScanLockResponse
+        ScanLockResponse,
+        has_time_detail
     );
     handle_request!(
         kv_resolve_lock,
         future_resolve_lock,
         ResolveLockRequest,
-        ResolveLockResponse
+        ResolveLockResponse,
+        has_time_detail
     );
     handle_request!(
         kv_delete_range,
@@ -555,22 +626,31 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let store_id = self.store_id;
         let ch = self.ch.clone();
         ctx.spawn(async move {
-            let res = stream.map_err(Error::from).try_for_each(move |mut msgs| {
-                let len = msgs.get_msgs().len();
-                RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
-                RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
-                for msg in msgs.take_msgs().into_iter() {
-                    let to_store_id = msg.get_to_peer().get_store_id();
-                    if to_store_id != store_id {
-                        return future::err(Error::from(RaftStoreError::StoreNotMatch {
-                            to_store_id,
-                            my_store_id: store_id,
-                        }));
+            let res = stream
+                .map_err(Error::from)
+                .try_for_each(move |mut batch_msg| {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos() as u64;
+                    let elapsed = nanos_to_secs(now.saturating_sub(batch_msg.last_observed_time));
+                    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
+
+                    let len = batch_msg.get_msgs().len();
+                    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
+                    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
+                    for msg in batch_msg.take_msgs().into_iter() {
+                        let to_store_id = msg.get_to_peer().get_store_id();
+                        if to_store_id != store_id {
+                            return future::err(Error::from(RaftStoreError::StoreNotMatch {
+                                to_store_id,
+                                my_store_id: store_id,
+                            }));
+                        }
+                        ch.send_raft_msg(msg);
                     }
-                    ch.send_raft_msg(msg);
-                }
-                future::ok(())
-            });
+                    future::ok(())
+                });
             let status = match res.await {
                 Err(e) => {
                     let msg = format!("{:?}", e);
@@ -697,7 +777,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
         // We must deal with all requests which acquire read-quorum in raftstore-thread,
         // so just send it as an command.
-        self.ch.send_command(cmd, Callback::Read(cb));
+        self.ch.send_command(cmd, Callback::read(cb));
 
         let task = async move {
             let mut res = f.await?;
@@ -758,6 +838,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let copr = self.copr.clone();
         let pool_size = storage.get_normal_pool_size();
         let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
+        let mut health_feedback_attacher = HealthFeedbackAttacher::new(
+            self.store_id,
+            self.health_controller.clone(),
+            self.health_feedback_seq.clone(),
+            self.health_feedback_interval,
+        );
         let request_handler = stream.try_for_each(move |mut req| {
             let request_ids = req.take_request_ids();
             let requests: Vec<_> = req.take_requests().into();
@@ -785,21 +871,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             collect_batch_resp,
         );
 
-        let mut response_retriever = response_retriever.map(move |item| {
-            for measure in item.measures {
-                let GrpcRequestDuration {
-                    label,
-                    begin,
-                    source: _,
-                } = measure;
-                GRPC_MSG_HISTOGRAM_STATIC
-                    .get(label)
-                    .observe(begin.saturating_elapsed_secs());
-            }
-
+        let mut response_retriever = response_retriever.map(move |mut item| {
+            handle_measures_for_batch_commands(&mut item);
             let mut r = item.batch_resp;
             GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
             r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
+            health_feedback_attacher.attach_if_needed(&mut r);
             GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
                 r,
                 WriteFlags::default().buffer_hint(false),
@@ -834,10 +911,49 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn check_leader(
         &mut self,
         ctx: RpcContext<'_>,
-        _request: CheckLeaderRequest,
+        mut request: CheckLeaderRequest,
         sink: UnarySink<CheckLeaderResponse>,
     ) {
-        fail_unimplemented!(ctx, sink, stringify!(check_leader));
+        let check_leader_scheduler = if let Some(s) = &self.check_leader_scheduler {
+            s.clone()
+        } else {
+            fail_unimplemented!(ctx, sink, stringify!(check_leader));
+            return;
+        };
+        let begin_instant = Instant::now();
+        let addr = ctx.peer();
+        let ts = request.get_ts();
+        let leaders = request.take_regions().into();
+        let (cb, resp) = paired_future_callback();
+        let task = async move {
+            check_leader_scheduler
+                .schedule(CheckLeaderTask::CheckLeader { leaders, cb })
+                .map_err(|e| Error::Other(format!("{}", e).into()))?;
+            let regions = resp.await?;
+            GRPC_MSG_HISTOGRAM_STATIC
+                .check_leader
+                .observe(begin_instant.saturating_elapsed().as_secs_f64());
+            let mut resp = CheckLeaderResponse::default();
+            resp.set_ts(ts);
+            resp.set_regions(regions);
+            if let Err(e) = sink.success(resp).await {
+                // CheckLeader has a built-in fast-success mechanism, so `RemoteStopped`
+                // can be treated as a general situation.
+                if let GrpcError::RemoteStopped = e {
+                    return ServerResult::Ok(());
+                }
+                return Err(Error::from(e));
+            }
+            ServerResult::Ok(())
+        }
+        .map_err(move |e| {
+            // CheckLeader only needs quorum responses, remote may drops
+            // requests early.
+            info!("call CheckLeader failed"; "err" => ?e, "address" => addr);
+        })
+        .map(|_| ());
+
+        ctx.spawn(task);
     }
 
     fn get_store_safe_ts(
@@ -878,6 +994,30 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             warn!("call dump_wait_for_entries failed"; "err" => ?e);
         })
         .map(|_| ());
+        ctx.spawn(task);
+    }
+
+    fn get_health_feedback(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _request: GetHealthFeedbackRequest,
+        sink: UnarySink<GetHealthFeedbackResponse>,
+    ) {
+        let attacher = HealthFeedbackAttacher::new(
+            self.store_id,
+            self.health_controller.clone(),
+            self.health_feedback_seq.clone(),
+            self.health_feedback_interval,
+        );
+
+        let mut resp = GetHealthFeedbackResponse::default();
+        resp.set_health_feedback(attacher.gen_health_feedback_pb());
+        let task = sink
+            .success(resp)
+            .map_err(|e| {
+                warn!("get_health_feedback failed"; "err" => ?e);
+            })
+            .map(|_| ());
         ctx.spawn(task);
     }
 
@@ -1111,11 +1251,7 @@ fn response_batch_commands_request<F, T>(
 {
     let task = async move {
         if let Ok(resp) = resp.await {
-            let measure = GrpcRequestDuration {
-                begin,
-                label,
-                source: String::default(),
-            };
+            let measure = GrpcRequestDuration::new(begin, label, String::default());
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
                 error!("KvService response batch commands fail"; "err" => ?e);
@@ -1579,6 +1715,27 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 GrpcTypeKind::invalid,
             );
         }
+        Some(batch_commands_request::request::Cmd::GetHealthFeedback(_req)) => {
+            let begin_instant = Instant::now();
+            // The response is empty at this place, and will be filled when collected to
+            // the batch response. See `HealthFeedbackAttacher::attach_if_needed`.
+            let resp =
+                std::future::ready(Ok(GetHealthFeedbackResponse::default())).map_ok(|resp| {
+                    batch_commands_response::Response {
+                        cmd: Some(batch_commands_response::response::Cmd::GetHealthFeedback(
+                            resp,
+                        )),
+                        ..Default::default()
+                    }
+                });
+            response_batch_commands_request(
+                id,
+                resp,
+                tx.clone(),
+                begin_instant,
+                GrpcTypeKind::get_health_feedback,
+            );
+        }
         Some(_) => {
             let begin_instant = Instant::now();
             let resp = future::ok(batch_commands_response::Response::default());
@@ -1589,6 +1746,53 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 begin_instant,
                 GrpcTypeKind::invalid,
             );
+        }
+    }
+}
+
+fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
+    use BatchCommandsResponse_Response_oneof_cmd::*;
+    for (resp, measure) in measures
+        .batch_resp
+        .mut_responses()
+        .iter_mut()
+        .zip(std::mem::take(&mut measures.measures))
+    {
+        let GrpcRequestDuration {
+            label,
+            begin,
+            source,
+            sent,
+        } = measure;
+        let elapsed = begin.saturating_elapsed();
+        let wait = sent.saturating_elapsed();
+        GRPC_MSG_HISTOGRAM_STATIC
+            .get(label)
+            .observe(elapsed.as_secs_f64());
+        record_request_source_metrics(source, elapsed);
+        let exec_details = resp.cmd.as_mut().and_then(|cmd| match cmd {
+            Get(resp) => Some(resp.mut_exec_details_v2()),
+            Prewrite(resp) => Some(resp.mut_exec_details_v2()),
+            Commit(resp) => Some(resp.mut_exec_details_v2()),
+            BatchGet(resp) => Some(resp.mut_exec_details_v2()),
+            ResolveLock(resp) => Some(resp.mut_exec_details_v2()),
+            Coprocessor(resp) => Some(resp.mut_exec_details_v2()),
+            PessimisticLock(resp) => Some(resp.mut_exec_details_v2()),
+            CheckTxnStatus(resp) => Some(resp.mut_exec_details_v2()),
+            TxnHeartBeat(resp) => Some(resp.mut_exec_details_v2()),
+            CheckSecondaryLocks(resp) => Some(resp.mut_exec_details_v2()),
+            _ => None,
+        });
+        if let Some(exec_details) = exec_details {
+            exec_details
+                .mut_time_detail()
+                .set_total_rpc_wall_time_ns(elapsed.as_nanos() as u64);
+            exec_details
+                .mut_time_detail_v2()
+                .set_total_rpc_wall_time_ns(elapsed.as_nanos() as u64);
+            exec_details
+                .mut_time_detail_v2()
+                .set_kv_grpc_wait_time_ns(wait.as_nanos() as u64);
         }
     }
 }
@@ -1619,6 +1823,17 @@ fn future_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
+    let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
+        req.get_context(),
+        RequestType::KvGet,
+        req.get_version(),
+    )));
+    set_tls_tracker_token(tracker);
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1638,6 +1853,11 @@ fn future_get<L: LockManager, F: KvFormat>(
                     let exec_detail_v2 = resp.mut_exec_details_v2();
                     let scan_detail_v2 = exec_detail_v2.mut_scan_detail_v2();
                     stats.stats.write_scan_detail(scan_detail_v2);
+                    GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+                        tracker.write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
+                        tracker.write_ru_v2(exec_detail_v2.mut_ru_v2());
+                    });
+                    exec_detail_v2.mut_ru_v2().set_storage_processed_keys_get(1);
                     set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     match val {
                         Some(val) => resp.set_value(val),
@@ -1647,6 +1867,7 @@ fn future_get<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
     .boxed()
@@ -1679,6 +1900,17 @@ fn future_scan<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
+    let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
+        req.get_context(),
+        RequestType::KvScan,
+        req.get_version(),
+    )));
+    set_tls_tracker_token(tracker);
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -1696,7 +1928,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
         req.get_reverse(),
     );
 
-    async move {
+    Box::pin(async move {
         let v = v.await;
         let mut resp = ScanResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1730,9 +1962,9 @@ fn future_scan<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
-    }
-    .boxed()
+    })
 }
 
 fn future_batch_get<L: LockManager, F: KvFormat>(
@@ -1742,11 +1974,23 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
+    let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
+        req.get_context(),
+        RequestType::KvBatchGet,
+        req.get_version(),
+    )));
+    set_tls_tracker_token(tracker);
     let start = Instant::now();
-    let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+    let keys: Vec<_> = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+    let num_keys = keys.len() as u64;
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
-    async move {
+    Box::pin(async move {
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -1759,6 +2003,13 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                     let exec_detail_v2 = resp.mut_exec_details_v2();
                     let scan_detail_v2 = exec_detail_v2.mut_scan_detail_v2();
                     stats.stats.write_scan_detail(scan_detail_v2);
+                    GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+                        tracker.write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
+                        tracker.write_ru_v2(exec_detail_v2.mut_ru_v2());
+                    });
+                    exec_detail_v2
+                        .mut_ru_v2()
+                        .set_storage_processed_keys_batch_get(num_keys);
                     set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     resp.set_pairs(pairs.into());
                 }
@@ -1772,9 +2023,9 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
-    }
-    .boxed()
+    })
 }
 
 fn future_scan_lock<L: LockManager, F: KvFormat>(
@@ -1784,6 +2035,17 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
+    let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
+        req.get_context(),
+        RequestType::KvScanLock,
+        req.get_max_version(),
+    )));
+    set_tls_tracker_token(tracker);
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -1795,7 +2057,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         req.get_limit() as usize,
     );
 
-    async move {
+    Box::pin(async move {
         let v = v.await;
         let mut resp = ScanLockResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -1806,9 +2068,9 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
-    }
-    .boxed()
+    })
 }
 
 async fn future_gc(_: GcRequest) -> ServerResult<GcResponse> {
@@ -1824,6 +2086,11 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let (cb, f) = paired_future_callback();
     let res = storage.delete_range(
         req.take_context(),
@@ -1833,7 +2100,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
         cb,
     );
 
-    async move {
+    Box::pin(async move {
         let v = match res {
             Err(e) => Err(e),
             Ok(_) => f.await?,
@@ -1845,7 +2112,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
             resp.set_error(format!("{}", e));
         }
         Ok(resp)
-    }
+    })
     .boxed()
 }
 
@@ -1857,21 +2124,63 @@ fn future_copr<E: Engine>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
+    let ctx = req.get_context();
+    set_tls_trace_ctx(TraceContext::from_proto(
+        ctx.get_trace_id(),
+        ctx.get_trace_control_flags(),
+    ));
     let ret = copr.parse_and_handle_unary_request(req, peer);
     async move { Ok(ret.await) }.boxed()
 }
 
 macro_rules! txn_command_future {
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) $prelude: stmt; ($v: ident, $resp: ident) { $else_branch: expr }) => {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, ($req) {$($prelude)*}; ($v, $resp, $tracker) {
+            $else_branch
+            GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
+                tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
+                tracker.write_write_detail($resp.mut_exec_details_v2().mut_write_detail());
+                tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
+            });
+        });
+    };
+
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident, $tracker: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp, $tracker) {
+            $else_branch
+            GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
+                tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
+                tracker.write_write_detail($resp.mut_exec_details_v2().mut_write_detail());
+                tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
+            });
+        });
+    };
+
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp, tracker) { $else_branch });
+    };
+
+    (inner $fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
         fn $fn_name<E: Engine, L: LockManager, F: KvFormat>(
             storage: &Storage<E, L, F>,
             $req: $req_ty,
         ) -> impl Future<Output = ServerResult<$resp_ty>> {
-            $prelude
+            $($prelude)*
+            let ctx = $req.get_context();
+            set_tls_trace_ctx(TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags()));
+            let $tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
+                $req.get_context(),
+                RequestType::Unknown,
+                0,
+            )));
+            set_tls_tracker_token($tracker);
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 
-            async move {
+            Box::pin(async move {
+                defer!{{
+                    GLOBAL_TRACKERS.remove($tracker);
+                }};
                 let $v = match res {
                     Err(e) => Err(e),
                     Ok(_) => f.await?,
@@ -1883,22 +2192,19 @@ macro_rules! txn_command_future {
                     $else_branch;
                 }
                 Ok($resp)
-            }
+            })
         }
-    };
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident) { $else_branch: expr }) => {
-        txn_command_future!($fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp) { $else_branch });
     };
 }
 
-txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp) {{
+txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp, tracker) {{
     if let Ok(v) = &v {
         resp.set_min_commit_ts(v.min_commit_ts.into_inner());
         resp.set_one_pc_commit_ts(v.one_pc_commit_ts.into_inner());
     }
     resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
 }});
-txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp) {
+txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp, tracker) {
     match v {
         Ok(Ok(res)) => {
             let (values, not_founds) = res.into_legacy_values_and_not_founds();
@@ -1908,20 +2214,20 @@ txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, Pes
         Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
     }
 });
-txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, (v, resp) {
+txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, (v, resp, tracker) {
     resp.set_errors(extract_key_errors(v).into())
 });
-txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, (v, resp) {
+txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, (v, resp, tracker) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, (v, resp) {
+txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, (v, resp, tracker) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp) {
+txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, tracker) {
     match v {
         Ok(TxnStatus::Committed { commit_ts }) => {
             resp.set_commit_version(commit_ts.into_inner())
@@ -1939,7 +2245,7 @@ txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
         }
     }
 });
-txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, (v, resp) {
+txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, (v, resp, tracker) {
     match v {
         Ok(txn_status) => {
             if let TxnStatus::Uncommitted { lock, .. } = txn_status {
@@ -1952,7 +2258,7 @@ txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResp
     }
 });
 txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStatusResponse,
-    (v, resp) {
+    (v, resp, tracker) {
         match v {
             Ok(txn_status) => match txn_status {
                 TxnStatus::RolledBack => resp.set_action(Action::NoAction),
@@ -1975,7 +2281,7 @@ txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStat
             Err(e) => resp.set_error(extract_key_error(&e)),
         }
 });
-txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, (status, resp) {
+txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, (status, resp, tracker) {
     match status {
         Ok(SecondaryLocksStatus::Locked(locks)) => {
             resp.set_locks(locks.into());
@@ -2036,6 +2342,89 @@ fn collect_batch_resp(v: &mut MeasuredBatchResponse, mut e: MeasuredSingleRespon
     v.measures.push(e.measure);
 }
 
+struct HealthFeedbackAttacher {
+    store_id: u64,
+    health_controller: HealthController,
+    last_feedback_time: Option<Instant>,
+    seq: Arc<AtomicU64>,
+    feedback_interval: Option<Duration>,
+}
+
+impl HealthFeedbackAttacher {
+    fn new(
+        store_id: u64,
+        health_controller: HealthController,
+        seq: Arc<AtomicU64>,
+        feedback_interval: Option<Duration>,
+    ) -> Self {
+        Self {
+            store_id,
+            health_controller,
+            last_feedback_time: None,
+            seq,
+            feedback_interval,
+        }
+    }
+
+    fn attach_if_needed(&mut self, resp: &mut BatchCommandsResponse) {
+        let mut requested_feedback = None;
+
+        for r in resp.responses.iter_mut().flat_map(|r| &mut r.cmd) {
+            if let BatchCommandsResponse_Response_oneof_cmd::GetHealthFeedback(r) = r {
+                if requested_feedback.is_none() {
+                    requested_feedback = Some(self.gen_health_feedback_pb());
+                }
+                r.set_health_feedback(requested_feedback.clone().unwrap());
+            }
+        }
+
+        // If there's any explicit request for health feedback information, attach it
+        // to the BatchCommandsResponse no matter how it's configured.
+        if let Some(feedback) = requested_feedback {
+            self.attach_with(resp, Instant::now_coarse(), feedback);
+            return;
+        }
+
+        let feedback_interval = match self.feedback_interval {
+            Some(i) => i,
+            None => return,
+        };
+
+        let now = Instant::now_coarse();
+
+        if let Some(last_feedback_time) = self.last_feedback_time {
+            if now - last_feedback_time < feedback_interval {
+                return;
+            }
+        }
+
+        self.attach(resp, now);
+    }
+
+    fn attach(&mut self, resp: &mut BatchCommandsResponse, now: Instant) {
+        self.attach_with(resp, now, self.gen_health_feedback_pb())
+    }
+
+    fn attach_with(
+        &mut self,
+        resp: &mut BatchCommandsResponse,
+        now: Instant,
+        health_feedback_pb: HealthFeedback,
+    ) {
+        self.last_feedback_time = Some(now);
+        resp.set_health_feedback(health_feedback_pb);
+    }
+
+    fn gen_health_feedback_pb(&self) -> HealthFeedback {
+        let mut feedback = HealthFeedback::default();
+        feedback.set_store_id(self.store_id);
+        feedback.set_feedback_seq_no(self.seq.fetch_add(1, Ordering::Relaxed));
+        feedback.set_slow_score(self.health_controller.get_rfstore_slow_score() as i32);
+        // TODO: set network slow score?
+        feedback
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
@@ -2090,5 +2479,113 @@ mod tests {
         };
         poll_future_notify(task);
         assert_eq!(block_on(rx1).unwrap(), 200);
+    }
+
+    #[test]
+    fn test_health_feedback_attacher() {
+        let health_controller = HealthController::new();
+        let test_reporter = health_controller::reporters::TestReporter::new(&health_controller);
+        let seq = Arc::new(AtomicU64::new(1));
+
+        let mut a = HealthFeedbackAttacher::new(1, health_controller.clone(), seq.clone(), None);
+        let mut resp = BatchCommandsResponse::default();
+        a.attach_if_needed(&mut resp);
+        assert!(!resp.has_health_feedback());
+
+        let mut a =
+            HealthFeedbackAttacher::new(1, health_controller, seq, Some(Duration::from_secs(1)));
+        resp = BatchCommandsResponse::default();
+        a.attach_if_needed(&mut resp);
+        assert!(resp.has_health_feedback());
+        assert_eq!(resp.get_health_feedback().get_store_id(), 1);
+        assert_eq!(resp.get_health_feedback().get_feedback_seq_no(), 1);
+        assert_eq!(resp.get_health_feedback().get_slow_score(), 1);
+
+        // Skips attaching feedback because last attaching was just done.
+        test_reporter.set_rfstore_slow_score(50.);
+        resp = BatchCommandsResponse::default();
+        a.attach_if_needed(&mut resp);
+        assert!(!resp.has_health_feedback());
+
+        // Simulate elapsing enough time by changing the recorded last update time.
+        *a.last_feedback_time.as_mut().unwrap() -= Duration::from_millis(1001);
+        a.attach_if_needed(&mut resp);
+        assert!(resp.has_health_feedback());
+        assert_eq!(resp.get_health_feedback().get_store_id(), 1);
+        // seq_no increased.
+        assert_eq!(resp.get_health_feedback().get_feedback_seq_no(), 2);
+        assert_eq!(resp.get_health_feedback().get_slow_score(), 50);
+
+        // Do not skip if feedback info is explicitly requested, i.e.
+        // `GetHealthFeedback` request is received from the client.
+        let resp_with_get_health_feedback = || {
+            let mut resp = BatchCommandsResponse::default();
+            let mut resp_item = BatchCommandsResponseResponse::default();
+            resp_item.cmd = Some(BatchCommandsResponse_Response_oneof_cmd::GetHealthFeedback(
+                GetHealthFeedbackResponse::default(),
+            ));
+            resp.responses.push(resp_item);
+            resp.request_ids.push(1);
+            resp
+        };
+        resp = resp_with_get_health_feedback();
+        a.attach_if_needed(&mut resp);
+        assert!(resp.has_health_feedback());
+        assert_eq!(resp.get_health_feedback().get_store_id(), 1);
+        assert_eq!(resp.get_health_feedback().get_feedback_seq_no(), 3);
+        assert_eq!(resp.get_health_feedback().get_slow_score(), 50);
+        // And the `GetHealthFeedbackResponse` will also be filled with the feedback
+        // info.
+        fn get_feedback_in_response(resp: &BatchCommandsResponseResponse) -> &HealthFeedback {
+            match resp.cmd {
+                Some(BatchCommandsResponse_Response_oneof_cmd::GetHealthFeedback(ref f)) => {
+                    assert!(!f.has_region_error());
+                    f.get_health_feedback()
+                }
+                _ => panic!("unexpected response body: {:?}", resp),
+            }
+        }
+        assert_eq!(
+            get_feedback_in_response(&resp.get_responses()[0]),
+            resp.get_health_feedback()
+        );
+
+        // If requested, it attaches the feedback info even `feedback_interval` is not
+        // given, which means never attaching.
+        a.feedback_interval = None;
+        a.last_feedback_time = None;
+        resp = BatchCommandsResponse::default();
+        a.attach_if_needed(&mut resp);
+        assert!(!resp.has_health_feedback());
+        resp = resp_with_get_health_feedback();
+        a.attach_if_needed(&mut resp);
+        assert!(resp.has_health_feedback());
+        assert_eq!(resp.get_health_feedback().get_store_id(), 1);
+        assert_eq!(resp.get_health_feedback().get_feedback_seq_no(), 4);
+        assert_eq!(resp.get_health_feedback().get_slow_score(), 50);
+        assert_eq!(
+            get_feedback_in_response(&resp.get_responses()[0]),
+            resp.get_health_feedback()
+        );
+
+        // It also works when there are multiple `GetHealthFeedbackResponse` in the
+        // batch, and each single `GetHealthFeedback` call gets the same result.
+        test_reporter.set_rfstore_slow_score(80.);
+        resp = resp_with_get_health_feedback();
+        resp.responses.push(resp.responses[0].clone());
+        resp.request_ids.push(2);
+        a.attach_if_needed(&mut resp);
+        assert!(resp.has_health_feedback());
+        assert_eq!(resp.get_health_feedback().get_store_id(), 1);
+        assert_eq!(resp.get_health_feedback().get_feedback_seq_no(), 5);
+        assert_eq!(resp.get_health_feedback().get_slow_score(), 80);
+        for i in 0..2 {
+            assert_eq!(
+                get_feedback_in_response(&resp.get_responses()[i]),
+                resp.get_health_feedback(),
+                "{}-th response in BatchCommandsResponse mismatches",
+                i
+            );
+        }
     }
 }

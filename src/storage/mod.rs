@@ -252,6 +252,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         engine: E,
         config: &Config,
         read_pool: ReadPoolHandle,
+        scheduler_pool: txn::SchedulerPool,
         lock_mgr: L,
         concurrency_manager: ConcurrencyManager,
         dynamic_switches: DynamicConfigs,
@@ -275,7 +276,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             resource_tag_factory.clone(),
             Arc::clone(&quota_limiter),
             feature_gate,
-            read_pool.clone(),
+            scheduler_pool,
             region_info_accessor,
         );
 
@@ -543,10 +544,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         key: Key,
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::get entry";
             "key" => %key,
             "start_ts" => ?start_ts,
+            "keyspace_id" => ctx.get_keyspace_id(),
+            "request_source" => %ctx.get_request_source(),
             "region_id" => ctx.get_region_id(),
             "peer_id" => ctx.get_peer().get_id(),
             "term" => ctx.get_term()
@@ -670,9 +673,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     process_wall_time_ns: process_wall_time.as_nanos() as u64,
                 };
                 txn_debug!(
+                    trace_event::types::Category::ReqResp,
                     "Storage::get result";
                     "key" => %key,
                     "start_ts" => ?start_ts,
+                    "keyspace_id" => ctx.get_keyspace_id(),
+                    "request_source" => %ctx.get_request_source(),
                     "region_id" => ctx.get_region_id(),
                     "peer_id" => ctx.get_peer().get_id(),
                     "term" => ctx.get_term(),
@@ -731,7 +737,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // The resource tags of these batched requests are not the same, and it is quite
         // expensive to distinguish them, so we can find random one of them as a
         // representative.
-        let rand_index = rand::thread_rng().gen_range(0, requests.len());
+        let rand_index = rand::thread_rng().gen_range(0..requests.len());
         let rand_ctx = requests[rand_index].get_context();
         let rand_key = requests[rand_index].get_key().to_vec();
         let resource_tag = self
@@ -888,7 +894,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Vec<Result<KvPair>>, KvGetStatistics)>> {
         let keys_count = keys.len();
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::batch_get entry";
             "keys_count" => keys_count,
             "start_ts" => ?start_ts,
@@ -1048,7 +1054,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         wait_wall_time_ns: wait_wall_time.as_nanos() as u64,
                         process_wall_time_ns: process_wall_time.as_nanos() as u64,
                     };
-                    txn_debug!(
+                    txn_debug!(trace_event::types::Category::ReqResp,
                         "Storage::batch_get result";
                         "keys_count" => keys_count,
                         "start_ts" => ?start_ts,
@@ -1103,7 +1109,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
         let start_key_clone = start_key.clone();
         let end_key_clone = end_key.clone();
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::scan entry";
             "start_key" => ?start_key,
             "end_key" => ?end_key,
@@ -1279,7 +1285,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         final_results
                     });
 
-                    txn_debug!(
+                    txn_debug!(trace_event::types::Category::ReqResp,
                         "Storage::scan result";
                         "start_key" => ?start_key_clone,
                         "end_key" => ?end_key_clone,
@@ -1322,7 +1328,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         end_key: Option<Key>,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<LockInfo>>> {
-        txn_debug!(
+        txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::scan_lock entry";
             "max_ts" => ?max_ts,
             "start_key" => ?start_key,
@@ -1435,7 +1441,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             limit,
                         )
                         .map_err(txn::Error::from);
-                    statistics.add(&reader.statistics);
+                    statistics.add(&reader.take_statistics());
                     let (kv_pairs, _) = result?;
                     let mut locks = Vec::with_capacity(kv_pairs.len());
                     for (key, lock) in kv_pairs {
@@ -1464,7 +1470,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                     Ok(locks)
                 };
-                txn_debug!(
+                txn_debug!(trace_event::types::Category::ReqResp,
                     "Storage::scan_lock result";
                     "max_ts" => ?max_ts,
                     "start_key" => ?start_key,
@@ -1916,10 +1922,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             self.engine.clone(),
         );
 
+        let read_pool_handle = ReadPool::from(read_pool).handle();
         Storage::from_engine(
             self.engine,
             &self.config,
-            ReadPool::from(read_pool).handle(),
+            read_pool_handle.clone(),
+            txn::SchedulerPool::Merged(read_pool_handle),
             self.lock_mgr,
             ConcurrencyManager::new(1.into()),
             DynamicConfigs {
@@ -1946,10 +1954,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             engine.clone(),
         );
 
+        let read_pool_handle = ReadPool::from(read_pool).handle();
         Storage::from_engine(
             engine,
             &self.config,
-            ReadPool::from(read_pool).handle(),
+            read_pool_handle.clone(),
+            txn::SchedulerPool::Merged(read_pool_handle),
             self.lock_mgr,
             ConcurrencyManager::new(1.into()),
             DynamicConfigs {
@@ -2291,7 +2301,19 @@ pub mod test_util {
 
     pub fn latest_feature_gate() -> FeatureGate {
         let feature_gate = FeatureGate::default();
-        feature_gate.set_version(env!("CARGO_PKG_VERSION")).unwrap();
+        let build_version = crate::tikv_build_version();
+        if feature_gate.set_version(build_version).is_err() {
+            feature_gate
+                .set_version(env!("CARGO_PKG_VERSION"))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "failed to set feature gate version to {} and fallback {}: {}",
+                        build_version,
+                        env!("CARGO_PKG_VERSION"),
+                        e
+                    )
+                });
+        }
         feature_gate
     }
 

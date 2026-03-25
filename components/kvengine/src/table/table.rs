@@ -32,6 +32,7 @@ pub struct Row {
 #[macro_export]
 macro_rules! next {
     ($expr:expr) => {{ $expr.next() }};
+    ($expr:expr, $args:expr) => {{ $expr.next_with_stats($args) }};
 }
 
 #[macro_export]
@@ -43,12 +44,20 @@ macro_rules! next_async {
             $expr.next_async().await
         }
     }};
+    ($expr:expr, $args:expr) => {{
+        if $expr.is_next_sync() {
+            $expr.next_with_stats($args)
+        } else {
+            $expr.next_with_stats_async($args).await
+        }
+    }};
 }
 
 // Do nothing extra but just to make `maybe_async` works.
 #[macro_export]
 macro_rules! next_version {
     ($expr:expr) => {{ $expr.next_version() }};
+    ($expr:expr, $args:expr) => {{ $expr.next_version_with_stats($args) }};
 }
 
 #[macro_export]
@@ -58,6 +67,13 @@ macro_rules! next_version_async {
             $expr.next_version()
         } else {
             $expr.next_version_async().await
+        }
+    }};
+    ($expr:expr, $args:expr) => {{
+        if $expr.is_next_version_sync() {
+            $expr.next_version_with_stats($args)
+        } else {
+            $expr.next_version_with_stats_async($args).await
         }
     }};
 }
@@ -71,6 +87,15 @@ pub trait Iterator: Send {
     #[maybe_async]
     fn next(&mut self);
 
+    // The same as `next`, but also record read statistics data automatically.
+    #[maybe_async]
+    fn next_with_stats(&mut self, stats: &mut IterStats) {
+        self.next().await;
+        if self.valid() {
+            stats.record_kv(self.key().len(), self.value().value_len());
+        }
+    }
+
     /// `is_next_sync` indicates that sync version of `next` can be used.
     fn is_next_sync(&self) -> bool {
         // TODO: remove default implementation.
@@ -83,6 +108,17 @@ pub trait Iterator: Send {
     // older version. The iterator is still valid and on the same key.
     #[maybe_async]
     fn next_version(&mut self) -> bool;
+
+    // The same as `next_version`, but also record read statistics data
+    // automatically.
+    #[maybe_async]
+    fn next_version_with_stats(&mut self, stats: &mut IterStats) -> bool {
+        let res = self.next_version().await;
+        if res && self.valid() {
+            stats.record_kv(self.key().len(), self.value().value_len());
+        }
+        res
+    }
 
     /// `is_next_version_sync` indicates that sync version of `next_version` can
     /// be used.
@@ -112,11 +148,11 @@ pub trait Iterator: Send {
     fn valid(&self) -> bool;
 
     #[maybe_async]
-    async fn seek_to_version(&mut self, version: u64) -> bool {
+    async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> bool {
         if version >= self.value().version {
             return true;
         }
-        while next_version!(self).await {
+        while next_version!(self, stats).await {
             if version >= self.value().version {
                 return true;
             }
@@ -161,6 +197,29 @@ pub trait Iterator: Send {
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         String::new()
+    }
+}
+
+/// `IterStats` contains internal read-operation statistics.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct IterStats {
+    /// Total MVCC key-value pairs visited.
+    pub keys: usize,
+    /// Total bytes of visited key-value pairs.
+    pub total_size: usize,
+}
+
+impl IterStats {
+    #[inline]
+    pub fn add(&mut self, other: &Self) {
+        self.keys += other.keys;
+        self.total_size += other.total_size;
+    }
+
+    #[inline]
+    pub fn record_kv(&mut self, key_len: usize, value_len: usize) {
+        self.keys += 1;
+        self.total_size += key_len + value_len;
     }
 }
 
@@ -571,6 +630,16 @@ pub enum Error {
     CorruptedMetaPack(String),
     #[error("out of order, previous: {:?}, current: {:?}", .0, .1)]
     OutOfOrder(Vec<u8>, Vec<u8>),
+    #[error("old-version block too large: predicted {size} bytes exceeds limit {limit} bytes")]
+    OldVersionBlockTooLarge { size: usize, limit: usize },
+    #[error("lz4 compress bound failed for input {input_size} bytes")]
+    Lz4CompressBoundFailed { input_size: usize },
+    #[error("lz4 compression failed for input {input_size} bytes")]
+    Lz4CompressionFailed { input_size: usize },
+    #[error("zstd compress bound failed for input {input_size} bytes: {reason}")]
+    ZstdCompressBoundFailed { input_size: usize, reason: String },
+    #[error("zstd compression failed for input {input_size} bytes: {reason}")]
+    ZstdCompressionFailed { input_size: usize, reason: String },
     #[error("{0}")]
     Other(String),
 }
@@ -1184,6 +1253,57 @@ pub fn get_local_dir(dirs: &[PathBuf], file_id: u64) -> &PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_next_version_with_stats_records_only_on_advance() {
+        struct DummyIter {
+            key: Vec<u8>,
+            versions: Vec<u64>,
+            idx: usize,
+        }
+
+        impl Iterator for DummyIter {
+            fn next(&mut self) {}
+
+            fn next_version(&mut self) -> bool {
+                if self.idx + 1 < self.versions.len() {
+                    self.idx += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            fn rewind(&mut self) {}
+
+            fn seek(&mut self, _: InnerKey<'_>) {}
+
+            fn key(&self) -> InnerKey<'_> {
+                InnerKey::from_inner_buf(&self.key)
+            }
+
+            fn value(&self) -> Value {
+                Value::new_with_version(b"v", self.versions[self.idx])
+            }
+
+            fn valid(&self) -> bool {
+                true
+            }
+        }
+
+        let mut iter = DummyIter {
+            key: b"k".to_vec(),
+            versions: vec![10, 5],
+            idx: 0,
+        };
+        let mut stats = IterStats::default();
+
+        assert!(iter.next_version_with_stats(&mut stats));
+        let stats_after_advance = stats;
+
+        assert!(!iter.next_version_with_stats(&mut stats));
+        assert_eq!(stats, stats_after_advance);
+    }
 
     #[test]
     fn test_value_encode_after_fill_in_blob() {

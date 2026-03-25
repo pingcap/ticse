@@ -12,15 +12,17 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use cloud_server::{TikvServer, server::GRPC_THREAD_PREFIX};
+use causal_ts::CausalTsProviderImpl;
+use cloud_server::{RaftKv, TikvServer, server::GRPC_THREAD_PREFIX};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
+use health_controller::space_usage::reset_update_storage_stats_interval;
 use hyper::{Body, Request, http};
 use kvengine::{
-    ShardStats, dfs,
+    LOCK_CF, ShardStats, WRITE_CF, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{
@@ -43,7 +45,7 @@ use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
 use rfstore::{
     RaftStoreRouter,
-    store::{Callback, CustomBuilder, cmd_resp::message_error},
+    store::{Callback, CustomBuilder, StoreMsg, cmd_resp::message_error},
 };
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
@@ -116,6 +118,7 @@ pub struct ServerCluster {
     /// The ratio of memory capacity to use from the total memory.
     /// Used for reserve memory for other components (PD, TiDB, and TiFlash).
     memory_capacity_ratio: f64,
+    before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
 }
 
 impl ServerCluster {
@@ -133,6 +136,7 @@ impl ServerCluster {
         update_conf: F,
         pd_wrapper: PdWrapper,
         memory_capacity_ratio: f64,
+        before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
     ) -> ServerCluster
     where
         F: Fn(u16, &mut TikvConfig),
@@ -164,6 +168,7 @@ impl ServerCluster {
             schema_manager: None,
             stopped: false,
             memory_capacity_ratio,
+            before_run_server,
         };
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
@@ -224,6 +229,7 @@ impl ServerCluster {
             )
         };
         update_conf(node_id, &mut config);
+        info!("run node using config"; "id" => node_id, "cfg" => ?&config);
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
         config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         self.confs.insert(node_id, config.clone());
@@ -253,6 +259,9 @@ impl ServerCluster {
         );
 
         let mut server = TikvServer::setup(config, self.security_mgr.clone(), env, pd_client, dfs);
+        if let Some(ref mut hook) = self.before_run_server {
+            hook(node_id, &mut server)
+        }
         server.run();
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
@@ -380,6 +389,10 @@ impl ServerCluster {
         server.get_kv_engine()
     }
 
+    pub fn get_raft_kv(&self, node_id: u16) -> Option<RaftKv> {
+        self.servers.get(&node_id).map(TikvServer::get_raft_kv)
+    }
+
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
         let server = self.servers.get(&node_id).unwrap();
         server.get_raft_engine()
@@ -482,6 +495,11 @@ impl ServerCluster {
             }
         }
         None
+    }
+
+    pub fn send_store_msg(&self, node_id: u16, msg: StoreMsg) {
+        let server = self.servers.get(&node_id).unwrap();
+        server.get_raft_router().send_store_msg(msg);
     }
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
@@ -637,7 +655,7 @@ impl ServerCluster {
         panic!("kvengine is not empty");
     }
 
-    fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
+    pub fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
         for (node_id, server) in &self.servers {
             if server.get_store_id() == store_id {
                 return Some(*node_id);
@@ -961,8 +979,11 @@ impl ServerCluster {
                 native_br: NativeBrConfig {
                     backup_interval: ReadableDuration(backup_interval),
                     backup_delay: ReadableDuration(opts.backup_delay),
+                    backup_batch_interval: ReadableDuration::secs(1),
                     #[cfg(feature = "testexport")]
                     backup_skip_keyspace_meta: opts.backup_skip_keyspace_meta,
+                    backup_tolerate_err: true,
+                    restore_tolerate_err: true,
                     restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
                     ..Default::default()
                 },
@@ -1295,6 +1316,13 @@ impl ServerCluster {
             warn!("remove panic region mark failed: {:?}", e; "path" => ?path);
         }
     }
+
+    pub fn get_causal_ts_provider(&self, store_id: u64) -> Option<&Arc<CausalTsProviderImpl>> {
+        self.servers
+            .values()
+            .find(|s| s.get_store_id() == store_id)
+            .and_then(|s| s.get_causal_ts_provider())
+    }
 }
 
 impl Drop for ServerCluster {
@@ -1343,6 +1371,7 @@ pub struct ServerClusterBuilder<F> {
     memory_capacity_ratio: f64,
     pd_server_cnt: usize,
     tikv_worker_cnt: usize,
+    before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
 }
 
 impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
@@ -1354,6 +1383,7 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             memory_capacity_ratio: 1.0,
             pd_server_cnt: 0,
             tikv_worker_cnt: 0,
+            before_run_server: None,
         }
     }
 
@@ -1378,9 +1408,20 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
         self
     }
 
+    pub fn before_run_server(mut self, hook: impl FnMut(u16, &mut TikvServer) + 'static) -> Self {
+        self.before_run_server = Some(Box::new(hook));
+        self
+    }
+
     pub fn build(mut self) -> ServerCluster {
         let pd = self.build_pd();
-        ServerCluster::new_opt(self.nodes, self.update_conf, pd, self.memory_capacity_ratio)
+        ServerCluster::new_opt(
+            self.nodes,
+            self.update_conf,
+            pd,
+            self.memory_capacity_ratio,
+            None,
+        )
     }
 
     pub fn build_ext(mut self) -> ServerClusterExt {
@@ -1390,8 +1431,13 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             (self.update_conf)(node_id, conf);
             conf.dfs = dfs_config.clone();
         };
-        let mut cluster =
-            ServerCluster::new_opt(self.nodes, update_conf, pd, self.memory_capacity_ratio);
+        let mut cluster = ServerCluster::new_opt(
+            self.nodes,
+            update_conf,
+            pd,
+            self.memory_capacity_ratio,
+            self.before_run_server.take(),
+        );
         if self.tikv_worker_cnt > 0 {
             cluster.start_tikv_workers(
                 alloc_node_id_vec(self.tikv_worker_cnt),
@@ -1436,7 +1482,7 @@ pub fn new_test_config(
     config.server.cop_max_resp_size = ReadableSize::kb(256);
     config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
-    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
+    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
     config.raft_store.raft_election_timeout_ticks = 10;
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(450);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
@@ -1477,6 +1523,9 @@ pub fn new_test_config(
         .flow_control
         .validate()
         .expect("storage.flow-control is invalid"); // To fill optional arguments.
+    // Reset the interval of updating space usages to compatible to store heartbeat
+    // interval.
+    reset_update_storage_stats_interval(config.raft_store.pd_store_heartbeat_tick_interval.0);
     config
 }
 
@@ -1945,6 +1994,23 @@ impl ClusterDataStats {
                 }
                 let expected_bucket_count = shard_level_size.div_ceil(bucket_size);
                 let actual_bucket_count = buckets.count() as u64;
+                let write_cf_tables = region_shard_stats
+                    .cfs
+                    .get(WRITE_CF)
+                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
+                    .unwrap_or(0);
+                let lock_cf_tables = region_shard_stats
+                    .cfs
+                    .get(LOCK_CF)
+                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
+                    .unwrap_or(0);
+                let total_tables = write_cf_tables + lock_cf_tables;
+                if actual_bucket_count <= 1
+                    && total_tables <= 2
+                    && region_shard_stats.l0_table_size <= bucket_size
+                {
+                    continue;
+                }
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err((

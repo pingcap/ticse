@@ -22,12 +22,15 @@ use tidb_query_common::util::convert_to_prefix_next;
 use tikv_util::{codec::bytes::encode_bytes, info};
 use tokio::runtime::Runtime;
 mod backup;
+mod builtin_dfs;
 mod cdc;
 mod columnar;
 mod delete_range;
+mod delta_scanner;
 mod engine_basic;
 mod gc;
 mod ia_file;
+mod ingest;
 mod load_data;
 mod major_compaction;
 mod merge;
@@ -40,6 +43,8 @@ mod storage_class;
 mod transaction;
 mod unsafe_recover;
 mod write_sst;
+
+mod storage;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 

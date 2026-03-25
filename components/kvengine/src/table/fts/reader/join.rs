@@ -120,7 +120,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         let mut has_missing_cols = false;
 
         for (out_idx, col) in output_schema.columns.iter().enumerate() {
-            default_vals.push(parse_default_val(col));
+            default_vals.push(parse_default_val(col)?);
             let col_id = col.get_column_id();
             if col_id == VIRTUAL_SCORE_COLUMN_ID {
                 out_score_idx = Some(out_idx);
@@ -253,11 +253,12 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
                     ))
                 })?;
                 self.row_value_buf = blob_tbl
-                    .get(
+                    .get_by_ref_async(
                         &blob_ref,
                         &mut self.decryption_buf,
                         self.encryption_key.clone(),
                     )
+                    .await
                     .map_err(|e| Error::Other(e.to_string()))?;
             } else {
                 self.row_value_buf.extend_from_slice(val.get_value());
@@ -1445,7 +1446,9 @@ mod tests {
             });
             let value_buf = Value::encode_buf(0, &[], 10, &row_value);
             let val = Value::decode(value_buf.as_slice());
-            let blob_ref = blob_builder.add(InnerKey::from_inner_buf(&row_key), &val);
+            let blob_ref = blob_builder
+                .add(InnerKey::from_inner_buf(&row_key), &val)
+                .unwrap();
 
             let mut blob_ref_bytes =
                 vec![0u8; std::mem::size_of::<crate::table::blobtable::BlobRef>()];

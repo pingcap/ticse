@@ -12,12 +12,13 @@ use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
+use tikv_util::defer;
 
 use crate::{
     context::PrepareType,
     dfs::FileType,
     meta::is_move_down,
-    metrics::ENGINE_INGEST_LEVEL_HISTOGRAM,
+    metrics::*,
     table::{
         BoundedDataSet, SnapVersion, TxnFile,
         blobtable::blobtable::BlobTable,
@@ -510,6 +511,10 @@ impl EngineCore {
             );
             return Ok(());
         }
+        defer! {
+            // Untrack pending files after change set applied.
+            self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
+        }
         if cs.has_flush() {
             self.apply_flush(&shard, cs);
         } else if cs.has_compaction()
@@ -522,35 +527,49 @@ impl EngineCore {
             || cs.has_fts_update()
         {
             if cs.has_compaction() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.compaction.inc();
                 self.apply_compaction(&shard, cs);
             } else if cs.has_destroy_range() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.destroy_range.inc();
                 self.apply_destroy_range(&shard, cs);
             } else if cs.has_truncate_ts() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.truncate_ts.inc();
                 self.apply_truncate_ts(&shard, cs);
             } else if cs.has_trim_over_bound() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.trim_over_bound.inc();
                 self.apply_trim_over_bound(&shard, cs);
             } else if cs.has_major_compaction() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.major_compaction.inc();
                 self.apply_major_compaction(&shard, cs);
             } else if cs.has_columnar_compaction() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.columnar_compaction.inc();
                 self.apply_columnar_compaction(&shard, cs);
             } else if cs.has_update_vector_index() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.update_vector_index.inc();
                 self.apply_update_vector_index(&shard, cs);
             } else if cs.has_fts_update() {
+                ENGINE_APPLY_CHANGE_SET_COUNTER.fts_update.inc();
                 self.apply_fts_update(&shard, cs);
             }
             store_bool(&shard.compacting, false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
         } else if cs.has_initial_flush() {
+            ENGINE_APPLY_CHANGE_SET_COUNTER.initial_flush.inc();
             self.apply_initial_flush(&shard, cs);
         } else if cs.has_ingest_files() {
+            ENGINE_APPLY_CHANGE_SET_COUNTER.ingest_files.inc();
             self.apply_ingest_files(&shard, cs)?;
         } else if cs.has_restore_shard() {
+            ENGINE_APPLY_CHANGE_SET_COUNTER.restore_shard.inc();
             self.apply_restore_shard(&shard, cs)?;
         } else if cs.has_update_schema_meta() {
+            ENGINE_APPLY_CHANGE_SET_COUNTER.update_schema_meta.inc();
             self.apply_update_schema_meta(&shard, cs);
         } else if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
+            ENGINE_APPLY_CHANGE_SET_COUNTER.clear_columnar.inc();
             self.apply_clear_columnar(&shard, cs);
         } else if cs.get_property_key() == STORAGE_CLASS_KEY {
+            ENGINE_APPLY_CHANGE_SET_COUNTER.update_storage_class.inc();
             self.apply_update_storage_class(&shard, cs);
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
@@ -608,10 +627,10 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(l0s.as_slice());
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
             let mut col_levels = old_data.col_levels.clone();
-            if old_data.schema_file.is_some()
-                && !old_data.columnar_table_ids.is_empty()
-                && !self.opts.ignore_columnar_table_load
-            {
+            if !old_data.columnar_table_ids.is_empty() && !self.opts.ignore_columnar_table_load {
+                // Schema file can be temporarily cleared before old columnar state is
+                // removed. Keep tracking newly flushed L0s until the columnar tables are
+                // fully cleared.
                 col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
             }
             let mut builder = ShardDataBuilder::new(old_data);

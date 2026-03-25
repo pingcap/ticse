@@ -2,18 +2,22 @@
 
 use std::{sync::Arc, time::Duration};
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::{
+    ApiV2,
+    api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN},
+};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use http::{Request, StatusCode, Uri};
 use hyper::Body;
-use kvengine::{GLOBAL_SHARD_END_KEY, dfs::ReservableWriter};
-use kvproto::cdcpb::ChangeDataRequest;
+use kvengine::{GLOBAL_SHARD_END_KEY, dfs::ReservableWriter, table::OwnedInnerKey};
+use kvproto::{cdcpb::ChangeDataRequest, metapb::Region};
+use log_wrappers::Value as LogValue;
 use pd_client::RpcClient;
 use security::{HttpClient, SecurityConfig, SecurityManager};
 use tikv_util::{
     box_err,
-    codec::bytes::decode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes},
     debug, error, info,
     time::{Instant, Limiter},
     warn,
@@ -386,6 +390,111 @@ pub(crate) fn build_request_range_for_keyspace(
     (prepended_start_key, prepended_end_key)
 }
 
+pub(crate) fn get_inner_bounds_from_region(
+    region: &Region,
+) -> Option<(OwnedInnerKey, OwnedInnerKey)> {
+    fn decode_outer_encoded_key(encoded_key: &[u8]) -> Option<Vec<u8>> {
+        if encoded_key.is_empty() {
+            return Some(vec![]);
+        }
+        let mut encoded = encoded_key;
+        decode_bytes(&mut encoded, false).ok()
+    }
+
+    fn get_outer_keyspace_id(outer_key: &[u8]) -> u32 {
+        ApiV2::get_u32_keyspace_id_by_key(outer_key).unwrap_or(DEFAULT_KEYSPACE_ID)
+    }
+
+    fn get_outer_end_keyspace_id(outer_end_key: &[u8]) -> Option<u32> {
+        if outer_end_key.is_empty() {
+            // Empty end key do not belong to any keyspace.
+            return None;
+        }
+        let keyspace_id = get_outer_keyspace_id(outer_end_key);
+        if outer_end_key.len() == KEYSPACE_PREFIX_LEN
+            && ApiV2::is_txn_key(outer_end_key)
+            && keyspace_id != DEFAULT_KEYSPACE_ID
+        {
+            keyspace_id.checked_sub(1)
+        } else {
+            Some(keyspace_id)
+        }
+    }
+
+    let outer_start_key = decode_outer_encoded_key(region.get_start_key())?;
+    let outer_end_key = decode_outer_encoded_key(region.get_end_key())?;
+    let start_keyspace_id = get_outer_keyspace_id(&outer_start_key);
+    let end_keyspace_id = get_outer_end_keyspace_id(&outer_end_key)?;
+    if start_keyspace_id != end_keyspace_id {
+        return None;
+    }
+    Some((
+        OwnedInnerKey::new(outer_start_key.into()),
+        OwnedInnerKey::new_end_key(outer_end_key.into()),
+    ))
+}
+
+/// Returns whether the two half-open ranges `[a_start, a_end)` and
+/// `[b_start, b_end)` intersect.
+///
+/// An empty end key represents an infinite upper bound.
+pub(crate) fn ranges_intersect(a_start: &[u8], a_end: &[u8], b_start: &[u8], b_end: &[u8]) -> bool {
+    if (!a_end.is_empty() && a_end <= a_start) || (!b_end.is_empty() && b_end <= b_start) {
+        return false;
+    }
+
+    let a_start_lt_b_end = b_end.is_empty() || a_start < b_end;
+    let b_start_lt_a_end = a_end.is_empty() || b_start < a_end;
+    a_start_lt_b_end && b_start_lt_a_end
+}
+
+/// Clamps request range `[req_start, req_end)` to bounds `[bound_start,
+/// bound_end)`.
+///
+/// Empty `req_end` and `bound_end` are normalized to `GLOBAL_SHARD_END_KEY`
+/// before clamping. This keeps range arithmetic explicit and aligned with
+/// kvengine's canonical global upper bound.
+pub(crate) fn clamp_range_to_bounds<'a>(
+    req_start: &'a [u8],
+    req_end: &'a [u8],
+    bound_start: &'a [u8],
+    bound_end: &'a [u8],
+) -> (&'a [u8], &'a [u8]) {
+    let req_end = if req_end.is_empty() {
+        GLOBAL_SHARD_END_KEY
+    } else {
+        req_end
+    };
+    let bound_end = if bound_end.is_empty() {
+        GLOBAL_SHARD_END_KEY
+    } else {
+        bound_end
+    };
+
+    if bound_end <= bound_start {
+        return (bound_start, bound_start);
+    }
+
+    let mut start = req_start;
+    if start < bound_start {
+        start = bound_start;
+    } else if start > bound_end {
+        start = bound_end;
+    }
+
+    let mut end = req_end;
+    if end < bound_start {
+        end = bound_start;
+    } else if end > bound_end {
+        end = bound_end;
+    }
+
+    if end < start {
+        end = start;
+    }
+    (start, end)
+}
+
 pub(crate) async fn new_keyspace_pd_client(
     pd_url: String,
     sec_conf: &SecurityConfig,
@@ -404,6 +513,59 @@ pub(crate) fn keyspace_prefix_len(keyspace_id: u32) -> usize {
     } else {
         0
     }
+}
+
+pub(crate) fn trim_keyspace_prefix_for_encoded_key(
+    mut region_key: &[u8],
+) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>)> {
+    let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region_key) else {
+        return Ok((DEFAULT_KEYSPACE_ID, region_key.to_vec()));
+    };
+
+    let raw_key = decode_bytes(&mut region_key, false)
+        .map_err(|err| -> Error { box_err!("decode failed: {:?}", err) })?;
+    let encoded_key = if raw_key.len() == KEYSPACE_PREFIX_LEN {
+        vec![]
+    } else {
+        encode_bytes(&raw_key[KEYSPACE_PREFIX_LEN..])
+    };
+    Ok((keyspace_id, encoded_key))
+}
+
+pub(crate) fn trim_keyspace_prefix_for_encoded_end_key(
+    region_key: &[u8],
+) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>)> {
+    let (keyspace_id, key) = trim_keyspace_prefix_for_encoded_key(region_key)?;
+    Ok(if key.is_empty() {
+        if keyspace_id == DEFAULT_KEYSPACE_ID {
+            (keyspace_id, key)
+        } else {
+            // For a keyspace end boundary, ApiV2 encodes it as the next keyspace's prefix,
+            // i.e. end(keyspace=13) has keyspace_id=14 with empty suffix. Adjust it back.
+            let prev_keyspace_id = keyspace_id
+                .checked_sub(1)
+                .ok_or_else(|| -> Error { box_err!("invalid keyspace: {}", keyspace_id) })?;
+            (prev_keyspace_id, key)
+        }
+    } else {
+        (keyspace_id, key)
+    })
+}
+
+pub(crate) fn trim_keyspace_prefix_for_encoded_range(
+    start_key: &[u8],
+    end_key: &[u8],
+) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>, Vec<u8>)> {
+    let (start_keyspace_id, trim_start_key) = trim_keyspace_prefix_for_encoded_key(start_key)?;
+    let (end_keyspace_id, trim_end_key) = trim_keyspace_prefix_for_encoded_end_key(end_key)?;
+    if start_keyspace_id != end_keyspace_id {
+        return Err(box_err!(
+            "keyspace id mismatch between start & end key: {} vs {}",
+            LogValue::key(start_key),
+            LogValue::key(end_key)
+        ));
+    }
+    Ok((start_keyspace_id, trim_start_key, trim_end_key))
 }
 
 #[derive(Default)]
@@ -440,6 +602,7 @@ mod tests {
         time::Duration,
     };
 
+    use api_version::{ApiV2, api_v2::DEFAULT_KEYSPACE_ID};
     use bytes::{BufMut, Bytes, BytesMut};
     use futures::stream;
     use hyper::{
@@ -448,8 +611,9 @@ mod tests {
     };
     use kvengine::dfs::ReservableWriter;
     use native_br::common::TempLocalObjectWriter;
+    use tikv_util::codec::bytes::{decode_bytes, encode_bytes};
 
-    use super::{WriterWritePolicy, read_hyper_body_to_writer, send_request_to_store_with_writer};
+    use super::*;
     use crate::Error;
 
     fn start_test_server(
@@ -687,5 +851,379 @@ mod tests {
         assert_eq!(std::fs::read(obj.path.as_ref()).unwrap(), b"abcdef");
         drop(obj);
         assert!(!path.exists());
+    }
+
+    fn encode_keyspace_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+        let mut raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        raw.extend_from_slice(suffix);
+        encode_bytes(&raw)
+    }
+
+    fn decode_encoded_key(encoded: &[u8]) -> Vec<u8> {
+        let mut slice = encoded;
+        decode_bytes(&mut slice, false).unwrap()
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_cases() {
+        struct Case {
+            name: &'static str,
+            input: Vec<u8>,
+            expected_keyspace_id: u32,
+            expected_trimmed: Vec<u8>,
+            expected_trimmed_raw: Vec<u8>,
+        }
+
+        let unprefixed = encode_bytes(b"t123");
+        let cases = vec![
+            Case {
+                name: "non_default_keyspace_suffix",
+                input: encode_keyspace_key(12, b"a"),
+                expected_keyspace_id: 12,
+                expected_trimmed: encode_bytes(b"a"),
+                expected_trimmed_raw: b"a".to_vec(),
+            },
+            Case {
+                name: "non_default_keyspace_suffix_multi_bytes",
+                input: encode_keyspace_key(14, b"abc"),
+                expected_keyspace_id: 14,
+                expected_trimmed: encode_bytes(b"abc"),
+                expected_trimmed_raw: b"abc".to_vec(),
+            },
+            Case {
+                name: "non_default_keyspace_prefix_only",
+                input: encode_keyspace_key(14, b""),
+                expected_keyspace_id: 14,
+                expected_trimmed: vec![],
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "unprefixed_key_defaults_to_keyspace_0",
+                input: unprefixed.clone(),
+                expected_keyspace_id: DEFAULT_KEYSPACE_ID,
+                expected_trimmed: unprefixed,
+                expected_trimmed_raw: b"t123".to_vec(),
+            },
+        ];
+
+        for case in cases {
+            let (got_keyspace_id, got_trimmed) = trim_keyspace_prefix_for_encoded_key(&case.input)
+                .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
+            assert_eq!(
+                got_keyspace_id, case.expected_keyspace_id,
+                "case {}",
+                case.name
+            );
+            assert_eq!(got_trimmed, case.expected_trimmed, "case {}", case.name);
+            if case.expected_trimmed_raw.is_empty() {
+                assert!(got_trimmed.is_empty(), "case {}", case.name);
+            } else {
+                assert_eq!(
+                    decode_encoded_key(&got_trimmed),
+                    case.expected_trimmed_raw,
+                    "case {}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_end_cases() {
+        struct Case {
+            name: &'static str,
+            input: Vec<u8>,
+            expected_keyspace_id: u32,
+            expected_trimmed_raw: Vec<u8>,
+        }
+
+        let default_end = encode_bytes(&ApiV2::get_keyspace_end_by_id(DEFAULT_KEYSPACE_ID));
+        let keyspace_id = 13;
+        let non_default_end = encode_bytes(&ApiV2::get_keyspace_end_by_id(keyspace_id));
+        let cases = vec![
+            Case {
+                name: "default_keyspace_end_boundary",
+                input: default_end,
+                expected_keyspace_id: DEFAULT_KEYSPACE_ID,
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "non_default_keyspace_end_boundary",
+                input: non_default_end,
+                expected_keyspace_id: keyspace_id,
+                expected_trimmed_raw: vec![],
+            },
+            Case {
+                name: "regular_end_key",
+                input: encode_keyspace_key(7, b"k"),
+                expected_keyspace_id: 7,
+                expected_trimmed_raw: b"k".to_vec(),
+            },
+        ];
+
+        for case in cases {
+            let (got_keyspace_id, got_trimmed) =
+                trim_keyspace_prefix_for_encoded_end_key(&case.input)
+                    .unwrap_or_else(|err| panic!("case {}: {:?}", case.name, err));
+            assert_eq!(
+                got_keyspace_id, case.expected_keyspace_id,
+                "case {}",
+                case.name
+            );
+            if case.expected_trimmed_raw.is_empty() {
+                assert!(got_trimmed.is_empty(), "case {}", case.name);
+            } else {
+                assert_eq!(
+                    decode_encoded_key(&got_trimmed),
+                    case.expected_trimmed_raw,
+                    "case {}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_trim_keyspace_prefix_range_cases() {
+        enum Expected {
+            Ok {
+                keyspace_id: u32,
+                start_raw: Vec<u8>,
+                end_raw: Vec<u8>,
+            },
+            ErrContains(&'static str),
+        }
+
+        struct Case {
+            name: &'static str,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            expected: Expected,
+        }
+
+        fn expected_trimmed(raw: &[u8]) -> Vec<u8> {
+            if raw.is_empty() {
+                vec![]
+            } else {
+                encode_bytes(raw)
+            }
+        }
+
+        let keyspace_id = 15;
+        let cases = vec![
+            Case {
+                name: "accepts_keyspace_end_boundary",
+                start_key: encode_keyspace_key(keyspace_id, b"a"),
+                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(keyspace_id)),
+                expected: Expected::Ok {
+                    keyspace_id,
+                    start_raw: b"a".to_vec(),
+                    end_raw: vec![],
+                },
+            },
+            Case {
+                name: "accepts_same_keyspace",
+                start_key: encode_keyspace_key(16, b"a"),
+                end_key: encode_keyspace_key(16, b"b"),
+                expected: Expected::Ok {
+                    keyspace_id: 16,
+                    start_raw: b"a".to_vec(),
+                    end_raw: b"b".to_vec(),
+                },
+            },
+            Case {
+                name: "rejects_keyspace_mismatch",
+                start_key: encode_keyspace_key(20, b"a"),
+                end_key: encode_keyspace_key(21, b"b"),
+                expected: Expected::ErrContains("keyspace id mismatch"),
+            },
+        ];
+
+        for case in cases {
+            let got = trim_keyspace_prefix_for_encoded_range(&case.start_key, &case.end_key);
+            match (got, case.expected) {
+                (
+                    Ok((got_keyspace_id, got_start, got_end)),
+                    Expected::Ok {
+                        keyspace_id,
+                        start_raw,
+                        end_raw,
+                    },
+                ) => {
+                    assert_eq!(got_keyspace_id, keyspace_id, "case {}", case.name);
+                    assert_eq!(
+                        got_start,
+                        expected_trimmed(&start_raw),
+                        "case {}",
+                        case.name
+                    );
+                    assert_eq!(got_end, expected_trimmed(&end_raw), "case {}", case.name);
+
+                    assert_eq!(
+                        decode_encoded_key(&got_start),
+                        start_raw,
+                        "case {}",
+                        case.name
+                    );
+                    if end_raw.is_empty() {
+                        assert!(got_end.is_empty(), "case {}", case.name);
+                    } else {
+                        assert_eq!(decode_encoded_key(&got_end), end_raw, "case {}", case.name);
+                    }
+                }
+                (Err(err), Expected::ErrContains(expected)) => {
+                    assert!(
+                        err.to_string().contains(expected),
+                        "case {}: err: {:?}",
+                        case.name,
+                        err
+                    );
+                }
+                (Ok(got), _expected) => panic!("case {}: unexpected Ok({:?})", case.name, got),
+                (Err(err), _expected) => panic!("case {}: unexpected Err({:?})", case.name, err),
+            }
+        }
+    }
+
+    #[test]
+    fn test_get_inner_bounds_from_region_cases() {
+        enum Expected {
+            Some {
+                start_inner: Vec<u8>,
+                end_inner: Vec<u8>,
+            },
+            None,
+        }
+
+        struct Case {
+            name: &'static str,
+            start_key: Vec<u8>,
+            end_key: Vec<u8>,
+            expected: Expected,
+        }
+
+        let non_default_keyspace_id = 13;
+        let cases = vec![
+            Case {
+                name: "default_keyspace",
+                start_key: encode_bytes(b"a"),
+                end_key: encode_bytes(b"z"),
+                expected: Expected::Some {
+                    start_inner: b"a".to_vec(),
+                    end_inner: b"z".to_vec(),
+                },
+            },
+            Case {
+                name: "default_keyspace_end_boundary",
+                start_key: encode_bytes(b"a"),
+                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(DEFAULT_KEYSPACE_ID)),
+                expected: Expected::Some {
+                    start_inner: b"a".to_vec(),
+                    end_inner: GLOBAL_SHARD_END_KEY.to_vec(),
+                },
+            },
+            Case {
+                name: "default_keyspace_unbounded_end",
+                start_key: encode_bytes(b"a"),
+                end_key: vec![],
+                expected: Expected::None,
+            },
+            Case {
+                name: "non_default_keyspace",
+                start_key: encode_keyspace_key(non_default_keyspace_id, b"a"),
+                end_key: encode_keyspace_key(non_default_keyspace_id, b"z"),
+                expected: Expected::Some {
+                    start_inner: b"a".to_vec(),
+                    end_inner: b"z".to_vec(),
+                },
+            },
+            Case {
+                name: "non_default_keyspace_end_boundary",
+                start_key: encode_keyspace_key(non_default_keyspace_id, b"a"),
+                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(non_default_keyspace_id)),
+                expected: Expected::Some {
+                    start_inner: b"a".to_vec(),
+                    end_inner: GLOBAL_SHARD_END_KEY.to_vec(),
+                },
+            },
+            Case {
+                name: "non_default_keyspace_unbounded_end",
+                start_key: encode_keyspace_key(non_default_keyspace_id, b"a"),
+                end_key: vec![],
+                expected: Expected::None,
+            },
+            Case {
+                name: "keyspace_mismatch",
+                start_key: encode_keyspace_key(20, b"a"),
+                end_key: encode_keyspace_key(21, b"z"),
+                expected: Expected::None,
+            },
+            Case {
+                name: "invalid_encoded_start_key",
+                start_key: vec![0x1],
+                end_key: encode_bytes(b"z"),
+                expected: Expected::None,
+            },
+        ];
+
+        for case in cases {
+            let mut region = Region::default();
+            region.set_start_key(case.start_key);
+            region.set_end_key(case.end_key);
+            let got = get_inner_bounds_from_region(&region);
+
+            match (got, case.expected) {
+                (
+                    Some((start, end)),
+                    Expected::Some {
+                        start_inner,
+                        end_inner,
+                    },
+                ) => {
+                    assert_eq!(start.to_vec(), start_inner, "case {}", case.name);
+                    assert_eq!(end.to_vec(), end_inner, "case {}", case.name);
+                }
+                (None, Expected::None) => {}
+                (Some(got), Expected::None) => {
+                    panic!("case {}: unexpected Some({:?})", case.name, got)
+                }
+                (None, Expected::Some { .. }) => panic!("case {}: unexpected None", case.name),
+            }
+        }
+    }
+
+    #[test]
+    fn test_ranges_intersect_basic() {
+        assert!(ranges_intersect(b"a", b"b", b"a", b"b"));
+        assert!(ranges_intersect(b"a", b"c", b"b", b"d"));
+        assert!(!ranges_intersect(b"a", b"b", b"b", b"c"));
+        assert!(!ranges_intersect(b"b", b"c", b"a", b"b"));
+    }
+
+    #[test]
+    fn test_ranges_intersect_infinite_end() {
+        assert!(ranges_intersect(b"b", b"", b"a", b"c"));
+        assert!(ranges_intersect(b"b", b"", b"b", b"c"));
+        assert!(ranges_intersect(b"b", b"", b"c", b"d"));
+        assert!(!ranges_intersect(b"b", b"c", b"c", b""));
+    }
+
+    #[test]
+    fn test_clamp_range_to_bounds() {
+        let cases: Vec<(&[u8], &[u8], &[u8], &[u8], &[u8], &[u8])> = vec![
+            (b"", b"", b"m", b"n", b"m", b"n"),
+            (b"a", b"z", b"m", b"n", b"m", b"n"),
+            (b"a", b"c", b"m", b"n", b"m", b"m"),
+            (b"z", b"zz", b"m", b"n", b"n", b"n"),
+            (b"b", b"", b"a", b"", b"b", GLOBAL_SHARD_END_KEY),
+        ];
+
+        for (idx, (req_start, req_end, bound_start, bound_end, expected_start, expected_end)) in
+            cases.into_iter().enumerate()
+        {
+            let (start, end) = clamp_range_to_bounds(req_start, req_end, bound_start, bound_end);
+            assert_eq!(start, expected_start, "case {}", idx);
+            assert_eq!(end, expected_end, "case {}", idx);
+        }
     }
 }

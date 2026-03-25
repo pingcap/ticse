@@ -9,7 +9,7 @@ use crate::storage::mvcc::{Result, TxnCommitRecord};
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
     fill_cache: bool,
-    pub statistics: tikv_kv::Statistics,
+    statistics: tikv_kv::Statistics,
 }
 
 impl CloudReader {
@@ -96,8 +96,30 @@ impl CloudReader {
 
     pub fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
         let raw_key = key.to_raw().unwrap();
-        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts.into_inner());
-        let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
+        let start_ts_u64 = start_ts.into_inner();
+        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts_u64);
+
+        // Backward-compatible point-get for EXTRA_CF.
+        //
+        // EXTRA_CF encoding changed in PR #3484 (reverse-bits -> TiKV-style desc).
+        // To avoid missing historical records, try the alternative encoding when
+        // the primary lookup misses.
+        let mut item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
+        if item.user_meta_len() == 0 {
+            let candidates = [
+                kvengine::encode_extra_txn_status_key_revbits(&raw_key, start_ts_u64),
+                kvengine::encode_extra_txn_status_key_desc(&raw_key, start_ts_u64),
+            ];
+            for candidate in candidates {
+                if candidate.as_ref() == extra_key.as_ref() {
+                    continue;
+                }
+                item = self.snapshot.get(EXTRA_CF, candidate.as_ref(), 0);
+                if item.user_meta_len() != 0 {
+                    break;
+                }
+            }
+        }
         if item.user_meta_len() == 0 {
             return None;
         }
@@ -119,6 +141,7 @@ impl CloudReader {
         self.statistics.lock.flow_stats.read_keys += 1;
         self.statistics.lock.flow_stats.read_bytes += item.value_len();
         self.statistics.lock.processed_keys += 1;
+        self.statistics.total_size += raw_key.len() + item.value_len();
         if item.value_len() == 0 {
             return Ok(None);
         }
@@ -138,9 +161,10 @@ impl CloudReader {
         self.statistics.write.get += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
         self.statistics.write.flow_stats.read_keys += 1;
-        self.statistics.write.processed_keys += 1;
-        self.statistics.processed_size += raw_key.len() + item.value_len();
+        self.statistics.total_size += raw_key.len() + item.value_len();
         if item.value_len() > 0 {
+            self.statistics.write.processed_keys += 1;
+            self.statistics.processed_size += raw_key.len() + item.value_len();
             return Ok(Some(item.get_value().to_vec()));
         }
         Ok(None)
@@ -200,9 +224,10 @@ impl CloudReader {
         self.statistics.write.seek += 1;
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
-        self.statistics.write.processed_keys += 1;
-        self.statistics.processed_size += raw_key.len() + item.value_len();
+        self.statistics.total_size += raw_key.len() + item.value_len();
         if item.user_meta_len() > 0 {
+            self.statistics.write.processed_keys += 1;
+            self.statistics.processed_size += raw_key.len() + item.value_len();
             let user_meta = UserMeta::from_slice(item.user_meta());
             let (commit_ts, write) = parse_write(&user_meta, item.get_value());
             return Ok(Some((commit_ts, write)));
@@ -260,21 +285,23 @@ impl CloudReader {
         let lower_bound: Bytes = if let Some(start) = start {
             Bytes::from(start.to_raw()?)
         } else {
-            Bytes::copy_from_slice(self.snapshot.get_start_key())
+            self.snapshot.clone_start_key()
         };
-        let upper_bound = if let Some(k) = end {
-            Bytes::from(k.to_raw()?)
+        let upper_bound: Bytes = if let Some(end) = end {
+            Bytes::from(end.to_raw()?)
         } else {
             self.snapshot.clone_end_key()
         };
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
         }
+        let mut is_remain = false;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
             if let Some(end) = end {
                 if key >= *end {
-                    return Ok((locks, false));
+                    is_remain = false;
+                    break;
                 }
             }
             let val = lock_iter.val();
@@ -286,12 +313,14 @@ impl CloudReader {
             if filter(&lock) {
                 locks.push((key, lock));
                 if limit > 0 && locks.len() == limit {
-                    return Ok((locks, true));
+                    is_remain = true;
+                    break;
                 }
             }
             lock_iter.next();
         }
-        Ok((locks, false))
+        self.statistics.total_size += lock_iter.take_iter_stats().total_size;
+        Ok((locks, is_remain))
     }
 
     /// Returns an arbitrary write that is newer than `ts`, or None if no such
@@ -360,6 +389,10 @@ impl CloudReader {
             extra_iter.next();
         }
         writes
+    }
+
+    pub fn take_statistics(&mut self) -> tikv_kv::Statistics {
+        std::mem::take(&mut self.statistics)
     }
 }
 

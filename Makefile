@@ -48,24 +48,11 @@ ROCKSDB_SYS_PORTABLE ?= 1
 # Frame pointer is enabled by default. The purpose is to provide stable and
 # reliable stack backtraces (for CPU Profiling).
 #
-# If you want to disable frame-pointer, please manually set the environment
-# variable `TIKV_FRAME_POINTER=0 make` (This will fallback to `libunwind`
-# based stack backtrace.).
-#
 # Note that enabling frame-pointer means that the Rust standard library will
 # be recompiled.
-ifndef TIKV_FRAME_POINTER
-	ifneq ($(shell uname -s),Darwin)
-		export TIKV_FRAME_POINTER=1
-	endif
-endif
-
-ifeq ($(TIKV_FRAME_POINTER),1)
 export RUSTFLAGS := $(RUSTFLAGS) -Cforce-frame-pointers=yes
 export CFLAGS := $(CFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 export CXXFLAGS := $(CXXFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
-ENABLE_FEATURES += pprof-fp
-endif
 
 # Pick an allocator
 ifeq ($(TCMALLOC),1)
@@ -139,14 +126,33 @@ BIN_PATH = $(CURDIR)/bin
 CARGO_TARGET_DIR ?= $(CURDIR)/target
 
 # Build-time environment, captured for reporting by the application binary
-BUILD_INFO_GIT_FALLBACK := "Unknown (no git or not git repo)"
+BUILD_INFO_GIT_FALLBACK := "Unknown"
 BUILD_INFO_RUSTC_FALLBACK := "Unknown"
 export TIKV_ENABLE_FEATURES := ${ENABLE_FEATURES}
 export TIKV_BUILD_RUSTC_VERSION := $(shell rustc --version 2> /dev/null || echo ${BUILD_INFO_RUSTC_FALLBACK})
 export TIKV_BUILD_RUSTC_TARGET := $(shell rustc -vV | awk '/host/ { print $$2 }')
 export TIKV_BUILD_GIT_HASH ?= $(shell git rev-parse HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
-export TIKV_BUILD_GIT_TAG ?= $(shell git describe --tags --dirty='-dev' --always || echo ${BUILD_INFO_GIT_FALLBACK})
-export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
+# Replaces all invalid '/' and '_' in the branch name, following https://semver.org/.
+export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null | tr '/' '.' | tr '_' '-' || echo ${BUILD_INFO_GIT_FALLBACK})
+
+# Get cargo package version.
+PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
+# Set TIKV_BUILD_GIT_TAG to git tag.
+HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
+ifeq ($(HAS_GIT_TAG),0)
+# When a git tag exists:
+# - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
+# - If the branch does NOT start with 'release', fall back to output the branch name.
+export TIKV_BUILD_GIT_TAG ?= $(shell \
+if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
+	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
+else \
+	echo ${PKG_VERSION}\+branch-${TIKV_BUILD_GIT_BRANCH}; \
+fi)
+else
+# If not in a git repository, fall back to the version in Cargo.toml.
+export TIKV_BUILD_GIT_TAG ?= ${PKG_VERSION}
+endif
 
 export DOCKER_IMAGE_NAME ?= "pingcap/tikv"
 export DOCKER_IMAGE_TAG ?= "latest"
@@ -170,7 +176,7 @@ endif
 # Almost all the rules in this Makefile are PHONY
 # Declaring a rule as PHONY could improve correctness
 # But probably instead just improves performance by a little bit
-.PHONY: audit check-protobuf clippy format pre-format pre-clippy pre-audit unset-override
+.PHONY: audit check-protobuf clippy format pre-format pre-clippy pre-audit print-build-info unset-override
 .PHONY: all build clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
@@ -238,22 +244,6 @@ endif
 unportable_release:
 	ROCKSDB_SYS_PORTABLE=0 make release
 
-# An optimized build with jepsen-debug feature enabled for detailed logging
-# during testing and debugging scenarios.
-release-jepsen-debug: export TIKV_PROFILE=release
-ifeq ($(TIKV_FRAME_POINTER),1)
-release-jepsen-debug:
-	rustup component add rust-src
-	cargo build --release --no-default-features --features "${ENABLE_FEATURES} jepsen-debug" \
-		-Z build-std=core,std,alloc,proc_macro,test \
-		-Z unstable-options \
-		--target "${TIKV_BUILD_RUSTC_TARGET}" \
-		--out-dir "${CARGO_TARGET_DIR}/release"
-else
-release-jepsen-debug:
-	cargo build --release --no-default-features --features "${ENABLE_FEATURES} jepsen-debug"
-endif
-
 # An optimized build with jemalloc memory profiling enabled.
 prof_release:
 	ENABLE_FEATURES=mem-profiling make release
@@ -276,9 +266,9 @@ fail_release:
 dist_release:
 	make build_dist_release
 	@mkdir -p ${BIN_PATH}
-	@cp -f ${CARGO_TARGET_DIR}/release/tikv-ctl ${CARGO_TARGET_DIR}/release/tikv-server ${BIN_PATH}/
+	@cp -f ${CARGO_TARGET_DIR}/release/cse-ctl ${CARGO_TARGET_DIR}/release/tikv-server ${BIN_PATH}/
 ifeq ($(shell uname),Linux) # Macs binary isn't elf format
-	@python scripts/check-bins.py --features "${ENABLE_FEATURES}" --check-release ${BIN_PATH}/tikv-ctl ${BIN_PATH}/tikv-server
+	@python scripts/check-bins.py --features "${ENABLE_FEATURES}" --check-release ${BIN_PATH}/cse-ctl ${BIN_PATH}/tikv-server
 endif
 
 # Build with release flag as if it were for distribution, but without
@@ -291,7 +281,7 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	# FIXME: Currently errors with `Couldn't find DIE referenced by DW_AT_abstract_origin`
 	# dwz ${CARGO_TARGET_DIR}/release/tikv-server
 	# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
-	# dwz ${CARGO_TARGET_DIR}/release/tikv-ctl
+	# dwz ${CARGO_TARGET_DIR}/release/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-server
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-worker
@@ -311,10 +301,15 @@ dist_tarballs: docker
 	docker create --name tikv-binary-extraction-dummy pingcap/tikv
 	mkdir -p dist bin
 	docker cp tikv-binary-extraction-dummy:/tikv-server bin/tikv-server
-	docker cp tikv-binary-extraction-dummy:/tikv-ctl bin/tikv-ctl
+	docker cp tikv-binary-extraction-dummy:/cse-ctl bin/cse-ctl
 	tar -czf dist/tikv.tar.gz bin/*
 	docker save pingcap/tikv | gzip > dist/tikv-docker.tar.gz
 	docker rm tikv-binary-extraction-dummy
+
+print-build-info:
+	@echo "TIKV_BUILD_GIT_HASH: ${TIKV_BUILD_GIT_HASH}"
+	@echo "TIKV_BUILD_GIT_BRANCH: ${TIKV_BUILD_GIT_BRANCH}"
+	@echo "TIKV_BUILD_GIT_TAG: ${TIKV_BUILD_GIT_TAG}"
 
 # Create tags of the docker images
 docker-tag: docker-tag-with-git-hash docker-tag-with-git-tag
@@ -392,6 +387,7 @@ clippy: pre-clippy
 	# @./scripts/check-dashboards
 	@./scripts/check-docker-build
 	@./scripts/check-license
+	@./scripts/check-workspace-hack
 	@./scripts/clippy-all
 
 pre-audit:
@@ -417,12 +413,12 @@ fuzz:
 ## Special targets
 ## ---------------
 
-# A special target for building just the tikv-ctl binary and release mode and copying it
+# A special target for building just the cse-ctl binary and release mode and copying it
 # into BIN_PATH. It's not clear who uses this for what. If you know please document it.
 ctl:
-	cargo build --release --no-default-features --features "${ENABLE_FEATURES}" --bin tikv-ctl
+	cargo build --release --no-default-features --features "${ENABLE_FEATURES}" --bin cse-ctl
 	@mkdir -p ${BIN_PATH}
-	@cp -f ${CARGO_TARGET_DIR}/release/tikv-ctl ${BIN_PATH}/
+	@cp -f ${CARGO_TARGET_DIR}/release/cse-ctl ${BIN_PATH}/
 
 # Actually use make to track dependencies! This saves half a second.
 error_code_files := $(shell find $(PROJECT_DIR)/components/error_code/ -type f )
@@ -465,7 +461,7 @@ x-build-dist: export X_CARGO_FEATURES=${ENABLE_FEATURES}
 x-build-dist: export X_CARGO_RELEASE=1
 x-build-dist: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
 x-build-dist: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
-x-build-dist: export X_PACKAGE=tikv-server tikv-ctl cse-ctl tikv-worker
+x-build-dist: export X_PACKAGE=tikv-server cse-ctl tikv-worker
 x-build-dist:
 	bash scripts/run-cargo.sh
 
@@ -479,22 +475,17 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	# FIXME: Currently errors with `Couldn't find DIE referenced by DW_AT_abstract_origin`
 	# dwz ${CARGO_TARGET_DIR}/debug/tikv-server
 	# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
-	# dwz ${CARGO_TARGET_DIR}/debug/tikv-ctl
+	# dwz ${CARGO_TARGET_DIR}/debug/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-server
-	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-ctl
+	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/cse-ctl
 endif
 
-ifeq ($(TIKV_FRAME_POINTER),1)
-x-build-dist-debug: ENABLE_FEATURES += pprof-fp
-else
-x-build-dist-debug: ENABLE_FEATURES += pprof-dwarf
-endif
 x-build-dist-debug: export X_CARGO_CMD=build
 x-build-dist-debug: export X_CARGO_FEATURES=${ENABLE_FEATURES}
 x-build-dist-debug: export X_CARGO_RELEASE=0
 x-build-dist-debug: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
 x-build-dist-debug: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
-x-build-dist-debug: export X_PACKAGE=tikv-server tikv-ctl cse-ctl tikv-worker
+x-build-dist-debug: export X_PACKAGE=tikv-server cse-ctl tikv-worker
 x-build-dist-debug:
 	bash scripts/run-cargo.sh
 
@@ -507,7 +498,8 @@ UNIT_TEST_PACKAGES := \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
 	cloud_server pd_client api_version \
-	concurrency_manager \
+	concurrency_manager cdc \
+	trace_event \
 	merged_engine replication_worker
 UNIT_TEST_PACKAGES_STR := $(foreach p,$(UNIT_TEST_PACKAGES),-p $(p))
 
@@ -519,8 +511,7 @@ test-cloud-engine: pre-test
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
-		--test-threads=4 \
-		--features jemalloc
+		--test-threads=4
 
 coverage-report: pre-coverage-report test-with-coverage post-coverage-report
 
@@ -536,15 +527,15 @@ test-with-coverage: pre-test
 	cargo llvm-cov nextest -P ci -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
 		--test-threads=4 \
-		--features jemalloc \
 		--no-report
 	LOG_FILE=$(CURDIR)/random_test.log \
 		cargo llvm-cov test -p tests \
 		--test random test_random_all \
-		--features jemalloc \
 		--no-report
 
 COVERAGE_OUTPUT_DIR ?= coverage
 post-coverage-report:
 	cargo llvm-cov report --html --output-dir $(COVERAGE_OUTPUT_DIR)/
 	cargo llvm-cov report --lcov --output-path $(COVERAGE_OUTPUT_DIR)/lcov.info
+test-cloud-engine-integration-with-nextest:
+	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints --test cloud_integrations -j 2

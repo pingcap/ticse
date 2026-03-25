@@ -208,8 +208,8 @@ where
                         "/txn_chunk" => handle_txn_chunk(ctx, req).await,
                         "/write_sst" => handle_write_sst(ctx, req).await,
 
-                        native_br::v1x::V1X_BACKUPS_API_PATH => {
-                            native_br::v1x::serve_backup(ctx.br_manager.clone(), req).await
+                        path if path.starts_with(native_br::v1x::API_V1X) => {
+                            native_br::v1x::serve(ctx.br_manager.clone(), req).await
                         }
                         _ => http_response!(hyper::StatusCode::NOT_FOUND, "Not Found"),
                     }
@@ -482,7 +482,8 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
     http_response!(http::StatusCode::OK, "OK")
 }
 
-const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
+const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Return `StatusCode::SERVICE_UNAVAILABLE` to indicate that the request can be
 // retried later.
@@ -505,6 +506,11 @@ async fn handle_remote_coprocessor(
     let keyspace_id = cop_ctx.keyspace_id;
     let handle_start = Instant::now_coarse();
     let tag = get_cop_req_tag(&cop_req);
+    if ctx.config.black_list.rejects_request(&cop_req) {
+        warn!("request rejected by blacklist"; "tag" => &tag);
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
+        return http_response!(http::StatusCode::FORBIDDEN, "rejected");
+    }
     let mut timeout = Duration::from_millis(cop_ctx.get_max_execution_duration_ms());
     if timeout.is_zero() {
         timeout = DEFAULT_COP_TIMEOUT;
@@ -620,12 +626,25 @@ async fn handle_remote_coprocessor_internal(
         }
     }
 
-    let snap = RegionSnapshot::from_snapshot(snap_access, None);
+    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
     let process_start = Instant::now_coarse();
+    let before_duration = process_start.saturating_duration_since(handle_start);
+    // Calculate the remaining duration of the request timeout for cop processing
+    let remaining_duration = match timeout.checked_sub(before_duration) {
+        Some(dur) => dur,
+        None => {
+            info!("before process timeout"; "tag" => tag);
+            let body = hyper::Body::from("before process timeout");
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
         cop_req,
         None,
-        Duration::from_secs(60),
+        remaining_duration,
         ctx.config.cop_max_resp_size.0,
         ctx.quota_limiter.clone(),
         snap,
@@ -658,6 +677,7 @@ async fn handle_remote_coprocessor_internal(
     let handle_duration = finish_time.saturating_duration_since(handle_start);
     REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_duration.as_secs_f64());
     REMOTE_COPR_PREFETCH_HISTOGRAM.observe(prefetch_duration.as_secs_f64());
+    REMOTE_COPR_PROCESS_HISTOGRAM.observe(process_duration.as_secs_f64());
     REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_duration.as_secs_f64());
     let response = result.unwrap();
     info!(

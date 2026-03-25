@@ -1,0 +1,18 @@
+[package]
+name = "trace_event"
+version = "0.1.0"
+edition = "2021"
+publish = false
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+arc-swap = { workspace = true }
+bitflags = { workspace = true }
+byteorder = { workspace = true }
+hex = { workspace = true }
+lazy_static = { workspace = true }
+log_wrappers = { workspace = true }
+parking_lot = { workspace = true }
+slog = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+

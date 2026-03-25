@@ -1,9 +1,14 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use api_version::KvFormat;
 use concurrency_manager::ConcurrencyManager;
+use health_controller::HealthController;
 use kvproto::{metapb, raft_serverpb::RegionLocalState, replication_modepb::ReplicationStatus};
 use pd_client::{Error as PdError, FeatureGate, INVALID_ID, PdClient};
 use protobuf::Message;
@@ -12,9 +17,11 @@ use raftstore::{
 };
 use resource_control::ResourceController;
 use resource_metering::ResourceTagFactory;
-use rfstore::store::{
-    self, Config as StoreConfig, Engines, PdTask, RaftBatchSystem, Transport, initial_region,
-    store_fsm::StoreMeta,
+use rfstore::{
+    RaftRouter,
+    store::{
+        self, Engines, PdTask, RaftBatchSystem, Transport, initial_region, store_fsm::StoreMeta,
+    },
 };
 use tikv::{
     import::SstImporter,
@@ -26,7 +33,6 @@ use tikv::{
     },
 };
 use tikv_util::{
-    config::VersionTrack,
     quota_limiter::QuotaLimiter,
     worker::{LazyWorker, Worker},
 };
@@ -42,6 +48,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     engine: RaftKv,
     config: &StorageConfig,
     read_pool: ReadPoolHandle,
+    scheduler_pool: tikv::storage::txn::SchedulerPool,
     lock_mgr: LockManager,
     concurrency_manager: ConcurrencyManager,
     dynamic_switches: StorageDynamicConfigs,
@@ -56,6 +63,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
         engine,
         config,
         read_pool,
+        scheduler_pool,
         lock_mgr,
         concurrency_manager,
         dynamic_switches,
@@ -74,7 +82,6 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
 pub struct Node {
     cluster_id: u64,
     store: metapb::Store,
-    store_cfg: Arc<VersionTrack<StoreConfig>>,
     system: RaftBatchSystem,
     has_started: bool,
 
@@ -87,7 +94,6 @@ impl Node {
     pub fn new(
         system: RaftBatchSystem,
         cfg: &ServerConfig,
-        store_cfg: Arc<VersionTrack<StoreConfig>>,
         pd_client: Arc<dyn PdClient>,
         bg_worker: Worker,
         version: &str,
@@ -131,7 +137,6 @@ impl Node {
         Node {
             cluster_id: cfg.cluster_id,
             store,
-            store_cfg,
             pd_client,
             system,
             has_started: false,
@@ -165,15 +170,14 @@ impl Node {
         trans: Box<dyn Transport>,
         trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
-        mut store_meta: StoreMeta,
+        store_meta: Arc<Mutex<StoreMeta>>,
         coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
+        health_controller: HealthController,
     ) -> Result<()> {
         let store_id = self.id();
-        store_meta.store_id = Some(store_id);
-        store_meta.cop_host = Some(coprocessor_host.clone());
         if let Some(first_region) = self.check_or_prepare_bootstrap_cluster(&engines, store_id)? {
             info!("trying to bootstrap cluster"; "store_id" => store_id, "region" => ?first_region);
             // cluster is not bootstrapped, and we choose first store to bootstrap
@@ -182,7 +186,12 @@ impl Node {
             )));
             self.bootstrap_cluster(&engines, first_region)?;
         }
-        store_meta.black_list = engines.black_list.clone();
+        {
+            let mut store_meta_mut = store_meta.lock().unwrap();
+            store_meta_mut.store_id = Some(store_id);
+            store_meta_mut.cop_host = Some(coprocessor_host.clone());
+            store_meta_mut.black_list = engines.black_list.clone();
+        }
 
         // Put store only if the cluster is bootstrapped.
         info!("put store to PD"; "store" => ?&self.store);
@@ -199,6 +208,7 @@ impl Node {
             importer,
             concurrency_manager,
             resource_controller,
+            health_controller,
         )?;
 
         Ok(())
@@ -209,6 +219,13 @@ impl Node {
         self.store.get_id()
     }
 
+    pub fn get_router(&self) -> RaftRouter {
+        self.system.router()
+    }
+
+    pub fn mut_raft_batch_system(&mut self) -> &mut RaftBatchSystem {
+        &mut self.system
+    }
     // check store, return store id for the engine.
     // If the store is not bootstrapped, use INVALID_ID.
     fn check_store(&self, engines: &Engines) -> Result<u64> {
@@ -361,34 +378,35 @@ impl Node {
         trans: Box<dyn Transport>,
         trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
-        store_meta: StoreMeta,
+        store_meta: Arc<Mutex<StoreMeta>>,
         coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
+        health_controller: HealthController,
     ) -> Result<()> {
-        let store_id = store_meta.store_id.unwrap();
+        let store_id = store_meta.lock().unwrap().store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
 
         if self.has_started {
             return Err(box_err!("{} is already started", store_id));
         }
         self.has_started = true;
-        let cfg = self.store_cfg.clone();
         let pd_client = Arc::clone(&self.pd_client);
         let store = self.store.clone();
 
         self.system.spawn(
             store,
-            cfg,
             engines,
             trans,
             trans_idle,
             pd_client,
             pd_worker,
+            self.bg_worker.clone(),
             store_meta,
             coprocessor_host,
             importer,
+            health_controller,
             concurrency_manager,
             resource_controller,
         )?;

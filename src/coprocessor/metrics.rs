@@ -185,6 +185,10 @@ lazy_static! {
         "tikv_coprocessor_remote_processed_size",
         "Total size of remote coprocessor processed data",
     ).unwrap();
+    pub static ref COPR_REMOTE_TOTAL_SIZE: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_total_size",
+        "Total size of remote coprocessor processed total data",
+    ).unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",

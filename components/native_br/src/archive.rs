@@ -12,6 +12,7 @@ use chrono::NaiveDate;
 use collections::{HashMap, HashSet};
 use engine_traits::GetObjectOptions;
 use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, StorageClass, new_dfs_from_config};
+use kvenginepb::PackedBackup;
 use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
@@ -19,7 +20,7 @@ use security::SecurityConfig;
 use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
-    backup::{IncrementalBackupFile, backup_file_full_path},
+    backup::{IncrementalBackupFile, backup_file_full_path, packed_backup_prefixed},
     common::{
         INCREMENTAL_BACKUP_FOLDER_FORMAT, LocalObject, StoreRlog, StoreWalRlog, TableFile,
         TempLocalObject, collect_store_wal_rlog_files, create_pd_client,
@@ -382,6 +383,7 @@ pub fn archive_cluster_backup(
         if backup_date > end_archive_date {
             break;
         }
+        remove_dir_if_exists(&path).unwrap();
         let new = archive_backup_files(
             config.clone(),
             pd_client.clone(),
@@ -393,7 +395,6 @@ pub fn archive_cluster_backup(
             old,
         )?;
         old = Some(new);
-        std::fs::remove_dir_all(&path).unwrap();
         if let Some(skip_no_meta_days) = skip_once.take() {
             backup_date += chrono::Duration::days(skip_no_meta_days + 1);
             warn!(
@@ -404,8 +405,17 @@ pub fn archive_cluster_backup(
         }
         backup_date += chrono::Duration::days(1);
     }
+    let _ = remove_dir_if_exists(&path);
     let shards_count = old.map(|a| a.shards_count).unwrap_or_default();
     Ok(shards_count)
+}
+
+fn remove_dir_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn archive_backup_files(
@@ -432,7 +442,7 @@ fn archive_backup_files(
     let (meta_file_data, cluster_backup) =
         get_cluster_backup_file_and_meta(dfs.as_ref(), file_name.clone())
             .map_err(|e| Error::DfsError(e))?;
-    let (files, shards_count) = get_cluster_backup_files_and_shards_count(
+    let (files, shards_count) = get_cluster_backup_files(
         pd_client.clone(),
         dfs.clone(),
         cluster_id,
@@ -575,7 +585,7 @@ fn get_sorted_deleted_files(
     deleted
 }
 
-fn get_cluster_backup_files_and_shards_count(
+pub(crate) fn get_cluster_backup_files(
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     cluster_id: u64,
@@ -675,9 +685,12 @@ pub async fn get_daily_incremental_backups(
     Ok((files, reach_limit))
 }
 
-pub fn get_incremental_backup_with_name(prefix: String, name: String) -> IncrementalBackupFile {
+pub fn get_incremental_backup_with_name(
+    prefix: String,
+    name: String,
+) -> Option<IncrementalBackupFile> {
     let backup_key = backup_file_full_path(prefix, name, None);
-    IncrementalBackupFile::try_from_full_path(&backup_key).unwrap()
+    IncrementalBackupFile::try_from_full_path(&backup_key)
 }
 
 pub fn get_cluster_backup_file_and_meta(
@@ -691,13 +704,14 @@ pub fn get_cluster_backup_file_and_meta(
         name,
         engine_traits::GetObjectOptions::default(),
     ))?;
-    let mut cluster_backup = ClusterBackupMeta::new();
+    let mut cluster_backup = ClusterBackupMeta::default();
     cluster_backup.merge_from_bytes(&data).map_err(|e| {
         dfs::Error::Other(format!(
             "Incorrect encoded data from s3 {}, err {}",
             backup_key, e
         ))
     })?;
+
     info!(
         "Restore cluster_id {}, alloc_id {}, backup_ts {}, safe_ts {}, store cnt {}",
         cluster_backup.cluster_id,
@@ -707,6 +721,24 @@ pub fn get_cluster_backup_file_and_meta(
         cluster_backup.stores.len()
     );
     Ok((data, cluster_backup))
+}
+
+pub fn get_packed_backup_meta(dfs: &dyn Dfs, name: String) -> dfs::Result<PackedBackup> {
+    let key = packed_backup_prefixed(&dfs.get_prefix(), &name);
+    let runtime = dfs.get_runtime();
+    let data = runtime.block_on(dfs.get_object(
+        key.clone(),
+        name,
+        engine_traits::GetObjectOptions::default(),
+    ))?;
+    let mut packed_backup = PackedBackup::default();
+    packed_backup.merge_from_bytes(&data).map_err(|e| {
+        dfs::Error::Other(format!(
+            "Incorrect packed backup data from s3 {}, err {}",
+            key, e
+        ))
+    })?;
+    Ok(packed_backup)
 }
 
 pub async fn get_all_archive_index_paths(
@@ -1560,11 +1592,13 @@ impl ArchiveReader {
     }
 
     pub fn read_meta_file(&self) -> Result<ClusterBackupMeta> {
+        self.dfs.get_runtime().block_on(self.read_meta_file_async())
+    }
+
+    pub async fn read_meta_file_async(&self) -> Result<ClusterBackupMeta> {
         if let Some(archive_addr) = self.get_meta_archive_addr() {
-            return self
-                .dfs
-                .get_runtime()
-                .block_on(get_archived_object(self.dfs.as_ref(), archive_addr))
+            return get_archived_object(self.dfs.as_ref(), archive_addr)
+                .await
                 .and_then(|data| {
                     let mut cluster_backup_meta = ClusterBackupMeta::new();
                     cluster_backup_meta.merge_from_bytes(&data).map_err(|e| {

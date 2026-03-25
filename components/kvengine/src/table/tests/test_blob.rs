@@ -32,7 +32,7 @@ fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Result<Vec<u8>>
     assert!(v.is_blob_ref());
     let blob_ref = v.get_blob_ref();
     assert_eq!(bt.id(), blob_ref.fid);
-    bt.get(&blob_ref, &mut vec![], None)
+    bt.get_by_ref(&blob_ref, &mut vec![], None)
 }
 
 #[cfg(test)]
@@ -43,7 +43,9 @@ fn test_store_value_in_blob_table(
 ) -> BlobRef {
     assert!(v.value_len() > size_of::<BlobRef>() + v.user_meta_len());
     v.set_blob_ref();
-    blob_builder.add(InnerKey::from_inner_buf(k.as_bytes()), v)
+    blob_builder
+        .add(InnerKey::from_inner_buf(k.as_bytes()), v)
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -65,7 +67,7 @@ pub(crate) fn build_blob_test_table_with_kvs(kvs: &Vec<(String, String)>) -> (Ss
 
     let mut buf = Vec::with_capacity(sst_builder.estimated_size());
 
-    sst_builder.finish(0, &mut buf);
+    sst_builder.finish(0, &mut buf).unwrap();
 
     let bytes = blob_builder.finish();
 

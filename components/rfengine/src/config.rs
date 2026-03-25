@@ -26,6 +26,7 @@ pub struct Config {
     /// Limit the worker io
     ///
     /// Default: "125MB"
+    #[deprecated = "The configuration has been discarded."]
     pub worker_rate_limit: ReadableSize,
 
     /// The directory to store the wal files for synchronous write.
@@ -128,10 +129,20 @@ pub struct Config {
     /// Smaller values are allowed, but rlog offloading may be delayed until the
     /// corresponding rlog files are generated (i.e., after WAL compaction).
     ///
-    /// Default: "0MB" (disabled)
+    /// Default: "4GB"
     pub rlog_soft_memory_limit: ReadableSize,
+
+    /// When set, ensure at least one WAL rotation and snapshot upload happens
+    /// within this interval.
+    ///
+    /// This helps lightweight backup avoid referencing snapshots that may have
+    /// already expired.
+    ///
+    /// Default: None
+    pub force_rotate_interval: Option<ReadableDuration>,
 }
 
+#[allow(deprecated)]
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -156,7 +167,8 @@ impl Default for Config {
             epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
             delay_compaction_epoches: 0,
             max_batch_size: ReadableSize::mb(256),
-            rlog_soft_memory_limit: ReadableSize::mb(0),
+            rlog_soft_memory_limit: ReadableSize::gb(4),
+            force_rotate_interval: None,
         }
     }
 }

@@ -7,7 +7,7 @@ use bytes::{Buf, Bytes};
 use futures::executor::block_on;
 use kvengine::{WRITE_CF, dfs::new_dfs_from_config, table::BIT_DELETE};
 use kvproto::metapb;
-use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
+use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext, MergedEngineInitOpts};
 use native_br::{backup, common::send_request_to_store};
 use pd_client::PdClient;
 use rand::Rng;
@@ -65,6 +65,7 @@ fn test_merged_engine_once() {
     };
     let (_backup_key, backup_meta) = backup::backup_cluster(
         backup_config.clone(),
+        backup::BackupType::Lightweight,
         "merged_engine_restart".to_string(),
         pd_client.as_ref(),
         None,
@@ -88,11 +89,16 @@ fn test_merged_engine_once() {
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
         force_stop: Default::default(),
     };
-    let mut merged_engine = MergedEngine::new(ctx.clone(), Some(backup_meta.clone())).unwrap();
+    let mut merged_engine = MergedEngine::new(
+        ctx.clone(),
+        Some(backup_meta.clone()),
+        MergedEngineInitOpts::default(),
+    )
+    .unwrap();
     let merged_kv = merged_engine.get_kv();
     let mut keyspaces = HashMap::default();
     keyspaces.insert(keyspace_id, Bytes::new());
-    merged_engine.load_shards(&keyspaces).unwrap();
+    merged_engine.load_all_shards(&keyspaces).unwrap();
     merged_engine
         .set_keyspace_states(keyspace_id, vec![0].into())
         .unwrap();
@@ -163,7 +169,12 @@ fn test_merged_engine_once() {
         }
     }
     merged_engine.close();
-    let mut merged_engine = MergedEngine::new(ctx.clone(), Some(backup_meta.clone())).unwrap();
+    let mut merged_engine = MergedEngine::new(
+        ctx.clone(),
+        Some(backup_meta.clone()),
+        MergedEngineInitOpts::default(),
+    )
+    .unwrap();
     let merged_kv = merged_engine.get_kv();
     let ref_store = kv_engine_to_ref_store(&merged_kv);
     client
@@ -227,7 +238,7 @@ fn update_merged_engine(
         update_merged_engine_for_store(&security_mgr, merged_engine, &store, dfs.get_runtime());
     }
     let router = merged_engine.get_router();
-    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router));
+    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router), None);
     merged_engine.sync_merged(&mut apply_ctx, None).unwrap();
 }
 

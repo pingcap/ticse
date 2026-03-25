@@ -453,11 +453,11 @@ const DEFAULT_WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(512);
 pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY: usize = 16;
+pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR: usize = 8;
 pub const DEFAULT_TIMEOUT_FETCH_WAL: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_SPLIT_REGIONS: ReadableDuration = ReadableDuration::secs(30);
 pub const DEFAULT_TIMEOUT_PD_CONTROL: ReadableDuration = ReadableDuration::secs(10);
 pub const DEFAULT_RESTORE_MAX_RETRY: usize = 30;
-pub const DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -497,11 +497,6 @@ pub struct RestoreConfig {
     /// Coarse split regions when the target region cover more than the factor *
     /// number of regions in backup.
     pub coarse_split_regions_factor: usize,
-    /// Maximum concurrent sending restore snapshot requests.
-    /// The global max concurrency is `restore_snapshot_concurrency_factor *
-    /// store_count`.
-    pub restore_snapshot_concurrency_factor: usize,
-
     /// Whether to use lower memory (by cache remote WAL chunks in local disks).
     pub lower_memory: bool,
 
@@ -509,6 +504,12 @@ pub struct RestoreConfig {
     ///
     /// Note: this only takes effect when compression type of rlogs is lz4.
     pub cache_for_decompressed_wal_chunks: bool,
+    /// Whether to restore from a packed (maybe exotic) backup.
+    pub restore_packed_backup: bool,
+    /// Maximum concurrent sending restore snapshot requests.
+    /// The global max concurrency is `restore_snapshot_concurrency_factor *
+    /// store_count`.
+    pub restore_snapshot_concurrency_factor: usize,
 }
 
 impl Default for RestoreConfig {
@@ -533,6 +534,7 @@ impl Default for RestoreConfig {
             restore_snapshot_concurrency_factor: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR,
             lower_memory: false,
             cache_for_decompressed_wal_chunks: false,
+            restore_packed_backup: false,
         }
     }
 }

@@ -8,6 +8,7 @@ make_static_metric! {
     pub label_enum ServiceFailureType {
         queue_full,
         wait_timeout,
+        black_list,
     }
 
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {
@@ -35,6 +36,7 @@ lazy_static! {
     )
     .unwrap();
 
+
     pub static ref REMOTE_COPR_PROCESSING_REQ_COUNTER: IntGauge = register_int_gauge!(
         "tikv_worker_remote_cop_processing_requests_counter",
         "Number of remote coprocessor requests under processing"
@@ -43,7 +45,7 @@ lazy_static! {
     pub static ref REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC: RemoteCopFailedRequestsCounterVec = register_static_int_counter_vec!(
         RemoteCopFailedRequestsCounterVec,
         "tikv_worker_remote_cop_failed_requests_counter",
-        "Number of remote coprocessor requests that failed to acquire permit, by failure reason",
+        "Number of remote coprocessor requests that failed, by failure reason",
         &["type"]
     )
     .unwrap();
@@ -101,6 +103,12 @@ lazy_static! {
         linear_buckets(50.0, 2.0, 25).unwrap()
     )
     .unwrap();
+
+    pub static ref REMOTE_COPR_PROCESS_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_worker_remote_cop_process_duration_seconds",
+        "Bucketed histogram of remote copr process duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    ).unwrap();
 
     pub static ref REMOTE_COPR_REQ_HANDLE_HISTOGRAM: Histogram = register_histogram!(
         "tikv_worker_remote_cop_request_duration_seconds",
@@ -162,5 +170,17 @@ lazy_static! {
         "tikv_worker_schema_manager_sync_loop_error_count",
         "Total count of schema manager sync loop errors",
         &["type"],
+    ).unwrap();
+    pub static ref NATIVE_BR_V1X_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_native_br_v1x_counter",
+        "The counter of native br v1x operations",
+        &["type", "result"]
+    )
+    .unwrap();
+
+    pub static ref NATIVE_BR_V1X_BACKGROUND_TASKS: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_native_running_tasks",
+        "The running tasks of v1x API",
+        &["type"]
     ).unwrap();
 }

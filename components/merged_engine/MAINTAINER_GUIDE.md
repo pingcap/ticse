@@ -111,9 +111,19 @@
   region meta.
 - `commit_merge` is postponed until the source region's merge state is ready.
 - Pending merge states are tracked across regions to enforce ordering.
+- Commit-merge source shard destruction is scheduled only when preprocessing
+  emits `ApplyMsg::PrepareCommitMerge` for the current entry. If preprocessing
+  skips the admin request (e.g. epoch mismatch), no destruction is scheduled.
+- When `commit_merge` is accepted, merged_engine emits
+  `RegionChangeEvent::Destroy` for the source region immediately as a logical
+  topology change. Physical shard destruction may still be delayed by
+  dependents.
 
 ### Applying entries to kvengine
 - The preprocessor builds a `PreprocessContext` and generates apply messages.
+- `sync_merged` uses `PreprocessScene::MergedEngine { .. }`, so merged_engine
+  still preprocesses committed `restore_shard` entries while native BR
+  keyspace restore rejects them in its `PreprocessScene::Restore`.
 - Each region has an `Applier` that uses rfstore logic in replication mode.
 - Apply is skipped when the shard is not loaded (region outside keyspace set).
 - The applier may pause; prepared messages are buffered and replayed later.
@@ -137,6 +147,9 @@
 - Truncation is allowed only when `synced_index` has passed the commit index
   that justified the upstream truncation.
 - Regions with dependents are not truncated to avoid breaking parent recovery.
+- If truncation is skipped because dependents still exist, the region is
+  re-queued so truncation is retried in later `sync_merged` rounds even
+  without new WAL for that region.
 - Truncation respects the persisted log index and never truncates beyond it.
 
 ### Why dependents block truncation
@@ -158,6 +171,9 @@
   - Region state and raft state are loaded from the origin store.
   - Logs from the origin are collected into `RegionProgress`.
   - Commit index is inferred from counters across stores.
+  - The origin selected for copying engine meta/state prefers higher
+    preprocessing progress (`last_preprocessed_index`), to enusre that
+    shard version will not go backward.
 - A merged raft log is built and written into the local rfengine.
 - The original per-store raft directories are deleted afterward.
 
@@ -175,8 +191,19 @@
 - This avoids rewinding commit decisions after restart.
 
 ## Keyspace and shard loading
-- Only shards whose keyspace IDs exist in the manifest are loaded.
-- Snapshots are iterated via the recover handler to build shard metadata.
+- Startup shard loading is controlled by `MergedEngineInitOpts::load_shards_mode`
+  (used by replication_worker lazy shard loading).
+  - `LoadShardsMode::EagerAll`: kvengine loads shards for all enabled keyspaces
+    on startup.
+  - `LoadShardsMode::Lazy { pinned_policy: Arc<dyn PinnedShardPolicy> }`:
+    kvengine loads a bounded shard subset (e.g. TiDB meta shards for
+    replication_worker) on startup, while keeping other shards unloaded.
+  - If no snapshot matches the policy, kvengine remains empty on startup.
+  - Snapshot iteration still runs to populate the rfengine dependency graph and
+    to perform the same stale/removed peer cleanup as the eager path.
+  - Tombstone regions are then destroyed as usual, and truncation/destroy still
+    respects `raft.has_dependents`.
+- Shard metas are built by iterating snapshots via the recover handler.
 - Tombstone regions are skipped at load time and destroyed later.
 - Meta packer exposes a compact keeper; replication_worker can pause compaction
   during shard preparation to avoid races with load.
@@ -200,7 +227,15 @@
 - `sync_merged` applies committed entries and persists the manifest.
 - `collect_store_progresses` collects store progresses into a caller-provided
   vector to drive WAL fetching without extra allocations.
-- `load_shards` and `load_keyspace_shard_metas` manage shard metadata.
+- `MergedEngineInitOpts` controls how shards are loaded on startup.
+- `load_shards` and `load_keyspace_shard_metas` manage keyspace shard loading
+  and shard meta iteration.
+- `load_region_shard` loads a single region shard into kvengine using the
+  latest shard meta persisted in merged rfengine (used by lazy shard loading).
+- `register_region_change_observer` allows replication_worker to observe merged
+  region create/update/destroy events via `CoprocessorHost`; destroy for merge
+  sources is emitted at commit-merge acceptance (logical destroy), not delayed
+  physical cleanup.
 - `get_*` helpers expose store progress, synced target ts, and keyspace regions.
 
 ## Maintenance tips

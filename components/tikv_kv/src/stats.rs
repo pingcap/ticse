@@ -190,6 +190,13 @@ pub struct Statistics {
     // Note that a value comes from either write cf (due to it's a short value) or default cf, we
     // can't embed this `processed_size` field into `CfStatistics`.
     pub processed_size: usize,
+    /// Total number of bytes of key-value pairs read by the engine.
+    ///
+    /// Unlike `processed_size`, which only counts user key-value pairs
+    /// processed by the outermost iterator, `total_size` should include all
+    /// key-value pairs the engine actually reads, including those skipped
+    /// by internal iterator wrappers.
+    pub total_size: usize,
 }
 
 impl Statistics {
@@ -214,6 +221,7 @@ impl Statistics {
         self.write.add(&other.write);
         self.data.add(&other.data);
         self.processed_size += other.processed_size;
+        self.total_size += other.total_size;
     }
 
     /// Deprecated
@@ -253,6 +261,7 @@ impl Statistics {
         detail_v2.set_processed_versions(self.write.processed_keys as u64);
         detail_v2.set_total_versions(self.write.total_op_count() as u64);
         detail_v2.set_processed_versions_size(self.processed_size as u64);
+        detail_v2.set_total_versions_size(self.total_size as u64);
     }
 }
 

@@ -51,6 +51,7 @@ pub struct ResolvedLocks {
     pub total_normal_locks_cnt: usize,
     pub total_lock_txn_files_cnt: usize, // Number of lock txn files resolved.
     pub resolved_shards: Vec<u64>,       // The shards that have locks which are resolved.
+    pub resolved_ts: Option<TimeStamp>,
 }
 
 impl LockResolver {
@@ -89,6 +90,7 @@ impl LockResolver {
             total_normal_locks_cnt: 0,
             total_lock_txn_files_cnt: 0,
             resolved_shards: vec![],
+            resolved_ts: Some(TimeStamp::from(self.truncate_ts)),
         };
         let shards = self.shards.clone();
         let mut js = tokio::task::JoinSet::new();

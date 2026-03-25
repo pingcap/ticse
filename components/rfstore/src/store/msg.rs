@@ -1,8 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
 use cloud_encryption::EncryptionKey;
+use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
 use kvenginepb::TxnFileRef;
 use kvproto::{
@@ -14,12 +15,18 @@ use kvproto::{
 };
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
-use raftstore::store::util::KeysInfoFormatter;
+use raftstore::store::{
+    fsm::ChangeObserver,
+    local_metrics::{RaftMetrics, TimeTracker},
+};
+use smallvec::{SmallVec, smallvec};
 use tikv_util::time::Instant;
+use tracker::{TrackerToken, get_tls_tracker_token};
 
 use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
+    util::KeysInfoFormatter,
 };
 
 #[derive(Debug)]
@@ -49,6 +56,7 @@ pub enum PeerMsg {
         peer_id: u64,
     },
     Persisted(PersistReady),
+    RaftlogFetched(crate::store::worker::FetchedLogs),
     Idle(PeerInbox),
     WakeUp(PeerInbox),
     StoreMsgForWakeUp(StoreMsg),
@@ -71,6 +79,16 @@ impl PeerMsg {
                 }
                 0
             }
+            PeerMsg::RaftlogFetched(res) => {
+                if let Ok(ents) = &res.logs.ents {
+                    let mut size = 0;
+                    for entry in ents.iter() {
+                        size += entry.data.len();
+                    }
+                    return size;
+                }
+                0
+            }
             _ => 0,
         }
     }
@@ -90,6 +108,7 @@ impl PeerMsg {
             PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
             PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
             PeerMsg::Persisted(_) => "Persisted",
+            PeerMsg::RaftlogFetched(_) => "RaftlogFetched",
             PeerMsg::Idle(_) => "Idle",
             PeerMsg::WakeUp(_) => "WakeUp",
             PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
@@ -111,6 +130,7 @@ impl PeerMsg {
             PeerMsg::PrepareCommitMergeResult(..) => 11,
             PeerMsg::PrepareTxnFileResult { .. } => 12,
             PeerMsg::Persisted(_) => 13,
+            PeerMsg::RaftlogFetched(_) => 17,
             PeerMsg::Idle(_) => 14,
             PeerMsg::WakeUp(_) => 15,
             PeerMsg::StoreMsgForWakeUp(_) => 16,
@@ -120,7 +140,10 @@ impl PeerMsg {
 
 #[derive(Debug)]
 pub(crate) enum ApplyMsg {
-    Apply(MsgApply),
+    Apply {
+        start: std::time::Instant,
+        apply: MsgApply,
+    },
     Registration(MsgRegistration),
     PendingSplit(kvenginepb::ChangeSet),
     ApplyChangeSet(kvengine::ChangeSet),
@@ -154,6 +177,11 @@ pub(crate) enum ApplyMsg {
     },
     ResumeTxnFile(u64 /* commit index */),
     TriggerRefreshShardStates,
+    Change {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        cb: Callback,
+    },
 }
 
 impl ApplyMsg {
@@ -161,8 +189,22 @@ impl ApplyMsg {
         match self {
             // Currently only MsgApply (potentially large) is
             // considered.
-            ApplyMsg::Apply(m) => m.estimated_size(),
+            ApplyMsg::Apply { apply: m, .. } => m.estimated_size(),
             _ => 0,
+        }
+    }
+
+    pub fn on_schedule(&mut self, metrics: &RaftMetrics, now: std::time::Instant) {
+        if let ApplyMsg::Apply { apply: m, .. } = self {
+            for cb in &mut m.cbs {
+                for tracker in cb.cb.write_trackers_mut() {
+                    tracker.observe(now, &metrics.store_time, |t| {
+                        t.metrics.write_instant = Some(now);
+                        &mut t.metrics.store_time_nanos
+                    });
+                    tracker.reset(now);
+                }
+            }
         }
     }
 }
@@ -195,13 +237,22 @@ pub enum StoreMsg {
     PrepareMerge {
         region_id: u64,
         req: RaftCmdRequest,
+        callback: Callback,
     },
     CheckMerge(u64),
+    /// Inspect the latency of rfstore.
+    LatencyInspect {
+        factor: InspectFactor,
+        send_time: Instant,
+        inspector: LatencyInspector,
+    },
     Stop,
+    #[cfg(any(test, feature = "testexport"))]
+    PdStoreHeartbeatTick,
 }
 
 impl fmt::Debug for StoreMsg {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // dummy implementation for debug peer message.
         write!(f, "StoreMsg")
     }
@@ -221,6 +272,16 @@ pub(crate) struct IoTask {
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
+    pub(crate) send_time: Instant,
+}
+
+pub(crate) enum IoWorkerTask {
+    IoTask(IoTask),
+    UpdateConfig {
+        max_batch_size: Option<usize>,
+        min_write_duration: Option<Duration>,
+    },
 }
 
 #[derive(Debug)]
@@ -368,7 +429,11 @@ pub enum Callback {
     /// No callback.
     None,
     /// Read callback.
-    Read(ReadCallback),
+    Read {
+        cb: ReadCallback,
+
+        tracker: TrackerToken,
+    },
     /// Write callback.
     Write {
         cb: WriteCallback,
@@ -381,10 +446,17 @@ pub enum Callback {
         /// it's being applied, and it's guaranteed that the request
         /// will be successfully applied soon.
         committed_cb: Option<ExtCallback>,
+
+        trackers: SmallVec<[TimeTracker; 4]>,
     },
 }
 
 impl Callback {
+    pub fn read(cb: ReadCallback) -> Self {
+        let tracker = get_tls_tracker_token();
+        Callback::Read { cb, tracker }
+    }
+
     pub fn write(cb: WriteCallback) -> Self {
         Self::write_ext(cb, None, None)
     }
@@ -394,10 +466,12 @@ impl Callback {
         proposed_cb: Option<ExtCallback>,
         committed_cb: Option<ExtCallback>,
     ) -> Self {
+        let tracker = TimeTracker::default();
         Callback::Write {
             cb,
             proposed_cb,
             committed_cb,
+            trackers: smallvec![tracker],
         }
     }
 
@@ -412,13 +486,13 @@ impl Callback {
     ) {
         match self {
             Callback::None => (),
-            Callback::Read(read) => {
+            Callback::Read { cb, .. } => {
                 let resp = ReadResponse {
                     response: resp,
                     snapshot: None,
                     txn_extra_op: TxnExtraOp::Noop,
                 };
-                read(resp);
+                cb(resp);
             }
             Callback::Write { cb, .. } => {
                 let resp = WriteResponse {
@@ -456,7 +530,7 @@ impl Callback {
 
     pub fn invoke_read(self, args: ReadResponse) {
         match self {
-            Callback::Read(read) => read(args),
+            Callback::Read { cb, .. } => cb(args),
             other => panic!("expect Callback::Read(..), got {:?}", other),
         }
     }
@@ -464,13 +538,36 @@ impl Callback {
     pub fn is_none(&self) -> bool {
         matches!(self, Callback::None)
     }
+
+    pub fn read_tracker(&self) -> Option<TrackerToken> {
+        let Callback::Read { tracker, .. } = self else {
+            return None;
+        };
+        Some(*tracker)
+    }
+
+    #[inline]
+    pub fn write_trackers(&self) -> &[TimeTracker] {
+        match self {
+            Callback::Write { trackers, .. } => trackers,
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub fn write_trackers_mut(&mut self) -> &mut [TimeTracker] {
+        match self {
+            Callback::Write { trackers, .. } => trackers.as_mut(),
+            _ => &mut [],
+        }
+    }
 }
 
 impl fmt::Debug for Callback {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Callback::None => write!(fmt, "Callback::None"),
-            Callback::Read(_) => write!(fmt, "Callback::Read(..)"),
+            Callback::Read { .. } => write!(fmt, "Callback::Read(..)"),
             Callback::Write { .. } => write!(fmt, "Callback::Write(..)"),
         }
     }
@@ -480,7 +577,17 @@ impl fmt::Debug for Callback {
 /// messages to Raft groups to update some important internal status.
 #[derive(Debug)]
 pub enum SignificantMsg {
-    StoreUnreachable { store_id: u64 },
+    StoreUnreachable {
+        store_id: u64,
+    },
+    /// Capture changes of a region.
+    CaptureChange {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        callback: Callback,
+        can_apply: bool,
+    },
+    LeaderCallback(Callback),
 }
 
 /// Message that will be sent to a peer.

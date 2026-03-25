@@ -231,6 +231,9 @@ bitflags! {
 
         /// Internal: Used for inferring enum eval type.
         const ENUM_SET_AS_INT = 1 << 21;
+
+        /// Internal: TiFlash will check this flag and add a placeholder for this column.
+        const VIRTUAL_GENERATED = 1 << 23;
     }
 }
 

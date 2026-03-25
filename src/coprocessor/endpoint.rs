@@ -9,14 +9,14 @@ use std::{
     ops::Deref,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use ::tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackerToken, get_tls_tracker_token,
-    set_tls_tracker_token, with_tls_tracker,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, TrackerToken,
+    clear_tls_tracker_token, get_tls_tracker_token, set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
 use api_version::{KvFormat, dispatch_api_version};
@@ -33,6 +33,7 @@ use kvproto::{
     kvrpcpb::{ScanDetailV2, TimeDetail, TimeDetailV2},
     metapb,
 };
+use online_config::ConfigManager;
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
@@ -61,6 +62,7 @@ use crate::{
     coprocessor::{
         Error,
         cache::CachedRequestHandler,
+        config_manager::CopConfigManager,
         interceptors::*,
         metrics::*,
         remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
@@ -117,7 +119,7 @@ pub struct Endpoint<E: Engine> {
 
     _phantom: PhantomData<E>,
 
-    max_resp_size: u64,
+    max_resp_size: Arc<AtomicU64>,
 
     quota_limiter: Arc<QuotaLimiter>,
 
@@ -203,8 +205,12 @@ impl<E: Engine> Endpoint<E> {
             resource_controller: None,
             read_limiter: None,
             status_addr,
-            max_resp_size: cfg.cop_max_resp_size.0,
+            max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
         }
+    }
+
+    pub fn config_manager(&self) -> Box<dyn ConfigManager> {
+        Box::new(CopConfigManager::new(self.max_resp_size.clone()))
     }
 
     pub fn set_remote_url(
@@ -675,14 +681,14 @@ impl<E: Engine> Endpoint<E> {
         tracker.collect_scan_process_time(exec_summary);
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
-        let processed_size = storage_stats.processed_size;
+        let total_size = storage_stats.total_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
                     lazy_remote_pattern,
-                    processed_size,
+                    total_size,
                     processed_time,
                 );
             }
@@ -701,15 +707,18 @@ impl<E: Engine> Endpoint<E> {
         if !resp.has_exec_details_v2() {
             resp.set_exec_details_v2(exec_details_v2);
         }
+        // Fill RUV2 coprocessor-specific fields.
+        let resp_bytes = resp.get_data().len() as u64;
+        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
         resp.set_latest_buckets_version(buckets_version);
         if let Some(resource_publisher) = &resource_publisher
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
-            && processed_size > 0
+            && total_size > 0
         {
             resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Read {
-                    bytes: processed_size as u64,
+                    bytes: total_size as u64,
                 },
                 scope: Scope::Region {
                     keyspace_id: tracker.req_ctx.context.keyspace_id,
@@ -771,7 +780,7 @@ impl<E: Engine> Endpoint<E> {
                 task_id,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
-        async move { res.await? }
+        TrackedFuture::new(async move { res.await? })
     }
 
     /// Parses and handles a unary request. Returns a future that will never
@@ -798,6 +807,41 @@ impl<E: Engine> Endpoint<E> {
                 .boxed();
             }
         }
+        {
+            let ctx_ref = req.get_context();
+            let keyspace_id = ctx_ref.get_keyspace_id();
+            let region_id = ctx_ref.get_region_id();
+            let range_count = req.get_ranges().len();
+            let first_range = req
+                .get_ranges()
+                .first()
+                .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()));
+            let last_range = req
+                .get_ranges()
+                .last()
+                .map(|r| (r.get_start().to_vec(), r.get_end().to_vec()));
+            txn_debug!(trace_event::types::Category::ReqResp,
+                "Coprocessor request entry";
+                "start_ts" => req.start_ts,
+                "keyspace_id" => keyspace_id,
+                "region_id" => region_id,
+                "range_count" => range_count,
+                "first_range_start" => first_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.0)),
+                "first_range_end" => first_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.1)),
+                "last_range_start" => last_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.0)),
+                "last_range_end" => last_range
+                    .as_ref()
+                    .map(|r| log_wrappers::Value::key(&r.1)),
+                "request_source" => %ctx_ref.get_request_source(),
+                "peer" => ?peer
+            );
+        }
         let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             req.get_context(),
             RequestType::Unknown,
@@ -806,7 +850,12 @@ impl<E: Engine> Endpoint<E> {
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         let result_of_future = self
-            .parse_request_and_check_memory_locks(req, peer, false, self.max_resp_size)
+            .parse_request_and_check_memory_locks(
+                req,
+                peer,
+                false,
+                self.max_resp_size.load(Ordering::Relaxed),
+            )
             .map(|r| self.handle_unary_request(r));
         async move {
             let res = match result_of_future {
@@ -874,7 +923,7 @@ impl<E: Engine> Endpoint<E> {
                 cur_req,
                 peer.clone(),
                 false,
-                self.max_resp_size,
+                self.max_resp_size.load(Ordering::Relaxed),
             ) {
                 Ok(r) => {
                     let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
@@ -977,6 +1026,8 @@ impl<E: Engine> Endpoint<E> {
                         let mut resp = make_error_response(e);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
+                        let resp_bytes = resp.get_data().len() as u64;
+                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
                         yield resp;
                         break;
                     },
@@ -985,6 +1036,8 @@ impl<E: Engine> Endpoint<E> {
                         COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
+                        let resp_bytes = resp.get_data().len() as u64;
+                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
                         yield resp;
                         if finished {
                             break;
@@ -1189,6 +1242,17 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    struct RemoteCopTrackerGuard {
+        token: TrackerToken,
+    }
+
+    impl Drop for RemoteCopTrackerGuard {
+        fn drop(&mut self) {
+            clear_tls_tracker_token();
+            GLOBAL_TRACKERS.remove(self.token);
+        }
+    }
+
     let (context, data, ranges, mut start_ts) = (
         req.take_context(),
         req.take_data(),
@@ -1338,7 +1402,24 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
-    let mut resp = handler.handle_request().await?;
+    let deadline = Deadline::from_now(max_handle_duration);
+    // Set up a TLS tracker for the remote coprocessor request so that
+    // kv_engine_cache_miss can be accumulated during execution.
+    let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+        &req_ctx.context,
+        RequestType::CoprocessorDag,
+        start_ts,
+    )));
+    let _tracker_guard = RemoteCopTrackerGuard {
+        token: tracker_token,
+    };
+    let handle_request_future = {
+        set_tls_tracker_token(tracker_token);
+        let future = TrackedFuture::new(check_deadline(handler.handle_request(), deadline));
+        clear_tls_tracker_token();
+        future
+    };
+    let mut resp = handle_request_future.await??;
 
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
@@ -1352,16 +1433,29 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     handler.collect_scan_statistics(&mut storage_stats);
 
     let mut detail_v2 = ScanDetailV2::default();
+    // To be compatible with TiDB, we need to discount both processed_size and
+    // total_size.
+    // See https://github.com/tidbcloud/client-go-cse/blob/a6c924350/internal/resourcecontrol/resource_control.go#L154
+    let discounted_processed_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
+    let discounted_total_size = storage_stats.total_size * SIZE_DISCOUNT_PERCENT / 100;
     detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
-    let discounted_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
-    detail_v2.set_processed_versions_size(discounted_size as u64);
+    detail_v2.set_processed_versions_size(discounted_processed_size as u64);
+    detail_v2.set_total_versions(storage_stats.write.total_op_count() as u64);
+    detail_v2.set_total_versions_size(discounted_total_size as u64);
 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);
     exec_details_v2.set_time_detail(time_detail);
     exec_details_v2.set_time_detail_v2(time_detail_v2);
+    // Fill RUV2 for remote coprocessor.
+    handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
+    write_tracker_ru_v2(tracker_token, exec_details_v2.mut_ru_v2());
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
+}
+
+fn write_tracker_ru_v2(tracker_token: TrackerToken, ru_v2: &mut kvrpcpb::Ruv2) {
+    GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| tracker.write_ru_v2(ru_v2));
 }
 
 pub async fn prefetch_ia_remote_segments(
@@ -2057,13 +2151,13 @@ mod tests {
             .into_iter()
             .map(|config| {
                 let engine = Arc::new(Mutex::new(engine.clone()));
-                YatpPoolBuilder::new(DefaultTicker::default())
-                        .config(config)
-                        .name_prefix("coprocessor_endpoint_test_full")
-                        .after_start(move || set_tls_engine(engine.lock().unwrap().clone()))
-                        // Safety: we call `set_` and `destroy_` with the same engine type.
-                        .before_stop(|| unsafe { destroy_tls_engine::<RocksEngine>() })
-                        .build_future_pool()
+                YatpPoolBuilder::new(DefaultTicker)
+                    .config(config)
+                    .name_prefix("coprocessor_endpoint_test_full")
+                    .after_start(move || set_tls_engine(engine.lock().unwrap().clone()))
+                    // Safety: we call `set_` and `destroy_` with the same engine type.
+                    .before_stop(|| unsafe { destroy_tls_engine::<RocksEngine>() })
+                    .build_future_pool()
             })
             .collect::<Vec<_>>(),
         );
@@ -2882,6 +2976,33 @@ mod tests {
             region_err.get_message(),
             "Coprocessor task terminated due to exceeding the deadline"
         );
+    }
+
+    #[test]
+    fn test_write_tracker_ru_v2_without_tls_binding() {
+        clear_tls_tracker_token();
+
+        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            &kvrpcpb::Context::default(),
+            RequestType::CoprocessorDag,
+            42,
+        )));
+        defer! {
+            {
+                clear_tls_tracker_token();
+                GLOBAL_TRACKERS.remove(tracker);
+            }
+        }
+
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            tracker.metrics.kv_engine_cache_miss = 7;
+        });
+
+        let mut ru_v2 = kvrpcpb::Ruv2::default();
+        write_tracker_ru_v2(tracker, &mut ru_v2);
+
+        assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
+        assert_eq!(ru_v2.get_kv_engine_cache_miss(), 7);
     }
 
     // A default ReqContext that support to access another snapshot in a

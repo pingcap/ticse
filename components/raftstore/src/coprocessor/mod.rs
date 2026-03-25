@@ -257,6 +257,7 @@ pub enum RegionChangeReason {
     RollbackMerge,
     RestoreShard,
     RestoreSnapshot,
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq)]

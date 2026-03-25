@@ -9,62 +9,63 @@ testexport = ["toml", "merged_engine/testexport"]
 
 [dependencies]
 api_version = { workspace = true }
-async-trait = "0.1"
-bytes = "1.0"
+async-trait = { workspace = true }
+bytes = { workspace = true }
 cdc = { workspace = true }
-chrono = "0.4"
+chrono = { workspace = true }
 cloud_server = { workspace = true }
 collections = { workspace = true }
 dashmap = "5"
 engine_traits = { workspace = true }
-futures = "0.3"
+futures = { workspace = true }
 grpcio = { workspace = true }
-grpcio-health = { version = "0.10", default-features = false, features = ["protobuf-codec"] }
-http = "0.2.9"
-hyper = "0.14"
-k8s-openapi = { version = "0.18.0", features = ["v1_26"] }
-kube = { version = "0.84.0", features = ["runtime", "derive", "ws"] }
+grpcio-health = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true }
+k8s-openapi = { workspace = true }
+kube = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
-lazy_static = "1.3"
+lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
 merged_engine = { workspace = true }
 native_br = { workspace = true }
-nix = "0.24"
-parking_lot = "0.12"
+nix = { workspace = true }
+parking_lot = { workspace = true }
 pd_client = { workspace = true }
-prometheus = { version = "0.13", features = ["nightly"] }
-prometheus-static-metric = "0.5"
-protobuf = "2.8"
+prometheus = { workspace = true }
+prometheus-static-metric = { workspace = true }
+protobuf = { workspace = true }
+raft = { workspace = true }
+raftstore = { workspace = true }
 resolved_ts = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
 security = { workspace = true }
-semver = "0.10.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_derive = "1.0"
-serde_ignored = "0.1"
-serde_json = "1.0"
-slog = { version = "2.3", features = [
-    "max_level_trace",
-    "release_max_level_debug",
-] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
-slog-term = "2.4"
+semver = { workspace = true }
+serde = { workspace = true }
+serde_derive = { workspace = true }
+serde_ignored = { workspace = true }
+serde_json = { workspace = true }
+slog = { workspace = true }
+slog-global = { workspace = true }
+slog-term = { workspace = true }
 test_util = { workspace = true }
-thiserror = "1.0"
+thiserror = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
 tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.12", features = ["full"] }
-toml = { version = "0.5", optional = true }
+tokio = { workspace = true }
+toml = { workspace = true, optional = true }
 txn_types = { workspace = true }
-url = "2"
+url = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
-rstest = "0.18"
+kvengine = { workspace = true, features = ["testexport"] }
+rstest = { workspace = true }
 test_pd_client = { workspace = true }

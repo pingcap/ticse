@@ -96,6 +96,9 @@ fn test_backup_and_import() {
     let mut cluster1 = ServerClusterBuilder::new(vec![node_id], update_conf)
         .pd(pd1)
         .build();
+    // Wait until the initial region is applied. Otherwise the first backup can
+    // race with bootstrap and return an empty stream.
+    cluster1.wait_region_replicated(&[], 1);
     // Backup file should be empty.
     let tmp = Builder::new().tempdir().unwrap();
     let mut client1 = cluster1.new_client();
@@ -145,6 +148,7 @@ fn test_backup_and_import() {
     let mut cluster2 = ServerClusterBuilder::new(vec![node2_id], update_conf)
         .pd(pd2)
         .build();
+    cluster2.wait_region_replicated(&[], 1);
     let mut client2 = cluster2.new_client();
     let store_id = client2.get_stores().pop().unwrap();
     let region_id = client2.get_region_id(b"");
@@ -199,6 +203,10 @@ fn test_backup_and_import() {
 
     // split again make sure the files to be back up ed are same.
     client2.split(b"t_key");
+
+    // Wait split applied and PD notified. Otherwise the backup can race with the
+    // split.
+    cluster2.wait_pd_region_count(2);
 
     // Backup file should have same contents.
     let resps2 = backup(

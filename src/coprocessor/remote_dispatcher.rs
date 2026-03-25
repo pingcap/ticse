@@ -27,8 +27,7 @@ use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result,
-        metrics::{COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_PROCESSED_SIZE},
+        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result, metrics::*,
     },
     storage::txn::check_locks,
 };
@@ -235,11 +234,11 @@ impl RemoteContext {
     pub fn report_lazy_remote_pattern(
         &self,
         pattern: String,
-        processed_size: usize,
+        total_size: usize,
         processed_duration: Duration,
     ) {
         let mut stats = self.lazy_remote_patterns.entry(pattern).or_default();
-        stats.push(processed_size, processed_duration);
+        stats.push(total_size, processed_duration);
     }
 
     pub fn should_offload(&self, pattern: &str) -> bool {
@@ -428,7 +427,7 @@ impl RemoteDagDispatcher {
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
-                    error!(
+                    warn!(
                         "{} dispatch remote coprocessor error {:?}, attempts {}, {:?} until deadline",
                         self.tag,
                         err,
@@ -459,11 +458,9 @@ impl RequestHandler for RemoteDagDispatcher {
                 let memory_size = data.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.merge_from_bytes(&data).unwrap();
-                let processed_size = resp
-                    .get_exec_details_v2()
-                    .get_scan_detail_v2()
-                    .get_processed_versions_size();
-                COPR_REMOTE_PROCESSED_SIZE.inc_by(processed_size);
+                let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
+                COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
+                COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }
@@ -491,6 +488,10 @@ impl RequestHandler for RemoteDagDispatcher {
             if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
                 dest.processed_size = scan_detail_v2.processed_versions_size as usize;
                 dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
+                // TODO: we treat arbitrary versions as write, this is not totally accurate,
+                // but it should be enough here.
+                dest.write.next = scan_detail_v2.total_versions as usize;
+                dest.total_size = scan_detail_v2.total_versions_size as usize;
             }
         }
     }
@@ -502,6 +503,30 @@ impl RequestHandler for RemoteDagDispatcher {
             }
         }
     }
+
+    fn collect_executor_inputs(&self, dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
+        collect_remote_executor_inputs(self.exec_details.as_ref(), dest);
+    }
+
+    fn collect_executor_iterations(&self) -> u64 {
+        collect_remote_executor_iterations(self.exec_details.as_ref())
+    }
+}
+
+fn collect_remote_executor_inputs(
+    exec_details: Option<&ExecDetailsV2>,
+    dest: &mut kvproto::kvrpcpb::ExecutorInputs,
+) {
+    if let Some(remote_ru_v2) = exec_details.map(ExecDetailsV2::get_ru_v2) {
+        *dest = remote_ru_v2.get_executor_inputs().clone();
+    }
+}
+
+fn collect_remote_executor_iterations(exec_details: Option<&ExecDetailsV2>) -> u64 {
+    exec_details.map(ExecDetailsV2::get_ru_v2).map_or(
+        0,
+        kvproto::kvrpcpb::Ruv2::get_coprocessor_executor_iterations,
+    )
 }
 
 impl RemoteContext {
@@ -589,14 +614,15 @@ struct RemotePatternStats {
 
 #[derive(Default, Copy, Clone)]
 struct ProcessStat {
+    // The total size of data processed by the pattern.
     size: usize,
     duration: Duration,
 }
 
 impl RemotePatternStats {
-    fn push(&mut self, processed_size: usize, process_duration: Duration) {
+    fn push(&mut self, total_size: usize, process_duration: Duration) {
         self.process_stats.push_back(ProcessStat {
-            size: processed_size,
+            size: total_size,
             duration: process_duration,
         });
         if self.process_stats.len() > 5 {
@@ -849,6 +875,27 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn test_collect_remote_ru_v2_metrics() {
+        let mut exec_details = ExecDetailsV2::default();
+        exec_details
+            .mut_ru_v2()
+            .set_coprocessor_executor_iterations(7);
+        exec_details
+            .mut_ru_v2()
+            .mut_executor_inputs()
+            .set_tikv_coprocessor_executor_work_total_batch_table_scan(11);
+
+        let mut inputs = kvproto::kvrpcpb::ExecutorInputs::default();
+        collect_remote_executor_inputs(Some(&exec_details), &mut inputs);
+
+        assert_eq!(collect_remote_executor_iterations(Some(&exec_details)), 7);
+        assert_eq!(
+            inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            11
+        );
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {

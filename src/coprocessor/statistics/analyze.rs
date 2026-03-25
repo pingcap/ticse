@@ -385,10 +385,11 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
         if let Some(exec_details_v2) = self.remote_exec_details.take() {
             if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
                 dest.processed_size += scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys = dest
-                    .write
-                    .processed_keys
-                    .saturating_add(scan_detail_v2.processed_versions as usize);
+                dest.write.processed_keys += scan_detail_v2.processed_versions as usize;
+                // TODO: we treat arbitrary versions as write, this is not totally accurate,
+                // but it should be enough here.
+                dest.write.next += scan_detail_v2.total_versions as usize;
+                dest.total_size += scan_detail_v2.total_versions_size as usize;
             }
             return;
         }
@@ -771,7 +772,7 @@ impl RowSampleCollector for BernoulliRowSampleCollector {
         self.sampling(columns_val);
     }
     fn sampling(&mut self, data: &[Vec<u8>]) {
-        let cur_rng = self.base.rng.gen_range(0.0, 1.0);
+        let cur_rng = self.base.rng.gen_range(0.0..1.0);
         if cur_rng >= self.sample_rate {
             return;
         }
@@ -855,7 +856,7 @@ impl RowSampleCollector for ReservoirRowSampleCollector {
             return;
         }
         let mut need_push = false;
-        let cur_rng = self.base.rng.gen_range(0, i64::MAX);
+        let cur_rng = self.base.rng.gen_range(0..i64::MAX);
         if self.samples.len() < self.max_sample_size {
             need_push = true;
         } else if self.samples.peek().unwrap().0.0 < cur_rng {
@@ -1194,8 +1195,8 @@ impl SampleCollector {
             self.samples.push(data);
             return;
         }
-        if self.rng.gen_range(0, self.count) < self.max_sample_size as u64 {
-            let idx = self.rng.gen_range(0, self.max_sample_size);
+        if self.rng.gen_range(0..self.count) < self.max_sample_size as u64 {
+            let idx = self.rng.gen_range(0..self.max_sample_size);
             // https://github.com/pingcap/tidb/blob/master/statistics/sample.go#L173
             self.samples.remove(idx);
             self.samples.push(data);

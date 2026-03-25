@@ -5,7 +5,8 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-protobuf = "2.8"
+protobuf = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [build-dependencies]
-protobuf-codegen-pure = "2.8"
+protobuf-codegen-pure = { workspace = true }

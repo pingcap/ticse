@@ -2,6 +2,7 @@
 
 use cdc::ConnId;
 pub(crate) use native_br::error::Error as BrError;
+use tikv_util::memory::MemoryQuotaExceeded;
 
 use crate::{delegate::RequestId, ticdc_util::TiCdcError};
 
@@ -42,6 +43,8 @@ pub enum Error {
     StartTsBeforeSafepoint { start_ts: u64, gc_safe_point: u64 },
     #[error("store unhealthy: {store_id}")]
     StoreUnhealthy { store_id: u64 },
+    #[error("shard load timeout: region {region_id}")]
+    ShardLoadTimeout { region_id: u64 },
     #[error("update stores errors: {0:?}")]
     UpdateStores(Vec<Error>),
     #[error("stopped: {0}")]
@@ -55,6 +58,12 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<MemoryQuotaExceeded> for Error {
+    fn from(err: MemoryQuotaExceeded) -> Self {
+        Error::CdcError(cdc::Error::from(err))
+    }
+}
 
 pub(crate) fn error_label(err: &Error) -> &'static str {
     match err {

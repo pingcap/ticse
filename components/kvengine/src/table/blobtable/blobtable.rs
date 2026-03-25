@@ -5,6 +5,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::BlobCreate;
+use schema::schema::StorageClass;
 
 use super::{BlobRef, builder::*};
 use crate::{
@@ -49,9 +50,9 @@ impl BlobTable {
         let size = file.size();
         let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
-        let index_data = file.read(footer.index_offset as u64, footer.index_len())?;
+        let index_data = file.read_table_meta(footer.index_offset as u64, footer.index_len())?;
         let index = Index::new_for_blob(index_data)?;
-        let props_data = file.read(
+        let props_data = file.read_table_meta(
             footer.properties_offset as u64,
             footer.properties_len(size as usize),
         )?;
@@ -121,22 +122,16 @@ impl BlobTable {
         })
     }
 
-    pub fn get(
+    fn decode_blob_entry(
         &self,
         blob_ref: &BlobRef,
+        data: Bytes,
         decryption_buf: &mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<u8>> {
-        let data = self
-            .file
-            .as_ref()
-            .unwrap_or_else(|| panic!("file is not set"))
-            .read(
-                blob_ref.offset as u64,
-                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
-            )?;
-        let meta_slice = &data.chunk()[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &data.chunk()[BLOB_ENTRY_META_SIZE..];
+        let data_ref = data.as_ref();
+        let meta_slice = &data_ref[..BLOB_ENTRY_META_SIZE];
+        let mut data_slice = &data_ref[BLOB_ENTRY_META_SIZE..];
         verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice)?;
 
         if let Some(encryption_key) = &encryption_key {
@@ -163,6 +158,48 @@ impl BlobTable {
         } else {
             Ok(data_slice.to_vec())
         }
+    }
+
+    pub fn get_by_ref(
+        &self,
+        blob_ref: &BlobRef,
+        decryption_buf: &mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<u8>> {
+        let data = self
+            .file
+            .as_ref()
+            .unwrap_or_else(|| panic!("file is not set"))
+            .read(
+                blob_ref.offset as u64,
+                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
+            )?;
+        self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
+    }
+
+    pub async fn get_by_ref_async(
+        &self,
+        blob_ref: &BlobRef,
+        decryption_buf: &mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<u8>> {
+        let file = self
+            .file
+            .as_ref()
+            .unwrap_or_else(|| panic!("file is not set"));
+        let data = if file.is_sync() {
+            file.read(
+                blob_ref.offset as u64,
+                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
+            )?
+        } else {
+            file.read_async(
+                blob_ref.offset as u64,
+                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
+            )
+            .await?
+        };
+        self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
     }
 
     // If data is compressed and the caller want it to be decpressed, the buf will
@@ -316,6 +353,13 @@ impl BlobTable {
         } else {
             true
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_storage_class_ia(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| file.storage_class() == StorageClass::Ia)
     }
 
     pub fn get_remote_segments(
@@ -509,7 +553,9 @@ mod tests {
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to blob refs.
-            let blob_ref = builder.add(InnerKey::from_inner_buf(key.as_bytes()), &value);
+            let blob_ref = builder
+                .add(InnerKey::from_inner_buf(key.as_bytes()), &value)
+                .unwrap();
             test_data.push(TestData { blob, blob_ref });
         }
 
@@ -518,7 +564,7 @@ mod tests {
         let mut decryption_buf = vec![];
         for td in test_data {
             let blob = table
-                .get(&td.blob_ref, &mut decryption_buf, encryption_key.clone())
+                .get_by_ref(&td.blob_ref, &mut decryption_buf, encryption_key.clone())
                 .unwrap();
             assert_eq!(td.blob.as_bytes(), blob);
         }
@@ -559,7 +605,9 @@ mod tests {
         let test_data = b"test_data".to_vec();
         let encoded = Value::encode_buf(0, &[0], 0, &test_data);
         let value = Value::decode(encoded.as_slice());
-        let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+        let blob_ref = builder
+            .add(InnerKey::from_inner_buf(b"test_key"), &value)
+            .unwrap();
 
         // Create a preloaded table from the blob data
         let table_data = builder.finish();
@@ -626,10 +674,12 @@ mod tests {
             let key_str = format!("key_{:03}", i);
             let val_str = format!("val_{:03}", i);
             let val_buf = Value::encode_buf(b'A', &[0], 0, val_str.as_bytes());
-            let blob_ref = builder.add(
-                InnerKey::from_inner_buf(key_str.as_bytes()),
-                &Value::decode(val_buf.as_slice()),
-            );
+            let blob_ref = builder
+                .add(
+                    InnerKey::from_inner_buf(key_str.as_bytes()),
+                    &Value::decode(val_buf.as_slice()),
+                )
+                .unwrap();
             offsets.push(blob_ref);
         }
         let file = InMemFile::new(1, builder.finish());
@@ -672,13 +722,17 @@ mod tests {
                 BLOB_BLOCK_SIZE,
                 None,
             );
-            let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+            let blob_ref = builder
+                .add(InnerKey::from_inner_buf(b"test_key"), &value)
+                .unwrap();
 
             let file = Arc::new(InMemFile::new(1, builder.finish()));
             let table = BlobTable::new(file).unwrap();
             let mut decryption_buf = vec![];
 
-            let decompressed = table.get(&blob_ref, &mut decryption_buf, None).unwrap();
+            let decompressed = table
+                .get_by_ref(&blob_ref, &mut decryption_buf, None)
+                .unwrap();
             assert_eq!(decompressed, test_data, "Data corrupted with {}", desc);
 
             // Record compressed size for comparison
@@ -770,7 +824,9 @@ mod tests {
         let test_data = b"test_data".to_vec();
         let encoded = Value::encode_buf(0, &[0], 0, &test_data);
         let value = Value::decode(encoded.as_slice());
-        let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+        let blob_ref = builder
+            .add(InnerKey::from_inner_buf(b"test_key"), &value)
+            .unwrap();
 
         // Corrupt the data
         let mut file_data = builder.finish().to_vec();
@@ -783,7 +839,7 @@ mod tests {
             let table = BlobTable::new(file).unwrap();
             let mut decryption_buf = vec![];
 
-            let result = table.get(&blob_ref, &mut decryption_buf, None);
+            let result = table.get_by_ref(&blob_ref, &mut decryption_buf, None);
             assert!(
                 result.is_err(),
                 "Standard access: Should detect corrupted data"
@@ -844,9 +900,9 @@ mod tests {
         let value = Value::decode(encoded.as_slice());
 
         // Add entries in mixed order
-        builder.add(medium_key, &value);
-        builder.add(large_key, &value);
-        builder.add(small_key, &value);
+        builder.add(medium_key, &value).unwrap();
+        builder.add(large_key, &value).unwrap();
+        builder.add(small_key, &value).unwrap();
 
         // Create the blob table
         let file_data = builder.finish();
@@ -883,7 +939,9 @@ mod tests {
         let test_data = vec![b'x'; 2048]; // 2KB data
         let encoded = Value::encode_buf(0, &[0], 0, &test_data);
         let value = Value::decode(encoded.as_slice());
-        builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+        builder
+            .add(InnerKey::from_inner_buf(b"test_key"), &value)
+            .unwrap();
 
         let file = Arc::new(InMemFile::new(42, builder.finish()));
         let table = BlobTable::new(file).unwrap();

@@ -15,6 +15,8 @@ use tikv_util::{metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data, set_
 pub struct RegionSnapshot {
     pub snap: SnapAccess,
     pub value_cache: Option<ValueCache>,
+    // TODO: should we remove the Option?
+    pub region: Option<Arc<Region>>,
     // `None` means the snapshot does not provide peer related transaction extensions.
     pub txn_ext: Option<Arc<TxnExt>>,
     pub term: Option<NonZeroU64>,
@@ -25,13 +27,18 @@ pub struct RegionSnapshot {
 impl RegionSnapshot {
     pub fn from_raw(db: &kvengine::Engine, region: &Region) -> RegionSnapshot {
         let snap = db.get_snap_access(region.get_id()).unwrap();
-        RegionSnapshot::from_snapshot(snap, db.get_value_cache())
+        RegionSnapshot::from_snapshot(snap, db.get_value_cache(), Some(Arc::new(region.clone())))
     }
 
-    pub fn from_snapshot(snap: SnapAccess, value_cache: Option<&ValueCache>) -> RegionSnapshot {
+    pub fn from_snapshot(
+        snap: SnapAccess,
+        value_cache: Option<&ValueCache>,
+        region: Option<Arc<Region>>,
+    ) -> RegionSnapshot {
         RegionSnapshot {
             snap,
             value_cache: value_cache.cloned(),
+            region,
             txn_ext: None,
             term: None,
             txn_extra_op: TxnExtraOp::Noop,
@@ -53,6 +60,11 @@ impl RegionSnapshot {
     pub fn is_sync(&self) -> bool {
         self.snap.is_sync()
     }
+
+    #[inline]
+    pub fn get_applied_index(&self) -> u64 {
+        self.snap.get_write_sequence()
+    }
 }
 
 impl Clone for RegionSnapshot {
@@ -60,6 +72,7 @@ impl Clone for RegionSnapshot {
         RegionSnapshot {
             snap: self.snap.clone(),
             value_cache: self.value_cache.clone(),
+            region: self.region.clone(),
             txn_ext: self.txn_ext.clone(),
             term: self.term,
             txn_extra_op: self.txn_extra_op,

@@ -16,6 +16,17 @@ impl TickSchedule {
     }
 }
 
+#[inline]
+fn interval_to_tick_count(interval: u64, base_interval: u64) -> u64 {
+    if interval == 0 {
+        return 0;
+    }
+    if base_interval == 0 {
+        return 1;
+    }
+    interval.div_ceil(base_interval)
+}
+
 pub(crate) struct Ticker {
     tick: u64,
     pub(crate) tick_flag: u64,
@@ -27,11 +38,26 @@ impl Ticker {
         let base_interval = config.raft_base_tick_interval.as_millis();
         let schedules = vec![
             TickSchedule::new(1),
-            TickSchedule::new(config.split_region_check_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(config.pd_heartbeat_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(config.maintenance_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(config.raft_log_gc_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(config.peer_check_long_interval.as_millis() / base_interval),
+            TickSchedule::new(interval_to_tick_count(
+                config.split_region_check_tick_interval.as_millis(),
+                base_interval,
+            )),
+            TickSchedule::new(interval_to_tick_count(
+                config.pd_heartbeat_tick_interval.as_millis(),
+                base_interval,
+            )),
+            TickSchedule::new(interval_to_tick_count(
+                config.maintenance_tick_interval.as_millis(),
+                base_interval,
+            )),
+            TickSchedule::new(interval_to_tick_count(
+                config.raft_log_gc_tick_interval.as_millis(),
+                base_interval,
+            )),
+            TickSchedule::new(interval_to_tick_count(
+                config.peer_long_check_interval.as_millis(),
+                base_interval,
+            )),
         ];
         Self {
             tick: 1,
@@ -40,18 +66,67 @@ impl Ticker {
         }
     }
 
+    pub(crate) fn update_peer_ticker(&mut self, config: &Config) {
+        let base_interval = config.raft_base_tick_interval.as_millis();
+        self.update_peer_ticker_interval(
+            PEER_TICK_SPLIT_CHECK,
+            config.split_region_check_tick_interval.as_millis() / base_interval,
+        );
+        self.update_peer_ticker_interval(
+            PEER_TICK_PD_HEARTBEAT,
+            config.pd_heartbeat_tick_interval.as_millis() / base_interval,
+        );
+        self.update_peer_ticker_interval(
+            PEER_TICK_MAINTENANCE,
+            config.maintenance_tick_interval.as_millis() / base_interval,
+        );
+        self.update_peer_ticker_interval(
+            PEER_TICK_RAFT_LOG_GC,
+            config.raft_log_gc_tick_interval.as_millis() / base_interval,
+        );
+        self.update_peer_ticker_interval(
+            PEER_TICK_CHECK_LONG,
+            config.peer_long_check_interval.as_millis() / base_interval,
+        );
+    }
+
     pub(crate) fn new_store(config: &Config) -> Self {
         let base_interval = config.raft_base_tick_interval.as_millis();
         let schedules = vec![
-            TickSchedule::new(config.pd_store_heartbeat_tick_interval.as_millis() / base_interval),
-            TickSchedule::new(config.update_safe_ts_interval.as_millis() / base_interval),
-            TickSchedule::new(config.local_file_gc_tick_interval.as_millis() / base_interval),
+            TickSchedule::new(interval_to_tick_count(
+                config.pd_store_heartbeat_tick_interval.as_millis(),
+                base_interval,
+            )),
+            TickSchedule::new(interval_to_tick_count(
+                config.update_gc_safe_point_interval.as_millis(),
+                base_interval,
+            )),
+            TickSchedule::new(interval_to_tick_count(
+                config.local_file_gc_tick_interval.as_millis(),
+                base_interval,
+            )),
         ];
         Self {
             tick: 0,
             tick_flag: 0,
             schedules,
         }
+    }
+
+    pub(crate) fn update_store_ticker(&mut self, config: &Config) {
+        let base_interval = config.raft_base_tick_interval.as_millis();
+        self.update_store_ticker_interval(
+            STORE_TICK_PD_HEARTBEAT,
+            config.pd_store_heartbeat_tick_interval.as_millis() / base_interval,
+        );
+        self.update_store_ticker_interval(
+            STORE_TICK_UPDATE_SAFE_TS,
+            config.update_gc_safe_point_interval.as_millis() / base_interval,
+        );
+        self.update_store_ticker_interval(
+            STORE_TICK_LOCAL_FILE_GC,
+            config.local_file_gc_tick_interval.as_millis() / base_interval,
+        );
     }
 
     pub(crate) fn tick_clock(&mut self) {
@@ -90,6 +165,36 @@ impl Ticker {
     pub(crate) fn is_on_store_tick(&self, tick: StoreTick) -> bool {
         self.is_on_schedule(tick.idx)
     }
+
+    #[inline]
+    pub(crate) fn update_peer_ticker_interval(&mut self, tick: PeerTick, interval: u64) {
+        self.update_ticker_interval(tick.idx, interval);
+    }
+
+    #[inline]
+    pub(crate) fn update_store_ticker_interval(&mut self, tick: StoreTick, interval: u64) {
+        self.update_ticker_interval(tick.idx, interval);
+    }
+
+    fn update_ticker_interval(&mut self, idx: usize, interval: u64) {
+        let sched = &mut self.schedules[idx];
+        if sched.interval == interval {
+            return;
+        }
+        sched.interval = interval;
+        if interval == 0 {
+            sched.run_at = 0;
+            return;
+        }
+        // reset next run_at if the interval decreases.
+        let new_run_at = if sched.run_at <= self.tick {
+            self.tick + interval
+        } else {
+            std::cmp::min(sched.run_at, self.tick + interval)
+        };
+
+        sched.run_at = new_run_at;
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -112,3 +217,86 @@ pub struct StoreTick {
 pub(crate) const STORE_TICK_PD_HEARTBEAT: StoreTick = StoreTick { idx: 0 };
 pub(crate) const STORE_TICK_UPDATE_SAFE_TS: StoreTick = StoreTick { idx: 1 };
 pub(crate) const STORE_TICK_LOCAL_FILE_GC: StoreTick = StoreTick { idx: 2 };
+
+#[cfg(test)]
+mod tests {
+    use tikv_util::config::ReadableDuration;
+
+    use super::*;
+
+    #[test]
+    fn test_peer_ticks_round_up_to_one_base_tick() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+        cfg.pd_heartbeat_tick_interval = ReadableDuration::secs(2);
+        cfg.maintenance_tick_interval = ReadableDuration::secs(3);
+        cfg.raft_log_gc_tick_interval = ReadableDuration::secs(4);
+        cfg.peer_long_check_interval = ReadableDuration::secs(1);
+
+        let mut ticker = Ticker::new(&cfg);
+        for tick in [
+            PEER_TICK_RAFT,
+            PEER_TICK_SPLIT_CHECK,
+            PEER_TICK_PD_HEARTBEAT,
+            PEER_TICK_MAINTENANCE,
+            PEER_TICK_RAFT_LOG_GC,
+            PEER_TICK_CHECK_LONG,
+        ] {
+            ticker.schedule(tick);
+        }
+
+        ticker.tick_clock();
+
+        for tick in [
+            PEER_TICK_RAFT,
+            PEER_TICK_SPLIT_CHECK,
+            PEER_TICK_PD_HEARTBEAT,
+            PEER_TICK_MAINTENANCE,
+            PEER_TICK_RAFT_LOG_GC,
+            PEER_TICK_CHECK_LONG,
+        ] {
+            assert!(ticker.is_on_tick(tick));
+        }
+    }
+
+    #[test]
+    fn test_store_ticks_round_up_to_one_base_tick() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.pd_store_heartbeat_tick_interval = ReadableDuration::secs(1);
+        cfg.update_gc_safe_point_interval = ReadableDuration::secs(2);
+        cfg.local_file_gc_tick_interval = ReadableDuration::secs(3);
+
+        let mut ticker = Ticker::new_store(&cfg);
+        for tick in [
+            STORE_TICK_PD_HEARTBEAT,
+            STORE_TICK_UPDATE_SAFE_TS,
+            STORE_TICK_LOCAL_FILE_GC,
+        ] {
+            ticker.schedule_store(tick);
+        }
+
+        ticker.tick_clock();
+
+        for tick in [
+            STORE_TICK_PD_HEARTBEAT,
+            STORE_TICK_UPDATE_SAFE_TS,
+            STORE_TICK_LOCAL_FILE_GC,
+        ] {
+            assert!(ticker.is_on_store_tick(tick));
+        }
+    }
+
+    #[test]
+    fn test_zero_interval_stays_disabled() {
+        let mut cfg = Config::new();
+        cfg.update_gc_safe_point_interval = ReadableDuration::ZERO;
+
+        let mut ticker = Ticker::new_store(&cfg);
+        ticker.schedule_store(STORE_TICK_UPDATE_SAFE_TS);
+        ticker.tick_clock();
+
+        assert!(!ticker.is_on_store_tick(STORE_TICK_UPDATE_SAFE_TS));
+    }
+}

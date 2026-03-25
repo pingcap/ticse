@@ -784,14 +784,15 @@ fn async_commit_timestamps(
         let min_commit_ts = cmp::max(cmp::max(max_ts, start_ts), for_update_ts).next();
         let mut min_commit_ts = cmp::max(lock.min_commit_ts, min_commit_ts);
         tikv_util::txn_debug!(
-            "async_commit_timestamps: key: {:?}, start_ts: {:?}, for_update_ts: {:?}, max_commit_ts: {:?}, max_ts: {:?}, lock.min_commit_ts: {:?}, calculated min_commit_ts: {:?}",
-            key,
-            start_ts,
-            for_update_ts,
-            max_commit_ts,
-            max_ts,
-            lock.min_commit_ts,
-            min_commit_ts
+            trace_event::types::Category::WriteDetails,
+            "async_commit_timestamps";
+            "key" => %key,
+            "start_ts" => start_ts,
+            "for_update_ts" => for_update_ts,
+            "max_commit_ts" => max_commit_ts,
+            "max_ts" => max_ts,
+            "lock.min_commit_ts" => lock.min_commit_ts,
+            "min_commit_t" => min_commit_ts
         );
 
         let mut reject_by_backup_ts = false;
@@ -1019,7 +1020,9 @@ pub mod tests {
             "{:?}",
             old_value
         );
-        write(engine, &ctx, txn.into_modifies());
+        let mut data = tikv_kv::WriteData::from_modifies(txn.into_modifies());
+        data.extra.req_type = txn_types::ReqType::Prewrite;
+        write(engine, &ctx, data);
         Ok(())
     }
 
@@ -1967,11 +1970,7 @@ pub mod tests {
             let snapshot = engine.snapshot(Default::default()).unwrap();
             let expect = {
                 let mut reader = SnapshotReader::new(start_ts, snapshot.clone(), true);
-                if let Some(write) = reader
-                    .reader
-                    .get_write(&Key::from_raw(key), start_ts, Some(start_ts))
-                    .unwrap()
-                {
+                if let Some(write) = reader.get_write(&Key::from_raw(key), start_ts).unwrap() {
                     assert_eq!(write.write_type, WriteType::Put);
                     match write.short_value {
                         Some(value) => OldValue::Value { value },

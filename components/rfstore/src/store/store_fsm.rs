@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use core::panic;
 use std::{
     collections::{HashMap, HashSet, btree_map::BTreeMap},
     ops::{
@@ -7,8 +8,11 @@ use std::{
         Deref, DerefMut,
     },
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        Arc, Mutex,
+        atomic::{
+            AtomicU64,
+            Ordering::{self, SeqCst},
+        },
     },
     thread::JoinHandle,
     time::Duration,
@@ -17,13 +21,24 @@ use std::{
 use api_version::ApiV2;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
+use health_controller::{
+    HealthController,
+    space_usage::{DiskUsageChecker, get_update_storage_stats_interval},
+    types::InspectFactor,
+};
 use kvproto::{
     metapb::{self, Region, RegionEpoch},
     pdpb,
     raft_cmdpb::RaftCmdRequest,
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage, RegionLocalState},
 };
-use pd_client::PdClient;
+use pd_client::{
+    PdClient,
+    metrics::{
+        STORE_ENGINE_MEM_QUOTA_GAUGE, STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC,
+        STORE_SIZE_GAUGE_VEC,
+    },
+};
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::{
@@ -32,42 +47,55 @@ use raftstore::{
         split_observer::SplitObserver,
     },
     store::{
-        local_metrics::RaftMetrics,
-        util,
-        util::{is_initial_msg, is_region_initialized},
+        RegionReadProgressRegistry,
+        local_metrics::{RaftMetrics, TimeTracker},
+        util::{self, is_initial_msg, is_region_initialized},
     },
 };
 use resource_control::ResourceController;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
-    RingQueue, box_err,
+    GLOBAL_SERVER_READINESS, RingQueue, box_err,
     codec::bytes::encode_bytes,
-    config::VersionTrack,
+    config::{Tracker, VersionTrack},
     debug, error, info,
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
-    sys::thread::StdThreadBuildWrapper,
+    sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::Instant,
     warn,
-    worker::{Builder, LazyWorker, Scheduler},
+    worker::{Builder, LazyWorker, Scheduler, Worker},
 };
 use time::Timespec;
 
 use super::{Config, *};
-use crate::{RaftRouter, RaftStoreRouter, Result, store::peer_worker::ApplyWorker};
+use crate::{
+    RaftRouter, RaftStoreRouter, Result,
+    store::{
+        config_manager::RfstoreConfigManager,
+        metrics::*,
+        worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
+    },
+};
 
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
+// The minimal percent of region finishing applying pending logs.
+// Only when the count of regions which finish applying logs exceed
+// the threshold, can the raftstore supply service.
+const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
+    read_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
 }
 
 pub struct RaftBatchSystem {
+    conf: Arc<VersionTrack<Config>>,
     router: RaftRouter,
 
     // Change to some after spawn.
@@ -77,20 +105,26 @@ pub struct RaftBatchSystem {
     peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
+    io_sender: Option<Sender<Option<IoWorkerTask>>>,
+    apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
 }
 
 impl RaftBatchSystem {
-    pub fn new(engines: &Engines, conf: &Config) -> Self {
+    pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
+        let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {
+            conf,
             router,
             workers: None,
             peer_receiver: Some(peer_receiver),
-            store_fsm: Some(StoreFsm::new(store_receiver, conf)),
+            store_fsm: Some(store_fsm),
             join_handles: vec![],
+            io_sender: None,
+            apply_pool: None,
         }
     }
 
@@ -102,19 +136,73 @@ impl RaftBatchSystem {
     pub fn spawn(
         &mut self,
         meta: metapb::Store,
-        cfg: Arc<VersionTrack<Config>>,
         engines: Engines,
         trans: Box<dyn Transport>,
         trans_idle: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
-        mut store_meta: StoreMeta,
+        background_worker: Worker,
+        store_meta: Arc<Mutex<StoreMeta>>,
         mut coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
+        health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
         mut resource_controller: ResourceController,
     ) -> Result<()> {
         assert!(self.workers.is_none());
+        let cfg = self.conf.clone();
+
+        let kvdb_dirs = engines.kv.db_dirs();
+        let kvdb_wal_dir = engines.kv.wal_dir();
+        assert!(!kvdb_dirs.is_empty() && kvdb_wal_dir.is_none());
+        let (rfdb_dir, rf_wal_dir) = (engines.raft.db_dir(), engines.raft.wal_dir());
+        assert!(rfdb_dir.is_some() && rf_wal_dir.is_some());
+        let (rfdb_dir_str, rf_wal_dir_str) = (
+            rfdb_dir.unwrap().to_str().unwrap(),
+            rf_wal_dir.unwrap().to_str().unwrap(),
+        );
+
+        // Optimize Rfstore configurations if necessary.
+        {
+            cfg.update(|conf| {
+                conf.optimize_for(rf_wal_dir_str, rfdb_dir_str, kvdb_dirs);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        }
+        // Create schedulers for inspecting latency jitters of disk I/O operations.
+        let mut disk_check_schedulers = HashMap::new();
+        {
+            // Inspect disks of rfengine.
+            let disk_check_runner = if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+                DiskCheckRunner::new_multi(vec![
+                    rfdb_dir.unwrap().to_path_buf(),
+                    rf_wal_dir.unwrap().to_path_buf(),
+                ])
+            } else {
+                DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
+            };
+            let disk_check_scheduler =
+                background_worker.start("raft-disk-check-worker", disk_check_runner);
+            disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
+            // Inspect kvengine disks that are not on rfengine mounts.
+            let independent_kvdb_dirs = kvdb_dirs
+                .iter()
+                .filter(|dir| {
+                    dir.to_str().is_none_or(|dir| {
+                        path_in_diff_mount_point(rfdb_dir_str, dir)
+                            && path_in_diff_mount_point(rf_wal_dir_str, dir)
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !independent_kvdb_dirs.is_empty() {
+                let disk_check_runner = DiskCheckRunner::new_multi(independent_kvdb_dirs);
+                let disk_check_scheduler =
+                    background_worker.start("kvdb-disk-check-worker", disk_check_runner);
+                disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
+            }
+        }
         // TODO: we can get cluster meta regularly too later.
 
         // TODO load coprocessors from configuration
@@ -123,17 +211,18 @@ impl RaftBatchSystem {
             .register_admin_observer(100, BoxAdminObserver::new(SplitObserver));
 
         let mut gc_worker = LazyWorker::new("gc-worker");
-        let gc_runner = GcRunner::new(
+        let gc_runner = GcRunner::new_with_tracker(
             engines.kv.clone(),
             Some(importer.clone()),
-            cfg.value().local_file_gc_timeout.0,
+            self.conf.value().local_file_gc_timeout.0,
+            self.conf.clone().tracker("gc-runner".into()),
         );
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
 
         let schema_worker_name = "schema-worker";
         let mut schema_worker = Builder::new(schema_worker_name)
-            .thread_count(cfg.value().schema_worker_count)
+            .thread_count(self.conf.value().schema_worker_count)
             .pending_capacity(256)
             .create()
             .lazy_build(schema_worker_name);
@@ -142,32 +231,47 @@ impl RaftBatchSystem {
         schema_worker.start(schema_runner);
         let schema_scheduler = schema_worker.scheduler();
 
+        let read_worker = tikv_util::worker::Worker::new("async-read-worker");
+        let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
+        let read_scheduler = read_worker.start("async-read-worker", read_runner);
+
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
+            read_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
         let ctx = GlobalContext {
-            cfg,
-            engines,
+            cfg: cfg.clone(),
+            engines: engines.clone(),
             store: meta,
-            readers: store_meta.readers.clone(),
+            readers: store_meta.lock().unwrap().readers.clone(),
             router: self.router.clone(),
             trans,
             trans_idle,
             pd_scheduler,
             gc_scheduler,
             schema_scheduler,
+            read_scheduler,
             coprocessor_host,
             importer,
+            disk_check_schedulers: Arc::new(disk_check_schedulers),
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
+                busy_apply_peers: HashSet::default(),
+                completed_apply_peers_count: Some(0),
+            })),
         };
-        let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
-        let readers = store_meta.readers.pin();
+        let mut region_peers = {
+            let mut store_meta_guard = store_meta.lock().unwrap();
+            self.load_peers(&ctx, &mut store_meta_guard)?
+        };
+        let readers = store_meta.lock().unwrap().readers.clone();
+        let readers = readers.pin();
         for peer_fsm in &region_peers {
             let peer = peer_fsm.get_peer();
             readers.insert(peer_fsm.region_id(), ReadDelegate::from_peer(peer));
@@ -183,23 +287,71 @@ impl RaftBatchSystem {
             store_handler.register(peer);
         }
         let store_id = ctx.store.get_id();
-        let raft_cpu_util_collector = CpuUtilCollector::new("raftstore_".to_string());
+        let raft_cpu_util_collector = CpuUtilCollector::new("rfstore".to_string());
         let cpu_util_ref = raft_cpu_util_collector.get_cpu_util_ref();
         let pd_runner = PdRunner::new(
+            &ctx.cfg.value(),
             store_id,
             pd_client,
             self.router.clone(),
             workers.pd_worker.scheduler(),
-            ctx.cfg.value().pd_store_heartbeat_tick_interval.into(),
             concurrency_manager,
             workers.pd_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
             resource_controller.get_transfer_leader_limiter().unwrap(),
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
+            health_controller,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
+
+        #[derive(Clone)]
+        struct ApplyPoolCtx {
+            engine: kvengine::Engine,
+            router: RaftRouter,
+            host: CoprocessorHost,
+        }
+
+        // SAFETY: This is safe because `CoprocessorHost`'s `clone` method only clones
+        // `Arc`s, which is a thread-safe operation. The `ApplyPoolCtx` is captured by
+        // the `after_start` closure, which is required to be `Sync`. The closure is
+        // executed in each new thread of the pool, and it only clones the context.
+        // The context itself is not accessed concurrently across threads without
+        // cloning. This `unsafe impl` is a workaround to satisfy the `Sync`
+        // bound on the closure due to `CoprocessorHost` not being `Sync`.
+        unsafe impl Sync for ApplyPoolCtx {}
+
+        let max_apply_pool_size = get_max_apply_pool_size();
+        let apply_pool_size = store_ctx.cfg.apply_batch_system.pool_size;
+        let props = tikv_util::thread_group::current_properties();
+        let apply_pool_ctx = ApplyPoolCtx {
+            engine: ctx.engines.kv.clone(),
+            router: ctx.router.clone(),
+            host: ctx.coprocessor_host.clone(),
+        };
+        let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
+            .name_prefix("apply")
+            .stack_size(10 << 20) // 10MiB)
+            .thread_count(1, apply_pool_size, max_apply_pool_size)
+            .after_start(move || {
+                tikv_util::thread_group::set_properties(props.clone());
+                let apply_ctx = ApplyContext::new(apply_pool_ctx.engine.clone(), Some(apply_pool_ctx.router.clone()), Some(apply_pool_ctx.host.clone()));
+                APPLY_CTX_STATE.with_borrow_mut(|c| {
+                    // this is safe as `after_start` is ensured to be only called once.
+                    c.write(apply_ctx);
+                })
+            })
+            .before_stop(|| {
+                // SAFETY: this is safe as we always initialize it in `after_start`.
+                unsafe {
+                    APPLY_CTX_STATE.with_borrow_mut(|c| {
+                        c.assume_init_drop();
+                    });
+                }
+            })
+            .build_future_pool();
+        self.apply_pool = Some(apply_pool);
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
@@ -207,7 +359,10 @@ impl RaftBatchSystem {
             ctx.trans.clone(),
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
             ctx.cfg.value().io_worker_min_write_duration.0,
+            ctx.cfg.value().store_io_notify_capacity,
+            ctx.cfg.value().waterfall_metrics,
         );
+        self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
             .name("raft-io".to_string())
@@ -218,18 +373,19 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
         let peer_receiver = self.peer_receiver.take().unwrap();
-        let apply_pool_size = store_ctx.cfg.apply_pool_size;
-        let (mut rw, mut apply_receivers) = RaftWorker::new(
+
+        let mut rw = RaftWorker::new(
             store_ctx,
             peer_receiver,
             ctx.router.clone(),
             io_sender,
             store_fsm,
-            cpu_util_ref,
+            cpu_util_ref.clone(),
+            self.apply_pool.as_ref().unwrap().clone(),
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
-            .name("rfstore-0".to_string())
+            .name(format!("{}-0", cpu_util_ref.thread_prefix()))
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
                 rw.run();
@@ -237,31 +393,25 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
 
-        for (i, apply_receiver) in apply_receivers.drain(..).enumerate() {
-            let thread_name = if i < apply_pool_size {
-                format!("apply-{}", i)
-            } else {
-                format!("apply-follower-{}", i - apply_pool_size)
-            };
-            let props = tikv_util::thread_group::current_properties();
-            let mut aw =
-                ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver);
-            let handle = std::thread::Builder::new()
-                .name(thread_name)
-                .spawn_wrapper(move || {
-                    tikv_util::thread_group::set_properties(props);
-                    aw.run();
-                })
-                .unwrap();
-            self.join_handles.push(handle);
-        }
         self.router.send_store(StoreMsg::Start {
             store: ctx.store.clone(),
         });
         for region_id in region_ids {
             self.router.send(region_id, PeerMsg::Start);
         }
+        // Spawn statistics task in background worker to periodically update
+        // metrics of storage usage
+        self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
         Ok(())
+    }
+
+    pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
+        assert!(self.io_sender.is_some() && self.apply_pool.is_some());
+        RfstoreConfigManager::new(
+            self.conf.clone(),
+            self.io_sender.take().unwrap(),
+            self.apply_pool.as_ref().unwrap().clone(),
+        )
     }
 
     pub fn shutdown(&mut self) {
@@ -272,11 +422,13 @@ impl RaftBatchSystem {
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }
+        self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
         // Wait all workers finish.
         workers.gc_worker.stop();
         workers.pd_worker.stop();
         workers.schema_worker.stop();
+        workers.read_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
@@ -326,13 +478,21 @@ impl RaftBatchSystem {
         for local_state in &local_states {
             let region = local_state.get_region();
             tikv_util::set_current_region_thread_local(region.get_id());
-            let mut peer =
-                PeerFsm::create(store_id, &ctx.cfg.value(), ctx.engines.clone(), region)?;
+            let mut peer = PeerFsm::create(
+                store_id,
+                &ctx.cfg.value(),
+                ctx.engines.clone(),
+                region,
+                ctx.read_scheduler.clone(),
+            )?;
             if local_state.get_state() == PeerState::Merging {
                 info!("{} region is merging", peer.peer.tag());
                 peer.peer.pending_merge_state = Some(local_state.get_merge_state().to_owned());
             }
             store_meta.region_map.put(region.clone());
+            store_meta
+                .region_read_progress
+                .insert(region.id, peer.peer.read_progress.clone());
             ctx.coprocessor_host.on_region_changed(
                 region,
                 RegionChangeEvent::Create,
@@ -357,12 +517,205 @@ impl RaftBatchSystem {
             rwb.truncate_raft_log(peer_id, region_id, keyspace_id, TRUNCATE_ALL_INDEX);
         }
     }
+
+    fn init_store_usage_stats_task(&self, engines: Engines, bg_worker: Worker, config: &Config) {
+        let config_disk_capacity: u64 = config.capacity.0;
+        let reserve_space = disk::get_disk_reserved_space();
+        let reserve_raft_space = disk::get_raft_disk_reserved_space();
+        let need_update_disk_status = reserve_space != 0 || reserve_raft_space != 0;
+        if !need_update_disk_status {
+            info!("ignore updating disk status as no reserve space is set");
+        }
+        let kvdb_data_dirs = engines.kv.db_dirs().to_vec();
+        assert!(!kvdb_data_dirs.is_empty());
+        let (rfdb_data_dir, rfdb_wal_dir) = (
+            engines.raft.db_dir().unwrap().to_path_buf(),
+            engines.raft.wal_dir().unwrap().to_path_buf(),
+        );
+        let (rfdb_data_dir_str, rfdb_wal_dir_str) = (
+            rfdb_data_dir.to_str().unwrap(),
+            rfdb_wal_dir.to_str().unwrap(),
+        );
+        let separated_raft_mount_path = kvdb_data_dirs.iter().all(|dir| {
+            dir.to_str()
+                .is_none_or(|dir| path_in_diff_mount_point(rfdb_data_dir_str, dir))
+        });
+        let (separated_raft_auxillay_mount_path, separated_raft_auxiliary_with_kvdb) = {
+            let seperated_with_kvdb = kvdb_data_dirs.iter().all(|dir| {
+                dir.to_str()
+                    .is_none_or(|dir| path_in_diff_mount_point(rfdb_wal_dir_str, dir))
+            });
+            let seperated_with_raft = path_in_diff_mount_point(rfdb_wal_dir_str, rfdb_data_dir_str);
+            (
+                seperated_with_kvdb && seperated_with_raft,
+                seperated_with_kvdb,
+            )
+        };
+        let disk_usage_checker = DiskUsageChecker::new(
+            kvdb_data_dirs,
+            rfdb_data_dir,
+            Some(rfdb_wal_dir),
+            separated_raft_mount_path,
+            separated_raft_auxillay_mount_path,
+            separated_raft_auxiliary_with_kvdb,
+            reserve_space,
+            reserve_raft_space,
+            config_disk_capacity,
+        );
+        let router = self.router.clone();
+        let mut last_disk_status = disk::get_disk_status(0);
+        let mut last_capacity = disk::get_disk_capacity();
+        let mut last_available = disk::get_disk_available_size();
+        bg_worker
+            .spawn_interval_task(get_update_storage_stats_interval(), move || {
+                // Get statistics of all shards.
+                let kv_all_shard_stats = engines.kv.get_all_shard_stats();
+                kvengine::Engine::update_region_huge_table_bytes_metrics(
+                    &kv_all_shard_stats,
+                    engines.kv.opts.max_mem_table_size,
+                );
+                let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
+                let kv_size = kv_engine_stats.total_data_size;
+                let raft_size = engines
+                    .raft
+                    .get_engine_stats().disk_size;
+                let used_size = kv_size + raft_size;
+                // Check the disk usage and update the disk usage status.
+                if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
+                    disk_usage_checker.inspect()
+                {
+                    if last_disk_status != cur_disk_status {
+                        warn!(
+                            "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
+                            last_disk_status,
+                            cur_disk_status,
+                            raft_disk_status,
+                            cur_kv_disk_status,
+                            separated_raft_mount_path,
+                            available,
+                            kv_size,
+                            raft_size,
+                            capacity
+                        );
+                    }
+                    // Update disk status if disk space checker is enabled.
+                    if need_update_disk_status {
+                        disk::set_disk_status(cur_disk_status);
+                        // TODO: update disk full status to global context to enable the checking of disk-full.
+                    }
+                    last_disk_status = cur_disk_status;
+                    last_capacity = capacity;
+                    last_available = available;
+                } else {
+                    warn!(
+                        "skip updating store disk capacity/available because disk usage inspection failed";
+                        "last_capacity" => last_capacity,
+                        "last_available" => last_available,
+                        "kv" => kv_size,
+                        "raft" => raft_size,
+                    );
+                }
+                // Update disk capacity, used size and available size.
+                disk::set_disk_capacity(last_capacity);
+                disk::set_disk_used_size(used_size);
+                disk::set_disk_available_size(last_available);
+                // Update the avalable size for kvengine.
+                engines.kv.set_available_space(last_available);
+                engines.kv.update_memtables_usage(kv_engine_stats.mem_tables_size);
+                if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
+                    mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+                }
+                for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
+                    if let Ok(shard) = engines
+                        .kv
+                        .get_shard_with_ver(id_ver.id, id_ver.ver)
+                    {
+                        // If the shard is not active, no need to trigger compact.
+                        if !shard.is_active() {
+                            continue;
+                        }
+                        // Send trigger refresh states to peer.
+                        router.send(
+                            shard.id,
+                            PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
+                        );
+                    }
+                }
+
+                // Update metrics of this node.
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["capacity", "", "", ""])
+                    .set(last_capacity as i64);
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["available", "", "", ""])
+                    .set(last_available as i64);
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["all_used", "", "", ""])
+                    .set(used_size as i64);
+                // Update metrics of kvengine.
+                for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
+                    STORE_ENGINE_SIZE_GAUGE_VEC
+                        .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
+                        .set(level_size.iter().sum::<u64>() as i64);
+                }
+
+                STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "memtable"])
+                    .set(kv_engine_stats.mem_tables_size as i64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "block_cache"])
+                    .set(engines.kv.get_cache_size() as i64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "block_index"])
+                    .set(kv_engine_stats.in_mem_index_size as i64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "table_filter"])
+                    .set(kv_engine_stats.in_mem_filter_size as i64);
+
+                STORE_ENGINE_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "ia"])
+                    .set(kv_engine_stats.ia.data_size as i64);
+                STORE_ENGINE_SIZE_GAUGE_VEC
+                    .with_label_values(&["kv", "ia_kv"])
+                    .set(kv_engine_stats.ia.kv_size as i64);
+
+                let rf_engine_stats = engines.raft.get_engine_stats();
+                STORE_ENGINE_SIZE_GAUGE_VEC
+                    .with_label_values(&["raft", "raft"])
+                    .set(rf_engine_stats.disk_size as i64);
+                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+                    .with_label_values(&["raft", ""])
+                    .set(rf_engine_stats.total_mem_size as i64);
+            });
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl RaftBatchSystem {
+    pub fn replace_peer_receiver(
+        &mut self,
+        f: impl FnOnce(Receiver<(u64, Box<PeerMsg>)>) -> Receiver<(u64, Box<PeerMsg>)>,
+    ) {
+        let peer_receiver = self.peer_receiver.take().unwrap();
+        self.peer_receiver = Some(f(peer_receiver));
+    }
 }
 
 pub struct StoreInfo {
     pub kv_engine: kvengine::Engine,
     pub rf_engine: rfengine::RfEngine,
     pub capacity: u64,
+}
+
+/// A trait that provide the meta information that can be accessed outside
+/// of raftstore.
+pub trait StoreRegionMeta: Send {
+    fn store_id(&self) -> u64;
+    fn reader(&self, region_id: u64) -> Option<ReadDelegate>;
+    fn region_read_progress(&self) -> &RegionReadProgressRegistry;
+    // fn search_region(&self, start_key: &[u8], end_key: &[u8], visitor: impl
+    // FnMut(&Region));
 }
 
 pub struct StoreMeta {
@@ -374,6 +727,9 @@ pub struct StoreMeta {
     pub cop_host: Option<CoprocessorHost>,
     /// region_id -> reader
     pub readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
+    // TODO: currently, the region_read_progress is not fully implemented.
+    /// region_id -> `RegionReadProgress`
+    pub region_read_progress: RegionReadProgressRegistry,
     /// `MsgRequestPreVote`, `MsgRequestVote` or `MsgAppend` messages from newly
     /// split Regions shouldn't be dropped if there is no such Region in
     /// this store now. So the messages are recorded temporarily and will be
@@ -390,6 +746,7 @@ impl StoreMeta {
             region_map: Default::default(),
             cop_host: None,
             readers: Arc::new(papaya::HashMap::new()),
+            region_read_progress: RegionReadProgressRegistry::new(),
             pending_msgs: RingQueue::with_capacity(vote_capacity),
             black_list: None,
         }
@@ -404,15 +761,41 @@ impl StoreMeta {
     ) {
         let region_id = region.get_id();
         self.region_map.put(region.clone());
-        peer.set_region(self.cop_host.as_ref().unwrap(), region, reason);
+        let mut reader = ReadDelegate::from_peer(peer).as_ref().clone_for_update();
+        peer.set_region(self.cop_host.as_ref().unwrap(), &mut reader, region, reason);
         let readers = self.readers.pin();
-        readers.insert(region_id, ReadDelegate::from_peer(peer));
+        readers.insert(region_id, Arc::new(reader));
     }
 
-    pub(crate) fn destroy_region(&mut self, region: &Region) {
+    pub(crate) fn destroy_region(&mut self, region: &Region, merged_target: Option<&Region>) {
         self.region_map.remove(region.id);
         let readers = self.readers.pin();
         readers.remove(&region.id);
+        // if the region is destroyed due to merge, we remove the region_read_progress
+        // via  StoreMsgHandler::on_commit_merge_result to ensure the read ts
+        // can be properly handle(even though it's not used currently).
+        if merged_target.is_none() {
+            self.region_read_progress.remove(&region.id);
+        }
+    }
+}
+
+impl StoreRegionMeta for StoreMeta {
+    #[inline]
+    fn store_id(&self) -> u64 {
+        self.store_id.unwrap()
+    }
+
+    #[inline]
+    fn region_read_progress(&self) -> &RegionReadProgressRegistry {
+        &self.region_read_progress
+    }
+
+    #[inline]
+    fn reader(&self, region_id: u64) -> Option<ReadDelegate> {
+        let readers = self.readers.pin();
+        // TODO: maybe we should return Arc<ReadDelegate> instead?
+        readers.get(&region_id).map(|r| (**r).clone())
     }
 }
 
@@ -587,14 +970,81 @@ pub(crate) struct GlobalContext {
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
+    pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
+    pub(crate) disk_check_schedulers: Arc<HashMap<u8, Scheduler<DiskCheckTask>>>, /* key is InspectFactor. */
     /// Saves destroying regions in one loop. It's used to solve the race
     /// between peer gc and split, i.e., split won't create a destroying
     /// region if they are in the same loop with checking it.
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
+}
+
+pub(crate) struct BusyApplyStatus {
+    /// Record peers are busy with applying logs
+    /// (applied_index <= last_idx - leader_transfer_max_log_lag).
+    /// `busy_apply_peers` and `completed_apply_peers_count` are used
+    /// to record the accurate count of busy apply peers and peers complete
+    /// applying logs
+    pub(crate) busy_apply_peers: HashSet<u64>,
+    /// Record the number of peers done for applying logs.
+    /// Without `completed_apply_peers_count`, it's hard to know whether all
+    /// peers are ready for applying logs.
+    /// If None, it means the store is start from empty, no need to check and
+    /// update it anymore.
+    pub(crate) completed_apply_peers_count: Option<u64>,
+}
+
+impl BusyApplyStatus {
+    #[inline]
+    pub(crate) fn insert_busy_peer(&mut self, peer_id: u64) {
+        self.busy_apply_peers.insert(peer_id);
+    }
+
+    #[inline]
+    pub(crate) fn remove_busy_peer(&mut self, peer_id: u64) {
+        self.busy_apply_peers.remove(&peer_id);
+    }
+
+    #[inline]
+    pub(crate) fn mark_peer_apply_completed(&mut self, peer_id: u64) {
+        self.remove_busy_peer(peer_id);
+        if let Some(count) = self.completed_apply_peers_count.as_mut() {
+            *count += 1;
+        }
+    }
+
+    /// Updates busy-apply counters when a peer is being destroyed.
+    ///
+    /// `is_apply_tracking_enabled` indicates whether the peer is still in
+    /// startup busy-on-apply tracking (`busy_on_apply.is_some()`).
+    #[inline]
+    pub(crate) fn on_peer_destroyed(&mut self, peer_id: u64, is_apply_tracking_enabled: bool) {
+        if is_apply_tracking_enabled {
+            self.mark_peer_apply_completed(peer_id);
+        } else {
+            self.remove_busy_peer(peer_id);
+        }
+    }
+
+    /// Rearms apply tracking for a peer that had already been counted as
+    /// completed.
+    ///
+    /// Returns true if store-level startup check is still enabled.
+    #[inline]
+    pub(crate) fn rearm_peer_apply_tracking(&mut self, peer_id: u64) -> bool {
+        self.remove_busy_peer(peer_id);
+        match self.completed_apply_peers_count.as_mut() {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 pub(crate) struct RaftContext {
@@ -602,12 +1052,14 @@ pub(crate) struct RaftContext {
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
+    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
     pub(crate) worker_type: WorkerType,
     pub(crate) pending_idles: Vec<u64>,
+    pub(crate) cfg_tracker: Tracker<Config>,
 }
 
 #[derive(PartialEq)]
@@ -621,7 +1073,7 @@ pub(crate) enum WorkerType {
 pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
     pub(crate) peers: Vec<HashMap<u64, PeerStates>>,
-    pub(crate) store_meta: StoreMeta,
+    pub(crate) store_meta: Arc<Mutex<StoreMeta>>,
     pub(crate) idle_regions: HashSet<u64>,
     pub(crate) idle_sender: Option<Sender<(u64, Box<PeerMsg>)>>,
 }
@@ -629,7 +1081,7 @@ pub(crate) struct StoreContext {
 pub(crate) const PEER_SEGMENTS: usize = 128;
 
 impl StoreContext {
-    pub(crate) fn new(raft_ctx: RaftContext, store_meta: StoreMeta) -> StoreContext {
+    pub(crate) fn new(raft_ctx: RaftContext, store_meta: Arc<Mutex<StoreMeta>>) -> StoreContext {
         StoreContext {
             raft_ctx,
             peers: vec![HashMap::new(); PEER_SEGMENTS],
@@ -682,17 +1134,26 @@ impl DerefMut for StoreContext {
 impl RaftContext {
     pub(crate) fn new(global: GlobalContext, worker_type: WorkerType) -> Self {
         let cfg = global.cfg.value().clone();
+        let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
         Self {
             global,
             apply_msgs: ApplyMsgs { msgs: vec![] },
             persist_readies: vec![],
             raft_wb: rfengine::WriteBatch::new(),
+            raft_wb_entry_trackers: vec![],
             remove_dependents: vec![],
             current_time: None,
-            raft_metrics: RaftMetrics::new(false),
+            raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,
             pending_idles: vec![],
             worker_type,
+            cfg_tracker,
+        }
+    }
+
+    pub fn maybe_refresh_raft_config(&mut self) {
+        if let Some(cfg) = self.cfg_tracker.any_new() {
+            self.cfg = cfg.clone();
         }
     }
 
@@ -852,16 +1313,49 @@ impl<'a> StoreMsgHandler<'a> {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_dependents_empty(region_id);
             }
-            StoreMsg::PrepareMerge { region_id, req } => {
+            StoreMsg::PrepareMerge {
+                region_id,
+                req,
+                callback,
+            } => {
                 tikv_util::set_current_region_thread_local(region_id);
-                self.on_prepare_merge_request(region_id, req);
+                self.on_prepare_merge_request(region_id, req, callback);
             }
             StoreMsg::CheckMerge(region_id) => {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_check_merge(region_id);
             }
+            StoreMsg::LatencyInspect {
+                factor,
+                send_time,
+                mut inspector,
+            } => {
+                inspector.record_wait_duration(send_time.saturating_elapsed());
+                // Send LatencyInspector to disk_check_scheduler to inspect latency.
+                if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
+                {
+                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency { inspector })
+                    {
+                        warn!(
+                            "failed to schedule disk check task";
+                            "error" => ?e,
+                            "factor" => ?factor,
+                            "store_id" => self.store.id
+                        );
+                    }
+                } else {
+                    debug!(
+                        "invalid or uninialized factor for inspector, factor: {:?}",
+                        factor
+                    );
+                }
+            }
             StoreMsg::Stop => {
                 self.store.stopped = true;
+            }
+            #[cfg(any(test, feature = "testexport"))]
+            StoreMsg::PdStoreHeartbeatTick => {
+                self.on_pd_heartbeat_tick();
             }
         }
         apply_region
@@ -880,6 +1374,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_tick(&mut self) {
+        self.store.ticker.update_store_ticker(&self.ctx.cfg);
         self.store.ticker.tick_clock();
         if self.store.ticker.is_on_store_tick(STORE_TICK_PD_HEARTBEAT) {
             self.on_pd_heartbeat_tick();
@@ -903,16 +1398,117 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
+    fn check_store_is_busy_on_apply(
+        &self,
+        start_ts_sec: u32,
+        region_count: u64,
+        busy_apply_peers_count: u64,
+        completed_apply_peers_count: Option<u64>,
+    ) -> bool {
+        STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC
+            .busy_apply_peers
+            .set(busy_apply_peers_count as i64);
+        STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC
+            .completed_apply_peers
+            .set(completed_apply_peers_count.unwrap_or_default() as i64);
+        // No need to check busy status if there are no regions.
+        if completed_apply_peers_count.is_none() || region_count == 0 {
+            return false;
+        }
+        let completed_apply_peers_count = completed_apply_peers_count.unwrap();
+        let during_check_window = {
+            (time::get_time().sec as u32).saturating_sub(start_ts_sec)
+                <= self.ctx.cfg.store_busy_apply_check_window.as_secs() as u32
+        };
+        // If the store is busy in handling applying logs when starting, it should not
+        // be treated as a normal store for balance. Only when the store is
+        // almost idle (no more pending regions on applying logs), it can be
+        // regarded as the candidate for balancing leaders.
+        if during_check_window {
+            let completed_target_count = (|| {
+                fail_point!("on_mock_store_completed_target_count", |_| 0);
+                std::cmp::max(
+                    1,
+                    STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT * region_count / 100,
+                )
+            })();
+            // If the number of regions on completing applying logs does not occupy the
+            // majority of regions, the store is regarded as busy.
+            if completed_apply_peers_count < completed_target_count {
+                debug!("check store is busy on apply";
+                    "region_count" => region_count,
+                    "completed_apply_peers_count" => completed_apply_peers_count,
+                    "completed_target_count" => completed_target_count);
+                true
+            } else {
+                let pending_target_count = std::cmp::min(
+                    self.ctx.cfg.min_pending_apply_region_count,
+                    region_count.saturating_sub(completed_target_count),
+                );
+                debug!("check store is busy on apply, has pending peers";
+                    "region_count" => region_count,
+                    "completed_apply_peers_count" => completed_apply_peers_count,
+                    "completed_target_count" => completed_target_count,
+                    "pending_target_count" => pending_target_count,
+                    "busy_apply_peers_count" => busy_apply_peers_count,
+                );
+                pending_target_count > 0 && busy_apply_peers_count >= pending_target_count
+            }
+        } else {
+            // Already started for a fairly long time.
+            false
+        }
+    }
+
     fn store_heartbeat_pd(&mut self) {
+        let start_time = self.store.start_time.unwrap().sec as u32;
+
         let mut stats = pdpb::StoreStats::default();
-
+        stats.set_start_time(start_time);
         stats.set_store_id(self.store.id);
-        stats.set_region_count(self.ctx.store_meta.region_map.len() as u32);
-
-        stats.set_start_time(self.store.start_time.unwrap().sec as u32);
+        stats.set_region_count(self.ctx.store_meta.lock().unwrap().region_map.len() as u32);
 
         stats.set_bytes_written(self.ctx.global.engine_total_bytes_written.swap(0, SeqCst));
         stats.set_keys_written(self.ctx.global.engine_total_keys_written.swap(0, SeqCst));
+
+        // TODO: set is_busy in stats.
+        let completed_apply_peers_count: Option<u64>;
+        let busy_apply_peers_count: u64;
+        {
+            let meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            completed_apply_peers_count = meta.completed_apply_peers_count;
+            busy_apply_peers_count = meta.busy_apply_peers.len() as u64;
+        }
+
+        let busy_on_apply = self.check_store_is_busy_on_apply(
+            start_time,
+            stats.get_region_count() as u64,
+            busy_apply_peers_count,
+            completed_apply_peers_count,
+        );
+
+        if !busy_on_apply {
+            // If the store already passes the check, it should clear the
+            // `completed_apply_peers_count` to skip the check next time.
+            if completed_apply_peers_count.is_some() {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.completed_apply_peers_count = None;
+                meta.busy_apply_peers.clear();
+            }
+
+            if GLOBAL_SERVER_READINESS
+                .raft_peers_caught_up
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                // Log when the server readiness condition changes.
+                info!("ServerReadiness: Raft pending peers have caught up applying logs");
+            }
+        }
+        stats.set_is_busy(busy_on_apply);
+        STORE_PROCESS_BUSY_GAUGE_VEC
+            .applystore_busy
+            .set(busy_on_apply as i64);
 
         let store_info = StoreInfo {
             kv_engine: self.ctx.global.engines.kv.clone(),
@@ -987,7 +1583,7 @@ impl<'a> StoreMsgHandler<'a> {
             "unreachable_store_id" => store_id,
         );
         self.store.last_unreachable_report.insert(store_id, now);
-        for (id, region) in &self.ctx.store_meta.region_map.regions {
+        for (id, region) in &self.ctx.store_meta.lock().unwrap().region_map.regions {
             // Skip sending unreachable to idle peers because it is expensive to wake up
             // all the idle peers and not sending explicit unreachable doesn't break raft.
             if !self.ctx.idle_regions.contains(id)
@@ -1139,7 +1735,7 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_raft_message(&mut self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
-        if let Some(black_list) = self.ctx.store_meta.black_list.as_ref() {
+        if let Some(black_list) = self.ctx.store_meta.lock().unwrap().black_list.as_ref() {
             if black_list.is_region_blocked(region_id) {
                 debug!("region {} blocked by black list", region_id);
                 return;
@@ -1211,22 +1807,16 @@ impl<'a> StoreMsgHandler<'a> {
             }
         };
         if is_first_request {
+            let mut store_meta = self.ctx.store_meta.lock().unwrap();
             // To void losing messages, either put it to pending_msg or force send.
-            if !self
-                .ctx
-                .store_meta
-                .region_map
-                .regions
-                .contains_key(&region_id)
-            {
+            if !store_meta.region_map.regions.contains_key(&region_id) {
                 // Save one pending message for a peer is enough, remove
                 // the previous pending message of this peer
-                self.ctx
-                    .store_meta
+                store_meta
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == msg.get_to_peer());
 
-                self.ctx.store_meta.pending_msgs.push(msg);
+                store_meta.pending_msgs.push(msg);
             } else {
                 let peer_msg = PeerMsg::RaftMessage(msg);
                 self.ctx.global.router.send(region_id, peer_msg);
@@ -1287,7 +1877,15 @@ impl<'a> StoreMsgHandler<'a> {
         msg: &RaftMessage,
         _is_local_first: bool,
     ) -> Result<bool> {
-        if self.ctx.store_meta.region_map.get(region_id).is_some() {
+        if self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+            .is_some()
+        {
             return Ok(true);
         }
         let target = msg.get_to_peer();
@@ -1299,6 +1897,7 @@ impl<'a> StoreMsgHandler<'a> {
             region_id,
             region_epoch,
             target.clone(),
+            self.ctx.global.read_scheduler.clone(),
         )?;
         fail_point!("after_acquire_store_meta_on_maybe_create_peer_internal");
 
@@ -1309,10 +1908,15 @@ impl<'a> StoreMsgHandler<'a> {
 
         // Following snapshot may overlap, should insert into region_ranges after
         // snapshot is applied.
-        self.ctx
-            .store_meta
-            .region_map
-            .put(peer.get_peer().region().to_owned());
+        {
+            let mut store_meta = self.ctx.store_meta.lock().unwrap();
+            store_meta
+                .region_map
+                .put(peer.get_peer().region().to_owned());
+            store_meta
+                .region_read_progress
+                .insert(region_id, peer.peer.read_progress.clone());
+        }
         self.register(peer);
         self.ctx.global.router.send(region_id, PeerMsg::Start);
         Ok(true)
@@ -1346,9 +1950,11 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
-        self.ctx
-            .store_meta
-            .set_region(derived, &mut peer_fsm.peer, RegionChangeReason::Split);
+        self.ctx.store_meta.lock().unwrap().set_region(
+            derived,
+            &mut peer_fsm.peer,
+            RegionChangeReason::Split,
+        );
 
         let is_leader = peer_fsm.peer.is_leader();
         self.ctx
@@ -1395,7 +2001,9 @@ impl<'a> StoreMsgHandler<'a> {
                 let pending_snap = peer_fsm.peer.has_pending_snapshot();
                 let initialized = peer_fsm.peer.is_initialized();
                 let pending_remove = peer_fsm.peer.pending_remove;
-                let peer_id_changed = !region_has_peer(&new_region, peer_fsm.peer_id());
+                let existing_peer_id = peer_fsm.peer_id();
+                drop(peer_fsm);
+                let peer_id_changed = !region_has_peer(&new_region, existing_peer_id);
                 if pending_snap || initialized || pending_remove || peer_id_changed {
                     // We already received the snapshot, the snapshot must be newer than the newly
                     // split one, we should keep the newer peer.
@@ -1404,6 +2012,15 @@ impl<'a> StoreMsgHandler<'a> {
                         tag, pending_snap, initialized, pending_remove, peer_id_changed,
                     );
                     self.ctx.remove_dependent(region_id, new_region_id);
+                    if peer_id_changed && new_peer_id < existing_peer_id {
+                        // Clear the stale peer created by `preprocess_pending_splits`.
+                        // The scene happens when the split admin request applied after the peer has
+                        // been created by add peer.
+                        // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4319
+                        info!("{} clear stale peer created by split", tag;
+                            "stale_peer" => new_peer_id, "existing_peer" => existing_peer_id);
+                        self.clear_stale_peer(new_peer_id, &new_region);
+                    }
                     continue;
                 }
             } else if load_last_peer_state(&self.ctx.global.engines.raft, new_peer_id)
@@ -1431,6 +2048,7 @@ impl<'a> StoreMsgHandler<'a> {
                 &self.ctx.cfg,
                 self.ctx.global.engines.clone(),
                 &new_region,
+                self.ctx.global.read_scheduler.clone(),
             ) {
                 Ok(new_peer) => new_peer,
                 Err(e) => {
@@ -1462,11 +2080,16 @@ impl<'a> StoreMsgHandler<'a> {
                 RegionChangeEvent::Create,
                 new_peer.peer.get_role(),
             );
-            self.ctx.store_meta.region_map.put(new_region.clone());
-            let read_delegate = ReadDelegate::from_peer(new_peer.get_peer());
-            let readers = self.ctx.store_meta.readers.pin();
-            readers.insert(new_region_id, read_delegate);
-            drop(readers);
+            {
+                let mut store_meta = self.ctx.store_meta.lock().unwrap();
+                store_meta.region_map.put(new_region.clone());
+                let read_delegate = ReadDelegate::from_peer(new_peer.get_peer());
+                let readers = store_meta.readers.pin();
+                readers.insert(new_region_id, read_delegate);
+                store_meta
+                    .region_read_progress
+                    .insert(new_region_id, new_peer.peer.read_progress.clone());
+            }
 
             new_peers.push(new_peer);
             self.ctx.global.router.send(new_region_id, PeerMsg::Start);
@@ -1478,6 +2101,8 @@ impl<'a> StoreMsgHandler<'a> {
                 if let Some(msg) = self
                     .ctx
                     .store_meta
+                    .lock()
+                    .unwrap()
                     .pending_msgs
                     .swap_remove_front(|m| m.get_to_peer() == &meta_peer)
                 {
@@ -1492,6 +2117,27 @@ impl<'a> StoreMsgHandler<'a> {
             self.register(new_peer);
         }
         fail_point!("after_split", self.ctx.store_id() == 3, |_| {});
+    }
+
+    fn clear_stale_peer(&mut self, peer_id: u64, region: &metapb::Region) {
+        // Clone to pass borrow check.
+        let raft = self.ctx.global.engines.raft.clone();
+        let raft_wb = &mut self.ctx.raft_wb;
+
+        raft_wb.clear_peer(peer_id);
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
+        raft.iterate_peer_states(peer_id, false, |k, _| {
+            raft_wb.set_state_bytes(
+                peer_id,
+                region.id,
+                keyspace_id,
+                k.clone(),
+                bytes::Bytes::new(),
+            );
+            true
+        });
+        write_peer_state(raft_wb, peer_id, region, PeerState::Tombstone, None);
+        raft_wb.truncate_raft_log(peer_id, region.id, keyspace_id, TRUNCATE_ALL_INDEX);
     }
 
     fn on_change_peer(&mut self, cp: ChangePeer) -> bool {
@@ -1624,7 +2270,14 @@ impl<'a> StoreMsgHandler<'a> {
     ) {
         self.ctx
             .store_meta
+            .lock()
+            .unwrap()
             .set_region(region.clone(), &mut peer_fsm.peer, reason);
+        peer_fsm.peer.read_progress.update_leader_info(
+            peer_fsm.peer.leader_id(),
+            peer_fsm.peer.term(),
+            peer_fsm.peer.region(),
+        );
         for peer in region.take_peers().into_iter() {
             if peer_fsm.peer.peer_id() == peer.get_id() {
                 peer_fsm.peer.peer = peer.clone();
@@ -1649,6 +2302,9 @@ impl<'a> StoreMsgHandler<'a> {
         // Mark itself as pending_remove
         peer_fsm.peer.pending_remove = true;
 
+        // try to decrease the RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE count.
+        peer_fsm.peer.disable_apply_unpersisted_log(0);
+
         let peer_store = peer_fsm.peer.get_store();
         if let Some(parent_id) = peer_store.parent_id() {
             self.ctx.remove_dependent(parent_id, region_id);
@@ -1668,7 +2324,11 @@ impl<'a> StoreMsgHandler<'a> {
         }
 
         // Destroy read delegates.
-        self.ctx.store_meta.destroy_region(peer_fsm.peer.region());
+        self.ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .destroy_region(peer_fsm.peer.region(), merged_target.as_ref());
 
         // Trigger region change observer
         self.ctx.global.coprocessor_host.on_region_changed(
@@ -1676,6 +2336,12 @@ impl<'a> StoreMsgHandler<'a> {
             RegionChangeEvent::Destroy,
             peer_fsm.peer.get_role(),
         );
+        // Clear the busy apply status for this peer.
+        {
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            let peer_id = peer_fsm.peer_id();
+            meta.on_peer_destroyed(peer_id, peer_fsm.peer.busy_on_apply.is_some());
+        }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
         let task = PdTask::DestroyPeer {
             region_id,
@@ -1709,8 +2375,12 @@ impl<'a> StoreMsgHandler<'a> {
         let peer = self.get_peer(region_id);
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let raft_ctx = &mut self.ctx.raft_ctx;
-        let store_meta = &mut self.ctx.store_meta;
-        peer_fsm.peer.handle_raft_ready(raft_ctx, Some(store_meta));
+        {
+            let mut store_meta = self.ctx.store_meta.lock().unwrap();
+            peer_fsm
+                .peer
+                .handle_raft_ready(raft_ctx, Some(&mut *store_meta));
+        }
         self.maybe_apply(region_id)
     }
 
@@ -1723,6 +2393,8 @@ impl<'a> StoreMsgHandler<'a> {
         let regions = self
             .ctx
             .store_meta
+            .lock()
+            .unwrap()
             .region_map
             .scan_regions(start, end, 0, false)
             .into_iter()
@@ -1736,7 +2408,14 @@ impl<'a> StoreMsgHandler<'a> {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     ) {
-        let region_opt = self.ctx.store_meta.region_map.get(region_id).cloned();
+        let region_opt = self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+            .cloned();
         callback(region_opt);
     }
 
@@ -1795,8 +2474,12 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::PrepareMerge { region } => {
                         self.on_prepare_merge_result(region);
                     }
-                    ExecResult::CommitMerge { region, source } => {
-                        self.on_commit_merge_result(region, source);
+                    ExecResult::CommitMerge {
+                        index,
+                        region,
+                        source,
+                    } => {
+                        self.on_commit_merge_result(index, region, source);
                     }
                     ExecResult::RollbackMerge { region, commit } => {
                         self.on_rollback_merge(region, commit);
@@ -1843,16 +2526,16 @@ impl<'a> StoreMsgHandler<'a> {
         self.on_destroy_peer(region_id, merged_target);
     }
 
-    fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest) {
+    fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest, cb: Callback) {
         let peer = match self.ctx.try_get_peer(region_id) {
             Some(peer) => peer,
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let raft_ctx = &mut self.ctx.raft_ctx;
-        let store_meta = &mut self.ctx.store_meta;
+        let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
-        handler.propose_raft_command(req, Callback::None, Some(store_meta));
+        handler.propose_raft_command(req, cb, Some(&mut *store_meta));
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {
@@ -1867,7 +2550,7 @@ impl<'a> StoreMsgHandler<'a> {
             .engines
             .kv
             .set_shard_active(region.id, is_leader);
-        self.ctx.store_meta.set_region(
+        self.ctx.store_meta.lock().unwrap().set_region(
             region,
             &mut peer_fsm.peer,
             RegionChangeReason::PrepareMerge,
@@ -1888,13 +2571,13 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-        let store_meta = &mut self.ctx.store_meta;
+        let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let ctx = &mut self.ctx.raft_ctx;
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, ctx);
-        handler.on_check_merge(store_meta);
+        handler.on_check_merge(&mut store_meta);
     }
 
-    fn on_commit_merge_result(&mut self, region: Region, source: Region) {
+    fn on_commit_merge_result(&mut self, merge_index: u64, region: Region, source: Region) {
         let peer = match self.ctx.try_get_peer(region.id) {
             Some(peer) => peer,
             None => return,
@@ -1906,11 +2589,47 @@ impl<'a> StoreMsgHandler<'a> {
             .engines
             .kv
             .set_shard_active(region.id, is_leader);
-        self.ctx.store_meta.set_region(
+        self.ctx.store_meta.lock().unwrap().set_region(
             region.clone(),
             &mut peer_fsm.peer,
             RegionChangeReason::CommitMerge,
         );
+
+        // After the region commit merged, the region's key range is extended and the
+        // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`
+
+        let source_read_progress = self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_read_progress
+            .remove(&source.get_id());
+        if let Some(source_read_progress) = source_read_progress {
+            peer_fsm.peer.read_progress.merge_safe_ts(
+                source_read_progress.safe_ts(),
+                merge_index,
+                self.ctx
+                    .store_meta
+                    .lock()
+                    .unwrap()
+                    .cop_host
+                    .as_ref()
+                    .unwrap(),
+            );
+        } else {
+            // NOTE: this can happen if the source peer is destoryed via `on_stale_merge`
+            // path because the source receive the stale raft message from other
+            // peer(already destory) with merget_target when the apply
+            // commit merge is slow on this store.
+
+            // TODO: This may lead to incorrect saft_ts if source region is destory before
+            // this function is called. We must fix this if we are going to use
+            // `saft_ts`.
+            warn!("source peer read_progres is missing at on_commit_merge_result, skip handle merge_safe_ts";
+                    "source_peer_id" => source.get_id(), "peer_id" => peer_fsm.peer_id());
+        }
+
         let tag = peer_fsm.peer.tag();
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx);
@@ -1946,7 +2665,7 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-        self.ctx.store_meta.set_region(
+        self.ctx.store_meta.lock().unwrap().set_region(
             region,
             &mut peer_fsm.peer,
             RegionChangeReason::RollbackMerge,
@@ -1966,7 +2685,14 @@ impl<'a> StoreMsgHandler<'a> {
         let region_id = cs.shard_id;
         let ver = cs.shard_ver;
 
-        let mut region = match self.ctx.store_meta.region_map.get(region_id) {
+        let mut region = match self
+            .ctx
+            .store_meta
+            .lock()
+            .unwrap()
+            .region_map
+            .get(region_id)
+        {
             Some(region) => region.clone(),
             None => return,
         };
@@ -1986,7 +2712,7 @@ impl<'a> StoreMsgHandler<'a> {
         );
 
         let is_leader = peer_fsm.peer.is_leader();
-        self.ctx.store_meta.set_region(
+        self.ctx.store_meta.lock().unwrap().set_region(
             region,
             &mut peer_fsm.peer,
             RegionChangeReason::RestoreShard,
@@ -2043,5 +2769,54 @@ mod tests {
                 expect.1,
             );
         }
+    }
+
+    #[test]
+    fn test_busy_apply_status_rearm_and_complete() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: Some(2),
+        };
+
+        status.mark_peer_apply_completed(1);
+        assert_eq!(status.completed_apply_peers_count, Some(3));
+        assert!(status.busy_apply_peers.is_empty());
+
+        assert!(status.rearm_peer_apply_tracking(1));
+        assert_eq!(status.completed_apply_peers_count, Some(2));
+        assert!(status.busy_apply_peers.is_empty());
+
+        status.mark_peer_apply_completed(1);
+        assert_eq!(status.completed_apply_peers_count, Some(3));
+    }
+
+    #[test]
+    fn test_busy_apply_status_destroyed_peer_counting() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: Some(0),
+        };
+
+        // Peer is still tracked, destroy should count it as completed exactly once.
+        status.on_peer_destroyed(1, true);
+        assert_eq!(status.completed_apply_peers_count, Some(1));
+        assert!(status.busy_apply_peers.is_empty());
+
+        // A repeated cleanup with tracking disabled must not double count.
+        status.on_peer_destroyed(1, false);
+        assert_eq!(status.completed_apply_peers_count, Some(1));
+        assert!(status.busy_apply_peers.is_empty());
+    }
+
+    #[test]
+    fn test_busy_apply_status_rearm_when_check_disabled() {
+        let mut status = BusyApplyStatus {
+            busy_apply_peers: HashSet::from([1]),
+            completed_apply_peers_count: None,
+        };
+
+        assert!(!status.rearm_peer_apply_tracking(1));
+        assert!(status.busy_apply_peers.is_empty());
+        assert_eq!(status.completed_apply_peers_count, None);
     }
 }

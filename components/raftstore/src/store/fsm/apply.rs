@@ -6,15 +6,14 @@ use std::fmt::Debug;
 use crate::coprocessor::ObserveHandle;
 
 #[derive(Debug)]
-enum ObserverType {
+pub enum ObserverType {
     Cdc(ObserveHandle),
     Rts(ObserveHandle),
     Pitr(ObserveHandle),
 }
 
 impl ObserverType {
-    #[allow(dead_code)]
-    fn handle(&self) -> &ObserveHandle {
+    pub fn handle(&self) -> &ObserveHandle {
         match self {
             ObserverType::Cdc(h) => h,
             ObserverType::Rts(h) => h,
@@ -25,10 +24,8 @@ impl ObserverType {
 
 #[derive(Debug)]
 pub struct ChangeObserver {
-    #[allow(dead_code)]
-    ty: ObserverType,
-    #[allow(dead_code)]
-    region_id: u64,
+    pub ty: ObserverType,
+    pub region_id: u64,
 }
 
 impl ChangeObserver {
@@ -51,5 +48,29 @@ impl ChangeObserver {
             ty: ObserverType::Pitr(id),
             region_id,
         }
+    }
+}
+
+pub mod confchange_cmd_metric {
+    use raft::eraftpb::ConfChangeType;
+
+    use crate::store::metrics::PEER_ADMIN_CMD_COUNTER;
+
+    pub fn inc_all(cct: ConfChangeType) {
+        let metrics = match cct {
+            ConfChangeType::AddNode => &PEER_ADMIN_CMD_COUNTER.add_peer,
+            ConfChangeType::RemoveNode => &PEER_ADMIN_CMD_COUNTER.remove_peer,
+            ConfChangeType::AddLearnerNode => &PEER_ADMIN_CMD_COUNTER.add_learner,
+        };
+        metrics.all.inc();
+    }
+
+    pub fn inc_success(cct: ConfChangeType) {
+        let metrics = match cct {
+            ConfChangeType::AddNode => &PEER_ADMIN_CMD_COUNTER.add_peer,
+            ConfChangeType::RemoveNode => &PEER_ADMIN_CMD_COUNTER.remove_peer,
+            ConfChangeType::AddLearnerNode => &PEER_ADMIN_CMD_COUNTER.add_learner,
+        };
+        metrics.success.inc();
     }
 }

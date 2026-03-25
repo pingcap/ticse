@@ -44,6 +44,8 @@ OPTIONAL_QUANTILE_INPUT = "$" + OPTIONAL_QUANTILE
 _INSTANCE_OR_WORKER_RE = re.compile(
     r'^\s*instance\s*(=~|=|!=|!~)\s*"\s*\$\{?(instance|worker_instance)(?::regex)?\}?\s*"\s*$'
 )
+# Used in use_shared_pool_selector,
+_TIDB_CLUSTER_SELECTOR_RE = re.compile(r"^\s*tidb_cluster(_id)?\s*(=~|=|!=|!~).*$")
 
 
 @attr.s
@@ -103,6 +105,7 @@ class Expr(object):
         validator=instance_of(list),
     )
     skip_default_instance: bool = attr.ib(default=False, validator=instance_of(bool))
+    use_shared_pool: bool = attr.ib(default=False, validator=instance_of(bool))
     extra_expr: str = attr.ib(default="", validator=instance_of(str))
 
     def __str__(self) -> str:
@@ -118,6 +121,13 @@ class Expr(object):
             label_selectors = [
                 l for l in label_selectors if not _INSTANCE_OR_WORKER_RE.match(l)
             ]
+        if self.use_shared_pool:
+            # Use sharedpool_id="$tidb_cluster" instead of tidb_cluster="$tidb_cluster"
+            # This is needed to show metrics across keyspaces in next gen deployment.
+            label_selectors = [
+                l for l in label_selectors if not _TIDB_CLUSTER_SELECTOR_RE.match(l)
+            ]
+            label_selectors.append(r'sharedpool_id="$tidb_cluster"')
         label_selectors = label_selectors + self.label_selectors
 
         assert all(
@@ -173,6 +183,10 @@ class Expr(object):
         self.skip_default_instance = True
         return self
 
+    def use_shared_pool_selector(self) -> "Expr":
+        self.use_shared_pool = True
+        return self
+
     def append_by_labels(self, label: str) -> "Expr":
         if isinstance(self.metric, Expr):
             # append the label to the inner expr
@@ -215,6 +229,7 @@ def expr_aggr(
     label_selectors: list[str] = [],
     by_labels: list[str] = ["instance"],
     skip_default_instance: bool = False,
+    use_shared_pool: bool = False,
 ) -> Expr:
     """
     Calculate the aggregation of a metric.
@@ -234,6 +249,7 @@ def expr_aggr(
         label_selectors=label_selectors,
     )
     expr.skip_default_instance = skip_default_instance
+    expr.use_shared_pool = use_shared_pool
     return expr
 
 
@@ -346,6 +362,7 @@ def expr_aggr_func(
     range_selector: str = "",
     by_labels: list[str] = ["instance"],
     skip_default_instance: bool = False,
+    use_shared_pool: bool = False,
 ) -> Expr:
     """
     Calculate the aggregation of function of a metric.
@@ -374,6 +391,7 @@ def expr_aggr_func(
         range_selector=range_selector,
     )
     expr.skip_default_instance = skip_default_instance
+    expr.use_shared_pool = use_shared_pool
     return expr
 
 
@@ -382,6 +400,7 @@ def expr_sum_rate(
     label_selectors: list[str] = [],
     by_labels: list[str] = ["instance"],
     skip_default_instance=False,
+    use_shared_pool=False,
 ) -> Expr:
     """
     Calculate the sum of rate of a metric.
@@ -405,6 +424,7 @@ def expr_sum_rate(
         range_selector="$__rate_interval",
         by_labels=by_labels,
         skip_default_instance=skip_default_instance,
+        use_shared_pool=use_shared_pool,
     )
 
 
@@ -591,6 +611,7 @@ def expr_histogram_quantile(
     by_labels: list[str] = [],
     is_optional_quantile=False,
     skip_default_instance=False,
+    use_shared_pool=False,
 ) -> Expr:
     """
     Query a quantile of a histogram metric.
@@ -613,6 +634,7 @@ def expr_histogram_quantile(
         label_selectors=label_selectors,
         by_labels=by_labels + ["le"],
         skip_default_instance=skip_default_instance,
+        use_shared_pool=use_shared_pool,
     )
     # histogram_quantile({quantile}, {sum_rate_of_buckets})
     quantile_str = f"{quantile}"
@@ -629,6 +651,7 @@ def expr_histogram_quantile(
         default_label_selectors=[],
     )
     expr.skip_default_instance = skip_default_instance
+    # Do not set use_shared_pool for the outer expression. It only needs to be set to the innermost layer.
     return expr
 
 

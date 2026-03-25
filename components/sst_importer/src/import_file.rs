@@ -12,6 +12,7 @@ use api_version::api_v2::TIDB_RANGES_COMPLEMENT;
 use encryption::{DataKeyManager, EncrypterWriter};
 use engine_rocks::{RocksEngine, RocksSstReader, get_env};
 use engine_traits::{EncryptionKeyManager, SstMetaInfo, iter_option};
+use fail::fail_point;
 use file_system::{File, OpenOptions, get_io_rate_limiter, sync_dir};
 use keys::{data_end_key, data_key};
 use kvproto::{import_sstpb::*, kvrpcpb::ApiVersion};
@@ -275,6 +276,8 @@ impl ImportDir {
 
     pub fn delete_file(&self, path: &Path, key_manager: Option<&DataKeyManager>) -> Result<()> {
         if path.exists() {
+            fail_point!("before_gc_remove_importer_file");
+
             file_system::remove_file(path)?;
             if let Some(manager) = key_manager {
                 manager.delete_file(path.to_str().unwrap())?;

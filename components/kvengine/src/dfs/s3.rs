@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -40,11 +40,11 @@ use tikv_util::{
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    self, Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
+    self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
     KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options, ReservableWriter,
     config::{Config, ConnOptions},
-    get_file_type_from_key,
+    fingerprint64, get_file_type_from_key,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -240,6 +240,14 @@ impl S3Fs {
             )),
         }
     }
+
+    /// Set whether to move removed files to STANDARD_IA storage class.
+    /// If false, removed files will keep their current storage class.
+    pub fn set_removed_files_to_ia(&self, removed_files_to_ia: bool) {
+        self.core
+            .removed_files_to_ia
+            .store(removed_files_to_ia, Ordering::Relaxed);
+    }
 }
 
 impl Deref for S3Fs {
@@ -266,6 +274,9 @@ pub struct S3FsCore {
     read_only: bool, // For safety when used for recovery.
     read_speed_limiter: Option<Limiter>,
     verifier: OperationVerifier,
+    // Whether to move removed files to STANDARD_IA storage class.
+    // If false, removed files will keep their current storage class.
+    removed_files_to_ia: AtomicBool,
 }
 
 impl S3FsCore {
@@ -385,6 +396,66 @@ impl S3FsCore {
             read_only,
             read_speed_limiter: None,
             verifier: OperationVerifier::new(1000),
+            removed_files_to_ia: AtomicBool::new(false),
+        }
+    }
+
+    pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        match file_type {
+            FileType::Sst => {
+                format!("{:02x}/{:016x}.sst", idx, file_id)
+            }
+            FileType::Blob => {
+                format!("blob/{:02x}/{:016x}.blob", idx, file_id)
+            }
+            FileType::TxnChunk => {
+                format!("txn/{:02x}/{:016x}.txn", idx, file_id)
+            }
+            FileType::Schema => {
+                format!("schema/{:02x}/{:016x}.schema", idx, file_id)
+            }
+            FileType::Columnar => {
+                format!("col/{:02x}/{:016x}.col", idx, file_id)
+            }
+            FileType::VectorIndex => {
+                format!("vec/{:02x}/{:016x}.vec", idx, file_id)
+            }
+            FileType::FtsPackedFile => {
+                format!("fts/{:02x}/{:016x}.ftspack", idx, file_id)
+            }
+            FileType::FtsDedicatedFile => {
+                format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
+            }
+        }
+    }
+    pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        match file_type {
+            FileType::Sst => {
+                format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
+            }
+            FileType::Blob => {
+                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
+            }
+            FileType::TxnChunk => {
+                format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
+            }
+            FileType::Schema => {
+                format!("{}/schema/{:02x}/{:016x}.schema", self.prefix, idx, file_id)
+            }
+            FileType::Columnar => {
+                format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
+            }
+            FileType::VectorIndex => {
+                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
+            }
+            FileType::FtsPackedFile => {
+                format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
+            }
+            FileType::FtsDedicatedFile => {
+                format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
+            }
         }
     }
 
@@ -392,8 +463,12 @@ impl S3FsCore {
         self.prefix.clone()
     }
 
-    fn is_on_aws(&self) -> bool {
-        self.provider == CloudProvider::Aws
+    pub fn get_bucket(&self) -> String {
+        self.bucket.clone()
+    }
+
+    pub fn is_on_aws(&self) -> bool {
+        self.hostname.contains(AWS_DOMAIN_STRING)
     }
 
     fn is_on_aliyun(&self) -> bool {
@@ -1185,19 +1260,51 @@ impl S3FsCore {
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
+        let full_source_key = format!("/{}/{}", self.bucket, source_key);
+        self.raw_copy_object(
+            &full_source_key,
+            target_key,
+            target_tagging,
+            target_storage_class,
+        )
+        .await
+    }
+
+    /// Copy object from `source_key` to `target_key`.
+    ///
+    /// "raw" means the source key will be directly put to `x-amz-copy-source`.
+    ///
+    /// So this can be used to copy objects across buckets. For now copying a
+    /// packed backup uses this.
+    pub async fn raw_copy_object(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> Result<(), dfs::Error> {
+        self.raw_copy_object_impl(source_key, target_key, target_tagging, target_storage_class)
+            .await
+    }
+
+    async fn raw_copy_object_impl(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> Result<(), dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
 
-        let mut retry_cnt = 0;
         let metrics_file_type = MetricsFileType::from(get_file_type_from_key(target_key));
         let start_time_with_retry = Instant::now_coarse();
-        let full_source_key = format!("/{}/{}", self.bucket, source_key);
+        let mut retry_cnt = 0;
         loop {
             let start_time = Instant::now_coarse();
             let mut req = self.new_request("PUT", target_key);
-            // `x-oss-copy-source` not effective on Aliyun, but `x-amz-copy-source` works.
-            req.add_header("x-amz-copy-source", &full_source_key);
+            req.add_header("x-amz-copy-source", source_key);
             req.add_header("x-amz-metadata-directive", "REPLACE");
             if let Some(target_tagging) = target_tagging {
                 req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
@@ -1289,6 +1396,11 @@ impl S3FsCore {
 
     /// Choose proper storage class for removed files.
     fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
+        // If removed_files_to_ia is disabled, keep the current storage class (use
+        // default).
+        if !self.removed_files_to_ia.load(Ordering::Relaxed) {
+            return STORAGE_CLASS_DEFAULT;
+        }
         // STORAGE_CLASS_STANDARD_IA is more cost efficient than STORAGE_CLASS_STANDARD
         // for NOT small files.
         if file_len.is_some() && file_len.unwrap() > SMALL_FILE_THRESHOLD_BYTES {
@@ -1602,12 +1714,95 @@ impl Dfs for S3Fs {
         ObjectStorage::put_objects(self, objects)
     }
 
+    async fn raw_copy_object(
+        &self,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+    ) -> crate::dfs::Result<()> {
+        self.raw_copy_object_impl(source_key, target_key, target_tagging, target_storage_class)
+            .await
+    }
+
     fn get_runtime(&self) -> &Runtime {
         self.runtime.as_ref().unwrap()
     }
 
     fn get_prefix(&self) -> String {
         self.prefix.clone()
+    }
+
+    async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
+        // Use HEAD to check and get size from Content-Length where possible
+        let key = self.file_key(file_id, opts.file_type);
+        let name = format!("{}.{}", file_id, opts.file_type.suffix());
+        let mut retry_cnt = 0;
+        let file_type = get_file_type_from_key(&key);
+        let start_time_with_retry = Instant::now();
+        loop {
+            let start_time = Instant::now();
+            let req = self.new_request("HEAD", &key);
+            let result = self.dispatch(req, HeadObjectError::from_response).await;
+            match result {
+                Ok(resp) => {
+                    // Try to parse Content-Length
+                    let len = match resp
+                        .headers
+                        .get("Content-Length")
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        Some(len) => len,
+                        None => {
+                            error!(
+                                "missing or invalid Content-Length header for file {}",
+                                &name
+                            );
+                            return Err(dfs::Error::Other(format!(
+                                "missing or invalid Content-Length header for file {}",
+                                &name
+                            )));
+                        }
+                    };
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .head
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    return Ok(len);
+                }
+                Err(err) => {
+                    if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
+                        error!("file {} not exist, err msg {}", &name, err_msg);
+                        return Err(dfs::Error::NoSuchKey(format!("file {} not exist,", &name)));
+                    }
+                    if self.is_err_not_found(&err) {
+                        error!("file {} not exist, err {}", &name, err.to_string());
+                        return Err(dfs::Error::NoSuchKey(format!("file {} not exist,", &name)));
+                    }
+                    if self.is_err_retryable(&err)
+                        && self.sleep_for_retry(&mut retry_cnt, &name).await
+                    {
+                        KVENGINE_DFS_RETRY_COUNTER
+                            .head
+                            .get(MetricsFileType::from(file_type))
+                            .inc();
+                        warn!("retry head file {}, error {:?}", &name, &err);
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
     }
 }
 
@@ -1781,12 +1976,13 @@ pub mod test_util {
             Box::pin(async move {
                 match method.as_str() {
                     "HEAD" => {
-                        let created = {
+                        let (created, file_len) = {
                             let state = state.lock().unwrap();
-                            state.created
+                            (state.created, state.file_data.len())
                         };
                         if created {
                             MockRequestDispatcher::with_status(200)
+                                .with_header("Content-Length", &file_len.to_string())
                                 .dispatch(request, _timeout)
                                 .await
                         } else {
@@ -1883,6 +2079,22 @@ mod tests {
         s3fs.get_runtime().spawn(f_exists_before);
         assert!(!rx_exists_before.recv().unwrap());
 
+        // Test size before create - should return error
+        let fs = s3fs.clone();
+        let (tx_size_before, rx_size_before) = tikv_util::mpsc::bounded(1);
+        let f_size_before = async move {
+            match fs.size(file_id, opts).await {
+                Ok(_) => {
+                    tx_size_before.send(false).unwrap(); // Should not succeed
+                }
+                Err(_) => {
+                    tx_size_before.send(true).unwrap(); // Expected: error
+                }
+            }
+        };
+        s3fs.get_runtime().spawn(f_size_before);
+        assert!(rx_size_before.recv().unwrap());
+
         let fs = s3fs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let file_data_clone_create = file_data.clone();
@@ -1920,6 +2132,25 @@ mod tests {
         };
         s3fs.get_runtime().spawn(f_exists_after);
         assert!(rx_exists_after.recv().unwrap());
+
+        // Test size after create
+        let fs = s3fs.clone();
+        let (tx_size_after, rx_size_after) = tikv_util::mpsc::bounded(1);
+        let expected_size = file_data.len() as u64;
+        let f_size_after = async move {
+            match fs.size(file_id, opts).await {
+                Ok(size) => {
+                    tx_size_after.send((true, size)).unwrap();
+                }
+                Err(_err) => {
+                    tx_size_after.send((false, 0)).unwrap();
+                }
+            }
+        };
+        s3fs.get_runtime().spawn(f_size_after);
+        let (success, size) = rx_size_after.recv().unwrap();
+        assert!(success);
+        assert_eq!(size, expected_size);
 
         let fs = s3fs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);

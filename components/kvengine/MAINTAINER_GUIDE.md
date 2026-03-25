@@ -102,10 +102,22 @@ There are multiple version counters that must stay consistent:
 
 - `write_sequence`: applied Raft index for WriteBatch.
 - `meta_seq`: applied Raft index for ChangeSet.
-- `base_version`: SnapVersion offset for memtables; adjusted during split/merge
-  to avoid regressions.
-- `SnapVersion`: `base_version + data_sequence` (a single u64 used as the file
-  watermark).
+- `base_version`: per-shard offset for `SnapVersion`; it can be rebased when a
+  shard incarnation changes:
+  - Split (original shard id): unchanged.
+  - Split (new shard id): `base_version = parent.base_version + split_sequence`
+    so SnapVersion stays monotonic even when the new shard starts from
+    `initial_seq`.
+  - Commit-merge: rebase to the max memtable SnapVersion from source/target (note:
+    `source.sequence` is the `ChangeSet.sequence` carried in `source_meta` (source
+    shard's applied index after `prepare_merge`), not `data_sequence`):
+    `base_version = max(source.base_version + source.sequence, target.base_version + merge_sequence) - merge_sequence`.
+  - Restore-shard: leader adjusts the incoming snapshot `base_version` to avoid
+    regressing current memtable SnapVersion:
+    `base_version = max(old.base_version + old.write_sequence, snapshot.base_version + snapshot.data_sequence) - old.write_sequence`.
+- `SnapVersion`: `base_version + sequence` (a single u64 used as the memtable
+  snapshot version and the file watermark).
+  - Memtables use `write_sequence`, persisted files use `data_sequence`.
   - `meta_seq` can lag `write_sequence` because ChangeSets are applied by
     background workers.
 - `data_sequence` in ShardMeta tracks the Raft index of data persisted
@@ -152,6 +164,10 @@ Why:
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
+- Extra CF txn-status key writer defaults to legacy
+  `raw_key + BigEndian(start_ts.reverse_bits())`.
+- During format transition, readers must stay compatible with both legacy and
+  TiKV-style descending timestamp suffixes.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -751,6 +767,9 @@ Why:
 ### 17.3 Unconverted L0 Tracking
 
 - Shards track `unconverted_l0s` for row files not yet converted.
+- Keep tracking new flushed L0s as long as `columnar_table_ids` is non-empty,
+  even if the schema file is temporarily cleared during schema refresh or
+  non-overlap handling.
 - Conversion is triggered as a compaction priority when schema is ready.
 - Columnar conversion validates row data against schema and will fail with
   `SchemaOutOfDate` (and wait for schema refresh) if the schema is too old
@@ -790,6 +809,10 @@ Why:
   or when a manual major compaction is requested from row data.
 - Table ids to add or clear are computed from schema changes.
 - Schema file version is validated to avoid rebuilding with stale schema.
+- Row-version pruning by `safe_ts` is applied on the merged MVCC stream
+  before row decode in the row-to-columnar reader path, so versions older
+  than the first `version <= safe_ts` boundary (for the same handle, across
+  all inputs) are skipped instead of being schema-checked.
 
 Why:
 

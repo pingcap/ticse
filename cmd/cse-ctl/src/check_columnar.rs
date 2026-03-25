@@ -735,18 +735,19 @@ async fn read_from_sstable(snap: &SnapAccess, read_ts: u64, table_id: i64) -> Re
 
     let mut mvcc_reader = snap
         .new_columnar_mvcc_reader_from_row(table_id, &[], read_ts)
-        .unwrap();
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "columnar mvcc reader not available".to_string())?;
 
     if is_common_handle {
         mvcc_reader
             .set_handle_range(start_common_handle, end_common_handle)
             .await
-            .unwrap();
+            .map_err(|e| e.to_string())?;
     } else {
         mvcc_reader
             .set_int_handle_range(start_int_handle, Some(end_int_handle))
             .await
-            .unwrap();
+            .map_err(|e| e.to_string())?;
     }
     let schema: Schema = schema_file
         .get_table(table_id)
@@ -755,11 +756,17 @@ async fn read_from_sstable(snap: &SnapAccess, read_ts: u64, table_id: i64) -> Re
         .into();
     let mut block = Block::new(&schema);
     let mut row_count = 0;
-    let mut read_rows = mvcc_reader.read_block(&mut block, 10240).await.unwrap();
+    let mut read_rows = mvcc_reader
+        .read_block(&mut block, 10240)
+        .await
+        .map_err(|e| e.to_string())?;
     while read_rows > 0 {
         block.reset();
         row_count += read_rows;
-        read_rows = mvcc_reader.read_block(&mut block, 10240).await.unwrap();
+        read_rows = mvcc_reader
+            .read_block(&mut block, 10240)
+            .await
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(row_count as u64)

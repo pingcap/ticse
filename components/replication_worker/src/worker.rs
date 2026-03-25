@@ -8,7 +8,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -36,8 +36,16 @@ use kvproto::{
     tikvpb::create_tikv,
 };
 use log_wrappers::Value as LogValue;
-use merged_engine::{ForceStop, MergedEngine, MergedEngineContext, peer_is_skippable};
+use merged_engine::{
+    ForceStop, KeyspaceShardMetaScope, KeyspaceShardMetas, LoadShardsMode, MergedEngine,
+    MergedEngineContext, MergedEngineInitOpts,
+};
 use pd_client::{PdClient, RegionStat, util::check_resp_header};
+use raftstore::{
+    RegionInfoAccessor,
+    coprocessor::{BoxRegionChangeObserver, RegionInfoProvider},
+    store::util::is_region_initialized,
+};
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
@@ -70,7 +78,7 @@ use crate::{
     ticdc_util::TiCdcError,
     util::{
         DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
-        keyspace_prefix_len, post_to_ticdc,
+        keyspace_prefix_len, post_to_ticdc, trim_keyspace_prefix_for_encoded_range,
     },
     wal_fetcher::{
         FetchedWalData, FetchedWalItem, FetchedWalsBatch, WalFetcherHandle, WalFetcherRequest,
@@ -78,6 +86,9 @@ use crate::{
     },
     wal_spool::cleanup_stale_wal_spool_dirs,
 };
+
+mod lazy_load;
+pub use lazy_load::LazyLoadConfig;
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 
@@ -139,6 +150,8 @@ pub struct ReplicationWorker {
 
     incr_scan_concurrency_limit: Arc<Semaphore>,
 
+    shard_load_state: lazy_load::ShardLoadState,
+
     working_dir: PathBuf,
     stop: bool,
     force_stop: ForceStop,
@@ -190,7 +203,20 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let merged_engine = box_try!(MergedEngine::new(ctx.clone(), None));
+        let load_shards_mode = if config.lazy_load.enabled {
+            LoadShardsMode::Lazy {
+                pinned_policy: Arc::new(lazy_load::TidbMetaPinnedShardPolicy::default()),
+            }
+        } else {
+            LoadShardsMode::EagerAll
+        };
+        let mut merged_engine = box_try!(MergedEngine::new(
+            ctx.clone(),
+            None,
+            MergedEngineInitOpts {
+                load_shards_mode: load_shards_mode.clone(),
+            },
+        ));
         let init_target_ts = merged_engine.get_synced_target_ts();
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
@@ -240,15 +266,22 @@ impl ReplicationWorker {
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
         let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
+        let merged_store_id = ctx.config.merged_store_id;
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
-            let raft = merged_engine.get_raft();
-            let kv = merged_engine.get_kv();
+            let region_info_accessor = merged_engine.get_region_info_accessor();
             let rep_pd_cli = ks.get_pd_client();
             let ks_feeds =
                 KeyspaceChangefeeds::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
             keyspaces_feeds.insert(keyspace_id, ks_feeds);
             ks.report_loop = Some(runtime.spawn(async move {
-                Self::report_regions_loop(keyspace_id, raft, kv, rep_pd_cli, interval).await;
+                Self::report_regions_loop(
+                    keyspace_id,
+                    merged_store_id,
+                    region_info_accessor,
+                    rep_pd_cli,
+                    interval,
+                )
+                .await;
             }));
         }
         let safepoint_mgr = box_try!(ServiceSafepointManager::new(
@@ -258,12 +291,46 @@ impl ReplicationWorker {
             runtime.handle().clone(),
             keyspaces_feeds,
         ));
-        let mut apply_ctx =
-            ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
+        let mut apply_ctx = ApplyContext::new(
+            merged_engine.get_kv(),
+            Some(merged_engine.get_router()),
+            None,
+        );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
+        merged_engine.register_region_change_observer(
+            100,
+            BoxRegionChangeObserver::new(lazy_load::DestroyedRegionObserver::new(tx.clone())),
+        );
+
+        let shard_load_state = match &load_shards_mode {
+            LoadShardsMode::Lazy { pinned_policy } => {
+                let enabled_keyspaces = Arc::new(dashmap::DashSet::new());
+                for &keyspace_id in keyspaces.keys() {
+                    enabled_keyspaces.insert(keyspace_id);
+                }
+                let shard_load_concurrency =
+                    std::cmp::max(1, config.lazy_load.load_shard_concurrency_limit);
+                let shard_load_concurrency_limit = Arc::new(Semaphore::new(shard_load_concurrency));
+                merged_engine.register_region_change_observer(
+                    100,
+                    BoxRegionChangeObserver::new(lazy_load::PinnedRegionObserver::new(
+                        tx.clone(),
+                        pinned_policy.clone(),
+                        enabled_keyspaces.clone(),
+                    )),
+                );
+                lazy_load::ShardLoadState::Lazy(lazy_load::LazyLoadState::new(
+                    pinned_policy.clone(),
+                    enabled_keyspaces,
+                    shard_load_concurrency_limit,
+                ))
+            }
+            LoadShardsMode::EagerAll => lazy_load::ShardLoadState::Eager,
+        };
+
         let mut worker = Self {
             config,
             ctx,
@@ -291,6 +358,7 @@ impl ReplicationWorker {
             wal_fetcher: None,
             pending_wals_batch: None,
             incr_scan_concurrency_limit,
+            shard_load_state,
             working_dir: worker_dir,
             stop: false,
             force_stop,
@@ -315,7 +383,9 @@ impl ReplicationWorker {
         let security_mgr = worker.ctx.pd.get_security_mgr();
         let service = ReplicationService::new(
             worker.merged_engine.get_kv(),
+            worker.merged_engine.get_raft(),
             tx.clone(),
+            load_shards_mode,
             runtime.handle().clone(),
             worker.pd_endpoints.clone(),
             worker.ctx.security_config.as_ref().clone(),
@@ -493,6 +563,27 @@ impl ReplicationWorker {
                 let res = self.handle_load_keyspace_shard_metas(keyspace_id);
                 cb(res);
             }
+            CdcMsg::LoadRegionShardMeta { region_id, cb } => {
+                let res = self.handle_load_region_shard_meta(region_id);
+                cb(res);
+            }
+            CdcMsg::LoadRegionShard {
+                region_id,
+                attempt_token,
+                prepare_res,
+                permit,
+                compact_guard,
+            } => {
+                tikv_util::set_current_region(region_id);
+                let res = self.handle_load_region_shard(
+                    region_id,
+                    attempt_token,
+                    prepare_res,
+                    permit,
+                    compact_guard,
+                );
+                self.handle_result(res, "load_region_shard");
+            }
             CdcMsg::RemoveKeyspace {
                 keyspace_id,
                 force,
@@ -587,6 +678,18 @@ impl ReplicationWorker {
             } => {
                 tikv_util::set_current_region(region_id);
                 self.handle_applied_admin(region_id, region_version, admin);
+            }
+            CdcMsg::RegionDestroyed {
+                region_id,
+                region_version,
+            } => {
+                tikv_util::set_current_region(region_id);
+                self.handle_region_destroyed(region_id, region_version);
+            }
+            CdcMsg::EnsurePinnedShardLoaded { region_id, trigger } => {
+                tikv_util::set_current_region(region_id);
+                let res = self.handle_ensure_pinned_shard_loaded(region_id, trigger);
+                self.handle_result(res, "ensure_pinned_shard_loaded");
             }
             CdcMsg::RemoveTask {
                 keyspace_id,
@@ -742,10 +845,28 @@ impl ReplicationWorker {
     // 6. Spawn register handler.
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
         let region_id = request.region_id;
-        let Some(shard) = self.merged_engine.get_kv().get_shard(request.region_id) else {
-            self.send_region_not_found(conn_id, &request);
-            return Ok(());
-        };
+        if let Some(shard) = self.merged_engine.get_kv().get_shard(region_id) {
+            return self.handle_register_with_shard(request, conn_id, shard);
+        }
+
+        match &self.shard_load_state {
+            lazy_load::ShardLoadState::Eager => {
+                self.send_region_not_found(conn_id, &request);
+                Ok(())
+            }
+            lazy_load::ShardLoadState::Lazy(_) => {
+                self.handle_register_lazy_missing_shard(request, conn_id)
+            }
+        }
+    }
+
+    fn handle_register_with_shard(
+        &mut self,
+        request: ChangeDataRequest,
+        conn_id: ConnId,
+        shard: Arc<kvengine::Shard>,
+    ) -> Result<()> {
+        let region_id = request.region_id;
         let request_ver = request.get_region_epoch().get_version();
         if shard.ver != request_ver {
             self.send_epoch_not_match(conn_id, &request);
@@ -857,15 +978,28 @@ impl ReplicationWorker {
         }
 
         // Check if all transactions with `start_ts <= checkpoint_ts` have been
-        // committed.
-        let resolved_ts = delegate.resolver.as_ref().and_then(|x| x.resolved_ts());
-        let checkpoint_resolved = resolved_ts
-            .is_some_and(|resolved_ts| request.checkpoint_ts <= resolved_ts.into_inner());
+        // seen (committed or prewritten). Prefer merged_engine `safe_target_ts`.
+        // When it is unavailable (region is not synced), fall back to resolver
+        // `resolved_ts`.
+        let safe_target_ts = self
+            .merged_engine
+            .get_region_progress(region_id)
+            .and_then(|progress| progress.get_safe_target_ts());
+        let resolved_ts = delegate
+            .resolver
+            .as_ref()
+            .and_then(|resolver| resolver.resolved_ts());
+        if let (Some(safe_target_ts), Some(resolved_ts)) = (safe_target_ts, resolved_ts) {
+            debug_assert!(resolved_ts <= safe_target_ts);
+        }
+        let seen_up_to_ts = safe_target_ts.or(resolved_ts);
+        let can_initialize = seen_up_to_ts
+            .is_some_and(|seen_up_to_ts| request.checkpoint_ts <= seen_up_to_ts.into_inner());
 
         let (init_id, init_alive_opt) = match delegate.requests.add(
             &request,
             conn_id,
-            checkpoint_resolved,
+            can_initialize,
         ) {
             Ok(init_id) => init_id,
             Err(current_state) => {
@@ -877,7 +1011,7 @@ impl ReplicationWorker {
 
         // `init_alive_opt` is `Some` when state is `Initializing`.
         if let Some(init_alive) = init_alive_opt {
-            debug_assert!(checkpoint_resolved);
+            debug_assert!(can_initialize);
             let mut register_handler = RegisterHandler::new(
                 conn_id,
                 &request,
@@ -893,7 +1027,10 @@ impl ReplicationWorker {
                 .spawn(async move { register_handler.handle_register().await });
         } else {
             info!("{} cdc register: blocked", tag;
-                "req" => ?request, "conn" => ?conn_id, "resolved_ts" => ?resolved_ts);
+                "req" => ?request,
+                "conn" => ?conn_id,
+                "safe_target_ts" => ?safe_target_ts,
+                "resolved_ts" => ?resolved_ts);
         }
         Ok(())
     }
@@ -1130,6 +1267,7 @@ impl ReplicationWorker {
 
     fn handle_deregister_conn(&mut self, conn_id: ConnId) {
         info!("deregister conn"; "conn" => ?conn_id);
+        self.remove_pending_registers_for_conn(conn_id);
         self.conns.remove(&conn_id);
         if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
             for region_id in conn_regions {
@@ -1145,6 +1283,7 @@ impl ReplicationWorker {
 
     fn handle_deregister_request(&mut self, conn_id: ConnId, request_id: RequestId) {
         info!("deregister request"; "conn" => ?conn_id, "request" => %request_id);
+        self.remove_pending_registers_for_request(conn_id, request_id);
         let mut remove_regions = vec![];
         if let Some(conn_regions) = self.conn_regions.get_mut(&conn_id) {
             let sink = self.conns.get(&conn_id).map(|c| c.get_sink());
@@ -1171,6 +1310,7 @@ impl ReplicationWorker {
         err_event: Option<cdcpb::Error>,
     ) {
         info!("deregister request"; "conn" => ?conn_id, "request" => %request_id, "region" => region_id);
+        self.remove_pending_register_for_region(region_id, conn_id, request_id);
         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
             let sink = self.conns.get(&conn_id).map(|c| c.get_sink());
             delegate.unsubscribe(conn_id, request_id, sink, err_event);
@@ -1267,7 +1407,9 @@ impl ReplicationWorker {
                             .or_default()
                             .push(region_id);
                         req_info.resolved_ts = ts;
-                    } else if let Some(init_id) = req_info.state.can_resume_by_resolved_ts(ts) {
+                    } else if let Some(init_id) =
+                        req_info.state.can_resume_by_safe_target_ts(safe_target_ts)
+                    {
                         resume_reqs.push((*req_key, init_id));
                     }
                 }
@@ -1521,64 +1663,168 @@ impl ReplicationWorker {
             >= self.config.sync_interval.as_millis()
     }
 
+    fn collect_report_regions(
+        keyspace_id: u32,
+        start_enc: &[u8],
+        end_enc: &[u8],
+        region_info_accessor: &RegionInfoAccessor,
+        limit: usize,
+    ) -> CollectRegions {
+        if limit == 0 {
+            return CollectRegions {
+                regions: vec![],
+                last_end_key: None,
+            };
+        }
+
+        // `seek_region` requires a `'static` callback, so collect via a shared buffer.
+        let range_end_key = end_enc.to_vec();
+        let collected = Arc::new(std::sync::Mutex::new(CollectRegions {
+            regions: Vec::with_capacity(limit),
+            last_end_key: None,
+        }));
+        let collected_handle = Arc::clone(&collected);
+        if let Err(err) = region_info_accessor.seek_region(
+            start_enc,
+            Box::new(move |regions| {
+                const MAX_WARN_LOG: usize = 10;
+                let mut collected = collected_handle.lock().unwrap();
+                let mut err_count = 0;
+                for info in regions {
+                    let region = &info.region;
+                    if !is_region_initialized(region) {
+                        continue;
+                    }
+                    if region.get_start_key() >= range_end_key.as_slice() {
+                        break;
+                    }
+
+                    let (start_key, end_key) = match trim_keyspace_prefix_for_encoded_range(
+                        &region.start_key,
+                        &region.end_key,
+                    ) {
+                        Ok((got_keyspace_id, start_key, end_key))
+                            if got_keyspace_id == keyspace_id =>
+                        {
+                            (start_key, end_key)
+                        }
+                        Ok(_) => {
+                            // Skip keyspace mismatch.
+                            continue;
+                        }
+                        Err(err) => {
+                            if err_count < MAX_WARN_LOG {
+                                err_count += 1;
+                                warn!(
+                                    "report_regions_loop: invalid region keys";
+                                    "keyspace" => keyspace_id,
+                                    "region" => ?region,
+                                    "err" => ?err,
+                                );
+                            }
+                            continue;
+                        }
+                    };
+                    let report_region = metapb::Region {
+                        id: region.get_id(),
+                        start_key,
+                        end_key,
+                        region_epoch: region.region_epoch.clone(),
+                        peers: region.peers.clone(),
+                        ..Default::default()
+                    };
+                    collected.regions.push(report_region);
+
+                    if collected.regions.len() >= limit {
+                        if !region.end_key.is_empty() {
+                            collected.last_end_key = Some(region.end_key.clone());
+                        }
+                        break;
+                    }
+                }
+            }),
+        ) {
+            warn!("report_regions_loop: seek_region failed"; "keyspace" => keyspace_id, "err" => ?err);
+            return CollectRegions {
+                regions: vec![],
+                last_end_key: None,
+            };
+        }
+
+        match Arc::try_unwrap(collected) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_else(|err| err.into_inner()),
+            Err(arc) => arc.lock().unwrap().clone(), // Should not happen.
+        }
+    }
+
     async fn report_regions_loop(
         keyspace_id: u32,
-        raft: RfEngine,
-        kv: Engine,
+        merged_store_id: u64,
+        region_info_accessor: RegionInfoAccessor,
         rep_pd_cli: Arc<dyn PdClient>,
         interval: Duration,
     ) {
-        let merged_store_id = raft.get_engine_id();
+        const REPORT_REGIONS_BATCH: usize = 1024;
+
         let handle_heartbeat_resp =
             Self::handle_heartbeat_response(merged_store_id, keyspace_id, rep_pd_cli.clone());
         tikv_util::defer!({
             handle_heartbeat_resp.abort();
         });
 
+        let (start_raw, end_raw) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let start_enc = codec::bytes::encode_bytes(&start_raw);
+        let end_enc = codec::bytes::encode_bytes(&end_raw);
+
         // run a loop to report regions in case that the rep pd is restarted and lost
         // the region leader.
         loop {
             let start = Instant::now();
-            let keyspace_shards = kv.get_keyspace_shards(keyspace_id).unwrap_or_default();
-            if keyspace_shards.is_empty() {
-                // keyspace shards not found means the keyspace is removed.
-                return;
-            }
-            for region_id in keyspace_shards.iter().map(|r| *r) {
-                let Some(mut region_local_state) =
-                    rfstore::store::load_last_peer_state(&raft, region_id)
-                else {
-                    // The region may have been merged.
-                    continue;
-                };
-                let tag = ShardTag::from_region(None, region_local_state.get_region());
-                if peer_is_skippable(&region_local_state) {
-                    debug!("{} report_region: skip", tag);
-                    continue;
-                }
-
-                let mut region = region_local_state.take_region();
-                region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
-                region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
-                debug!("{} report_region", tag; "region" => ?region);
-
-                let leader = region.get_peers()[0].clone();
-                let mut stats = RegionStat::default();
-                stats.approximate_kv_size = 100 * 1024 * 1024;
-                stats.approximate_keys = 1000000;
-                stats.approximate_size = 100 * 1024 * 1024;
-                let res = rep_pd_cli
-                    .region_heartbeat(1, region, leader, stats, None, None)
-                    .await;
-                if let Err(err) = res {
-                    if kv.get_keyspace_shards(keyspace_id).is_none() {
-                        // The keyspace has been removed.
-                        return;
+            let mut from = start_enc.clone();
+            while from.as_slice() < end_enc.as_slice() {
+                let batch = Self::collect_report_regions(
+                    keyspace_id,
+                    &from,
+                    &end_enc,
+                    &region_info_accessor,
+                    REPORT_REGIONS_BATCH,
+                );
+                for region in batch.regions {
+                    if region.get_peers().is_empty() {
+                        // Redundant check for safety.
+                        // collect_report_regions have filtered out uninitialized regions.
+                        debug_assert!(false);
+                        continue;
                     }
-                    warn!("{} report_region failed: {:?}", tag, err);
-                    continue;
+                    let tag = ShardTag::from_region(None, &region);
+                    debug!("{} report_region", tag; "region" => ?region);
+
+                    let leader = region.get_peers()[0].clone();
+                    let mut stats = RegionStat::default();
+                    stats.approximate_kv_size = 100 * 1024 * 1024;
+                    stats.approximate_keys = 1000000;
+                    stats.approximate_size = 100 * 1024 * 1024;
+                    let res = rep_pd_cli
+                        .region_heartbeat(1, region, leader, stats, None, None)
+                        .await;
+                    if let Err(err) = res {
+                        warn!("{} report_region failed: {:?}", tag, err);
+                    }
                 }
+
+                let Some(next_start_key) = batch.last_end_key else {
+                    break;
+                };
+                if next_start_key.as_slice() <= from.as_slice() {
+                    warn!("report_regions_loop: next_start_key did not advance";
+                        "keyspace" => keyspace_id,
+                        "from" => ?from,
+                        "next" => ?next_start_key);
+                    break;
+                }
+                from = next_start_key;
             }
+
             let elapsed = start.saturating_elapsed();
             tokio::time::sleep(interval.saturating_sub(elapsed)).await;
         }
@@ -1667,18 +1913,23 @@ impl ReplicationWorker {
 
         let mut region_local_state = rfstore::store::load_last_peer_state(raft, region_id)?;
         let mut region = region_local_state.take_region();
-        region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
-        region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
+        let (start_key, end_key) = match trim_keyspace_prefix_for_encoded_range(
+            region.get_start_key(),
+            region.get_end_key(),
+        ) {
+            Ok((_keyspace_id, start_key, end_key)) => (start_key, end_key),
+            Err(err) => {
+                warn!(
+                    "get_region_for_rep: trim_keyspace_prefix_range failed";
+                    "region" => ?region,
+                    "err" => ?err,
+                );
+                return None;
+            }
+        };
+        region.set_start_key(start_key);
+        region.set_end_key(end_key);
         Some(region)
-    }
-
-    fn trim_keyspace_prefix(mut region_key: &[u8]) -> Vec<u8> {
-        let raw_key = codec::bytes::decode_bytes(&mut region_key, false).unwrap();
-        if raw_key.len() == 4 {
-            vec![]
-        } else {
-            codec::bytes::encode_bytes(&raw_key[4..])
-        }
     }
 
     fn handle_add_keyspace(
@@ -1720,6 +1971,7 @@ impl ReplicationWorker {
         let runtime = self.runtime.handle().clone();
         let scheduler = self.scheduler();
         let kv = self.merged_engine.kv.clone();
+        let lazy_load_shards = matches!(self.shard_load_state, lazy_load::ShardLoadState::Lazy(_));
         // Pause meta pack compaction during prepare shards. Otherwise, the prepared
         // files may be compacted before load shards into kvengine.
         let meta_pack_compact_keeper = self.merged_engine.get_meta_pack_compact_keeper();
@@ -1749,16 +2001,23 @@ impl ReplicationWorker {
                 let scheduler = scheduler.clone();
                 let kv = kv.clone();
                 let prepare_res = runtime
-                    .spawn_blocking(move || {
+                    .spawn_blocking(move || -> Result<()> {
                         let mut metas = HashMap::default();
-                        Self::prepare_keyspace_shard_metas(
+                        let scope = Self::prepare_keyspace_shard_metas(
                             keyspace_id,
                             &scheduler,
                             &kv,
                             &mut metas,
                         )?;
                         // Prepare again in case some shards are changed during last prepare.
-                        Self::prepare_keyspace_shard_metas(keyspace_id, &scheduler, &kv, &mut metas)
+                        let scope2 = Self::prepare_keyspace_shard_metas(
+                            keyspace_id,
+                            &scheduler,
+                            &kv,
+                            &mut metas,
+                        )?;
+                        debug_assert_eq!(scope, scope2);
+                        Ok(())
                     })
                     .await;
                 match prepare_res {
@@ -1785,6 +2044,7 @@ impl ReplicationWorker {
                 let end_time = Instant::now_coarse();
                 info!("add_keyspace: {:?}", &res;
                     "keyspace" => keyspace_id,
+                    "lazy_load_shards" => lazy_load_shards,
                     "takes" => ?end_time.saturating_duration_since(start_time),
                     "start_svc" => ?prepare_time.saturating_duration_since(start_time),
                     "prepare" => ?load_shards_time.saturating_duration_since(prepare_time),
@@ -1800,19 +2060,44 @@ impl ReplicationWorker {
         }));
     }
 
-    fn upsert_keyspace_shard_metas(
+    fn load_keyspace_shard_metas_via_scheduler(
         keyspace_id: u32,
         scheduler: &ReplicationScheduler,
-        metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
-    ) -> Result<()> {
+    ) -> Result<KeyspaceShardMetas> {
         let (cb, fut) = tikv_util::mpsc::paired_callback();
         scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb });
-        let new_metas = fut
-            .recv()
+        fut.recv()
             .map_err(|_| -> Error { box_err!("load keyspace metas canceled") })?
-            .map_err(|e| -> Error { box_err!("load keyspace metas failed: {:?}", e) })?;
+            .map_err(|e| -> Error { box_err!("load keyspace metas failed: {:?}", e) })
+    }
 
-        for (region_id, meta) in new_metas {
+    fn load_region_shard_meta_via_scheduler(
+        region_id: u64,
+        scheduler: &ReplicationScheduler,
+    ) -> Result<ShardMeta> {
+        let (cb, fut) = tikv_util::mpsc::paired_callback();
+        scheduler.schedule(CdcMsg::LoadRegionShardMeta { region_id, cb });
+        fut.recv()
+            .map_err(|_| -> Error { box_err!("load region {} shard meta canceled", region_id) })?
+            .map_err(|e| -> Error {
+                box_err!("load region {} shard meta failed: {:?}", region_id, e)
+            })
+    }
+
+    fn retain_and_diff_shard_metas(
+        metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
+        latest: StdHashMap<u64 /* region_id */, ShardMeta>,
+    ) {
+        if latest.is_empty() {
+            metas.clear();
+            return;
+        }
+
+        // Retain only ids that still exist in the latest scoped meta set.
+        metas.retain(|region_id, _| latest.contains_key(region_id));
+
+        // Diff: keep only new/changed metas; drop unchanged.
+        for (region_id, meta) in latest {
             match metas.entry(region_id) {
                 Entry::Vacant(e) => {
                     e.insert(meta);
@@ -1828,8 +2113,6 @@ impl ReplicationWorker {
                 }
             }
         }
-
-        Ok(())
     }
 
     fn prepare_keyspace_shard_metas(
@@ -1837,24 +2120,32 @@ impl ReplicationWorker {
         scheduler: &ReplicationScheduler,
         kv: &Engine,
         metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
-    ) -> Result<()> {
+    ) -> Result<KeyspaceShardMetaScope> {
         let start_time = Instant::now_coarse();
-        Self::upsert_keyspace_shard_metas(keyspace_id, scheduler, metas)?;
+        let KeyspaceShardMetas {
+            scope,
+            metas: latest,
+        } = Self::load_keyspace_shard_metas_via_scheduler(keyspace_id, scheduler)?;
+        let load_time = Instant::now_coarse();
+
+        Self::retain_and_diff_shard_metas(metas, latest);
 
         let prepare_time = Instant::now_coarse();
         if !metas.is_empty() {
-            kv.prepare_shards(metas)
-                .map_err(|e| -> Error { box_err!("prepare keyspace metas failed: {:?}", e) })?;
+            kv.prepare_shards(metas).map_err(|e| -> Error {
+                box_err!("prepare keyspace {} metas failed: {:?}", scope.label(), e)
+            })?;
         }
 
         let end_time = Instant::now_coarse();
         info!("prepare_keyspace_shard_metas";
             "keyspace" => keyspace_id,
+            "scope" => scope.label(),
             "count" => metas.len(),
-            "load" => ?prepare_time.saturating_duration_since(start_time),
+            "load" => ?load_time.saturating_duration_since(start_time),
             "prepare" => ?end_time.saturating_duration_since(prepare_time),
         );
-        Ok(())
+        Ok(scope)
     }
 
     fn handle_load_keyspace_shards(
@@ -1864,16 +2155,22 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let mut states = HashMap::default();
         states.insert(keyspace_id, Bytes::new());
-        self.merged_engine.load_shards(&states)?;
+        self.merged_engine.load_shards_for_load_mode(&states)?;
 
         let states = task_service.get_states().marshal();
         let rep_pd_cli = task_service.get_pd_client();
-        let raft = self.merged_engine.get_raft();
-        let kv = self.merged_engine.get_kv();
+        let merged_store_id = self.ctx.config.merged_store_id;
+        let region_info_accessor = self.merged_engine.get_region_info_accessor();
         let interval = self.config.report_region_interval.0;
         let report_loop = self.runtime.spawn(async move {
-            Self::report_regions_loop(keyspace_id, raft.clone(), kv.clone(), rep_pd_cli, interval)
-                .await
+            Self::report_regions_loop(
+                keyspace_id,
+                merged_store_id,
+                region_info_accessor,
+                rep_pd_cli,
+                interval,
+            )
+            .await
         });
         let ks = Keyspace {
             service: task_service,
@@ -1887,18 +2184,38 @@ impl ReplicationWorker {
             );
         }
         self.keyspaces.insert(keyspace_id, ks);
+        if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
+            state.enabled_keyspaces.insert(keyspace_id);
+        }
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
         Ok(())
     }
 
-    fn handle_load_keyspace_shard_metas(
-        &mut self,
-        keyspace_id: u32,
-    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
+    fn handle_load_keyspace_shard_metas(&mut self, keyspace_id: u32) -> Result<KeyspaceShardMetas> {
         self.merged_engine
-            .load_keyspace_shard_metas(keyspace_id)
+            .load_keyspace_shard_metas_for_load_mode(keyspace_id)
             .map_err(Into::into)
+    }
+
+    fn handle_load_region_shard_meta(&mut self, region_id: u64) -> Result<ShardMeta> {
+        let raft = self.merged_engine.get_raft();
+        let merged_store_id = self.merged_store_id();
+        let Some(meta) =
+            rfstore::store::peer_storage::load_engine_meta(&raft, merged_store_id, region_id)
+        else {
+            return Err(Error::MergedEngineError(
+                merged_engine::Error::ShardMetaNotReady(region_id),
+            ));
+        };
+        if meta.id != region_id {
+            return Err(Error::OtherError(box_err!(
+                "load region shard meta: meta id mismatch, expect {}, got {}",
+                region_id,
+                meta.id
+            )));
+        }
+        Ok(meta)
     }
 
     // Use force with caution: it should only be used after confirming TiCDC has
@@ -1936,6 +2253,9 @@ impl ReplicationWorker {
                 e.remove()
             }
         };
+        if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
+            state.enabled_keyspaces.remove(&keyspace_id);
+        }
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
             sp_mgr.remove_keyspace(keyspace_id);
         }
@@ -2094,15 +2414,6 @@ impl ReplicationWorker {
             info!("{} handle_applied_admin: region is merged", tag);
         }
 
-        if admin.has_commit_merge() {
-            let source_region = admin.get_commit_merge().get_source();
-            info!("{} handle_applied_admin: remove source region of merge", tag; "source" => ?source_region);
-
-            let mut error = cdcpb::Error::new();
-            error.mut_region_not_found().set_region_id(source_region.id);
-            self.remove_stale_delegate(tag, source_region.id, error);
-        }
-
         let mut error = cdcpb::Error::new();
         if let Some(rep_region) = rep_region_opt {
             error
@@ -2114,6 +2425,21 @@ impl ReplicationWorker {
         }
 
         self.remove_stale_delegate(tag, region_id, error);
+    }
+
+    fn handle_region_destroyed(&mut self, region_id: u64, region_version: u64) {
+        let tag = self.get_region_tag(region_id, region_version);
+        info!("{} handle_region_destroyed", tag);
+
+        self.handle_region_destroyed_in_lazy_state(region_id);
+
+        let mut error = cdcpb::Error::new();
+        error.mut_region_not_found().set_region_id(region_id);
+        if self.region_delegates.contains_key(&region_id) {
+            self.remove_stale_delegate(tag, region_id, error);
+        } else {
+            self.remove_region(region_id);
+        }
     }
 
     fn remove_stale_delegate(&mut self, tag: ShardTag, region_id: u64, error: cdcpb::Error) {
@@ -2142,6 +2468,9 @@ impl ReplicationWorker {
         self.region_delegates.remove(&region_id);
         for conn_regions in self.conn_regions.values_mut() {
             conn_regions.remove(&region_id);
+        }
+        if let lazy_load::ShardLoadState::Lazy(state) = &mut self.shard_load_state {
+            state.remove_region(region_id);
         }
     }
 
@@ -2172,6 +2501,11 @@ impl ReplicationWorker {
         REP_SYNC_WAL_TS_LAG.set(lag as i64);
         let lag_in_secs = lag as f64 / 1000.0;
         REP_SYNC_WAL_TS_LAG_HISTOGRAM.observe(lag_in_secs);
+
+        REP_LOADED_SHARDS.set(self.merged_engine.get_kv().shard_count() as i64);
+        if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
+            state.report_metrics();
+        }
     }
 }
 
@@ -2188,6 +2522,12 @@ impl ReplicationWorker {
         let delegate = self.region_delegates.get_mut(&region_id)?;
         delegate.mut_blocked_request(conn_id, request_id, init_id)
     }
+}
+
+#[derive(Clone)]
+struct CollectRegions {
+    regions: Vec<metapb::Region>,
+    last_end_key: Option<Vec<u8>>,
 }
 
 struct RegisterHandler {
@@ -2376,7 +2716,8 @@ impl RegisterHandler {
         };
 
         // Use `send_all` for back-pressure.
-        if let Err(e) = self.sink.send_all(events).await {
+        let truncated = Arc::new(AtomicBool::new(false));
+        if let Err(e) = self.sink.send_all(events, truncated).await {
             return Err(Error::CdcError(cdc::Error::Sink(e)));
         }
 
@@ -2565,6 +2906,9 @@ impl Keyspace {
 
 #[cfg(test)]
 mod tests {
+    use raft::StateRole;
+    use raftstore::RegionInfo;
+
     use super::*;
 
     #[test]
@@ -2607,5 +2951,132 @@ mod tests {
                 r#"{"changefeed_id":"cf1","sink_uri":"sink","a":1,"b":"b","start_ts":500}"#
             );
         }
+    }
+
+    fn encode_keyspace_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
+        let mut raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        raw.extend_from_slice(suffix);
+        codec::bytes::encode_bytes(&raw)
+    }
+
+    fn decode_encoded_key(encoded: &[u8]) -> Vec<u8> {
+        let mut slice = encoded;
+        codec::bytes::decode_bytes(&mut slice, false).unwrap()
+    }
+
+    fn new_region(region_id: u64, start_key: Vec<u8>, end_key: Vec<u8>) -> metapb::Region {
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.set_start_key(start_key);
+        region.set_end_key(end_key);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(region_id);
+        peer.set_store_id(1);
+        region.set_peers(vec![peer].into());
+        region
+    }
+
+    #[test]
+    fn test_collect_report_regions_trims_keyspace_prefix() {
+        let keyspace_id = 10;
+        let regions = vec![
+            RegionInfo::new(
+                new_region(
+                    1,
+                    encode_keyspace_key(keyspace_id, b"a"),
+                    encode_keyspace_key(keyspace_id, b"m"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+            RegionInfo::new(
+                new_region(
+                    2,
+                    encode_keyspace_key(keyspace_id, b"m"),
+                    encode_keyspace_key(keyspace_id, b"z"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+            RegionInfo::new(
+                new_region(
+                    3,
+                    encode_keyspace_key(keyspace_id + 1, b"a"),
+                    encode_keyspace_key(keyspace_id + 1, b"b"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+        ];
+        let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
+        let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+        let end_enc =
+            codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+
+        let batch = ReplicationWorker::collect_report_regions(
+            keyspace_id,
+            &start_enc,
+            &end_enc,
+            &accessor,
+            16,
+        );
+        assert!(batch.last_end_key.is_none());
+        let reported = batch.regions;
+        assert_eq!(reported.len(), 2);
+
+        let mut by_id = std::collections::HashMap::new();
+        for region in reported {
+            by_id.insert(region.get_id(), region);
+        }
+        let region1 = by_id.get(&1).unwrap();
+        assert_eq!(decode_encoded_key(region1.get_start_key()), b"a");
+        assert_eq!(decode_encoded_key(region1.get_end_key()), b"m");
+
+        let region2 = by_id.get(&2).unwrap();
+        assert_eq!(decode_encoded_key(region2.get_start_key()), b"m");
+        assert_eq!(decode_encoded_key(region2.get_end_key()), b"z");
+    }
+
+    #[test]
+    fn test_collect_report_regions_paginates_with_last_end_key() {
+        let keyspace_id = 11;
+        let regions = vec![
+            RegionInfo::new(
+                new_region(
+                    1,
+                    encode_keyspace_key(keyspace_id, b"a"),
+                    encode_keyspace_key(keyspace_id, b"m"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+            RegionInfo::new(
+                new_region(
+                    2,
+                    encode_keyspace_key(keyspace_id, b"m"),
+                    encode_keyspace_key(keyspace_id, b"z"),
+                ),
+                StateRole::Leader,
+                0,
+            ),
+        ];
+        let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
+        let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+        let end_enc =
+            codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+
+        let batch = ReplicationWorker::collect_report_regions(
+            keyspace_id,
+            &start_enc,
+            &end_enc,
+            &accessor,
+            1,
+        );
+        assert_eq!(batch.regions.len(), 1);
+        assert_eq!(batch.regions[0].get_id(), 1);
+        assert_eq!(
+            batch.last_end_key,
+            Some(encode_keyspace_key(keyspace_id, b"m"))
+        );
     }
 }

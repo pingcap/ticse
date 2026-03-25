@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -19,6 +20,7 @@ use tikv_util::{
     time::{ThreadReadId, monotonic_raw_now},
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 
 use crate::{
     Error, RaftRouter, Result,
@@ -34,6 +36,7 @@ pub enum ReadProgress {
     AppliedIndexTerm(u64),
     LeaderLease(RemoteLease),
     RegionBuckets(Arc<BucketMeta>),
+    Region(Arc<metapb::Region>),
 }
 
 impl ReadProgress {
@@ -51,6 +54,10 @@ impl ReadProgress {
 
     pub fn region_buckets(bucket_meta: Arc<BucketMeta>) -> ReadProgress {
         ReadProgress::RegionBuckets(bucket_meta)
+    }
+
+    pub fn region(region: metapb::Region) -> ReadProgress {
+        ReadProgress::Region(Arc::new(region))
     }
 }
 
@@ -153,6 +160,7 @@ pub struct ReadDelegate {
 
     pub txn_ext: Arc<TxnExt>,
     pub bucket_meta: Option<Arc<BucketMeta>>,
+    pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
 }
 
 impl ReadDelegate {
@@ -170,6 +178,7 @@ impl ReadDelegate {
             last_valid_ts: Timespec::new(0, 0),
             txn_ext: peer.txn_ext.clone(),
             bucket_meta: peer.buckets.as_ref().map(|b| b.meta.clone()),
+            txn_extra_op: peer.txn_extra_op.clone(),
         })
     }
 
@@ -196,6 +205,9 @@ impl ReadDelegate {
             ReadProgress::RegionBuckets(bucket_meta) => {
                 self.bucket_meta = Some(bucket_meta);
             }
+            ReadProgress::Region(region) => {
+                self.region = region;
+            }
         }
     }
 
@@ -215,6 +227,24 @@ impl ReadDelegate {
         }
         false
     }
+
+    /// Used in some external tests.
+    pub fn mock(region_id: u64) -> Self {
+        let mut region: metapb::Region = Default::default();
+        region.set_id(region_id);
+        ReadDelegate {
+            region: Arc::new(region),
+            peer_id: 1,
+            store_id: 1,
+            term: 1,
+            applied_index_term: 1,
+            leader_lease: None,
+            last_valid_ts: Timespec::new(0, 0),
+            txn_extra_op: Default::default(),
+            txn_ext: Default::default(),
+            bucket_meta: None,
+        }
+    }
 }
 
 pub struct LocalReader {
@@ -228,10 +258,14 @@ impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
         if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
             if snap.get_version() == region_ver {
-                return Ok(RegionSnapshot::from_snapshot(
-                    snap,
-                    self.kv_engine.get_value_cache(),
-                ));
+                let extra_op = self
+                    .get_delegate(region_id)
+                    .map(|d| d.txn_extra_op.load())
+                    .unwrap_or(TxnExtraOp::Noop);
+                let mut snapshot =
+                    RegionSnapshot::from_snapshot(snap, self.kv_engine.get_value_cache(), None);
+                snapshot.txn_extra_op = extra_op;
+                return Ok(snapshot);
             }
         }
         Err(Error::StaleCommand)
@@ -358,9 +392,17 @@ impl LocalReader {
                     }
                     _ => unreachable!(),
                 };
+                cb.read_tracker().map(|tracker| {
+                    GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                        t.metrics.local_read = true;
+                    })
+                });
+
+                response.txn_extra_op = delegate.txn_extra_op.load();
                 cmd_resp::bind_term(&mut response.response, delegate.term);
                 if let Some(snap) = response.snapshot.as_mut() {
                     snap.txn_ext = Some(delegate.txn_ext.clone());
+                    snap.txn_extra_op = response.txn_extra_op;
                     snap.bucket_meta = delegate.bucket_meta.clone();
                 }
                 cb.invoke_read(response);

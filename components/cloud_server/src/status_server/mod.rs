@@ -1,7 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
-mod profile;
-
 use std::{
     borrow::Cow,
     convert::TryInto,
@@ -14,6 +12,7 @@ use std::{
 };
 
 use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
+use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
 use concurrency_manager::ConcurrencyManager;
@@ -49,7 +48,6 @@ use kvproto::{
 };
 use online_config::OnlineConfig;
 use pd_client::PdClient;
-use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use raftstore::{RegionInfo, RegionInfoAccessor, coprocessor::RegionInfoProvider};
@@ -83,8 +81,9 @@ use tikv_util::{
     init_task_local_sync,
     logger::set_log_level,
     metrics::{dump, dump_to},
+    shutdown_runtimes,
     store::find_peer,
-    sys::thread::ThreadBuildWrapper,
+    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
 };
@@ -104,7 +103,7 @@ use crate::{
     tikv_util::codec::number::NumberEncoder,
 };
 
-mod metrics;
+pub(crate) mod metrics;
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
 
@@ -333,37 +332,53 @@ impl StatusServer {
         raft_state
     }
 
+    #[cfg(not(test))]
+    fn dump_heap_profile_pprof_bytes() -> std::result::Result<Vec<u8>, String> {
+        memory_profile::dump_heap_profile_pprof()
+    }
+
+    #[cfg(test)]
+    fn dump_heap_profile_pprof_bytes() -> std::result::Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
+    #[cfg(not(test))]
+    fn dump_heap_profile_svg_bytes() -> std::result::Result<Vec<u8>, String> {
+        memory_profile::dump_heap_profile_svg()
+    }
+
+    #[cfg(test)]
+    fn dump_heap_profile_svg_bytes() -> std::result::Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
     pub fn dump_heap_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
-        let use_jeprof = query_pairs.get("jeprof").map(|x| x.as_ref()) == Some("true");
-        if use_jeprof {
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "jeprof=true is not supported on CSE",
-            ));
-        }
-
-        let result = {
-            let file = match dump_one_heap_profile() {
-                Ok(file) => file,
-                Err(e) => return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, e)),
-            };
-            let path = file.path();
-            read_file(path.to_string_lossy().as_ref())
-            // Note: file, which is a NamedTempFile, is supposed to be unlinked
-            // when it is dropped here.
+        let use_svg = query_pairs.get("svg").map(|x| x.as_ref()) == Some("true");
+        let result = if use_svg {
+            Self::dump_heap_profile_svg_bytes()
+        } else {
+            Self::dump_heap_profile_pprof_bytes()
         };
 
         match result {
             Ok(body) => {
                 info!("dump or get heap profile successfully");
+                let file_name = if use_svg {
+                    "profile.svg"
+                } else {
+                    "profile.pprof"
+                };
                 let mut response = Response::builder()
                     .header("X-Content-Type-Options", "nosniff")
-                    .header("Content-Disposition", "attachment; filename=\"profile\"")
+                    .header(
+                        "Content-Disposition",
+                        format!("attachment; filename=\"{}\"", file_name),
+                    )
                     .header("Content-Length", body.len());
-                response = if use_jeprof {
+                response = if use_svg {
                     response.header("Content-Type", mime::IMAGE_SVG.to_string())
                 } else {
                     response.header("Content-Type", mime::APPLICATION_OCTET_STREAM.to_string())
@@ -735,7 +750,7 @@ impl StatusServer {
             .and_then(|s| u64::from_str(s).ok());
 
         let (cb, fut) = paired_future_callback();
-        let callback = Callback::Read(Box::new(move |res| {
+        let callback = Callback::read(Box::new(move |res| {
             cb(res);
         }));
         router.send_casual_msg(
@@ -829,7 +844,7 @@ impl StatusServer {
                 };
                 let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
                 let region_snapshot =
-                    RegionSnapshot::from_snapshot(snap_access.clone(), engine.get_value_cache());
+                    RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
                 let cloud_store =
                     CloudStore::new(region_snapshot, start_ts, TsSet::default(), true);
                 // Check if the shard contains locks belongs to the ranges. If there is any
@@ -1536,8 +1551,8 @@ impl StatusServer {
     // Note: return 404 when no match region is found.
     async fn major_compact(
         req: Request<Body>,
-        rf: &RfEngine,
         router: &RaftRouter,
+        kvengine: &kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
         info!("major compact request: {:?}", req);
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
@@ -1569,44 +1584,50 @@ impl StatusServer {
                 Ok(region_id) => region_id,
                 Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
             };
-            let region_to_peers = rf.get_region_peer_map();
-            match region_to_peers.get(&region_id) {
-                Some(&peer_id) => {
-                    let cs = load_raft_engine_meta(rf, peer_id);
-                    if cs.is_none() {
-                        return Ok(not_found_resp(
-                            format!("region {} peer {} not exists", region_id, peer_id).as_str(),
-                        ));
-                    }
-                    vec![region_id]
-                }
-                None => {
-                    return Ok(not_found_resp(
-                        format!("region {} not exists", region_id).as_str(),
-                    ));
-                }
+            if kvengine.get_shard(region_id).is_none() {
+                return Ok(not_found_resp(
+                    format!("region {} not exists", region_id).as_str(),
+                ));
             }
+            vec![region_id]
         } else if let Some(keyspace_id) = keyspace_id {
             let keyspace_id = match u32::from_str(keyspace_id) {
                 Ok(keyspace_id) => keyspace_id,
                 Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
             };
-            let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            let Some(keyspace_shards) = kvengine.get_keyspace_shards(keyspace_id) else {
+                return Ok(not_found_resp(
+                    format!("keyspace {} not exists", keyspace_id).as_str(),
+                ));
+            };
+
             if let Some(table_id) = table_id {
                 let table_id = match u64::from_str(table_id) {
                     Ok(table_id) => table_id,
                     Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
                 };
-                prefix.put_u8(b't');
-                prefix.encode_i64(table_id as i64).unwrap();
-            }
-            if let Some(regions) = collect_prefix_regions(rf, &prefix) {
-                regions
-                    .into_iter()
-                    .map(|(_, region_id, ..)| region_id)
+                let mut table_key = Vec::new();
+                table_key.put_u8(b't');
+                table_key.encode_i64(table_id as i64).unwrap();
+                let table_end_key = next_key(&table_key);
+                let table_data_bound = DataBound::new(
+                    InnerKey::from_inner_buf(&table_key),
+                    InnerKey::from_inner_buf(&table_end_key),
+                    false,
+                );
+
+                keyspace_shards
+                    .iter()
+                    .map(|r| *r)
+                    .filter_map(|shard_id| kvengine.get_shard(shard_id))
+                    .filter(|shard| table_data_bound.overlap_bound(shard.data_bound()))
+                    .map(|shard| shard.id)
                     .collect::<Vec<_>>()
             } else {
-                return Ok(not_found_resp("collect none region with prefix"));
+                keyspace_shards
+                    .iter()
+                    .map(|shard_id| *shard_id)
+                    .collect::<Vec<_>>()
             }
         } else {
             return Ok(bad_request_resp("query parameters invalid"));
@@ -1904,6 +1925,50 @@ impl StatusServer {
         u64::from_str(last).ok()
     }
 
+    /// Handle meta request: return file metadata in JSON format.
+    async fn handle_meta(
+        id: u64,
+        file_type: FileType,
+        ctx: &StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let (callback, future) = paired_future_callback();
+        let kvengine = ctx.kvengine.clone();
+        spawn_anonymous_thread_with!(move || {
+            let res = match file_type {
+                FileType::TxnChunk => kvengine.get_txn_chunk_manager().local_chunk_size(id),
+                _ => kvengine.local_file_size(id, file_type),
+            };
+            callback(res)
+        });
+        let res = future.await.unwrap();
+        Ok(match res {
+            Ok(size) => make_meta_response(size),
+            // Handle IO NotFound error
+            Err(kvengine::Error::Io { err, .. }) if err.kind() == std::io::ErrorKind::NotFound => {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            // Handle table NotFound error
+            Err(kvengine::Error::TableError(ref e))
+                if matches!(e, kvengine::table::Error::NotFound) =>
+            {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            // Handle table IO error with NotFound message
+            Err(kvengine::Error::TableError(kvengine::table::Error::Io(ref msg)))
+                if msg.contains("NotFound") || msg.contains("No such file") =>
+            {
+                make_response(StatusCode::NOT_FOUND, "")
+            }
+            Err(e) => {
+                error!("Error getting file metadata: {:?}", e);
+                make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Error getting file metadata",
+                )
+            }
+        })
+    }
+
     fn get_dfs_read_args(
         req: &Request<Body>,
     ) -> (
@@ -1911,11 +1976,13 @@ impl StatusServer {
         u64,         // start_off
         Option<u64>, // end_off
         bool,        // check_exists_only
+        bool,        // meta
     ) {
         let mut file_type: Option<FileType> = None;
         let mut start_off: Option<u64> = None;
         let mut end_off: Option<u64> = None;
         let mut check_exists_only: Option<bool> = None;
+        let mut meta: Option<bool> = None;
         if let Some(query) = req.uri().query() {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1931,12 +1998,14 @@ impl StatusServer {
             check_exists_only = query_pairs
                 .get("check_exists_only")
                 .and_then(|s| s.parse::<bool>().ok());
+            meta = query_pairs.get("meta").and_then(|s| s.parse::<bool>().ok());
         }
         (
             file_type.unwrap_or(FileType::Sst),
             start_off.unwrap_or_default(),
             end_off,
             check_exists_only.unwrap_or_default(),
+            meta.unwrap_or(false),
         )
     }
 
@@ -1951,7 +2020,13 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
         }
         let id = id_opt.unwrap();
-        let (file_type, start_off, end_off, check_exists_only) = Self::get_dfs_read_args(&req);
+        let (file_type, start_off, end_off, check_exists_only, meta) =
+            Self::get_dfs_read_args(&req);
+
+        if meta {
+            // Handle meta query: return file metadata as JSON
+            return Self::handle_meta(id, file_type, ctx).await;
+        }
         let handle_res = tokio::runtime::Handle::try_current();
         if let Err(handle_err) = handle_res {
             error!("Failed to get tokio runtime handle: {:?}", handle_err);
@@ -1993,12 +2068,7 @@ impl StatusServer {
         }
         let read_res = spawn_res.unwrap();
         if let Err(read_err) = read_res {
-            if check_exists_only
-                && matches!(
-                    &read_err,
-                    kvengine::Error::Io { err, .. } if err.kind() == std::io::ErrorKind::NotFound
-                )
-            {
+            if check_exists_only && is_not_found_error(&read_err) {
                 return Ok(make_response(StatusCode::NOT_FOUND, ""));
             }
 
@@ -2582,6 +2652,7 @@ impl StatusServer {
     pub fn stop(self) {
         let _ = self.close_tx.send(());
         let _ = self.close_handle.unwrap().join();
+        shutdown_runtimes!(self.thread_pool);
     }
 
     // Return listening address, this may only be used for outer test
@@ -2981,7 +3052,7 @@ impl StatusServer {
                                 Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/major-compact") => {
-                                Self::major_compact(req, &ctx.rfengine, &ctx.router).await
+                                Self::major_compact(req, &ctx.router, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/flush") => {
                                 Self::flush(req, &ctx.router, &ctx.kvengine).await
@@ -3266,6 +3337,33 @@ where
         .unwrap()
 }
 
+/// Create a meta response with file metadata in JSON format.
+///
+/// Returns a JSON response containing file metadata like size.
+fn make_meta_response(file_size: u64) -> Response<Body> {
+    let info = BuiltinDfsFileMeta { size: file_size };
+    let json = serde_json::to_string(&info).unwrap();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json))
+        .unwrap()
+}
+
+fn is_not_found_error(err: &kvengine::Error) -> bool {
+    match err {
+        kvengine::Error::Io { err, .. } if err.kind() == std::io::ErrorKind::NotFound => true,
+        kvengine::Error::TableError(e) => match e {
+            kvengine::table::Error::NotFound => true,
+            kvengine::table::Error::Io(msg) => {
+                msg.contains("NotFound") || msg.contains("No such file")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn make_errpb_response(
     status_code: StatusCode,
     errpb: &kvproto::errorpb::Error,
@@ -3541,7 +3639,10 @@ fn get_first_path_segment(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use hyper::{Body, Request, header::CONTENT_TYPE};
+
     use super::get_first_path_segment;
+    use crate::StatusServer;
 
     #[test]
     fn test_get_first_path_segment() {
@@ -3587,5 +3688,38 @@ mod tests {
         // keys.
         let encoded_wrong_end = keys::next_key(&encoded_start);
         assert!(encoded_row_key >= encoded_wrong_end);
+    }
+
+    #[test]
+    fn test_dump_heap_profile_resp_default_returns_symbolized_pprof() {
+        let req = Request::builder()
+            .uri("/debug/pprof/heap")
+            .body(Body::empty())
+            .unwrap();
+        let resp = StatusServer::dump_heap_prof_to_resp(req).unwrap();
+
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            resp.headers().get("Content-Disposition").unwrap(),
+            "attachment; filename=\"profile.pprof\""
+        );
+    }
+
+    #[test]
+    fn test_dump_heap_profile_resp_svg() {
+        let req = Request::builder()
+            .uri("/debug/pprof/heap?svg=true")
+            .body(Body::empty())
+            .unwrap();
+        let resp = StatusServer::dump_heap_prof_to_resp(req).unwrap();
+
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/svg+xml");
+        assert_eq!(
+            resp.headers().get("Content-Disposition").unwrap(),
+            "attachment; filename=\"profile.svg\""
+        );
     }
 }

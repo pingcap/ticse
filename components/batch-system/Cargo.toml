@@ -1,0 +1,16 @@
+[package]
+name = "batch-system"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+derive_more = { workspace = true, optional = true }
+lazy_static = { workspace = true }
+online_config = { workspace = true }
+serde = { workspace = true }
+tikv_util = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+[dev-dependencies]
+criterion = "0.3"

@@ -994,13 +994,23 @@ fn test_fts_schema_drop_makes_l0_compaction_drop_data() {
     );
     assert!(ok, "fts drop index did not finish in time");
 
-    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::FtsCompactL0);
-    engine.trigger_compact(shard.id_ver());
+    let ok = try_wait(|| engine.is_shard_compacting(shard_id) == Some(false), 20);
+    assert!(ok, "fts drop-index compaction did not become idle in time");
 
     let ok = try_wait(
         || {
             let data = shard.get_data();
-            data.fts_levels.l0().is_empty() && data.fts_levels.l1().len() == 1
+            if data.fts_levels.l0().is_empty() && data.fts_levels.l1().len() == 1 {
+                return true;
+            }
+            drop(data);
+
+            if engine.is_shard_compacting(shard_id) == Some(false) {
+                *shard.compaction_priority.write().unwrap() =
+                    Some(CompactionPriority::FtsCompactL0);
+                engine.trigger_compact(shard.id_ver());
+            }
+            false
         },
         30,
     );
@@ -3557,7 +3567,7 @@ fn test_fts_update_does_not_decrease_l0_snap_version() {
 }
 
 #[test]
-fn test_fts_incremental_update_priority_uses_columnar_l0_max_version() {
+fn test_fts_incremental_update_priority_snap_version_step_back() {
     ::test_util::init_log_for_test();
     let table_id = 70;
     let index_id = 1;
@@ -3610,7 +3620,7 @@ fn test_fts_incremental_update_priority_uses_columnar_l0_max_version() {
     let priority = shard.test_get_fts_incremental_update_priority().unwrap();
     match priority {
         CompactionPriority::FtsCreateL0 { snap_version, .. } => {
-            assert_eq!(snap_version, 100.into());
+            assert_eq!(snap_version, 200.into());
         }
         other => panic!("unexpected priority: {:?}", other),
     }

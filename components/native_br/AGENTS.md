@@ -19,7 +19,6 @@ Scope: `components/native_br/**`
 
 - `failpoints`: guard failpoint-only code with `#[cfg(feature = "failpoints")]`.
 - `testexport`: exposes test-only helpers/types; used by integration tests in `tests/`.
-- `pprof-fp`: forwards profiling feature to the top-level `tikv` crate.
 
 ## Build / Test / Lint
 

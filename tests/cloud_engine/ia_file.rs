@@ -722,7 +722,7 @@ fn make_sstable(
     }
 
     let mut buf = Vec::with_capacity(builder.estimated_size());
-    let res = builder.finish(0, &mut buf);
+    let res = builder.finish(0, &mut buf).unwrap();
     let file_data = Bytes::from(buf);
     let user_data = file_data.slice(0..res.meta_offset as usize);
     (file_data, user_data, res.meta_offset as u64)
@@ -1148,7 +1148,9 @@ fn make_blob_table_with_kvs(
         let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
         let mut v = Value::decode(value_buf.as_slice());
         v.set_blob_ref();
-        let blob_ref = blob_builder.add(InnerKey::from_inner_buf(k.as_bytes()), &v);
+        let blob_ref = blob_builder
+            .add(InnerKey::from_inner_buf(k.as_bytes()), &v)
+            .unwrap();
         sst_builder
             .add(InnerKey::from_inner_buf(k.as_bytes()), &v, Some(blob_ref))
             .unwrap();
@@ -1156,7 +1158,7 @@ fn make_blob_table_with_kvs(
 
     let mut buf = Vec::with_capacity(sst_builder.estimated_size());
 
-    let build_result = sst_builder.finish(0, &mut buf);
+    let build_result = sst_builder.finish(0, &mut buf).unwrap();
 
     (
         buf.into(),

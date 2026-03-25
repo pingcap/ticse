@@ -634,6 +634,7 @@ pipelined = false
 in-memory = false
 
 [cdc]
+enable = true
 min-ts-interval = "4s"
 old-value-cache-size = 0
 hibernate-regions-compatible = false

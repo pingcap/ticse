@@ -181,7 +181,8 @@ impl CompactWorker {
                 CompactTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
-                } => self.handle_rotate(epoch_id, cache_wb_for_compact),
+                    require_snapshot,
+                } => self.handle_rotate(epoch_id, cache_wb_for_compact, require_snapshot),
                 CompactTask::PrepareSnapshot => {
                     self.handle_prepare_snapshot_backup();
                 }
@@ -249,7 +250,7 @@ impl CompactWorker {
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool) {
+    fn handle_rotate(&mut self, epoch_id: u32, cache_wb_for_compact: bool, require_snapshot: bool) {
         try_force_stop!(self);
         if self.current_batch.epoch_id != 0 {
             assert_eq!(self.current_batch.epoch_id, epoch_id);
@@ -285,6 +286,9 @@ impl CompactWorker {
             );
             self.handle_compact_with_backoff(compact_epoch, delay_epoches);
             info!("handle compact {} success after retry", compact_epoch);
+        }
+        if require_snapshot {
+            self.handle_prepare_snapshot_backup();
         }
     }
 
@@ -354,10 +358,14 @@ impl CompactWorker {
             change_set.mut_peers().push(peer_meta_pb);
         }
         self.sync_files();
+
+        fail::fail_point!("rfengine::compact_before_sync_dir");
         file_system::sync_dir(self.dir.as_path()).ctx("compact_sync_dir")?;
 
         try_force_stop_err!(self);
         self.manifest.handle_compaction(change_set)?;
+
+        fail::fail_point!("rfengine::compact_after_manifest_persist");
 
         // Update the peer_rlog_files that is shared with rfengine core.
         if let Some(peer_rlog_files) = self.peer_rlog_files.as_ref() {
@@ -918,6 +926,8 @@ pub(crate) enum CompactTask {
     Rotate {
         epoch_id: u32,
         cache_wb_for_compact: bool,
+        // Force taking and uploading a snapshot immediately.
+        require_snapshot: bool,
     },
     // async write batch used for compaction.
     Write {
@@ -1028,10 +1038,10 @@ impl quick_cache::Weighter<RlogCacheKey, RlogCacheValue> for RlogWeighter {
 struct RlogCacheKey {
     peer_id: u64,
     first_index: u64,
+    last_index: u64,
 }
 
 struct RlogCacheValue {
-    last_index: u64, // For verification.
     data: Bytes,
 }
 
@@ -1063,6 +1073,7 @@ impl RlogCache {
             let k = RlogCacheKey {
                 peer_id,
                 first_index: rlog.first_index,
+                last_index: rlog.last_index,
             };
 
             if rlog_data.len() > self.size_threshold {
@@ -1073,7 +1084,6 @@ impl RlogCache {
             }
 
             let v = RlogCacheValue {
-                last_index: rlog.last_index,
                 data: Bytes::copy_from_slice(rlog_data),
             };
             inner.insert(k, v);
@@ -1093,18 +1103,10 @@ impl RlogCache {
         let k = RlogCacheKey {
             peer_id,
             first_index: rlog.first_index,
+            last_index: rlog.last_index,
         };
         let v = inner.get(&k)?;
-        if v.last_index == rlog.last_index {
-            Some(&v.data)
-        } else {
-            debug_assert!(
-                false,
-                "rlog cache: last_index not match, peer_id {}, rlog {:?}, cache.last_index {}",
-                peer_id, rlog, v.last_index
-            );
-            None
-        }
+        Some(&v.data)
     }
 }
 
@@ -1160,6 +1162,26 @@ mod tests {
         local_stat.mut_region().end_key = get_txn_endkey_prefix(keyspace).to_vec();
         state.value = local_stat.write_to_bytes().unwrap();
         peer_meta.mut_states().push(state);
+    }
+
+    #[test]
+    fn test_rlog_cache_distinguish_last_index() {
+        let mut cache = RlogCache::new(1024, 64);
+        let peer_id = 7;
+
+        let mut file1 = RaftLogFile::default();
+        file1.first_index = 1;
+        file1.last_index = 10;
+
+        let mut file2 = RaftLogFile::default();
+        file2.first_index = 1;
+        file2.last_index = 20;
+
+        assert!(cache.add_rlog(peer_id, &file1, b"a"));
+        assert!(cache.add_rlog(peer_id, &file2, b"b"));
+
+        assert_eq!(cache.get_rlog_data(peer_id, &file1), Some(&b"a"[..]));
+        assert_eq!(cache.get_rlog_data(peer_id, &file2), Some(&b"b"[..]));
     }
 
     #[rstest::rstest]
