@@ -86,11 +86,6 @@ use crate::{
 /// execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 
-// Minimum interval between warning logs about additional CPU token checks.
-const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
-// Last warning log timestamp used to rate-limit warning log emission.
-static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
-
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
@@ -109,24 +104,6 @@ fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) 
     }
 }
 
-#[inline]
-fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
-    let mut last = LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.load(Ordering::Relaxed);
-    loop {
-        if now_secs.saturating_sub(last) < ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS {
-            return false;
-        }
-        match LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.compare_exchange_weak(
-            last,
-            now_secs,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(current) => last = current,
-        }
-    }
-}
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -478,25 +455,27 @@ impl<E: Engine> Endpoint<E> {
                     db9::observe_db9_request_parse_error(&err);
                     return Err(err);
                 }
-                let tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
-                req_ctx = ReqContext::new(
-                    tag,
-                    context,
-                    ranges,
-                    self.max_handle_duration,
-                    peer,
-                    Some(db9.get_scan().get_desc()),
-                    start_ts.into(),
-                    cache_match_version,
-                    self.perf_level,
-                    None,
-                );
+                req_tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
+                req_ctx = {
+                    let mut inner = ReqContextInner::new(
+                        context,
+                        ranges,
+                        self.max_handle_duration,
+                        peer,
+                        Some(db9.get_scan().get_desc()),
+                        start_ts.into(),
+                        cache_match_version,
+                        None,
+                    );
+                    inner.bypass_locks = TsSet::All;
+                    inner.into()
+                };
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx, None)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 builder = Box::new(move |snap, req_ctx| {
                     db9::Db9DagHandler::new(db9, snap, req_ctx).map(|h| h.into_boxed())
@@ -1072,6 +1051,7 @@ impl<E: Engine> Endpoint<E> {
 
             let mut handler = handler_builder(snapshot, &tracker.req_ctx)?;
 
+            tracker.on_slow_down();
             tracker.on_begin_all_items();
 
             loop {
@@ -1404,9 +1384,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 }
                 db9
             };
-            let tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
             let mut req_ctx_inner = ReqContextInner::new(
-                tag,
                 context,
                 ranges,
                 max_handle_duration,
@@ -1414,7 +1392,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 Some(db9.get_scan().get_desc()),
                 start_ts.into(),
                 cache_match_version,
-                PerfLevel::Uninitialized,
                 None,
             );
             req_ctx_inner.bypass_locks = TsSet::All;
@@ -2259,6 +2236,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2427,6 +2405,15 @@ mod tests {
         dag.set_codec_version(1);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("c1", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("c2", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("c3", Db9TypeKind::Db9TypeKindBoolean));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
 
         let resp = block_on(copr.parse_and_handle_unary_request(
@@ -2496,6 +2483,9 @@ mod tests {
         dag.set_codec_version(1);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
         dag.mut_limit().set_limit(2);
 
@@ -2555,6 +2545,9 @@ mod tests {
         dag.set_codec_version(1);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
         let mut selection = Db9Expr::default();
         selection.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
@@ -2993,6 +2986,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -3042,6 +3036,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -3094,6 +3089,9 @@ mod tests {
         dag.set_codec_version(1);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
 
         let requests_before = DB9_COP_REQUESTS
