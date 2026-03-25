@@ -15,7 +15,6 @@ use std::{
 use crossbeam::channel::{bounded, Receiver, Sender};
 use health_controller::types::LatencyInspector;
 use tikv_util::{
-    debug,
     time::Instant,
     warn,
     worker::{Builder, Runnable, Worker},
