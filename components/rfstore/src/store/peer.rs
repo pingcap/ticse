@@ -1784,8 +1784,9 @@ impl Peer {
                 RegionChangeEvent::UpdateBuckets(bucket_meta),
                 self.get_role(),
             );
+            return true;
         }
-        true
+        false
     }
 
     pub fn heartbeat_pd(&mut self, ctx: &RaftContext, enable_update_buckets: bool) {
