@@ -1137,7 +1137,8 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
             if matches!(values_equal(&args[0], &args[1])?, Some(true)) {
                 Ok(StoredValue::Null)
             } else {
-                Ok(args[0].clone())
+                let mut iter = args.into_iter();
+                Ok(iter.next().unwrap())
             }
         }
         _ => Err(Error::Other(format!(
