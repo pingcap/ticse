@@ -259,7 +259,7 @@ impl Runnable for Runner {
         // Send the task to the limited capacity channel.
         if let Err(e) = self.notifier.try_send(task) {
             warn!(
-                "failed to send task to disk check bg_worker: {:?}, the queue is full",
+                "failed to send task to disk check bg_worker: {:?}, maybe the queue is full",
                 e
             );
         } else {
