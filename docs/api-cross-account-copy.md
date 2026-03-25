@@ -4,28 +4,35 @@
 
 TiBR currently supports copying packed backups within the same storage account via `copy-packed` API. When the source backup resides in a different Azure storage account (e.g., migrating data between tenants), the operation fails because `raw_copy_object` cannot construct the correct source URL or authenticate against the source account.
 
-This proposal adds a new optional parameter `use_exotic_endpoint` to enable cross-account access to packed backups.
+This proposal standardizes the public parameter names used by packed-backup APIs while preserving backward compatibility.
 
 ## API Changes
 
-### New Parameter
+### Canonical Parameters
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `use_exotic_endpoint` | string | No | The blob endpoint of the storage account where `exotic_backup` resides. When set, TiBR uses MI (Managed Identity) to obtain a Bearer token for authenticating against the source account. |
+| `use_endpoint` | string | No | Canonical parameter name for overriding the endpoint / account-related setting used by the current API. |
+| `use_bucket` | string | No | Canonical parameter name for overriding the destination bucket (S3) or container (Azure). |
+| `use_prefix` | string | No | Canonical parameter name for overriding the destination prefix. |
 
-This parameter follows the existing `use_*` naming convention (`use_s3_bucket`, `use_prefix`) for optional per-request overrides.
+Backward compatibility aliases:
+
+- `use_exotic_endpoint` -> `use_endpoint`
+- `use_s3_bucket` -> `use_bucket`
+
+During the transition period, the service accepts both names, but new callers should use only the canonical names.
 
 ### Affected APIs
 
-| API | `use_s3_bucket` | `use_prefix` | `use_exotic_endpoint` |
+| API | `use_bucket` | `use_prefix` | `use_endpoint` |
 |-----|:---:|:---:|:---:|
-| `PUT /api/v1/pack` | ✅ | ✅ | — |
+| `PUT /api/v1/pack` | ✅ | ✅ | ✅ |
 | `PUT /api/v1/copy-packed` | ✅ | ✅ | ✅ |
-| `GET /api/v1/backup?for-pitr` | ✅ | ✅ | — |
+| `GET /api/v1/backup?for-pitr` | ✅ | ✅ | ✅ |
 | `PUT /api/v1/restore-packed` | ✅ | ✅ | ✅ |
 
-Both `copy-packed` and `restore-packed` support `use_exotic_endpoint` because both operations read from an external (`exotic`) packed backup location.
+This document only normalizes parameter names. It does not redefine the underlying source / target address semantics of each API.
 
 ## Usage Scenarios
 
@@ -45,19 +52,19 @@ No additional parameters needed. Source and target are in the same container.
 ```bash
 curl -X PUT "https://{tibr}/api/v1/copy-packed?\
   id=1&\
-  use_s3_bucket=dst-container&\
+  use_bucket=dst-container&\
   exotic_backup=src-container/prefix/_meta/backup.meta&\
   copy_to=target"
 ```
 
-`use_s3_bucket` overrides the destination container. Source is accessed via the same account credentials.
+`use_bucket` overrides the destination container. Source is accessed via the same account credentials.
 
 ### 3. Cross account (MI RBAC)
 
 ```bash
 curl -X PUT "https://{tibr}/api/v1/copy-packed?\
   id=1&\
-  use_exotic_endpoint=https://src-account.blob.core.windows.net&\
+  use_endpoint=https://src-account.blob.core.windows.net&\
   exotic_backup=src-container/prefix/_meta/backup.meta&\
   copy_to=target"
 ```
@@ -69,8 +76,8 @@ TiBR uses its Managed Identity to obtain a Bearer token and passes it via `x-ms-
 ```bash
 curl -X PUT "https://{tibr}/api/v1/copy-packed?\
   id=1&\
-  use_exotic_endpoint=https://src-account.blob.core.windows.net&\
-  use_s3_bucket=dst-container&\
+  use_endpoint=https://src-account.blob.core.windows.net&\
+  use_bucket=dst-container&\
   use_prefix=backups/cluster1&\
   exotic_backup=src-container/prefix/_meta/backup.meta&\
   copy_to=copied"
@@ -84,12 +91,12 @@ Combines cross-account source with destination container/prefix overrides.
 curl -X PUT "https://{tibr}/api/v1/restore-packed?\
   id=2&\
   cluster_id=7617775215601680944&\
-  use_exotic_endpoint=https://src-account.blob.core.windows.net&\
+  use_endpoint=https://src-account.blob.core.windows.net&\
   exotic_backup=src-container/prefix/_meta/backup.meta&\
   keyspace=target-keyspace"
 ```
 
-Uses the same cross-account source access for the packed backup, but restores directly instead of copying it first.
+The service continues to accept the legacy `use_exotic_endpoint` / `use_s3_bucket` names for compatibility, but new callers should use `use_endpoint` / `use_bucket`.
 
 ## Prerequisites
 
@@ -120,27 +127,17 @@ TiBR                        Azure AD                   Source Account
 
 ## S3 Backend Behavior
 
-When the storage backend is S3, `use_exotic_endpoint` is accepted but ignored. S3's `CopyObject` API uses relative paths (`/{bucket}/{key}`) and resolves cross-account access via IAM policies — no endpoint override is needed.
+When the storage backend is S3, `use_endpoint` (and its legacy alias `use_exotic_endpoint`) is accepted but ignored. S3's `CopyObject` API uses relative paths (`/{bucket}/{key}`) and resolves cross-account access via IAM policies — no endpoint override is needed.
 
-## Future Extensibility
+## Compatibility Note
 
-The `use_exotic_endpoint` parameter is designed to accommodate future authentication methods by encoding credentials in the URL:
+This document is about parameter-name normalization only.
 
-```
-# Azure MI (current)
-use_exotic_endpoint=https://src-account.blob.core.windows.net
+It does not change:
 
-# Azure SAS (future)
-use_exotic_endpoint=https://src-account.blob.core.windows.net?sv=2023-05-03&ss=b&sp=r&sig=...
-
-# S3-compatible cross-cluster (future)
-use_exotic_endpoint=https://minio-a.internal:9000?access_key=AK&secret_key=SK
-```
-
-The implementation parses the URL and selects the authentication method based on the query parameters present:
-- No query params → MI Bearer token (Azure) or IAM (S3)
-- `sig` param → Azure SAS token
-- `access_key` + `secret_key` → S3-compatible credentials
+- the current request routing of each API
+- the current return value format
+- the current backend-specific address assembly logic
 
 ## OpenAPI Specification
 
@@ -188,7 +185,7 @@ paths:
           schema:
             type: string
             example: "copied"
-        - name: use_s3_bucket
+        - name: use_bucket
           in: query
           required: false
           description: Override the destination bucket (S3) or container (Azure).
@@ -202,7 +199,7 @@ paths:
           schema:
             type: string
             example: "backups/cluster1"
-        - name: use_exotic_endpoint
+        - name: use_endpoint
           in: query
           required: false
           description: |
@@ -260,7 +257,7 @@ paths:
           required: true
           schema:
             type: string
-        - name: use_s3_bucket
+        - name: use_bucket
           in: query
           required: false
           schema:
@@ -270,6 +267,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: use_endpoint
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uri
       responses:
         "200":
           description: Task created successfully.
@@ -282,6 +285,10 @@ paths:
     put:
       summary: Restore a packed backup
       operationId: restorePackedBackup
+      description: |
+        Restores a packed backup identified by `exotic_backup`.
+        This document keeps the current restore behavior unchanged and only
+        normalizes the public parameter names.
       parameters:
         - name: id
           in: query
@@ -312,33 +319,24 @@ paths:
           schema:
             type: string
             format: date-time
-        - name: use_s3_bucket
+        - name: use_bucket
           in: query
           required: false
-          description: Override the destination bucket (S3) or container (Azure).
+          description: Canonical parameter name for overriding the bucket/container.
           schema:
             type: string
             example: "dst-container"
         - name: use_prefix
           in: query
           required: false
-          description: Override the destination DFS prefix.
+          description: Canonical parameter name for overriding the DFS prefix.
           schema:
             type: string
             example: "backups/cluster1"
-        - name: use_exotic_endpoint
+        - name: use_endpoint
           in: query
           required: false
-          description: |
-            Blob endpoint of the storage account where `exotic_backup` resides.
-            Required for cross-account restore on Azure.
-
-            Supported formats:
-            - MI authentication: `https://{account}.blob.core.windows.net`
-            - SAS token (future): `https://{account}.blob.core.windows.net?sv=...&sig=...`
-            - S3-compatible (future): `https://{host}:{port}?access_key=AK&secret_key=SK`
-
-            When the storage backend is S3, this parameter is accepted but ignored.
+          description: Canonical parameter name for overriding the endpoint/account-related setting.
           schema:
             type: string
             format: uri
@@ -363,7 +361,7 @@ paths:
           schema:
             type: string
             format: date-time
-        - name: use_s3_bucket
+        - name: use_bucket
           in: query
           required: false
           schema:
@@ -373,6 +371,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: use_endpoint
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uri
       responses:
         "200":
           description: Backup information returned.

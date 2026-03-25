@@ -2265,7 +2265,8 @@ pub mod v1x {
     pub struct S3Override {
         #[serde(
             default,
-            rename = "use_s3_bucket",
+            rename = "use_bucket",
+            alias = "use_s3_bucket",
             skip_serializing_if = "Option::is_none"
         )]
         pub bucket: Option<String>,
@@ -2277,7 +2278,8 @@ pub mod v1x {
         pub prefix: Option<String>,
         #[serde(
             default,
-            rename = "use_exotic_endpoint",
+            rename = "use_endpoint",
+            alias = "use_exotic_endpoint",
             skip_serializing_if = "Option::is_none"
         )]
         pub exotic_endpoint: Option<String>,
@@ -2489,14 +2491,10 @@ pub mod v1x {
         total
     }
 
-    async fn handle_query_exotic_backup(
-        ctx: HttpRequestContext,
-    ) -> HttpResult<ExoticBackupInfo> {
+    async fn handle_query_exotic_backup(ctx: HttpRequestContext) -> HttpResult<ExoticBackupInfo> {
         let req: QueryExoticBackupRequest = ctx.query_params()?;
         if req.exotic_backup.is_empty() {
-            return Err(
-                Error::CheckError("exotic_backup path cannot be empty".to_string()).into(),
-            );
+            return Err(Error::CheckError("exotic_backup path cannot be empty".to_string()).into());
         }
         let dfs = ctx.br.overriden_storage(&req.s3_override);
         let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic_backup).await?;
@@ -2976,6 +2974,169 @@ pub mod v1x {
             keyspaces: keyspace_sizes.into_values().collect(),
         })
     }
+
+    #[cfg(test)]
+    mod request_tests {
+        use std::collections::HashMap;
+
+        use serde::Deserialize;
+
+        use super::*;
+
+        fn parse_query<T>(query: &str) -> Result<T>
+        where
+            T: for<'de> Deserialize<'de>,
+        {
+            let query_pairs: HashMap<_, _> =
+                url::form_urlencoded::parse(query.as_bytes()).collect();
+            let de = MapDeserializer::<_, Error>::new(
+                query_pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_ref(), FieldHinttedStrDe::new(v.as_ref(), k))),
+            );
+            T::deserialize(de)
+        }
+
+        fn sample_override() -> S3Override {
+            S3Override {
+                bucket: Some("target-bucket".to_owned()),
+                prefix: Some("target-prefix".to_owned()),
+                exotic_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
+            }
+        }
+
+        #[test]
+        fn test_requests_accept_canonical_override_names() -> Result<()> {
+            let expected = sample_override();
+
+            let list_req: ListBackupRequest = parse_query(
+                "from_prefix=backup/&load_details=true&max_count=7\
+                &use_bucket=target-bucket&use_prefix=target-prefix\
+                &use_endpoint=https://account2.blob.core.windows.net",
+            )?;
+            assert_eq!(list_req.from_prefix, "backup/");
+            assert!(list_req.load_details);
+            assert_eq!(list_req.max_count, 7);
+            assert_eq!(list_req.s3_override, expected);
+
+            let get_req: GetBackupRequest = parse_query(
+                "query=for-pitr&point_in_time=2026-03-26T00:00:00Z\
+                &use_bucket=target-bucket&use_prefix=target-prefix\
+                &use_endpoint=https://account2.blob.core.windows.net",
+            )?;
+            assert_eq!(get_req.s3_override, expected);
+            match get_req.query {
+                GetBackupQuery::ForPointInTimeRestore { point_in_time } => {
+                    assert_eq!(
+                        point_in_time,
+                        DateTime::parse_from_rfc3339("2026-03-26T00:00:00Z")
+                            .unwrap()
+                            .with_timezone(&Utc)
+                    );
+                }
+            }
+
+            let pack_req: CreatePackBackupRequest = parse_query(
+                "id=41&backup_name=20260326.meta&keyspace=ks-pack\
+                &use_bucket=target-bucket&use_prefix=target-prefix\
+                &use_endpoint=https://account2.blob.core.windows.net",
+            )?;
+            assert_eq!(pack_req.id, 41);
+            assert_eq!(pack_req.backup_name, "20260326.meta");
+            assert_eq!(pack_req.keyspace, "ks-pack");
+            assert_eq!(pack_req.s3_override, expected);
+
+            let copy_req: CreateCopyBackupRequest = parse_query(
+                "id=42&exotic_backup=src/backup.meta&copy_to=dst/prefix\
+                &use_bucket=target-bucket&use_prefix=target-prefix\
+                &use_endpoint=https://account2.blob.core.windows.net",
+            )?;
+            assert_eq!(copy_req.id, 42);
+            assert_eq!(copy_req.exotic_backup, "src/backup.meta");
+            assert_eq!(copy_req.copy_to, "dst/prefix");
+            assert_eq!(copy_req.s3_override, expected);
+
+            let restore_req: CreateRestorePackedBackupRequest = parse_query(
+                "id=43&cluster_id=9527&exotic_backup=src/backup.meta&keyspace=ks-restore\
+                &point_in_time=2026-03-26T00:00:00Z\
+                &use_bucket=target-bucket&use_prefix=target-prefix\
+                &use_endpoint=https://account2.blob.core.windows.net",
+            )?;
+            assert_eq!(restore_req.id, 43);
+            assert_eq!(restore_req.cluster_id, 9527);
+            assert_eq!(restore_req.exotic_backup, "src/backup.meta");
+            assert_eq!(restore_req.keyspace, "ks-restore");
+            assert_eq!(restore_req.s3_override, expected);
+            assert_eq!(
+                restore_req.point_in_time,
+                Some(
+                    DateTime::parse_from_rfc3339("2026-03-26T00:00:00Z")
+                        .unwrap()
+                        .with_timezone(&Utc)
+                )
+            );
+
+            let exotic_req: QueryExoticBackupRequest = parse_query(
+                "exotic_backup=src/backup.meta&use_bucket=target-bucket\
+                &use_prefix=target-prefix&use_endpoint=https://account2.blob.core.windows.net",
+            )?;
+            assert_eq!(exotic_req.exotic_backup, "src/backup.meta");
+            assert_eq!(exotic_req.s3_override, expected);
+
+            Ok(())
+        }
+
+        #[test]
+        fn test_requests_accept_legacy_override_aliases() -> Result<()> {
+            let req: CreateRestorePackedBackupRequest = parse_query(
+                "id=51&cluster_id=7&exotic_backup=src/backup.meta&keyspace=ks\
+                &use_s3_bucket=legacy-bucket&use_prefix=legacy-prefix\
+                &use_exotic_endpoint=https://legacy.blob.core.windows.net",
+            )?;
+            assert_eq!(
+                req.s3_override,
+                S3Override {
+                    bucket: Some("legacy-bucket".to_owned()),
+                    prefix: Some("legacy-prefix".to_owned()),
+                    exotic_endpoint: Some("https://legacy.blob.core.windows.net".to_owned()),
+                }
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_requests_reject_conflicting_bucket_override_names() {
+            let err = match parse_query::<CreateCopyBackupRequest>(
+                "id=61&exotic_backup=src/backup.meta&copy_to=dst/prefix\
+                &use_bucket=canonical&use_s3_bucket=alias",
+            ) {
+                Ok(_) => panic!("expected duplicate-field error"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("duplicate field"),
+                "{err}",
+                err = err
+            );
+        }
+
+        #[test]
+        fn test_requests_reject_conflicting_endpoint_override_names() {
+            let err = match parse_query::<QueryExoticBackupRequest>(
+                "exotic_backup=src/backup.meta\
+                &use_endpoint=https://canonical.blob.core.windows.net\
+                &use_exotic_endpoint=https://alias.blob.core.windows.net",
+            ) {
+                Ok(_) => panic!("expected duplicate-field error"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("duplicate field"),
+                "{err}",
+                err = err
+            );
+        }
+    }
 }
 
 #[cfg(any(test, feature = "testexport"))]
@@ -3000,13 +3161,13 @@ pub mod test_utils {
         s3: &super::v1x::S3Override,
     ) {
         if let Some(bucket) = s3.bucket.as_deref() {
-            ser.append_pair("use_s3_bucket", bucket);
+            ser.append_pair("use_bucket", bucket);
         }
         if let Some(prefix) = s3.prefix.as_deref() {
             ser.append_pair("use_prefix", prefix);
         }
         if let Some(exotic_endpoint) = s3.exotic_endpoint.as_deref() {
-            ser.append_pair("use_exotic_endpoint", exotic_endpoint);
+            ser.append_pair("use_endpoint", exotic_endpoint);
         }
     }
 

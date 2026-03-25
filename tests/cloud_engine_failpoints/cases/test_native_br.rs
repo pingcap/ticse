@@ -675,6 +675,7 @@ fn test_native_br_service_x(
                             S3Override {
                                 prefix: Some(dfs_config.prefix.clone()),
                                 bucket: Some(dfs_config.s3_bucket.clone()),
+                                exotic_endpoint: None,
                             },
                         )
                         .await
@@ -705,6 +706,7 @@ fn test_native_br_service_x(
             S3Override {
                 prefix: Some(dfs_config.prefix.clone()),
                 bucket: Some(dfs_config.s3_bucket.clone()),
+                exotic_endpoint: None,
             },
         ))
     } else {
@@ -738,6 +740,7 @@ fn test_native_br_service_x(
             S3Override {
                 prefix: Some("far-far-away".to_owned()),
                 bucket: None,
+                exotic_endpoint: None,
             },
         ))
         .unwrap();
