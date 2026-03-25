@@ -22,7 +22,13 @@ use tikv_alloc::trace::MemoryTraceGuard;
 use txn_types::Key;
 
 use crate::{
-    coprocessor::{dag::TikvStorage, Error, ReqContext, RequestHandler, Result},
+    coprocessor::{
+        dag::TikvStorage,
+        metrics::{
+            DB9_COP_EVAL_ERRORS, DB9_COP_REQUESTS, DB9_COP_ROWS_RETURNED, DB9_COP_ROWS_SCANNED,
+        },
+        Error, ReqContext, RequestHandler, Result,
+    },
     storage::{txn::CloudStore, Snapshot, Statistics, Store},
 };
 
@@ -38,6 +44,112 @@ const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
 const INDEX_ENTRY_PK_SENTINEL: &[u8] = &[0x01];
 const INDEX_SCAN_ROW_FETCH_REQUIRED: &str = "DB9 index scan requires row fetch for the engine MVP";
 const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MVP";
+const DB9_REQ_LABEL_SELECT: &str = "db9_select";
+const DB9_REQ_LABEL_INDEX: &str = "db9_index";
+const DB9_REQ_LABEL_UNKNOWN: &str = "db9_unknown";
+const DB9_REQ_STATUS_OK: &str = "ok";
+const DB9_REQ_STATUS_ERROR: &str = "error";
+
+#[derive(Debug, Clone, Copy)]
+struct Db9MetricContext {
+    req_label: &'static str,
+    db_id: u64,
+    table_id: u64,
+    index_id: u64,
+    scan_kind: Db9ScanKind,
+}
+
+impl Db9MetricContext {
+    fn from_request(request: &Db9DagRequest) -> Self {
+        Self {
+            req_label: db9_metric_req_label(request.get_scan().get_kind()),
+            db_id: request.get_db_id(),
+            table_id: request.get_table().get_table_id(),
+            index_id: request.get_scan().get_index_id(),
+            scan_kind: request.get_scan().get_kind(),
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            req_label: DB9_REQ_LABEL_UNKNOWN,
+            db_id: 0,
+            table_id: 0,
+            index_id: 0,
+            scan_kind: Db9ScanKind::Db9ScanKindUnspecified,
+        }
+    }
+}
+
+fn db9_metric_req_label(scan_kind: Db9ScanKind) -> &'static str {
+    if matches!(
+        scan_kind,
+        Db9ScanKind::Db9ScanKindIndex
+            | Db9ScanKind::Db9ScanKindIndexRange
+            | Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | Db9ScanKind::Db9ScanKindInList
+    ) {
+        DB9_REQ_LABEL_INDEX
+    } else {
+        DB9_REQ_LABEL_SELECT
+    }
+}
+
+fn observe_db9_request_result(metric_ctx: &Db9MetricContext, status: &str) {
+    DB9_COP_REQUESTS
+        .with_label_values(&[metric_ctx.req_label, status])
+        .inc();
+}
+
+fn observe_db9_row_totals(metric_ctx: &Db9MetricContext, scanned_rows: u64, returned_rows: u64) {
+    if scanned_rows > 0 {
+        DB9_COP_ROWS_SCANNED
+            .with_label_values(&[metric_ctx.req_label])
+            .inc_by(scanned_rows);
+    }
+    if returned_rows > 0 {
+        DB9_COP_ROWS_RETURNED
+            .with_label_values(&[metric_ctx.req_label])
+            .inc_by(returned_rows);
+    }
+}
+
+fn observe_db9_eval_error(metric_ctx: &Db9MetricContext, stage: &str, err: &Error) {
+    if !matches!(err, Error::Other(_)) {
+        return;
+    }
+
+    DB9_COP_EVAL_ERRORS
+        .with_label_values(&[metric_ctx.req_label, stage])
+        .inc();
+    warn!(
+        "DB9 cop request failed";
+        "req" => metric_ctx.req_label,
+        "stage" => stage,
+        "db_id" => metric_ctx.db_id,
+        "table_id" => metric_ctx.table_id,
+        "index_id" => metric_ctx.index_id,
+        "scan_kind" => ?metric_ctx.scan_kind,
+        "error" => %err,
+    );
+}
+
+fn record_db9_eval_error<T>(
+    metric_ctx: &Db9MetricContext,
+    stage: &str,
+    result: Result<T>,
+) -> Result<T> {
+    result.map_err(|err| {
+        observe_db9_eval_error(metric_ctx, stage, &err);
+        err
+    })
+}
+
+pub(crate) fn observe_db9_request_parse_error(err: &Error) {
+    let metric_ctx = Db9MetricContext::unknown();
+    observe_db9_request_result(&metric_ctx, DB9_REQ_STATUS_ERROR);
+    observe_db9_eval_error(&metric_ctx, "decode_request", err);
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
@@ -130,24 +242,23 @@ impl StoredValue {
 /// Minimal DB9 cop handler for the MVP table scan path.
 pub struct Db9DagHandler<S: Snapshot> {
     req: Db9DagRequest,
+    metric_ctx: Db9MetricContext,
     scanner_snap: Option<S>,
+    row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
-    row_fetch_store: CloudStore<S>,
+    row_fetch_store: Option<CloudStore<S>>,
     scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
 }
 
 impl<S: Snapshot> Db9DagHandler<S> {
     pub fn new(req: Db9DagRequest, snap: S, req_ctx: &ReqContext) -> Result<Self> {
         Ok(Self {
+            metric_ctx: Db9MetricContext::from_request(&req),
             req,
             scanner_snap: Some(snap.clone()),
+            row_fetch_snap: Some(snap),
             req_ctx: req_ctx.clone(),
-            row_fetch_store: CloudStore::new(
-                snap,
-                req_ctx.txn_start_ts.into_inner(),
-                req_ctx.bypass_locks.clone(),
-                !req_ctx.context.get_not_fill_cache(),
-            ),
+            row_fetch_store: None,
             scanner: None,
         })
     }
@@ -224,6 +335,21 @@ impl<S: Snapshot> Db9DagHandler<S> {
         )
     }
 
+    fn row_fetch_store(&mut self) -> Result<&mut CloudStore<S>> {
+        if self.row_fetch_store.is_none() {
+            let snap = self.row_fetch_snap.take().ok_or_else(|| {
+                Error::Other("DB9 row fetch store was already initialized".to_owned())
+            })?;
+            self.row_fetch_store = Some(CloudStore::new(
+                snap,
+                self.req_ctx.txn_start_ts.into_inner(),
+                self.req_ctx.bypass_locks.clone(),
+                !self.req_ctx.context.get_not_fill_cache(),
+            ));
+        }
+        Ok(self.row_fetch_store.as_mut().unwrap())
+    }
+
     async fn fetch_row_for_index_entry(
         &mut self,
         index_key: &[u8],
@@ -231,11 +357,19 @@ impl<S: Snapshot> Db9DagHandler<S> {
     ) -> Result<Vec<u8>> {
         let table_row_key =
             build_table_row_key_from_index_entry(&self.req, index_key, index_value)?;
-        let snapshot_row_key = self.snapshot_scoped_txn_raw_key(&table_row_key);
-        self.row_fetch_store
-            .incremental_get(&Key::from_raw(&snapshot_row_key))
-            ?
-            .ok_or_else(|| {
+        let (snapshot_row_key, row_bytes) = {
+            let row_fetch_store = self.row_fetch_store()?;
+            let snapshot_row_key = row_fetch_store
+                .get_kvengine_snap()
+                .as_ref()
+                .map(|snap| {
+                    encode_snapshot_scoped_txn_raw_key(snap.get_start_key(), &table_row_key)
+                })
+                .unwrap_or_else(|| table_row_key.clone());
+            let row_bytes = row_fetch_store.incremental_get(&Key::from_raw(&snapshot_row_key))?;
+            (snapshot_row_key, row_bytes)
+        };
+        row_bytes.ok_or_else(|| {
                 let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
                     .unwrap_or_default();
                 Error::Other(format!(
@@ -250,14 +384,6 @@ impl<S: Snapshot> Db9DagHandler<S> {
                     hex::encode(&snapshot_row_key),
                 ))
             })
-    }
-
-    fn snapshot_scoped_txn_raw_key(&self, raw_key: &[u8]) -> Vec<u8> {
-        self.row_fetch_store
-            .get_kvengine_snap()
-            .as_ref()
-            .map(|snap| encode_snapshot_scoped_txn_raw_key(snap.get_start_key(), raw_key))
-            .unwrap_or_else(|| raw_key.to_vec())
     }
 }
 
@@ -1077,21 +1203,67 @@ fn decode_wire_value(value: &Db9Value) -> Result<StoredValue> {
 #[async_trait]
 impl<S: Snapshot> RequestHandler for Db9DagHandler<S> {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        self.validate_request()?;
+        match self.handle_request_inner().await {
+            Ok(resp) => {
+                observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_OK);
+                Ok(resp)
+            }
+            Err(err) => {
+                observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_ERROR);
+                Err(err)
+            }
+        }
+    }
 
-        let limit = self.limit()?;
+    async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
+        match self.handle_streaming_request_inner().await {
+            Ok(resp) => {
+                observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_OK);
+                Ok(resp)
+            }
+            Err(err) => {
+                observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_ERROR);
+                Err(err)
+            }
+        }
+    }
+
+    fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+        if let Some(row_fetch_store) = &mut self.row_fetch_store {
+            dest.add(&row_fetch_store.incremental_get_take_statistics());
+        }
+        if let Some(scanner) = &mut self.scanner {
+            scanner.collect_storage_stats(dest);
+        }
+    }
+}
+
+impl<S: Snapshot> Db9DagHandler<S> {
+    async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        record_db9_eval_error(&self.metric_ctx, "validate", self.validate_request())?;
+
+        let limit = record_db9_eval_error(&self.metric_ctx, "limit", self.limit())?;
         let mut out = Db9SelectResponse::default();
         let uses_index_row_fetch = self.uses_index_row_fetch();
 
         if matches!(limit, Some(0)) {
-            let data = box_try!(out.write_to_bytes());
+            let data = record_db9_eval_error(
+                &self.metric_ctx,
+                "encode_response",
+                out.write_to_bytes()
+                    .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}"))),
+            )?;
             let mut resp = Response::default();
             resp.set_data(data);
             return Ok(resp.into());
         }
 
         while limit.map_or(true, |limit| out.get_rows().len() < limit) {
-            let Some(kv) = self.scanner()?.next().await? else {
+            let next = {
+                let scanner = self.scanner()?;
+                scanner.next().await.map_err(Error::from)
+            };
+            let Some(kv) = record_db9_eval_error(&self.metric_ctx, "scan", next)? else {
                 break;
             };
 
@@ -1101,7 +1273,8 @@ impl<S: Snapshot> RequestHandler for Db9DagHandler<S> {
             }
 
             let row_bytes = if uses_index_row_fetch {
-                let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
+                let row_fetch = self.fetch_row_for_index_entry(kv.key(), kv.value()).await;
+                let row_bytes = record_db9_eval_error(&self.metric_ctx, "row_fetch", row_fetch)?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 row_bytes
@@ -1111,35 +1284,54 @@ impl<S: Snapshot> RequestHandler for Db9DagHandler<S> {
                 kv.value().to_vec()
             };
 
-            let row = decode_stored_row(&row_bytes)?;
+            let row = record_db9_eval_error(
+                &self.metric_ctx,
+                "decode_row",
+                decode_stored_row(&row_bytes),
+            )?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
             }
 
-            if self.req.has_selection() && !row_matches_selection(self.req.get_selection(), &row)? {
+            if self.req.has_selection()
+                && !record_db9_eval_error(
+                    &self.metric_ctx,
+                    "selection",
+                    row_matches_selection(self.req.get_selection(), &row),
+                )?
+            {
                 continue;
             }
 
-            out.mut_rows().push(project_row(&self.req, &row)?);
+            out.mut_rows().push(record_db9_eval_error(
+                &self.metric_ctx,
+                "projection",
+                project_row(&self.req, &row),
+            )?);
             let stats = out.mut_stats();
             stats.set_returned_rows(stats.get_returned_rows() + 1);
         }
 
-        let data = box_try!(out.write_to_bytes());
+        observe_db9_row_totals(
+            &self.metric_ctx,
+            out.get_stats().get_scanned_rows(),
+            out.get_stats().get_returned_rows(),
+        );
+        let data = record_db9_eval_error(
+            &self.metric_ctx,
+            "encode_response",
+            out.write_to_bytes()
+                .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}"))),
+        )?;
         let mut resp = Response::default();
         resp.set_data(data);
         Ok(resp.into())
     }
 
-    async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
-        Err(Error::Other(STREAMING_DB9_DAG_UNSUPPORTED.to_owned()))
-    }
-
-    fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        dest.add(&self.row_fetch_store.incremental_get_take_statistics());
-        if let Some(scanner) = &mut self.scanner {
-            scanner.collect_storage_stats(dest);
-        }
+    async fn handle_streaming_request_inner(&mut self) -> Result<(Option<Response>, bool)> {
+        let err = Error::Other(STREAMING_DB9_DAG_UNSUPPORTED.to_owned());
+        observe_db9_eval_error(&self.metric_ctx, "streaming", &err);
+        Err(err)
     }
 }
