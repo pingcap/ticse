@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use kvproto::{
     coprocessor::Response,
     db9_coprocessor::{
-        Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9IndexInfo, Db9Null, Db9Row,
-        Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
+        Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo,
+        Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind,
+        Db9UnaryOp, Db9Value,
     },
 };
 use protobuf::Message;
@@ -837,11 +838,82 @@ fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
         Some(Db9Expr_oneof_expr::Cast(_)) => Err(Error::Other(
             "DB9 cast pushdown is not implemented yet".to_owned(),
         )),
-        Some(Db9Expr_oneof_expr::FuncCall(_)) => Err(Error::Other(
-            "DB9 function pushdown is not implemented yet".to_owned(),
-        )),
+        Some(Db9Expr_oneof_expr::FuncCall(func_call)) => eval_function_call(func_call, row),
         None => Err(Error::Other("DB9 expression is missing payload".to_owned())),
     }
+}
+
+fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<StoredValue> {
+    let args = func_call
+        .get_args()
+        .iter()
+        .map(|arg| eval_expr(arg, row))
+        .collect::<Result<Vec<_>>>()?;
+    let function_name = func_call.get_function_name().to_ascii_lowercase();
+
+    match function_name.as_str() {
+        "lower" => eval_unary_function(&function_name, args, |value| match value {
+            StoredValue::Text(text) => Ok(StoredValue::Text(text.to_lowercase())),
+            other => Ok(other),
+        }),
+        "upper" => eval_unary_function(&function_name, args, |value| match value {
+            StoredValue::Text(text) => Ok(StoredValue::Text(text.to_uppercase())),
+            other => Ok(other),
+        }),
+        "length" | "char_length" | "character_length" => {
+            eval_unary_function(&function_name, args, |value| match value {
+                StoredValue::Text(text) => Ok(StoredValue::Int32(text.chars().count() as i32)),
+                StoredValue::Bytes(bytes) => Ok(StoredValue::Int32(bytes.len() as i32)),
+                _ => Ok(StoredValue::Null),
+            })
+        }
+        "abs" => eval_unary_function(&function_name, args, |value| match value {
+            StoredValue::Int32(value) => Ok(StoredValue::Int32(value.abs())),
+            StoredValue::Int64(value) => Ok(StoredValue::Int64(value.abs())),
+            StoredValue::Float64(value) => Ok(StoredValue::Float64(value.abs())),
+            _ => Ok(StoredValue::Null),
+        }),
+        "coalesce" => Ok(args
+            .into_iter()
+            .find(|value| !value.is_null())
+            .unwrap_or(StoredValue::Null)),
+        "nullif" => {
+            if args.len() != 2 {
+                return Err(Error::Other(format!(
+                    "DB9 function '{}' expects 2 args, got {}",
+                    function_name,
+                    args.len()
+                )));
+            }
+            if matches!(values_equal(&args[0], &args[1])?, Some(true)) {
+                Ok(StoredValue::Null)
+            } else {
+                Ok(args[0].clone())
+            }
+        }
+        _ => Err(Error::Other(format!(
+            "DB9 function '{}' is not supported yet",
+            func_call.get_function_name()
+        ))),
+    }
+}
+
+fn eval_unary_function<F>(
+    function_name: &str,
+    mut args: Vec<StoredValue>,
+    f: F,
+) -> Result<StoredValue>
+where
+    F: FnOnce(StoredValue) -> Result<StoredValue>,
+{
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+    f(args.pop().unwrap())
 }
 
 fn eval_binary(
