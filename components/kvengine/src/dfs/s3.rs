@@ -2256,9 +2256,8 @@ mod tests {
         let _ = fs::remove_file(local_file);
     }
 
-    // Prove that read_body_to_writer returns Ok with truncated data when
-    // the S3 response body is shorter than Content-Length. This is a bug:
-    // truncated responses should return Err, not silently succeed.
+    // Ensure read_body_to_writer returns Err when the S3 body is shorter
+    // than Content-Length so truncated responses never silently succeed.
     #[test]
     fn test_s3_truncated_body_should_error() {
         use crate::dfs::config::ConnOptions;
