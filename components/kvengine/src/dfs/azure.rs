@@ -265,8 +265,14 @@ impl AzureFsCore {
             return Ok((Arc::new(container_client), endpoint, None));
         }
 
-        // Try account name/key authentication
-        if !azure.account_name.is_empty() && !azure.account_key.is_empty() {
+        // Try account name/key authentication.
+        // Skip when AZURE_CLIENT_ID is set so Managed Identity takes priority:
+        // cross-account operations need a token credential for the Bearer header
+        // in raw_copy_object, and MI provides one while account_key does not.
+        if !azure.account_name.is_empty()
+            && !azure.account_key.is_empty()
+            && std::env::var(AZURE_CLIENT_ID_ENV).is_err()
+        {
             let credentials = StorageCredentials::access_key(
                 azure.account_name.clone(),
                 azure.account_key.clone(),
