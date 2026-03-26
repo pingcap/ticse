@@ -179,20 +179,34 @@ RBAC 授权（本次新增）：MI `e11ef895` 获得 exotic container 的 `Stora
 
 ---
 
-## 完整 HTTP API 列表
+## 完整 HTTP API 列表与测试状态
 
-| 端点 | 方法 | 功能 | 跨账户参数 |
-|------|------|------|-----------|
-| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` |
-| `/api/v1/x/backup` | GET | get_backup（PITR 查询） | `use_endpoint` + `use_bucket` + `use_prefix` |
-| `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `use_exotic_endpoint` + `exotic_backup` |
-| `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `use_exotic_endpoint` + `exotic_backup` + `copy_to` |
-| `/api/v1/x/task/restore_packed/{id}` | PUT | restore_packed | `use_exotic_endpoint` + `exotic_backup` + `cluster_id` |
-| `/api/v1/x/task/pack_backup/{id}` | PUT | pack_backup | `use_endpoint`（跨账户不适用，需本地 WAL） |
-| `/api/v1/x/task/{id}` | GET | 查询任务状态 | — |
-| `/api/v1/x/task/{id}` | DELETE | 删除任务 | — |
-| `/api/v1/x/cluster/flush_wal` | POST | 刷 WAL | — |
-| `/api/v1/x/cluster/lightweight_backup` | POST | 轻量备份 | — |
+图例：✅ 已测  ❌ 未测  N/A 不适用
+
+### v1x 接口（跨账户相关）
+
+| 端点 | 方法 | 功能 | 跨账户参数 | fix-azure-list-v3 (`c674d43e0`) | 新镜像 (`1b14d940b`+) |
+|------|------|------|-----------|----------------------------------|----------------------|
+| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ⬜ 待测 |
+| `/api/v1/x/backup` | GET | get_backup（PITR 查询） | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ | ⬜ 待测 |
+| `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `use_exotic_endpoint` + `exotic_backup` | ✅（旧用 `use_endpoint`） | ⬜ 待测（新参数名） |
+| `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `use_exotic_endpoint` + `exotic_backup` + `copy_to` | ✅（旧用 `use_endpoint`） | ⬜ 待测（新参数名 + 日志验证） |
+| `/api/v1/x/task/restore_packed/{id}` | PUT | restore_packed | `use_exotic_endpoint` + `exotic_backup` + `cluster_id` | ✅（旧用 `use_endpoint`） | ⬜ 待测（新参数名） |
+| `/api/v1/x/task/pack_backup/{id}` | PUT | pack_backup | `use_endpoint` | N/A（需本地 WAL，不支持跨账户） | N/A |
+| `/api/v1/x/task/{id}` | GET | 查询任务状态 | — | ✅（间接） | — |
+| `/api/v1/x/task/{id}` | DELETE | 删除任务 | — | ❌ | ⬜ 待测 |
+| `/api/v1/x/cluster/flush_wal` | POST | 刷 WAL | — | ❌ | ⬜ 待测 |
+| `/api/v1/x/cluster/lightweight_backup` | POST | 轻量备份 | — | ❌ | ⬜ 待测 |
+
+### v1 旧接口
+
+| 端点 | 方法 | 功能 | 测试状态 |
+|------|------|------|---------|
+| `/api/v1/backups` | GET | 旧版 list（需 `cluster_id`，无跨账户支持） | ❌ 不在跨账户范围 |
+| `/api/v1/restore_keyspace/{id}` | * | 旧版 restore keyspace | ❌ 不在跨账户范围 |
+
+> **说明**：fix-azure-list-v3 中 `query_exotic_backup` / `copy_backup` / `restore_packed`
+> 传的是 `use_endpoint`（当时为 alias），新镜像中该参数已拆分，需改用 `use_exotic_endpoint`。
 
 ---
 
