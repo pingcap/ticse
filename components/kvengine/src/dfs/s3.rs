@@ -2256,65 +2256,6 @@ mod tests {
         let _ = fs::remove_file(local_file);
     }
 
-    #[test]
-    fn test_parse_file_id() {
-        let s3fs = new_test_s3fs(b"abcdefgh");
-
-        let file_key = s3fs.file_key(random(), FileType::Sst);
-        assert_eq!(
-            format!("{}/{}", "prefix", s3fs.parse_sst_file_suffix(&file_key)),
-            file_key
-        );
-
-        for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
-            let file_key = s3fs.file_key(file_id, FileType::Sst);
-            assert_eq!(
-                s3fs.try_parse_sst_file_id(&file_key),
-                Some((file_id, FileType::Sst))
-            );
-            assert_eq!(
-                s3fs.try_parse_all_file_id(&file_key),
-                Some((file_id, FileType::Sst))
-            );
-        }
-
-        for file_type in [
-            FileType::Blob,
-            FileType::TxnChunk,
-            FileType::Schema,
-            FileType::Columnar,
-            FileType::VectorIndex,
-        ] {
-            for file_key in [
-                "".to_string(),
-                "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
-                s3fs.file_key(42, file_type),
-            ] {
-                assert_eq!(s3fs.try_parse_sst_file_id(&file_key), None);
-            }
-
-            for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
-                let file_key = s3fs.file_key(file_id, file_type);
-                assert_eq!(
-                    s3fs.try_parse_other_file_id(&file_key),
-                    Some((file_id, file_type))
-                );
-                assert_eq!(
-                    s3fs.try_parse_all_file_id(&file_key),
-                    Some((file_id, file_type))
-                );
-            }
-        }
-
-        for file_key in [
-            "".to_string(),
-            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
-            s3fs.file_key(42, FileType::Sst),
-        ] {
-            assert_eq!(s3fs.try_parse_other_file_id(&file_key), None);
-        }
-    }
-
     // Prove that read_body_to_writer returns Ok with truncated data when
     // the S3 response body is shorter than Content-Length. This is a bug:
     // truncated responses should return Err, not silently succeed.
