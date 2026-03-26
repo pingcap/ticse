@@ -2088,7 +2088,7 @@ pub mod v1x {
             pcfg.backup_name = req.backup_name;
             pcfg.keyspace_name = req.keyspace;
             pcfg.data_dir = Some(Path::new(&cfg.data_dir).to_owned());
-            req.s3_override.apply(&mut pcfg.dfs);
+            req.s3_override.apply_as_local_override(&mut pcfg.dfs);
             let reporter = ApiV1xReporter {
                 cx: Arc::clone(br_cx),
                 id: req.id,
@@ -2306,6 +2306,35 @@ pub mod v1x {
             }
         }
 
+        /// Fully redirect the local DFS to the exotic account.
+        /// Used for operations that read *and* write entirely within the exotic
+        /// account (list_backups, pack_backup, query_exotic_backup).
+        /// Contrast with `apply()` which keeps the local DFS intact for
+        /// operations that write locally (restore_packed, copy_backup).
+        fn apply_as_local_override(&self, cfg: &mut DFSConfig) {
+            if let Some(ref ep) = self.exotic_endpoint {
+                cfg.azure.endpoint = ep.clone();
+                // Extract account name from https://{account}.blob.core.windows.net
+                if let Some(account) = ep
+                    .split("//")
+                    .nth(1)
+                    .and_then(|s| s.split('.').next())
+                    .map(|s| s.to_string())
+                {
+                    cfg.azure.account_name = account;
+                }
+                // account_key is intentionally left untouched — MI priority is
+                // enforced by build_container_client when AZURE_CLIENT_ID is set.
+            }
+            if let Some(ref bucket) = self.bucket {
+                cfg.azure.container = bucket.clone();
+                cfg.s3_bucket = bucket.clone();
+            }
+            if let Some(ref prefix) = self.prefix {
+                cfg.prefix = prefix.clone();
+            }
+        }
+
         fn enabled(&self) -> bool {
             self.bucket.is_some() || self.prefix.is_some() || self.exotic_endpoint.is_some()
         }
@@ -2330,6 +2359,19 @@ pub mod v1x {
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
                 s3_override.apply(&mut cfg);
+                kvengine::dfs::new_dfs_from_config(cfg).into()
+            } else {
+                self.context.dfs.clone().into()
+            }
+        }
+
+        /// Build a DFS fully redirected to the exotic account.
+        /// Use for operations that read and write entirely in the exotic account
+        /// (list_backups, pack_backup, query_exotic_backup).
+        fn overriden_storage_local(&self, s3_override: &S3Override) -> AsyncDropDfs {
+            if s3_override.enabled() {
+                let mut cfg = self.config.read().unwrap().dfs.clone();
+                s3_override.apply_as_local_override(&mut cfg);
                 kvengine::dfs::new_dfs_from_config(cfg).into()
             } else {
                 self.context.dfs.clone().into()
@@ -2484,7 +2526,7 @@ pub mod v1x {
         if req.exotic_backup.is_empty() {
             return Err(Error::CheckError("exotic_backup path cannot be empty".to_string()).into());
         }
-        let dfs = ctx.br.overriden_storage(&req.s3_override);
+        let dfs = ctx.br.overriden_storage_local(&req.s3_override);
         let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic_backup).await?;
         let meta = env.get_packed_backup();
         let backup_size = estimate_packed_backup_size(meta);
@@ -2805,7 +2847,7 @@ pub mod v1x {
         let cluster_id = ctx.br.get_cluster_id()?;
 
         let params: ListBackupRequest = ctx.query_params()?;
-        let dfs = ctx.br.overriden_storage(&params.s3_override);
+        let dfs = ctx.br.overriden_storage_local(&params.s3_override);
         let backup_prefix = "backup/";
         let (files, more, _) = dfs
             .list(
