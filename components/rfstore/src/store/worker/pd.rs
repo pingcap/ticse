@@ -40,7 +40,7 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::DfsStatItem,
+    pdpb::{DfsStatItem, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -134,6 +134,7 @@ pub enum PdTask {
         // If true, right Region derives origin region_id.
         right_derive: bool,
         callback: Callback,
+        reason: SplitReason,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -929,6 +930,7 @@ impl PdRunner {
         right_derive: bool,
         callback: Callback,
         task: String,
+        reason: SplitReason,
         remote: Remote<yatp::task::future::TaskCell>,
         master_key: MasterKey,
     ) {
@@ -993,7 +995,7 @@ impl PdRunner {
                 }
             }
         }
-        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
+        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
                 Ok(mut resp) => {
@@ -1961,6 +1963,7 @@ impl Runnable for PdRunner {
                 peer,
                 right_derive,
                 callback,
+                reason,
             } => Self::handle_ask_batch_split(
                 self.peer_tag(&region),
                 self.router.clone(),
@@ -1972,6 +1975,7 @@ impl Runnable for PdRunner {
                 right_derive,
                 callback,
                 String::from("batch_split"),
+                reason,
                 self.remote.clone(),
                 self.kv.get_master_key(),
             ),
