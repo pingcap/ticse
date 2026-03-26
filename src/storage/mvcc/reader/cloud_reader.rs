@@ -16,9 +16,8 @@ use crate::storage::{
     kv::Error as KvError,
     mvcc::{
         metrics::{
-            EXTRA_CF_CANDIDATE_DATASETS_COUNTER, EXTRA_CF_PRUNED_DATASETS_COUNTER,
-            EXTRA_CF_SCANNED_DATASETS_COUNTER, EXTRA_CF_SCAN_ITERATIONS,
-            EXTRA_CF_SCAN_ITERATIONS_AFTER_PRUNE,
+            EXTRA_CF_CONFLICT_CHECK_COUNTER, EXTRA_CF_PRUNING_DATASETS_COUNTER,
+            EXTRA_CF_SCAN_EXAMINED_ENTRIES,
         },
         Result, TxnCommitRecord,
     },
@@ -91,41 +90,46 @@ impl CloudReader {
     }
 
     fn observe_extra_cf_pruned_iter_stats(stats: &kvengine::read::TsFilterStats) {
-        EXTRA_CF_CANDIDATE_DATASETS_COUNTER
-            .memtable
-            .inc_by(stats.candidate_memtables as u64);
-        EXTRA_CF_CANDIDATE_DATASETS_COUNTER
-            .l0
-            .inc_by(stats.candidate_l0s as u64);
-        EXTRA_CF_CANDIDATE_DATASETS_COUNTER
-            .stable
-            .inc_by(stats.candidate_stables as u64);
+        Self::inc_extra_cf_pruning_datasets("candidate", "memtable", stats.candidate_memtables);
+        Self::inc_extra_cf_pruning_datasets("candidate", "l0", stats.candidate_l0s);
+        Self::inc_extra_cf_pruning_datasets("candidate", "stable", stats.candidate_stables);
 
-        EXTRA_CF_PRUNED_DATASETS_COUNTER
-            .memtable
-            .inc_by(stats.pruned_memtables_by_max_ts as u64);
-        EXTRA_CF_PRUNED_DATASETS_COUNTER
-            .l0
-            .inc_by(stats.pruned_l0s_by_max_ts as u64);
-        EXTRA_CF_PRUNED_DATASETS_COUNTER
-            .stable
-            .inc_by(stats.pruned_stables_by_max_ts as u64);
+        Self::inc_extra_cf_pruning_datasets(
+            "filtered",
+            "memtable",
+            stats.pruned_memtables_by_max_ts,
+        );
+        Self::inc_extra_cf_pruning_datasets("filtered", "l0", stats.pruned_l0s_by_max_ts);
+        Self::inc_extra_cf_pruning_datasets(
+            "filtered",
+            "stable",
+            stats.pruned_stables_by_max_ts,
+        );
 
-        EXTRA_CF_SCANNED_DATASETS_COUNTER
-            .memtable
-            .inc_by(stats.surviving_memtables as u64);
-        EXTRA_CF_SCANNED_DATASETS_COUNTER
-            .l0
-            .inc_by(stats.surviving_l0s as u64);
-        EXTRA_CF_SCANNED_DATASETS_COUNTER
-            .stable
-            .inc_by(stats.surviving_stables as u64);
+        Self::inc_extra_cf_pruning_datasets("selected", "memtable", stats.surviving_memtables);
+        Self::inc_extra_cf_pruning_datasets("selected", "l0", stats.surviving_l0s);
+        Self::inc_extra_cf_pruning_datasets("selected", "stable", stats.surviving_stables);
     }
 
-    fn observe_extra_cf_scan_iterations(iterations: usize) {
-        let iterations = iterations as f64;
-        EXTRA_CF_SCAN_ITERATIONS.observe(iterations);
-        EXTRA_CF_SCAN_ITERATIONS_AFTER_PRUNE.observe(iterations);
+    fn inc_extra_cf_pruning_datasets(phase: &str, source: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        EXTRA_CF_PRUNING_DATASETS_COUNTER
+            .with_label_values(&[phase, source])
+            .inc_by(count as u64);
+    }
+
+    fn observe_extra_cf_scan_examined_entries(mode: &str, entries: usize) {
+        EXTRA_CF_SCAN_EXAMINED_ENTRIES
+            .with_label_values(&[mode])
+            .observe(entries as f64);
+    }
+
+    fn observe_extra_cf_conflict_check(mode: &str, outcome: &str) {
+        EXTRA_CF_CONFLICT_CHECK_COUNTER
+            .with_label_values(&[mode, outcome])
+            .inc();
     }
 
     fn get_commit_by_item(
@@ -265,23 +269,44 @@ impl CloudReader {
         if let Some(start_ts) = start_ts
             && let Some(user_meta) = self.check_self_rollback(key, start_ts)?
         {
+            Self::observe_extra_cf_conflict_check(
+                if self.extra_cf_pruning_enabled {
+                    "pruned"
+                } else {
+                    "legacy"
+                },
+                "self_rollback",
+            );
             return Ok(Some(user_meta));
         }
 
         let Some(threshold) = max_allowed_write else {
+            Self::observe_extra_cf_conflict_check(
+                if self.extra_cf_pruning_enabled {
+                    "pruned"
+                } else {
+                    "legacy"
+                },
+                "no_conflict",
+            );
             return Ok(None);
         };
 
-        let result = if self.extra_cf_pruning_enabled {
-            self.scan_extra_cf_for_write_conflict_pruned(key, threshold)?
+        let mode = if self.extra_cf_pruning_enabled {
+            "pruned"
         } else {
-            self.scan_extra_cf_for_write_conflict_full(key, threshold)?
+            "legacy"
+        };
+        let result = if self.extra_cf_pruning_enabled {
+            self.scan_extra_cf_for_write_conflict_pruned(key, threshold, true)?
+        } else {
+            self.scan_extra_cf_for_write_conflict_full(key, threshold, true)?
         };
 
         #[cfg(any(test, feature = "testexport"))]
         if extra_cf_shadow_validate_enabled() {
-            let full = self.scan_extra_cf_for_write_conflict_full(key, threshold)?;
-            let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, threshold)?;
+            let full = self.scan_extra_cf_for_write_conflict_full(key, threshold, false)?;
+            let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, threshold, false)?;
             if pruned.is_none() && full.is_some() {
                 panic!(
                     "EXTRA_CF shadow validation found false negative: pruned={:?}, full={:?}",
@@ -296,6 +321,14 @@ impl CloudReader {
             }
         }
 
+        Self::observe_extra_cf_conflict_check(
+            mode,
+            if result.is_some() {
+                "write_conflict"
+            } else {
+                "no_conflict"
+            },
+        );
         Ok(result)
     }
 
@@ -332,6 +365,7 @@ impl CloudReader {
         &mut self,
         key: &Key,
         threshold: TimeStamp,
+        observe_metrics: bool,
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
         // High-level iterator: keys are outer keys (no inner-key prefix).
@@ -340,7 +374,9 @@ impl CloudReader {
             .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
         extra_iter.seek(&raw_key);
 
+        let mut iterations = 0usize;
         while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
+            iterations += 1;
             if extra_iter.key().len() != raw_key.len() + 8 {
                 error!(
                     "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
@@ -361,9 +397,15 @@ impl CloudReader {
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
             if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
+                if observe_metrics {
+                    Self::observe_extra_cf_scan_examined_entries("legacy", iterations);
+                }
                 return Ok(Some(um));
             }
             extra_iter.next();
+        }
+        if observe_metrics {
+            Self::observe_extra_cf_scan_examined_entries("legacy", iterations);
         }
         Ok(None)
     }
@@ -374,6 +416,7 @@ impl CloudReader {
         &mut self,
         key: &Key,
         threshold: TimeStamp,
+        observe_metrics: bool,
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
         let raw_inner_key = InnerKey::from_outer_key(&raw_key);
@@ -384,12 +427,16 @@ impl CloudReader {
             self.fill_cache,
             &mut prune_stats,
         );
-        Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
+        if observe_metrics {
+            Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
+        }
 
         extra_iter.seek(raw_inner_key);
 
         if !extra_iter.valid() {
-            Self::observe_extra_cf_scan_iterations(0);
+            if observe_metrics {
+                Self::observe_extra_cf_scan_examined_entries("pruned", 0);
+            }
             return Ok(None);
         }
 
@@ -401,6 +448,7 @@ impl CloudReader {
         // when appending a ts. In other words, no key can be a prefix of
         // another key.
         while extra_iter.valid() && extra_iter.key().starts_with(raw_inner_key.deref()) {
+            iterations += 1;
             // Protective check: find a key prefixed by raw_key with wrong
             // length (implies possible interleaving)
             if extra_iter.key().len() != raw_inner_key.len() + 8 {
@@ -420,15 +468,18 @@ impl CloudReader {
             }
 
             let um = UserMeta::from_slice(extra_iter.value().user_meta());
-            iterations += 1;
 
             if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
-                Self::observe_extra_cf_scan_iterations(iterations);
+                if observe_metrics {
+                    Self::observe_extra_cf_scan_examined_entries("pruned", iterations);
+                }
                 return Ok(Some(um));
             }
             extra_iter.next();
         }
-        Self::observe_extra_cf_scan_iterations(iterations);
+        if observe_metrics {
+            Self::observe_extra_cf_scan_examined_entries("pruned", iterations);
+        }
         Ok(None)
     }
 
