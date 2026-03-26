@@ -106,12 +106,18 @@ impl Config {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct AzureConfig {
+    // Local fields — never overwritten at runtime by S3Override.
     pub connection_string: String,
     pub account_name: String,
     pub account_key: String,
     pub container: String,
     pub endpoint: String,
+
+    // Exotic source fields — additive only, do not replace local fields.
+    // Used when reading/listing from a cross-account Azure storage source.
     pub exotic_endpoint: String,
+    pub exotic_container: String,
+    pub exotic_prefix: String,
 }
 
 impl AzureConfig {
@@ -122,6 +128,8 @@ impl AzureConfig {
         Config::env_or_default("DFS_AZURE_CONTAINER", &mut self.container);
         Config::env_or_default("DFS_AZURE_ENDPOINT", &mut self.endpoint);
         Config::env_or_default("DFS_AZURE_EXOTIC_ENDPOINT", &mut self.exotic_endpoint);
+        Config::env_or_default("DFS_AZURE_EXOTIC_CONTAINER", &mut self.exotic_container);
+        Config::env_or_default("DFS_AZURE_EXOTIC_PREFIX", &mut self.exotic_prefix);
     }
 }
 

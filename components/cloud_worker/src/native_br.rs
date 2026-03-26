@@ -2287,22 +2287,22 @@ pub mod v1x {
 
     impl S3Override {
         fn apply(&self, cfg: &mut DFSConfig) {
+            // Store exotic source fields without overwriting any local DFS config.
+            // Local endpoint/account/container/credentials remain intact so the
+            // DFS can still write to the local storage account.
             if let Some(ref bucket) = self.bucket {
+                cfg.azure.exotic_container = bucket.clone();
+                // Keep S3 backend bucket override for non-Azure backends.
                 cfg.s3_bucket = bucket.clone();
-                cfg.azure.container = bucket.clone();
             }
             if let Some(ref prefix) = self.prefix {
-                cfg.prefix = prefix.clone();
+                cfg.azure.exotic_prefix = prefix.clone();
             }
             if let Some(ref ep) = self.exotic_endpoint {
                 cfg.azure.exotic_endpoint = ep.clone();
-                // Clear local credentials so build_container_client falls through
-                // to Managed Identity, which provides token_credential needed for
-                // x-ms-copy-source-authorization in cross-account raw_copy_object.
-                // Do NOT overwrite endpoint/account_name: the local DFS remains the
-                // write target; exotic_endpoint is only used as the copy source URL.
-                cfg.azure.connection_string.clear();
-                cfg.azure.account_key.clear();
+                // Do NOT clear local credentials or touch endpoint/account_name.
+                // The local DFS is the write target; exotic fields are read-only
+                // source info for cross-account operations.
             }
         }
 
