@@ -8,7 +8,7 @@ use protobuf::Message;
 use tikv_kv::Engine;
 use tikv_util::time::{self, Duration, Instant};
 use tipb::ResourceGroupTag;
-use tracker::with_tls_tracker;
+use ::tracker::with_tls_tracker;
 use txn_types::Key;
 
 use super::metrics::*;
