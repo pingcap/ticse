@@ -2296,6 +2296,11 @@ impl CpuThrottleManager {
         self.global_bucket.available()
     }
 
+    /// Read the latest global CPU usage ratio from usage monitor.
+    pub fn global_usage_ratio(&self) -> f64 {
+        self.cpu_usage_monitor.read().unwrap().global_usage_ratio
+    }
+
     /// Get global bucket capacity in microseconds per interval
     pub fn global_capacity(&self) -> u64 {
         self.global_bucket.capacity()
@@ -3209,5 +3214,22 @@ mod tests {
             manager.keyspace_quotas.get(&3).map(|v| *v.value()),
             Some(15_000 / refill_interval_ms.max(1))
         );
+    }
+
+    #[test]
+    fn test_cpu_throttle_global_ratio_read_api() {
+        let manager = Arc::new(CpuThrottleManager::new(
+            CpuThrottleConfig::default(),
+            100_000,
+            std::collections::HashMap::new(),
+        ));
+        manager.update_global_ratio(0.76);
+        assert_eq!(manager.global_usage_ratio(), 0.76);
+
+        let limiter = crate::ReadLimiter::new(crate::Config::default());
+        assert_eq!(limiter.current_global_cpu_util(), None);
+
+        limiter.set_cpu_throttle_manager(manager);
+        assert_eq!(limiter.current_global_cpu_util(), Some(0.76));
     }
 }

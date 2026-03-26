@@ -125,6 +125,11 @@ impl ReadLimiter {
         self.cpu_throttle_manager.read().unwrap().is_some()
     }
 
+    pub fn current_global_cpu_util(&self) -> Option<f64> {
+        self.get_cpu_throttle_manager()
+            .map(|manager| manager.global_usage_ratio())
+    }
+
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);
