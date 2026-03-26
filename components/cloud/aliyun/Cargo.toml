@@ -9,7 +9,6 @@ async-trait = { workspace = true }
 aws = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
-cloud_encryption = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-tls = { workspace = true }
