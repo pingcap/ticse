@@ -2311,12 +2311,15 @@ pub mod v1x {
                     cfg.azure.account_name = account;
                 }
             }
-            // For the exotic source, only the endpoint matters — the full source
-            // path comes from `exotic_backup` which already embeds the container.
-            // `use_bucket` is kept only for S3 backend compat; exotic_container
-            // and exotic_prefix are not used by the Azure DFS path.
+            // Optionally redirect the local DFS bucket/prefix (write target).
+            // For Azure: sets both container and s3_bucket.
+            // For S3: sets s3_bucket.
             if let Some(ref bucket) = self.bucket {
+                cfg.azure.container = bucket.clone();
                 cfg.s3_bucket = bucket.clone();
+            }
+            if let Some(ref prefix) = self.prefix {
+                cfg.prefix = prefix.clone();
             }
             if let Some(ref ep) = self.exotic_backup_endpoint {
                 cfg.azure.exotic_endpoint = ep.clone();

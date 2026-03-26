@@ -72,7 +72,7 @@ use_endpoint   +   use_bucket   +   use_prefix
 | 参数 | 写入内部字段 | 说明 |
 |------|-------------|------|
 | `use_endpoint` | `cfg.azure.endpoint` + `account_name` | 目标账户的 Blob Service URL，格式 `https://{account}.blob.core.windows.net` |
-| `use_bucket` | `cfg.azure.container` | 该账户中的容器名 |
+| `use_bucket`（别名 `use_s3_bucket`） | `cfg.azure.container` | 该账户中的容器名 |
 | `use_prefix` | `cfg.prefix` | 容器内的目录前缀 |
 
 三个参数共同构成一个完整的"重定向地址"，效果等同于在本地配置文件里换了一个存储账户。
@@ -113,39 +113,59 @@ source URL = exotic_backup_endpoint + "/" + exotic_backup
 ### 3.3 选择规则
 
 ```
-操作目标                              使用哪组参数
-──────────────────────────────────────────────────────────────
-读写都在外部账户（list、pack）      →  use_* 组（重定向本地 DFS）
-从外部账户读、写到本地账户           →  exotic_* 组（保留本地 DFS，指定来源）
+操作目标                                    使用哪组参数
+────────────────────────────────────────────────────────────────────────
+读写都在外部账户（list、pack）           →  use_* 组（重定向本地 DFS）
+从外部账户读、写回本地账户（默认目标）    →  exotic_* 组
+从外部账户读、写到指定本地账户           →  exotic_* 组 + use_endpoint
 ```
 
-两组参数**不得混用**：一次请求只能属于其中一种操作语义。
+`use_bucket`/`use_prefix` 在 `exotic_*` 场景下作用于**写目标**（本地 DFS），与 exotic 来源无关——exotic 来源的容器名已内嵌在 `exotic_backup` 路径中。
 
 ---
 
 ## 四、接口一览
 
-### 4.1 使用 `use_endpoint` 的接口（本地 DFS 重定向）
+### 4.1 本地 DFS 重定向接口（`use_*` 组）
 
-| 端点 | 方法 | 功能 | 跨账户参数 |
-|------|------|------|-----------|
-| `/api/v1/x/backups` | GET | 列出增量备份 | `use_endpoint` + `use_bucket` + `use_prefix` |
-| `/api/v1/x/backup` | GET | 查询 PITR 备份点 | `use_endpoint` + `use_bucket` + `use_prefix` |
-| `/api/v1/x/task/pack_backup/{id}` | PUT | 打包备份（需本地 WAL，跨账户场景受限） | `use_endpoint` + `use_bucket` + `use_prefix` |
+这组接口通过 `apply_as_local_override()` 将本地 DFS 整体切换到 exotic 账户，读写均发生在该账户。
 
-**行为**：本地 DFS 整体切换到 exotic 账户，操作结果仍写回该账户。
-**认证**：MI 在 `AZURE_CLIENT_ID` 已设时自动优先，account_key 不参与。
+| 端点 | 方法 | 功能 | 跨账户参数（均可选，不传则访问本地账户） |
+|------|------|------|----------------------------------------|
+| `/api/v1/x/backups` | GET | 列出增量备份列表 | `use_endpoint` / `use_bucket` / `use_prefix` |
+| `/api/v1/x/backup` | GET | 查询指定时间点的 PITR 备份 | `use_endpoint` / `use_bucket` / `use_prefix` |
+| `/api/v1/x/task/pack_backup/{id}` | PUT | 打包备份为 packed format | `use_endpoint` / `use_bucket` / `use_prefix` |
 
-### 4.2 使用 `exotic_backup_endpoint` 的接口（exotic 来源模式）
+> `pack_backup` 须能访问本地 WAL（`{id}` 为本地 keyspace ID）。跨账户场景下通过 `use_endpoint` 将本地 DFS 整体指向 exotic 账户，WAL 须存在于该账户。
 
-| 端点 | 方法 | 功能 | 跨账户参数 |
-|------|------|------|-----------|
-| `/api/v1/x/exotic_backup` | GET | 查询 exotic packed backup 元数据 | `exotic_backup` + `exotic_backup_endpoint` + `use_bucket` + `use_prefix` |
-| `/api/v1/x/task/copy_backup/{id}` | PUT | 将 exotic packed backup 复制到本地 | `exotic_backup` + `exotic_backup_endpoint` + `use_bucket` + `use_prefix` + `copy_to` |
-| `/api/v1/x/task/restore_packed/{id}` | PUT | 从 exotic packed backup 恢复 keyspace | `exotic_backup` + `exotic_backup_endpoint` + `use_bucket` + `use_prefix` + `cluster_id` + `keyspace` |
+**行为**：`apply_as_local_override()` 将 `cfg.azure.endpoint`、`cfg.azure.container`、`cfg.prefix` 全部改写为 exotic 账户的值，后续所有 DFS 操作均指向该账户。
+**认证**：`AZURE_CLIENT_ID` 设置时 MI 自动优先；account_key 保留但不使用。
 
-**行为**：本地 DFS 不变，`raw_copy_object` 从 exotic 来源读取时用独立 MI 凭证（`exotic_token_credential`）。
-**认证**：exotic 来源用 `DefaultAzureCredential`（MI）独立认证，与本地 DFS 解耦。
+---
+
+### 4.2 exotic 来源只读接口（`exotic_backup` 组）
+
+这组接口通过 `apply()` 设置 exotic 来源端点，本地 DFS 默认不变。exotic 备份路径由 `exotic_backup` 字段完整指定（含容器名），无需额外的 bucket/prefix 参数。
+
+| 端点 | 方法 | 功能 | exotic 来源参数（可选） | 本地目标参数（可选） | 接口特有参数 |
+|------|------|------|----------------------|-------------------|------------|
+| `/api/v1/x/exotic_backup` | GET | 查询 exotic packed backup 元数据 | `exotic_backup` + `exotic_backup_endpoint` | — | — |
+| `/api/v1/x/task/copy_backup/{id}` | PUT | 从 exotic 来源复制 packed backup 到本地 | `exotic_backup` + `exotic_backup_endpoint` | `use_endpoint` / `use_bucket` / `use_prefix` | `copy_to`（目标 keyspace ID） |
+| `/api/v1/x/task/restore_packed/{id}` | PUT | 从 exotic packed backup 直接恢复 keyspace | `exotic_backup` + `exotic_backup_endpoint` | `use_endpoint` / `use_bucket` / `use_prefix` | `cluster_id` + `keyspace` |
+
+> `{id}` 为本地任务 ID（如 `5001`），由调用方自定义，用于后续 GET/DELETE 查询。
+>
+> 本地目标参数在 `apply()` 路径下重定向写目标，均不影响 exotic 来源的读取：`use_endpoint` 改写 endpoint/account，`use_bucket` 改写 container（Azure）/ bucket（S3），`use_prefix` 改写路径前缀。
+
+**行为**：`apply()` 将 `cfg.azure.exotic_endpoint` 设为 `exotic_backup_endpoint`；若同时传入 `use_endpoint` 则额外改写本地 DFS 的 endpoint/account。读取 exotic 备份时，源 URL 构造为：
+```
+source URL = exotic_backup_endpoint + "/" + exotic_backup
+```
+（`exotic_backup` 已包含容器名，`exotic_backup_endpoint` 仅提供账户域名。）
+
+**认证**：exotic 来源使用 `exotic_token_credential`（`DefaultAzureCredential` / MI），与本地 DFS 的认证凭证完全解耦。
+
+---
 
 ### 4.3 无跨账户参数的接口
 
@@ -153,7 +173,7 @@ source URL = exotic_backup_endpoint + "/" + exotic_backup
 |------|------|------|
 | `/api/v1/x/task/{id}` | GET | 查询异步任务状态 |
 | `/api/v1/x/task/{id}` | DELETE | 删除任务记录 |
-| `/api/v1/x/cluster/flush_wal` | POST | 刷新 WAL |
+| `/api/v1/x/cluster/flush_wal` | POST | 刷新 WAL（pack_backup 前置步骤） |
 | `/api/v1/x/cluster/lightweight_backup` | POST | 触发轻量备份 |
 
 ---
