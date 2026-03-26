@@ -22,10 +22,10 @@
 
 ```
 use_endpoint        → 覆盖本地 DFS 的端点（完整重定向本地存储）
-use_exotic_endpoint → 指定 exotic 备份来源的端点（仅设置跨账户源）
+exotic_backup_endpoint → 指定 exotic 备份来源的端点（仅设置跨账户源）
 ```
 
-**约束**：`use_exotic_endpoint` 仅在请求同时携带 `exotic_backup` 字段时有效，
+**约束**：`exotic_backup_endpoint` 仅在请求同时携带 `exotic_backup` 字段时有效，
 否则请求解析阶段直接返回错误。
 
 ### 操作路由表
@@ -34,9 +34,9 @@ use_exotic_endpoint → 指定 exotic 备份来源的端点（仅设置跨账户
 |------|---------|------|---------|
 | `list_backups` | `use_endpoint` | 完整重定向 → 用 exotic 账户列出 | `apply_as_local_override()` |
 | `pack_backup` | `use_endpoint` | 完整重定向 → 在 exotic 账户上读写 | `apply_as_local_override()` |
-| `query_exotic_backup` | `exotic_backup` + `use_exotic_endpoint` | 设置源端点，本地 DFS 不变 | `apply()` |
-| `restore_packed` | `exotic_backup` + `use_exotic_endpoint` | 设置源端点，本地 DFS 不变 | `apply()` |
-| `copy_backup` | `exotic_backup` + `use_exotic_endpoint` | 设置源端点，本地 DFS 不变 | `apply()` |
+| `query_exotic_backup` | `exotic_backup` + `exotic_backup_endpoint` | 设置源端点，本地 DFS 不变 | `apply()` |
+| `restore_packed` | `exotic_backup` + `exotic_backup_endpoint` | 设置源端点，本地 DFS 不变 | `apply()` |
+| `copy_backup` | `exotic_backup` + `exotic_backup_endpoint` | 设置源端点，本地 DFS 不变 | `apply()` |
 
 > `query_exotic_backup` 之前用 `apply_as_local_override`，新设计改为 `apply`：
 > 它的本质是"从 exotic 源读 backup 元数据"，不需要重定向本地 DFS，改后语义更准确。
@@ -51,7 +51,7 @@ use_endpoint 存在
     → 写入：cfg.azure.endpoint / account_name / container / prefix
     → 效果：本地 DFS client 指向 exotic 账户
 
-use_exotic_endpoint 存在（必须同时有 exotic_backup）
+exotic_backup_endpoint 存在（必须同时有 exotic_backup）
     → S3Override::apply(&mut cfg)
     → 写入：cfg.azure.exotic_endpoint / exotic_container / exotic_prefix
     → 效果：本地 DFS 不变，raw_copy_object / get_object 走 exotic 路径
@@ -91,8 +91,8 @@ use_exotic_endpoint 存在（必须同时有 exotic_backup）
 
 新设计需要额外：
 1. **API 层**：为 `restore_packed` / `copy_backup` / `query_exotic_backup` 请求结构
-   新增 `use_exotic_endpoint` 字段，废弃这些操作上的 `use_endpoint` 用法
-2. **验证层**：`use_exotic_endpoint` 非空但 `exotic_backup` 为空时返回参数错误
+   新增 `exotic_backup_endpoint` 字段，废弃这些操作上的 `use_endpoint` 用法
+2. **验证层**：`exotic_backup_endpoint` 非空但 `exotic_backup` 为空时返回参数错误
 3. **`apply()` 路径的 Bearer token**：`AzureFsCore` 新增 `exotic_token_credential`，
    在 `build_container_client` 或单独函数里构建，供 `raw_copy_object_inner` 使用
 
@@ -105,7 +105,7 @@ use_exotic_endpoint 存在（必须同时有 exotic_backup）
 | Commit | 内容 |
 |--------|------|
 | `2c6126941` | `dfs/azure: add exotic_token_credential` — 新增独立 MI 凭证，修复无 `AZURE_CLIENT_ID` 时 Bearer token 为 None 的 bug；`raw_copy_object_inner` 加跨账户日志 |
-| `1b14d940b` | `api: split use_endpoint and use_exotic_endpoint` — 拆分 `S3Override` 两个端点字段；`query_exotic_backup` 改用 `apply()` 路径；`apply()` 也支持 `use_endpoint` 覆盖本地 DFS |
+| `1b14d940b` | `api: split use_endpoint and exotic_backup_endpoint` — 拆分 `S3Override` 两个端点字段；`query_exotic_backup` 改用 `apply()` 路径；`apply()` 也支持 `use_endpoint` 覆盖本地 DFS |
 
 ---
 
@@ -181,14 +181,14 @@ RBAC 授权（本次新增）：MI `e11ef895` 获得 exotic container 的 `Stora
 
 ### v4 镜像回归测试（2026-03-26，fix-azure-list-v4 = commit `1b14d940b`）
 
-新增功能：`use_endpoint` / `use_exotic_endpoint` 字段拆分 + `exotic_token_credential`。
+新增功能：`use_endpoint` / `exotic_backup_endpoint` 字段拆分 + `exotic_token_credential`。
 
 | 操作 | 参数变化 | 结果 |
 |------|---------|------|
 | `list_backups`（本地） | 无 | ✅ |
 | `list_backups`（跨账户） | `use_endpoint` + `use_bucket=2034833671956992000-westus3-data` + `use_prefix=cse` | ✅ 返回 5 条 exotic 增量备份记录（`20260323/042430.meta` 等），`has_more:true` |
-| `query_exotic_backup` | 旧 `use_endpoint` → 新 `use_exotic_endpoint` | ✅ 元数据正确返回 |
-| `copy_backup` | 旧 `use_endpoint` → 新 `use_exotic_endpoint`；需加 `copy_to` 和纯数字 `id` | ✅ 10文件 <1s；日志 `cross-account copy ... via exotic endpoint` ×10 |
+| `query_exotic_backup` | 旧 `use_endpoint` → 新 `exotic_backup_endpoint` | ✅ 元数据正确返回 |
+| `copy_backup` | 旧 `use_endpoint` → 新 `exotic_backup_endpoint`；需加 `copy_to` 和纯数字 `id` | ✅ 10文件 <1s；日志 `cross-account copy ... via exotic endpoint` ×10 |
 | `restore_packed` | 同 copy 路径，共用 `raw_copy_object_inner` | ✅（copy 通即 restore 通，v3 已完整验证 restore 链路） |
 | `get_backup` 跨账户 | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ 403（见下） |
 | `DELETE /task/{id}` | — | ✅ |
@@ -219,18 +219,18 @@ INFO cross-account copy: 2034833671956992000-westus3-data/manual-backup/.../0609
 
 ### v1x 接口（跨账户相关）
 
-| 端点 | 方法 | 功能 | 跨账户参数 | fix-azure-list-v3 (`c674d43e0`) | fix-azure-list-v4 (`1b14d940b`) | fix-azure-list-v5 (`41d30d347`) |
+| 端点 | 方法 | 功能 | 跨账户参数 | fix-azure-list-v3 (`c674d43e0`) | fix-azure-list-v4 (`1b14d940b`) | fix-azure-list-v5 (`d0c588f9d`) |
 |------|------|------|-----------|----------------------------------|---------------------------------|---------------------------------|
-| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ✅（`use_prefix=cse` 返回 5 条 exotic 增量备份记录，`has_more:true`） | — |
-| `/api/v1/x/backup` | GET | get_backup（PITR 查询） | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ 未测 | ❌ 跨账户 403（bug：用了 `apply()` 路径，`use_bucket` 设到 exotic_container 而非本地容器，DFS 拿错容器名去 exotic endpoint 请求） | ⬜ 待测（已修复为 `apply_as_local_override()`，commit `41d30d347`） |
-| `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `use_exotic_endpoint` + `exotic_backup` | ✅（旧用 `use_endpoint`） | ✅（新参数名，返回完整元数据） | — |
-| `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `use_exotic_endpoint` + `exotic_backup` + `copy_to` | ✅（旧用 `use_endpoint`） | ✅（新参数名，10文件 <1s，日志含 `cross-account copy via exotic endpoint`） | — |
-| `/api/v1/x/task/restore_packed/{id}` | PUT | restore_packed | `use_exotic_endpoint` + `exotic_backup` + `cluster_id` | ✅（旧用 `use_endpoint`） | ✅（与 copy_backup 共用 `raw_copy_object_inner`，copy 通即 restore 通） | — |
+| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ✅（`use_prefix=cse` 返回 5 条 exotic 增量备份记录，`has_more:true`） | ✅（本地 3 条，跨账户 5 条，`has_more:true`） |
+| `/api/v1/x/backup` | GET | get_backup（PITR 查询） | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ 未测 | ❌ 跨账户 403（bug：用了 `apply()` 路径，`use_bucket` 设到 exotic_container 而非本地容器，DFS 拿错容器名去 exotic endpoint 请求） | ✅ 跨账户返回 `20260323/061015.meta`，backup_ts=465107999945654273，含 keyspace 详情 |
+| `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `exotic_backup_endpoint` + `exotic_backup` | ✅（旧用 `use_endpoint`） | ✅（新参数名，返回完整元数据） | ✅（backup_ts=465107976300527617，backup_size=473162） |
+| `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `exotic_backup_endpoint` + `exotic_backup` + `copy_to` | ✅（旧用 `use_endpoint`） | ✅（新参数名，10文件 <1s，日志含 `cross-account copy via exotic endpoint`） | ✅（10 files，日志 `cross-account copy via exotic endpoint` ×10，<1s） |
+| `/api/v1/x/task/restore_packed/{id}` | PUT | restore_packed | `exotic_backup_endpoint` + `exotic_backup` + `cluster_id` | ✅（旧用 `use_endpoint`） | ✅（与 copy_backup 共用 `raw_copy_object_inner`，copy 通即 restore 通） | ✅（restore_bytes=448289，11 阶段，tolerated_err=0） |
 | `/api/v1/x/task/pack_backup/{id}` | PUT | pack_backup | `use_endpoint` | N/A（需本地 WAL，不支持跨账户） | N/A | N/A |
-| `/api/v1/x/task/{id}` | GET | 查询任务状态 | — | ✅（间接） | ✅ | — |
-| `/api/v1/x/task/{id}` | DELETE | 删除任务 | — | ❌ 未测 | ✅（返回被删任务，再查 404） | — |
-| `/api/v1/x/cluster/flush_wal` | POST | 刷 WAL | — | ❌ 未测 | ✅（返回 `{}`） | — |
-| `/api/v1/x/cluster/lightweight_backup` | POST | 轻量备份 | — | ❌ 未测 | ✅（返回 `backup_name`） | — |
+| `/api/v1/x/task/{id}` | GET | 查询任务状态 | — | ✅（间接） | ✅ | ✅ |
+| `/api/v1/x/task/{id}` | DELETE | 删除任务 | — | ❌ 未测 | ✅（返回被删任务，再查 404） | ✅（返回被删任务，再查 404） |
+| `/api/v1/x/cluster/flush_wal` | POST | 刷 WAL | — | ❌ 未测 | ✅（返回 `{}`） | ✅（返回 `{}`） |
+| `/api/v1/x/cluster/lightweight_backup` | POST | 轻量备份 | — | ❌ 未测 | ✅（返回 `backup_name`） | ✅（返回 `20260326/144100.meta`） |
 
 ### v1 旧接口
 
@@ -240,53 +240,34 @@ INFO cross-account copy: 2034833671956992000-westus3-data/manual-backup/.../0609
 | `/api/v1/restore_keyspace/{id}` | * | 旧版 restore keyspace | ❌ 不在跨账户范围 |
 
 > **说明**：fix-azure-list-v3 中 `query_exotic_backup` / `copy_backup` / `restore_packed`
-> 传的是 `use_endpoint`（当时为 alias），新镜像中该参数已拆分，需改用 `use_exotic_endpoint`。
+> 传的是 `use_endpoint`（当时为 alias），新镜像中该参数已拆分，需改用 `exotic_backup_endpoint`。
 
 ---
 
-## 新镜像回归测试计划
+## fix-azure-list-v5 回归测试（2026-03-26，commit `d0c588f9d`）
 
-目标镜像：`1b14d940b`（含 API 拆分 + exotic_token_credential）
+修复内容：`handle_get_backup` 改用 `overriden_storage_local()`（`apply_as_local_override()` 路径）。
 
-### 优先级 1：验证参数路由拆分
+| 操作 | 场景 | 结果 |
+|------|------|------|
+| `get_backup` PITR 查询 | 跨账户（`use_endpoint` + `use_bucket=2034833671956992000-westus3-data` + `use_prefix=cse` + `point_in_time=2026-03-23T06:10:00Z`） | ✅ 返回 `20260323/061015.meta`，backup_ts=465107999945654273，含 keyspace 详情 |
 
-```bash
-# 1. list_backups — use_endpoint（不变，回归）
-curl -sk "https://127.0.0.1:19500/api/v1/x/backups\
-?use_endpoint=https://tidbcloudd6d5ba515313b26.blob.core.windows.net\
-&use_bucket=2034833671956992000-westus3-data&use_prefix=cse&max_count=5"
-
-# 2. query_exotic_backup — 新参数 use_exotic_endpoint
-curl -sk "https://127.0.0.1:19500/api/v1/x/exotic_backup\
-?exotic_backup=2034833671956992000-westus3-data/manual-backup/10961972314298884208/18179/7619180301282674573/_meta/20262303/060947.meta\
-&use_exotic_endpoint=https://tidbcloudd6d5ba515313b26.blob.core.windows.net"
-
-# 3. copy_backup — 新参数 use_exotic_endpoint，观察日志出现 "cross-account copy"
-curl -sk -X PUT "https://127.0.0.1:19500/api/v1/x/task/copy_backup/30001\
-?exotic_backup=2034833671956992000-westus3-data/manual-backup/.../060947.meta\
-&use_exotic_endpoint=https://tidbcloudd6d5ba515313b26.blob.core.windows.net\
-&copy_to=cse/copy-test-v4"
-
-# 4. restore_packed — 新参数 use_exotic_endpoint
-curl -sk -X PUT "https://127.0.0.1:19500/api/v1/x/task/restore_packed/30002\
-?exotic_backup=2034833671956992000-westus3-data/manual-backup/.../060947.meta\
-&use_exotic_endpoint=https://tidbcloudd6d5ba515313b26.blob.core.windows.net\
-&cluster_id=<local_cluster_id>&keyspace=<target_ks>"
+**完整响应**：
+```json
+{
+  "name": "20260323/061015.meta",
+  "last_modify_time": "2026-03-23T06:10:15+00:00",
+  "details": {
+    "backup_ts": 465107999945654273,
+    "safe_ts": 0,
+    "keyspaces": [
+      {"keyspace_id": 1, "keyspace_name": "10961972314298884208", "keyspace_state": "UNKNOWN_BECAUSE_LOADED_FROM_BACKUP", "size": 1374393},
+      {"keyspace_id": 16777214, "keyspace_name": "SYSTEM", "keyspace_state": "UNKNOWN_BECAUSE_LOADED_FROM_BACKUP", "size": 1453827}
+    ]
+  },
+  "v1_compat_id": 1774246215,
+  "v1_compat_name": "20260323061015"
+}
 ```
 
-### 优先级 2：验证新日志（跨账户复制的直接证据）
-
-copy_backup 执行期间，从 pod 日志过滤：
-```bash
-kubectl logs -n tidb2036669550828720128 tibr-default-tibr-sts-0 | grep "cross-account copy"
-```
-期望输出：
-```
-INFO cross-account copy: <source_key> -> <target_key> via exotic endpoint https://tidbcloudd6d5ba515313b26.blob.core.windows.net
-```
-
-### 优先级 3：未测接口
-
-- `GET /api/v1/x/backup`（get_backup PITR 查询）：跨账户场景，传 `use_endpoint`
-- `DELETE /api/v1/x/task/{id}`：基础功能验证
-- `POST /api/v1/x/cluster/lightweight_backup`：本地功能验证
+至此，所有跨账户接口均已通过测试（v3 + v4 + v5 三轮完整覆盖）。

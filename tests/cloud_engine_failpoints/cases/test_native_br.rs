@@ -679,7 +679,7 @@ fn test_native_br_service_x(
                     let s3_override = S3Override {
                         prefix: Some(dfs_config.prefix.clone()),
                         bucket: Some(dfs_config.s3_bucket.clone()),
-                        exotic_endpoint: None,
+                        exotic_backup_endpoint: None,
                     };
                     if use_legacy_override_names {
                         br_cli
@@ -713,7 +713,7 @@ fn test_native_br_service_x(
         let s3_override = S3Override {
             prefix: Some(dfs_config.prefix.clone()),
             bucket: Some(dfs_config.s3_bucket.clone()),
-            exotic_endpoint: None,
+            exotic_backup_endpoint: None,
         };
         if use_legacy_override_names {
             block_on(br_cli.pack_backup_with_legacy_override(
@@ -757,7 +757,7 @@ fn test_native_br_service_x(
         let s3_override = S3Override {
             prefix: Some("far-far-away".to_owned()),
             bucket: None,
-            exotic_endpoint: None,
+            exotic_backup_endpoint: None,
         };
         let copy = if use_legacy_override_names {
             block_on(br_cli.copy_packed_backup_with_legacy_override(
@@ -798,7 +798,7 @@ fn test_native_br_service_x(
                 dfs_config.prefix.clone()
             }),
             bucket: Some(dfs_config.s3_bucket.clone()),
-            exotic_endpoint: None,
+            exotic_backup_endpoint: None,
         };
         if use_legacy_override_names {
             block_on(br_cli.restore_packed_backup_with_legacy_override(
