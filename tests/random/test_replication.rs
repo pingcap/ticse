@@ -51,6 +51,10 @@ fn test_random_replication() {
     init_logger();
     logger::set_log_level(get_log_level());
     let prepare_time = Instant::now_coarse();
+    let _rep_dir_guard = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
+    let rep_dir = _rep_dir_guard.path().to_path_buf();
+    tikv_util::set_panic_hook(false, rep_dir.to_str().unwrap());
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -76,9 +80,7 @@ fn test_random_replication() {
     };
 
     // Start local provider in advance.
-    let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
-    let rep_dir = rep_dir.path();
-    let rep_dir_copy = rep_dir.to_path_buf();
+    let rep_dir_copy = rep_dir.clone();
     let rep_log_level = switches.rep_log_level.clone();
     let rep_cdc_newarch = switches.rep_cdc_newarch;
     let local_provider_task = runtime.spawn_blocking(move || {
@@ -272,7 +274,11 @@ fn test_random_replication() {
         },
     };
     let add_task_body = serde_json::to_string(&task_params).unwrap();
-    let add_task_tolerated_errs = ["replication worker not ready", "start_ts too large"];
+    let add_task_tolerated_errs = [
+        "replication worker not ready",
+        "start_ts too large",
+        "coordinator is not fully initialized, wait a moment",
+    ];
     let resp = must_wait_result(
         || {
             // Wait for replication worker to initialize (recover from backup).
@@ -283,8 +289,11 @@ fn test_random_replication() {
                 add_task_body.clone(),
             )
             .map_err(|err| {
-                info!("add task failed: {:?}", err);
-                assert!(add_task_tolerated_errs.iter().any(|x| err.contains(x)),);
+                assert!(
+                    add_task_tolerated_errs.iter().any(|x| err.contains(x)),
+                    "add task failed: {:?}",
+                    err
+                );
                 err
             })
         },
