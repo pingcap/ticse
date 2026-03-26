@@ -129,6 +129,7 @@ pub struct AzureFsCore {
     endpoint: String,
     exotic_endpoint: String,
     token_credential: Option<Arc<dyn TokenCredential>>,
+    exotic_token_credential: Option<Arc<dyn TokenCredential>>,
 }
 
 impl AzureFsCore {
@@ -173,6 +174,12 @@ impl AzureFsCore {
         let exotic_endpoint = azure.exotic_endpoint.clone();
         let (container_client, endpoint, token_credential) =
             Self::build_container_client(&azure, &retry_options)?;
+        let exotic_token_credential: Option<Arc<dyn TokenCredential>> =
+            if !exotic_endpoint.is_empty() {
+                Some(Arc::new(DefaultAzureCredential::default()))
+            } else {
+                None
+            };
 
         if prefix.is_empty() {
             prefix.push_str("default");
@@ -187,6 +194,7 @@ impl AzureFsCore {
             endpoint,
             exotic_endpoint,
             token_credential,
+            exotic_token_credential,
         };
         if !in_runtime {
             core.ensure_container();
@@ -434,7 +442,11 @@ impl AzureFsCore {
 
         let mut ctx = Context::new();
         if is_cross_account {
-            if let Some(ref cred) = self.token_credential {
+            info!(
+                "cross-account copy: {} -> {} via exotic endpoint {}",
+                source_key, target_key, self.exotic_endpoint
+            );
+            if let Some(ref cred) = self.exotic_token_credential {
                 let token = cred
                     .get_token(&["https://storage.azure.com/.default"])
                     .await
@@ -446,7 +458,7 @@ impl AzureFsCore {
                     token.token.secret()
                 )));
             } else {
-                warn!("cross-account copy without token credential, source may reject the request");
+                warn!("cross-account copy without exotic token credential, source may reject the request");
             }
         }
 
