@@ -2311,15 +2311,12 @@ pub mod v1x {
                     cfg.azure.account_name = account;
                 }
             }
-            // Exotic source fields: identify the cross-account read source.
-            // Local endpoint/container/credentials remain intact for writing.
+            // For the exotic source, only the endpoint matters — the full source
+            // path comes from `exotic_backup` which already embeds the container.
+            // `use_bucket` is kept only for S3 backend compat; exotic_container
+            // and exotic_prefix are not used by the Azure DFS path.
             if let Some(ref bucket) = self.bucket {
-                cfg.azure.exotic_container = bucket.clone();
-                // Keep S3 backend bucket override for non-Azure backends.
                 cfg.s3_bucket = bucket.clone();
-            }
-            if let Some(ref prefix) = self.prefix {
-                cfg.azure.exotic_prefix = prefix.clone();
             }
             if let Some(ref ep) = self.use_exotic_endpoint {
                 cfg.azure.exotic_endpoint = ep.clone();
