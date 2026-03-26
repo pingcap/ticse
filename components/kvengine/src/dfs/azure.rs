@@ -122,13 +122,7 @@ impl std::ops::Deref for AzureFs {
 
 pub struct AzureFsCore {
     container_client: Arc<ContainerClient>,
-    /// Client for the exotic (cross-account) Azure storage source.
-    /// Built when both `exotic_endpoint` and `exotic_container` are set.
-    /// Used by list/read operations instead of `container_client`.
-    exotic_container_client: Option<Arc<ContainerClient>>,
     prefix: String,
-    /// Prefix used when listing/reading via `exotic_container_client`.
-    exotic_prefix: String,
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
@@ -177,16 +171,8 @@ impl AzureFsCore {
 
         let retry_options = Self::retry_options(&conn_options);
         let exotic_endpoint = azure.exotic_endpoint.clone();
-        let exotic_prefix = azure.exotic_prefix.clone();
         let (container_client, endpoint, token_credential) =
             Self::build_container_client(&azure, &retry_options)?;
-
-        // Build exotic_container_client when both exotic_endpoint and
-        // exotic_container are provided.  The client uses Managed Identity
-        // (same DefaultAzureCredential; token scope is storage.azure.com and
-        // is not bound to a specific account).
-        let exotic_container_client =
-            Self::build_exotic_container_client(&azure, &retry_options);
 
         if prefix.is_empty() {
             prefix.push_str("default");
@@ -194,9 +180,7 @@ impl AzureFsCore {
 
         let core = Self {
             container_client,
-            exotic_container_client,
             prefix,
-            exotic_prefix,
             runtime,
             read_only,
             opts: conn_options,
@@ -351,35 +335,6 @@ impl AzureFsCore {
     fn parse_account_from_azure_url(endpoint: &str) -> Option<String> {
         let host = url::Url::parse(endpoint).ok()?.host_str()?.to_string();
         host.split('.').next().map(|s| s.to_string())
-    }
-
-    /// Build a container client for the exotic (cross-account) Azure storage
-    /// source.  Returns `None` when either `exotic_endpoint` or
-    /// `exotic_container` is empty.
-    ///
-    /// Always uses Managed Identity (DefaultAzureCredential).  The MI token
-    /// scope is `https://storage.azure.com/` and is not bound to a specific
-    /// account, so the same credential works for any account the identity has
-    /// been granted access to.
-    fn build_exotic_container_client(
-        azure: &AzureConfig,
-        retry_options: &RetryOptions,
-    ) -> Option<Arc<ContainerClient>> {
-        if azure.exotic_endpoint.is_empty() || azure.exotic_container.is_empty() {
-            return None;
-        }
-        let account = Self::parse_account_from_azure_url(&azure.exotic_endpoint)?;
-        let location = CloudLocation::Custom {
-            account,
-            uri: azure.exotic_endpoint.clone(),
-        };
-        let credential = Arc::new(DefaultAzureCredential::default());
-        let credentials = StorageCredentials::token_credential(credential);
-        let options = Self::client_options(retry_options);
-        let client = ClientBuilder::with_location(location, credentials)
-            .client_options(options)
-            .container_client(azure.exotic_container.clone());
-        Some(Arc::new(client))
     }
 
     fn cloud_location_from_connection_string(
@@ -953,12 +908,9 @@ impl Dfs for AzureFs {
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> crate::dfs::Result<(Vec<ListObjectContent>, bool, Option<String>)> {
-        // Use the exotic client + exotic_prefix when available; otherwise fall
-        // back to the local container_client + local prefix.
-        let (client, base_prefix) = match &self.exotic_container_client {
-            Some(exotic) => (exotic, self.exotic_prefix.as_str()),
-            None => (&self.container_client, self.prefix.as_str()),
-        };
+        // The caller is responsible for routing to the correct account via
+        // apply_as_local_override before building this DFS instance.
+        let (client, base_prefix) = (&self.container_client, self.prefix.as_str());
         let prefix = format!("{}/{}", base_prefix, prefix.unwrap_or_default());
         let start_from = build_list_start_from(&prefix, start_after);
         let mut builder = client
