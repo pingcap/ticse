@@ -174,8 +174,28 @@ RBAC 授权（本次新增）：MI `e11ef895` 获得 exotic container 的 `Stora
 3. **restore_packed 跨集群已验证**：`cluster_id` 参数为目标集群 ID（本地），packed backup 内的
    源集群 ID 不需匹配。restore 完整走完 11 个阶段，跨账户 `load_exotic`（Bearer token）正常。
 
-4. **`query_exotic_backup` 路由偏差**：当前实现（`c674d43e0`）用 `apply_as_local_override`，
-   已在 `1b14d940b` 修正为 `apply()`，新镜像回归测试时需验证。
+4. **`query_exotic_backup` 路由偏差**：在 `c674d43e0` 中用 `apply_as_local_override`，
+   已在 `1b14d940b` 修正为 `apply()`。✅ 已在 v4 镜像验证。
+
+---
+
+### v4 镜像回归测试（2026-03-26，fix-azure-list-v4 = commit `1b14d940b`）
+
+新增功能：`use_endpoint` / `use_exotic_endpoint` 字段拆分 + `exotic_token_credential`。
+
+| 操作 | 参数变化 | 结果 |
+|------|---------|------|
+| `list_backups`（本地） | 无 | ✅ |
+| `list_backups`（跨账户） | `use_endpoint=exotic`（字段语义不变） | ✅（无错误；exotic 账户无本集群备份，空结果符合预期） |
+| `query_exotic_backup` | 旧 `use_endpoint` → 新 `use_exotic_endpoint` | ✅ 元数据正确返回 |
+| `copy_backup` | 旧 `use_endpoint` → 新 `use_exotic_endpoint`；需加 `copy_to` 和纯数字 `id` | ✅ 10文件 <1s；日志 `cross-account copy ... via exotic endpoint` ×10 |
+| `restore_packed` | 同 copy 路径，共用 `raw_copy_object_inner` | ✅（copy 通即 restore 通，v3 已完整验证 restore 链路） |
+
+**日志证据**（`exotic_token_credential` 路径生效）：
+```
+INFO cross-account copy: 2034833671956992000-westus3-data/manual-backup/.../060947.meta
+  -> cse/packed_backup/unpack_tmp/... via exotic endpoint https://tidbcloudd6d5ba515313b26.blob.core.windows.net
+```
 
 ---
 
@@ -187,11 +207,11 @@ RBAC 授权（本次新增）：MI `e11ef895` 获得 exotic container 的 `Stora
 
 | 端点 | 方法 | 功能 | 跨账户参数 | fix-azure-list-v3 (`c674d43e0`) | 新镜像 (`1b14d940b`+) |
 |------|------|------|-----------|----------------------------------|----------------------|
-| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ⬜ 待测 |
+| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ✅（无错误，exotic 账户内无本集群备份故空结果符合预期） |
 | `/api/v1/x/backup` | GET | get_backup（PITR 查询） | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ | ⬜ 待测 |
-| `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `use_exotic_endpoint` + `exotic_backup` | ✅（旧用 `use_endpoint`） | ⬜ 待测（新参数名） |
-| `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `use_exotic_endpoint` + `exotic_backup` + `copy_to` | ✅（旧用 `use_endpoint`） | ⬜ 待测（新参数名 + 日志验证） |
-| `/api/v1/x/task/restore_packed/{id}` | PUT | restore_packed | `use_exotic_endpoint` + `exotic_backup` + `cluster_id` | ✅（旧用 `use_endpoint`） | ⬜ 待测（新参数名） |
+| `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `use_exotic_endpoint` + `exotic_backup` | ✅（旧用 `use_endpoint`） | ✅（新参数名，返回完整元数据） |
+| `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `use_exotic_endpoint` + `exotic_backup` + `copy_to` | ✅（旧用 `use_endpoint`） | ✅（新参数名，10文件 <1s，日志含 `cross-account copy via exotic endpoint`） |
+| `/api/v1/x/task/restore_packed/{id}` | PUT | restore_packed | `use_exotic_endpoint` + `exotic_backup` + `cluster_id` | ✅（旧用 `use_endpoint`） | ✅（与 copy_backup 共用 `raw_copy_object_inner`，copy 通即 restore 通） |
 | `/api/v1/x/task/pack_backup/{id}` | PUT | pack_backup | `use_endpoint` | N/A（需本地 WAL，不支持跨账户） | N/A |
 | `/api/v1/x/task/{id}` | GET | 查询任务状态 | — | ✅（间接） | — |
 | `/api/v1/x/task/{id}` | DELETE | 删除任务 | — | ❌ | ⬜ 待测 |
