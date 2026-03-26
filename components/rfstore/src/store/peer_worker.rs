@@ -764,11 +764,14 @@ fn for_each_raft_wb_entry_tracker(
     }
 }
 
-fn observe_before_write(trackers: &mut [Vec<TimeTracker>], metrics: &StoreWriteMetrics) {
+fn observe_before_write(
+    trackers: &mut [Vec<TimeTracker>],
+    metrics: &StoreWriteMetrics,
+    now: StdInstant,
+) {
     if !metrics.waterfall_metrics {
         return;
     }
-    let now = StdInstant::now();
     for_each_raft_wb_entry_tracker(trackers, |tracker| {
         tracker.observe(now, &metrics.wf_before_write, |t| {
             &mut t.metrics.wf_before_write_nanos
@@ -777,11 +780,14 @@ fn observe_before_write(trackers: &mut [Vec<TimeTracker>], metrics: &StoreWriteM
     });
 }
 
-fn observe_write_end(trackers: &mut [Vec<TimeTracker>], metrics: &StoreWriteMetrics) {
+fn observe_write_end(
+    trackers: &mut [Vec<TimeTracker>],
+    metrics: &StoreWriteMetrics,
+    now: StdInstant,
+) {
     if !metrics.waterfall_metrics {
         return;
     }
-    let now = StdInstant::now();
     for_each_raft_wb_entry_tracker(trackers, |tracker| {
         tracker.observe(now, &metrics.wf_write_end, |t| {
             &mut t.metrics.wf_write_end_nanos
@@ -799,10 +805,10 @@ fn flush_idle_raft_write_batch(
     let mut trackers = mem::take(raft_wb_entry_trackers);
     if !raft_wb.is_empty() {
         // It is possible the idle peers did raft log gc, we should persist it.
-        observe_before_write(&mut trackers, metrics);
+        observe_before_write(&mut trackers, metrics, StdInstant::now());
         let wb = mem::take(raft_wb);
         engine.write(wb).unwrap();
-        observe_write_end(&mut trackers, metrics);
+        observe_write_end(&mut trackers, metrics, StdInstant::now());
     }
     metrics.flush();
 }
@@ -931,13 +937,14 @@ impl IoWorker {
     }
 
     fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
+        let now = StdInstant::now();
         for task in &mut tasks {
             if !task.raft_wb.is_empty() {
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
             }
             // Waterfall metrics: record the timestamp right before persisting raft entries.
-            observe_before_write(&mut task.raft_wb_entry_trackers, &self.metrics);
+            observe_before_write(&mut task.raft_wb_entry_trackers, &self.metrics, now);
         }
 
         let timer = StdInstant::now();
@@ -958,8 +965,9 @@ impl IoWorker {
         }
 
         // Waterfall metrics: record the timestamp when raft entries are persisted.
+        let now = StdInstant::now();
         for mut task in tasks {
-            observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics);
+            observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 
             for mut ready in task.readies {
                 let raft_messages = mem::take(&mut ready.raft_messages);
