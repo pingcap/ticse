@@ -1,6 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, fmt::Write, ops::Deref, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt::Write,
+    ops::Deref,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
@@ -40,6 +46,17 @@ const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const FORCE_OFFLOAD_HIGH_UTIL: f64 = 0.75;
+const FORCE_OFFLOAD_LOW_UTIL: f64 = 0.70;
+const FORCE_OFFLOAD_HIGH_STREAK_TRIGGER: u8 = 2;
+const FORCE_OFFLOAD_LOW_STREAK_RELEASE: u8 = 5;
+
+#[derive(Default)]
+struct CpuPressureForceState {
+    active: bool,
+    high_streak: u8,
+    low_streak: u8,
+}
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -176,6 +193,7 @@ pub struct RemoteContextCore {
     pub client: security::HttpClient,
     status_addr: String,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
+    force_offload_state: RwLock<CpuPressureForceState>,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -227,6 +245,7 @@ impl RemoteContext {
                 client,
                 status_addr,
                 lazy_remote_patterns,
+                force_offload_state: RwLock::new(CpuPressureForceState::default()),
             }),
         })
     }
@@ -247,6 +266,35 @@ impl RemoteContext {
         } else {
             false
         }
+    }
+
+    pub fn update_force_state_by_cpu_util(&self, util: f64) {
+        let mut state = self.force_offload_state.write().unwrap();
+        if util >= FORCE_OFFLOAD_HIGH_UTIL {
+            state.high_streak = state.high_streak.saturating_add(1);
+            state.low_streak = 0;
+            if !state.active && state.high_streak >= FORCE_OFFLOAD_HIGH_STREAK_TRIGGER {
+                state.active = true;
+                state.high_streak = 0;
+            }
+            return;
+        }
+        if util < FORCE_OFFLOAD_LOW_UTIL {
+            state.low_streak = state.low_streak.saturating_add(1);
+            state.high_streak = 0;
+            if state.active && state.low_streak >= FORCE_OFFLOAD_LOW_STREAK_RELEASE {
+                state.active = false;
+                state.low_streak = 0;
+            }
+            return;
+        }
+
+        state.high_streak = 0;
+        state.low_streak = 0;
+    }
+
+    pub fn should_force_offload_by_cpu(&self) -> bool {
+        self.force_offload_state.read().unwrap().active
     }
 }
 
@@ -852,6 +900,58 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn test_remote_force_state_hysteresis() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        assert!(!remote_ctx.should_force_offload_by_cpu());
+
+        remote_ctx.update_force_state_by_cpu_util(0.75);
+        assert!(!remote_ctx.should_force_offload_by_cpu());
+        remote_ctx.update_force_state_by_cpu_util(0.80);
+        assert!(remote_ctx.should_force_offload_by_cpu());
+
+        remote_ctx.update_force_state_by_cpu_util(0.74);
+        assert!(remote_ctx.should_force_offload_by_cpu());
+        remote_ctx.update_force_state_by_cpu_util(0.70);
+        assert!(remote_ctx.should_force_offload_by_cpu());
+
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        assert!(remote_ctx.should_force_offload_by_cpu());
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        assert!(!remote_ctx.should_force_offload_by_cpu());
+
+        remote_ctx.update_force_state_by_cpu_util(0.76);
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        remote_ctx.update_force_state_by_cpu_util(0.76);
+        assert!(!remote_ctx.should_force_offload_by_cpu());
+        remote_ctx.update_force_state_by_cpu_util(0.76);
+        assert!(remote_ctx.should_force_offload_by_cpu());
+
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        remote_ctx.update_force_state_by_cpu_util(0.72);
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        assert!(remote_ctx.should_force_offload_by_cpu());
+        remote_ctx.update_force_state_by_cpu_util(0.69);
+        assert!(!remote_ctx.should_force_offload_by_cpu());
     }
 
     #[test]
