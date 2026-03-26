@@ -97,7 +97,6 @@ dependencies = [
  "aws",
  "base64 0.13.0",
  "chrono",
- "cloud_encryption",
  "http 0.2.9",
  "hyper",
  "hyper-tls",
@@ -1910,16 +1909,30 @@ dependencies = [
 name = "cloud_encryption"
 version = "0.1.0"
 dependencies = [
+ "aliyun",
+ "aws",
+ "base64 0.13.0",
  "bytes",
+ "cloud",
+ "dashmap 5.5.3",
  "derive_more",
+ "fxhash",
  "hmac 0.10.1",
+ "kvenginepb",
+ "kvproto",
  "openssl",
+ "protobuf",
  "rand 0.8.5",
  "serde",
  "serde_derive",
  "serde_json",
  "sha2 0.9.1",
+ "strum 0.27.2",
+ "tencentcloud",
+ "thiserror 1.0.44",
+ "tokio",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]
@@ -9913,7 +9926,6 @@ dependencies = [
  "base64 0.13.0",
  "chrono",
  "cloud",
- "cloud_encryption",
  "hex 0.4.3",
  "hmac 0.12.1",
  "http 0.2.9",
@@ -12280,7 +12292,6 @@ dependencies = [
  "futures-sink",
  "futures-task",
  "futures-util",
- "generic-array",
  "grpcio",
  "grpcio-sys",
  "hashbrown 0.14.5",
@@ -12304,7 +12315,6 @@ dependencies = [
  "num-traits",
  "once_cell",
  "openssl",
- "openssl-sys",
  "phf_shared 0.11.3",
  "proc-macro2",
  "prost 0.11.9",
@@ -12459,9 +12469,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.6.0"
+version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a0956f1ba7c7909bfb66c2e9e4124ab6f6482560f6628b5aaeba39207c9aad9"
+checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 
 [[package]]
 name = "zipf"
