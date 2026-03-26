@@ -442,7 +442,7 @@ impl AzureFsCore {
 
         let mut ctx = Context::new();
         if is_cross_account {
-            info!(
+            debug!(
                 "cross-account copy: {} -> {} via exotic endpoint {}",
                 source_key, target_key, self.exotic_endpoint
             );
