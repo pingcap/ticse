@@ -2817,7 +2817,7 @@ pub mod v1x {
             .add(chrono::Duration::milliseconds(500))
             .duration_round(chrono::Duration::seconds(1))
             .unwrap();
-        let s3 = ctx.br.overriden_storage(&req.s3_override);
+        let s3 = ctx.br.overriden_storage_local(&req.s3_override);
         let (backups, _) = get_all_incremental_backups(
             s3.as_ref(),
             &next_second.date_naive(),
