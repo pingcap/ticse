@@ -190,6 +190,20 @@ RBAC 授权（本次新增）：MI `e11ef895` 获得 exotic container 的 `Stora
 | `query_exotic_backup` | 旧 `use_endpoint` → 新 `use_exotic_endpoint` | ✅ 元数据正确返回 |
 | `copy_backup` | 旧 `use_endpoint` → 新 `use_exotic_endpoint`；需加 `copy_to` 和纯数字 `id` | ✅ 10文件 <1s；日志 `cross-account copy ... via exotic endpoint` ×10 |
 | `restore_packed` | 同 copy 路径，共用 `raw_copy_object_inner` | ✅（copy 通即 restore 通，v3 已完整验证 restore 链路） |
+| `get_backup` 跨账户 | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ 403（见下） |
+| `DELETE /task/{id}` | — | ✅ |
+| `POST /cluster/flush_wal` | — | ✅ |
+| `POST /cluster/lightweight_backup` | — | ✅ |
+
+**v4 已知 Bug：`get_backup` 跨账户 403**
+
+根因：`handle_get_backup` 调用 `overriden_storage()`（`apply()` 路径），
+`apply()` 中 `use_bucket` 写入 `cfg.azure.exotic_container`（不是本地容器名）。
+DFS 列举时用本地默认容器名 `2036669550828720128-westus3-data` 去请求 exotic endpoint，
+该容器在 exotic 账户中不存在 → Azure 返回 403。
+
+修复（commit `41d30d347`）：改为 `overriden_storage_local()`（`apply_as_local_override()` 路径），
+`use_bucket` 正确写入本地容器名，与 `list_backups` 行为一致。
 
 **日志证据**（`exotic_token_credential` 路径生效）：
 ```
@@ -205,18 +219,18 @@ INFO cross-account copy: 2034833671956992000-westus3-data/manual-backup/.../0609
 
 ### v1x 接口（跨账户相关）
 
-| 端点 | 方法 | 功能 | 跨账户参数 | fix-azure-list-v3 (`c674d43e0`) | 新镜像 (`1b14d940b`+) |
-|------|------|------|-----------|----------------------------------|----------------------|
-| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ✅（无错误，exotic 账户内无本集群备份故空结果符合预期） |
-| `/api/v1/x/backup` | GET | get_backup（PITR 查询） | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ | ⬜ 待测 |
-| `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `use_exotic_endpoint` + `exotic_backup` | ✅（旧用 `use_endpoint`） | ✅（新参数名，返回完整元数据） |
-| `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `use_exotic_endpoint` + `exotic_backup` + `copy_to` | ✅（旧用 `use_endpoint`） | ✅（新参数名，10文件 <1s，日志含 `cross-account copy via exotic endpoint`） |
-| `/api/v1/x/task/restore_packed/{id}` | PUT | restore_packed | `use_exotic_endpoint` + `exotic_backup` + `cluster_id` | ✅（旧用 `use_endpoint`） | ✅（与 copy_backup 共用 `raw_copy_object_inner`，copy 通即 restore 通） |
-| `/api/v1/x/task/pack_backup/{id}` | PUT | pack_backup | `use_endpoint` | N/A（需本地 WAL，不支持跨账户） | N/A |
-| `/api/v1/x/task/{id}` | GET | 查询任务状态 | — | ✅（间接） | — |
-| `/api/v1/x/task/{id}` | DELETE | 删除任务 | — | ❌ | ⬜ 待测 |
-| `/api/v1/x/cluster/flush_wal` | POST | 刷 WAL | — | ❌ | ⬜ 待测 |
-| `/api/v1/x/cluster/lightweight_backup` | POST | 轻量备份 | — | ❌ | ⬜ 待测 |
+| 端点 | 方法 | 功能 | 跨账户参数 | fix-azure-list-v3 (`c674d43e0`) | fix-azure-list-v4 (`1b14d940b`) | fix-azure-list-v5 (`41d30d347`) |
+|------|------|------|-----------|----------------------------------|---------------------------------|---------------------------------|
+| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ✅（无错误，exotic 账户内无本集群备份故空结果符合预期） | — |
+| `/api/v1/x/backup` | GET | get_backup（PITR 查询） | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ 未测 | ❌ 跨账户 403（bug：用了 `apply()` 路径，`use_bucket` 设到 exotic_container 而非本地容器，DFS 拿错容器名去 exotic endpoint 请求） | ⬜ 待测（已修复为 `apply_as_local_override()`，commit `41d30d347`） |
+| `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `use_exotic_endpoint` + `exotic_backup` | ✅（旧用 `use_endpoint`） | ✅（新参数名，返回完整元数据） | — |
+| `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `use_exotic_endpoint` + `exotic_backup` + `copy_to` | ✅（旧用 `use_endpoint`） | ✅（新参数名，10文件 <1s，日志含 `cross-account copy via exotic endpoint`） | — |
+| `/api/v1/x/task/restore_packed/{id}` | PUT | restore_packed | `use_exotic_endpoint` + `exotic_backup` + `cluster_id` | ✅（旧用 `use_endpoint`） | ✅（与 copy_backup 共用 `raw_copy_object_inner`，copy 通即 restore 通） | — |
+| `/api/v1/x/task/pack_backup/{id}` | PUT | pack_backup | `use_endpoint` | N/A（需本地 WAL，不支持跨账户） | N/A | N/A |
+| `/api/v1/x/task/{id}` | GET | 查询任务状态 | — | ✅（间接） | ✅ | — |
+| `/api/v1/x/task/{id}` | DELETE | 删除任务 | — | ❌ 未测 | ✅（返回被删任务，再查 404） | — |
+| `/api/v1/x/cluster/flush_wal` | POST | 刷 WAL | — | ❌ 未测 | ✅（返回 `{}`） | — |
+| `/api/v1/x/cluster/lightweight_backup` | POST | 轻量备份 | — | ❌ 未测 | ✅（返回 `backup_name`） | — |
 
 ### v1 旧接口
 
