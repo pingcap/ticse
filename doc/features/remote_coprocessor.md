@@ -58,6 +58,30 @@ remote-coprocessor-min-blocks-size = 32000000
 
 The tikv-server encodes the offload request with related memtable and snapshot data, and then dispatches the encoded request to worker using http/https.
 
+### CPU Pressure Force-Offload Policy (Selection + Limit Only)
+
+For lazy-remote DAG requests with `Selection + Limit`, TiKV can temporarily
+force offload when unified read pool CPU utilization stays high.
+
+- Signal source: `resource-control` global CPU usage ratio
+  (`ReadLimiter::current_global_cpu_util()`).
+- State machine location: `RemoteContext` in
+  `src/coprocessor/remote_dispatcher.rs`.
+- Trigger: force offload becomes active after `2` consecutive samples with
+  `util >= 0.75`.
+- Release: force offload becomes inactive after `5` consecutive samples with
+  `util < 0.70`.
+- Scope: force mode only bypasses the lazy-pattern history gate for
+  `Selection + Limit`.
+- Out of scope in this phase:
+  - No-pattern `LIMIT` remains local.
+  - Large-range non-limit behavior remains unchanged.
+
+The following gates are still required when force mode is active:
+
+- `index full scan + small paging` is still not offloaded.
+- `blocks_size >= min_blocks_size` must still pass.
+
 ### tikv-worker side
 
 The tikv-worker using `/coprocessor` endpoint to handle the offload request.
