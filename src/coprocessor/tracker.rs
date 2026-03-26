@@ -2,17 +2,23 @@
 
 use std::marker::PhantomData;
 
-use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
 use pd_client::BucketMeta;
 use protobuf::Message;
 use tikv_kv::Engine;
 use tikv_util::time::{self, Duration, Instant};
 use tipb::ResourceGroupTag;
+use tracker::with_tls_tracker;
 use txn_types::Key;
 
 use super::metrics::*;
-use crate::{coprocessor::*, storage::Statistics};
+use crate::{
+    coprocessor::*,
+    storage::{
+        Statistics,
+        metrics::{collect_request_source_scan_details, collect_request_source_scan_kv_bytes},
+    },
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TrackerState {
@@ -375,16 +381,16 @@ impl<E: Engine> Tracker<E> {
         COPR_REQUEST_SOURCE_SCAN_KEYS
             .with_label_values(&[request_source, self.req_tag.get_str(), "processed_keys"])
             .inc_by(total_storage_stats.write.processed_keys as u64);
-        for (cf, details) in total_storage_stats.details() {
-            for (tag, count) in details {
-                if count == 0 {
-                    continue;
-                }
-                COPR_REQUEST_SOURCE_SCAN_DETAILS
-                    .with_label_values(&[request_source, self.req_tag.get_str(), cf, tag])
-                    .inc_by(count as u64);
-            }
-        }
+        collect_request_source_scan_details(
+            request_source,
+            self.req_tag.get_str(),
+            &total_storage_stats,
+        );
+        collect_request_source_scan_kv_bytes(
+            request_source,
+            self.req_tag.get_str(),
+            &total_storage_stats,
+        );
 
         tls_collect_scan_details(self.req_tag, &total_storage_stats);
 

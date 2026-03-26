@@ -1461,11 +1461,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
 
             fail_point!("scheduler_process");
+            let request_source = task.cmd.ctx().get_request_source().to_owned();
             if task.cmd.readonly() {
                 self.process_read(snapshot, task, &mut statistics).await;
             } else {
                 self.process_write(snapshot, task, &mut statistics).await;
             };
+            collect_request_source_scan_details(&request_source, tag.get_str(), &statistics);
+            collect_request_source_scan_kv_bytes(&request_source, tag.get_str(), &statistics);
             tls_collect_scan_details(tag.get_str(), &statistics);
             let elapsed = timer.saturating_elapsed();
             slow_log!(

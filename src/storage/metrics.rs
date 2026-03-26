@@ -13,6 +13,7 @@ use prometheus_static_metric::*;
 use raftstore::store::{ReadStats, util::build_key_range};
 
 use crate::{
+    coprocessor::metrics::COPR_REQUEST_SOURCE_SCAN_DETAILS,
     server::metrics::{GcKeysCF as ServerGcKeysCF, GcKeysDetail as ServerGcKeysDetail},
     storage::kv::{FlowStatsReporter, Statistics},
 };
@@ -103,6 +104,32 @@ pub fn tls_collect_scan_details(cmd: CommandKind, stats: &Statistics) {
             .or_default()
             .add(stats);
     });
+}
+
+pub fn collect_request_source_scan_details(source: &str, req: &str, stats: &Statistics) {
+    for (cf, details) in stats.details() {
+        for (tag, count) in details {
+            if count == 0 {
+                continue;
+            }
+            COPR_REQUEST_SOURCE_SCAN_DETAILS
+                .with_label_values(&[source, req, cf, tag])
+                .inc_by(count as u64);
+        }
+    }
+}
+
+pub fn collect_request_source_scan_kv_bytes(source: &str, req: &str, stats: &Statistics) {
+    if stats.total_size > 0 {
+        REQUEST_SOURCE_SCAN_KV_BYTES
+            .with_label_values(&[source, req, "total"])
+            .inc_by(stats.total_size as u64);
+    }
+    if stats.processed_size > 0 {
+        REQUEST_SOURCE_SCAN_KV_BYTES
+            .with_label_values(&[source, req, "processed"])
+            .inc_by(stats.processed_size as u64);
+    }
 }
 
 pub fn tls_collect_read_flow(
@@ -583,6 +610,12 @@ lazy_static! {
     .unwrap();
     pub static ref KV_COMMAND_SCAN_DETAILS_STATIC: CommandScanDetails =
         auto_flush_from!(KV_COMMAND_SCAN_DETAILS, CommandScanDetails);
+    pub static ref REQUEST_SOURCE_SCAN_KV_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_scan_kv_bytes_total",
+        "Total scanned key-value bytes by request source",
+        &["source", "req", "kind"]
+    )
+    .unwrap();
     pub static ref KV_COMMAND_KEYWRITE_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_scheduler_kv_command_key_write",
         "Bucketed histogram of keys write of a kv command",
