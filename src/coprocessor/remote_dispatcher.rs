@@ -298,6 +298,57 @@ impl RemoteContext {
     }
 }
 
+fn resolve_lazy_remote_pattern<'a>(
+    dag: &DagRequest,
+    req_ctx: &'a ReqContext,
+    remote_ctx: &RemoteContext,
+) -> Option<&'a str> {
+    if let Some(lazy_remote_pattern) = req_ctx.lazy_remote_pattern.as_deref() {
+        if should_offload_lazy_pattern(dag, req_ctx, remote_ctx, lazy_remote_pattern) {
+            return Some(lazy_remote_pattern);
+        }
+        return None;
+    }
+
+    let last_executor = dag.get_executors().last()?;
+    if last_executor.has_limit() {
+        // TODO: This phase intentionally excludes no-pattern LIMIT force offload.
+        // Revisit this branch if cache-miss hotspots persist.
+        return None;
+    }
+    Some("")
+}
+
+fn should_offload_lazy_pattern(
+    dag: &DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: &RemoteContext,
+    lazy_remote_pattern: &str,
+) -> bool {
+    if remote_ctx.should_offload(lazy_remote_pattern) {
+        return true;
+    }
+    if !is_selection_limit_lazy_pattern(dag, req_ctx, remote_ctx) {
+        return false;
+    }
+    remote_ctx.should_force_offload_by_cpu()
+}
+
+fn is_selection_limit_lazy_pattern(
+    dag: &DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: &RemoteContext,
+) -> bool {
+    if req_ctx.ranges.len() >= remote_ctx.cop_num_ranges {
+        return false;
+    }
+    let executors = dag.get_executors();
+    if executors.len() < 3 {
+        return false;
+    }
+    executors[executors.len() - 1].has_limit() && executors[executors.len() - 2].has_selection()
+}
+
 pub(crate) fn try_remote_dag_handler(
     snap: Option<&kvengine::SnapAccess>,
     dag: &DagRequest,
@@ -319,22 +370,7 @@ pub(crate) fn try_remote_dag_handler(
             return None;
         }
     }
-    let lazy_remote_pattern = if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
-        // Dag that extracts lazy remote pattern should be offloaded to remote
-        // coprocessor based on actual execution cost.
-        if !remote_ctx.should_offload(lazy_remote_pattern) {
-            return None;
-        }
-        lazy_remote_pattern
-    } else {
-        let last_executor = dag.get_executors().last().unwrap();
-        if last_executor.has_limit() {
-            // Do not offload coprocessor with limit because the actual cost may be much
-            // smaller.
-            return None;
-        }
-        ""
-    };
+    let lazy_remote_pattern = resolve_lazy_remote_pattern(dag, req_ctx, &remote_ctx)?;
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -569,6 +605,8 @@ impl RemoteContext {
         let scan_executor = &executors[0];
         if ranges.len() >= self.cop_num_ranges {
             // Large range pattern.
+            // TODO: This phase keeps large-range behavior unchanged.
+            // Future force-offload evaluation for this path is deferred.
             let mut str_buf = String::new();
             write!(str_buf, "k{}", keyspace_id).unwrap();
             Self::write_scan_digest(&mut str_buf, scan_executor);
@@ -955,6 +993,78 @@ mod tests {
     }
 
     #[test]
+    fn test_force_offload_selection_limit_only() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+
+        let make_key_range = |start: u8, end: u8| KeyRange {
+            start: vec![start],
+            end: vec![end],
+            ..Default::default()
+        };
+        let small_ranges = vec![make_key_range(1, 2)];
+        let mut selection_limit_dag = DagRequest::default();
+        selection_limit_dag
+            .mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        selection_limit_dag
+            .mut_executors()
+            .push(new_selection(vec![1]));
+        selection_limit_dag.mut_executors().push(new_limit(10));
+        let selection_limit_pattern = remote_ctx
+            .extract(1, &small_ranges, &selection_limit_dag)
+            .unwrap();
+
+        let req_ctx = new_req_ctx_for_test(small_ranges.clone(), Some(selection_limit_pattern));
+        assert!(resolve_lazy_remote_pattern(&selection_limit_dag, &req_ctx, &remote_ctx).is_none());
+
+        remote_ctx.update_force_state_by_cpu_util(0.75);
+        remote_ctx.update_force_state_by_cpu_util(0.75);
+        let force_pattern =
+            resolve_lazy_remote_pattern(&selection_limit_dag, &req_ctx, &remote_ctx);
+        assert!(force_pattern.is_some());
+
+        let mut table_scan_limit_dag = DagRequest::default();
+        table_scan_limit_dag
+            .mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        table_scan_limit_dag.mut_executors().push(new_limit(10));
+        let no_pattern_req_ctx = new_req_ctx_for_test(small_ranges.clone(), None);
+        assert!(
+            resolve_lazy_remote_pattern(&table_scan_limit_dag, &no_pattern_req_ctx, &remote_ctx)
+                .is_none()
+        );
+
+        let mut large_range_dag = DagRequest::default();
+        large_range_dag
+            .mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let large_ranges = vec![
+            make_key_range(1, 2),
+            make_key_range(3, 4),
+            make_key_range(5, 6),
+        ];
+        let large_range_pattern = remote_ctx
+            .extract(1, &large_ranges, &large_range_dag)
+            .unwrap();
+        let large_range_req_ctx = new_req_ctx_for_test(large_ranges, Some(large_range_pattern));
+        assert!(
+            resolve_lazy_remote_pattern(&large_range_dag, &large_range_req_ctx, &remote_ctx)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn test_collect_remote_ru_v2_metrics() {
         let mut remote_ru_v2 = kvrpcpb::Ruv2::default();
         remote_ru_v2.set_coprocessor_executor_iterations(7);
@@ -1039,5 +1149,15 @@ mod tests {
         let limit_executor = executor.mut_limit();
         limit_executor.set_limit(limit);
         executor
+    }
+
+    fn new_req_ctx_for_test(
+        ranges: Vec<KeyRange>,
+        lazy_remote_pattern: Option<String>,
+    ) -> ReqContext {
+        let mut req_ctx = crate::coprocessor::ReqContextInner::default_for_test();
+        req_ctx.ranges = ranges;
+        req_ctx.lazy_remote_pattern = lazy_remote_pattern;
+        req_ctx.into()
     }
 }

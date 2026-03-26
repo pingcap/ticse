@@ -415,17 +415,24 @@ impl<E: Engine> Endpoint<E> {
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
+                let read_limiter = self.read_limiter.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     let paging_size = match req.get_paging_size() {
                         0 => None,
                         i => Some(i),
                     };
+                    if let Some(remote_ctx) = remote_ctx.as_ref()
+                        && let Some(read_limiter) = read_limiter.as_ref()
+                        && let Some(util) = read_limiter.current_global_cpu_util()
+                    {
+                        remote_ctx.update_force_state_by_cpu_util(util);
+                    }
                     if let Some(handler) = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
                         &dag,
                         req_ctx,
-                        remote_ctx,
+                        remote_ctx.clone(),
                         paging_size,
                     ) {
                         with_tls_tracker(|tracker| {
