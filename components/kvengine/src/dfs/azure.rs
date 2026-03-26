@@ -328,14 +328,6 @@ impl AzureFsCore {
         ))
     }
 
-    /// Parse the Azure storage account name from an endpoint URL.
-    ///
-    /// Standard Azure blob endpoint format:
-    /// `https://{account_name}.blob.core.windows.net`
-    fn parse_account_from_azure_url(endpoint: &str) -> Option<String> {
-        let host = url::Url::parse(endpoint).ok()?.host_str()?.to_string();
-        host.split('.').next().map(|s| s.to_string())
-    }
 
     fn cloud_location_from_connection_string(
         connection_string: &ConnectionString<'_>,
