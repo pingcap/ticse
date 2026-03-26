@@ -2295,6 +2295,21 @@ pub mod v1x {
         pub exotic_backup_endpoint: Option<String>,
     }
 
+    /// Extract the account name from an Azure Blob Storage endpoint URL.
+    ///
+    /// Expected format: `https://{account}.blob.core.windows.net`
+    /// Returns the substring between `//` and the first `.`.
+    /// For URLs without a `.` in the host (e.g. `http://localhost:10000`),
+    /// the entire host (including port) is returned.
+    /// Returns `None` if the URL has no `//` or the host part is empty.
+    fn extract_account_name_from_endpoint(ep: &str) -> Option<String> {
+        ep.split("//")
+            .nth(1)
+            .and_then(|s| s.split('.').next())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    }
+
     impl S3Override {
         fn apply(&self, cfg: &mut DFSConfig) {
             // Optionally redirect the local DFS endpoint (e.g. copy to non-default
@@ -2302,12 +2317,7 @@ pub mod v1x {
             // AZURE_CLIENT_ID is set.
             if let Some(ref ep) = self.use_endpoint {
                 cfg.azure.endpoint = ep.clone();
-                if let Some(account) = ep
-                    .split("//")
-                    .nth(1)
-                    .and_then(|s| s.split('.').next())
-                    .map(|s| s.to_string())
-                {
+                if let Some(account) = extract_account_name_from_endpoint(ep) {
                     cfg.azure.account_name = account;
                 }
             }
@@ -2335,13 +2345,7 @@ pub mod v1x {
         fn apply_as_local_override(&self, cfg: &mut DFSConfig) {
             if let Some(ref ep) = self.use_endpoint {
                 cfg.azure.endpoint = ep.clone();
-                // Extract account name from https://{account}.blob.core.windows.net
-                if let Some(account) = ep
-                    .split("//")
-                    .nth(1)
-                    .and_then(|s| s.split('.').next())
-                    .map(|s| s.to_string())
-                {
+                if let Some(account) = extract_account_name_from_endpoint(ep) {
                     cfg.azure.account_name = account;
                 }
                 // account_key is intentionally left untouched — MI priority is
@@ -3418,6 +3422,50 @@ pub mod v1x {
                     "unexpected error: {err}"
                 ),
             }
+        }
+
+        // ── extract_account_name_from_endpoint tests ────────────────────────
+
+        #[test]
+        fn test_extract_account_name_standard_azure_url() {
+            assert_eq!(
+                extract_account_name_from_endpoint("https://account2.blob.core.windows.net"),
+                Some("account2".to_owned())
+            );
+        }
+
+        #[test]
+        fn test_extract_account_name_no_dot_in_host() {
+            // localhost:10000 has no '.', so the entire host+port is returned
+            assert_eq!(
+                extract_account_name_from_endpoint("http://localhost:10000"),
+                Some("localhost:10000".to_owned())
+            );
+        }
+
+        #[test]
+        fn test_extract_account_name_azurite_ip() {
+            // Azurite-style IP: first segment before '.' is "127"
+            assert_eq!(
+                extract_account_name_from_endpoint("http://127.0.0.1:10000/devstoreaccount1"),
+                Some("127".to_owned())
+            );
+        }
+
+        #[test]
+        fn test_extract_account_name_empty_string() {
+            assert_eq!(extract_account_name_from_endpoint(""), None);
+        }
+
+        #[test]
+        fn test_extract_account_name_no_double_slash() {
+            assert_eq!(extract_account_name_from_endpoint("blob.core.windows.net"), None);
+        }
+
+        #[test]
+        fn test_extract_account_name_empty_after_double_slash() {
+            assert_eq!(extract_account_name_from_endpoint("https://"), None);
+            assert_eq!(extract_account_name_from_endpoint("https://.blob.core.windows.net"), None);
         }
     }
 }
