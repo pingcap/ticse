@@ -186,7 +186,7 @@ RBAC 授权（本次新增）：MI `e11ef895` 获得 exotic container 的 `Stora
 | 操作 | 参数变化 | 结果 |
 |------|---------|------|
 | `list_backups`（本地） | 无 | ✅ |
-| `list_backups`（跨账户） | `use_endpoint=exotic`（字段语义不变） | ✅（无错误；exotic 账户无本集群备份，空结果符合预期） |
+| `list_backups`（跨账户） | `use_endpoint` + `use_bucket=2034833671956992000-westus3-data` + `use_prefix=cse` | ✅ 返回 5 条 exotic 增量备份记录（`20260323/042430.meta` 等），`has_more:true` |
 | `query_exotic_backup` | 旧 `use_endpoint` → 新 `use_exotic_endpoint` | ✅ 元数据正确返回 |
 | `copy_backup` | 旧 `use_endpoint` → 新 `use_exotic_endpoint`；需加 `copy_to` 和纯数字 `id` | ✅ 10文件 <1s；日志 `cross-account copy ... via exotic endpoint` ×10 |
 | `restore_packed` | 同 copy 路径，共用 `raw_copy_object_inner` | ✅（copy 通即 restore 通，v3 已完整验证 restore 链路） |
@@ -221,7 +221,7 @@ INFO cross-account copy: 2034833671956992000-westus3-data/manual-backup/.../0609
 
 | 端点 | 方法 | 功能 | 跨账户参数 | fix-azure-list-v3 (`c674d43e0`) | fix-azure-list-v4 (`1b14d940b`) | fix-azure-list-v5 (`41d30d347`) |
 |------|------|------|-----------|----------------------------------|---------------------------------|---------------------------------|
-| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ✅（无错误，exotic 账户内无本集群备份故空结果符合预期） | — |
+| `/api/v1/x/backups` | GET | list_backups | `use_endpoint` + `use_bucket` + `use_prefix` | ✅ | ✅（`use_prefix=cse` 返回 5 条 exotic 增量备份记录，`has_more:true`） | — |
 | `/api/v1/x/backup` | GET | get_backup（PITR 查询） | `use_endpoint` + `use_bucket` + `use_prefix` | ❌ 未测 | ❌ 跨账户 403（bug：用了 `apply()` 路径，`use_bucket` 设到 exotic_container 而非本地容器，DFS 拿错容器名去 exotic endpoint 请求） | ⬜ 待测（已修复为 `apply_as_local_override()`，commit `41d30d347`） |
 | `/api/v1/x/exotic_backup` | GET | query_exotic_backup | `use_exotic_endpoint` + `exotic_backup` | ✅（旧用 `use_endpoint`） | ✅（新参数名，返回完整元数据） | — |
 | `/api/v1/x/task/copy_backup/{id}` | PUT | copy_backup | `use_exotic_endpoint` + `exotic_backup` + `copy_to` | ✅（旧用 `use_endpoint`） | ✅（新参数名，10文件 <1s，日志含 `cross-account copy via exotic endpoint`） | — |
