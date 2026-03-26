@@ -3382,34 +3382,42 @@ pub mod v1x {
             // that use it (query_exotic_backup, copy_backup, restore_packed) all
             // require `exotic_backup` as a non-optional field. Omitting it must
             // fail deserialization rather than silently being ignored.
-            let err = parse_query::<QueryExoticBackupRequest>(
+            //
+            // Use `match` instead of unwrap_err() because the Ok type may not
+            // implement Debug.
+            match parse_query::<QueryExoticBackupRequest>(
                 "exotic_backup_endpoint=https://exotic.blob.core.windows.net",
-            )
-            .unwrap_err();
-            assert!(
-                err.to_string().contains("missing field"),
-                "expected missing-field error, got: {err}"
-            );
+            ) {
+                Ok(_) => panic!("expected missing-field error for QueryExoticBackupRequest"),
+                Err(err) => assert!(
+                    err.to_string().contains("missing field"),
+                    "unexpected error: {err}"
+                ),
+            }
 
-            let err = parse_query::<CreateCopyBackupRequest>(
+            match parse_query::<CreateCopyBackupRequest>(
                 "id=80&copy_to=dst\
                 &exotic_backup_endpoint=https://exotic.blob.core.windows.net",
-            )
-            .unwrap_err();
-            assert!(
-                err.to_string().contains("missing field"),
-                "expected missing-field error, got: {err}"
-            );
+            ) {
+                Ok(_) => panic!("expected missing-field error for CreateCopyBackupRequest"),
+                Err(err) => assert!(
+                    err.to_string().contains("missing field"),
+                    "unexpected error: {err}"
+                ),
+            }
 
-            let err = parse_query::<CreateRestorePackedBackupRequest>(
+            match parse_query::<CreateRestorePackedBackupRequest>(
                 "id=81&cluster_id=1&keyspace=ks\
                 &exotic_backup_endpoint=https://exotic.blob.core.windows.net",
-            )
-            .unwrap_err();
-            assert!(
-                err.to_string().contains("missing field"),
-                "expected missing-field error, got: {err}"
-            );
+            ) {
+                Ok(_) => {
+                    panic!("expected missing-field error for CreateRestorePackedBackupRequest")
+                }
+                Err(err) => assert!(
+                    err.to_string().contains("missing field"),
+                    "unexpected error: {err}"
+                ),
+            }
         }
     }
 }
