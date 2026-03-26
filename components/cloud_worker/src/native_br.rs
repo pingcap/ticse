@@ -2296,12 +2296,11 @@ pub mod v1x {
             }
             if let Some(ref ep) = self.exotic_endpoint {
                 cfg.azure.exotic_endpoint = ep.clone();
-                cfg.azure.endpoint = ep.clone();
-                if let Some(account) = parse_azure_account_name(ep) {
-                    cfg.azure.account_name = account;
-                }
-                // Switching accounts: clear local credentials so
-                // build_container_client falls through to Managed Identity.
+                // Clear local credentials so build_container_client falls through
+                // to Managed Identity, which provides token_credential needed for
+                // x-ms-copy-source-authorization in cross-account raw_copy_object.
+                // Do NOT overwrite endpoint/account_name: the local DFS remains the
+                // write target; exotic_endpoint is only used as the copy source URL.
                 cfg.azure.connection_string.clear();
                 cfg.azure.account_key.clear();
             }
@@ -2312,17 +2311,6 @@ pub mod v1x {
         }
     }
 
-    /// Extract the Azure storage account name from an endpoint URL.
-    /// e.g. "https://account1.blob.core.windows.net" -> "account1"
-    fn parse_azure_account_name(endpoint: &str) -> Option<String> {
-        let url = url::Url::parse(endpoint).ok()?;
-        let host = url.host_str()?;
-        let account = host.split('.').next()?;
-        if account.is_empty() {
-            return None;
-        }
-        Some(account.to_string())
-    }
 
     trait ResponseableExt {
         fn json_with_status(self, status: StatusCode) -> Response<Body>;
