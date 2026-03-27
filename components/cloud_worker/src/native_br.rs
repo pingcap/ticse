@@ -2276,19 +2276,14 @@ pub mod v1x {
             skip_serializing_if = "Option::is_none"
         )]
         pub prefix: Option<String>,
-        /// Fully redirect the local DFS to this endpoint.
-        /// Used for list_backups and pack_backup (apply_as_local_override
-        /// path).
+        /// Redirect the local DFS endpoint for cross-account access.
         #[serde(
             default,
             rename = "use_endpoint",
             skip_serializing_if = "Option::is_none"
         )]
         pub use_endpoint: Option<String>,
-        /// Set the exotic source endpoint without touching the local DFS.
-        /// Used for copy_backup, restore_packed, query_exotic_backup (apply
-        /// path). Must be paired with a non-empty `exotic_backup`
-        /// field.
+        /// Exotic source endpoint; requires a non-empty `exotic_backup`.
         #[serde(
             default,
             rename = "exotic_backup_endpoint",
@@ -2314,18 +2309,12 @@ pub mod v1x {
 
     impl S3Override {
         fn apply(&self, cfg: &mut DFSConfig) {
-            // Optionally redirect the local DFS endpoint (e.g. copy to non-default
-            // local account). Account key is left untouched; MI takes priority when
-            // AZURE_CLIENT_ID is set.
             if let Some(ref ep) = self.use_endpoint {
                 cfg.azure.endpoint = ep.clone();
                 if let Some(account) = extract_account_name_from_endpoint(ep) {
                     cfg.azure.account_name = account;
                 }
             }
-            // Optionally redirect the local DFS bucket/prefix (write target).
-            // For Azure: sets both container and s3_bucket.
-            // For S3: sets s3_bucket.
             if let Some(ref bucket) = self.bucket {
                 cfg.azure.container = bucket.clone();
                 cfg.s3_bucket = bucket.clone();
@@ -3321,18 +3310,12 @@ pub mod v1x {
         fn test_apply_account_name_extraction_non_standard_url() {
             let mut cfg = DFSConfig::default();
             cfg.azure.account_name = "original-account".to_owned();
-            // A non-standard URL that cannot yield an account name segment.
-            // The code must not crash; account_name keeps its original value.
             let s3 = S3Override {
                 use_endpoint: Some("http://localhost:10000".to_owned()),
                 ..no_override()
             };
             s3.apply(&mut cfg);
             assert_eq!(cfg.azure.endpoint, "http://localhost:10000");
-            // "localhost" is extracted as the segment before '.', which is
-            // "localhost" itself — verify no panic and endpoint is set.
-            // (If the URL has no '.', nth(1).split('.').next() returns the
-            // whole host string, so account_name = "localhost".)
         }
 
         #[test]
@@ -3399,13 +3382,7 @@ pub mod v1x {
 
         #[test]
         fn test_exotic_backup_endpoint_requires_exotic_backup_field() {
-            // exotic_backup_endpoint alone is not enough: the request structs
-            // that use it (query_exotic_backup, copy_backup, restore_packed) all
-            // require `exotic_backup` as a non-optional field. Omitting it must
-            // fail deserialization rather than silently being ignored.
-            //
-            // Use `match` instead of unwrap_err() because the Ok type may not
-            // implement Debug.
+            // Ok type may not implement Debug, so use match instead of unwrap_err().
             match parse_query::<QueryExoticBackupRequest>(
                 "exotic_backup_endpoint=https://exotic.blob.core.windows.net",
             ) {
@@ -3444,7 +3421,7 @@ pub mod v1x {
             }
         }
 
-        // ── extract_account_name_from_endpoint tests ────────────────────────
+        // ── apply_as_local_override tests ────────────────────────────────
 
         #[test]
         fn test_apply_as_local_override_preserves_connection_string_and_backend() {
@@ -3463,10 +3440,8 @@ pub mod v1x {
 
             // backend must remain "azure" so new_dfs_from_config creates AzureFs
             assert_eq!(cfg.backend, "azure");
-            // connection_string is NOT cleared — this is a known limitation:
-            // build_container_client will use it first, ignoring the overridden
-            // endpoint/account_name. In production (MI auth), connection_string
-            // is empty so this is not an issue.
+            // connection_string is NOT cleared — in production (MI auth) it is
+            // empty, so build_container_client uses endpoint/account_name.
             assert!(!cfg.azure.connection_string.is_empty());
             // account_key is NOT changed
             assert_eq!(cfg.azure.account_key, "original-key");
@@ -3481,11 +3456,6 @@ pub mod v1x {
 
         #[test]
         fn test_apply_as_local_override_full_azure_pack_scenario() {
-            // Simulates the pack_backup cross-cluster scenario on Azure:
-            // 1. Start with a "local" Azure config
-            // 2. Apply S3Override with source account params
-            // 3. Verify the resulting config is correct for creating an AzureFs that points
-            //    to the source account
             let mut cfg = DFSConfig::default();
             cfg.backend = "azure".to_owned();
             cfg.azure.account_name = "localaccount".to_owned();
@@ -3516,6 +3486,8 @@ pub mod v1x {
             // exotic_endpoint must remain empty for pack (read+write in same account)
             assert_eq!(cfg.azure.exotic_endpoint, "");
         }
+
+        // ── extract_account_name_from_endpoint tests ────────────────────────
 
         #[test]
         fn test_extract_account_name_standard_azure_url() {

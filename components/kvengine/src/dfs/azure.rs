@@ -294,12 +294,6 @@ impl AzureFsCore {
                 }
             };
 
-            // Use DefaultAzureCredential which handles managed identity authentication
-            // It automatically tries multiple authentication methods in order:
-            // 1. Environment variables (AZURE_CLIENT_ID, AZURE_TENANT_ID,
-            //    AZURE_CLIENT_SECRET)
-            // 2. Managed Identity (uses AZURE_CLIENT_ID if set for user-assigned identity)
-            // 3. Azure CLI credentials
             let azure_client_id = std::env::var(AZURE_CLIENT_ID_ENV).ok();
             if let Some(ref client_id) = azure_client_id {
                 info!(
@@ -382,9 +376,6 @@ impl AzureFsCore {
     }
 
     /// Strip container name prefix from a raw key if present.
-    /// S3's raw_copy_object uses "bucket/key" format; Azure blob_client expects
-    /// just the key (container is implicit). Strip the container prefix to
-    /// avoid duplicating the container name in the blob path.
     fn strip_container_prefix<'a>(&self, key: &'a str) -> &'a str {
         let container = self.container_client.container_name();
         key.strip_prefix(container)
