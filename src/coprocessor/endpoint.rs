@@ -1007,7 +1007,7 @@ impl<E: Engine> Endpoint<E> {
         let processed_size = storage_stats.processed_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
-        if tracker.req_ctx.lazy_remote_pattern.is_some() {
+        if tracker.req_ctx.lazy_remote_pattern.is_some() && !is_remote {
             COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.observe(processed_size as f64);
             COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.observe(processed_time.as_secs_f64());
         }
@@ -2662,6 +2662,64 @@ mod tests {
         assert_eq!(dur_count_after, dur_count_before + 1);
         assert!(size_sum_after >= size_sum_before + 4096.0);
         assert!(dur_sum_after >= dur_sum_before + 0.005);
+    }
+
+    #[test]
+    fn test_handle_unary_request_lazy_remote_processed_metrics_skip_remote_path() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut req_ctx_inner = ReqContextInner::default_for_test();
+        req_ctx_inner.lazy_remote_pattern = Some("metrics-path".to_string());
+        let req_ctx: ReqContext = req_ctx_inner.into();
+        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            &req_ctx.context,
+            RequestType::Unknown,
+            req_ctx.txn_start_ts.into_inner(),
+        )));
+        set_tls_tracker_token(tracker);
+
+        let size_count_before = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_count();
+        let dur_count_before = COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.get_sample_count();
+        let size_sum_before = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_sum();
+        let dur_sum_before = COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.get_sample_sum();
+        let handler_builder = Box::new(|_, _: &_| {
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorDag;
+                tracker.req_info.is_remote = true;
+            });
+            Ok(UnaryFixtureWithStats::new(
+                Ok(coppb::Response::default()),
+                4096,
+                5_000_000, // 5ms
+            )
+            .into_boxed())
+        });
+        let resp = block_on(copr.handle_unary_request(req_ctx, handler_builder)).unwrap();
+        assert!(resp.get_other_error().is_empty());
+
+        let size_count_after = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_count();
+        let dur_count_after = COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.get_sample_count();
+        let size_sum_after = COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM.get_sample_sum();
+        let dur_sum_after = COPR_REMOTE_LAZY_PROCESSED_DURATION_HISTOGRAM.get_sample_sum();
+
+        assert_eq!(size_count_after, size_count_before);
+        assert_eq!(dur_count_after, dur_count_before);
+        assert_eq!(size_sum_after, size_sum_before);
+        assert_eq!(dur_sum_after, dur_sum_before);
     }
 
     #[test]
