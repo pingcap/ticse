@@ -2,8 +2,8 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -60,7 +60,7 @@ impl ByteLimiter {
     pub fn from_limiter(limiter: Limiter, source: &'static str, request_id: u64) -> Self {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as u64;
         Self {
             limiter,
@@ -87,7 +87,7 @@ impl ByteLimiter {
         self.period_bytes.fetch_add(bytes, Ordering::Relaxed);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as u64;
         let start_ms = self.period_start_ms.load(Ordering::Relaxed);
         let elapsed_ms = now_ms.saturating_sub(start_ms);
