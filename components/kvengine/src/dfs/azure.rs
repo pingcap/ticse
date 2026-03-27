@@ -86,9 +86,7 @@ impl Policy for AzureCopySourceAuthPolicy {
     ) -> PolicyResult {
         if let Some(auth) = ctx.get::<AzureCopySourceAuth>() {
             request.insert_header(
-                azure_core::headers::HeaderName::from_static(
-                    "x-ms-copy-source-authorization",
-                ),
+                azure_core::headers::HeaderName::from_static("x-ms-copy-source-authorization"),
                 &auth.0,
             );
         }
@@ -126,9 +124,7 @@ pub struct AzureFsCore {
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
-    endpoint: String,
     exotic_endpoint: String,
-    token_credential: Option<Arc<dyn TokenCredential>>,
     exotic_token_credential: Option<Arc<dyn TokenCredential>>,
 }
 
@@ -172,8 +168,7 @@ impl AzureFsCore {
 
         let retry_options = Self::retry_options(&conn_options);
         let exotic_endpoint = azure.exotic_endpoint.clone();
-        let (container_client, endpoint, token_credential) =
-            Self::build_container_client(&azure, &retry_options)?;
+        let container_client = Self::build_container_client(&azure, &retry_options)?;
         let exotic_token_credential: Option<Arc<dyn TokenCredential>> =
             if !exotic_endpoint.is_empty() {
                 Some(Arc::new(DefaultAzureCredential::default()))
@@ -191,9 +186,7 @@ impl AzureFsCore {
             runtime,
             read_only,
             opts: conn_options,
-            endpoint,
             exotic_endpoint,
-            token_credential,
             exotic_token_credential,
         };
         if !in_runtime {
@@ -225,7 +218,7 @@ impl AzureFsCore {
     fn build_container_client(
         azure: &AzureConfig,
         retry_options: &RetryOptions,
-    ) -> crate::dfs::Result<(Arc<ContainerClient>, String, Option<Arc<dyn TokenCredential>>)> {
+    ) -> crate::dfs::Result<Arc<ContainerClient>> {
         let container = azure.container.clone();
 
         // Try connection string authentication first
@@ -239,7 +232,7 @@ impl AzureFsCore {
                         .client_options(options)
                         .container_client(container),
                 );
-                return Ok((client, "http://127.0.0.1:10000/devstoreaccount1".to_string(), None));
+                return Ok(client);
             }
             let account_name = connection_string.account_name.ok_or_else(|| {
                 Error::Other("azure connection string missing account name".to_string())
@@ -249,12 +242,11 @@ impl AzureFsCore {
                 .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
             let cloud_location =
                 Self::cloud_location_from_connection_string(&connection_string, account_name);
-            let endpoint = Self::endpoint_from_cloud_location(&cloud_location);
             let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
                 .client_options(options)
                 .container_client(container);
-            return Ok((Arc::new(container_client), endpoint, None));
+            return Ok(Arc::new(container_client));
         }
 
         // Try account name/key authentication.
@@ -279,12 +271,11 @@ impl AzureFsCore {
                     uri: azure.endpoint.clone(),
                 }
             };
-            let endpoint = Self::endpoint_from_cloud_location(&cloud_location);
             let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
                 .client_options(options)
                 .container_client(container);
-            return Ok((Arc::new(container_client), endpoint, None));
+            return Ok(Arc::new(container_client));
         }
 
         // Fallback to managed identity authentication if account_name is provided
@@ -319,23 +310,20 @@ impl AzureFsCore {
                 info!("AZURE_CLIENT_ID not set, will use system-assigned managed identity");
             }
 
-            let credential: Arc<dyn TokenCredential> =
-                Arc::new(DefaultAzureCredential::default());
-            let credentials = StorageCredentials::token_credential(credential.clone());
+            let credential: Arc<dyn TokenCredential> = Arc::new(DefaultAzureCredential::default());
+            let credentials = StorageCredentials::token_credential(credential);
 
-            let endpoint = Self::endpoint_from_cloud_location(&cloud_location);
             let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
                 .client_options(options)
                 .container_client(container);
-            return Ok((Arc::new(container_client), endpoint, Some(credential)));
+            return Ok(Arc::new(container_client));
         }
 
         Err(Error::Other(
             "azure dfs backend requires one of: connection string, account name/key, or account name (for managed identity)".to_string(),
         ))
     }
-
 
     fn cloud_location_from_connection_string(
         connection_string: &ConnectionString<'_>,
@@ -371,16 +359,6 @@ impl AzureFsCore {
         }
     }
 
-    fn endpoint_from_cloud_location(location: &CloudLocation) -> String {
-        match location {
-            CloudLocation::Public { account } => {
-                format!("https://{}.blob.core.windows.net", account)
-            }
-            CloudLocation::Custom { uri, .. } => uri.clone(),
-            _ => String::new(),
-        }
-    }
-
     fn ensure_container(&self) {
         let runtime = self.runtime.as_ref().unwrap();
         runtime.block_on(async {
@@ -405,8 +383,8 @@ impl AzureFsCore {
 
     /// Strip container name prefix from a raw key if present.
     /// S3's raw_copy_object uses "bucket/key" format; Azure blob_client expects
-    /// just the key (container is implicit). Strip the container prefix to avoid
-    /// duplicating the container name in the blob path.
+    /// just the key (container is implicit). Strip the container prefix to
+    /// avoid duplicating the container name in the blob path.
     fn strip_container_prefix<'a>(&self, key: &'a str) -> &'a str {
         let container = self.container_client.container_name();
         key.strip_prefix(container)
@@ -450,15 +428,15 @@ impl AzureFsCore {
                 let token = cred
                     .get_token(&["https://storage.azure.com/.default"])
                     .await
-                    .map_err(|e| {
-                        Error::Other(format!("raw_copy_object get_token: {}", e))
-                    })?;
+                    .map_err(|e| Error::Other(format!("raw_copy_object get_token: {}", e)))?;
                 ctx.insert(AzureCopySourceAuth(format!(
                     "Bearer {}",
                     token.token.secret()
                 )));
             } else {
-                warn!("cross-account copy without exotic token credential, source may reject the request");
+                warn!(
+                    "cross-account copy without exotic token credential, source may reject the request"
+                );
             }
         }
 
@@ -917,9 +895,7 @@ impl Dfs for AzureFs {
         let (client, base_prefix) = (&self.container_client, self.prefix.as_str());
         let prefix = format!("{}/{}", base_prefix, prefix.unwrap_or_default());
         let start_from = build_list_start_from(&prefix, start_after);
-        let mut builder = client
-            .list_blobs()
-            .prefix(Prefix::new(prefix.clone()));
+        let mut builder = client.list_blobs().prefix(Prefix::new(prefix.clone()));
         if let Some(request_max_keys) = build_list_request_max_keys(max_keys, start_from.is_some())
         {
             if let Some(max_results) = NonZeroU32::new(request_max_keys) {
