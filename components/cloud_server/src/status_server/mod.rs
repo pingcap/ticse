@@ -2270,7 +2270,7 @@ impl StatusServer {
 
     async fn flush_rfengine_wal(engine: &rfengine::RfEngine) -> hyper::Result<Response<Body>> {
         engine.upload_wal_chunk().await;
-        let healthy = engine.dfs_worker_is_healthy();
+        let healthy = engine.is_dfs_worker_healthy();
         if healthy {
             Ok(make_response(StatusCode::OK, ""))
         } else {

@@ -577,12 +577,8 @@ impl RfEngineCore {
     // Upload latest wal chunk to object storage
     pub fn upload_wal_chunk(&self) -> impl Future<Output = ()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.task_sender.send(ServiceTask::Upload(tx)).unwrap();
+        self.try_send_task(ServiceTask::Upload(tx));
         rx.map(|_| ())
-    }
-
-    pub fn dfs_worker_is_healthy(&self) -> bool {
-        self.dfs_worker_healthy.is_healthy()
     }
 
     pub fn dump_wal_chunk(
