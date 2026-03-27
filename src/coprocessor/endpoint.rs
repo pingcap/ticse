@@ -3433,6 +3433,38 @@ mod tests {
             "pi_value",
             db9_func_expr("pi", Db9TypeKind::Db9TypeKindFloat64, vec![]),
         ));
+        dag.mut_projections().push(db9_named_expr(
+            "asin_zero",
+            db9_func_expr(
+                "asin",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(0)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "acos_one",
+            db9_func_expr(
+                "acos",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(1)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "atan_zero",
+            db9_func_expr(
+                "atan",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(0)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "atan2_one_one",
+            db9_func_expr(
+                "atan2",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(1), db9_int32_const_expr(1)],
+            ),
+        ));
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
@@ -3454,7 +3486,7 @@ mod tests {
         assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
 
         let row = &db9_resp.get_rows()[0];
-        assert_eq!(row.get_values().len(), 15);
+        assert_eq!(row.get_values().len(), 19);
         assert_eq!(row.get_values()[0].get_float64_value(), 8.0);
         assert_eq!(row.get_values()[1].get_float64_value(), 8.7);
         assert_eq!(row.get_values()[2].get_float64_value(), 4.0);
@@ -3470,6 +3502,12 @@ mod tests {
         assert_eq!(row.get_values()[12].get_float64_value(), 0.0);
         assert_eq!(row.get_values()[13].get_float64_value(), 8.0);
         assert!((row.get_values()[14].get_float64_value() - std::f64::consts::PI).abs() < 1e-12);
+        assert_eq!(row.get_values()[15].get_float64_value(), 0.0);
+        assert_eq!(row.get_values()[16].get_float64_value(), 0.0);
+        assert_eq!(row.get_values()[17].get_float64_value(), 0.0);
+        assert!(
+            (row.get_values()[18].get_float64_value() - std::f64::consts::FRAC_PI_4).abs() < 1e-12
+        );
     }
 
     #[test]

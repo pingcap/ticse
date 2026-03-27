@@ -1207,6 +1207,23 @@ fn extended_math_functions_match_server_semantics() {
             value.to_radians()
         })
         .unwrap();
+    let asin = eval_float64_unary_math_function("asin", vec![StoredValue::Float64(0.0)], |value| {
+        value.asin()
+    })
+    .unwrap();
+    let acos = eval_float64_unary_math_function("acos", vec![StoredValue::Float64(1.0)], |value| {
+        value.acos()
+    })
+    .unwrap();
+    let atan = eval_float64_unary_math_function("atan", vec![StoredValue::Float64(0.0)], |value| {
+        value.atan()
+    })
+    .unwrap();
+    let atan2 = eval_atan2_function(
+        "atan2",
+        vec![StoredValue::Float64(1.0), StoredValue::Float64(1.0)],
+    )
+    .unwrap();
 
     let assert_float = |value: StoredValue, expected: f64| match value {
         StoredValue::Float64(value) => assert!((value - expected).abs() < 1e-12),
@@ -1221,6 +1238,10 @@ fn extended_math_functions_match_server_semantics() {
     assert_float(log10, 2.0);
     assert_float(degrees, 180.0);
     assert_float(radians, std::f64::consts::PI);
+    assert_float(asin, 0.0);
+    assert_float(acos, 0.0);
+    assert_float(atan, 0.0);
+    assert_float(atan2, std::f64::consts::FRAC_PI_4);
 }
 
 fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
@@ -1592,6 +1613,10 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "sin" => eval_float64_unary_math_function(&function_name, args, |value| value.sin()),
         "cos" => eval_float64_unary_math_function(&function_name, args, |value| value.cos()),
         "tan" => eval_float64_unary_math_function(&function_name, args, |value| value.tan()),
+        "asin" => eval_float64_unary_math_function(&function_name, args, |value| value.asin()),
+        "acos" => eval_float64_unary_math_function(&function_name, args, |value| value.acos()),
+        "atan" => eval_float64_unary_math_function(&function_name, args, |value| value.atan()),
+        "atan2" => eval_atan2_function(&function_name, args),
         "pi" => eval_pi_function(&function_name, args),
         "round" => eval_round_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
@@ -2388,6 +2413,24 @@ fn eval_mod_function(function_name: &str, args: Vec<StoredValue>) -> Result<Stor
         (StoredValue::Float64(left), StoredValue::Float64(right)) => {
             Ok(StoredValue::Float64(left % right))
         }
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+fn eval_atan2_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let y = numeric_value_as_f64(iter.next().unwrap())?;
+    let x = numeric_value_as_f64(iter.next().unwrap())?;
+    match (y, x) {
+        (Some(y), Some(x)) => Ok(StoredValue::Float64(y.atan2(x))),
         _ => Ok(StoredValue::Null),
     }
 }
