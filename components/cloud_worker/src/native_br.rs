@@ -1525,9 +1525,9 @@ pub mod v1x {
         backup::{IncrementalBackupFile, backup_file_full_path},
         common::{get_all_incremental_backups, send_request_to_store},
         packing::{
-            CopiedPackedBackup, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
-            ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
-            UnpackStep, offline_pd::OfflinePd,
+            CopiedPackedBackup, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
+            PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
+            ReportUnpackStepTrait, UnpackRun, UnpackStep, offline_pd::OfflinePd,
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
@@ -2567,8 +2567,7 @@ pub mod v1x {
             &req.s3_override,
             req.exotic.exotic_backup_endpoint.as_deref(),
         )?;
-        let env =
-            MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
+        let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
         let meta = env.get_packed_backup();
         let backup_size = estimate_packed_backup_size(meta);
         Ok(ExoticBackupInfo {
@@ -3132,7 +3131,10 @@ pub mod v1x {
                 Some("https://account2.blob.core.windows.net")
             );
             assert_eq!(copy_req.copy_to, "dst/prefix");
-            assert_eq!(copy_req.s3_override.bucket.as_deref(), Some("target-bucket"));
+            assert_eq!(
+                copy_req.s3_override.bucket.as_deref(),
+                Some("target-bucket")
+            );
 
             let restore_req: CreateRestorePackedBackupRequest = parse_query(
                 "id=43&cluster_id=9527&exotic_backup=src/backup.meta&keyspace=ks-restore\
