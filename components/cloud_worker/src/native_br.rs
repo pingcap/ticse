@@ -2277,7 +2277,8 @@ pub mod v1x {
         )]
         pub prefix: Option<String>,
         /// Fully redirect the local DFS to this endpoint.
-        /// Used for list_backups and pack_backup (apply_as_local_override path).
+        /// Used for list_backups and pack_backup (apply_as_local_override
+        /// path).
         #[serde(
             default,
             rename = "use_endpoint",
@@ -2285,8 +2286,9 @@ pub mod v1x {
         )]
         pub use_endpoint: Option<String>,
         /// Set the exotic source endpoint without touching the local DFS.
-        /// Used for copy_backup, restore_packed, query_exotic_backup (apply path).
-        /// Must be paired with a non-empty `exotic_backup` field.
+        /// Used for copy_backup, restore_packed, query_exotic_backup (apply
+        /// path). Must be paired with a non-empty `exotic_backup`
+        /// field.
         #[serde(
             default,
             rename = "exotic_backup_endpoint",
@@ -2349,7 +2351,8 @@ pub mod v1x {
                     cfg.azure.account_name = account;
                 }
                 // account_key is intentionally left untouched — MI priority is
-                // enforced by build_container_client when AZURE_CLIENT_ID is set.
+                // enforced by build_container_client when AZURE_CLIENT_ID is
+                // set.
             }
             if let Some(ref bucket) = self.bucket {
                 cfg.azure.container = bucket.clone();
@@ -2367,7 +2370,6 @@ pub mod v1x {
                 || self.exotic_backup_endpoint.is_some()
         }
     }
-
 
     trait ResponseableExt {
         fn json_with_status(self, status: StatusCode) -> Response<Body>;
@@ -2394,8 +2396,8 @@ pub mod v1x {
         }
 
         /// Build a DFS fully redirected to the exotic account.
-        /// Use for operations that read and write entirely in the exotic account
-        /// (list_backups, pack_backup, query_exotic_backup).
+        /// Use for operations that read and write entirely in the exotic
+        /// account (list_backups, pack_backup, query_exotic_backup).
         fn overriden_storage_local(&self, s3_override: &S3Override) -> AsyncDropDfs {
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
@@ -3172,9 +3174,7 @@ pub mod v1x {
                     bucket: Some("legacy-bucket".to_owned()),
                     prefix: Some("legacy-prefix".to_owned()),
                     use_endpoint: None,
-                    exotic_backup_endpoint: Some(
-                        "https://legacy.blob.core.windows.net".to_owned()
-                    ),
+                    exotic_backup_endpoint: Some("https://legacy.blob.core.windows.net".to_owned()),
                 }
             );
             Ok(())
@@ -3236,31 +3236,48 @@ pub mod v1x {
         #[test]
         fn test_enabled_returns_true_for_each_field() {
             let base = no_override();
-            assert!(S3Override { bucket: Some("b".into()), ..base.clone() }.enabled());
-            assert!(S3Override { prefix: Some("p".into()), ..base.clone() }.enabled());
-            assert!(S3Override {
-                use_endpoint: Some("https://ep".into()),
-                ..base.clone()
-            }
-            .enabled());
-            assert!(S3Override {
-                exotic_backup_endpoint: Some("https://exotic".into()),
-                ..base
-            }
-            .enabled());
+            assert!(
+                S3Override {
+                    bucket: Some("b".into()),
+                    ..base.clone()
+                }
+                .enabled()
+            );
+            assert!(
+                S3Override {
+                    prefix: Some("p".into()),
+                    ..base.clone()
+                }
+                .enabled()
+            );
+            assert!(
+                S3Override {
+                    use_endpoint: Some("https://ep".into()),
+                    ..base.clone()
+                }
+                .enabled()
+            );
+            assert!(
+                S3Override {
+                    exotic_backup_endpoint: Some("https://exotic".into()),
+                    ..base
+                }
+                .enabled()
+            );
         }
 
         #[test]
         fn test_apply_sets_exotic_endpoint_only() {
             let mut cfg = DFSConfig::default();
             let s3 = S3Override {
-                exotic_backup_endpoint: Some(
-                    "https://exotic.blob.core.windows.net".to_owned(),
-                ),
+                exotic_backup_endpoint: Some("https://exotic.blob.core.windows.net".to_owned()),
                 ..no_override()
             };
             s3.apply(&mut cfg);
-            assert_eq!(cfg.azure.exotic_endpoint, "https://exotic.blob.core.windows.net");
+            assert_eq!(
+                cfg.azure.exotic_endpoint,
+                "https://exotic.blob.core.windows.net"
+            );
             // local DFS fields must remain untouched
             assert_eq!(cfg.azure.endpoint, "");
             assert_eq!(cfg.azure.container, "");
@@ -3290,9 +3307,7 @@ pub mod v1x {
             let mut cfg = DFSConfig::default();
             cfg.azure.account_key = "original-key".to_owned();
             let s3 = S3Override {
-                use_endpoint: Some(
-                    "https://account2.blob.core.windows.net".to_owned(),
-                ),
+                use_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
                 ..no_override()
             };
             s3.apply(&mut cfg);
@@ -3325,15 +3340,16 @@ pub mod v1x {
             let mut cfg = DFSConfig::default();
             let s3 = S3Override {
                 use_endpoint: Some("https://local.blob.core.windows.net".to_owned()),
-                exotic_backup_endpoint: Some(
-                    "https://exotic.blob.core.windows.net".to_owned(),
-                ),
+                exotic_backup_endpoint: Some("https://exotic.blob.core.windows.net".to_owned()),
                 ..no_override()
             };
             s3.apply(&mut cfg);
             assert_eq!(cfg.azure.endpoint, "https://local.blob.core.windows.net");
             assert_eq!(cfg.azure.account_name, "local");
-            assert_eq!(cfg.azure.exotic_endpoint, "https://exotic.blob.core.windows.net");
+            assert_eq!(
+                cfg.azure.exotic_endpoint,
+                "https://exotic.blob.core.windows.net"
+            );
         }
 
         #[test]
@@ -3345,12 +3361,13 @@ pub mod v1x {
                 use_endpoint: Some("https://local.blob.core.windows.net".to_owned()),
                 bucket: Some("local-bucket".to_owned()),
                 prefix: Some("local-prefix".to_owned()),
-                exotic_backup_endpoint: Some(
-                    "https://exotic.blob.core.windows.net".to_owned(),
-                ),
+                exotic_backup_endpoint: Some("https://exotic.blob.core.windows.net".to_owned()),
             };
             s3.apply_as_local_override(&mut cfg);
-            assert_eq!(cfg.azure.exotic_endpoint, "", "apply_as_local_override must not touch exotic_endpoint");
+            assert_eq!(
+                cfg.azure.exotic_endpoint, "",
+                "apply_as_local_override must not touch exotic_endpoint"
+            );
             // But local fields ARE set.
             assert_eq!(cfg.azure.endpoint, "https://local.blob.core.windows.net");
             assert_eq!(cfg.azure.container, "local-bucket");
@@ -3395,7 +3412,8 @@ pub mod v1x {
                 Ok(_) => panic!("expected missing-field error for QueryExoticBackupRequest"),
                 Err(err) => assert!(
                     err.to_string().contains("missing field"),
-                    "unexpected error: {err}"
+                    "unexpected error: {}",
+                    err
                 ),
             }
 
@@ -3406,7 +3424,8 @@ pub mod v1x {
                 Ok(_) => panic!("expected missing-field error for CreateCopyBackupRequest"),
                 Err(err) => assert!(
                     err.to_string().contains("missing field"),
-                    "unexpected error: {err}"
+                    "unexpected error: {}",
+                    err
                 ),
             }
 
@@ -3419,7 +3438,8 @@ pub mod v1x {
                 }
                 Err(err) => assert!(
                     err.to_string().contains("missing field"),
-                    "unexpected error: {err}"
+                    "unexpected error: {}",
+                    err
                 ),
             }
         }
@@ -3464,8 +3484,8 @@ pub mod v1x {
             // Simulates the pack_backup cross-cluster scenario on Azure:
             // 1. Start with a "local" Azure config
             // 2. Apply S3Override with source account params
-            // 3. Verify the resulting config is correct for creating an AzureFs
-            //    that points to the source account
+            // 3. Verify the resulting config is correct for creating an AzureFs that points
+            //    to the source account
             let mut cfg = DFSConfig::default();
             cfg.backend = "azure".to_owned();
             cfg.azure.account_name = "localaccount".to_owned();
@@ -3530,13 +3550,19 @@ pub mod v1x {
 
         #[test]
         fn test_extract_account_name_no_double_slash() {
-            assert_eq!(extract_account_name_from_endpoint("blob.core.windows.net"), None);
+            assert_eq!(
+                extract_account_name_from_endpoint("blob.core.windows.net"),
+                None
+            );
         }
 
         #[test]
         fn test_extract_account_name_empty_after_double_slash() {
             assert_eq!(extract_account_name_from_endpoint("https://"), None);
-            assert_eq!(extract_account_name_from_endpoint("https://.blob.core.windows.net"), None);
+            assert_eq!(
+                extract_account_name_from_endpoint("https://.blob.core.windows.net"),
+                None
+            );
         }
     }
 }
