@@ -2402,9 +2402,9 @@ pub mod v1x {
             }
         }
 
-        /// Build a DFS fully redirected to the exotic account.
-        /// Use for operations that read and write entirely in the exotic
-        /// account (list_backups, pack_backup, query_exotic_backup).
+        /// Build a DFS fully redirected to the target account.
+        /// Use for operations that read and write entirely in the target
+        /// account (list_backups, pack_backup).
         fn overriden_storage_local(&self, s3_override: &S3Override) -> AsyncDropDfs {
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
