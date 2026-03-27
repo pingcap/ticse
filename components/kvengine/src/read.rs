@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
@@ -194,6 +195,7 @@ impl SnapAccess {
             snap.get_properties(),
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
+            ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
         );
 
         let shard_id = change_set.shard_id;
@@ -2293,6 +2295,7 @@ mod tests {
                 cloud_encryption::current_data_key_from_encryption_meta_bytes(
                     enc_key_mgr.clone(),
                     &m.write_to_bytes().unwrap(),
+                    None,
                 ).ok()
             });
 

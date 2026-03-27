@@ -1072,7 +1072,10 @@ where
                 "region_id" => region.get_id());
             return;
         }
-        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
+        // TODO: SplitReason here is only for code compatibility. If this part of the
+        // code is used, it must be updated.
+        let resp =
+            pd_client.ask_batch_split(region.clone(), split_keys.len(), pdpb::SplitReason::Admin);
         let f = async move {
             match resp.await {
                 Ok(mut resp) => {
@@ -2663,6 +2666,10 @@ mod tests {
                             cpu_time: 10,
                             read_keys: 0,
                             write_keys: 0,
+                            network_in_bytes: 0,
+                            network_out_bytes: 0,
+                            logical_read_bytes: 0,
+                            logical_write_bytes: 0,
                         },
                     );
                     records

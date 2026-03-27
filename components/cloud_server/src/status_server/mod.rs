@@ -175,7 +175,7 @@ struct SyncRegionByIdRequest {
     pub debug: bool,
 }
 
-use encryption_meta::{parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode};
+use encryption_meta::{parse_existing_meta, DeriveResult, EncryptionMetaGenMode};
 pub use encryption_meta::{EncryptionMetaGenRequest, EncryptionMetaGenResponse};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -184,6 +184,8 @@ pub struct EncryptionMetaSyncLatestRequest {
     pub region_id: u64,
     pub current_file_id: u64,
     pub next_file_id: u64,
+    pub expected_region_version: u64,
+    pub expected_region_conf_ver: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1783,8 +1785,7 @@ impl StatusServer {
 
         let existing_meta_bytes = shard.get_property(ENCRYPTION_META_KEY);
 
-        let existing_meta = match parse_and_validate_meta(existing_meta_bytes, request.keyspace_id)
-        {
+        let existing_meta = match parse_existing_meta(existing_meta_bytes) {
             Ok(meta) => meta,
             Err(e) => {
                 return Ok(make_response(e.status_code(), e.to_string()));
@@ -1796,6 +1797,7 @@ impl StatusServer {
             EncryptionMetaGenMode::RotateDataKey { max_data_key_age } => {
                 encryption_meta::derive_rotate_data_key(
                     existing_meta,
+                    request.keyspace_id,
                     max_data_key_age,
                     encryption_key_manager.as_ref(),
                     &pd_client,

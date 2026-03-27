@@ -55,6 +55,7 @@ use raftstore::{
     },
 };
 use rand::Rng;
+use rfengine::get_region_keyspace_id_u32;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     box_err, debug, error, info,
@@ -857,6 +858,7 @@ impl Applier {
                                 self.encryption_key = current_data_key_from_encryption_meta_bytes(
                                     ctx.engine.get_encryption_key_manager(),
                                     cs.get_property_value(),
+                                    get_region_keyspace_id_u32(&self.region),
                                 )
                                 .ok();
                                 info!(
@@ -1309,6 +1311,7 @@ impl Applier {
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
+                get_region_keyspace_id_u32(&self.region),
             )
         } else {
             None
@@ -1697,6 +1700,7 @@ impl Applier {
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });

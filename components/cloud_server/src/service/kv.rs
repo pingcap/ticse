@@ -32,6 +32,7 @@ use kvproto::{
     tikvpb::*,
 };
 use log_wrappers::hex_encode;
+use protobuf::Message;
 use rfstore::{
     router::RaftStoreRouter,
     store::{Callback, CasualMessage, CheckLeaderTask, PeerTag},
@@ -59,7 +60,8 @@ use tikv_util::{
     worker::Scheduler,
 };
 use tracker::{
-    set_tls_trace_ctx, set_tls_tracker_token, RequestInfo, RequestType, Tracker, GLOBAL_TRACKERS,
+    set_tls_trace_ctx, set_tls_tracker_token, with_tls_tracker, RequestInfo, RequestType, Tracker,
+    GLOBAL_TRACKERS,
 };
 use txn_types::{self, Key};
 
@@ -1783,6 +1785,7 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
         GRPC_MSG_HISTOGRAM_STATIC
             .get(label)
             .observe(elapsed.as_secs_f64());
+        GRPC_BATCH_COMMANDS_WAIT_HISTOGRAM.observe(wait.as_secs_f64());
         record_request_source_metrics(source, elapsed);
         let exec_details = resp.cmd.as_mut().and_then(|cmd| match cmd {
             Get(resp) => Some(resp.mut_exec_details_v2()),
@@ -1848,6 +1851,9 @@ fn future_get<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1869,7 +1875,9 @@ fn future_get<L: LockManager, F: KvFormat>(
                     stats.stats.write_scan_detail(scan_detail_v2);
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         tracker.write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
+                        tracker.write_ru_v2(exec_detail_v2.mut_ru_v2());
                     });
+                    exec_detail_v2.mut_ru_v2().set_storage_processed_keys_get(1);
                     set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     match val {
                         Some(val) => resp.set_value(val),
@@ -1923,6 +1931,9 @@ fn future_scan<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -1997,8 +2008,12 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start = Instant::now();
     let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+    let num_keys = req.get_keys().len() as u64;
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
     Box::pin(async move {
@@ -2016,7 +2031,11 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                     stats.stats.write_scan_detail(scan_detail_v2);
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         tracker.write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
+                        tracker.write_ru_v2(exec_detail_v2.mut_ru_v2());
                     });
+                    exec_detail_v2
+                        .mut_ru_v2()
+                        .set_storage_processed_keys_batch_get(num_keys);
                     set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     resp.set_pairs(pairs.into());
                 }
@@ -2053,6 +2072,9 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         req.get_max_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -2147,6 +2169,7 @@ macro_rules! txn_command_future {
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
                 tracker.write_write_detail($resp.mut_exec_details_v2().mut_write_detail());
+                tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
             });
         });
     };
@@ -2157,6 +2180,7 @@ macro_rules! txn_command_future {
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
                 tracker.write_write_detail($resp.mut_exec_details_v2().mut_write_detail());
+                tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
             });
         });
     };
@@ -2179,6 +2203,9 @@ macro_rules! txn_command_future {
                 0,
             )));
             set_tls_tracker_token($tracker);
+            with_tls_tracker(|tracker| {
+                tracker.metrics.grpc_req_size = $req.compute_size() as u64;
+            });
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 

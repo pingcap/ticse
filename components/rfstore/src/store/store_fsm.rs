@@ -1162,10 +1162,11 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::ProposeEngineChangeSet {
                 region_id,
                 cs,
+                expected_region_epoch,
                 callback,
             } => {
                 tikv_util::set_current_region_thread_local(region_id);
-                self.on_propose_engine_change_set(region_id, cs, callback);
+                self.on_propose_engine_change_set(region_id, cs, expected_region_epoch, callback);
             }
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
@@ -1226,8 +1227,10 @@ impl<'a> StoreMsgHandler<'a> {
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
-                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency { inspector })
-                    {
+                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
+                        start_ts: TiInstant::now(),
+                        inspector,
+                    }) {
                         warn!(
                             "failed to schedule disk check task";
                             "error" => ?e,
@@ -1743,6 +1746,7 @@ impl<'a> StoreMsgHandler<'a> {
         &mut self,
         region_id: u64,
         change_set: kvenginepb::ChangeSet,
+        expected_region_epoch: Option<RegionEpoch>,
         callback: Callback,
     ) {
         if change_set.get_property_key() == kvengine::ENCRYPTION_META_KEY
@@ -1759,19 +1763,17 @@ impl<'a> StoreMsgHandler<'a> {
         let peer = match self.ctx.try_get_peer(region_id) {
             Some(peer) => peer,
             None => {
-                let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
-                resp.mut_header().mut_error().set_message(format!(
-                    "region {} not found when proposing engine change set",
-                    region_id
+                callback.invoke_with_response(crate::store::cmd_resp::new_error(
+                    crate::Error::RegionNotFound(region_id, None),
                 ));
-                callback.invoke_with_response(resp);
                 return;
             }
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
         let peer_meta = peer_fsm.peer.peer.clone();
-        let region_epoch = peer_fsm.peer.region().get_region_epoch().clone();
+        let region_epoch = expected_region_epoch
+            .unwrap_or_else(|| peer_fsm.peer.region().get_region_epoch().clone());
         let term = peer_fsm.peer.term();
 
         let mut req = RaftCmdRequest::default();

@@ -15,6 +15,7 @@ make_static_metric! {
 
     pub label_enum Stage {
         wait,
+        process_wait,
         process,
     }
 
@@ -72,6 +73,11 @@ pub fn flush_store_inspect_disk_duration_metrics(t: InspectFactor, duration: Ins
     inspector.wait.observe(tikv_util::time::duration_to_sec(
         duration.wait_duration.unwrap_or_default(),
     ));
+    inspector
+        .process_wait
+        .observe(tikv_util::time::duration_to_sec(
+            duration.process_wait_duration.unwrap_or_default(),
+        ));
     inspector.process.observe(tikv_util::time::duration_to_sec(
         duration.process_duration.unwrap_or_default(),
     ));

@@ -23,7 +23,7 @@ use kvengine::{
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
         StatusCmdType, StatusResponse,
@@ -1344,7 +1344,23 @@ impl<'a> PeerMsgHandler<'a> {
             return Err(e);
         }
 
-        match _util::check_region_epoch(msg, self.fsm.peer.region(), true) {
+        let epoch_check = if Peer::is_encryption_meta_change_request(msg) {
+            if !msg.get_header().has_region_epoch() {
+                Err(Error::Other(box_err!("missing epoch!")))
+            } else {
+                _util::compare_region_epoch(
+                    msg.get_header().get_region_epoch(),
+                    self.fsm.peer.region(),
+                    true,
+                    true,
+                    true,
+                )
+            }
+        } else {
+            _util::check_region_epoch(msg, self.fsm.peer.region(), true)
+        };
+
+        match epoch_check {
             Err(Error::EpochNotMatch(m, new_regions)) => {
                 // Attach the region which might be split from the current region. But it
                 // doesn't matter if the region is not split from the current
@@ -1539,7 +1555,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "split_key" => log_wrappers::hex_encode(split_key.clone()),
             );
             // The split key comes from the bucket key, which is the encoded key.
-            self.schedule_ask_split(vec![split_key]);
+            self.schedule_ask_split(vec![split_key], SplitReason::Admin);
         } else {
             warn!(
                 "no need to schedule, split key not found";
@@ -1622,7 +1638,10 @@ impl<'a> PeerMsgHandler<'a> {
                         estimated_entries,
                         region_max_size,
                     );
-                    self.schedule_ask_split(vec![Key::from_raw(k.chunk()).into_encoded()]);
+                    self.schedule_ask_split(
+                        vec![Key::from_raw(k.chunk()).into_encoded()],
+                        SplitReason::Size,
+                    );
                     return true;
                 }
             }
@@ -1647,13 +1666,14 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>) {
+    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>, reason: SplitReason) {
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: Callback::None,
+            reason,
         };
         self.ctx.global.pd_scheduler.schedule(task).unwrap();
     }
@@ -1678,7 +1698,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         info!("region {} split by iterate", self.peer.tag());
-        self.schedule_ask_split(keys);
+        self.schedule_ask_split(keys, SplitReason::Size);
     }
 
     // For idle regions, we need tick to trigger switch mem-table and shrink
@@ -1731,6 +1751,7 @@ impl<'a> PeerMsgHandler<'a> {
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
+            reason: SplitReason::Size,
         };
         self.ctx.global.pd_scheduler.schedule(task).unwrap();
     }

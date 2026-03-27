@@ -23,6 +23,7 @@ collections = { path = "../collections" }
 concurrency_manager = { path = "../concurrency_manager", default-features = false }
 crc32c = { workspace = true }
 crossbeam = "0.8"
+crossbeam-skiplist = "0.1"
 dashmap = "4.0"
 derivative = "2"
 dyn-clone = "1.0"

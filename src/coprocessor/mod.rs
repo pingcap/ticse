@@ -91,6 +91,26 @@ pub trait RequestHandler: Send {
         // Do nothing by default
     }
 
+    /// Collects executor inputs for RUV2 billing.
+    fn collect_executor_inputs(&self, _dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
+        // Do nothing by default
+    }
+
+    /// Collects total executor iterations for RUV2 billing.
+    fn collect_executor_iterations(&self) -> u64 {
+        0
+    }
+
+    /// Populates RUV2 metrics for the current response.
+    fn set_ru_v2_metrics(&mut self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
+        let iterations = self.collect_executor_iterations();
+        let mut inputs = kvrpcpb::ExecutorInputs::new();
+        self.collect_executor_inputs(&mut inputs);
+        ru_v2.set_coprocessor_response_bytes(resp_bytes);
+        ru_v2.set_coprocessor_executor_iterations(iterations);
+        ru_v2.set_executor_inputs(inputs);
+    }
+
     fn into_boxed(self) -> Box<dyn RequestHandler>
     where
         Self: 'static + Sized,
