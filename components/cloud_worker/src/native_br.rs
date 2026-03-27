@@ -1525,7 +1525,7 @@ pub mod v1x {
         backup::{IncrementalBackupFile, backup_file_full_path},
         common::{get_all_incremental_backups, send_request_to_store},
         packing::{
-            CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
+            CopiedPackedBackup, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
             UnpackStep, offline_pd::OfflinePd,
         },
@@ -1976,7 +1976,13 @@ pub mod v1x {
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
             let br_cx = &br.context;
-            let dfs = br.overriden_storage(&req.s3_override);
+            let dfs = match br.overriden_storage(&req.s3_override) {
+                Ok(dfs) => dfs,
+                Err(e) => {
+                    br_cx.finish_task(req.id, Result::<CopiedPackedBackup>::Err(e));
+                    return;
+                }
+            };
 
             let exec = async {
                 let reporter = Arc::new(ApiV1xReporter {
@@ -2000,7 +2006,13 @@ pub mod v1x {
         ) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
-            let dfs = br.overriden_storage(&req.s3_override);
+            let dfs = match br.overriden_storage(&req.s3_override) {
+                Ok(dfs) => dfs,
+                Err(e) => {
+                    br_cx.finish_task(req.id, Result::<RestoredKeyspaceView>::Err(e));
+                    return;
+                }
+            };
             let pd_cli = br_cx.pd_client.clone();
 
             let exec = async {
@@ -2308,23 +2320,19 @@ pub mod v1x {
     }
 
     impl S3Override {
-        fn apply(&self, cfg: &mut DFSConfig) {
-            if let Some(ref ep) = self.use_endpoint {
-                cfg.azure.endpoint = ep.clone();
-                if let Some(account) = extract_account_name_from_endpoint(ep) {
-                    cfg.azure.account_name = account;
-                }
+        /// Validate that no local-redirect fields are set, then return the
+        /// exotic_endpoint (if any) for cross-account reads.
+        /// Used by `overriden_storage` for restore/copy/query_exotic operations
+        /// where writes must stay on the local DFS.
+        fn apply_as_exotic_source(&self) -> Result<Option<String>> {
+            if self.bucket.is_some() || self.prefix.is_some() || self.use_endpoint.is_some() {
+                return Err(Error::CheckError(
+                    "use_bucket/use_prefix/use_endpoint are not supported; \
+                     only exotic_backup_endpoint is allowed for this operation"
+                        .into(),
+                ));
             }
-            if let Some(ref bucket) = self.bucket {
-                cfg.azure.container = bucket.clone();
-                cfg.s3_bucket = bucket.clone();
-            }
-            if let Some(ref prefix) = self.prefix {
-                cfg.prefix = prefix.clone();
-            }
-            if let Some(ref ep) = self.exotic_backup_endpoint {
-                cfg.azure.exotic_endpoint = ep.clone();
-            }
+            Ok(self.exotic_backup_endpoint.clone())
         }
 
         /// Fully redirect the local DFS to the exotic account.
@@ -2374,13 +2382,19 @@ pub mod v1x {
     }
 
     impl NativeBrManager {
-        fn overriden_storage(&self, s3_override: &S3Override) -> AsyncDropDfs {
-            if s3_override.enabled() {
-                let mut cfg = self.config.read().unwrap().dfs.clone();
-                s3_override.apply(&mut cfg);
-                kvengine::dfs::new_dfs_from_config(cfg).into()
-            } else {
-                self.context.dfs.clone().into()
+        /// Build a DFS that keeps the local bucket/prefix intact but enables
+        /// cross-account reads via exotic_endpoint.
+        /// Rejects use_bucket/use_prefix/use_endpoint — those are only valid
+        /// for `overriden_storage_local` (list/pack).
+        fn overriden_storage(&self, s3_override: &S3Override) -> Result<AsyncDropDfs> {
+            let exotic_ep = s3_override.apply_as_exotic_source()?;
+            match exotic_ep {
+                Some(ref ep) if !ep.is_empty() => {
+                    let mut cfg = self.config.read().unwrap().dfs.clone();
+                    cfg.azure.exotic_endpoint = ep.clone();
+                    Ok(kvengine::dfs::new_dfs_from_config(cfg).into())
+                }
+                _ => Ok(self.context.dfs.clone().into()),
             }
         }
 
@@ -2545,7 +2559,7 @@ pub mod v1x {
         if req.exotic_backup.is_empty() {
             return Err(Error::CheckError("exotic_backup path cannot be empty".to_string()).into());
         }
-        let dfs = ctx.br.overriden_storage(&req.s3_override);
+        let dfs = ctx.br.overriden_storage(&req.s3_override)?;
         let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic_backup).await?;
         let meta = env.get_packed_backup();
         let backup_size = estimate_packed_backup_size(meta);
@@ -3206,7 +3220,7 @@ pub mod v1x {
             Ok(())
         }
 
-        // ── apply() / apply_as_local_override() behavioral tests ──────────────
+        // ── apply_as_exotic_source() / apply_as_local_override() behavioral tests ──
 
         fn no_override() -> S3Override {
             S3Override {
@@ -3256,83 +3270,56 @@ pub mod v1x {
         }
 
         #[test]
-        fn test_apply_sets_exotic_endpoint_only() {
-            let mut cfg = DFSConfig::default();
+        fn test_exotic_source_accepts_exotic_endpoint_only() {
             let s3 = S3Override {
                 exotic_backup_endpoint: Some("https://exotic.blob.core.windows.net".to_owned()),
                 ..no_override()
             };
-            s3.apply(&mut cfg);
-            assert_eq!(
-                cfg.azure.exotic_endpoint,
-                "https://exotic.blob.core.windows.net"
-            );
-            // local DFS fields must remain untouched
-            assert_eq!(cfg.azure.endpoint, "");
-            assert_eq!(cfg.azure.container, "");
-            assert_eq!(cfg.prefix, "");
-            assert_eq!(cfg.s3_bucket, "");
+            let ep = s3.apply_as_exotic_source().unwrap();
+            assert_eq!(ep.as_deref(), Some("https://exotic.blob.core.windows.net"));
         }
 
         #[test]
-        fn test_apply_sets_container_and_prefix() {
-            let mut cfg = DFSConfig::default();
+        fn test_exotic_source_accepts_empty_override() {
+            let ep = no_override().apply_as_exotic_source().unwrap();
+            assert!(ep.is_none());
+        }
+
+        #[test]
+        fn test_exotic_source_rejects_bucket() {
             let s3 = S3Override {
                 bucket: Some("my-bucket".to_owned()),
+                ..no_override()
+            };
+            assert!(s3.apply_as_exotic_source().is_err());
+        }
+
+        #[test]
+        fn test_exotic_source_rejects_prefix() {
+            let s3 = S3Override {
                 prefix: Some("my-prefix".to_owned()),
                 ..no_override()
             };
-            s3.apply(&mut cfg);
-            // apply() must set BOTH azure.container and s3_bucket
-            assert_eq!(cfg.azure.container, "my-bucket");
-            assert_eq!(cfg.s3_bucket, "my-bucket");
-            assert_eq!(cfg.prefix, "my-prefix");
-            // exotic_endpoint must remain untouched
-            assert_eq!(cfg.azure.exotic_endpoint, "");
+            assert!(s3.apply_as_exotic_source().is_err());
         }
 
         #[test]
-        fn test_apply_sets_use_endpoint_and_extracts_account_name() {
-            let mut cfg = DFSConfig::default();
-            cfg.azure.account_key = "original-key".to_owned();
+        fn test_exotic_source_rejects_use_endpoint() {
             let s3 = S3Override {
                 use_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
                 ..no_override()
             };
-            s3.apply(&mut cfg);
-            assert_eq!(cfg.azure.endpoint, "https://account2.blob.core.windows.net");
-            assert_eq!(cfg.azure.account_name, "account2");
-            // account_key must be left untouched
-            assert_eq!(cfg.azure.account_key, "original-key");
+            assert!(s3.apply_as_exotic_source().is_err());
         }
 
         #[test]
-        fn test_apply_account_name_extraction_non_standard_url() {
-            let mut cfg = DFSConfig::default();
-            cfg.azure.account_name = "original-account".to_owned();
-            let s3 = S3Override {
-                use_endpoint: Some("http://localhost:10000".to_owned()),
-                ..no_override()
-            };
-            s3.apply(&mut cfg);
-            assert_eq!(cfg.azure.endpoint, "http://localhost:10000");
-        }
-
-        #[test]
-        fn test_apply_both_endpoints_set_independently() {
-            let mut cfg = DFSConfig::default();
+        fn test_exotic_source_rejects_mixed_fields() {
             let s3 = S3Override {
                 use_endpoint: Some("https://local.blob.core.windows.net".to_owned()),
                 exotic_backup_endpoint: Some("https://exotic.blob.core.windows.net".to_owned()),
                 ..no_override()
             };
-            s3.apply(&mut cfg);
-            assert_eq!(cfg.azure.endpoint, "https://local.blob.core.windows.net");
-            assert_eq!(cfg.azure.account_name, "local");
-            assert_eq!(
-                cfg.azure.exotic_endpoint,
-                "https://exotic.blob.core.windows.net"
-            );
+            assert!(s3.apply_as_exotic_source().is_err());
         }
 
         #[test]
@@ -3367,17 +3354,6 @@ pub mod v1x {
             };
             s3.apply_as_local_override(&mut cfg);
             assert_eq!(cfg.azure.account_key, "secret-key");
-        }
-
-        #[test]
-        fn test_apply_only_use_endpoint_does_not_touch_exotic_endpoint() {
-            let mut cfg = DFSConfig::default();
-            let s3 = S3Override {
-                use_endpoint: Some("https://local.blob.core.windows.net".to_owned()),
-                ..no_override()
-            };
-            s3.apply(&mut cfg);
-            assert_eq!(cfg.azure.exotic_endpoint, "");
         }
 
         #[test]
