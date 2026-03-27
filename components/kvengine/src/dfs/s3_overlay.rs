@@ -217,6 +217,69 @@ mod tests {
     }
 
     #[test]
+    fn test_overlay_fs_get_storage_name_delegates_to_base() {
+        // get_storage_name() must return the *base* DFS's storage name, not overlay's.
+        // For pack_backup, base = source account's container, overlay = tmpfs prefix.
+        // The manifest's content_bucket field uses base_fs().get_storage_name().
+        let base_data = "base".as_bytes().to_vec();
+        let overlay_data = "overlay".as_bytes().to_vec();
+        let base: Arc<dyn Dfs> = Arc::new(new_test_s3fs(&base_data));
+        let overlay: Arc<dyn Dfs> = Arc::new(new_test_s3fs(&overlay_data));
+
+        // Both test S3Fs instances have bucket="shard-db" by default.
+        // Verify OverlaidFs delegates to base.
+        let overlaid = OverlaidFs::new(base.clone(), overlay.clone());
+        assert_eq!(overlaid.get_storage_name(), base.get_storage_name());
+        assert_eq!(overlaid.get_storage_name(), "shard-db");
+    }
+
+    #[test]
+    fn test_overlay_fs_base_fs_and_overlay_fs_accessors() {
+        let base_data = "base".as_bytes().to_vec();
+        let overlay_data = "overlay".as_bytes().to_vec();
+        let base: Arc<dyn Dfs> = Arc::new(new_test_s3fs(&base_data));
+        let overlay: Arc<dyn Dfs> = Arc::new(new_test_s3fs(&overlay_data));
+        let overlaid = OverlaidFs::new(base.clone(), overlay.clone());
+
+        // base_fs() returns the base DFS
+        assert_eq!(overlaid.base_fs().get_prefix(), base.get_prefix());
+        // overlay_fs() returns the overlay DFS
+        assert_eq!(overlaid.overlay_fs().get_prefix(), overlay.get_prefix());
+        // get_prefix() delegates to overlay (new writes go to overlay prefix)
+        assert_eq!(overlaid.get_prefix(), overlay.get_prefix());
+    }
+
+    #[test]
+    fn test_overlay_fs_write_tracked_in_modified_files() {
+        let data = "test".as_bytes().to_vec();
+        let base: Arc<dyn Dfs> = Arc::new(new_test_s3fs(&data));
+        let overlay: Arc<dyn Dfs> = Arc::new(new_test_s3fs(&data));
+        let overlaid = OverlaidFs::new(base, overlay);
+        let runtime = overlaid.get_runtime();
+
+        let file_id = 42u64;
+        let opts = Options {
+            file_type: FileType::Sst,
+            ..Default::default()
+        };
+
+        // Initially no modified files
+        assert!(overlaid.modified_files().is_empty());
+        assert!(!overlaid.file_is_modified(FileType::Sst, file_id));
+
+        // Create through overlay
+        runtime
+            .block_on(overlaid.create(file_id, Bytes::from_static(b"data"), opts))
+            .unwrap();
+
+        // Now tracked
+        assert!(overlaid.file_is_modified(FileType::Sst, file_id));
+        assert_eq!(overlaid.modified_files(), vec![(FileType::Sst, file_id)]);
+        // Different file type is not tracked
+        assert!(!overlaid.file_is_modified(FileType::Blob, file_id));
+    }
+
+    #[test]
     #[should_panic(expected = "Call `remove` in OverlayS3Fs isn't allowed.")]
     fn test_overlay_fs_remove_panics() {
         let file_data = "panic_test_data".to_string().into_bytes();

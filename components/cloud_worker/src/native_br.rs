@@ -3427,6 +3427,77 @@ pub mod v1x {
         // ── extract_account_name_from_endpoint tests ────────────────────────
 
         #[test]
+        fn test_apply_as_local_override_preserves_connection_string_and_backend() {
+            let mut cfg = DFSConfig::default();
+            cfg.backend = "azure".to_owned();
+            cfg.azure.connection_string = "DefaultEndpointsProtocol=https;AccountName=local;AccountKey=key;EndpointSuffix=core.windows.net".to_owned();
+            cfg.azure.account_key = "original-key".to_owned();
+
+            let s3 = S3Override {
+                use_endpoint: Some("https://source.blob.core.windows.net".to_owned()),
+                bucket: Some("source-container".to_owned()),
+                prefix: Some("cse".to_owned()),
+                exotic_backup_endpoint: None,
+            };
+            s3.apply_as_local_override(&mut cfg);
+
+            // backend must remain "azure" so new_dfs_from_config creates AzureFs
+            assert_eq!(cfg.backend, "azure");
+            // connection_string is NOT cleared — this is a known limitation:
+            // build_container_client will use it first, ignoring the overridden
+            // endpoint/account_name. In production (MI auth), connection_string
+            // is empty so this is not an issue.
+            assert!(!cfg.azure.connection_string.is_empty());
+            // account_key is NOT changed
+            assert_eq!(cfg.azure.account_key, "original-key");
+            // redirected fields ARE set
+            assert_eq!(cfg.azure.endpoint, "https://source.blob.core.windows.net");
+            assert_eq!(cfg.azure.account_name, "source");
+            assert_eq!(cfg.azure.container, "source-container");
+            assert_eq!(cfg.prefix, "cse");
+            // exotic_endpoint is NOT set by apply_as_local_override
+            assert_eq!(cfg.azure.exotic_endpoint, "");
+        }
+
+        #[test]
+        fn test_apply_as_local_override_full_azure_pack_scenario() {
+            // Simulates the pack_backup cross-cluster scenario on Azure:
+            // 1. Start with a "local" Azure config
+            // 2. Apply S3Override with source account params
+            // 3. Verify the resulting config is correct for creating an AzureFs
+            //    that points to the source account
+            let mut cfg = DFSConfig::default();
+            cfg.backend = "azure".to_owned();
+            cfg.azure.account_name = "localaccount".to_owned();
+            cfg.azure.endpoint = "https://localaccount.blob.core.windows.net".to_owned();
+            cfg.azure.container = "local-container".to_owned();
+            cfg.prefix = "local-prefix".to_owned();
+
+            let s3 = S3Override {
+                use_endpoint: Some(
+                    "https://tidbcloudd6d5ba515313b26.blob.core.windows.net".to_owned(),
+                ),
+                bucket: Some("2034833671956992000-westus3-data".to_owned()),
+                prefix: Some("cse".to_owned()),
+                exotic_backup_endpoint: None,
+            };
+            s3.apply_as_local_override(&mut cfg);
+
+            // After override, the config should point entirely to the source account
+            assert_eq!(cfg.backend, "azure");
+            assert_eq!(
+                cfg.azure.endpoint,
+                "https://tidbcloudd6d5ba515313b26.blob.core.windows.net"
+            );
+            assert_eq!(cfg.azure.account_name, "tidbcloudd6d5ba515313b26");
+            assert_eq!(cfg.azure.container, "2034833671956992000-westus3-data");
+            assert_eq!(cfg.s3_bucket, "2034833671956992000-westus3-data");
+            assert_eq!(cfg.prefix, "cse");
+            // exotic_endpoint must remain empty for pack (read+write in same account)
+            assert_eq!(cfg.azure.exotic_endpoint, "");
+        }
+
+        #[test]
         fn test_extract_account_name_standard_azure_url() {
             assert_eq!(
                 extract_account_name_from_endpoint("https://account2.blob.core.windows.net"),
