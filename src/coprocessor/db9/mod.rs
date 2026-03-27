@@ -4,6 +4,7 @@ use std::{cmp::Ordering, convert::TryFrom};
 
 use api_version::{ApiV1, ApiV2};
 use async_trait::async_trait;
+use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
     coprocessor::Response,
     db9_coprocessor::{
@@ -15,21 +16,21 @@ use kvproto::{
 use protobuf::Message;
 use serde::Deserialize;
 use tidb_query_common::storage::{
-    scanner::{RangesScanner, RangesScannerOptions},
     Range,
+    scanner::{RangesScanner, RangesScannerOptions},
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use txn_types::Key;
 
 use crate::{
     coprocessor::{
+        Error, ReqContext, RequestHandler, Result,
         dag::TikvStorage,
         metrics::{
             DB9_COP_EVAL_ERRORS, DB9_COP_REQUESTS, DB9_COP_ROWS_RETURNED, DB9_COP_ROWS_SCANNED,
         },
-        Error, ReqContext, RequestHandler, Result,
     },
-    storage::{txn::CloudStore, Snapshot, Statistics, Store},
+    storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
@@ -608,6 +609,7 @@ pub(crate) enum TestStoredValue {
     Int32(i32),
     Int64(i64),
     Float64(f64),
+    Timestamp(i64),
     Text(String),
     Bytes(Vec<u8>),
 }
@@ -621,6 +623,7 @@ impl From<TestStoredValue> for StoredValue {
             TestStoredValue::Int32(value) => StoredValue::Int32(value),
             TestStoredValue::Int64(value) => StoredValue::Int64(value),
             TestStoredValue::Float64(value) => StoredValue::Float64(value),
+            TestStoredValue::Timestamp(value) => StoredValue::Timestamp(value),
             TestStoredValue::Text(value) => StoredValue::Text(value),
             TestStoredValue::Bytes(value) => StoredValue::Bytes(value),
         }
@@ -658,6 +661,9 @@ fn test_encode_index_value(value: TestStoredValue, out: &mut Vec<u8>) {
             out.push(0x01);
             out.encode_f64(value)
                 .expect("DB9 test float64 encoding should succeed");
+        }
+        TestStoredValue::Timestamp(_) => {
+            panic!("DB9 test timestamp values are not supported in index keys");
         }
         TestStoredValue::Text(value) => {
             out.push(0x01);
@@ -824,6 +830,70 @@ fn timestamp_values_support_equality_and_ordering() {
         )
         .unwrap(),
         Some(Ordering::Less)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn string_functions_propagate_null_args() {
+    assert_eq!(
+        eval_trim_function(
+            "btrim",
+            vec![StoredValue::Text("  Bravo  ".to_owned()), StoredValue::Null],
+            TrimSide::Both,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_strpos_function(
+            "strpos",
+            vec![StoredValue::Text("Bravo".to_owned()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn round_with_null_precision_returns_null() {
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Float64(20.6), StoredValue::Null]).unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Float64(20.6)]).unwrap(),
+        StoredValue::Float64(21.0)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn datetime_functions_evaluate_timestamp_inputs() {
+    let timestamp = 1_704_198_896_000;
+
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("day".to_owned()),
+                StoredValue::Timestamp(timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(2.0)
+    );
+    assert_eq!(
+        eval_date_trunc_function(
+            "date_trunc",
+            vec![
+                StoredValue::Text("hour".to_owned()),
+                StoredValue::Timestamp(timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(1_704_196_800_000)
     );
 }
 
@@ -1141,11 +1211,317 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
                 Ok(iter.next().unwrap())
             }
         }
+        "substring" | "substr" => eval_substring_function(&function_name, args),
+        "btrim" => eval_trim_function(&function_name, args, TrimSide::Both),
+        "ltrim" => eval_trim_function(&function_name, args, TrimSide::Leading),
+        "rtrim" => eval_trim_function(&function_name, args, TrimSide::Trailing),
+        "strpos" => eval_strpos_function(&function_name, args),
+        "ceil" | "ceiling" => eval_unary_function(&function_name, args, |value| match value {
+            StoredValue::Float64(value) => Ok(StoredValue::Float64(value.ceil())),
+            StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
+            StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+            _ => Ok(StoredValue::Null),
+        }),
+        "floor" => eval_unary_function(&function_name, args, |value| match value {
+            StoredValue::Float64(value) => Ok(StoredValue::Float64(value.floor())),
+            StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
+            StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+            _ => Ok(StoredValue::Null),
+        }),
+        "round" => eval_round_function(&function_name, args),
+        "date_part" => eval_date_part_function(&function_name, args),
+        "date_trunc" => eval_date_trunc_function(&function_name, args),
         _ => Err(Error::Other(format!(
             "DB9 function '{}' is not supported yet",
             func_call.get_function_name()
         ))),
     }
+}
+
+#[derive(Clone, Copy)]
+enum TrimSide {
+    Both,
+    Leading,
+    Trailing,
+}
+
+fn eval_trim_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    side: TrimSide,
+) -> Result<StoredValue> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 or 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let chars_to_trim = iter.next();
+
+    let StoredValue::Text(text) = value else {
+        return Ok(StoredValue::Null);
+    };
+
+    let char_set = match chars_to_trim {
+        None => None,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Text(chars)) => {
+            Some(chars.chars().collect::<std::collections::HashSet<_>>())
+        }
+        Some(_) => return Ok(StoredValue::Null),
+    };
+
+    let trimmed = match (side, char_set) {
+        (TrimSide::Both, Some(char_set)) => text.trim_matches(|c| char_set.contains(&c)).to_owned(),
+        (TrimSide::Leading, Some(char_set)) => text
+            .trim_start_matches(|c| char_set.contains(&c))
+            .to_owned(),
+        (TrimSide::Trailing, Some(char_set)) => {
+            text.trim_end_matches(|c| char_set.contains(&c)).to_owned()
+        }
+        (TrimSide::Both, None) => text.trim().to_owned(),
+        (TrimSide::Leading, None) => text.trim_start().to_owned(),
+        (TrimSide::Trailing, None) => text.trim_end().to_owned(),
+    };
+
+    Ok(StoredValue::Text(trimmed))
+}
+
+fn eval_substring_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let from_value = iter.next().unwrap();
+    let for_value = iter.next();
+
+    let StoredValue::Text(text) = value else {
+        return Ok(StoredValue::Null);
+    };
+
+    if matches!(from_value, StoredValue::Text(_)) && for_value.is_none() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' regex mode is not supported yet",
+            function_name
+        )));
+    }
+
+    let start = match substring_position_arg(&from_value)? {
+        Some(value) => value,
+        None => return Ok(StoredValue::Null),
+    };
+    let len = match for_value {
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Int32(value)) => Some(value.max(0) as u64),
+        Some(StoredValue::Int64(value)) => Some(value.max(0) as u64),
+        Some(_) => None,
+        None => None,
+    };
+
+    let start = start.saturating_sub(1) as usize;
+    let chars: Vec<char> = text.chars().collect();
+    let out = if let Some(len) = len {
+        chars.iter().skip(start).take(len as usize).collect()
+    } else {
+        chars.iter().skip(start).collect()
+    };
+    Ok(StoredValue::Text(out))
+}
+
+fn substring_position_arg(value: &StoredValue) -> Result<Option<u64>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some((*value).max(0) as u64)),
+        StoredValue::Int64(value) => Ok(Some((*value).max(0) as u64)),
+        StoredValue::Text(_) => Err(Error::Other(
+            "DB9 substring regex mode is not supported yet".to_owned(),
+        )),
+        _ => Ok(Some(0)),
+    }
+}
+
+fn eval_strpos_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let haystack = iter.next().unwrap();
+    let needle = iter.next().unwrap();
+
+    let StoredValue::Text(haystack) = haystack else {
+        return Ok(StoredValue::Null);
+    };
+    let StoredValue::Text(needle) = needle else {
+        return Ok(StoredValue::Null);
+    };
+
+    match haystack.find(&needle) {
+        Some(pos) => Ok(StoredValue::Int32(
+            (haystack[..pos].chars().count() + 1) as i32,
+        )),
+        None => Ok(StoredValue::Int32(0)),
+    }
+}
+
+fn eval_round_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 or 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let precision = match iter.next() {
+        None => 0,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Int32(value)) => value,
+        Some(StoredValue::Int64(value)) => value as i32,
+        Some(_) => return Ok(StoredValue::Null),
+    };
+
+    match value {
+        StoredValue::Float64(value) => {
+            let factor = 10_f64.powi(precision);
+            Ok(StoredValue::Float64((value * factor).round() / factor))
+        }
+        StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
+        StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+fn eval_date_part_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let field = match iter.next().unwrap() {
+        StoredValue::Text(value) => value.to_uppercase(),
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let timestamp = match iter.next().unwrap() {
+        StoredValue::Timestamp(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+
+    let dt = Utc
+        .timestamp_millis_opt(timestamp)
+        .single()
+        .ok_or_else(|| Error::Other("invalid DB9 timestamp value".to_owned()))?;
+
+    let out = match field.as_str() {
+        "YEAR" => dt.year() as f64,
+        "MONTH" => dt.month() as f64,
+        "DAY" => dt.day() as f64,
+        "HOUR" => dt.hour() as f64,
+        "MINUTE" => dt.minute() as f64,
+        "SECOND" => dt.second() as f64,
+        "DOW" => dt.weekday().num_days_from_sunday() as f64,
+        "DOY" => dt.ordinal() as f64,
+        "WEEK" => dt.iso_week().week() as f64,
+        "QUARTER" => ((dt.month() - 1) / 3 + 1) as f64,
+        "EPOCH" => timestamp as f64 / 1000.0,
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' does not support field '{}'",
+                function_name, field
+            )));
+        }
+    };
+
+    Ok(StoredValue::Float64(out))
+}
+
+fn eval_date_trunc_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let field = match iter.next().unwrap() {
+        StoredValue::Text(value) => value.to_lowercase(),
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let timestamp = match iter.next().unwrap() {
+        StoredValue::Timestamp(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+
+    if field == "second" {
+        return Ok(StoredValue::Timestamp(timestamp.div_euclid(1000) * 1000));
+    }
+
+    let dt = Utc
+        .timestamp_millis_opt(timestamp)
+        .single()
+        .ok_or_else(|| Error::Other("invalid DB9 timestamp value".to_owned()))?;
+
+    let truncated = match field.as_str() {
+        "year" => chrono::NaiveDate::from_ymd_opt(dt.year(), 1, 1)
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to year".to_owned()))?
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to year".to_owned()))?
+            .and_utc(),
+        "month" => chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to month".to_owned()))?
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to month".to_owned()))?
+            .and_utc(),
+        "day" => chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day())
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to day".to_owned()))?
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to day".to_owned()))?
+            .and_utc(),
+        "hour" => chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day())
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to hour".to_owned()))?
+            .and_hms_opt(dt.hour(), 0, 0)
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to hour".to_owned()))?
+            .and_utc(),
+        "minute" => chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day())
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to minute".to_owned()))?
+            .and_hms_opt(dt.hour(), dt.minute(), 0)
+            .ok_or_else(|| Error::Other("failed to truncate DB9 timestamp to minute".to_owned()))?
+            .and_utc(),
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' does not support field '{}'",
+                function_name, field
+            )));
+        }
+    };
+
+    Ok(StoredValue::Timestamp(truncated.timestamp_millis()))
 }
 
 fn eval_unary_function<F>(
