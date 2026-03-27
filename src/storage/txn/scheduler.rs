@@ -48,6 +48,7 @@ use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::{Feature, FeatureGate};
 use raftstore::{
     RegionInfoAccessor,
+    coprocessor::RegionInfoProvider,
     store::{FlowStatsReporter, TxnExt},
 };
 use resource_metering::{
