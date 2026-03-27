@@ -15,7 +15,6 @@ use std::{
 use crossbeam::channel::{bounded, Receiver, Sender};
 use health_controller::types::LatencyInspector;
 use tikv_util::{
-    debug,
     time::Instant,
     warn,
     worker::{Builder, Runnable, Worker},
@@ -23,7 +22,10 @@ use tikv_util::{
 
 #[derive(Debug)]
 pub enum Task {
-    InspectLatency { inspector: LatencyInspector },
+    InspectLatency {
+        start_ts: Instant,
+        inspector: LatencyInspector,
+    },
 }
 
 impl Display for Task {
@@ -100,7 +102,11 @@ impl Runner {
         // recent request; older requests become stale and irrelevant. To avoid
         // unnecessary accumulation of multiple requests, we set a small
         // `capacity` for the disk check worker.
-        let (notifier, receiver) = bounded(3);
+        // The queue capacity is set to 16. This provides a reasonable buffer for
+        // inspection tasks, which are generated at up to 10 per second by default
+        // (100ms interval). This is especially useful under high load where
+        // processing may be delayed.
+        let (notifier, receiver) = bounded(16);
         // Create an inner pool with one worker thread per target. Each
         // worker listens for a oneshot Sender<Option<Duration>> which it
         // uses to return the measurement result.
@@ -235,7 +241,11 @@ impl Runner {
     fn execute(&self) {
         if let Ok(task) = self.receiver.try_recv() {
             match task {
-                Task::InspectLatency { mut inspector } => {
+                Task::InspectLatency {
+                    start_ts,
+                    mut inspector,
+                } => {
+                    inspector.record_process_wait_duration(start_ts.saturating_elapsed());
                     if let Some(latency) = self.inspect() {
                         inspector.record_process_duration(latency);
                         inspector.finish();
@@ -254,7 +264,10 @@ impl Runnable for Runner {
     fn run(&mut self, task: Task) {
         // Send the task to the limited capacity channel.
         if let Err(e) = self.notifier.try_send(task) {
-            debug!("failed to send task to disk check bg_worker: {:?}", e);
+            warn!(
+                "failed to send task to disk check bg_worker: {:?}, maybe the queue is full",
+                e
+            );
         } else {
             let runner = self.clone();
             if let Some(bg_worker) = self.bg_worker.as_ref() {
@@ -268,6 +281,8 @@ impl Runnable for Runner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use tikv_util::worker::Builder;
 
     use super::*;
@@ -290,7 +305,10 @@ mod tests {
                     tx_1.send(dur).unwrap();
                 }),
             );
-            runner.run(Task::InspectLatency { inspector });
+            runner.run(Task::InspectLatency {
+                start_ts: Instant::now(),
+                inspector,
+            });
             let latency = rx.recv().unwrap();
             assert!(latency > Duration::from_secs(0));
         }
@@ -306,10 +324,37 @@ mod tests {
                         tx_2.send(dur).unwrap();
                     }),
                 );
-                runner.run(Task::InspectLatency { inspector });
+                runner.run(Task::InspectLatency {
+                    start_ts: Instant::now(),
+                    inspector,
+                });
                 rx.recv_timeout(Duration::from_secs(1)).unwrap_err();
             }
         }
         drop(runner);
+    }
+
+    #[test]
+    fn test_disk_check_runner_queue_capacity() {
+        let callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runner = Runner::dummy();
+        runner.bg_worker = None;
+
+        for i in 0..20 {
+            let callback_count = callback_count.clone();
+            let inspector = LatencyInspector::new(
+                i,
+                Box::new(move |_, _| {
+                    callback_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+            );
+            runner.run(Task::InspectLatency {
+                start_ts: Instant::now(),
+                inspector,
+            });
+        }
+
+        assert_eq!(runner.receiver.len(), 16);
+        assert_eq!(callback_count.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
