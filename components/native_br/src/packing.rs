@@ -38,7 +38,7 @@ use crate::{
     backup::packed_backup_prefixed,
     common::{PACKED_META_NAME_FORMAT, create_pd_client},
     error::Error,
-    limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER, ThroughputLimiter},
+    limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER},
     lock::LockResolver,
     restore::RestoreConfig,
     restore_keyspace::{

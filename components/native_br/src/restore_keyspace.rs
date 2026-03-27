@@ -1832,7 +1832,7 @@ impl BackupCluster {
             not_found_files.retain(|f| {
                 file_shard_map
                     .get(&f.id)
-                    .map_or(true, |sid| !shards_need_reset_columnar.contains(sid))
+                    .is_none_or(|sid| !shards_need_reset_columnar.contains(sid))
             });
             archive_reader.restore_files(not_found_files)?;
         }

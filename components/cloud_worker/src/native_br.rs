@@ -1663,7 +1663,7 @@ pub mod v1x {
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
-    use tikv_util::{HandyRwLock, box_err, box_try, config::ReadableSize, defer, info, warn};
+    use tikv_util::{HandyRwLock, box_try, config::ReadableSize, defer, info, warn};
     use tokio::task::spawn_blocking;
 
     use crate::{
