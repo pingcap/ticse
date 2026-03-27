@@ -1154,6 +1154,75 @@ fn quote_ident_rejects_non_text_values() {
     assert!(err.to_string().contains("quote_ident(integer)"));
 }
 
+#[cfg(test)]
+#[test]
+fn extended_math_functions_match_server_semantics() {
+    assert_eq!(
+        eval_trunc_function("trunc", vec![StoredValue::Float64(8.75)]).unwrap(),
+        StoredValue::Float64(8.0)
+    );
+    assert_eq!(
+        eval_trunc_function(
+            "trunc",
+            vec![StoredValue::Float64(8.75), StoredValue::Int32(1)],
+        )
+        .unwrap(),
+        StoredValue::Float64(8.7)
+    );
+    assert_eq!(
+        eval_mod_function("mod", vec![StoredValue::Int64(27), StoredValue::Int64(4)]).unwrap(),
+        StoredValue::Int64(3)
+    );
+    assert_eq!(
+        eval_pi_function("pi", vec![]).unwrap(),
+        StoredValue::Float64(std::f64::consts::PI)
+    );
+
+    let sqrt = eval_float64_unary_math_function("sqrt", vec![StoredValue::Int32(16)], |value| {
+        value.sqrt()
+    })
+    .unwrap();
+    let cbrt = eval_float64_unary_math_function("cbrt", vec![StoredValue::Int32(8)], pg_like_cbrt)
+        .unwrap();
+    let power =
+        eval_power_function("power", vec![StoredValue::Int32(2), StoredValue::Int32(3)]).unwrap();
+    let exp =
+        eval_float64_unary_math_function("exp", vec![StoredValue::Int32(0)], |value| value.exp())
+            .unwrap();
+    let ln =
+        eval_float64_unary_math_function("ln", vec![StoredValue::Int32(1)], |value| value.ln())
+            .unwrap();
+    let log10 = eval_float64_unary_math_function("log10", vec![StoredValue::Int32(100)], |value| {
+        value.log10()
+    })
+    .unwrap();
+    let degrees = eval_float64_unary_math_function(
+        "degrees",
+        vec![StoredValue::Float64(std::f64::consts::PI)],
+        |value| value.to_degrees(),
+    )
+    .unwrap();
+    let radians =
+        eval_float64_unary_math_function("radians", vec![StoredValue::Int32(180)], |value| {
+            value.to_radians()
+        })
+        .unwrap();
+
+    let assert_float = |value: StoredValue, expected: f64| match value {
+        StoredValue::Float64(value) => assert!((value - expected).abs() < 1e-12),
+        other => panic!("expected FLOAT64 result, got {:?}", other),
+    };
+
+    assert_float(sqrt, 4.0);
+    assert_float(cbrt, 2.0);
+    assert_float(power, 8.0);
+    assert_float(exp, 1.0);
+    assert_float(ln, 0.0);
+    assert_float(log10, 2.0);
+    assert_float(degrees, 180.0);
+    assert_float(radians, std::f64::consts::PI);
+}
+
 fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
     request
         .get_table()
@@ -1504,6 +1573,26 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
             StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
             _ => Ok(StoredValue::Null),
         }),
+        "trunc" | "truncate" => eval_trunc_function(&function_name, args),
+        "sqrt" => eval_float64_unary_math_function(&function_name, args, |value| value.sqrt()),
+        "cbrt" => eval_float64_unary_math_function(&function_name, args, pg_like_cbrt),
+        "power" | "pow" => eval_power_function(&function_name, args),
+        "exp" => eval_float64_unary_math_function(&function_name, args, |value| value.exp()),
+        "ln" => eval_float64_unary_math_function(&function_name, args, |value| value.ln()),
+        "log" | "log10" => {
+            eval_float64_unary_math_function(&function_name, args, |value| value.log10())
+        }
+        "mod" => eval_mod_function(&function_name, args),
+        "degrees" => {
+            eval_float64_unary_math_function(&function_name, args, |value| value.to_degrees())
+        }
+        "radians" => {
+            eval_float64_unary_math_function(&function_name, args, |value| value.to_radians())
+        }
+        "sin" => eval_float64_unary_math_function(&function_name, args, |value| value.sin()),
+        "cos" => eval_float64_unary_math_function(&function_name, args, |value| value.cos()),
+        "tan" => eval_float64_unary_math_function(&function_name, args, |value| value.tan()),
+        "pi" => eval_pi_function(&function_name, args),
         "round" => eval_round_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
         "date_trunc" => eval_date_trunc_function(&function_name, args),
@@ -2204,6 +2293,116 @@ fn eval_format_function(args: Vec<StoredValue>) -> Result<StoredValue> {
     Ok(StoredValue::Text(out))
 }
 
+fn eval_trunc_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 or 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let precision = match iter.next() {
+        None => 0,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Int32(value)) => value,
+        Some(StoredValue::Int64(value)) => value as i32,
+        Some(_) => return Ok(StoredValue::Null),
+    };
+
+    match value {
+        StoredValue::Float64(value) => {
+            let factor = 10_f64.powi(precision);
+            Ok(StoredValue::Float64((value * factor).trunc() / factor))
+        }
+        StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
+        StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+fn eval_float64_unary_math_function<F>(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    f: F,
+) -> Result<StoredValue>
+where
+    F: FnOnce(f64) -> f64,
+{
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Float64(value) => Ok(StoredValue::Float64(f(value))),
+        StoredValue::Int32(value) => Ok(StoredValue::Float64(f(value as f64))),
+        StoredValue::Int64(value) => Ok(StoredValue::Float64(f(value as f64))),
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+fn pg_like_cbrt(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value.signum() * ((value.abs().ln() / 3.0).exp())
+    }
+}
+
+fn eval_power_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let base = numeric_value_as_f64(iter.next().unwrap())?;
+    let exponent = numeric_value_as_f64(iter.next().unwrap())?;
+    match (base, exponent) {
+        (Some(base), Some(exponent)) => Ok(StoredValue::Float64(base.powf(exponent))),
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+fn eval_mod_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    match (left, right) {
+        (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => {
+            Ok(StoredValue::Int32(left % right))
+        }
+        (StoredValue::Int64(left), StoredValue::Int64(right)) if right != 0 => {
+            Ok(StoredValue::Int64(left % right))
+        }
+        (StoredValue::Float64(left), StoredValue::Float64(right)) => {
+            Ok(StoredValue::Float64(left % right))
+        }
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+fn eval_pi_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if !args.is_empty() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 0 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+    Ok(StoredValue::Float64(std::f64::consts::PI))
+}
+
 fn eval_round_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     if !(1..=2).contains(&args.len()) {
         return Err(Error::Other(format!(
@@ -2395,6 +2594,16 @@ fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
         StoredValue::Bytes(_) => "bytea",
         StoredValue::Timestamp(_) => "timestamp",
         _ => "unknown",
+    }
+}
+
+fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some(value as f64)),
+        StoredValue::Int64(value) => Ok(Some(value as f64)),
+        StoredValue::Float64(value) => Ok(Some(value)),
+        _ => Ok(None),
     }
 }
 

@@ -2363,6 +2363,17 @@ mod tests {
         expr
     }
 
+    fn db9_int64_const_expr(value: i64) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(Db9TypeKind::Db9TypeKindInt64));
+        let mut constant = Db9ConstantExpr::default();
+        let mut wire = Db9Value::default();
+        wire.set_int64_value(value);
+        constant.set_value(wire);
+        expr.set_constant(constant);
+        expr
+    }
+
     fn db9_func_expr(name: &str, return_kind: Db9TypeKind, args: Vec<Db9Expr>) -> Db9Expr {
         let mut expr = Db9Expr::default();
         expr.set_return_type(db9_type(return_kind));
@@ -3229,6 +3240,236 @@ mod tests {
             row.get_values()[39].get_text_value(),
             "7:'it''s':\"odd name\""
         );
+    }
+
+    #[test]
+    fn test_db9_math_function_filter_and_projection_are_applied() {
+        let db_id = 19;
+        let table_id = 53;
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(1),
+                crate::coprocessor::db9::TestStoredValue::Int64(27),
+                crate::coprocessor::db9::TestStoredValue::Float64(8.75),
+            ]),
+            200,
+            201,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(2),
+                crate::coprocessor::db9::TestStoredValue::Int64(26),
+                crate::coprocessor::db9::TestStoredValue::Float64(1.25),
+            ]),
+            210,
+            211,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("n", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("measure", Db9TypeKind::Db9TypeKindFloat64));
+
+        let mut selection = Db9Expr::default();
+        selection.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
+        let mut binary = Db9BinaryExpr::default();
+        binary.set_left(db9_func_expr(
+            "mod",
+            Db9TypeKind::Db9TypeKindInt64,
+            vec![
+                db9_column_expr(1, "n", Db9TypeKind::Db9TypeKindInt64),
+                db9_int64_const_expr(4),
+            ],
+        ));
+        binary.set_op(Db9BinaryOp::Db9BinaryOpEq);
+        binary.set_right(db9_int32_const_expr(3));
+        selection.set_binary(binary);
+        dag.set_selection(selection);
+
+        dag.mut_projections().push(db9_named_expr(
+            "trunc_measure",
+            db9_func_expr(
+                "trunc",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_column_expr(
+                    2,
+                    "measure",
+                    Db9TypeKind::Db9TypeKindFloat64,
+                )],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "trunc_measure_tenths",
+            db9_func_expr(
+                "trunc",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![
+                    db9_column_expr(2, "measure", Db9TypeKind::Db9TypeKindFloat64),
+                    db9_int32_const_expr(1),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "sqrt_square",
+            db9_func_expr(
+                "sqrt",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_func_expr(
+                    "power",
+                    Db9TypeKind::Db9TypeKindFloat64,
+                    vec![db9_int32_const_expr(4), db9_int32_const_expr(2)],
+                )],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "cbrt_eight",
+            db9_func_expr(
+                "cbrt",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(8)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "exp_zero",
+            db9_func_expr(
+                "exp",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(0)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "ln_one",
+            db9_func_expr(
+                "ln",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(1)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "log_hundred",
+            db9_func_expr(
+                "log",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(100)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "mod_n",
+            db9_func_expr(
+                "mod",
+                Db9TypeKind::Db9TypeKindInt64,
+                vec![
+                    db9_column_expr(1, "n", Db9TypeKind::Db9TypeKindInt64),
+                    db9_int64_const_expr(4),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "degrees_pi",
+            db9_func_expr(
+                "degrees",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_func_expr("pi", Db9TypeKind::Db9TypeKindFloat64, vec![])],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "radians_180",
+            db9_func_expr(
+                "radians",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(180)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "sin_zero",
+            db9_func_expr(
+                "sin",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(0)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "cos_zero",
+            db9_func_expr(
+                "cos",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(0)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "tan_zero",
+            db9_func_expr(
+                "tan",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(0)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "pow_two_three",
+            db9_func_expr(
+                "pow",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_int32_const_expr(2), db9_int32_const_expr(3)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "pi_value",
+            db9_func_expr("pi", Db9TypeKind::Db9TypeKindFloat64, vec![]),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+
+        let row = &db9_resp.get_rows()[0];
+        assert_eq!(row.get_values().len(), 15);
+        assert_eq!(row.get_values()[0].get_float64_value(), 8.0);
+        assert_eq!(row.get_values()[1].get_float64_value(), 8.7);
+        assert_eq!(row.get_values()[2].get_float64_value(), 4.0);
+        assert_eq!(row.get_values()[3].get_float64_value(), 2.0);
+        assert_eq!(row.get_values()[4].get_float64_value(), 1.0);
+        assert_eq!(row.get_values()[5].get_float64_value(), 0.0);
+        assert_eq!(row.get_values()[6].get_float64_value(), 2.0);
+        assert_eq!(row.get_values()[7].get_int64_value(), 3);
+        assert_eq!(row.get_values()[8].get_float64_value(), 180.0);
+        assert!((row.get_values()[9].get_float64_value() - std::f64::consts::PI).abs() < 1e-12);
+        assert_eq!(row.get_values()[10].get_float64_value(), 0.0);
+        assert_eq!(row.get_values()[11].get_float64_value(), 1.0);
+        assert_eq!(row.get_values()[12].get_float64_value(), 0.0);
+        assert_eq!(row.get_values()[13].get_float64_value(), 8.0);
+        assert!((row.get_values()[14].get_float64_value() - std::f64::consts::PI).abs() < 1e-12);
     }
 
     #[test]
