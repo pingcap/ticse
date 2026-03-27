@@ -2522,12 +2522,9 @@ impl<'a> DagTest<'a> {
             ia_ctx: IaCtx::Disabled,
             prepare_type: PrepareType::All,
             read_columnar: true,
-<<<<<<< HEAD
             meta_file_cache: new_meta_file_cache(1024 * 1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
-=======
             encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         };
         let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 

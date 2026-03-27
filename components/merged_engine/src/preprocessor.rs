@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use bytes::Buf;
 use cloud_encryption::{EncryptionKey, MasterKey};
-<<<<<<< HEAD
-use kvengine::{ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag};
+use kvengine::{GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, encryption_key_from_shard_properties};
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
 use rfengine::{RfEngine, WriteBatch};
@@ -19,13 +18,6 @@ use rfstore::{
 use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, warn};
 
 use crate::{Error, RegionProgress, Result};
-=======
-use kvengine::{encryption_key_from_shard_properties, ShardMeta, GLOBAL_SHARD_END_KEY};
-use kvproto::{metapb, raft_serverpb::MergeState};
-use raft_proto::eraftpb::HardState;
-use rfstore::store::{state::RaftState, PreprocessRef, RAFT_INIT_LOG_TERM};
-use tikv_util::codec::bytes::encode_bytes;
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 
 pub(crate) struct Preprocessor {
     preprocessed_index: u64,
@@ -49,7 +41,7 @@ impl Preprocessor {
         store_id: u64,
         region_id: u64,
         master_key: &MasterKey,
-<<<<<<< HEAD
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Option<Self> {
         let shard_meta =
             rfstore::store::load_engine_meta(raft, store_id, region_id).or_else(|| {
@@ -59,22 +51,11 @@ impl Preprocessor {
                 );
                 None
             })?;
-        let encryption_key = shard_meta
-            .get_property(ENCRYPTION_KEY)
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
-=======
-        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-    ) -> Self {
-        let shard_meta = rfstore::store::load_engine_meta(raft, store_id, region_id)
-            .unwrap_or_else(|| {
-                panic!("failed to load engine meta for region {}", region_id);
-            });
         let encryption_key = encryption_key_from_shard_properties(
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,
         );
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
         let epoch = region.mut_region_epoch();

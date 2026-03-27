@@ -11,12 +11,8 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
-<<<<<<< HEAD
 use fail::fail_point;
-use kvengine::{ENCRYPTION_KEY, ShardMeta};
-=======
-use kvengine::{encryption_key_from_shard_properties, ShardMeta};
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
+use kvengine::{ShardMeta, encryption_key_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,

@@ -25,22 +25,13 @@ use http::{Request, header};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-<<<<<<< HEAD
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer, LoadTableFilterFn, PrepareOpts,
-    ShardMeta, ShardRange, ShardStats, ShardTag,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
+    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
     dfs::{self, Dfs, FileType},
-    ia::util::IaConfig,
-    limiter::StoreLimiter,
-    table::{BoundedDataSet, DataBound, InnerKey},
-=======
-    dfs::{self, Dfs, FileType, S3Fs},
     encryption_key_from_shard_properties,
     ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
-    IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag,
-    ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY,
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};

@@ -11,26 +11,16 @@ testexport = ["kvengine/testexport"]
 failpoints = ["fail/failpoints"]
 
 [dependencies]
-<<<<<<< HEAD
 api_version = { workspace = true }
 async-trait = { workspace = true }
 batch-system = { workspace = true }
 bitflags = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
-=======
-api_version = { path = "../../components/api_version", default-features = false }
-async-trait = "0.1"
-bitflags = "1.0.1"
-byteorder = "1.2"
-bytes = "1.0"
-cloud = { workspace = true }
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crc32c = { workspace = true }
-<<<<<<< HEAD
 crossbeam = { workspace = true }
 dashmap = { workspace = true }
 derivative = { workspace = true }
@@ -48,26 +38,6 @@ health_controller = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
-=======
-crossbeam = "0.8"
-dashmap = "4.0"
-derivative = "2"
-dyn-clone = "1.0"
-encryption = { path = "../encryption", default-features = false }
-engine_rocks = { path = "../engine_rocks", default-features = false }
-engine_traits = { path = "../engine_traits", default-features = false }
-error_code = { path = "../error_code", default-features = false }
-fail = "0.5"
-farmhash = "1.1.5"
-fs2 = "0.4"
-futures = "0.3"
-futures-util = { version = "0.3.1", default-features = false, features = ["io"] }
-grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
-itertools = "0.10"
-keys = { path = "../keys" }
-kvengine = { path = "../kvengine" }
-kvenginepb = { path = "../kvenginepb", default-features = false }
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
@@ -112,12 +82,7 @@ yatp = { workspace = true }
 file_system = { workspace = true }
 rstest = { workspace = true }
 security = { workspace = true }
-<<<<<<< HEAD
 tempfile = { workspace = true }
-=======
-tempfile = "3"
-test_cloud_server = { workspace = true }
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 test_pd_client = { workspace = true }
 test_util = { workspace = true }
 

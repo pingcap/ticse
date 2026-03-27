@@ -159,12 +159,8 @@ impl Engine {
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone(), meta_fd_cache.clone());
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
-<<<<<<< HEAD
-        let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
-=======
-        let dfs_load_limiter = DfsLoadLimiter::new(&config);
         let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
+        let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: papaya::HashMap::new(),
@@ -1318,6 +1314,10 @@ impl EngineCore {
 
     pub fn get_master_key(&self) -> MasterKey {
         self.master_key.clone()
+    }
+
+    pub fn get_dfs(&self) -> Arc<dyn dfs::Dfs> {
+        self.fs.clone()
     }
 
     pub fn get_encryption_key_manager(&self) -> Arc<EncryptionKeyManager> {

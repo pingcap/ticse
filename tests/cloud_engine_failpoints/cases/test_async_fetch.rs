@@ -192,7 +192,10 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
     let nodes = crate::cases::alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.raft_store.raft_log_gc_count_limit = Some(100000);
-        conf.raft_store.raft_log_gc_threshold = 200;
+        // Keep enough logs on the transferred leader so the restarted lagging
+        // peer catches up through async log fetch instead of immediately
+        // falling back to snapshot after leader-side log compaction.
+        conf.raft_store.raft_log_gc_threshold = 2000;
         conf.raft_store.raft_log_gc_size_limit = Some(ReadableSize::mb(20));
         conf.rfengine.target_file_size = ReadableSize::kb(1);
         conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(4);

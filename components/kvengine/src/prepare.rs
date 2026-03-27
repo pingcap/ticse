@@ -114,7 +114,7 @@ impl EngineCore {
         let test_id_allocator = Arc::new(TestIdAllocator);
         let test_master_key = cloud_encryption::MasterKey::new(&[1u8; 32]);
 
-        // Use the provided encryption key manager
+        let test_encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         let test_security_mgr = Arc::new(security::SecurityManager::default());
 
         // Clone values before moving them into the struct
@@ -133,6 +133,7 @@ impl EngineCore {
             true, // allow_fallback_local
             test_id_allocator.clone(),
             test_master_key.clone(),
+            test_encryption_key_manager.clone(),
             test_security_mgr,
             local_dirs,
             false, // for_restore
@@ -159,6 +160,7 @@ impl EngineCore {
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: None,
             master_key: test_master_key,
+            encryption_key_manager: test_encryption_key_manager,
             txn_chunk_mgr: txn_chunk_manager::TxnChunkManager::new(
                 local_dirs_clone.iter().map(|dir| dir.join("txn")).collect(),
                 fs_clone_2,
@@ -321,22 +323,12 @@ impl EngineCore {
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-<<<<<<< HEAD
-            encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
-            prepare_type = FilePrepareType::from_snapshot(snap);
-=======
             encryption_key = encryption_key_from_shard_properties(
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
             );
-
-            let sc = StorageClass::unmarshal(
-                get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
-            );
-            shard_use_ia = sc == StorageClass::Ia;
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
+            prepare_type = FilePrepareType::from_snapshot(snap);
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
             }
@@ -734,14 +726,9 @@ impl EngineCore {
             &load_tables,
             &mut cs,
             use_direct_io,
-<<<<<<< HEAD
             FilePrepareType::Local,
-            shard.encryption_key.clone(),
+            shard.get_encryption_key(),
             None,
-=======
-            false,
-            shard.get_encryption_key().clone(),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         )?;
 
         // level 0
@@ -791,11 +778,11 @@ impl EngineCore {
                     new_blob_tbl_map.insert(id, blob_file);
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
+                FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
                 FileType::VectorIndex => {
                     let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
                     new_vec_indexes.add_index_file(vec_idx_file);
                 }
-<<<<<<< HEAD
                 FileType::FtsPackedFile => {
                     if let Some(l0_file) = cs.fts_l0_files.get(&id) {
                         new_fts_l0_files.push(l0_file.clone());
@@ -809,9 +796,6 @@ impl EngineCore {
                     let l2_file = cs.fts_l2_files.get(&id).unwrap().clone();
                     new_fts_levels.insert_l2_file(l2_file);
                 }
-=======
-                FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
             }
         }
         if !new_fts_l0_files.is_empty() {
@@ -1271,13 +1255,10 @@ impl EngineCore {
             FileType::Schema => self.local_schema_file_path(file_id),
             FileType::Columnar => self.local_columnar_file_path(file_id),
             FileType::TxnChunk => panic!("TxnChunk files are managed by TxnChunkManager"),
+            FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
-<<<<<<< HEAD
             FileType::FtsPackedFile => self.local_fts_packed_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_fts_dedicated_file_path(file_id),
-=======
-            FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         }
     }
 
@@ -1297,11 +1278,14 @@ impl EngineCore {
         get_local_dir(&self.opts.local_dirs, file_id).join(new_columnar_filename(file_id))
     }
 
+    pub(crate) fn local_encryption_dict_file_path(&self, file_id: u64) -> PathBuf {
+        get_local_dir(&self.opts.local_dirs, file_id).join(new_encryption_dict_filename(file_id))
+    }
+
     pub(crate) fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
         get_local_dir(&self.opts.local_dirs, file_id).join(new_vector_index_filename(file_id))
     }
 
-<<<<<<< HEAD
     pub(crate) fn local_fts_packed_file_path(&self, file_id: u64) -> PathBuf {
         get_local_dir(&self.opts.local_dirs, file_id).join(new_fts_packed_filename(file_id))
     }
@@ -1311,15 +1295,6 @@ impl EngineCore {
     }
 
     fn tmp_file_path(file_path: &Path) -> PathBuf {
-=======
-    pub(crate) fn local_encryption_dict_file_path(&self, file_id: u64) -> PathBuf {
-        self.opts
-            .local_dir
-            .join(new_encryption_dict_filename(file_id))
-    }
-
-    fn tmp_file_path(&self, file_id: u64) -> PathBuf {
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         lazy_static::lazy_static! {
             static ref TMP_FILE_ID: AtomicU64 = AtomicU64::default();
         }

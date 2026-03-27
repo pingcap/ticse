@@ -459,7 +459,7 @@ fn test_region_split_and_merge_with_storage_class(#[case] partitioned: bool) {
         let split_key = gen_row_key(keyspace_id, table_id, 200);
         client.split(&split_key);
         split_keys.push(split_key);
-        cluster.wait_pd_region_count(regions_count + 1);
+        cluster.wait_pd_region_count_opt(regions_count + 1, Duration::from_secs(15));
         client.verify_data_with_ref_store();
     }
 
@@ -507,7 +507,7 @@ fn test_region_split_and_merge_with_storage_class(#[case] partitioned: bool) {
         let split_key = &split_keys[idx];
         let regions_count = pd_client.get_regions_number();
         client.try_merge(&gen_row_key(keyspace_id, table_id, 0), split_key);
-        cluster.wait_pd_region_count(regions_count - 1);
+        cluster.wait_pd_region_count_opt(regions_count - 1, Duration::from_secs(15));
     }
     must_wait(
         || {

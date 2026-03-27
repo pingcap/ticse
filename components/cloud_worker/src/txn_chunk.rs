@@ -9,15 +9,9 @@ use dashmap::DashMap;
 use http::{Response, StatusCode, header, request::Parts};
 use hyper::Body;
 use kvengine::{
-    ENCRYPTION_KEY,
     dfs::{self, Dfs},
-<<<<<<< HEAD
-    get_shard_property,
-    table::{ChecksumType, InnerKey, txn_file::TxnChunkBuilder},
-=======
     encryption_key_from_shard_properties,
-    table::{txn_file::TxnChunkBuilder, ChecksumType, InnerKey},
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
+    table::{ChecksumType, InnerKey, txn_file::TxnChunkBuilder},
 };
 use load_data::dispatcher::get_shard_meta;
 use tikv_util::{box_err, warn};

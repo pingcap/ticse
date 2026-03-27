@@ -185,7 +185,7 @@ fn start_server(
     hyper_runtime: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
-<<<<<<< HEAD
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     tikv_util::init_task_local_sync(|| {
         start_server_impl(
@@ -195,6 +195,7 @@ fn start_server(
             hyper_runtime,
             pd,
             running_ctl,
+            encryption_key_manager,
         )
     })
 }
@@ -206,12 +207,9 @@ fn start_server_impl(
     hyper_runtime: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     apply_redact_info_log(&config.security);
-=======
-    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-) -> (ServerFuture, Arc<server::Context>) {
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
 
@@ -372,11 +370,8 @@ fn start_server_impl(
             config.data_dir.clone(),
             config.security.clone(),
             config.replication_worker.clone(),
-<<<<<<< HEAD
             thread_pool.clone(),
-=======
             encryption_key_manager.clone(),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         )
         .map(|mut replication_worker| {
             let scheduler = replication_worker.scheduler();
@@ -618,11 +613,8 @@ impl CloudWorker {
                 .build()
                 .unwrap(),
         );
-<<<<<<< HEAD
-        let (close_tx, close_rx) = oneshot::channel();
-=======
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
+        let (close_tx, close_rx) = oneshot::channel::<()>();
         CloudWorker {
             config,
             config_file_path,
@@ -686,14 +678,18 @@ impl CloudWorker {
 
     pub fn shutdown_opt(mut self, force: bool) {
         self.running_ctl.stop();
-        if let Some((ctx, svc_handles)) = self.ctx.take().zip(self.svc_handles.take()) {
-            stop_services(ctx, svc_handles, force);
-        }
         if let Some(handle) = self.server_handle.take() {
             if self.close_tx.send(()).is_err() {
                 warn!("notify shutdown failed");
             }
             handle.join().unwrap();
+        }
+        if let Some((ctx, svc_handles)) = self.ctx.take().zip(self.svc_handles.take()) {
+            // Keep the server context alive until the hyper thread exits. The
+            // context owns `EncryptionKeyManager`, which in turn owns a private
+            // Tokio runtime; dropping the last `Arc<Context>` on a hyper worker
+            // thread would drop that runtime inside an async context and panic.
+            stop_services(ctx, svc_handles, force);
         }
         // Final shutdown sequence for all background tasks (centralized macro)
         shutdown_runtimes!(self.hyper_runtime, self.thread_pool);

@@ -87,7 +87,7 @@ impl Engine {
                 (ShardRange::new(start_key, end_key), old_data.inner_key_off)
             };
             // Note: properties of new shards are processed in `build_split_pb`.
-            let mut new_shard = Shard::new(
+            let mut new_shard = Shard::new_with_encryption_key_manager(
                 self.get_engine_id(),
                 &new_shard_props[i],
                 new_ver,
@@ -793,7 +793,7 @@ impl Engine {
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
         let engine_id = self.get_engine_id();
         let inner_key_off = old_shard.get_data().inner_key_off;
-        let new_shard = Shard::new(
+        let new_shard = Shard::new_with_encryption_key_manager(
             engine_id,
             &old_shard.properties.to_pb(old_shard.id),
             old_shard.ver + 1,

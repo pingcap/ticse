@@ -15,12 +15,9 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
-<<<<<<< HEAD
-use cloud_encryption::{EncryptionKey, MasterKey};
-=======
-use cloud_encryption::{current_data_key_from_encryption_meta_bytes, EncryptionKey, MasterKey};
-use dashmap::DashMap;
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
+use cloud_encryption::{
+    EncryptionKey, EncryptionKeyManager, MasterKey, current_data_key_from_encryption_meta_bytes,
+};
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
 use rand::Rng;
@@ -156,7 +153,7 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
+    pub(crate) encryption_key: Option<EncryptionKey>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -260,8 +257,6 @@ impl Deref for Shard {
     }
 }
 
-use cloud_encryption::EncryptionKeyManager;
-
 impl Shard {
     pub fn new(
         engine_id: u64,
@@ -271,26 +266,40 @@ impl Shard {
         inner_key_off: usize,
         opt: Arc<Options>,
         master_key: &MasterKey,
+    ) -> Self {
+        Self::new_with_encryption_key_manager(
+            engine_id,
+            props,
+            ver,
+            range,
+            inner_key_off,
+            opt,
+            master_key,
+            Arc::new(EncryptionKeyManager::new()),
+        )
+    }
+
+    pub(crate) fn new_with_encryption_key_manager(
+        engine_id: u64,
+        props: &pb::Properties,
+        ver: u64,
+        range: ShardRange,
+        inner_key_off: usize,
+        opt: Arc<Options>,
+        master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-<<<<<<< HEAD
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+        let encryption_key =
+            encryption_key_from_shard_properties(props, encryption_key_manager.clone(), master_key);
+        if let Some(encryption_key) = &encryption_key {
+            let _ = encryption_key_manager
+                .register_current_key_for_shard(props.shard_id, encryption_key.clone());
+        }
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
         );
         let now = Instant::now_coarse();
-=======
-        let encryption_key =
-            encryption_key_from_shard_properties(props, encryption_key_manager.clone(), master_key)
-                .map(|ek| {
-                    encryption_key_manager
-                        .register_current_key_for_shard(props.shard_id, ek.clone());
-                    ek
-                });
-        let limiter = RegionLimiter::new((&opt.flow_control).into());
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
         let shard = Self {
             engine_id,
             id: props.shard_id,
@@ -321,7 +330,7 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            encryption_key: encryption_key.into(),
+            encryption_key,
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -360,7 +369,7 @@ impl Shard {
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
-        let mut shard = Self::new(
+        let mut shard = Self::new_with_encryption_key_manager(
             engine_id,
             snap.get_properties(),
             cs.shard_ver,
@@ -2253,11 +2262,7 @@ impl Shard {
     }
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.encryption_key.read().unwrap().clone()
-    }
-
-    pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
-        *self.encryption_key.write().unwrap() = encryption_key;
+        self.encryption_key.clone()
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -2387,6 +2392,29 @@ impl Shard {
         }
         transited_to_ia
     }
+}
+
+/// Returns the encryption key for a shard from its properties.
+/// - `ENCRYPTION_META_KEY` is the additive CMEK format.
+/// - `ENCRYPTION_KEY` is the legacy exported-key format.
+pub fn encryption_key_from_shard_properties(
+    props: &kvenginepb::Properties,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
+) -> Option<EncryptionKey> {
+    get_shard_property(ENCRYPTION_META_KEY, props)
+        .map(|v| {
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v)
+                .expect("failed to get key from ENCRYPTION_META_KEY")
+        })
+        .or_else(|| {
+            let legacy_bytes = get_shard_property(ENCRYPTION_KEY, props)?;
+            Some(
+                legacy_master_key
+                    .decrypt_encryption_key(&legacy_bytes)
+                    .expect("failed to get key from ENCRYPTION_KEY"),
+            )
+        })
 }
 
 impl BoundedDataSet for Shard {
@@ -3573,29 +3601,6 @@ impl PartialEq for Properties {
             .iter()
             .all(|(k, v)| other_m.get(k).is_some_and(|other_v| v == other_v))
     }
-}
-
-/// Returns the encryption key for a shard from its properties.
-/// - ENCRYPTION_META_KEY = next-gen encryption format
-/// - ENCRYPTION_KEY      = legacy format
-pub fn encryption_key_from_shard_properties(
-    props: &kvenginepb::Properties,
-    encryption_key_manager: Arc<EncryptionKeyManager>,
-    legacy_master_key: &MasterKey,
-) -> Option<EncryptionKey> {
-    get_shard_property(ENCRYPTION_META_KEY, props)
-        .map(|v| {
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v)
-                .expect("failed to get key from ENCRYPTION_META_KEY")
-        })
-        .or_else(|| {
-            let legacy_bytes = get_shard_property(ENCRYPTION_KEY, props)?;
-            Some(
-                legacy_master_key
-                    .decrypt_encryption_key(&legacy_bytes)
-                    .expect("failed to get key from ENCRYPTION_KEY"),
-            )
-        })
 }
 
 pub fn get_shard_property(key: &str, props: &kvenginepb::Properties) -> Option<Vec<u8>> {

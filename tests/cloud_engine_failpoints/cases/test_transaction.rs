@@ -55,6 +55,13 @@ fn test_raftkv_early_error_report() {
     let cluster = ServerCluster::new(nodes.clone(), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    // Make sure the single replica has finished leader election; otherwise the
+    // request can fail with NotLeader before the failpoint injects the intended
+    // RegionNotFound error.
+    assert_eq!(
+        client.get_key_version(&i_to_key(1), u64::MAX).unwrap(),
+        None
+    );
 
     let mut mutation = Mutation::default();
     let k1 = i_to_key(1);

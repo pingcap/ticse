@@ -128,7 +128,7 @@ pub struct MergedEngineContext {
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
     pub security_config: Arc<SecurityConfig>,
-<<<<<<< HEAD
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 
     #[allow(dead_code)]
     pub force_stop: ForceStop, // For test purpose.
@@ -213,9 +213,6 @@ impl Default for MergedEngineInitOpts {
             load_shards_mode: LoadShardsMode::EagerAll,
         }
     }
-=======
-    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -602,11 +599,14 @@ impl MergedEngine {
             if region_id == 0 || tombstone_regions.contains_key(&region_id) {
                 continue;
             }
-<<<<<<< HEAD
             tikv_util::set_current_region(region_id);
-            let Some(mut processor) =
-                Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
-            else {
+            let Some(mut processor) = Preprocessor::new(
+                &raft,
+                merged_store_id,
+                region_id,
+                &ctx.master_key,
+                ctx.encryption_key_manager.clone(),
+            ) else {
                 error!(
                     "{}:{} failed to create preprocessor",
                     merged_store_id, region_id
@@ -636,14 +636,6 @@ impl MergedEngine {
                 processor.region(),
                 RegionChangeEvent::Create,
                 StateRole::Leader,
-=======
-            let processor = Preprocessor::new(
-                &raft,
-                merged_store_id,
-                region_id,
-                &ctx.master_key,
-                ctx.encryption_key_manager.clone(),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
             );
             preprocessors.insert(region_id, processor);
         }
@@ -1787,7 +1779,6 @@ impl MergedEngine {
         let mut merged_wb_estimated_size = 0;
         let mut continuous_postpone_count = 0;
         while let Some(updated_region) = update_queue.pop_front() {
-<<<<<<< HEAD
             try_force_stop_err!(self);
             tikv_util::set_current_region(updated_region);
             let res = self.sync_region(
@@ -1800,61 +1791,6 @@ impl MergedEngine {
                 SyncRegionResult::Finished => {}
                 SyncRegionResult::Postponed => {
                     update_queue.push_back(updated_region);
-=======
-            let progress = self.region_progresses.get_mut(&updated_region).unwrap();
-            let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
-            let high: u64 = progress.commit_index + 1;
-            if low >= high {
-                finished_regions.insert(updated_region);
-                continue;
-            }
-            if self.raft.get_truncated_index(updated_region).is_none() {
-                // region is newly inserted, should process parent first.
-                update_queue.push_back(updated_region);
-                info!("newly inserted region {}", updated_region);
-                continue;
-            }
-            let preprocessor = self.preprocessors.entry(updated_region).or_insert_with(|| {
-                Preprocessor::new(
-                    &self.raft,
-                    ctx.store_id,
-                    updated_region,
-                    &self.ctx.master_key,
-                    self.ctx.encryption_key_manager.clone(),
-                )
-            });
-            let mut preprocessor_ref = preprocessor.as_ref();
-            let mut entries = Vec::new();
-            let mut postponed = false;
-            // preprocess entries.
-            for log_index in low..high {
-                let mut entry = progress
-                    .entries
-                    .get(&log_index)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "entry not found for region {}, log index {}",
-                            updated_region, log_index
-                        )
-                    })
-                    .to_entry();
-                let mut admin_req = update_entry(&mut entry, merged_store_id);
-                if let Some(admin) = admin_req.as_ref() {
-                    if admin.has_commit_merge() {
-                        let commit_merge = admin.get_commit_merge();
-                        if !finished_regions.contains(&commit_merge.get_source().get_id()) {
-                            // need to process source region first.
-                            update_queue.push_back(updated_region);
-                            progress.synced_index = log_index - 1;
-                            postponed = true;
-                            info!(
-                                "{} postponed at {}, low {}, high {}",
-                                updated_region, log_index, low, high
-                            );
-                            break;
-                        }
-                    }
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
                 }
                 SyncRegionResult::Resume => {
                     update_queue.push_front(updated_region);
@@ -1915,6 +1851,7 @@ impl MergedEngine {
                 ctx.store_id,
                 updated_region,
                 &self.ctx.master_key,
+                self.ctx.encryption_key_manager.clone(),
             ) else {
                 info!("{} sync_merged: region is merged or destroyed", tag);
                 return Ok(SyncRegionResult::Dropped);

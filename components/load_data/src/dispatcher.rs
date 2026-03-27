@@ -11,11 +11,7 @@ use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use http::Request;
 use hyper::Body;
-<<<<<<< HEAD
-use kvengine::{ENCRYPTION_KEY, get_shard_property};
-=======
 use kvengine::encryption_key_from_shard_properties;
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 use pd_client::PdClient;
 use protobuf::Message;
 use tikv_util::{

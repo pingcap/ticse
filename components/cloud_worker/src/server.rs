@@ -135,11 +135,8 @@ impl Context {
             ia_ctx: self.ia_ctx.clone(),
             prepare_type,
             read_columnar: self.read_columnar,
-<<<<<<< HEAD
-            meta_file_cache: self.meta_file_cache.clone(),
-=======
             encryption_key_manager: self.encryption_key_manager.clone(),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
+            meta_file_cache: self.meta_file_cache.clone(),
         }
     }
 }
@@ -290,22 +287,7 @@ async fn handle_compaction_internal(
 
     let handle_start = Instant::now_coarse();
     let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
-<<<<<<< HEAD
     let resp = execute_remote_compaction(ctx, comp_req, allocator).await;
-=======
-    let resp = kvengine::handle_remote_compaction(
-        ctx.thread_pool.clone(),
-        ctx.s3fs.clone(),
-        comp_req,
-        ctx.compression_lvl,
-        ctx.checksum_type,
-        allocator,
-        ctx.master_key.clone(),
-        ctx.memory_limiter.clone(),
-        ctx.encryption_key_manager.clone(),
-    )
-    .await;
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
 
     if resp.is_ok() && resp.as_ref().unwrap().status().is_success() {
         // Record processing time histogram
@@ -382,14 +364,22 @@ async fn execute_remote_compaction(
         }
     };
 
-    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
-        None
-    } else {
+    let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
+        Some(
+            cloud_encryption::current_data_key_from_encryption_meta_bytes(
+                ctx.encryption_key_manager.clone(),
+                &comp_req.exported_encryption_meta,
+            )
+            .unwrap(),
+        )
+    } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
                 .decrypt_encryption_key(&comp_req.exported_encryption_key)
                 .unwrap(),
         )
+    } else {
+        None
     };
     let comp_ctx = CompactionCtx {
         req: Arc::new(comp_req),

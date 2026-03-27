@@ -33,6 +33,9 @@ fn test_unsafe_recover(#[case] encryption: bool) {
 
     let cfg = KeyspaceEncryptionConfig {
         enabled: encryption,
+        cmek_id: Some("random".into()),
+        vendor: Some("test".into()),
+        ..Default::default()
     };
     pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     client.split_keyspaces([keyspace_id]);

@@ -1555,12 +1555,9 @@ impl ShardMeta {
                     snap.mut_blob_creates().push(v.to_blob_create(k));
                 }
                 FileType::VectorIndex => {} // already handled in vector_indexes.
-<<<<<<< HEAD
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
-=======
                 FileType::EncryptionDict => {}
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
             }
         }
         // Put schema file to the changeset to trigger load schema file.

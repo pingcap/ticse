@@ -683,12 +683,9 @@ fn test_get_snapshot_from_leader_by_status_api() {
         ia_ctx: IaCtx::Disabled,
         prepare_type: PrepareType::All,
         read_columnar: true,
-<<<<<<< HEAD
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
-=======
         encryption_key_manager: kvengine.get_encryption_key_manager(),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -1229,12 +1226,9 @@ fn test_columnar_ia_file() {
         ia_ctx,
         prepare_type: PrepareType::All,
         read_columnar: true,
-<<<<<<< HEAD
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
-=======
         encryption_key_manager: kvengine.get_encryption_key_manager(),
->>>>>>> 5a2c267b4 (CMEK: enable per-keyspace support (#3317))
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime
