@@ -635,9 +635,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             res
                         };
                         // map storage::txn::Error -> storage::Error
-                        res.map_err(Error::from).map(|r| {
+                        res.map_err(Error::from).inspect(|_| {
                             KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
-                            r
                         })
                     };
                     metrics::tls_collect_scan_details(CMD, &statistics);
