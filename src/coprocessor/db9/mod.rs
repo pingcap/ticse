@@ -745,6 +745,62 @@ fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
 }
 
 #[cfg(test)]
+fn test_db9_text_const_expr(value: &str) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_text_value(value.to_owned());
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_int32_const_expr(value: i32) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_int32_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_float64_const_expr(value: f64) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindFloat64));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_float64_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_timestamp_const_expr(value: i64) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindTimestamp));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_timestamp_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_func_call(function_name: &str, args: Vec<Db9Expr>) -> Db9FuncCallExpr {
+    let mut func_call = Db9FuncCallExpr::default();
+    func_call.set_function_name(function_name.to_owned());
+    func_call.set_args(args.into());
+    func_call
+}
+
+#[cfg(test)]
 fn test_db9_table(columns: &[Db9TypeKind]) -> Db9TableInfo {
     let mut table = Db9TableInfo::default();
     for (idx, kind) in columns.iter().enumerate() {
@@ -894,6 +950,73 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Timestamp(1_704_196_800_000)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
+    let row = StoredRow { values: vec![] };
+    let timestamp = 1_704_198_896_000;
+
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "substr",
+                vec![
+                    test_db9_text_const_expr("  Bravo  "),
+                    test_db9_int32_const_expr(3),
+                    test_db9_int32_const_expr(5),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Text("Bravo".to_owned())
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call("trim", vec![test_db9_text_const_expr("  Bravo  ")]),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Text("Bravo".to_owned())
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "position",
+                vec![
+                    test_db9_text_const_expr("  Bravo  "),
+                    test_db9_text_const_expr("Bravo"),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Int32(3)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call("ceiling", vec![test_db9_float64_const_expr(-20.6)]),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Float64(-20.0)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "extract",
+                vec![
+                    test_db9_text_const_expr("day"),
+                    test_db9_timestamp_const_expr(timestamp),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Float64(2.0)
     );
 }
 
@@ -1212,10 +1335,10 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
             }
         }
         "substring" | "substr" => eval_substring_function(&function_name, args),
-        "btrim" => eval_trim_function(&function_name, args, TrimSide::Both),
+        "trim" | "btrim" => eval_trim_function(&function_name, args, TrimSide::Both),
         "ltrim" => eval_trim_function(&function_name, args, TrimSide::Leading),
         "rtrim" => eval_trim_function(&function_name, args, TrimSide::Trailing),
-        "strpos" => eval_strpos_function(&function_name, args),
+        "strpos" | "position" => eval_strpos_function(&function_name, args),
         "ceil" | "ceiling" => eval_unary_function(&function_name, args, |value| match value {
             StoredValue::Float64(value) => Ok(StoredValue::Float64(value.ceil())),
             StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
@@ -1229,7 +1352,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
             _ => Ok(StoredValue::Null),
         }),
         "round" => eval_round_function(&function_name, args),
-        "date_part" => eval_date_part_function(&function_name, args),
+        "date_part" | "extract" => eval_date_part_function(&function_name, args),
         "date_trunc" => eval_date_trunc_function(&function_name, args),
         _ => Err(Error::Other(format!(
             "DB9 function '{}' is not supported yet",

@@ -2728,9 +2728,29 @@ mod tests {
             ),
         ));
         dag.mut_projections().push(db9_named_expr(
+            "name_mid_substr",
+            db9_func_expr(
+                "substr",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+                    db9_int32_const_expr(3),
+                    db9_int32_const_expr(5),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
             "trimmed_name",
             db9_func_expr(
                 "btrim",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "trim_alias_name",
+            db9_func_expr(
+                "trim",
                 Db9TypeKind::Db9TypeKindText,
                 vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
             ),
@@ -2763,6 +2783,17 @@ mod tests {
             ),
         ));
         dag.mut_projections().push(db9_named_expr(
+            "name_pos_alias",
+            db9_func_expr(
+                "position",
+                Db9TypeKind::Db9TypeKindInt32,
+                vec![
+                    db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+                    db9_text_const_expr("Bravo"),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
             "abs_delta",
             db9_func_expr(
                 "abs",
@@ -2774,6 +2805,14 @@ mod tests {
             "ceil_score",
             db9_func_expr(
                 "ceil",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![db9_column_expr(3, "score", Db9TypeKind::Db9TypeKindFloat64)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "ceil_score_alias",
+            db9_func_expr(
+                "ceiling",
                 Db9TypeKind::Db9TypeKindFloat64,
                 vec![db9_column_expr(3, "score", Db9TypeKind::Db9TypeKindFloat64)],
             ),
@@ -2798,6 +2837,17 @@ mod tests {
             "created_day",
             db9_func_expr(
                 "date_part",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![
+                    db9_text_const_expr("day"),
+                    db9_column_expr(4, "created_at", Db9TypeKind::Db9TypeKindTimestamp),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "created_day_extract",
+            db9_func_expr(
+                "extract",
                 Db9TypeKind::Db9TypeKindFloat64,
                 vec![
                     db9_text_const_expr("day"),
@@ -2863,26 +2913,31 @@ mod tests {
         assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
 
         let row = &db9_resp.get_rows()[0];
-        assert_eq!(row.get_values().len(), 16);
+        assert_eq!(row.get_values().len(), 21);
         assert_eq!(row.get_values()[0].get_text_value(), "bravo");
         assert_eq!(row.get_values()[1].get_text_value(), "BRAVO");
         assert_eq!(row.get_values()[2].get_int32_value(), 9);
         assert_eq!(row.get_values()[3].get_text_value(), "Bravo");
         assert_eq!(row.get_values()[4].get_text_value(), "Bravo");
-        assert_eq!(row.get_values()[5].get_text_value(), "Bravo  ");
-        assert_eq!(row.get_values()[6].get_text_value(), "  Bravo");
-        assert_eq!(row.get_values()[7].get_int32_value(), 3);
-        assert_eq!(row.get_values()[8].get_int64_value(), 7);
-        assert_eq!(row.get_values()[9].get_float64_value(), -20.0);
-        assert_eq!(row.get_values()[10].get_float64_value(), -21.0);
-        assert_eq!(row.get_values()[11].get_float64_value(), -21.0);
-        assert_eq!(row.get_values()[12].get_float64_value(), 2.0);
+        assert_eq!(row.get_values()[5].get_text_value(), "Bravo");
+        assert_eq!(row.get_values()[6].get_text_value(), "Bravo");
+        assert_eq!(row.get_values()[7].get_text_value(), "Bravo  ");
+        assert_eq!(row.get_values()[8].get_text_value(), "  Bravo");
+        assert_eq!(row.get_values()[9].get_int32_value(), 3);
+        assert_eq!(row.get_values()[10].get_int32_value(), 3);
+        assert_eq!(row.get_values()[11].get_int64_value(), 7);
+        assert_eq!(row.get_values()[12].get_float64_value(), -20.0);
+        assert_eq!(row.get_values()[13].get_float64_value(), -20.0);
+        assert_eq!(row.get_values()[14].get_float64_value(), -21.0);
+        assert_eq!(row.get_values()[15].get_float64_value(), -21.0);
+        assert_eq!(row.get_values()[16].get_float64_value(), 2.0);
+        assert_eq!(row.get_values()[17].get_float64_value(), 2.0);
         assert_eq!(
-            row.get_values()[13].get_timestamp_value(),
+            row.get_values()[18].get_timestamp_value(),
             1_704_196_800_000
         );
-        assert_eq!(row.get_values()[14].get_text_value(), "fallback");
-        assert!(row.get_values()[15].has_null_value());
+        assert_eq!(row.get_values()[19].get_text_value(), "fallback");
+        assert!(row.get_values()[20].has_null_value());
     }
 
     #[test]
