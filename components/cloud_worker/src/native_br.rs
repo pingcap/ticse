@@ -1976,7 +1976,10 @@ pub mod v1x {
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
             let br_cx = &br.context;
-            let dfs = match br.overriden_storage(&req.s3_override) {
+            let dfs = match br.overriden_storage(
+                &req.s3_override,
+                req.exotic.exotic_backup_endpoint.as_deref(),
+            ) {
                 Ok(dfs) => dfs,
                 Err(e) => {
                     br_cx.finish_task(req.id, Result::<CopiedPackedBackup>::Err(e));
@@ -1991,7 +1994,8 @@ pub mod v1x {
                 }) as Arc<dyn ReportCopyStepTrait>;
                 reporter.report_step(CopyStep::FetchMeta);
                 let mig_env =
-                    MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic_backup).await?;
+                    MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup)
+                        .await?;
                 let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
@@ -2006,7 +2010,10 @@ pub mod v1x {
         ) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
-            let dfs = match br.overriden_storage(&req.s3_override) {
+            let dfs = match br.overriden_storage(
+                &req.s3_override,
+                req.exotic.exotic_backup_endpoint.as_deref(),
+            ) {
                 Ok(dfs) => dfs,
                 Err(e) => {
                     br_cx.finish_task(req.id, Result::<RestoredKeyspaceView>::Err(e));
@@ -2020,7 +2027,8 @@ pub mod v1x {
                     .point_in_time
                     .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
 
-                let mig_env = MigratePackEnv::load_exotic(dfs.clone(), &req.exotic_backup).await?;
+                let mig_env =
+                    MigratePackEnv::load_exotic(dfs.clone(), &req.exotic.exotic_backup).await?;
                 let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
                 let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
                 let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
@@ -2212,7 +2220,8 @@ pub mod v1x {
         cluster_id: u64,
         #[serde(flatten)]
         s3_override: S3Override,
-        exotic_backup: String,
+        #[serde(flatten)]
+        exotic: ExoticSource,
         keyspace: String,
         #[serde(default)]
         point_in_time: Option<DateTime<Utc>>,
@@ -2222,13 +2231,10 @@ pub mod v1x {
     pub struct CreateCopyBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
-        /// Override the target (defaultly current DFS configuration of
-        /// `tikv-api`)
         #[serde(flatten)]
         s3_override: S3Override,
-        /// The exotic backup path.
-        /// It should be <bucket>/<meta_object_key>.
-        exotic_backup: String,
+        #[serde(flatten)]
+        exotic: ExoticSource,
         /// Copy the backup to the specified prefix.
         copy_to: String,
     }
@@ -2247,7 +2253,8 @@ pub mod v1x {
 
     #[derive(Deserialize)]
     struct QueryExoticBackupRequest {
-        exotic_backup: String,
+        #[serde(flatten)]
+        exotic: ExoticSource,
         #[serde(flatten)]
         s3_override: S3Override,
     }
@@ -2295,12 +2302,15 @@ pub mod v1x {
             skip_serializing_if = "Option::is_none"
         )]
         pub use_endpoint: Option<String>,
-        /// Exotic source endpoint; requires a non-empty `exotic_backup`.
-        #[serde(
-            default,
-            rename = "exotic_backup_endpoint",
-            skip_serializing_if = "Option::is_none"
-        )]
+    }
+
+    /// Cross-account backup source: path + optional endpoint override.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub struct ExoticSource {
+        /// The exotic backup path: `<bucket>/<meta_object_key>`.
+        pub exotic_backup: String,
+        /// Azure endpoint for cross-account reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub exotic_backup_endpoint: Option<String>,
     }
 
@@ -2320,27 +2330,20 @@ pub mod v1x {
     }
 
     impl S3Override {
-        /// Validate that no local-redirect fields are set, then return the
-        /// exotic_endpoint (if any) for cross-account reads.
-        /// Used by `overriden_storage` for restore/copy/query_exotic operations
-        /// where writes must stay on the local DFS.
-        fn apply_as_exotic_source(&self) -> Result<Option<String>> {
+        /// Reject local-redirect fields for exotic operations where writes
+        /// must stay on the local DFS (restore/copy/query_exotic).
+        fn reject_local_fields(&self) -> Result<()> {
             if self.bucket.is_some() || self.prefix.is_some() || self.use_endpoint.is_some() {
                 return Err(Error::CheckError(
-                    "use_bucket/use_prefix/use_endpoint are not supported; \
-                     only exotic_backup_endpoint is allowed for this operation"
-                        .into(),
+                    "use_bucket/use_prefix/use_endpoint are not allowed for this operation".into(),
                 ));
             }
-            Ok(self.exotic_backup_endpoint.clone())
+            Ok(())
         }
 
-        /// Fully redirect the local DFS to the exotic account.
-        /// Used for operations that read *and* write entirely within the exotic
-        /// account (list_backups, pack_backup).
-        /// Contrast with `apply()` which keeps the local DFS intact for
-        /// operations that write locally (restore_packed, copy_backup,
-        /// query_exotic_backup).
+        /// Fully redirect the local DFS to another account.
+        /// Used for operations that read *and* write entirely within the
+        /// target account (list_backups, pack_backup).
         fn apply_as_local_override(&self, cfg: &mut DFSConfig) {
             if let Some(ref ep) = self.use_endpoint {
                 cfg.azure.endpoint = ep.clone();
@@ -2361,10 +2364,7 @@ pub mod v1x {
         }
 
         fn enabled(&self) -> bool {
-            self.bucket.is_some()
-                || self.prefix.is_some()
-                || self.use_endpoint.is_some()
-                || self.exotic_backup_endpoint.is_some()
+            self.bucket.is_some() || self.prefix.is_some() || self.use_endpoint.is_some()
         }
     }
 
@@ -2386,12 +2386,16 @@ pub mod v1x {
         /// cross-account reads via exotic_endpoint.
         /// Rejects use_bucket/use_prefix/use_endpoint — those are only valid
         /// for `overriden_storage_local` (list/pack).
-        fn overriden_storage(&self, s3_override: &S3Override) -> Result<AsyncDropDfs> {
-            let exotic_ep = s3_override.apply_as_exotic_source()?;
-            match exotic_ep {
-                Some(ref ep) if !ep.is_empty() => {
+        fn overriden_storage(
+            &self,
+            s3_override: &S3Override,
+            exotic_endpoint: Option<&str>,
+        ) -> Result<AsyncDropDfs> {
+            s3_override.reject_local_fields()?;
+            match exotic_endpoint {
+                Some(ep) if !ep.is_empty() => {
                     let mut cfg = self.config.read().unwrap().dfs.clone();
-                    cfg.azure.exotic_endpoint = ep.clone();
+                    cfg.azure.exotic_endpoint = ep.to_owned();
                     Ok(kvengine::dfs::new_dfs_from_config(cfg).into())
                 }
                 _ => Ok(self.context.dfs.clone().into()),
@@ -2556,11 +2560,15 @@ pub mod v1x {
 
     async fn handle_query_exotic_backup(ctx: HttpRequestContext) -> HttpResult<ExoticBackupInfo> {
         let req: QueryExoticBackupRequest = ctx.query_params()?;
-        if req.exotic_backup.is_empty() {
+        if req.exotic.exotic_backup.is_empty() {
             return Err(Error::CheckError("exotic_backup path cannot be empty".to_string()).into());
         }
-        let dfs = ctx.br.overriden_storage(&req.s3_override)?;
-        let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic_backup).await?;
+        let dfs = ctx.br.overriden_storage(
+            &req.s3_override,
+            req.exotic.exotic_backup_endpoint.as_deref(),
+        )?;
+        let env =
+            MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
         let meta = env.get_packed_backup();
         let backup_size = estimate_packed_backup_size(meta);
         Ok(ExoticBackupInfo {
@@ -2572,7 +2580,7 @@ pub mod v1x {
                 resolved_ts: meta.resolved_ts,
                 engine_size: meta.engine_size,
                 keyspace_size: meta.keyspace_size,
-                path: req.exotic_backup,
+                path: req.exotic.exotic_backup,
             },
             backup_time: ts_to_datetime(meta.backup_ts).to_rfc3339(),
             backup_size,
@@ -3065,16 +3073,6 @@ pub mod v1x {
                 bucket: Some("target-bucket".to_owned()),
                 prefix: Some("target-prefix".to_owned()),
                 use_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
-                exotic_backup_endpoint: None,
-            }
-        }
-
-        fn sample_exotic_override() -> S3Override {
-            S3Override {
-                bucket: Some("target-bucket".to_owned()),
-                prefix: Some("target-prefix".to_owned()),
-                use_endpoint: None,
-                exotic_backup_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
             }
         }
 
@@ -3120,18 +3118,21 @@ pub mod v1x {
             assert_eq!(pack_req.keyspace, "ks-pack");
             assert_eq!(pack_req.s3_override, local_expected);
 
-            // copy, restore, query use exotic_backup_endpoint (keep local DFS intact)
-            let exotic_expected = sample_exotic_override();
-
+            // copy, restore, query: exotic_backup + exotic_backup_endpoint are
+            // now in ExoticSource; S3Override carries only local fields.
             let copy_req: CreateCopyBackupRequest = parse_query(
                 "id=42&exotic_backup=src/backup.meta&copy_to=dst/prefix\
                 &use_bucket=target-bucket&use_prefix=target-prefix\
                 &exotic_backup_endpoint=https://account2.blob.core.windows.net",
             )?;
             assert_eq!(copy_req.id, 42);
-            assert_eq!(copy_req.exotic_backup, "src/backup.meta");
+            assert_eq!(copy_req.exotic.exotic_backup, "src/backup.meta");
+            assert_eq!(
+                copy_req.exotic.exotic_backup_endpoint.as_deref(),
+                Some("https://account2.blob.core.windows.net")
+            );
             assert_eq!(copy_req.copy_to, "dst/prefix");
-            assert_eq!(copy_req.s3_override, exotic_expected);
+            assert_eq!(copy_req.s3_override.bucket.as_deref(), Some("target-bucket"));
 
             let restore_req: CreateRestorePackedBackupRequest = parse_query(
                 "id=43&cluster_id=9527&exotic_backup=src/backup.meta&keyspace=ks-restore\
@@ -3141,9 +3142,12 @@ pub mod v1x {
             )?;
             assert_eq!(restore_req.id, 43);
             assert_eq!(restore_req.cluster_id, 9527);
-            assert_eq!(restore_req.exotic_backup, "src/backup.meta");
+            assert_eq!(restore_req.exotic.exotic_backup, "src/backup.meta");
+            assert_eq!(
+                restore_req.exotic.exotic_backup_endpoint.as_deref(),
+                Some("https://account2.blob.core.windows.net")
+            );
             assert_eq!(restore_req.keyspace, "ks-restore");
-            assert_eq!(restore_req.s3_override, exotic_expected);
             assert_eq!(
                 restore_req.point_in_time,
                 Some(
@@ -3154,12 +3158,15 @@ pub mod v1x {
             );
 
             let query_req: QueryExoticBackupRequest = parse_query(
-                "exotic_backup=src/backup.meta&use_bucket=target-bucket\
-                &use_prefix=target-prefix\
+                "exotic_backup=src/backup.meta\
+                &use_bucket=target-bucket&use_prefix=target-prefix\
                 &exotic_backup_endpoint=https://account2.blob.core.windows.net",
             )?;
-            assert_eq!(query_req.exotic_backup, "src/backup.meta");
-            assert_eq!(query_req.s3_override, exotic_expected);
+            assert_eq!(query_req.exotic.exotic_backup, "src/backup.meta");
+            assert_eq!(
+                query_req.exotic.exotic_backup_endpoint.as_deref(),
+                Some("https://account2.blob.core.windows.net")
+            );
 
             Ok(())
         }
@@ -3177,8 +3184,11 @@ pub mod v1x {
                     bucket: Some("legacy-bucket".to_owned()),
                     prefix: Some("legacy-prefix".to_owned()),
                     use_endpoint: None,
-                    exotic_backup_endpoint: Some("https://legacy.blob.core.windows.net".to_owned()),
                 }
+            );
+            assert_eq!(
+                req.exotic.exotic_backup_endpoint.as_deref(),
+                Some("https://legacy.blob.core.windows.net")
             );
             Ok(())
         }
@@ -3201,9 +3211,8 @@ pub mod v1x {
 
         #[test]
         fn test_requests_accept_both_endpoint_fields() -> Result<()> {
-            // use_endpoint and exotic_backup_endpoint are now independent fields;
-            // both can be set simultaneously for copy/restore to a non-default
-            // local account from an exotic source.
+            // use_endpoint lives in S3Override, exotic_backup_endpoint in ExoticSource;
+            // both can be set simultaneously.
             let req: CreateCopyBackupRequest = parse_query(
                 "id=71&exotic_backup=src/backup.meta&copy_to=dst/prefix\
                 &use_endpoint=https://local.blob.core.windows.net\
@@ -3214,20 +3223,19 @@ pub mod v1x {
                 Some("https://local.blob.core.windows.net")
             );
             assert_eq!(
-                req.s3_override.exotic_backup_endpoint.as_deref(),
+                req.exotic.exotic_backup_endpoint.as_deref(),
                 Some("https://exotic.blob.core.windows.net")
             );
             Ok(())
         }
 
-        // ── apply_as_exotic_source() / apply_as_local_override() behavioral tests ──
+        // ── reject_local_fields() / apply_as_local_override() behavioral tests ──
 
         fn no_override() -> S3Override {
             S3Override {
                 bucket: None,
                 prefix: None,
                 use_endpoint: None,
-                exotic_backup_endpoint: None,
             }
         }
 
@@ -3256,13 +3264,6 @@ pub mod v1x {
             assert!(
                 S3Override {
                     use_endpoint: Some("https://ep".into()),
-                    ..base.clone()
-                }
-                .enabled()
-            );
-            assert!(
-                S3Override {
-                    exotic_backup_endpoint: Some("https://exotic".into()),
                     ..base
                 }
                 .enabled()
@@ -3270,68 +3271,44 @@ pub mod v1x {
         }
 
         #[test]
-        fn test_exotic_source_accepts_exotic_endpoint_only() {
-            let s3 = S3Override {
-                exotic_backup_endpoint: Some("https://exotic.blob.core.windows.net".to_owned()),
-                ..no_override()
-            };
-            let ep = s3.apply_as_exotic_source().unwrap();
-            assert_eq!(ep.as_deref(), Some("https://exotic.blob.core.windows.net"));
+        fn test_reject_local_fields_accepts_empty_override() {
+            no_override().reject_local_fields().unwrap();
         }
 
         #[test]
-        fn test_exotic_source_accepts_empty_override() {
-            let ep = no_override().apply_as_exotic_source().unwrap();
-            assert!(ep.is_none());
-        }
-
-        #[test]
-        fn test_exotic_source_rejects_bucket() {
+        fn test_reject_local_fields_rejects_bucket() {
             let s3 = S3Override {
                 bucket: Some("my-bucket".to_owned()),
                 ..no_override()
             };
-            assert!(s3.apply_as_exotic_source().is_err());
+            assert!(s3.reject_local_fields().is_err());
         }
 
         #[test]
-        fn test_exotic_source_rejects_prefix() {
+        fn test_reject_local_fields_rejects_prefix() {
             let s3 = S3Override {
                 prefix: Some("my-prefix".to_owned()),
                 ..no_override()
             };
-            assert!(s3.apply_as_exotic_source().is_err());
+            assert!(s3.reject_local_fields().is_err());
         }
 
         #[test]
-        fn test_exotic_source_rejects_use_endpoint() {
+        fn test_reject_local_fields_rejects_use_endpoint() {
             let s3 = S3Override {
                 use_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
                 ..no_override()
             };
-            assert!(s3.apply_as_exotic_source().is_err());
-        }
-
-        #[test]
-        fn test_exotic_source_rejects_mixed_fields() {
-            let s3 = S3Override {
-                use_endpoint: Some("https://local.blob.core.windows.net".to_owned()),
-                exotic_backup_endpoint: Some("https://exotic.blob.core.windows.net".to_owned()),
-                ..no_override()
-            };
-            assert!(s3.apply_as_exotic_source().is_err());
+            assert!(s3.reject_local_fields().is_err());
         }
 
         #[test]
         fn test_apply_as_local_override_does_not_set_exotic_endpoint() {
             let mut cfg = DFSConfig::default();
-            // Even if exotic_backup_endpoint is present in the struct,
-            // apply_as_local_override() must NOT write it to cfg.
             let s3 = S3Override {
                 use_endpoint: Some("https://local.blob.core.windows.net".to_owned()),
                 bucket: Some("local-bucket".to_owned()),
                 prefix: Some("local-prefix".to_owned()),
-                exotic_backup_endpoint: Some("https://exotic.blob.core.windows.net".to_owned()),
             };
             s3.apply_as_local_override(&mut cfg);
             assert_eq!(
@@ -3410,7 +3387,6 @@ pub mod v1x {
                 use_endpoint: Some("https://source.blob.core.windows.net".to_owned()),
                 bucket: Some("source-container".to_owned()),
                 prefix: Some("cse".to_owned()),
-                exotic_backup_endpoint: None,
             };
             s3.apply_as_local_override(&mut cfg);
 
@@ -3445,7 +3421,6 @@ pub mod v1x {
                 ),
                 bucket: Some("2034833671956992000-westus3-data".to_owned()),
                 prefix: Some("cse".to_owned()),
-                exotic_backup_endpoint: None,
             };
             s3.apply_as_local_override(&mut cfg);
 
@@ -3556,9 +3531,6 @@ pub mod test_utils {
         if let Some(ep) = s3.use_endpoint.as_deref() {
             ser.append_pair("use_endpoint", ep);
         }
-        if let Some(ep) = s3.exotic_backup_endpoint.as_deref() {
-            ser.append_pair("exotic_backup_endpoint", ep);
-        }
     }
 
     fn append_s3_override(
@@ -3652,7 +3624,6 @@ pub mod test_utils {
                     bucket: None,
                     prefix: None,
                     use_endpoint: None,
-                    exotic_backup_endpoint: None,
                 },
             )
             .await
@@ -3718,7 +3689,6 @@ pub mod test_utils {
                     bucket: None,
                     prefix: None,
                     use_endpoint: None,
-                    exotic_backup_endpoint: None,
                 },
             )
             .await
@@ -3793,7 +3763,6 @@ pub mod test_utils {
                     bucket: None,
                     prefix: None,
                     use_endpoint: None,
-                    exotic_backup_endpoint: None,
                 },
             )
             .await
@@ -3854,7 +3823,6 @@ pub mod test_utils {
                     bucket: None,
                     prefix: None,
                     use_endpoint: None,
-                    exotic_backup_endpoint: None,
                 },
             )
             .await
