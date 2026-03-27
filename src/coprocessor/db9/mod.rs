@@ -39,6 +39,7 @@ pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
     "streaming DB9 DAG requests are not supported";
 
 const DB9_CODEC_VERSION: u32 = 1;
+const MAX_STRING_OUTPUT_BYTES: usize = 1_073_741_823; // 1GB - 1
 const DB9_DATA_PREFIX: &[u8] = b"d_";
 const DB9_TABLE_DATA_PREFIX: &[u8] = b"t_";
 const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
@@ -1020,6 +1021,139 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn extended_string_functions_match_server_semantics() {
+    assert_eq!(
+        eval_concat_function(vec![
+            StoredValue::Text("a".to_owned()),
+            StoredValue::Null,
+            StoredValue::Int32(7),
+        ])
+        .unwrap(),
+        StoredValue::Text("a7".to_owned())
+    );
+    assert_eq!(
+        eval_concat_ws_function(vec![
+            StoredValue::Text("|".to_owned()),
+            StoredValue::Text("alpha".to_owned()),
+            StoredValue::Null,
+            StoredValue::Int32(7),
+        ])
+        .unwrap(),
+        StoredValue::Text("alpha|7".to_owned())
+    );
+    assert_eq!(
+        eval_pad_function(
+            "lpad",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Int32(8),
+                StoredValue::Text("xy".to_owned()),
+            ],
+            PadSide::Left,
+        )
+        .unwrap(),
+        StoredValue::Text("xyxBravo".to_owned())
+    );
+    assert_eq!(
+        eval_repeat_function(
+            "repeat",
+            vec![StoredValue::Text("ab".to_owned()), StoredValue::Int32(2)],
+        )
+        .unwrap(),
+        StoredValue::Text("abab".to_owned())
+    );
+    assert_eq!(
+        eval_replace_function(
+            "replace",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Text("av".to_owned()),
+                StoredValue::Text("_".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("Br_o".to_owned())
+    );
+    assert_eq!(
+        eval_initcap_function("initcap", vec![StoredValue::Text("hello-world".to_owned())],)
+            .unwrap(),
+        StoredValue::Text("Hello-World".to_owned())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("a-Bravo-c".to_owned()),
+                StoredValue::Text("-".to_owned()),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("Bravo".to_owned())
+    );
+    assert_eq!(
+        eval_translate_function(
+            "translate",
+            vec![
+                StoredValue::Text("bravo".to_owned()),
+                StoredValue::Text("ab".to_owned()),
+                StoredValue::Text("12".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2r1vo".to_owned())
+    );
+    assert_eq!(
+        eval_quote_ident_function(
+            "quote_ident",
+            vec![StoredValue::Text("Mixed Name".to_owned())],
+        )
+        .unwrap(),
+        StoredValue::Text("\"Mixed Name\"".to_owned())
+    );
+    assert_eq!(
+        eval_quote_literal_function("quote_literal", vec![StoredValue::Text("it's".to_owned())],)
+            .unwrap(),
+        StoredValue::Text("'it''s'".to_owned())
+    );
+    assert_eq!(
+        eval_quote_nullable_function("quote_nullable", vec![StoredValue::Null]).unwrap(),
+        StoredValue::Text("NULL".to_owned())
+    );
+    assert_eq!(
+        eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Text("ZZ".to_owned()),
+                StoredValue::Int32(2),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("BZZvo".to_owned())
+    );
+    assert_eq!(
+        eval_format_function(vec![
+            StoredValue::Text("%s:%L:%I".to_owned()),
+            StoredValue::Int32(7),
+            StoredValue::Text("it's".to_owned()),
+            StoredValue::Text("odd name".to_owned()),
+        ])
+        .unwrap(),
+        StoredValue::Text("7:'it''s':\"odd name\"".to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn quote_ident_rejects_non_text_values() {
+    let err = eval_quote_ident_function("quote_ident", vec![StoredValue::Int32(7)]).unwrap_err();
+    assert!(err.to_string().contains("quote_ident(integer)"));
+}
+
 fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
     request
         .get_table()
@@ -1309,6 +1443,10 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
                 _ => Ok(StoredValue::Null),
             })
         }
+        "concat" => eval_concat_function(args),
+        "concat_ws" => eval_concat_ws_function(args),
+        "left" => eval_left_function(&function_name, args),
+        "right" => eval_right_function(&function_name, args),
         "abs" => eval_unary_function(&function_name, args, |value| match value {
             StoredValue::Int32(value) => Ok(StoredValue::Int32(value.abs())),
             StoredValue::Int64(value) => Ok(StoredValue::Int64(value.abs())),
@@ -1338,7 +1476,22 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "trim" | "btrim" => eval_trim_function(&function_name, args, TrimSide::Both),
         "ltrim" => eval_trim_function(&function_name, args, TrimSide::Leading),
         "rtrim" => eval_trim_function(&function_name, args, TrimSide::Trailing),
+        "lpad" => eval_pad_function(&function_name, args, PadSide::Left),
+        "rpad" => eval_pad_function(&function_name, args, PadSide::Right),
+        "repeat" => eval_repeat_function(&function_name, args),
+        "replace" => eval_replace_function(&function_name, args),
+        "reverse" => eval_reverse_function(&function_name, args),
+        "initcap" => eval_initcap_function(&function_name, args),
+        "ascii" => eval_ascii_function(&function_name, args),
+        "chr" => eval_chr_function(&function_name, args),
         "strpos" | "position" => eval_strpos_function(&function_name, args),
+        "split_part" => eval_split_part_function(&function_name, args),
+        "translate" => eval_translate_function(&function_name, args),
+        "quote_ident" => eval_quote_ident_function(&function_name, args),
+        "quote_literal" => eval_quote_literal_function(&function_name, args),
+        "quote_nullable" => eval_quote_nullable_function(&function_name, args),
+        "overlay" => eval_overlay_function(&function_name, args),
+        "format" => eval_format_function(args),
         "ceil" | "ceiling" => eval_unary_function(&function_name, args, |value| match value {
             StoredValue::Float64(value) => Ok(StoredValue::Float64(value.ceil())),
             StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
@@ -1366,6 +1519,98 @@ enum TrimSide {
     Both,
     Leading,
     Trailing,
+}
+
+#[derive(Clone, Copy)]
+enum PadSide {
+    Left,
+    Right,
+}
+
+fn eval_concat_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+    let mut result = String::new();
+    for value in args {
+        match value {
+            StoredValue::Null => {}
+            StoredValue::Text(text) => result.push_str(&text),
+            other => result.push_str(&stored_value_to_string(&other)?),
+        }
+        check_output_byte_size(result.len())?;
+    }
+    Ok(StoredValue::Text(result))
+}
+
+fn eval_concat_ws_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+    let mut iter = args.into_iter();
+    let separator = match iter.next() {
+        Some(StoredValue::Text(value)) => value,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(_) | None => String::new(),
+    };
+
+    let mut result = String::new();
+    let mut first = true;
+    for value in iter {
+        let rendered = match value {
+            StoredValue::Null => continue,
+            StoredValue::Text(text) => text,
+            other => stored_value_to_string(&other)?,
+        };
+        if !first {
+            result.push_str(&separator);
+        }
+        result.push_str(&rendered);
+        check_output_byte_size(result.len())?;
+        first = false;
+    }
+
+    Ok(StoredValue::Text(result))
+}
+
+fn eval_left_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let len = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value.max(0) as usize,
+        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        _ => return Ok(StoredValue::Null),
+    };
+
+    Ok(StoredValue::Text(text.chars().take(len).collect()))
+}
+
+fn eval_right_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let len = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value.max(0) as usize,
+        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        _ => return Ok(StoredValue::Null),
+    };
+
+    let chars: Vec<char> = text.chars().collect();
+    let start = chars.len().saturating_sub(len);
+    Ok(StoredValue::Text(chars[start..].iter().collect()))
 }
 
 fn eval_trim_function(
@@ -1412,6 +1657,60 @@ fn eval_trim_function(
     };
 
     Ok(StoredValue::Text(trimmed))
+}
+
+fn eval_pad_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    side: PadSide,
+) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let len = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value.max(0) as usize,
+        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        _ => return Ok(StoredValue::Null),
+    };
+    let fill = match iter.next() {
+        Some(StoredValue::Text(value)) => value,
+        _ => " ".to_owned(),
+    };
+
+    let char_count = text.chars().count();
+    if char_count >= len {
+        let byte_len: usize = text.chars().take(len).map(|ch| ch.len_utf8()).sum();
+        check_output_byte_size(byte_len)?;
+        return Ok(StoredValue::Text(text.chars().take(len).collect()));
+    }
+
+    let fill_chars: Vec<char> = fill.chars().collect();
+    if fill_chars.is_empty() {
+        return Ok(StoredValue::Text(text));
+    }
+
+    let needed = len - char_count;
+    check_pad_output_size(text.len(), needed, &fill, &fill_chars)?;
+
+    let mut padding = String::new();
+    for idx in 0..needed {
+        padding.push(fill_chars[idx % fill_chars.len()]);
+    }
+
+    let result = match side {
+        PadSide::Left => format!("{padding}{text}"),
+        PadSide::Right => format!("{text}{padding}"),
+    };
+    Ok(StoredValue::Text(result))
 }
 
 fn eval_substring_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -1461,6 +1760,29 @@ fn eval_substring_function(function_name: &str, args: Vec<StoredValue>) -> Resul
     Ok(StoredValue::Text(out))
 }
 
+fn eval_repeat_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let count = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value.max(0) as usize,
+        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        _ => return Ok(StoredValue::Null),
+    };
+    let output_len = text.len().saturating_mul(count);
+    check_output_byte_size(output_len)?;
+    Ok(StoredValue::Text(text.repeat(count)))
+}
+
 fn substring_position_arg(value: &StoredValue) -> Result<Option<u64>> {
     match value {
         StoredValue::Null => Ok(None),
@@ -1499,6 +1821,387 @@ fn eval_strpos_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
         )),
         None => Ok(StoredValue::Int32(0)),
     }
+}
+
+fn eval_replace_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let from = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        _ => return Ok(StoredValue::Text(text)),
+    };
+    let to = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        _ => String::new(),
+    };
+
+    Ok(StoredValue::Text(text.replace(&from, &to)))
+}
+
+fn eval_reverse_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Text(text) => Ok(StoredValue::Text(text.chars().rev().collect())),
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+fn eval_initcap_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Text(text) => {
+            let mut result = String::with_capacity(text.len());
+            let mut capitalize_next = true;
+            for ch in text.chars() {
+                if ch.is_whitespace() || !ch.is_alphanumeric() {
+                    capitalize_next = true;
+                    result.push(ch);
+                } else if capitalize_next {
+                    result.extend(ch.to_uppercase());
+                    capitalize_next = false;
+                } else {
+                    result.extend(ch.to_lowercase());
+                }
+            }
+            Ok(StoredValue::Text(result))
+        }
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+fn eval_ascii_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Text(text) => Ok(text
+            .chars()
+            .next()
+            .map(|ch| StoredValue::Int32(ch as i32))
+            .unwrap_or(StoredValue::Int32(0))),
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+fn eval_chr_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Int32(code) => char::from_u32(code as u32)
+            .map(|ch| StoredValue::Text(ch.to_string()))
+            .ok_or_else(|| Error::Other(format!("Invalid character code: {code}"))),
+        StoredValue::Int64(code) => char::from_u32(code as u32)
+            .map(|ch| StoredValue::Text(ch.to_string()))
+            .ok_or_else(|| Error::Other(format!("Invalid character code: {code}"))),
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+fn eval_split_part_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let StoredValue::Text(delimiter) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let field_num = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value,
+        StoredValue::Int64(value) => value as i32,
+        _ => return Ok(StoredValue::Null),
+    };
+    if field_num <= 0 {
+        return Ok(StoredValue::Text(String::new()));
+    }
+
+    let parts: Vec<&str> = text.split(&delimiter).collect();
+    let index = (field_num - 1) as usize;
+    Ok(StoredValue::Text(
+        parts.get(index).copied().unwrap_or("").to_owned(),
+    ))
+}
+
+fn eval_translate_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let from = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        _ => return Ok(StoredValue::Text(text)),
+    };
+    let to = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        _ => String::new(),
+    };
+
+    let from_chars: Vec<char> = from.chars().collect();
+    let to_chars: Vec<char> = to.chars().collect();
+    let result: String = text
+        .chars()
+        .filter_map(|ch| {
+            if let Some(position) = from_chars.iter().position(|candidate| *candidate == ch) {
+                to_chars.get(position).copied()
+            } else {
+                Some(ch)
+            }
+        })
+        .collect();
+    Ok(StoredValue::Text(result))
+}
+
+fn eval_quote_ident_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    let value = match args.as_slice() {
+        [StoredValue::Text(text)] => text.as_str(),
+        [StoredValue::Null] => return Ok(StoredValue::Null),
+        [other] => {
+            return Err(Error::Other(format!(
+                "function {}({}) does not exist",
+                function_name,
+                stored_value_pg_display_name(other)
+            )));
+        }
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' expects 1 arg, got {}",
+                function_name,
+                args.len()
+            )));
+        }
+    };
+    Ok(StoredValue::Text(quote_ident_string(value)))
+}
+
+fn eval_quote_literal_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    let value = match args.as_slice() {
+        [StoredValue::Null] => return Ok(StoredValue::Null),
+        [StoredValue::Text(text)] => quote_literal_string(text),
+        [other] => quote_literal_string(&stored_value_to_string(other)?),
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' expects 1 arg, got {}",
+                function_name,
+                args.len()
+            )));
+        }
+    };
+    Ok(StoredValue::Text(value))
+}
+
+fn eval_quote_nullable_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let value = match args.as_slice() {
+        [] | [StoredValue::Null] => "NULL".to_owned(),
+        [StoredValue::Text(text)] => quote_literal_string(text),
+        [other] => quote_literal_string(&stored_value_to_string(other)?),
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' expects 1 arg, got {}",
+                function_name,
+                args.len()
+            )));
+        }
+    };
+    Ok(StoredValue::Text(value))
+}
+
+fn eval_overlay_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if !(3..=4).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 or 4 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let base = match iter.next().unwrap() {
+        StoredValue::Null => return Ok(StoredValue::Null),
+        StoredValue::Text(value) => value,
+        _ => return Ok(StoredValue::Null),
+    };
+    let placing = match iter.next().unwrap() {
+        StoredValue::Null => return Ok(StoredValue::Null),
+        StoredValue::Text(value) => value,
+        _ => return Ok(StoredValue::Null),
+    };
+    let start = match iter.next().unwrap() {
+        StoredValue::Int32(value) => i64::from(value),
+        StoredValue::Int64(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let count = match iter.next() {
+        Some(StoredValue::Int32(value)) => Some(i64::from(value.max(0))),
+        Some(StoredValue::Int64(value)) => Some(value.max(0)),
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(_) => return Ok(StoredValue::Null),
+        None => None,
+    };
+
+    let start = (start - 1).max(0) as usize;
+    let replacement_len = placing.chars().count();
+    let count = count
+        .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+        .unwrap_or(replacement_len);
+
+    let chars: Vec<char> = base.chars().collect();
+    let mut result = String::new();
+    result.extend(chars.iter().take(start));
+    result.push_str(&placing);
+    result.extend(chars.iter().skip(start.saturating_add(count)));
+    check_output_byte_size(result.len())?;
+    Ok(StoredValue::Text(result))
+}
+
+fn eval_format_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.is_empty() {
+        return Ok(StoredValue::Null);
+    }
+
+    let format_string = match &args[0] {
+        StoredValue::Text(value) => value.clone(),
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => stored_value_to_string(other)?,
+    };
+    let format_args = &args[1..];
+    let mut next_arg_index = 0usize;
+    let mut out = String::with_capacity(format_string.len() + format_args.len() * 8);
+    let chars: Vec<char> = format_string.chars().collect();
+    let mut idx = 0usize;
+
+    while idx < chars.len() {
+        if chars[idx] != '%' {
+            out.push(chars[idx]);
+            idx += 1;
+            continue;
+        }
+
+        idx += 1;
+        if idx >= chars.len() {
+            return Err(Error::Other(
+                "unterminated format() type specifier".to_owned(),
+            ));
+        }
+        if chars[idx] == '%' {
+            out.push('%');
+            idx += 1;
+            continue;
+        }
+
+        let mut positional = None;
+        let positional_start = idx;
+        while idx < chars.len() && chars[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx < chars.len() && chars[idx] == '$' && idx > positional_start {
+            let argument_index: usize = chars[positional_start..idx]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .map_err(|_| Error::Other("invalid format() argument index".to_owned()))?;
+            if argument_index == 0 {
+                return Err(Error::Other(
+                    "format() argument index starts at 1".to_owned(),
+                ));
+            }
+            positional = Some(argument_index - 1);
+            idx += 1;
+        } else {
+            idx = positional_start;
+        }
+
+        let mut left_align = false;
+        if idx < chars.len() && chars[idx] == '-' {
+            left_align = true;
+            idx += 1;
+        }
+
+        let width_start = idx;
+        while idx < chars.len() && chars[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let width = if idx > width_start {
+            Some(
+                chars[width_start..idx]
+                    .iter()
+                    .collect::<String>()
+                    .parse::<usize>()
+                    .map_err(|_| Error::Other("invalid format() width".to_owned()))?,
+            )
+        } else {
+            None
+        };
+
+        if idx < chars.len() && chars[idx] == '.' {
+            return Err(format_specifier_error('.'));
+        }
+        if idx >= chars.len() {
+            return Err(Error::Other(
+                "unterminated format() type specifier".to_owned(),
+            ));
+        }
+
+        let specifier = chars[idx];
+        idx += 1;
+        if !matches!(specifier, 's' | 'I' | 'L') {
+            return Err(format_specifier_error(specifier));
+        }
+
+        let argument_index = match positional {
+            Some(value) => {
+                next_arg_index = value.saturating_add(1);
+                value
+            }
+            None => {
+                let value = next_arg_index;
+                next_arg_index += 1;
+                value
+            }
+        };
+        let argument = format_args
+            .get(argument_index)
+            .ok_or_else(|| Error::Other("too few arguments for format()".to_owned()))?;
+        let mut rendered = format_argument(argument, specifier)?;
+
+        if let Some(width) = width {
+            let rendered_len = rendered.chars().count();
+            if rendered_len < width {
+                let padding = " ".repeat(width - rendered_len);
+                if left_align {
+                    rendered.push_str(&padding);
+                } else {
+                    rendered = format!("{padding}{rendered}");
+                }
+            }
+        }
+
+        out.push_str(&rendered);
+        check_output_byte_size(out.len())?;
+    }
+
+    Ok(StoredValue::Text(out))
 }
 
 fn eval_round_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -1664,6 +2367,287 @@ where
     }
     f(args.pop().unwrap())
 }
+
+fn stored_value_to_string(value: &StoredValue) -> Result<String> {
+    match value {
+        StoredValue::Null => Ok("NULL".to_owned()),
+        StoredValue::Boolean(value) => Ok(value.to_string()),
+        StoredValue::Int32(value) => Ok(value.to_string()),
+        StoredValue::Int64(value) => Ok(value.to_string()),
+        StoredValue::Float64(value) => Ok(value.to_string()),
+        StoredValue::Text(value) => Ok(value.clone()),
+        StoredValue::Bytes(value) => Ok(format!("{value:?}")),
+        StoredValue::Timestamp(value) => Ok(value.to_string()),
+        other => Err(Error::Other(format!(
+            "DB9 string formatting for {} is not supported yet",
+            other.kind_name()
+        ))),
+    }
+}
+
+fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
+    match value {
+        StoredValue::Boolean(_) => "boolean",
+        StoredValue::Int32(_) => "integer",
+        StoredValue::Int64(_) => "bigint",
+        StoredValue::Float64(_) => "double precision",
+        StoredValue::Text(_) => "text",
+        StoredValue::Bytes(_) => "bytea",
+        StoredValue::Timestamp(_) => "timestamp",
+        _ => "unknown",
+    }
+}
+
+fn check_output_byte_size(byte_len: usize) -> Result<()> {
+    if byte_len > MAX_STRING_OUTPUT_BYTES {
+        return Err(Error::Other("requested length too large".to_owned()));
+    }
+    Ok(())
+}
+
+fn check_pad_output_size(
+    base_len: usize,
+    needed: usize,
+    fill: &str,
+    fill_chars: &[char],
+) -> Result<()> {
+    if fill_chars.is_empty() {
+        return Ok(());
+    }
+    let full_cycles = needed / fill_chars.len();
+    let remaining = needed % fill_chars.len();
+    let partial_bytes: usize = fill_chars[..remaining].iter().map(|ch| ch.len_utf8()).sum();
+    let fill_bytes = full_cycles
+        .saturating_mul(fill.len())
+        .saturating_add(partial_bytes);
+    check_output_byte_size(base_len.saturating_add(fill_bytes))
+}
+
+fn format_argument(value: &StoredValue, specifier: char) -> Result<String> {
+    match specifier {
+        's' => match value {
+            StoredValue::Null => Ok(String::new()),
+            other => stored_value_to_string(other),
+        },
+        'I' => match value {
+            StoredValue::Null => Err(Error::Other(
+                "null values cannot be formatted as an SQL identifier".to_owned(),
+            )),
+            StoredValue::Text(text) => Ok(quote_ident_string(text)),
+            other => Ok(quote_ident_string(&stored_value_to_string(other)?)),
+        },
+        'L' => match value {
+            StoredValue::Null => Ok("NULL".to_owned()),
+            StoredValue::Text(text) => Ok(quote_literal_string(text)),
+            other => Ok(quote_literal_string(&stored_value_to_string(other)?)),
+        },
+        _ => Err(format_specifier_error(specifier)),
+    }
+}
+
+fn format_specifier_error(specifier: char) -> Error {
+    Error::Other(format!(
+        "unrecognized format() type specifier \"{specifier}\"\nHINT:  For a single \"%\" use \"%%\"."
+    ))
+}
+
+fn quote_literal_string(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn quote_ident_string(ident: &str) -> String {
+    let needs_quote = ident.is_empty() || !is_simple_unquoted_ident(ident) || is_sql_keyword(ident);
+    if needs_quote {
+        format!("\"{}\"", ident.replace('"', "\"\""))
+    } else {
+        ident.to_owned()
+    }
+}
+
+fn is_simple_unquoted_ident(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '$')
+}
+
+fn is_sql_keyword(ident: &str) -> bool {
+    let upper = ident.to_ascii_uppercase();
+    PG_NON_UNRESERVED_KEYWORDS
+        .binary_search(&upper.as_str())
+        .is_ok()
+}
+
+static PG_NON_UNRESERVED_KEYWORDS: &[&str] = &[
+    "ALL",
+    "ANALYSE",
+    "ANALYZE",
+    "AND",
+    "ANY",
+    "ARRAY",
+    "AS",
+    "ASC",
+    "ASYMMETRIC",
+    "AUTHORIZATION",
+    "BETWEEN",
+    "BIGINT",
+    "BINARY",
+    "BIT",
+    "BOOLEAN",
+    "BOTH",
+    "CASE",
+    "CAST",
+    "CHAR",
+    "CHARACTER",
+    "CHECK",
+    "COALESCE",
+    "COLLATE",
+    "COLLATION",
+    "COLUMN",
+    "CONCURRENTLY",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT_CATALOG",
+    "CURRENT_DATE",
+    "CURRENT_ROLE",
+    "CURRENT_SCHEMA",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "DEC",
+    "DECIMAL",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DESC",
+    "DISTINCT",
+    "DO",
+    "ELSE",
+    "END",
+    "EXCEPT",
+    "EXISTS",
+    "EXTRACT",
+    "FALSE",
+    "FETCH",
+    "FLOAT",
+    "FOR",
+    "FOREIGN",
+    "FREEZE",
+    "FROM",
+    "FULL",
+    "GRANT",
+    "GREATEST",
+    "GROUP",
+    "GROUPING",
+    "HAVING",
+    "ILIKE",
+    "IN",
+    "INITIALLY",
+    "INNER",
+    "INOUT",
+    "INT",
+    "INTEGER",
+    "INTERSECT",
+    "INTERVAL",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "JSON",
+    "JSON_ARRAY",
+    "JSON_ARRAYAGG",
+    "JSON_EXISTS",
+    "JSON_OBJECT",
+    "JSON_OBJECTAGG",
+    "JSON_QUERY",
+    "JSON_SCALAR",
+    "JSON_SERIALIZE",
+    "JSON_TABLE",
+    "JSON_VALUE",
+    "LATERAL",
+    "LEADING",
+    "LEAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "MERGE_ACTION",
+    "NATIONAL",
+    "NATURAL",
+    "NCHAR",
+    "NONE",
+    "NORMALIZE",
+    "NOT",
+    "NOTNULL",
+    "NULL",
+    "NULLIF",
+    "NUMERIC",
+    "OFFSET",
+    "ON",
+    "ONLY",
+    "OR",
+    "ORDER",
+    "OUT",
+    "OUTER",
+    "OVERLAPS",
+    "OVERLAY",
+    "PLACING",
+    "POSITION",
+    "PRECISION",
+    "PRIMARY",
+    "REAL",
+    "REFERENCES",
+    "RETURNING",
+    "RIGHT",
+    "ROW",
+    "SELECT",
+    "SESSION_USER",
+    "SETOF",
+    "SIMILAR",
+    "SMALLINT",
+    "SOME",
+    "SUBSTRING",
+    "SYMMETRIC",
+    "SYSTEM_USER",
+    "TABLE",
+    "TABLESAMPLE",
+    "THEN",
+    "TIME",
+    "TIMESTAMP",
+    "TO",
+    "TRAILING",
+    "TREAT",
+    "TRIM",
+    "TRUE",
+    "UNION",
+    "UNIQUE",
+    "USER",
+    "USING",
+    "VALUES",
+    "VARCHAR",
+    "VARIADIC",
+    "VERBOSE",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "XMLATTRIBUTES",
+    "XMLCONCAT",
+    "XMLELEMENT",
+    "XMLEXISTS",
+    "XMLFOREST",
+    "XMLNAMESPACES",
+    "XMLPARSE",
+    "XMLPI",
+    "XMLROOT",
+    "XMLSERIALIZE",
+    "XMLTABLE",
+];
 
 fn eval_binary(
     left: &Db9Expr,

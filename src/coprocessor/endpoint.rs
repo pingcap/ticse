@@ -2892,6 +2892,275 @@ mod tests {
                 ],
             ),
         ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_concat",
+            db9_func_expr(
+                "concat",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_func_expr(
+                        "btrim",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                    ),
+                    db9_text_const_expr("-"),
+                    db9_func_expr(
+                        "abs",
+                        Db9TypeKind::Db9TypeKindInt64,
+                        vec![db9_column_expr(2, "delta", Db9TypeKind::Db9TypeKindInt64)],
+                    ),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_concat_ws",
+            db9_func_expr(
+                "concat_ws",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_text_const_expr("|"),
+                    db9_func_expr(
+                        "btrim",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                    ),
+                    db9_column_expr(5, "note", Db9TypeKind::Db9TypeKindText),
+                    db9_func_expr(
+                        "abs",
+                        Db9TypeKind::Db9TypeKindInt64,
+                        vec![db9_column_expr(2, "delta", Db9TypeKind::Db9TypeKindInt64)],
+                    ),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_left",
+            db9_func_expr(
+                "left",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+                    db9_int32_const_expr(4),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_right",
+            db9_func_expr(
+                "right",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+                    db9_int32_const_expr(4),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_lpad",
+            db9_func_expr(
+                "lpad",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_func_expr(
+                        "btrim",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                    ),
+                    db9_int32_const_expr(8),
+                    db9_text_const_expr("xy"),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_rpad",
+            db9_func_expr(
+                "rpad",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_func_expr(
+                        "btrim",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                    ),
+                    db9_int32_const_expr(8),
+                    db9_text_const_expr("xy"),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_repeat",
+            db9_func_expr(
+                "repeat",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_func_expr(
+                        "btrim",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                    ),
+                    db9_int32_const_expr(2),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_replace",
+            db9_func_expr(
+                "replace",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_func_expr(
+                        "btrim",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                    ),
+                    db9_text_const_expr("av"),
+                    db9_text_const_expr("_"),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_reverse",
+            db9_func_expr(
+                "reverse",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_func_expr(
+                    "btrim",
+                    Db9TypeKind::Db9TypeKindText,
+                    vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                )],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "hello_initcap",
+            db9_func_expr(
+                "initcap",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_text_const_expr("hello-world")],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_ascii",
+            db9_func_expr(
+                "ascii",
+                Db9TypeKind::Db9TypeKindInt32,
+                vec![db9_func_expr(
+                    "btrim",
+                    Db9TypeKind::Db9TypeKindText,
+                    vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                )],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "ascii_chr",
+            db9_func_expr(
+                "chr",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_int32_const_expr(65)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_split_part",
+            db9_func_expr(
+                "split_part",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_func_expr(
+                        "concat_ws",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![
+                            db9_text_const_expr("-"),
+                            db9_text_const_expr("a"),
+                            db9_func_expr(
+                                "btrim",
+                                Db9TypeKind::Db9TypeKindText,
+                                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                            ),
+                            db9_text_const_expr("c"),
+                        ],
+                    ),
+                    db9_text_const_expr("-"),
+                    db9_int32_const_expr(2),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_translate",
+            db9_func_expr(
+                "translate",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_func_expr(
+                        "lower",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![db9_func_expr(
+                            "btrim",
+                            Db9TypeKind::Db9TypeKindText,
+                            vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                        )],
+                    ),
+                    db9_text_const_expr("ab"),
+                    db9_text_const_expr("12"),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "quoted_ident",
+            db9_func_expr(
+                "quote_ident",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_text_const_expr("Mixed Name")],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "quoted_literal",
+            db9_func_expr(
+                "quote_literal",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_text_const_expr("it's")],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "quoted_nullable_note",
+            db9_func_expr(
+                "quote_nullable",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_column_expr(5, "note", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_overlay",
+            db9_func_expr(
+                "overlay",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_func_expr(
+                        "btrim",
+                        Db9TypeKind::Db9TypeKindText,
+                        vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+                    ),
+                    db9_text_const_expr("ZZ"),
+                    db9_int32_const_expr(2),
+                    db9_int32_const_expr(2),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_format",
+            db9_func_expr(
+                "format",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_text_const_expr("%s:%L:%I"),
+                    db9_func_expr(
+                        "abs",
+                        Db9TypeKind::Db9TypeKindInt64,
+                        vec![db9_column_expr(2, "delta", Db9TypeKind::Db9TypeKindInt64)],
+                    ),
+                    db9_text_const_expr("it's"),
+                    db9_text_const_expr("odd name"),
+                ],
+            ),
+        ));
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
@@ -2913,7 +3182,7 @@ mod tests {
         assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
 
         let row = &db9_resp.get_rows()[0];
-        assert_eq!(row.get_values().len(), 21);
+        assert_eq!(row.get_values().len(), 40);
         assert_eq!(row.get_values()[0].get_text_value(), "bravo");
         assert_eq!(row.get_values()[1].get_text_value(), "BRAVO");
         assert_eq!(row.get_values()[2].get_int32_value(), 9);
@@ -2938,6 +3207,28 @@ mod tests {
         );
         assert_eq!(row.get_values()[19].get_text_value(), "fallback");
         assert!(row.get_values()[20].has_null_value());
+        assert_eq!(row.get_values()[21].get_text_value(), "Bravo-7");
+        assert_eq!(row.get_values()[22].get_text_value(), "Bravo|7");
+        assert_eq!(row.get_values()[23].get_text_value(), "  Br");
+        assert_eq!(row.get_values()[24].get_text_value(), "vo  ");
+        assert_eq!(row.get_values()[25].get_text_value(), "xyxBravo");
+        assert_eq!(row.get_values()[26].get_text_value(), "Bravoxyx");
+        assert_eq!(row.get_values()[27].get_text_value(), "BravoBravo");
+        assert_eq!(row.get_values()[28].get_text_value(), "Br_o");
+        assert_eq!(row.get_values()[29].get_text_value(), "ovarB");
+        assert_eq!(row.get_values()[30].get_text_value(), "Hello-World");
+        assert_eq!(row.get_values()[31].get_int32_value(), 66);
+        assert_eq!(row.get_values()[32].get_text_value(), "A");
+        assert_eq!(row.get_values()[33].get_text_value(), "Bravo");
+        assert_eq!(row.get_values()[34].get_text_value(), "2r1vo");
+        assert_eq!(row.get_values()[35].get_text_value(), "\"Mixed Name\"");
+        assert_eq!(row.get_values()[36].get_text_value(), "'it''s'");
+        assert_eq!(row.get_values()[37].get_text_value(), "NULL");
+        assert_eq!(row.get_values()[38].get_text_value(), "BZZvo");
+        assert_eq!(
+            row.get_values()[39].get_text_value(),
+            "7:'it''s':\"odd name\""
+        );
     }
 
     #[test]
