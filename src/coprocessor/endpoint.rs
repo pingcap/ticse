@@ -2618,6 +2618,69 @@ mod tests {
     }
 
     #[test]
+    fn test_db9_date_function_projection_is_applied() {
+        let db_id = 18;
+        let table_id = 60;
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(1),
+                crate::coprocessor::db9::TestStoredValue::Timestamp(1_704_198_896_000),
+            ]),
+            180,
+            181,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("created_at", Db9TypeKind::Db9TypeKindTimestamp));
+        dag.mut_projections().push(db9_named_expr(
+            "created_date",
+            db9_func_expr(
+                "date",
+                Db9TypeKind::Db9TypeKindDate,
+                vec![db9_column_expr(
+                    1,
+                    "created_at",
+                    Db9TypeKind::Db9TypeKindTimestamp,
+                )],
+            ),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+
+        let row = &db9_resp.get_rows()[0];
+        assert_eq!(row.get_values().len(), 1);
+        assert!(row.get_values()[0].has_int32_value());
+        assert_eq!(row.get_values()[0].get_int32_value(), 19_724);
+    }
+
+    #[test]
     fn test_db9_function_filter_and_projection_are_applied() {
         let db_id = 18;
         let table_id = 52;

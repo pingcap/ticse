@@ -450,6 +450,24 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
                 )));
             }
         },
+        StoredValue::Time(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindTime => out.set_int64_value(value),
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 time value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
+        StoredValue::Date(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindDate => out.set_int32_value(value),
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 date value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
         StoredValue::Interval(StoredIntervalValue { months, millis }) => {
             return Err(Error::Other(format!(
                 "DB9 value type interval is not supported yet ({months} months, {millis} millis)"
@@ -480,16 +498,6 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
         StoredValue::Jsonb(_) => {
             return Err(Error::Other(
                 "DB9 value type jsonb is not supported yet".to_owned(),
-            ));
-        }
-        StoredValue::Time(_) => {
-            return Err(Error::Other(
-                "DB9 value type time is not supported yet".to_owned(),
-            ));
-        }
-        StoredValue::Date(_) => {
-            return Err(Error::Other(
-                "DB9 value type date is not supported yet".to_owned(),
             ));
         }
         StoredValue::Numeric(StoredDecimal {
@@ -611,6 +619,8 @@ pub(crate) enum TestStoredValue {
     Int64(i64),
     Float64(f64),
     Timestamp(i64),
+    Time(i64),
+    Date(i32),
     Text(String),
     Bytes(Vec<u8>),
 }
@@ -625,6 +635,8 @@ impl From<TestStoredValue> for StoredValue {
             TestStoredValue::Int64(value) => StoredValue::Int64(value),
             TestStoredValue::Float64(value) => StoredValue::Float64(value),
             TestStoredValue::Timestamp(value) => StoredValue::Timestamp(value),
+            TestStoredValue::Time(value) => StoredValue::Time(value),
+            TestStoredValue::Date(value) => StoredValue::Date(value),
             TestStoredValue::Text(value) => StoredValue::Text(value),
             TestStoredValue::Bytes(value) => StoredValue::Bytes(value),
         }
@@ -665,6 +677,12 @@ fn test_encode_index_value(value: TestStoredValue, out: &mut Vec<u8>) {
         }
         TestStoredValue::Timestamp(_) => {
             panic!("DB9 test timestamp values are not supported in index keys");
+        }
+        TestStoredValue::Time(_) => {
+            panic!("DB9 test time values are not supported in index keys");
+        }
+        TestStoredValue::Date(_) => {
+            panic!("DB9 test date values are not supported in index keys");
         }
         TestStoredValue::Text(value) => {
             out.push(0x01);
@@ -794,6 +812,18 @@ fn test_db9_timestamp_const_expr(value: i64) -> Db9Expr {
 }
 
 #[cfg(test)]
+fn test_db9_date_const_expr(value: i32) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindDate));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_int32_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
 fn test_db9_func_call(function_name: &str, args: Vec<Db9Expr>) -> Db9FuncCallExpr {
     let mut func_call = Db9FuncCallExpr::default();
     func_call.set_function_name(function_name.to_owned());
@@ -831,7 +861,7 @@ fn encode_response_row_allows_short_physical_rows() {
 
 #[cfg(test)]
 #[test]
-fn encode_response_value_supports_timestamp_and_timestamptz() {
+fn encode_response_value_supports_temporal_types() {
     let timestamp = encode_response_value(
         StoredValue::Timestamp(1_700_000_000_000),
         &test_db9_type(Db9TypeKind::Db9TypeKindTimestamp),
@@ -847,11 +877,27 @@ fn encode_response_value_supports_timestamp_and_timestamptz() {
     .unwrap();
     assert!(timestamptz.has_timestamptz_value());
     assert_eq!(timestamptz.get_timestamptz_value(), 1_700_000_000_001);
+
+    let time = encode_response_value(
+        StoredValue::Time(3_723_004_005),
+        &test_db9_type(Db9TypeKind::Db9TypeKindTime),
+    )
+    .unwrap();
+    assert!(time.has_int64_value());
+    assert_eq!(time.get_int64_value(), 3_723_004_005);
+
+    let date = encode_response_value(
+        StoredValue::Date(19_724),
+        &test_db9_type(Db9TypeKind::Db9TypeKindDate),
+    )
+    .unwrap();
+    assert!(date.has_int32_value());
+    assert_eq!(date.get_int32_value(), 19_724);
 }
 
 #[cfg(test)]
 #[test]
-fn decode_wire_value_supports_timestamp_and_timestamptz() {
+fn decode_wire_value_supports_temporal_types() {
     let timestamp_type = test_db9_type(Db9TypeKind::Db9TypeKindTimestamp);
     let mut timestamp = Db9Value::default();
     timestamp.set_timestamp_value(1_700_000_000_000);
@@ -867,11 +913,27 @@ fn decode_wire_value_supports_timestamp_and_timestamptz() {
         decode_wire_value(&timestamptz, &timestamptz_type).unwrap(),
         StoredValue::Timestamp(1_700_000_000_001)
     );
+
+    let time_type = test_db9_type(Db9TypeKind::Db9TypeKindTime);
+    let mut time = Db9Value::default();
+    time.set_int64_value(3_723_004_005);
+    assert_eq!(
+        decode_wire_value(&time, &time_type).unwrap(),
+        StoredValue::Time(3_723_004_005)
+    );
+
+    let date_type = test_db9_type(Db9TypeKind::Db9TypeKindDate);
+    let mut date = Db9Value::default();
+    date.set_int32_value(19_724);
+    assert_eq!(
+        decode_wire_value(&date, &date_type).unwrap(),
+        StoredValue::Date(19_724)
+    );
 }
 
 #[cfg(test)]
 #[test]
-fn timestamp_values_support_equality_and_ordering() {
+fn temporal_values_support_equality_and_ordering() {
     assert_eq!(
         values_equal(
             &StoredValue::Timestamp(1_700_000_000_000),
@@ -886,6 +948,22 @@ fn timestamp_values_support_equality_and_ordering() {
             &StoredValue::Timestamp(1_700_000_000_001),
         )
         .unwrap(),
+        Some(Ordering::Less)
+    );
+    assert_eq!(
+        values_equal(&StoredValue::Date(19_724), &StoredValue::Date(19_724)).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Date(19_724), &StoredValue::Date(19_725)).unwrap(),
+        Some(Ordering::Less)
+    );
+    assert_eq!(
+        values_equal(&StoredValue::Time(10), &StoredValue::Time(10)).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Time(10), &StoredValue::Time(11)).unwrap(),
         Some(Ordering::Less)
     );
 }
@@ -951,6 +1029,14 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Timestamp(1_704_196_800_000)
+    );
+    assert_eq!(
+        eval_date_function("date", vec![StoredValue::Timestamp(timestamp)]).unwrap(),
+        StoredValue::Date(19_724)
+    );
+    assert_eq!(
+        eval_date_function("date", vec![StoredValue::Text("2024-01-02".to_owned())]).unwrap(),
+        StoredValue::Date(19_724)
     );
 }
 
@@ -1018,6 +1104,14 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
         )
         .unwrap(),
         StoredValue::Float64(2.0)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call("date", vec![test_db9_date_const_expr(19_725)]),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Date(19_725)
     );
 }
 
@@ -1623,6 +1717,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "hashtext" => eval_hashtext_function(&function_name, args),
         "pi" => eval_pi_function(&function_name, args),
         "round" => eval_round_function(&function_name, args),
+        "date" => eval_date_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
         "date_trunc" => eval_date_trunc_function(&function_name, args),
         _ => Err(Error::Other(format!(
@@ -2543,6 +2638,22 @@ fn eval_date_part_function(function_name: &str, args: Vec<StoredValue>) -> Resul
     Ok(StoredValue::Float64(out))
 }
 
+fn eval_date_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Null => Ok(StoredValue::Null),
+        StoredValue::Date(value) => Ok(StoredValue::Date(value)),
+        StoredValue::Timestamp(value) => {
+            timestamp_millis_to_date_days(value).map(StoredValue::Date)
+        }
+        StoredValue::Text(value) => parse_date_days(&value).map(StoredValue::Date),
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' cannot convert {} to date",
+            function_name,
+            stored_value_pg_display_name(&other)
+        ))),
+    })
+}
+
 fn eval_date_trunc_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     if args.len() != 2 {
         return Err(Error::Other(format!(
@@ -2654,6 +2765,8 @@ fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
         StoredValue::Text(_) => "text",
         StoredValue::Bytes(_) => "bytea",
         StoredValue::Timestamp(_) => "timestamp",
+        StoredValue::Time(_) => "time",
+        StoredValue::Date(_) => "date",
         _ => "unknown",
     }
 }
@@ -2999,6 +3112,8 @@ fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>>
         (StoredValue::Text(left), StoredValue::Text(right)) => left == right,
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left == right,
         (StoredValue::Timestamp(left), StoredValue::Timestamp(right)) => left == right,
+        (StoredValue::Time(left), StoredValue::Time(right)) => left == right,
+        (StoredValue::Date(left), StoredValue::Date(right)) => left == right,
         _ => {
             return Err(Error::Other(format!(
                 "DB9 cannot compare {} with {}",
@@ -3040,6 +3155,8 @@ fn compare_values(left: &StoredValue, right: &StoredValue) -> Result<Option<Orde
         (StoredValue::Text(left), StoredValue::Text(right)) => left.cmp(right),
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left.cmp(right),
         (StoredValue::Timestamp(left), StoredValue::Timestamp(right)) => left.cmp(right),
+        (StoredValue::Time(left), StoredValue::Time(right)) => left.cmp(right),
+        (StoredValue::Date(left), StoredValue::Date(right)) => left.cmp(right),
         _ => {
             return Err(Error::Other(format!(
                 "DB9 cannot order-compare {} with {}",
@@ -3060,13 +3177,17 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
         return Ok(StoredValue::Boolean(value.get_bool_value()));
     }
     if value.has_int32_value() {
-        return Ok(StoredValue::Int32(value.get_int32_value()));
+        return Ok(match expected_type.get_kind() {
+            Db9TypeKind::Db9TypeKindDate => StoredValue::Date(value.get_int32_value()),
+            _ => StoredValue::Int32(value.get_int32_value()),
+        });
     }
     if value.has_int64_value() {
         return Ok(match expected_type.get_kind() {
             Db9TypeKind::Db9TypeKindTimestamp | Db9TypeKind::Db9TypeKindTimestamptz => {
                 StoredValue::Timestamp(value.get_int64_value())
             }
+            Db9TypeKind::Db9TypeKindTime => StoredValue::Time(value.get_int64_value()),
             _ => StoredValue::Int64(value.get_int64_value()),
         });
     }
@@ -3088,6 +3209,27 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
     Err(Error::Other(
         "DB9 constant contains an unsupported wire value".to_owned(),
     ))
+}
+
+fn timestamp_millis_to_date_days(ts_millis: i64) -> Result<i32> {
+    let dt = Utc
+        .timestamp_millis_opt(ts_millis)
+        .single()
+        .ok_or_else(|| Error::Other("invalid DB9 timestamp value".to_owned()))?;
+    naive_date_to_days(dt.date_naive())
+}
+
+fn parse_date_days(value: &str) -> Result<i32> {
+    let date = chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+        .map_err(|_| Error::Other(format!("invalid DB9 date literal '{value}'")))?;
+    naive_date_to_days(date)
+}
+
+fn naive_date_to_days(date: chrono::NaiveDate) -> Result<i32> {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+        .ok_or_else(|| Error::Other("failed to construct DB9 date epoch".to_owned()))?;
+    let days = date.signed_duration_since(epoch).num_days();
+    i32::try_from(days).map_err(|_| Error::Other("DB9 date is out of supported range".to_owned()))
 }
 
 #[async_trait]
