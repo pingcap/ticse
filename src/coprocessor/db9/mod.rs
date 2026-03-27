@@ -1038,6 +1038,18 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         eval_date_function("date", vec![StoredValue::Text("2024-01-02".to_owned())]).unwrap(),
         StoredValue::Date(19_724)
     );
+    assert_eq!(
+        eval_make_date_function(
+            "make_date",
+            vec![
+                StoredValue::Int32(2024),
+                StoredValue::Int32(1),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Date(19_724)
+    );
 }
 
 #[cfg(test)]
@@ -1112,6 +1124,21 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
         )
         .unwrap(),
         StoredValue::Date(19_725)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "make_date",
+                vec![
+                    test_db9_int32_const_expr(2024),
+                    test_db9_int32_const_expr(1),
+                    test_db9_int32_const_expr(2),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Date(19_724)
     );
 }
 
@@ -1718,6 +1745,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "pi" => eval_pi_function(&function_name, args),
         "round" => eval_round_function(&function_name, args),
         "date" => eval_date_function(&function_name, args),
+        "make_date" => eval_make_date_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
         "date_trunc" => eval_date_trunc_function(&function_name, args),
         _ => Err(Error::Other(format!(
@@ -2654,6 +2682,33 @@ fn eval_date_function(function_name: &str, args: Vec<StoredValue>) -> Result<Sto
     })
 }
 
+fn eval_make_date_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let year = integer_value_as_i32(function_name, "year", iter.next().unwrap())?;
+    let month = integer_value_as_i32(function_name, "month", iter.next().unwrap())?;
+    let day = integer_value_as_i32(function_name, "day", iter.next().unwrap())?;
+    let (Some(year), Some(month), Some(day)) = (year, month, day) else {
+        return Ok(StoredValue::Null);
+    };
+
+    let date =
+        chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' date field value out of range",
+                function_name
+            ))
+        })?;
+    naive_date_to_days(date).map(StoredValue::Date)
+}
+
 fn eval_date_trunc_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     if args.len() != 2 {
         return Err(Error::Other(format!(
@@ -2778,6 +2833,29 @@ fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
         StoredValue::Int64(value) => Ok(Some(value as f64)),
         StoredValue::Float64(value) => Ok(Some(value)),
         _ => Ok(None),
+    }
+}
+
+fn integer_value_as_i32(
+    function_name: &str,
+    field_name: &str,
+    value: StoredValue,
+) -> Result<Option<i32>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some(value)),
+        StoredValue::Int64(value) => i32::try_from(value).map(Some).map_err(|_| {
+            Error::Other(format!(
+                "DB9 function '{}' {} is out of range for int4",
+                function_name, field_name
+            ))
+        }),
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' {} must be integer, got {}",
+            function_name,
+            field_name,
+            stored_value_pg_display_name(&other)
+        ))),
     }
 }
 
