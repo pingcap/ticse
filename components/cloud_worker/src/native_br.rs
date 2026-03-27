@@ -3440,8 +3440,8 @@ pub mod v1x {
 
             // backend must remain "azure" so new_dfs_from_config creates AzureFs
             assert_eq!(cfg.backend, "azure");
-            // connection_string is NOT cleared — in production (MI auth) it is
-            // empty, so build_container_client uses endpoint/account_name.
+            // connection_string is NOT cleared by apply_as_local_override.
+            // build_container_client skips it when endpoint is non-empty.
             assert!(!cfg.azure.connection_string.is_empty());
             // account_key is NOT changed
             assert_eq!(cfg.azure.account_key, "original-key");

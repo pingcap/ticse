@@ -221,8 +221,11 @@ impl AzureFsCore {
     ) -> crate::dfs::Result<Arc<ContainerClient>> {
         let container = azure.container.clone();
 
-        // Try connection string authentication first
-        if !azure.connection_string.is_empty() {
+        // Try connection string authentication first.
+        // Skip when endpoint is explicitly set: an explicit endpoint means the
+        // caller wants to reach a different account, so the connection_string
+        // (which encodes the *original* account credentials) must not take effect.
+        if !azure.connection_string.is_empty() && azure.endpoint.is_empty() {
             let connection_string = ConnectionString::new(azure.connection_string.as_str())
                 .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
             if connection_string.use_development_storage == Some(true) {
