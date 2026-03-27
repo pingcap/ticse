@@ -55,6 +55,35 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE: IntGauge =
+        register_int_gauge!(
+            "tikv_cpu_throttle_low_priority_dag_bucket_available_us",
+            "Available CPU tokens in the low-priority DAG global bucket (microseconds)"
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY: IntGauge =
+        register_int_gauge!(
+            "tikv_cpu_throttle_low_priority_dag_bucket_capacity_us",
+            "Capacity of the low-priority DAG global bucket (microseconds)"
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE: IntGauge =
+        register_int_gauge!(
+            "tikv_cpu_throttle_low_priority_dag_refill_rate_us_per_interval",
+            "Current low-priority DAG bucket refill rate (microseconds per interval)"
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_cpu_throttle_low_priority_dag_allocations_total",
+            "Total low-priority DAG CPU throttle allocation attempts",
+            &["result"]
+        )
+        .unwrap();
+
     pub static ref CPU_THROTTLE_KEYSPACE_BUCKET_AVAILABLE: IntGaugeVec =
         register_int_gauge_vec!(
             "tikv_cpu_throttle_keyspace_bucket_available_us",
@@ -119,6 +148,29 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM:
+        HistogramVec = register_histogram_vec!(
+            "tikv_cpu_throttle_low_priority_dag_cpu_token_wait_duration_seconds",
+            "Histogram of low-priority DAG CPU token allocation wait duration",
+            &["result"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM: HistogramVec =
+        register_histogram_vec!(
+            "tikv_cpu_throttle_low_priority_dag_wait_duration_seconds",
+            "Histogram of total low-priority DAG wait duration inside the read pool",
+            &["result"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
+            "Histogram of low-priority DAG keyspace wait duration"
+        )
+        .unwrap();
+
     pub static ref CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_token_runtime_wait_duration_seconds",
@@ -167,6 +219,20 @@ lazy_static! {
             "tikv_cpu_throttle_request_actual_to_estimated_ratio",
             "Histogram of actual CPU time to estimated ratio per request",
             &["keyspace_id"]
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_cpu_throttle_low_priority_dag_request_cpu_time_seconds",
+            "Histogram of CPU time per low-priority DAG request"
+        )
+        .unwrap();
+
+    pub static ref CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM:
+        Histogram = register_histogram!(
+            "tikv_cpu_throttle_low_priority_dag_actual_to_estimated_ratio",
+            "Histogram of actual CPU time to estimated ratio for low-priority DAG requests"
         )
         .unwrap();
 
