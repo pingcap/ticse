@@ -91,6 +91,7 @@ dependencies = [
  "aws",
  "base64 0.13.0",
  "chrono",
+ "cloud",
  "http 0.2.9",
  "hyper",
  "hyper-tls",
@@ -1872,6 +1873,7 @@ dependencies = [
  "concurrency_manager",
  "crossbeam",
  "encryption",
+ "encryption_conf_change",
  "encryption_export",
  "engine_rocks",
  "engine_traits",
@@ -1972,6 +1974,7 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "dashmap 4.0.2",
+ "encryption_conf_change",
  "file_system",
  "flate2",
  "futures 0.3.28",
@@ -2448,6 +2451,7 @@ dependencies = [
  "chrono",
  "clap 3.2.22",
  "cloud_encryption",
+ "encryption_conf_change",
  "engine_traits",
  "farmhash",
  "futures 0.3.28",
@@ -2885,6 +2889,29 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "encryption_conf_change"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "cloud_encryption",
+ "hyper",
+ "kvengine",
+ "kvenginepb",
+ "kvproto",
+ "lazy_static",
+ "log",
+ "pd_client",
+ "prometheus",
+ "protobuf",
+ "security",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "txn_types",
 ]
 
 [[package]]
@@ -9365,6 +9392,7 @@ dependencies = [
  "pd_client",
  "raft",
  "security",
+ "serde_json",
  "slog",
  "slog-global",
  "test_pd",
@@ -9577,6 +9605,7 @@ dependencies = [
  "crossbeam",
  "dashmap 4.0.2",
  "encryption",
+ "encryption_conf_change",
  "engine_rocks",
  "engine_rocks_helper",
  "engine_test",

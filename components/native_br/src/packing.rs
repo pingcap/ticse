@@ -572,13 +572,14 @@ impl<'a> RestorePackEnv<'a> {
             self.truncate_ts.unwrap_or(packed.backup_ts),
         )?;
 
-        restore_keyspace::prepare_and_restore_cluster(
+        let restored = restore_keyspace::prepare_and_restore_cluster(
             &mut cluster,
             self.restore_config.clone(),
             self.dfs.get_runtime(),
             &self.reporter,
             &self.limiter,
-        )
+        )?;
+        Ok(restored)
     }
 }
 
