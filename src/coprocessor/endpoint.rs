@@ -3465,6 +3465,14 @@ mod tests {
                 vec![db9_int32_const_expr(1), db9_int32_const_expr(1)],
             ),
         ));
+        dag.mut_projections().push(db9_named_expr(
+            "hash_hello",
+            db9_func_expr(
+                "hashtext",
+                Db9TypeKind::Db9TypeKindInt32,
+                vec![db9_text_const_expr("hello")],
+            ),
+        ));
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
@@ -3486,7 +3494,7 @@ mod tests {
         assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
 
         let row = &db9_resp.get_rows()[0];
-        assert_eq!(row.get_values().len(), 19);
+        assert_eq!(row.get_values().len(), 20);
         assert_eq!(row.get_values()[0].get_float64_value(), 8.0);
         assert_eq!(row.get_values()[1].get_float64_value(), 8.7);
         assert_eq!(row.get_values()[2].get_float64_value(), 4.0);
@@ -3507,6 +3515,13 @@ mod tests {
         assert_eq!(row.get_values()[17].get_float64_value(), 0.0);
         assert!(
             (row.get_values()[18].get_float64_value() - std::f64::consts::FRAC_PI_4).abs() < 1e-12
+        );
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "hello".hash(&mut hasher);
+        assert_eq!(
+            row.get_values()[19].get_int32_value(),
+            hasher.finish() as i32
         );
     }
 

@@ -1224,6 +1224,8 @@ fn extended_math_functions_match_server_semantics() {
         vec![StoredValue::Float64(1.0), StoredValue::Float64(1.0)],
     )
     .unwrap();
+    let hashtext =
+        eval_hashtext_function("hashtext", vec![StoredValue::Text("hello".to_owned())]).unwrap();
 
     let assert_float = |value: StoredValue, expected: f64| match value {
         StoredValue::Float64(value) => assert!((value - expected).abs() < 1e-12),
@@ -1242,6 +1244,7 @@ fn extended_math_functions_match_server_semantics() {
     assert_float(acos, 0.0);
     assert_float(atan, 0.0);
     assert_float(atan2, std::f64::consts::FRAC_PI_4);
+    assert!(matches!(hashtext, StoredValue::Int32(_)));
 }
 
 fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
@@ -1617,6 +1620,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "acos" => eval_float64_unary_math_function(&function_name, args, |value| value.acos()),
         "atan" => eval_float64_unary_math_function(&function_name, args, |value| value.atan()),
         "atan2" => eval_atan2_function(&function_name, args),
+        "hashtext" => eval_hashtext_function(&function_name, args),
         "pi" => eval_pi_function(&function_name, args),
         "round" => eval_round_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
@@ -2433,6 +2437,20 @@ fn eval_atan2_function(function_name: &str, args: Vec<StoredValue>) -> Result<St
         (Some(y), Some(x)) => Ok(StoredValue::Float64(y.atan2(x))),
         _ => Ok(StoredValue::Null),
     }
+}
+
+fn eval_hashtext_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| {
+        let text = match value {
+            StoredValue::Text(text) => text,
+            StoredValue::Null => return Ok(StoredValue::Null),
+            other => stored_value_to_string(&other)?,
+        };
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        Ok(StoredValue::Int32(hasher.finish() as i32))
+    })
 }
 
 fn eval_pi_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
