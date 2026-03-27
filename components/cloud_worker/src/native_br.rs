@@ -44,7 +44,7 @@ use tikv_util::{
     info,
     sys::SysQuota,
     time::{Instant, Limiter},
-    warn, HandyRwLock,
+    warn,
 };
 use tokio::runtime::Runtime;
 
