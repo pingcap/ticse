@@ -54,9 +54,31 @@ const OFFLOAD_REASON_NO_SNAPSHOT: &str = "no_snapshot";
 const OFFLOAD_REASON_NO_WORKER: &str = "no_worker";
 const OFFLOAD_REASON_NOT_DAG: &str = "not_dag";
 const OFFLOAD_REASON_NOT_LAZY_PATTERN: &str = "not_lazy_pattern";
-const OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE: &str = "lazy_should_offload_false";
+const OFFLOAD_REASON_LAZY_NO_HISTORY: &str = "lazy_no_history";
+const OFFLOAD_REASON_LAZY_BELOW_THRESHOLD: &str = "lazy_below_threshold";
 const OFFLOAD_REASON_INDEX_SMALL_PAGING_SKIP: &str = "index_small_paging_skip";
 const OFFLOAD_REASON_BLOCKS_TOO_SMALL: &str = "blocks_too_small";
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum LazyShouldOffloadDecision {
+    Offload,
+    NoHistory,
+    BelowThreshold,
+}
+
+impl LazyShouldOffloadDecision {
+    fn should_offload(self) -> bool {
+        matches!(self, Self::Offload)
+    }
+
+    fn local_reason(self) -> &'static str {
+        match self {
+            Self::NoHistory => OFFLOAD_REASON_LAZY_NO_HISTORY,
+            Self::BelowThreshold => OFFLOAD_REASON_LAZY_BELOW_THRESHOLD,
+            Self::Offload => unreachable!(),
+        }
+    }
+}
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -259,10 +281,15 @@ impl RemoteContext {
     }
 
     pub fn should_offload(&self, pattern: &str) -> bool {
+        self.should_offload_decision(pattern).should_offload()
+    }
+
+    fn should_offload_decision(&self, pattern: &str) -> LazyShouldOffloadDecision {
         if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
-            stats.should_offload(self.cop_min_blocks_size, self.cop_min_process_duration)
+            stats.should_offload_decision(self.cop_min_blocks_size, self.cop_min_process_duration)
         } else {
-            false
+            observe_lazy_should_offload(false);
+            LazyShouldOffloadDecision::NoHistory
         }
     }
 }
@@ -310,11 +337,9 @@ pub(crate) fn try_remote_dag_handler(
     let lazy_remote_pattern = if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
         // Dag that extracts lazy remote pattern should be offloaded to remote
         // coprocessor based on actual execution cost.
-        if !remote_ctx.should_offload(lazy_remote_pattern) {
-            observe_remote_offload_decision(
-                OFFLOAD_DECISION_LOCAL,
-                OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE,
-            );
+        let decision = remote_ctx.should_offload_decision(lazy_remote_pattern);
+        if !decision.should_offload() {
+            observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, decision.local_reason());
             return None;
         }
         lazy_remote_pattern.as_str()
@@ -402,6 +427,13 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
 fn observe_remote_offload_decision(decision: &str, reason: &str) {
     COPR_REMOTE_OFFLOAD_DECISION_COUNTER
         .with_label_values(&[decision, reason])
+        .inc();
+}
+
+#[inline]
+fn observe_lazy_should_offload(should_offload: bool) {
+    COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
+        .with_label_values(&[if should_offload { "true" } else { "false" }])
         .inc();
 }
 
@@ -662,9 +694,20 @@ impl RemotePatternStats {
         }
     }
 
+    #[cfg(test)]
     fn should_offload(&self, threshold_size: usize, threshold_dur: Duration) -> bool {
+        self.should_offload_decision(threshold_size, threshold_dur)
+            .should_offload()
+    }
+
+    fn should_offload_decision(
+        &self,
+        threshold_size: usize,
+        threshold_dur: Duration,
+    ) -> LazyShouldOffloadDecision {
         let should_offload = if self.process_stats.len() < 2 {
-            false
+            observe_lazy_should_offload(false);
+            return LazyShouldOffloadDecision::NoHistory;
         } else {
             let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
             let avg_size = sum_size / self.process_stats.len();
@@ -674,10 +717,12 @@ impl RemotePatternStats {
             COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.observe(avg_duration.as_secs_f64());
             avg_size > threshold_size || avg_duration > threshold_dur
         };
-        COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&[if should_offload { "true" } else { "false" }])
-            .inc();
-        should_offload
+        observe_lazy_should_offload(should_offload);
+        if should_offload {
+            LazyShouldOffloadDecision::Offload
+        } else {
+            LazyShouldOffloadDecision::BelowThreshold
+        }
     }
 }
 
@@ -1068,12 +1113,9 @@ mod tests {
     }
 
     #[test]
-    fn test_try_remote_dag_handler_lazy_should_offload_false_reason() {
+    fn test_try_remote_dag_handler_lazy_no_history_reason() {
         let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
-            .with_label_values(&[
-                OFFLOAD_DECISION_LOCAL,
-                OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE,
-            ])
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_NO_HISTORY])
             .get();
         let req_ctx = req_ctx_with_lazy_pattern(Some("lazy-pattern".to_string()));
         let mut dag = DagRequest::default();
@@ -1096,10 +1138,48 @@ mod tests {
             try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
         );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
-            .with_label_values(&[
-                OFFLOAD_DECISION_LOCAL,
-                OFFLOAD_REASON_LAZY_SHOULD_OFFLOAD_FALSE,
-            ])
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_NO_HISTORY])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_lazy_below_threshold_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_BELOW_THRESHOLD])
+            .get();
+        let req_ctx = req_ctx_with_lazy_pattern(Some("lazy-pattern".to_string()));
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        remote_ctx.report_lazy_remote_pattern(
+            "lazy-pattern".to_string(),
+            1,
+            Duration::from_millis(1),
+        );
+        remote_ctx.report_lazy_remote_pattern(
+            "lazy-pattern".to_string(),
+            1,
+            Duration::from_millis(1),
+        );
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+        );
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_BELOW_THRESHOLD])
             .get();
         assert_eq!(after, before + 1);
     }
@@ -1274,6 +1354,39 @@ mod tests {
         assert_eq!(true_after, true_before + 1);
         assert_eq!(avg_size_count_after, avg_size_count_before + 1);
         assert_eq!(avg_dur_count_after, avg_dur_count_before + 1);
+    }
+
+    #[test]
+    fn test_remote_context_should_offload_without_history_counts_false() {
+        let false_before = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
+            .with_label_values(&["false"])
+            .get();
+        let true_before = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
+            .with_label_values(&["true"])
+            .get();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            1,
+            Duration::from_secs(1),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+
+        assert!(!remote_ctx.should_offload("no-history-pattern"));
+
+        let false_after = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
+            .with_label_values(&["false"])
+            .get();
+        let true_after = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
+            .with_label_values(&["true"])
+            .get();
+        assert_eq!(false_after, false_before + 1);
+        assert_eq!(true_after, true_before);
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
