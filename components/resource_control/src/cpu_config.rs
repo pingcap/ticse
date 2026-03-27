@@ -22,6 +22,13 @@ pub struct CpuThrottleConfig {
     /// Used as the initial token allocation for each request
     pub estimated_cpu_per_request_us: u64,
 
+    /// Whether to enable the low-priority DAG global bucket.
+    pub low_priority_dag_global_enabled: bool,
+
+    /// The share of the global read CPU budget reserved for low-priority DAG
+    /// requests.
+    pub low_priority_dag_global_ratio: f64,
+
     /// Keyspace-specific estimated CPU time per request in microseconds
     /// Used as initial estimates when adaptive adjustment is enabled
     /// Format: "keyspace_id:cpu_us,..."
