@@ -279,6 +279,7 @@ impl<E: Engine> Endpoint<E> {
         &mut self,
         remote_worker_url: String,
         remote_cop_url: String,
+        remote_cop_load_balancing: bool,
         remote_cop_min_blocks_size: usize,
         remote_cop_num_ranges: usize,
         remote_cop_min_process_duration: Duration,
@@ -299,6 +300,7 @@ impl<E: Engine> Endpoint<E> {
         self.remote_ctx = RemoteContext::new(
             remote_worker_url,
             remote_cop_url,
+            remote_cop_load_balancing,
             remote_cop_min_blocks_size,
             remote_cop_num_ranges,
             remote_cop_min_process_duration,

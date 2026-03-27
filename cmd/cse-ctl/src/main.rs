@@ -11,6 +11,7 @@ mod check_table;
 mod columnar;
 mod common;
 mod dfsgc;
+mod dns;
 mod fts;
 mod http;
 mod mvcc;
@@ -44,6 +45,7 @@ use crate::{
     check_table::{CheckTableArgs, execute_check_table},
     columnar::{ShowColumnarArgs, execute_show_columnar},
     dfsgc::{DfsGcArgs, execute_dfsgc},
+    dns::{ShowSrvArgs, execute_show_srv},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
     mvcc::{MvccArgs, execute_mvcc},
@@ -225,6 +227,7 @@ enum ShowCommands {
     TxnChunk(ShowTxnChunkArgs),
     TxnLog(ShowTxnLogArgs),
     Schema(ShowSchemaArgs),
+    Srv(ShowSrvArgs),
 }
 
 fn execute_show(args: ShowArgs) {
@@ -256,6 +259,9 @@ fn execute_show(args: ShowArgs) {
         ShowCommands::TxnLog(args) => execute_show_txn_log(args),
         ShowCommands::Schema(args) => {
             execute_show_schema(args);
+        }
+        ShowCommands::Srv(args) => {
+            execute_show_srv(args);
         }
     }
 }

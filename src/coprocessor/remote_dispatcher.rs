@@ -1,6 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, fmt::Write, ops::Deref, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt::Write,
+    ops::Deref,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
@@ -12,7 +18,9 @@ use kvproto::{
     db9_coprocessor::{Db9DagRequest, Db9ScanKind},
     kvrpcpb::ExecDetailsV2,
 };
+use parking_lot::{Mutex, RwLock};
 use protobuf::Message;
+use rand::{seq::SliceRandom, thread_rng};
 use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
@@ -24,7 +32,9 @@ use tikv_util::{
     retry::sleep_async,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
+use trust_dns_resolver::{TokioAsyncResolver, proto::rr::RecordType};
 use txn_types::{TimeStamp, TsSet};
+use url::Url;
 
 use crate::{
     coprocessor::{
@@ -42,6 +52,11 @@ const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const COP_WORKER_SRV_PORT_NAME: &str = "api";
+const COP_WORKER_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const COP_WORKER_UNROUTABLE_TTL: Duration = Duration::from_secs(5);
+const COP_WORKER_EWMA_ALPHA: f64 = 0.2;
+const COP_WORKER_INITIAL_LATENCY_MS: f64 = 100.0;
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -50,13 +65,38 @@ pub struct RemoteRequest {
     pub req_body: Bytes,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct RemoteResponseMeta {
+    pub worker_state: Option<CopWorkerLifecycleState>,
+    pub inflight: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteResponseBody {
+    pub body: Vec<u8>,
+    pub meta: RemoteResponseMeta,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopWorkerLifecycleState {
+    Ready,
+    Draining,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopWorkerRequestOutcome {
+    Success,
+    RetryableFailure,
+    NonRetryableFailure,
+}
+
 pub async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
-) -> Result<Vec<u8>> {
+) -> Result<RemoteResponseBody> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
@@ -76,6 +116,18 @@ pub async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
+                let meta = RemoteResponseMeta {
+                    worker_state: response
+                        .headers()
+                        .get("X-Copr-Worker-State")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_cop_worker_state),
+                    inflight: response
+                        .headers()
+                        .get("X-Copr-Worker-Inflight")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok()),
+                };
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
@@ -88,7 +140,10 @@ pub async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(body.to_vec())
+                Ok(RemoteResponseBody {
+                    body: body.to_vec(),
+                    meta,
+                })
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
@@ -115,7 +170,7 @@ pub async fn remote_handle_request(
     )
     .await?;
     let mut resp = Response::default();
-    resp.merge_from_bytes(&resp_body)
+    resp.merge_from_bytes(&resp_body.body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
 
     debug_assert!(
@@ -182,6 +237,17 @@ pub struct RemoteContextCore {
 
 pub trait CopWorkerProvider: Send + Sync {
     fn get(&self, keyspace_id: u32, start_ts: u64) -> Option<String>;
+    fn is_available(&self, keyspace_id: u32, start_ts: u64) -> bool {
+        self.get(keyspace_id, start_ts).is_some()
+    }
+    fn on_result(
+        &self,
+        _worker_url: &str,
+        _outcome: CopWorkerRequestOutcome,
+        _latency: Duration,
+        _meta: Option<&RemoteResponseMeta>,
+    ) {
+    }
 }
 
 pub struct StaticCopWorkerProvider {
@@ -195,12 +261,284 @@ impl CopWorkerProvider for StaticCopWorkerProvider {
         }
         Some(self.worker_url.clone())
     }
+
+    fn is_available(&self, _keyspace_id: u32, _start_ts: u64) -> bool {
+        !self.worker_url.is_empty()
+    }
+}
+
+#[derive(Clone)]
+struct CopWorkerEndpoint {
+    url: String,
+    stats: Arc<Mutex<CopWorkerEndpointStats>>,
+}
+
+#[derive(Debug)]
+struct CopWorkerEndpointStats {
+    inflight: u64,
+    worker_inflight: u64,
+    ewma_latency_ms: f64,
+    failure_count: u32,
+    unroutable_until: Option<Instant>,
+}
+
+impl Default for CopWorkerEndpointStats {
+    fn default() -> Self {
+        Self {
+            inflight: 0,
+            worker_inflight: 0,
+            ewma_latency_ms: COP_WORKER_INITIAL_LATENCY_MS,
+            failure_count: 0,
+            unroutable_until: None,
+        }
+    }
+}
+
+impl CopWorkerEndpoint {
+    fn new(url: String) -> Self {
+        Self {
+            url,
+            stats: Arc::new(Mutex::new(CopWorkerEndpointStats::default())),
+        }
+    }
+}
+
+struct SrvCopWorkerProvider {
+    fallback_url: String,
+    endpoints: Arc<RwLock<Vec<Arc<CopWorkerEndpoint>>>>,
+}
+
+impl SrvCopWorkerProvider {
+    fn new(
+        fallback_url: String,
+        discovery_url: String,
+        runtime: tokio::runtime::Handle,
+    ) -> std::result::Result<Arc<dyn CopWorkerProvider>, String> {
+        let resolver = TokioAsyncResolver::tokio_from_system_conf()
+            .map_err(|err| format!("create DNS resolver failed: {err}"))?;
+        if discovery_url.is_empty() {
+            return Ok(Arc::new(StaticCopWorkerProvider {
+                worker_url: fallback_url,
+            }));
+        }
+        let Some((srv_name, url_builder)) = derive_srv_query_and_builder(&discovery_url) else {
+            warn!(
+                "remote copr-worker SRV discovery requires a headless service URL ending with '-peer', falling back to static remote-coprocessor-addr";
+                "srv_discovery_url" => &discovery_url,
+                "remote_coprocessor_addr" => &fallback_url
+            );
+            return Ok(Arc::new(StaticCopWorkerProvider {
+                worker_url: fallback_url,
+            }));
+        };
+
+        let endpoints = Arc::new(RwLock::new(Vec::<Arc<CopWorkerEndpoint>>::new()));
+        let endpoints_for_task = endpoints.clone();
+        runtime.spawn(async move {
+            loop {
+                match resolver.lookup(srv_name.as_str(), RecordType::SRV).await {
+                    Ok(lookup) => {
+                        let mut refreshed = Vec::new();
+                        for record in lookup {
+                            let Some(srv) = record.as_srv() else {
+                                continue;
+                            };
+                            let host = srv.target().to_utf8();
+                            let url = url_builder.build(host.trim_end_matches('.'), srv.port());
+                            refreshed.push(Arc::new(CopWorkerEndpoint::new(url)));
+                        }
+                        if !refreshed.is_empty() {
+                            let mut guard = endpoints_for_task.write();
+                            let mut existing =
+                                std::collections::HashMap::<String, Arc<CopWorkerEndpoint>>::new();
+                            for endpoint in guard.iter() {
+                                existing.insert(endpoint.url.clone(), endpoint.clone());
+                            }
+                            *guard = refreshed
+                                .into_iter()
+                                .map(|endpoint| {
+                                    existing
+                                        .remove(&endpoint.url)
+                                        .unwrap_or(endpoint)
+                                })
+                                .collect();
+                        }
+                    }
+                    Err(err) => {
+                        warn!("refresh copr-worker SRV record failed"; "query" => &srv_name, "err" => %err);
+                    }
+                }
+                tokio::time::sleep(COP_WORKER_DISCOVERY_REFRESH_INTERVAL).await;
+            }
+        });
+
+        Ok(Arc::new(Self {
+            fallback_url,
+            endpoints,
+        }))
+    }
+
+    fn score(endpoint: &CopWorkerEndpoint) -> Option<f64> {
+        let stats = endpoint.stats.lock();
+        if let Some(until) = stats.unroutable_until {
+            if until > Instant::now() {
+                return None;
+            }
+        }
+        let effective_inflight = stats.inflight.max(stats.worker_inflight) as f64;
+        let failure_penalty = 1.0 + f64::from(stats.failure_count);
+        Some(stats.ewma_latency_ms * (1.0 + effective_inflight) * failure_penalty)
+    }
+}
+
+impl CopWorkerProvider for SrvCopWorkerProvider {
+    fn get(&self, _keyspace_id: u32, _start_ts: u64) -> Option<String> {
+        let endpoints = self.endpoints.read();
+        let mut candidates: Vec<_> = endpoints
+            .iter()
+            .filter_map(|endpoint| Self::score(endpoint).map(|score| (endpoint.clone(), score)))
+            .collect();
+        if candidates.is_empty() {
+            if self.fallback_url.is_empty() {
+                return None;
+            }
+            return Some(self.fallback_url.clone());
+        }
+
+        let mut rng = thread_rng();
+        candidates.shuffle(&mut rng);
+        let selected = if candidates.len() == 1 {
+            candidates.remove(0).0
+        } else {
+            let first = candidates.remove(0);
+            let second = candidates.remove(0);
+            if first.1 <= second.1 {
+                first.0
+            } else {
+                second.0
+            }
+        };
+        selected.stats.lock().inflight += 1;
+        Some(selected.url.clone())
+    }
+
+    fn on_result(
+        &self,
+        worker_url: &str,
+        outcome: CopWorkerRequestOutcome,
+        latency: Duration,
+        meta: Option<&RemoteResponseMeta>,
+    ) {
+        let endpoints = self.endpoints.read();
+        let Some(endpoint) = endpoints.iter().find(|endpoint| endpoint.url == worker_url) else {
+            return;
+        };
+        let mut stats = endpoint.stats.lock();
+        stats.inflight = stats.inflight.saturating_sub(1);
+        match outcome {
+            CopWorkerRequestOutcome::Success => {
+                stats.failure_count = 0;
+                stats.unroutable_until =
+                    meta.and_then(|meta| meta.worker_state)
+                        .and_then(|state| match state {
+                            CopWorkerLifecycleState::Ready => None,
+                            CopWorkerLifecycleState::Draining => {
+                                Some(Instant::now() + COP_WORKER_UNROUTABLE_TTL)
+                            }
+                        });
+                if let Some(inflight) = meta.and_then(|meta| meta.inflight) {
+                    stats.worker_inflight = inflight;
+                }
+                let latency_ms = latency.as_secs_f64() * 1000.0;
+                stats.ewma_latency_ms = COP_WORKER_EWMA_ALPHA * latency_ms
+                    + (1.0 - COP_WORKER_EWMA_ALPHA) * stats.ewma_latency_ms;
+            }
+            CopWorkerRequestOutcome::RetryableFailure => {
+                stats.failure_count = stats.failure_count.saturating_add(1);
+                stats.unroutable_until = Some(Instant::now() + COP_WORKER_UNROUTABLE_TTL);
+            }
+            CopWorkerRequestOutcome::NonRetryableFailure => {
+                stats.failure_count = stats.failure_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn is_available(&self, _keyspace_id: u32, _start_ts: u64) -> bool {
+        if !self.endpoints.read().is_empty() {
+            return true;
+        }
+        !self.fallback_url.is_empty()
+    }
+}
+
+struct CopWorkerUrlBuilder {
+    scheme: String,
+    path_and_query: String,
+}
+
+impl CopWorkerUrlBuilder {
+    fn build(&self, host: &str, port: u16) -> String {
+        format!("{}://{}:{}{}", self.scheme, host, port, self.path_and_query)
+    }
+}
+
+fn derive_srv_query_and_builder(worker_url: &str) -> Option<(String, CopWorkerUrlBuilder)> {
+    let parsed = Url::parse(worker_url).ok()?;
+    let host = parsed.host_str()?;
+    let (service_name, suffix) = host.split_once('.')?;
+    if !service_name.ends_with("-peer") {
+        return None;
+    }
+    let path_and_query = match parsed.query() {
+        Some(query) => format!("{}?{}", parsed.path(), query),
+        None => parsed.path().to_string(),
+    };
+    Some((
+        format!(
+            "_{}._tcp.{}.{}",
+            COP_WORKER_SRV_PORT_NAME, service_name, suffix
+        ),
+        CopWorkerUrlBuilder {
+            scheme: parsed.scheme().to_string(),
+            path_and_query,
+        },
+    ))
+}
+
+fn derive_headless_service_url(worker_url: &str) -> Option<String> {
+    let parsed = Url::parse(worker_url).ok()?;
+    let host = parsed.host_str()?;
+    let (service_name, suffix) = host.split_once('.')?;
+    if service_name.ends_with("-peer") {
+        return Some(worker_url.to_string());
+    }
+    let path_and_query = match parsed.query() {
+        Some(query) => format!("{}?{}", parsed.path(), query),
+        None => parsed.path().to_string(),
+    };
+    Some(format!(
+        "{}://{}-peer.{}:{}{}",
+        parsed.scheme(),
+        service_name,
+        suffix,
+        parsed.port_or_known_default()?,
+        path_and_query
+    ))
+}
+
+fn parse_cop_worker_state(value: &str) -> Option<CopWorkerLifecycleState> {
+    match value {
+        "READY" => Some(CopWorkerLifecycleState::Ready),
+        "DRAINING" => Some(CopWorkerLifecycleState::Draining),
+        _ => None,
+    }
 }
 
 impl RemoteContext {
     pub fn new(
         remote_worker_url: String,
         cop_worker_url: String,
+        cop_worker_load_balancing: bool,
         cop_min_blocks_size: usize,
         cop_num_ranges: usize,
         cop_min_process_duration: Duration,
@@ -214,9 +552,30 @@ impl RemoteContext {
         let client = security_mgr
             .http_client(hyper::Client::builder().pool_max_idle_per_host(0).clone())
             .unwrap();
-        let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
-            worker_url: cop_worker_url,
-        });
+        let cop_worker_discovery_url = if derive_srv_query_and_builder(&cop_worker_url).is_some() {
+            cop_worker_url.clone()
+        } else if cop_worker_load_balancing {
+            derive_headless_service_url(&cop_worker_url).unwrap_or_else(|| {
+                warn!(
+                    "failed to derive headless service URL for remote copr-worker load balancing, falling back to static remote-coprocessor-addr";
+                    "remote_coprocessor_addr" => &cop_worker_url
+                );
+                String::new()
+            })
+        } else {
+            String::new()
+        };
+        let cop_worker_provider = SrvCopWorkerProvider::new(
+            cop_worker_url.clone(),
+            cop_worker_discovery_url,
+            runtime.clone(),
+        )
+        .unwrap_or_else(|err| {
+                warn!("failed to create SRV copr-worker provider, fallback to static URL"; "err" => %err);
+                Arc::new(StaticCopWorkerProvider {
+                    worker_url: cop_worker_url,
+                })
+            });
         let lazy_remote_patterns = dashmap::DashMap::new();
         Some(Self {
             core: Arc::new(RemoteContextCore {
@@ -262,9 +621,12 @@ pub(crate) fn try_remote_dag_handler(
     let remote_ctx = remote_ctx?;
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
+    if !remote_ctx
         .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
+        .is_available(snap.get_keyspace_id(), start_ts)
+    {
+        return None;
+    }
     let keyspace_id = snap.get_keyspace_id();
     if let Some(paging_size) = paging_size {
         if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
@@ -329,7 +691,6 @@ pub(crate) fn try_remote_dag_handler(
             ranges,
             req_ctx.bypass_locks.clone(),
             remote_ctx,
-            worker_addr,
             tag,
             req_ctx.deadline,
         )
@@ -454,7 +815,6 @@ pub struct RemoteDagDispatcher {
     ranges: Vec<(Bytes, Bytes)>,
     bypass_locks: TsSet,
     remote_ctx: RemoteContext,
-    worker_addr: String,
     tag: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
@@ -467,7 +827,6 @@ impl RemoteDagDispatcher {
         ranges: Vec<(Bytes, Bytes)>,
         bypass_locks: TsSet,
         remote_ctx: RemoteContext,
-        worker_addr: String,
         tag: String,
         deadline: Deadline,
     ) -> Self {
@@ -477,7 +836,6 @@ impl RemoteDagDispatcher {
             ranges,
             bypass_locks,
             remote_ctx,
-            worker_addr,
             tag,
             exec_details: None,
             deadline,
@@ -512,17 +870,39 @@ impl RemoteDagDispatcher {
 
         let mut backoff = ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
         loop {
+            let Some(worker_addr) = self
+                .remote_ctx
+                .cop_worker_provider
+                .get(self.snap.get_keyspace_id(), self.req.start_ts)
+            else {
+                return Err(Error::Other("no remote copr-worker available".to_string()));
+            };
+            let request_start = Instant::now();
             match remote_request(
                 &self.remote_ctx,
-                &self.worker_addr,
+                &worker_addr,
                 &self.tag,
                 req_body.clone(),
                 deadline,
             )
             .await
             {
-                Ok(data) => return Ok(data),
+                Ok(resp) => {
+                    self.remote_ctx.cop_worker_provider.on_result(
+                        &worker_addr,
+                        CopWorkerRequestOutcome::Success,
+                        request_start.elapsed(),
+                        Some(&resp.meta),
+                    );
+                    return Ok(resp.body);
+                }
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
+                    self.remote_ctx.cop_worker_provider.on_result(
+                        &worker_addr,
+                        CopWorkerRequestOutcome::RetryableFailure,
+                        request_start.elapsed(),
+                        None,
+                    );
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
@@ -541,7 +921,15 @@ impl RemoteDagDispatcher {
                         return Err(err);
                     }
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.remote_ctx.cop_worker_provider.on_result(
+                        &worker_addr,
+                        CopWorkerRequestOutcome::NonRetryableFailure,
+                        request_start.elapsed(),
+                        None,
+                    );
+                    return Err(err);
+                }
             }
         }
     }
@@ -889,6 +1277,7 @@ mod tests {
         let remote_ctx = RemoteContext::new(
             "a".to_string(),
             "b".to_string(),
+            false,
             100,
             2,
             Duration::from_millis(10),
@@ -1088,5 +1477,73 @@ mod tests {
         let limit_executor = executor.mut_limit();
         limit_executor.set_limit(limit);
         executor
+    }
+
+    #[test]
+    fn test_derive_srv_query_and_builder() {
+        let worker_url = "https://db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local:19000/coprocessor";
+        let (srv_query, builder) = derive_srv_query_and_builder(worker_url).unwrap();
+        assert_eq!(
+            srv_query,
+            "_api._tcp.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local"
+        );
+        assert_eq!(
+            builder.build(
+                "db-xxxxx-tikv-zzzzz.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local",
+                19000,
+            ),
+            "https://db-xxxxx-tikv-zzzzz.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local:19000/coprocessor"
+        );
+    }
+
+    #[test]
+    fn test_normal_service_does_not_enable_srv_discovery() {
+        let worker_url = "https://db-xxxxx-coprocessor-tikv-worker.tidbyyyyy.svc.cluster.local:19000/coprocessor";
+        assert!(derive_srv_query_and_builder(worker_url).is_none());
+    }
+
+    #[test]
+    fn test_derive_headless_service_url_from_regular_service() {
+        let worker_url = "https://db-xxxxx-coprocessor-tikv-worker.tidbyyyyy:19000/coprocessor";
+        assert_eq!(
+            derive_headless_service_url(worker_url).unwrap(),
+            "https://db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy:19000/coprocessor"
+        );
+    }
+
+    #[test]
+    fn test_http_headless_service_enables_srv_discovery() {
+        let worker_url = "http://db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy:19000/coprocessor";
+        let (srv_query, builder) = derive_srv_query_and_builder(worker_url).unwrap();
+        assert_eq!(
+            srv_query,
+            "_api._tcp.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy"
+        );
+        assert_eq!(
+            builder.build(
+                "db-xxxxx-tikv-zzzzz.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local",
+                19000,
+            ),
+            "http://db-xxxxx-tikv-zzzzz.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local:19000/coprocessor"
+        );
+    }
+
+    #[test]
+    fn test_derive_headless_service_url_keeps_headless_service() {
+        let worker_url = "http://db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy:19000/coprocessor";
+        assert_eq!(derive_headless_service_url(worker_url).unwrap(), worker_url);
+    }
+
+    #[test]
+    fn test_parse_cop_worker_state() {
+        assert_eq!(
+            parse_cop_worker_state("READY"),
+            Some(CopWorkerLifecycleState::Ready)
+        );
+        assert_eq!(
+            parse_cop_worker_state("DRAINING"),
+            Some(CopWorkerLifecycleState::Draining)
+        );
+        assert_eq!(parse_cop_worker_state("UNKNOWN"), None);
     }
 }

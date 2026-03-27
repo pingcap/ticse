@@ -1,6 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{error::Error as StdError, future::Future, sync::Arc, time::Duration};
+use std::{
+    error::Error as StdError,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
@@ -106,7 +114,13 @@ pub(crate) struct Context {
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
     pub write_sst_manager: WriteSstManager,
+    pub copr_state: Arc<AtomicU8>,
+    pub copr_inflight: Arc<AtomicU64>,
 }
+
+const COPR_STATE_DRAINING: u8 = 1;
+const COPR_WORKER_INFLIGHT_HEADER: &str = "X-Copr-Worker-Inflight";
+const COPR_WORKER_STATE_HEADER: &str = "X-Copr-Worker-State";
 
 impl Context {
     pub(crate) fn get_snap_ctx(&self, dfs_remote_cache_addr: Option<&str>) -> SnapCtx {
@@ -142,6 +156,35 @@ impl Context {
             encryption_key_manager: self.encryption_key_manager.clone(),
             meta_file_cache: self.meta_file_cache.clone(),
         }
+    }
+
+    pub(crate) fn is_copr_draining(&self) -> bool {
+        self.copr_state.load(Ordering::Relaxed) == COPR_STATE_DRAINING
+    }
+
+    pub(crate) fn mark_copr_draining(&self) {
+        self.copr_state
+            .store(COPR_STATE_DRAINING, Ordering::Relaxed);
+    }
+
+    fn copr_state_header_value(&self) -> &'static str {
+        if self.is_copr_draining() {
+            "DRAINING"
+        } else {
+            "READY"
+        }
+    }
+}
+
+fn attach_copr_headers(ctx: &Context, resp: &mut hyper::Response<Body>) {
+    resp.headers_mut().insert(
+        COPR_WORKER_STATE_HEADER,
+        HeaderValue::from_static(ctx.copr_state_header_value()),
+    );
+    let inflight = ctx.copr_inflight.load(Ordering::Relaxed).to_string();
+    if let Ok(value) = HeaderValue::from_str(&inflight) {
+        resp.headers_mut()
+            .insert(COPR_WORKER_INFLIGHT_HEADER, value);
     }
 }
 
@@ -521,6 +564,14 @@ async fn handle_remote_coprocessor(
     parts: Parts,
     req_body: Bytes,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    if ctx.is_copr_draining() {
+        let mut resp = hyper::Response::builder()
+            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+            .body(hyper::Body::from("copr-worker is draining"))
+            .unwrap();
+        attach_copr_headers(&ctx, &mut resp);
+        return Ok(resp);
+    }
     let accept_pb = parts.headers.is_accept_protobuf();
     let decode_res = decode_remote_cop_request(req_body.chunk());
     if let Err(err) = decode_res {
@@ -595,8 +646,14 @@ async fn handle_remote_coprocessor_internal(
     accept_pb: bool,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
+    ctx.copr_inflight.fetch_add(1, Ordering::Relaxed);
     defer! {
         REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
+    }
+    defer! {
+        {
+            let _ = ctx.copr_inflight.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     let req_type = cop_req.get_tp();
@@ -696,11 +753,13 @@ async fn handle_remote_coprocessor_internal(
             if accept_pb {
                 let cop_resp = tikv::coprocessor::make_error_response(err);
                 let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
-                return Ok(hyper::Response::builder()
+                let mut resp = hyper::Response::builder()
                     .status(http::StatusCode::INTERNAL_SERVER_ERROR)
                     .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
                     .body(body)
-                    .unwrap());
+                    .unwrap();
+                attach_copr_headers(&ctx, &mut resp);
+                return Ok(resp);
             } else {
                 return http_response!(
                     http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -749,7 +808,14 @@ async fn handle_remote_coprocessor_internal(
             _ => {}
         }
         match response.write_to_bytes() {
-            Ok(response_data) => http_response!(http::StatusCode::OK, response_data),
+            Ok(response_data) => {
+                let mut resp = hyper::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .body(hyper::Body::from(response_data))
+                    .unwrap();
+                attach_copr_headers(&ctx, &mut resp);
+                Ok(resp)
+            }
             Err(err) => {
                 error!("{} serialize response failed, error {:?}", tag, err);
                 http_response!(

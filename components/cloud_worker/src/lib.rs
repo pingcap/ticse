@@ -19,7 +19,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64},
+    },
     task::{Context, Poll},
     thread,
     time::Duration,
@@ -433,6 +436,8 @@ fn start_server_impl(
         http_client,
         remote_cache_ttl: config.cop_remote_dfs_cache_ttl.0,
         write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
+        copr_state: Arc::new(AtomicU8::new(0)),
+        copr_inflight: Arc::new(AtomicU64::new(0)),
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -506,6 +511,7 @@ fn start_server_impl(
 }
 
 fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+    ctx.mark_copr_draining();
     if let Some(rep_scheduler) = &ctx.rep_scheduler {
         rep_scheduler.schedule(CdcMsg::Stop);
         if force {

@@ -84,6 +84,12 @@ pub struct Config {
     /// The remote coprocessor address to run heavy coprocessor requests.
     pub remote_coprocessor_addr: String,
 
+    /// Enable SRV-based client-side load balancing for remote coprocessor
+    /// requests. When enabled and `remote_coprocessor_addr` points to a regular
+    /// Service, TiKV derives the corresponding `-peer` Headless Service name
+    /// and performs SRV discovery on it.
+    pub load_balancing: bool,
+
     /// The minimum number of blocks for a coprocessor request to be run on
     /// remote worker.
     pub remote_coprocessor_min_blocks_size: usize,
@@ -184,6 +190,7 @@ impl Default for Config {
             keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
+            load_balancing: false,
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
