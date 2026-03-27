@@ -263,12 +263,10 @@ impl CloudReader {
     pub fn find_extra_cf_conflict_record(
         &mut self,
         key: &Key,
-        start_ts: Option<TimeStamp>,
-        max_allowed_write: Option<TimeStamp>,
+        start_ts: TimeStamp,
+        max_allowed_write: TimeStamp,
     ) -> Result<Option<UserMeta>> {
-        if let Some(start_ts) = start_ts
-            && let Some(user_meta) = self.check_self_rollback(key, start_ts)?
-        {
+        if let Some(user_meta) = self.check_self_rollback(key, start_ts)? {
             Self::observe_extra_cf_conflict_check(
                 if self.extra_cf_pruning_enabled {
                     "pruned"
@@ -280,33 +278,22 @@ impl CloudReader {
             return Ok(Some(user_meta));
         }
 
-        let Some(threshold) = max_allowed_write else {
-            Self::observe_extra_cf_conflict_check(
-                if self.extra_cf_pruning_enabled {
-                    "pruned"
-                } else {
-                    "legacy"
-                },
-                "no_conflict",
-            );
-            return Ok(None);
-        };
-
         let mode = if self.extra_cf_pruning_enabled {
             "pruned"
         } else {
             "legacy"
         };
         let result = if self.extra_cf_pruning_enabled {
-            self.scan_extra_cf_for_write_conflict_pruned(key, threshold, true)?
+            self.scan_extra_cf_for_write_conflict_pruned(key, max_allowed_write, true)?
         } else {
-            self.scan_extra_cf_for_write_conflict_full(key, threshold, true)?
+            self.scan_extra_cf_for_write_conflict_full(key, max_allowed_write, true)?
         };
 
         #[cfg(any(test, feature = "testexport"))]
         if extra_cf_shadow_validate_enabled() {
-            let full = self.scan_extra_cf_for_write_conflict_full(key, threshold, false)?;
-            let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, threshold, false)?;
+            let full = self.scan_extra_cf_for_write_conflict_full(key, max_allowed_write, false)?;
+            let pruned =
+                self.scan_extra_cf_for_write_conflict_pruned(key, max_allowed_write, false)?;
             if pruned.is_none() && full.is_some() {
                 panic!(
                     "EXTRA_CF shadow validation found false negative: pruned={:?}, full={:?}",
