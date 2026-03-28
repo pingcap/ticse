@@ -2375,6 +2375,17 @@ mod tests {
         expr
     }
 
+    fn db9_float64_const_expr(value: f64) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(Db9TypeKind::Db9TypeKindFloat64));
+        let mut constant = Db9ConstantExpr::default();
+        let mut wire = Db9Value::default();
+        wire.set_float64_value(value);
+        constant.set_value(wire);
+        expr.set_constant(constant);
+        expr
+    }
+
     fn db9_func_expr(name: &str, return_kind: Db9TypeKind, args: Vec<Db9Expr>) -> Db9Expr {
         let mut expr = Db9Expr::default();
         expr.set_return_type(db9_type(return_kind));
@@ -2908,6 +2919,62 @@ mod tests {
             .timestamp_millis();
         assert!(row.get_values()[0].has_timestamptz_value());
         assert_eq!(row.get_values()[0].get_timestamptz_value(), expected);
+    }
+
+    #[test]
+    fn test_db9_width_bucket_projection_is_applied() {
+        let db_id = 18;
+        let table_id = 64;
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Float64(5.0),
+            ]),
+            182,
+            183,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("measure", Db9TypeKind::Db9TypeKindFloat64));
+        dag.mut_projections().push(db9_named_expr(
+            "bucket",
+            db9_func_expr(
+                "width_bucket",
+                Db9TypeKind::Db9TypeKindInt32,
+                vec![
+                    db9_column_expr(0, "measure", Db9TypeKind::Db9TypeKindFloat64),
+                    db9_float64_const_expr(0.0),
+                    db9_float64_const_expr(10.0),
+                    db9_int32_const_expr(5),
+                ],
+            ),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int32_value(), 3);
     }
 
     #[test]

@@ -1445,6 +1445,16 @@ fn extended_math_functions_match_server_semantics() {
     .unwrap();
     let hashtext =
         eval_hashtext_function("hashtext", vec![StoredValue::Text("hello".to_owned())]).unwrap();
+    let width_bucket = eval_width_bucket_function(
+        "width_bucket",
+        vec![
+            StoredValue::Float64(5.0),
+            StoredValue::Float64(0.0),
+            StoredValue::Float64(10.0),
+            StoredValue::Int32(5),
+        ],
+    )
+    .unwrap();
 
     let assert_float = |value: StoredValue, expected: f64| match value {
         StoredValue::Float64(value) => assert!((value - expected).abs() < 1e-12),
@@ -1464,6 +1474,7 @@ fn extended_math_functions_match_server_semantics() {
     assert_float(atan, 0.0);
     assert_float(atan2, std::f64::consts::FRAC_PI_4);
     assert!(matches!(hashtext, StoredValue::Int32(_)));
+    assert_eq!(width_bucket, StoredValue::Int32(3));
 }
 
 fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
@@ -1840,6 +1851,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "atan" => eval_float64_unary_math_function(&function_name, args, |value| value.atan()),
         "atan2" => eval_atan2_function(&function_name, args),
         "hashtext" => eval_hashtext_function(&function_name, args),
+        "width_bucket" => eval_width_bucket_function(&function_name, args),
         "pi" => eval_pi_function(&function_name, args),
         "round" => eval_round_function(&function_name, args),
         "date" => eval_date_function(&function_name, args),
@@ -2675,6 +2687,63 @@ fn eval_hashtext_function(function_name: &str, args: Vec<StoredValue>) -> Result
         text.hash(&mut hasher);
         Ok(StoredValue::Int32(hasher.finish() as i32))
     })
+}
+
+fn eval_width_bucket_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 4 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 4 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let operand = numeric_value_as_f64_strict(function_name, "operand", iter.next().unwrap())?;
+    let low = numeric_value_as_f64_strict(function_name, "lower_bound", iter.next().unwrap())?;
+    let high = numeric_value_as_f64_strict(function_name, "upper_bound", iter.next().unwrap())?;
+    let count = integer_value_as_i32(function_name, "count", iter.next().unwrap())?;
+    let (Some(operand), Some(low), Some(high), Some(count)) = (operand, low, high, count) else {
+        return Ok(StoredValue::Null);
+    };
+
+    if !operand.is_finite() || !low.is_finite() || !high.is_finite() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' arguments must be finite",
+            function_name
+        )));
+    }
+    if count <= 0 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' count must be greater than zero",
+            function_name
+        )));
+    }
+    if low == high {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' lower_bound and upper_bound must not be equal",
+            function_name
+        )));
+    }
+
+    let count_f64 = f64::from(count);
+    let bucket = if low < high {
+        if operand < low {
+            0
+        } else if operand >= high {
+            count + 1
+        } else {
+            ((operand - low) * count_f64 / (high - low)).floor() as i32 + 1
+        }
+    } else if operand > low {
+        0
+    } else if operand <= high {
+        count + 1
+    } else {
+        ((low - operand) * count_f64 / (low - high)).floor() as i32 + 1
+    };
+
+    Ok(StoredValue::Int32(bucket))
 }
 
 fn eval_pi_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
