@@ -1904,6 +1904,7 @@ mod tests {
         thread, vec,
     };
 
+    use chrono::TimeZone;
     use cloud_server::mock_kv_engine::TestKvEngine;
     use futures::executor::{block_on, block_on_stream};
     use kvproto::{
@@ -2847,6 +2848,66 @@ mod tests {
             .timestamp_millis();
         assert!(row.get_values()[1].has_timestamp_value());
         assert_eq!(row.get_values()[1].get_timestamp_value(), expected_ts);
+    }
+
+    #[test]
+    fn test_db9_to_timestamp_projection_is_applied() {
+        let db_id = 18;
+        let table_id = 63;
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Float64(1_704_187_323.5),
+            ]),
+            180,
+            181,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("epoch", Db9TypeKind::Db9TypeKindFloat64));
+        dag.mut_projections().push(db9_named_expr(
+            "created_tz",
+            db9_func_expr(
+                "to_timestamp",
+                Db9TypeKind::Db9TypeKindTimestamptz,
+                vec![db9_column_expr(0, "epoch", Db9TypeKind::Db9TypeKindFloat64)],
+            ),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+
+        let row = &db9_resp.get_rows()[0];
+        assert_eq!(row.get_values().len(), 1);
+        let expected = chrono::Utc
+            .timestamp_opt(1_704_187_323, 500_000_000)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert!(row.get_values()[0].has_timestamptz_value());
+        assert_eq!(row.get_values()[0].get_timestamptz_value(), expected);
     }
 
     #[test]

@@ -1083,6 +1083,16 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         .unwrap(),
         StoredValue::Timestamp(expected_timestamp)
     );
+    let expected_timestamptz = Utc
+        .timestamp_opt(1_704_187_323, 500_000_000)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        eval_to_timestamp_function("to_timestamp", vec![StoredValue::Float64(1_704_187_323.5)],)
+            .unwrap(),
+        StoredValue::Timestamp(expected_timestamptz)
+    );
 }
 
 #[cfg(test)]
@@ -1211,6 +1221,22 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
         )
         .unwrap(),
         StoredValue::Timestamp(expected_timestamp)
+    );
+    let expected_timestamptz = Utc
+        .timestamp_opt(1_704_187_323, 500_000_000)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "to_timestamp",
+                vec![test_db9_float64_const_expr(1_704_187_323.5)],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Timestamp(expected_timestamptz)
     );
 }
 
@@ -1820,6 +1846,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "make_date" => eval_make_date_function(&function_name, args),
         "make_time" => eval_make_time_function(&function_name, args),
         "make_timestamp" => eval_make_timestamp_function(&function_name, args),
+        "to_timestamp" => eval_to_timestamp_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
         "date_trunc" => eval_date_trunc_function(&function_name, args),
         _ => Err(Error::Other(format!(
@@ -2858,6 +2885,40 @@ fn eval_make_timestamp_function(
     Ok(StoredValue::Timestamp(
         timestamp.and_utc().timestamp_millis(),
     ))
+}
+
+fn eval_to_timestamp_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' text+format form is not supported yet",
+            function_name
+        )));
+    }
+
+    let epoch_seconds =
+        numeric_value_as_f64_strict(function_name, "epoch", args.into_iter().next().unwrap())?;
+    let Some(epoch_seconds) = epoch_seconds else {
+        return Ok(StoredValue::Null);
+    };
+    if !epoch_seconds.is_finite() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' epoch must be finite",
+            function_name
+        )));
+    }
+
+    let seconds = epoch_seconds.floor();
+    let nanos = ((epoch_seconds - seconds) * 1_000_000_000.0).trunc() as u32;
+    let dt = Utc
+        .timestamp_opt(seconds as i64, nanos)
+        .single()
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' timestamp is out of range",
+                function_name
+            ))
+        })?;
+    Ok(StoredValue::Timestamp(dt.timestamp_millis()))
 }
 
 fn eval_date_trunc_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
