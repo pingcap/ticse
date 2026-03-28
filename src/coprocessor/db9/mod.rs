@@ -1183,6 +1183,39 @@ fn datetime_functions_evaluate_timestamp_inputs() {
             .unwrap(),
         StoredValue::Timestamp(expected_timestamptz)
     );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text("YYYY-MM-DD HH24:MI:SS".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02 12:34:56".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Date(19_724),
+                StoredValue::Text("YYYY-MM-DD".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Text("2024-01-02 08:15:23".to_owned()),
+                StoredValue::Text("YYYY-MM-DD HH24:MI:SS".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02 08:15:23".to_owned())
+    );
 }
 
 #[cfg(test)]
@@ -2492,6 +2525,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "make_time" => eval_make_time_function(&function_name, args),
         "make_timestamp" => eval_make_timestamp_function(&function_name, args),
         "to_timestamp" => eval_to_timestamp_function(&function_name, args),
+        "to_char" => eval_to_char_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
         "date_trunc" => eval_date_trunc_function(&function_name, args),
         _ => Err(Error::Other(format!(
@@ -3646,6 +3680,44 @@ fn eval_to_timestamp_function(function_name: &str, args: Vec<StoredValue>) -> Re
     Ok(StoredValue::Timestamp(dt.timestamp_millis()))
 }
 
+fn eval_to_char_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let pattern = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' format must be text, got {}",
+                function_name,
+                stored_value_pg_display_name(&other)
+            )));
+        }
+    };
+
+    if matches!(value, StoredValue::Null) {
+        return Ok(StoredValue::Null);
+    }
+
+    let dt = stored_value_to_naive_datetime_for_to_char(function_name, &value)?;
+    let chrono_pattern = pattern
+        .replace("HH24", "%H")
+        .replace("YYYY", "%Y")
+        .replace("MM", "%m")
+        .replace("DD", "%d")
+        .replace("MI", "%M")
+        .replace("SS", "%S");
+    Ok(StoredValue::Text(dt.format(&chrono_pattern).to_string()))
+}
+
 fn eval_date_trunc_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     if args.len() != 2 {
         return Err(Error::Other(format!(
@@ -3763,6 +3835,47 @@ fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
     }
 }
 
+fn stored_value_to_naive_datetime_for_to_char(
+    function_name: &str,
+    value: &StoredValue,
+) -> Result<chrono::NaiveDateTime> {
+    match value {
+        StoredValue::Timestamp(ts) => Utc
+            .timestamp_millis_opt(*ts)
+            .single()
+            .ok_or_else(|| {
+                Error::Other(format!("DB9 function '{}' received invalid timestamp", function_name))
+            })
+            .map(|dt| dt.naive_utc()),
+        StoredValue::Date(days) => {
+            let ts = date_days_to_timestamp_millis(*days)?;
+            Utc.timestamp_millis_opt(ts)
+                .single()
+                .ok_or_else(|| {
+                    Error::Other(format!("DB9 function '{}' received invalid date", function_name))
+                })
+                .map(|dt| dt.naive_utc())
+        }
+        StoredValue::Text(text) => {
+            let ts = parse_timestamp_millis(text)?;
+            Utc.timestamp_millis_opt(ts)
+                .single()
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "DB9 function '{}' received invalid timestamp text",
+                        function_name
+                    ))
+                })
+                .map(|dt| dt.naive_utc())
+        }
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' cannot format {}",
+            function_name,
+            stored_value_pg_display_name(other)
+        ))),
+    }
+}
+
 fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
     match value {
         StoredValue::Null => Ok(None),
@@ -3826,6 +3939,84 @@ fn split_seconds_field(function_name: &str, seconds: f64) -> Result<(i32, u32)> 
     let whole_seconds = seconds.trunc() as i32;
     let micros = ((seconds - f64::from(whole_seconds)) * 1_000_000.0).trunc() as u32;
     Ok((whole_seconds, micros))
+}
+
+fn parse_timestamp_millis(value: &str) -> Result<i64> {
+    let trimmed = value.trim();
+
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp_millis());
+    }
+
+    {
+        use chrono::DateTime;
+
+        let tz_formats = [
+            "%Y-%m-%d %H:%M:%S%.f%:z",
+            "%Y-%m-%d %H:%M:%S%:z",
+            "%Y-%m-%d %H:%M:%S%.f %:z",
+            "%Y-%m-%d %H:%M:%S %:z",
+            "%Y-%m-%dT%H:%M:%S%.f%:z",
+            "%Y-%m-%dT%H:%M:%S%:z",
+            "%Y-%m-%dT%H:%M:%S%.f %:z",
+            "%Y-%m-%dT%H:%M:%S %:z",
+            "%Y-%m-%d %H:%M:%S%.f%z",
+            "%Y-%m-%d %H:%M:%S%z",
+            "%Y-%m-%d %H:%M:%S%.f %z",
+            "%Y-%m-%d %H:%M:%S %z",
+            "%Y-%m-%dT%H:%M:%S%.f%z",
+            "%Y-%m-%dT%H:%M:%S%z",
+            "%Y-%m-%dT%H:%M:%S%.f %z",
+            "%Y-%m-%dT%H:%M:%S %z",
+        ];
+
+        for fmt in &tz_formats {
+            if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+                return Ok(dt.timestamp_millis());
+            }
+        }
+
+        if trimmed.len() >= 3 {
+            let bytes = trimmed.as_bytes();
+            let len = bytes.len();
+            let sign = bytes[len - 3];
+            let d1 = bytes[len - 2];
+            let d2 = bytes[len - 1];
+            if matches!(sign, b'+' | b'-') && d1.is_ascii_digit() && d2.is_ascii_digit() {
+                let normalized = format!("{trimmed}:00");
+                for fmt in &tz_formats {
+                    if let Ok(dt) = DateTime::parse_from_str(&normalized, fmt) {
+                        return Ok(dt.timestamp_millis());
+                    }
+                }
+            }
+        }
+    }
+
+    let formats = [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d",
+    ];
+    for fmt in &formats {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Ok(Utc.from_utc_datetime(&dt).timestamp_millis());
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let datetime = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| Error::Other("failed to construct DB9 datetime from date".to_owned()))?;
+        return Ok(Utc.from_utc_datetime(&datetime).timestamp_millis());
+    }
+
+    Err(Error::Other(format!(
+        "invalid DB9 timestamp literal '{value}'"
+    )))
 }
 
 fn check_output_byte_size(byte_len: usize) -> Result<()> {
@@ -4270,6 +4461,21 @@ fn parse_date_days(value: &str) -> Result<i32> {
     let date = chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
         .map_err(|_| Error::Other(format!("invalid DB9 date literal '{value}'")))?;
     naive_date_to_days(date)
+}
+
+fn date_days_to_timestamp_millis(days: i32) -> Result<i64> {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+        .ok_or_else(|| Error::Other("failed to construct DB9 date epoch".to_owned()))?;
+    let date = epoch
+        .checked_add_signed(chrono::Duration::days(i64::from(days)))
+        .ok_or_else(|| Error::Other("DB9 date is out of supported range".to_owned()))?;
+    Ok(Utc
+        .from_utc_datetime(
+            &date
+                .and_hms_opt(0, 0, 0)
+                .ok_or_else(|| Error::Other("failed to construct DB9 datetime".to_owned()))?,
+        )
+        .timestamp_millis())
 }
 
 fn naive_date_to_days(date: chrono::NaiveDate) -> Result<i32> {
