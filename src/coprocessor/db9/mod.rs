@@ -1050,6 +1050,39 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         .unwrap(),
         StoredValue::Date(19_724)
     );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(8),
+                StoredValue::Int32(15),
+                StoredValue::Float64(23.5),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(29_723_500_000)
+    );
+    let expected_timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+        .unwrap()
+        .and_hms_micro_opt(8, 15, 23, 500_000)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(
+        eval_make_timestamp_function(
+            "make_timestamp",
+            vec![
+                StoredValue::Int32(2024),
+                StoredValue::Int32(1),
+                StoredValue::Int32(2),
+                StoredValue::Int32(8),
+                StoredValue::Int32(15),
+                StoredValue::Float64(23.5),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(expected_timestamp)
+    );
 }
 
 #[cfg(test)]
@@ -1139,6 +1172,45 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
         )
         .unwrap(),
         StoredValue::Date(19_724)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "make_time",
+                vec![
+                    test_db9_int32_const_expr(8),
+                    test_db9_int32_const_expr(15),
+                    test_db9_float64_const_expr(23.5),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Time(29_723_500_000)
+    );
+    let expected_timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+        .unwrap()
+        .and_hms_micro_opt(8, 15, 23, 500_000)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "make_timestamp",
+                vec![
+                    test_db9_int32_const_expr(2024),
+                    test_db9_int32_const_expr(1),
+                    test_db9_int32_const_expr(2),
+                    test_db9_int32_const_expr(8),
+                    test_db9_int32_const_expr(15),
+                    test_db9_float64_const_expr(23.5),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Timestamp(expected_timestamp)
     );
 }
 
@@ -1746,6 +1818,8 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "round" => eval_round_function(&function_name, args),
         "date" => eval_date_function(&function_name, args),
         "make_date" => eval_make_date_function(&function_name, args),
+        "make_time" => eval_make_time_function(&function_name, args),
+        "make_timestamp" => eval_make_timestamp_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
         "date_trunc" => eval_date_trunc_function(&function_name, args),
         _ => Err(Error::Other(format!(
@@ -2709,6 +2783,83 @@ fn eval_make_date_function(function_name: &str, args: Vec<StoredValue>) -> Resul
     naive_date_to_days(date).map(StoredValue::Date)
 }
 
+fn eval_make_time_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let hour = integer_value_as_i32(function_name, "hour", iter.next().unwrap())?;
+    let minute = integer_value_as_i32(function_name, "minute", iter.next().unwrap())?;
+    let second = numeric_value_as_f64_strict(function_name, "second", iter.next().unwrap())?;
+    let (Some(hour), Some(minute), Some(second)) = (hour, minute, second) else {
+        return Ok(StoredValue::Null);
+    };
+
+    let (whole_seconds, micros) = split_seconds_field(function_name, second)?;
+    let time = chrono::NaiveTime::from_hms_micro_opt(
+        hour as u32,
+        minute as u32,
+        whole_seconds as u32,
+        micros,
+    )
+    .ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 function '{}' time field value out of range",
+            function_name
+        ))
+    })?;
+    Ok(StoredValue::Time(
+        i64::from(time.num_seconds_from_midnight()) * 1_000_000
+            + i64::from(time.nanosecond() / 1000),
+    ))
+}
+
+fn eval_make_timestamp_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 6 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 6 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let year = integer_value_as_i32(function_name, "year", iter.next().unwrap())?;
+    let month = integer_value_as_i32(function_name, "month", iter.next().unwrap())?;
+    let day = integer_value_as_i32(function_name, "day", iter.next().unwrap())?;
+    let hour = integer_value_as_i32(function_name, "hour", iter.next().unwrap())?;
+    let minute = integer_value_as_i32(function_name, "minute", iter.next().unwrap())?;
+    let second = numeric_value_as_f64_strict(function_name, "second", iter.next().unwrap())?;
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) =
+        (year, month, day, hour, minute, second)
+    else {
+        return Ok(StoredValue::Null);
+    };
+
+    let (whole_seconds, micros) = split_seconds_field(function_name, second)?;
+    let timestamp = chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32)
+        .and_then(|date| {
+            date.and_hms_micro_opt(hour as u32, minute as u32, whole_seconds as u32, micros)
+        })
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' timestamp field value out of range",
+                function_name
+            ))
+        })?;
+    Ok(StoredValue::Timestamp(
+        timestamp.and_utc().timestamp_millis(),
+    ))
+}
+
 fn eval_date_trunc_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     if args.len() != 2 {
         return Err(Error::Other(format!(
@@ -2836,6 +2987,25 @@ fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
     }
 }
 
+fn numeric_value_as_f64_strict(
+    function_name: &str,
+    field_name: &str,
+    value: StoredValue,
+) -> Result<Option<f64>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some(value as f64)),
+        StoredValue::Int64(value) => Ok(Some(value as f64)),
+        StoredValue::Float64(value) => Ok(Some(value)),
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' {} must be numeric, got {}",
+            function_name,
+            field_name,
+            stored_value_pg_display_name(&other)
+        ))),
+    }
+}
+
 fn integer_value_as_i32(
     function_name: &str,
     field_name: &str,
@@ -2857,6 +3027,19 @@ fn integer_value_as_i32(
             stored_value_pg_display_name(&other)
         ))),
     }
+}
+
+fn split_seconds_field(function_name: &str, seconds: f64) -> Result<(i32, u32)> {
+    if !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' second field value out of range",
+            function_name
+        )));
+    }
+
+    let whole_seconds = seconds.trunc() as i32;
+    let micros = ((seconds - f64::from(whole_seconds)) * 1_000_000.0).trunc() as u32;
+    Ok((whole_seconds, micros))
 }
 
 fn check_output_byte_size(byte_len: usize) -> Result<()> {

@@ -2748,6 +2748,108 @@ mod tests {
     }
 
     #[test]
+    fn test_db9_make_time_and_timestamp_projection_are_applied() {
+        let db_id = 18;
+        let table_id = 62;
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int32(2024),
+                crate::coprocessor::db9::TestStoredValue::Int32(1),
+                crate::coprocessor::db9::TestStoredValue::Int32(2),
+                crate::coprocessor::db9::TestStoredValue::Int32(8),
+                crate::coprocessor::db9::TestStoredValue::Int32(15),
+                crate::coprocessor::db9::TestStoredValue::Float64(23.5),
+            ]),
+            180,
+            181,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("year", Db9TypeKind::Db9TypeKindInt32));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("month", Db9TypeKind::Db9TypeKindInt32));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("day", Db9TypeKind::Db9TypeKindInt32));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("hour", Db9TypeKind::Db9TypeKindInt32));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("minute", Db9TypeKind::Db9TypeKindInt32));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("second", Db9TypeKind::Db9TypeKindFloat64));
+        dag.mut_projections().push(db9_named_expr(
+            "created_time",
+            db9_func_expr(
+                "make_time",
+                Db9TypeKind::Db9TypeKindTime,
+                vec![
+                    db9_column_expr(3, "hour", Db9TypeKind::Db9TypeKindInt32),
+                    db9_column_expr(4, "minute", Db9TypeKind::Db9TypeKindInt32),
+                    db9_column_expr(5, "second", Db9TypeKind::Db9TypeKindFloat64),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "created_ts",
+            db9_func_expr(
+                "make_timestamp",
+                Db9TypeKind::Db9TypeKindTimestamp,
+                vec![
+                    db9_column_expr(0, "year", Db9TypeKind::Db9TypeKindInt32),
+                    db9_column_expr(1, "month", Db9TypeKind::Db9TypeKindInt32),
+                    db9_column_expr(2, "day", Db9TypeKind::Db9TypeKindInt32),
+                    db9_column_expr(3, "hour", Db9TypeKind::Db9TypeKindInt32),
+                    db9_column_expr(4, "minute", Db9TypeKind::Db9TypeKindInt32),
+                    db9_column_expr(5, "second", Db9TypeKind::Db9TypeKindFloat64),
+                ],
+            ),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+
+        let row = &db9_resp.get_rows()[0];
+        assert_eq!(row.get_values().len(), 2);
+        assert!(row.get_values()[0].has_int64_value());
+        assert_eq!(row.get_values()[0].get_int64_value(), 29_723_500_000);
+        let expected_ts = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+            .unwrap()
+            .and_hms_micro_opt(8, 15, 23, 500_000)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        assert!(row.get_values()[1].has_timestamp_value());
+        assert_eq!(row.get_values()[1].get_timestamp_value(), expected_ts);
+    }
+
+    #[test]
     fn test_db9_function_filter_and_projection_are_applied() {
         let db_id = 18;
         let table_id = 52;
