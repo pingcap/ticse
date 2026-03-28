@@ -8,9 +8,9 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
     coprocessor::Response,
     db9_coprocessor::{
-        Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo,
-        Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type,
-        Db9TypeKind, Db9UnaryOp, Db9Value,
+        Db9AggregateMode, Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr,
+        Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo,
+        Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
     },
 };
 use protobuf::Message;
@@ -46,6 +46,10 @@ const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
 const INDEX_ENTRY_PK_SENTINEL: &[u8] = &[0x01];
 const INDEX_SCAN_ROW_FETCH_REQUIRED: &str = "DB9 index scan requires row fetch for the engine MVP";
 const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MVP";
+const DB9_AGGREGATE_LIMIT_UNSUPPORTED: &str = "DB9 aggregate requests do not support LIMIT";
+const DB9_AGGREGATE_PROJECTION_UNSUPPORTED: &str =
+    "DB9 aggregate requests do not support projection lists";
+const DB9_AGGREGATE_GROUP_BY_UNSUPPORTED: &str = "DB9 aggregate GROUP BY is not supported yet";
 const DB9_REQ_LABEL_SELECT: &str = "db9_select";
 const DB9_REQ_LABEL_INDEX: &str = "db9_index";
 const DB9_REQ_LABEL_UNKNOWN: &str = "db9_unknown";
@@ -273,11 +277,14 @@ impl<S: Snapshot> Db9DagHandler<S> {
             )));
         }
         match self.req.get_scan().get_kind() {
-            Db9ScanKind::Db9ScanKindTable => Ok(()),
+            Db9ScanKind::Db9ScanKindTable => self.validate_aggregate_request(),
             Db9ScanKind::Db9ScanKindIndex
             | Db9ScanKind::Db9ScanKindIndexRange
             | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList => self.validate_index_scan_request(),
+            | Db9ScanKind::Db9ScanKindInList => {
+                self.validate_index_scan_request()?;
+                self.validate_aggregate_request()
+            }
             _ => Err(Error::Other(TABLE_SCAN_REQUIRED.to_owned())),
         }
     }
@@ -287,6 +294,41 @@ impl<S: Snapshot> Db9DagHandler<S> {
             return Err(Error::Other(INDEX_SCAN_ROW_FETCH_REQUIRED.to_owned()));
         }
         find_index_info(&self.req)?;
+        Ok(())
+    }
+
+    fn validate_aggregate_request(&self) -> Result<()> {
+        if !self.req.has_aggregate() {
+            return Ok(());
+        }
+        if self.req.has_limit() {
+            return Err(Error::Other(DB9_AGGREGATE_LIMIT_UNSUPPORTED.to_owned()));
+        }
+        if !self.req.get_projections().is_empty() {
+            return Err(Error::Other(
+                DB9_AGGREGATE_PROJECTION_UNSUPPORTED.to_owned(),
+            ));
+        }
+
+        let aggregate = self.req.get_aggregate();
+        if aggregate.get_mode() != Db9AggregateMode::Db9AggregateModePartialOnly {
+            return Err(Error::Other(format!(
+                "DB9 aggregate mode {:?} is not supported",
+                aggregate.get_mode()
+            )));
+        }
+        if !aggregate.get_group_keys().is_empty() {
+            return Err(Error::Other(DB9_AGGREGATE_GROUP_BY_UNSUPPORTED.to_owned()));
+        }
+        if aggregate.get_aggregates().is_empty() {
+            return Err(Error::Other(
+                "DB9 aggregate request must include at least one aggregate".to_owned(),
+            ));
+        }
+
+        for spec in aggregate.get_aggregates() {
+            validate_partial_aggregate_spec(spec)?;
+        }
         Ok(())
     }
 
@@ -829,6 +871,46 @@ fn test_db9_func_call(function_name: &str, args: Vec<Db9Expr>) -> Db9FuncCallExp
     func_call.set_function_name(function_name.to_owned());
     func_call.set_args(args.into());
     func_call
+}
+
+#[cfg(test)]
+fn test_db9_column_expr(index: u32, kind: Db9TypeKind) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(kind));
+    let mut column = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
+    column.set_column_index(index);
+    column.set_column_name(format!("c{index}"));
+    expr.set_column_ref(column);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_aggregate_spec(
+    function_name: &str,
+    arg: Option<Db9Expr>,
+    partial_state_kinds: &[Db9TypeKind],
+) -> kvproto::db9_coprocessor::Db9AggregateSpec {
+    let mut spec = kvproto::db9_coprocessor::Db9AggregateSpec::default();
+    spec.set_function_name(function_name.to_owned());
+    if let Some(arg) = arg {
+        spec.set_arg(arg);
+    }
+    for kind in partial_state_kinds {
+        spec.mut_partial_state_types().push(test_db9_type(*kind));
+    }
+    spec
+}
+
+#[cfg(test)]
+fn test_db9_aggregate_request(
+    specs: Vec<kvproto::db9_coprocessor::Db9AggregateSpec>,
+) -> Db9DagRequest {
+    let mut request = Db9DagRequest::default();
+    let mut aggregate = kvproto::db9_coprocessor::Db9AggregatePlan::default();
+    aggregate.set_mode(Db9AggregateMode::Db9AggregateModePartialOnly);
+    aggregate.set_aggregates(specs.into());
+    request.set_aggregate(aggregate);
+    request
 }
 
 #[cfg(test)]
@@ -1684,6 +1766,391 @@ fn project_row(request: &Db9DagRequest, row: &StoredRow) -> Result<Db9Row> {
         .map(|projection| eval_expr(projection.get_expr(), row))
         .collect::<Result<Vec<_>>>()?;
     encode_projected_row(request.get_projections(), values)
+}
+
+#[derive(Debug, Clone)]
+enum PartialAggregateState {
+    Count(i64),
+    SumInt64(Option<i64>),
+    SumFloat64(Option<f64>),
+    Min(StoredValue),
+    Max(StoredValue),
+    BoolAnd(Option<bool>),
+    BoolOr(Option<bool>),
+    AvgFloat64 { sum: f64, count: i64 },
+}
+
+fn partial_state_layout_kinds(
+    spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
+) -> Vec<Db9TypeKind> {
+    spec.get_partial_state_types()
+        .iter()
+        .map(Db9Type::get_kind)
+        .collect()
+}
+
+fn validate_partial_aggregate_spec(
+    spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
+) -> Result<()> {
+    let layout = partial_state_layout_kinds(spec);
+    match spec.get_function_name().to_ascii_uppercase().as_str() {
+        "COUNT" if layout == [Db9TypeKind::Db9TypeKindInt64] => Ok(()),
+        "SUM"
+            if matches!(
+                layout.as_slice(),
+                [Db9TypeKind::Db9TypeKindInt64] | [Db9TypeKind::Db9TypeKindFloat64]
+            ) =>
+        {
+            Ok(())
+        }
+        "MIN" | "MAX"
+            if layout.len() == 1 && !matches!(layout[0], Db9TypeKind::Db9TypeKindUnspecified) =>
+        {
+            Ok(())
+        }
+        "BOOL_AND" | "BOOL_OR" | "EVERY" if layout == [Db9TypeKind::Db9TypeKindBoolean] => Ok(()),
+        "AVG"
+            if layout
+                == [
+                    Db9TypeKind::Db9TypeKindFloat64,
+                    Db9TypeKind::Db9TypeKindInt64,
+                ] =>
+        {
+            Ok(())
+        }
+        other => Err(Error::Other(format!(
+            "DB9 aggregate '{}' with partial state layout {:?} is not supported yet",
+            other, layout
+        ))),
+    }
+}
+
+impl PartialAggregateState {
+    fn new(spec: &kvproto::db9_coprocessor::Db9AggregateSpec) -> Result<Self> {
+        validate_partial_aggregate_spec(spec)?;
+        match spec.get_function_name().to_ascii_uppercase().as_str() {
+            "COUNT" => Ok(Self::Count(0)),
+            "SUM" => {
+                let kind = spec.get_partial_state_types()[0].get_kind();
+                match kind {
+                    Db9TypeKind::Db9TypeKindInt64 => Ok(Self::SumInt64(None)),
+                    Db9TypeKind::Db9TypeKindFloat64 => Ok(Self::SumFloat64(None)),
+                    _ => Err(Error::Other(format!(
+                        "DB9 SUM partial state kind {:?} is not supported",
+                        kind
+                    ))),
+                }
+            }
+            "MIN" => Ok(Self::Min(StoredValue::Null)),
+            "MAX" => Ok(Self::Max(StoredValue::Null)),
+            "BOOL_AND" | "EVERY" => Ok(Self::BoolAnd(None)),
+            "BOOL_OR" => Ok(Self::BoolOr(None)),
+            "AVG" => Ok(Self::AvgFloat64 { sum: 0.0, count: 0 }),
+            other => Err(Error::Other(format!(
+                "DB9 aggregate '{}' is not supported yet",
+                other
+            ))),
+        }
+    }
+
+    fn update(
+        &mut self,
+        spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
+        row: &StoredRow,
+    ) -> Result<()> {
+        let value = if spec.has_arg() {
+            eval_expr(spec.get_arg(), row)?
+        } else {
+            StoredValue::Int32(1)
+        };
+
+        match self {
+            Self::Count(total) => {
+                if !value.is_null() {
+                    *total += 1;
+                }
+                Ok(())
+            }
+            Self::SumInt64(total) => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Int32(value) => {
+                    *total = Some(total.unwrap_or(0) + i64::from(value));
+                    Ok(())
+                }
+                StoredValue::Int64(value) => {
+                    *total = Some(total.unwrap_or(0) + value);
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 SUM(int8) does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+            Self::SumFloat64(total) => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Int32(value) => {
+                    *total = Some(total.unwrap_or(0.0) + f64::from(value));
+                    Ok(())
+                }
+                StoredValue::Int64(value) => {
+                    *total = Some(total.unwrap_or(0.0) + value as f64);
+                    Ok(())
+                }
+                StoredValue::Float64(value) => {
+                    *total = Some(total.unwrap_or(0.0) + value);
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 SUM(float8) does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+            Self::Min(current) => {
+                if value.is_null() {
+                    return Ok(());
+                }
+                if current.is_null()
+                    || matches!(compare_values(&value, current)?, Some(Ordering::Less))
+                {
+                    *current = value;
+                }
+                Ok(())
+            }
+            Self::Max(current) => {
+                if value.is_null() {
+                    return Ok(());
+                }
+                if current.is_null()
+                    || matches!(compare_values(&value, current)?, Some(Ordering::Greater))
+                {
+                    *current = value;
+                }
+                Ok(())
+            }
+            Self::BoolAnd(current) => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Boolean(value) => {
+                    *current = Some(current.unwrap_or(true) && value);
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 BOOL_AND does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+            Self::BoolOr(current) => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Boolean(value) => {
+                    *current = Some(current.unwrap_or(false) || value);
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 BOOL_OR does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+            Self::AvgFloat64 { sum, count } => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Int32(value) => {
+                    *sum += f64::from(value);
+                    *count += 1;
+                    Ok(())
+                }
+                StoredValue::Int64(value) => {
+                    *sum += value as f64;
+                    *count += 1;
+                    Ok(())
+                }
+                StoredValue::Float64(value) => {
+                    *sum += value;
+                    *count += 1;
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 AVG(float8) does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+        }
+    }
+
+    fn into_partial_values(self) -> Vec<StoredValue> {
+        match self {
+            Self::Count(total) => vec![StoredValue::Int64(total)],
+            Self::SumInt64(total) => {
+                vec![total.map(StoredValue::Int64).unwrap_or(StoredValue::Null)]
+            }
+            Self::SumFloat64(total) => {
+                vec![total.map(StoredValue::Float64).unwrap_or(StoredValue::Null)]
+            }
+            Self::Min(value) | Self::Max(value) => vec![value],
+            Self::BoolAnd(value) | Self::BoolOr(value) => {
+                vec![value.map(StoredValue::Boolean).unwrap_or(StoredValue::Null)]
+            }
+            Self::AvgFloat64 { sum, count } => {
+                let sum = if count == 0 {
+                    StoredValue::Null
+                } else {
+                    StoredValue::Float64(sum)
+                };
+                vec![sum, StoredValue::Int64(count)]
+            }
+        }
+    }
+}
+
+fn encode_partial_aggregate_row(
+    request: &Db9DagRequest,
+    states: Vec<PartialAggregateState>,
+) -> Result<Db9Row> {
+    let aggregate = request.get_aggregate();
+    if states.len() != aggregate.get_aggregates().len() {
+        return Err(Error::Other(format!(
+            "DB9 partial aggregate state width {} does not match request width {}",
+            states.len(),
+            aggregate.get_aggregates().len()
+        )));
+    }
+
+    let values = states
+        .into_iter()
+        .flat_map(PartialAggregateState::into_partial_values)
+        .collect::<Vec<_>>();
+    let mut expected_types = Vec::new();
+    for spec in aggregate.get_aggregates() {
+        expected_types.extend(spec.get_partial_state_types().iter());
+    }
+    if values.len() != expected_types.len() {
+        return Err(Error::Other(format!(
+            "DB9 partial aggregate encoded {} values for {} state types",
+            values.len(),
+            expected_types.len()
+        )));
+    }
+
+    let mut out = Db9Row::default();
+    for (value, data_type) in values.into_iter().zip(expected_types.into_iter()) {
+        out.mut_values()
+            .push(encode_response_value(value, data_type)?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn partial_aggregate_states_encode_partial_row_layout() {
+    let count_spec = test_db9_aggregate_spec(
+        "count",
+        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)),
+        &[Db9TypeKind::Db9TypeKindInt64],
+    );
+    let sum_spec = test_db9_aggregate_spec(
+        "sum",
+        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)),
+        &[Db9TypeKind::Db9TypeKindInt64],
+    );
+    let avg_spec = test_db9_aggregate_spec(
+        "avg",
+        Some(test_db9_column_expr(1, Db9TypeKind::Db9TypeKindFloat64)),
+        &[
+            Db9TypeKind::Db9TypeKindFloat64,
+            Db9TypeKind::Db9TypeKindInt64,
+        ],
+    );
+    let specs = vec![count_spec.clone(), sum_spec.clone(), avg_spec.clone()];
+    let mut states = specs
+        .iter()
+        .map(PartialAggregateState::new)
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    let rows = vec![
+        StoredRow {
+            values: vec![StoredValue::Int64(5), StoredValue::Float64(1.5)],
+        },
+        StoredRow {
+            values: vec![StoredValue::Null, StoredValue::Float64(2.5)],
+        },
+    ];
+
+    for row in &rows {
+        for (state, spec) in states.iter_mut().zip(specs.iter()) {
+            state.update(spec, row).unwrap();
+        }
+    }
+
+    let encoded = encode_partial_aggregate_row(&test_db9_aggregate_request(specs), states).unwrap();
+
+    assert_eq!(encoded.get_values().len(), 4);
+    assert_eq!(encoded.get_values()[0].get_int64_value(), 1);
+    assert_eq!(encoded.get_values()[1].get_int64_value(), 5);
+    assert_eq!(encoded.get_values()[2].get_float64_value(), 4.0);
+    assert_eq!(encoded.get_values()[3].get_int64_value(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn partial_aggregate_spec_validation_rejects_invalid_avg_layout() {
+    let spec = test_db9_aggregate_spec(
+        "avg",
+        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindFloat64)),
+        &[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindInt64],
+    );
+
+    let err = validate_partial_aggregate_spec(&spec).unwrap_err();
+
+    assert!(err.to_string().contains("AVG"));
+    assert!(err.to_string().contains("not supported yet"));
+}
+
+#[cfg(test)]
+#[test]
+fn partial_aggregate_bool_states_encode_nullable_results() {
+    let bool_and_spec = test_db9_aggregate_spec(
+        "bool_and",
+        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindBoolean)),
+        &[Db9TypeKind::Db9TypeKindBoolean],
+    );
+    let bool_or_spec = test_db9_aggregate_spec(
+        "bool_or",
+        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindBoolean)),
+        &[Db9TypeKind::Db9TypeKindBoolean],
+    );
+    let every_spec = test_db9_aggregate_spec(
+        "every",
+        Some(test_db9_column_expr(1, Db9TypeKind::Db9TypeKindBoolean)),
+        &[Db9TypeKind::Db9TypeKindBoolean],
+    );
+    let specs = vec![
+        bool_and_spec.clone(),
+        bool_or_spec.clone(),
+        every_spec.clone(),
+    ];
+    let mut states = specs
+        .iter()
+        .map(PartialAggregateState::new)
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    let rows = vec![
+        StoredRow {
+            values: vec![StoredValue::Boolean(true), StoredValue::Null],
+        },
+        StoredRow {
+            values: vec![StoredValue::Boolean(false), StoredValue::Boolean(true)],
+        },
+    ];
+
+    for row in &rows {
+        for (state, spec) in states.iter_mut().zip(specs.iter()) {
+            state.update(spec, row).unwrap();
+        }
+    }
+
+    let encoded = encode_partial_aggregate_row(&test_db9_aggregate_request(specs), states).unwrap();
+
+    assert_eq!(encoded.get_values().len(), 3);
+    assert!(!encoded.get_values()[0].get_bool_value());
+    assert!(encoded.get_values()[1].get_bool_value());
+    assert!(encoded.get_values()[2].get_bool_value());
 }
 
 fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
@@ -3665,6 +4132,10 @@ impl<S: Snapshot> Db9DagHandler<S> {
     async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
         record_db9_eval_error(&self.metric_ctx, "validate", self.validate_request())?;
 
+        if self.req.has_aggregate() {
+            return self.handle_partial_aggregate_request().await;
+        }
+
         let limit = record_db9_eval_error(&self.metric_ctx, "limit", self.limit())?;
         let mut out = Db9SelectResponse::default();
         let uses_index_row_fetch = self.uses_index_row_fetch();
@@ -3735,6 +4206,96 @@ impl<S: Snapshot> Db9DagHandler<S> {
             let stats = out.mut_stats();
             stats.set_returned_rows(stats.get_returned_rows() + 1);
         }
+
+        observe_db9_row_totals(
+            &self.metric_ctx,
+            out.get_stats().get_scanned_rows(),
+            out.get_stats().get_returned_rows(),
+        );
+        let data = record_db9_eval_error(
+            &self.metric_ctx,
+            "encode_response",
+            out.write_to_bytes()
+                .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}"))),
+        )?;
+        let mut resp = Response::default();
+        resp.set_data(data);
+        Ok(resp.into())
+    }
+
+    async fn handle_partial_aggregate_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        let aggregate_specs = self
+            .req
+            .get_aggregate()
+            .get_aggregates()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut states = aggregate_specs
+            .iter()
+            .map(PartialAggregateState::new)
+            .collect::<Result<Vec<_>>>()?;
+        let mut out = Db9SelectResponse::default();
+        let uses_index_row_fetch = self.uses_index_row_fetch();
+
+        loop {
+            let next = {
+                let scanner = self.scanner()?;
+                scanner.next().await.map_err(Error::from)
+            };
+            let Some(kv) = record_db9_eval_error(&self.metric_ctx, "scan", next)? else {
+                break;
+            };
+
+            {
+                let stats = out.mut_stats();
+                stats.set_scanned_keys(stats.get_scanned_keys() + 1);
+            }
+
+            let row_bytes = if uses_index_row_fetch {
+                let row_fetch = self.fetch_row_for_index_entry(kv.key(), kv.value()).await;
+                let row_bytes = record_db9_eval_error(&self.metric_ctx, "row_fetch", row_fetch)?;
+                let stats = out.mut_stats();
+                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                row_bytes
+            } else {
+                let stats = out.mut_stats();
+                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                kv.value().to_vec()
+            };
+
+            let row = record_db9_eval_error(
+                &self.metric_ctx,
+                "decode_row",
+                decode_stored_row(&row_bytes),
+            )?;
+            {
+                let stats = out.mut_stats();
+                stats.set_decoded_rows(stats.get_decoded_rows() + 1);
+            }
+
+            if self.req.has_selection()
+                && !record_db9_eval_error(
+                    &self.metric_ctx,
+                    "selection",
+                    row_matches_selection(self.req.get_selection(), &row),
+                )?
+            {
+                continue;
+            }
+
+            for (state, spec) in states.iter_mut().zip(aggregate_specs.iter()) {
+                record_db9_eval_error(&self.metric_ctx, "aggregate", state.update(spec, &row))?;
+            }
+        }
+
+        out.mut_rows().push(record_db9_eval_error(
+            &self.metric_ctx,
+            "aggregate_projection",
+            encode_partial_aggregate_row(&self.req, states),
+        )?);
+        let stats = out.mut_stats();
+        stats.set_returned_rows(stats.get_returned_rows() + 1);
 
         observe_db9_row_totals(
             &self.metric_ctx,
