@@ -1150,7 +1150,7 @@ impl Shard {
             }
             *self.compaction_priority.write().unwrap() = if !is_columnar {
                 Some(CompactionPriority::Major {
-                    score: f64::MAX,
+                    score: 2.0,
                     is_manual: true,
                 })
             } else {
