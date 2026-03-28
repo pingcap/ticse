@@ -43,6 +43,7 @@ use tikv_util::{
     sys::thread::ThreadBuildWrapper, time::Instant,
 };
 use tokio::sync::mpsc;
+use tracker::with_tls_tracker;
 
 use crate::{
     EXTRA_CF,
@@ -95,6 +96,28 @@ const MAX_SKIP_L1_TABLES: usize = 16;
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
+
+fn collect_request_source_compaction_input_bytes(delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    with_tls_tracker(|tracker| {
+        tracker.metrics.compaction_input_bytes =
+            tracker.metrics.compaction_input_bytes.saturating_add(delta);
+    });
+}
+
+fn collect_request_source_compaction_output_bytes(delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    with_tls_tracker(|tracker| {
+        tracker.metrics.compaction_output_bytes = tracker
+            .metrics
+            .compaction_output_bytes
+            .saturating_add(delta);
+    });
+}
 
 #[derive(Default, Eq, PartialEq, Hash, Clone)]
 pub struct RemoteCompactor {
@@ -4107,6 +4130,11 @@ async fn compact_destroy_range(
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
+    collect_request_source_compaction_input_bytes(
+        table_files
+            .values()
+            .fold(0u64, |acc, file| acc.saturating_add(file.size())),
+    );
 
     let mut destroy = pb::TableChange::new();
     let mut deletes = vec![];
@@ -4184,6 +4212,7 @@ async fn compact_destroy_range(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        collect_request_source_compaction_output_bytes(data.len() as u64);
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -4254,6 +4283,11 @@ async fn compact_destroy_range_for_columnar(
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
+    collect_request_source_compaction_input_bytes(
+        columnar_files
+            .values()
+            .fold(0u64, |acc, file| acc.saturating_add(file.size())),
+    );
 
     let schema_file = {
         let file = load_table_files(
@@ -4380,6 +4414,11 @@ async fn compact_truncate_ts(
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
+    collect_request_source_compaction_input_bytes(
+        table_files
+            .values()
+            .fold(0u64, |acc, file| acc.saturating_add(file.size())),
+    );
 
     let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
@@ -4457,6 +4496,7 @@ async fn compact_truncate_ts(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        collect_request_source_compaction_output_bytes(data.len() as u64);
 
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
@@ -4517,6 +4557,11 @@ async fn compact_truncate_ts_for_columnar(
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
+    collect_request_source_compaction_input_bytes(
+        columnar_files
+            .values()
+            .fold(0u64, |acc, file| acc.saturating_add(file.size())),
+    );
 
     let schema_file = {
         let file = load_table_files(
@@ -4636,6 +4681,11 @@ async fn compact_trim_over_bound(
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
+    collect_request_source_compaction_input_bytes(
+        table_files
+            .values()
+            .fold(0u64, |acc, file| acc.saturating_add(file.size())),
+    );
 
     let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
@@ -4710,6 +4760,7 @@ async fn compact_trim_over_bound(
             let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        collect_request_source_compaction_output_bytes(data.len() as u64);
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
             dfs_clone
@@ -4769,6 +4820,11 @@ async fn compact_trim_over_bound_for_columnar(
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
+    collect_request_source_compaction_input_bytes(
+        columnar_files
+            .values()
+            .fold(0u64, |acc, file| acc.saturating_add(file.size())),
+    );
 
     let schema_file = {
         let file = load_table_files(
@@ -5004,6 +5060,7 @@ fn persist_columnar_file(
 ) {
     let id = builder.file_id;
     let (buf, meta_offset) = builder.build();
+    collect_request_source_compaction_output_bytes(buf.len() as u64);
     let columnar_create = new_columnar_create_pb(
         id,
         target_lvl,

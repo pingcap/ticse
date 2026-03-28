@@ -64,8 +64,8 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 use tracker::{
-    TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx,
-    set_tls_tracker_token,
+    GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
+    set_tls_trace_ctx, set_tls_tracker_token,
 };
 use txn_types::TimeStamp;
 
@@ -1469,6 +1469,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             };
             collect_request_source_scan_details(&request_source, tag.get_str(), &statistics);
             collect_request_source_scan_kv_bytes(&request_source, tag.get_str(), &statistics);
+            GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
+                collect_request_source_tracker_metrics(
+                    &tracker.req_info.request_source,
+                    tag.get_str(),
+                    &tracker.metrics,
+                );
+            });
             tls_collect_scan_details(tag.get_str(), &statistics);
             let elapsed = timer.saturating_elapsed();
             slow_log!(

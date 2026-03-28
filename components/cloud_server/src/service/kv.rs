@@ -49,6 +49,7 @@ use tikv::{
         },
         kv::Engine,
         lock_manager::LockManager,
+        metrics::collect_request_source_tracker_metrics,
     },
 };
 use tikv_kv::StageLatencyStats;
@@ -1867,6 +1868,7 @@ fn future_get<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        emit_request_source_tracker_metrics(tracker, Some(RequestType::KvGet.as_str()));
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
@@ -1891,6 +1893,16 @@ fn set_time_detail(
     time_detail_v2.set_kv_read_wall_time_ns(duration_ns);
     time_detail_v2.set_wait_wall_time_ns(stats.wait_wall_time_ns);
     time_detail_v2.set_process_wall_time_ns(stats.process_wall_time_ns);
+}
+
+fn emit_request_source_tracker_metrics(tracker: tracker::TrackerToken, req: Option<&str>) {
+    GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+        collect_request_source_tracker_metrics(
+            &tracker.req_info.request_source,
+            req.unwrap_or_else(|| tracker.req_info.request_type.as_str()),
+            &tracker.metrics,
+        );
+    });
 }
 
 fn future_scan<L: LockManager, F: KvFormat>(
@@ -1962,6 +1974,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        emit_request_source_tracker_metrics(tracker, Some(RequestType::KvScan.as_str()));
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
@@ -2023,6 +2036,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                 }
             }
         }
+        emit_request_source_tracker_metrics(tracker, Some(RequestType::KvBatchGet.as_str()));
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
@@ -2068,6 +2082,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
+        emit_request_source_tracker_metrics(tracker, Some(RequestType::KvScanLock.as_str()));
         GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
@@ -2179,6 +2194,7 @@ macro_rules! txn_command_future {
 
             Box::pin(async move {
                 defer!{{
+                    emit_request_source_tracker_metrics($tracker, None);
                     GLOBAL_TRACKERS.remove($tracker);
                 }};
                 let $v = match res {

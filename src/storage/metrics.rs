@@ -11,6 +11,7 @@ use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
 use raftstore::store::{ReadStats, util::build_key_range};
+use tracker::RequestMetrics;
 
 use crate::{
     coprocessor::metrics::COPR_REQUEST_SOURCE_SCAN_DETAILS,
@@ -129,6 +130,44 @@ pub fn collect_request_source_scan_kv_bytes(source: &str, req: &str, stats: &Sta
         REQUEST_SOURCE_SCAN_KV_BYTES
             .with_label_values(&[source, req, "processed"])
             .inc_by(stats.processed_size as u64);
+    }
+}
+
+pub fn collect_request_source_tracker_metrics(source: &str, req: &str, metrics: &RequestMetrics) {
+    if metrics.block_read_count > 0 {
+        REQUEST_SOURCE_SSTABLE_BLOCK_READ
+            .with_label_values(&[source, req])
+            .inc_by(metrics.block_read_count);
+    }
+    if metrics.block_read_byte > 0 {
+        REQUEST_SOURCE_SSTABLE_BLOCK_READ_BYTES
+            .with_label_values(&[source, req])
+            .inc_by(metrics.block_read_byte);
+    }
+    if metrics.memtable_put_batch_count > 0 {
+        REQUEST_SOURCE_MEMTABLE_PUT
+            .with_label_values(&[source, req, "batch"])
+            .inc_by(metrics.memtable_put_batch_count);
+    }
+    if metrics.memtable_put_entry_count > 0 {
+        REQUEST_SOURCE_MEMTABLE_PUT
+            .with_label_values(&[source, req, "entry"])
+            .inc_by(metrics.memtable_put_entry_count);
+    }
+    if metrics.memtable_put_bytes > 0 {
+        REQUEST_SOURCE_MEMTABLE_WRITE_BYTES
+            .with_label_values(&[source, req])
+            .inc_by(metrics.memtable_put_bytes);
+    }
+    if metrics.compaction_input_bytes > 0 {
+        REQUEST_SOURCE_COMPACTION_BYTES
+            .with_label_values(&[source, req, "input"])
+            .inc_by(metrics.compaction_input_bytes);
+    }
+    if metrics.compaction_output_bytes > 0 {
+        REQUEST_SOURCE_COMPACTION_BYTES
+            .with_label_values(&[source, req, "output"])
+            .inc_by(metrics.compaction_output_bytes);
     }
 }
 
@@ -613,6 +652,36 @@ lazy_static! {
     pub static ref REQUEST_SOURCE_SCAN_KV_BYTES: IntCounterVec = register_int_counter_vec!(
         "tikv_request_source_scan_kv_bytes_total",
         "Total scanned key-value bytes by request source",
+        &["source", "req", "kind"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_SSTABLE_BLOCK_READ: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_sstable_block_read_total",
+        "Total SSTable block reads by request source",
+        &["source", "req"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_SSTABLE_BLOCK_READ_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_sstable_block_read_bytes_total",
+        "Total SSTable block read bytes by request source",
+        &["source", "req"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_MEMTABLE_PUT: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_memtable_put_total",
+        "Total memtable put operations by request source",
+        &["source", "req", "kind"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_MEMTABLE_WRITE_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_memtable_write_bytes_total",
+        "Total memtable write bytes by request source",
+        &["source", "req"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_COMPACTION_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_compaction_bytes_total",
+        "Total compaction input/output bytes by request source",
         &["source", "req", "kind"]
     )
     .unwrap();

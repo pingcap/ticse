@@ -99,6 +99,7 @@ pub struct RequestInfo {
     pub start_ts: u64,
     pub task_id: u64,
     pub resource_group_tag: Vec<u8>,
+    pub request_source: String,
     pub request_type: RequestType,
     pub is_remote: bool,
 }
@@ -110,6 +111,7 @@ impl RequestInfo {
             start_ts,
             task_id: ctx.get_task_id(),
             resource_group_tag: ctx.get_resource_group_tag().to_vec(),
+            request_source: ctx.get_request_source().to_owned(),
             request_type,
             is_remote: false,
         }
@@ -139,6 +141,33 @@ pub enum RequestType {
     CoprocessorDag,
     CoprocessorAnalyze,
     CoprocessorChecksum,
+}
+
+impl RequestType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RequestType::Unknown => "unknown",
+            RequestType::KvGet => "get",
+            RequestType::KvBatchGet => "batch_get",
+            RequestType::KvBatchGetCommand => "batch_get_command",
+            RequestType::KvScan => "scan",
+            RequestType::KvScanLock => "scan_lock",
+            RequestType::KvPrewrite => "prewrite",
+            RequestType::KvCommit => "commit",
+            RequestType::KvPessimisticLock => "acquire_pessimistic_lock",
+            RequestType::KvCheckTxnStatus => "check_txn_status",
+            RequestType::KvCheckSecondaryLocks => "check_secondary_locks",
+            RequestType::KvCleanup => "cleanup",
+            RequestType::KvResolveLock => "resolve_lock",
+            RequestType::KvTxnHeartBeat => "txn_heart_beat",
+            RequestType::KvRollback => "rollback",
+            RequestType::KvPessimisticRollback => "pessimistic_rollback",
+            RequestType::KvFlashbackToVersion => "flashback_to_version",
+            RequestType::CoprocessorDag => "dag",
+            RequestType::CoprocessorAnalyze => "analyze",
+            RequestType::CoprocessorChecksum => "checksum",
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -182,4 +211,9 @@ pub struct RequestMetrics {
     pub apply_write_wal_nanos: u64,
     pub apply_write_memtable_nanos: u64,
     pub kv_engine_cache_miss: u64,
+    pub memtable_put_batch_count: u64,
+    pub memtable_put_entry_count: u64,
+    pub memtable_put_bytes: u64,
+    pub compaction_input_bytes: u64,
+    pub compaction_output_bytes: u64,
 }

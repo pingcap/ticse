@@ -12,6 +12,7 @@ use tikv::{
         errors::{extract_key_error, extract_region_error},
         kv::{Engine, Statistics},
         lock_manager::LockManager,
+        metrics::collect_request_source_tracker_metrics,
     },
 };
 use tikv_util::{
@@ -222,6 +223,13 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         // This error can only cause by readpool busy.
         let res = res.await;
         for tracker in trackers {
+            GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+                collect_request_source_tracker_metrics(
+                    &tracker.req_info.request_source,
+                    RequestType::KvBatchGetCommand.as_str(),
+                    &tracker.metrics,
+                );
+            });
             GLOBAL_TRACKERS.remove(tracker);
         }
         if let Some(e) = extract_region_error(&res) {

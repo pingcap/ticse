@@ -11,6 +11,7 @@ use std::{
 };
 
 use bytes::{Buf, BytesMut};
+use tracker::with_tls_tracker;
 
 use super::arena::*;
 use crate::{
@@ -326,6 +327,18 @@ impl SkipListCore {
             }
         }
         let data_size = batch.buf.len() + batch.entries.len() * AVG_NODE_SIZE;
+        with_tls_tracker(|tracker| {
+            tracker.metrics.memtable_put_batch_count =
+                tracker.metrics.memtable_put_batch_count.saturating_add(1);
+            tracker.metrics.memtable_put_entry_count = tracker
+                .metrics
+                .memtable_put_entry_count
+                .saturating_add(batch.entries.len() as u64);
+            tracker.metrics.memtable_put_bytes = tracker
+                .metrics
+                .memtable_put_bytes
+                .saturating_add(data_size as u64);
+        });
         // NOTE: user_data_size is not accurate when there are delete entries. So there
         // is a possibility of `self.is_empty() == true` but `self.size() > 0`.
         self.user_data_size

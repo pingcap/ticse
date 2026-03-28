@@ -2,13 +2,13 @@
 
 use std::marker::PhantomData;
 
+use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
 use pd_client::BucketMeta;
 use protobuf::Message;
 use tikv_kv::Engine;
 use tikv_util::time::{self, Duration, Instant};
 use tipb::ResourceGroupTag;
-use ::tracker::with_tls_tracker;
 use txn_types::Key;
 
 use super::metrics::*;
@@ -16,7 +16,10 @@ use crate::{
     coprocessor::*,
     storage::{
         Statistics,
-        metrics::{collect_request_source_scan_details, collect_request_source_scan_kv_bytes},
+        metrics::{
+            collect_request_source_scan_details, collect_request_source_scan_kv_bytes,
+            collect_request_source_tracker_metrics,
+        },
     },
 };
 
@@ -391,6 +394,13 @@ impl<E: Engine> Tracker<E> {
             self.req_tag.get_str(),
             &total_storage_stats,
         );
+        with_tls_tracker(|tracker| {
+            collect_request_source_tracker_metrics(
+                request_source,
+                self.req_tag.get_str(),
+                &tracker.metrics,
+            );
+        });
 
         tls_collect_scan_details(self.req_tag, &total_storage_stats);
 
