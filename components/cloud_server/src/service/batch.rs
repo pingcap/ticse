@@ -8,11 +8,10 @@ use tikv::{
         service::{GrpcRequestDuration, MeasuredSingleResponse, batch_commands_response},
     },
     storage::{
-        ResponseBatchConsumer, Result, Storage,
+        ResponseBatchConsumer, Result, Storage, collect_request_source_tracker_metrics,
         errors::{extract_key_error, extract_region_error},
         kv::{Engine, Statistics},
         lock_manager::LockManager,
-        metrics::collect_request_source_tracker_metrics,
     },
 };
 use tikv_util::{

@@ -42,14 +42,13 @@ use tikv::{
     forward_duplex, forward_unary,
     server::{Proxy, load_statistics::ThreadLoadPool, metrics::*},
     storage::{
-        SecondaryLocksStatus, Storage, TxnStatus,
+        SecondaryLocksStatus, Storage, TxnStatus, collect_request_source_tracker_metrics,
         errors::{
             extract_committed, extract_key_error, extract_key_errors, extract_region_error,
             map_kv_pairs,
         },
         kv::Engine,
         lock_manager::LockManager,
-        metrics::collect_request_source_tracker_metrics,
     },
 };
 use tikv_kv::StageLatencyStats;
