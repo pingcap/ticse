@@ -1483,6 +1483,18 @@ fn extended_math_functions_match_server_semantics() {
         StoredValue::Int64(3)
     );
     assert_eq!(
+        eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
+        StoredValue::Int32(-1)
+    );
+    assert_eq!(
+        eval_sign_function("sign", vec![StoredValue::Int64(0)]).unwrap(),
+        StoredValue::Int32(0)
+    );
+    assert_eq!(
+        eval_sign_function("sign", vec![StoredValue::Float64(2.5)]).unwrap(),
+        StoredValue::Int32(1)
+    );
+    assert_eq!(
         eval_pi_function("pi", vec![]).unwrap(),
         StoredValue::Float64(std::f64::consts::PI)
     );
@@ -2457,6 +2469,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
             eval_float64_unary_math_function(&function_name, args, |value| value.log10())
         }
         "mod" => eval_mod_function(&function_name, args),
+        "sign" => eval_sign_function(&function_name, args),
         "degrees" => {
             eval_float64_unary_math_function(&function_name, args, |value| value.to_degrees())
         }
@@ -3273,6 +3286,29 @@ fn eval_mod_function(function_name: &str, args: Vec<StoredValue>) -> Result<Stor
         (StoredValue::Float64(left), StoredValue::Float64(right)) => {
             Ok(StoredValue::Float64(left % right))
         }
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+fn eval_sign_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    match args.into_iter().next().unwrap() {
+        StoredValue::Int32(value) => Ok(StoredValue::Int32(value.signum())),
+        StoredValue::Int64(value) => Ok(StoredValue::Int32(value.signum() as i32)),
+        StoredValue::Float64(value) => Ok(StoredValue::Int32(if value > 0.0 {
+            1
+        } else if value < 0.0 {
+            -1
+        } else {
+            0
+        })),
         _ => Ok(StoredValue::Null),
     }
 }
