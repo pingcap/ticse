@@ -134,6 +134,53 @@ pub fn collect_request_source_scan_kv_bytes(source: &str, req: &str, stats: &Sta
 }
 
 pub fn collect_request_source_tracker_metrics(source: &str, req: &str, metrics: &RequestMetrics) {
+    let stage_nanos = [
+        (
+            "send_proposal",
+            metrics
+                .wf_send_proposal_nanos
+                .saturating_sub(metrics.wf_send_to_queue_nanos),
+        ),
+        (
+            "persist_log",
+            metrics
+                .wf_persist_log_nanos
+                .saturating_sub(metrics.wf_send_to_queue_nanos),
+        ),
+        ("before_write", metrics.wf_before_write_nanos),
+        ("write_end", metrics.wf_write_end_nanos),
+        ("kvdb_end", metrics.wf_kvdb_end_nanos),
+        (
+            "commit_log",
+            metrics
+                .wf_commit_log_nanos
+                .saturating_sub(metrics.wf_batch_wait_nanos),
+        ),
+        ("store_write_wal", metrics.store_write_wal_nanos),
+        ("store_write_memtable", metrics.store_write_memtable_nanos),
+        ("store_time", metrics.store_time_nanos),
+        (
+            "apply_log",
+            metrics
+                .apply_time_nanos
+                .saturating_sub(metrics.apply_wait_nanos),
+        ),
+        ("apply_write_wal", metrics.apply_write_wal_nanos),
+        ("apply_write_memtable", metrics.apply_write_memtable_nanos),
+    ];
+    for (stage, value) in stage_nanos {
+        if value == 0 {
+            continue;
+        }
+        REQUEST_SOURCE_WRITE_STAGE_NANOS
+            .with_label_values(&[source, req, stage])
+            .inc_by(value);
+    }
+    if metrics.kv_engine_cache_miss > 0 {
+        REQUEST_SOURCE_CACHE_MISS
+            .with_label_values(&[source, req])
+            .inc_by(metrics.kv_engine_cache_miss);
+    }
     if metrics.block_read_count > 0 {
         REQUEST_SOURCE_SSTABLE_BLOCK_READ
             .with_label_values(&[source, req])
@@ -683,6 +730,18 @@ lazy_static! {
         "tikv_request_source_compaction_bytes_total",
         "Total compaction input/output bytes by request source",
         &["source", "req", "kind"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_WRITE_STAGE_NANOS: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_write_stage_nanos_total",
+        "Total write-stage nanoseconds by request source",
+        &["source", "req", "stage"]
+    )
+    .unwrap();
+    pub static ref REQUEST_SOURCE_CACHE_MISS: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_cache_miss_total",
+        "Total KV engine cache misses by request source",
+        &["source", "req"]
     )
     .unwrap();
     pub static ref KV_COMMAND_KEYWRITE_HISTOGRAM: HistogramVec = register_histogram_vec!(
