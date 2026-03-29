@@ -1,6 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, collections::HashMap, convert::TryFrom};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    convert::{TryFrom, TryInto},
+};
 
 use api_version::{ApiV1, ApiV2};
 use async_trait::async_trait;
@@ -8,9 +12,9 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
     coprocessor::Response,
     db9_coprocessor::{
-        Db9AggregateMode, Db9BinaryOp, Db9CastExpr, Db9DagRequest, Db9Expr,
-        Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row,
-        Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
+        Db9AggregateMode, Db9BinaryOp, Db9CastExpr, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr,
+        Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind,
+        Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
     },
 };
 use protobuf::Message;
@@ -895,7 +899,11 @@ fn test_db9_func_call(function_name: &str, args: Vec<Db9Expr>) -> Db9FuncCallExp
 }
 
 #[cfg(test)]
-fn test_db9_func_expr(function_name: &str, return_kind: Db9TypeKind, args: Vec<Db9Expr>) -> Db9Expr {
+fn test_db9_func_expr(
+    function_name: &str,
+    return_kind: Db9TypeKind,
+    args: Vec<Db9Expr>,
+) -> Db9Expr {
     let mut expr = Db9Expr::default();
     expr.set_return_type(test_db9_type(return_kind));
     expr.set_func_call(test_db9_func_call(function_name, args));
@@ -1360,7 +1368,10 @@ fn cast_expr_supports_text_and_identity_targets() {
         test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
         Db9TypeKind::Db9TypeKindText,
     );
-    assert_eq!(eval_expr(&cast_to_text, &row).unwrap(), StoredValue::Text("42".to_owned()));
+    assert_eq!(
+        eval_expr(&cast_to_text, &row).unwrap(),
+        StoredValue::Text("42".to_owned())
+    );
 
     let identity_cast = test_db9_cast_expr(
         test_db9_func_expr(
@@ -1441,6 +1452,20 @@ fn interval_datetime_functions_cover_defaults_nulls_and_reverse_order() {
         )
         .unwrap(),
         StoredValue::Null
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Text("2024-05-01 08:00:00".to_owned()),
+                StoredValue::Text("2024-03-15 12:34:56.789".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 1,
+            millis: 1_452_303_211,
+        })
     );
 }
 
@@ -1743,15 +1768,15 @@ fn extended_math_functions_match_server_semantics() {
     );
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
-        StoredValue::Int32(-1)
+        StoredValue::Float64(-1.0)
     );
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int64(0)]).unwrap(),
-        StoredValue::Int32(0)
+        StoredValue::Float64(0.0)
     );
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Float64(2.5)]).unwrap(),
-        StoredValue::Int32(1)
+        StoredValue::Float64(1.0)
     );
     assert_eq!(
         eval_pi_function("pi", vec![]).unwrap(),
@@ -1834,7 +1859,7 @@ fn extended_math_functions_match_server_semantics() {
     assert_float(acos, 0.0);
     assert_float(atan, 0.0);
     assert_float(atan2, std::f64::consts::FRAC_PI_4);
-    assert!(matches!(hashtext, StoredValue::Int32(_)));
+    assert_eq!(hashtext, StoredValue::Int32(-1_870_292_951));
     assert_eq!(width_bucket, StoredValue::Int32(3));
 }
 
@@ -3511,9 +3536,11 @@ fn eval_float64_unary_math_function<F>(
 where
     F: FnOnce(f64) -> f64,
 {
-    eval_unary_function(function_name, args, |value| match numeric_value_as_f64(value)? {
-        Some(value) => Ok(StoredValue::Float64(f(value))),
-        None => Ok(StoredValue::Null),
+    eval_unary_function(function_name, args, |value| {
+        match numeric_value_as_f64(value)? {
+            Some(value) => Ok(StoredValue::Float64(f(value))),
+            None => Ok(StoredValue::Null),
+        }
     })
 }
 
@@ -3580,15 +3607,37 @@ fn eval_sign_function(function_name: &str, args: Vec<StoredValue>) -> Result<Sto
     }
 
     match args.into_iter().next().unwrap() {
-        StoredValue::Int32(value) => Ok(StoredValue::Int32(value.signum())),
-        StoredValue::Int64(value) => Ok(StoredValue::Int32(value.signum() as i32)),
-        StoredValue::Float64(value) => Ok(StoredValue::Int32(if value > 0.0 {
+        StoredValue::Int32(value) => Ok(StoredValue::Float64(if value > 0 {
             1
-        } else if value < 0.0 {
+        } else if value < 0 {
             -1
         } else {
             0
+        } as f64)),
+        StoredValue::Int64(value) => Ok(StoredValue::Float64(if value > 0 {
+            1
+        } else if value < 0 {
+            -1
+        } else {
+            0
+        } as f64)),
+        StoredValue::Float64(value) => Ok(StoredValue::Float64(if value > 0.0 {
+            1.0
+        } else if value < 0.0 {
+            -1.0
+        } else {
+            0.0
         })),
+        StoredValue::Numeric(value) => {
+            let sign = if stored_decimal_is_zero(&value) {
+                "0"
+            } else if value.negative {
+                "-1"
+            } else {
+                "1"
+            };
+            Ok(StoredValue::Numeric(parse_stored_decimal(sign)?))
+        }
         _ => Ok(StoredValue::Null),
     }
 }
@@ -3616,13 +3665,120 @@ fn eval_hashtext_function(function_name: &str, args: Vec<StoredValue>) -> Result
         let text = match value {
             StoredValue::Text(text) => text,
             StoredValue::Null => return Ok(StoredValue::Null),
-            other => stored_value_to_string(&other)?,
+            _ => return Ok(StoredValue::Null),
         };
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut hasher);
-        Ok(StoredValue::Int32(hasher.finish() as i32))
+        Ok(StoredValue::Int32(pg_hash_bytes(text.as_bytes()) as i32))
     })
+}
+
+fn pg_hash_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(4);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(6);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(8);
+    *b = b.wrapping_add(*a);
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(16);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(19);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(4);
+    *b = b.wrapping_add(*a);
+}
+
+fn pg_hash_final(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(14));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(11));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(25));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(16));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(4));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(14));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(24));
+}
+
+fn pg_hash_bytes(bytes: &[u8]) -> u32 {
+    let len = bytes.len() as u32;
+    let mut a = 0x9e37_79b9_u32.wrapping_add(len).wrapping_add(3_923_095);
+    let mut b = a;
+    let mut c = a;
+    let mut offset = 0usize;
+    let mut remaining = bytes.len();
+
+    while remaining >= 12 {
+        a = a.wrapping_add(u32::from_le_bytes(
+            bytes[offset..offset + 4].try_into().unwrap(),
+        ));
+        b = b.wrapping_add(u32::from_le_bytes(
+            bytes[offset + 4..offset + 8].try_into().unwrap(),
+        ));
+        c = c.wrapping_add(u32::from_le_bytes(
+            bytes[offset + 8..offset + 12].try_into().unwrap(),
+        ));
+        pg_hash_mix(&mut a, &mut b, &mut c);
+        offset += 12;
+        remaining -= 12;
+    }
+
+    let tail = &bytes[offset..];
+    match remaining {
+        11 => c = c.wrapping_add((tail[10] as u32) << 24),
+        _ => {}
+    }
+    match remaining {
+        10 | 11 => c = c.wrapping_add((tail[9] as u32) << 16),
+        _ => {}
+    }
+    match remaining {
+        9..=11 => c = c.wrapping_add((tail[8] as u32) << 8),
+        _ => {}
+    }
+    match remaining {
+        8..=11 => b = b.wrapping_add((tail[7] as u32) << 24),
+        _ => {}
+    }
+    match remaining {
+        7..=11 => b = b.wrapping_add((tail[6] as u32) << 16),
+        _ => {}
+    }
+    match remaining {
+        6..=11 => b = b.wrapping_add((tail[5] as u32) << 8),
+        _ => {}
+    }
+    match remaining {
+        5..=11 => b = b.wrapping_add(tail[4] as u32),
+        _ => {}
+    }
+    match remaining {
+        4..=11 => a = a.wrapping_add((tail[3] as u32) << 24),
+        _ => {}
+    }
+    match remaining {
+        3..=11 => a = a.wrapping_add((tail[2] as u32) << 16),
+        _ => {}
+    }
+    match remaining {
+        2..=11 => a = a.wrapping_add((tail[1] as u32) << 8),
+        _ => {}
+    }
+    if remaining >= 1 {
+        a = a.wrapping_add(tail[0] as u32);
+    }
+
+    pg_hash_final(&mut a, &mut b, &mut c);
+    c
 }
 
 fn eval_width_bucket_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -3765,7 +3921,9 @@ fn eval_date_part_function(function_name: &str, args: Vec<StoredValue>) -> Resul
                 }
             }
         }
-        StoredValue::Interval(interval) => extract_interval_date_part(function_name, &field, &interval)?,
+        StoredValue::Interval(interval) => {
+            extract_interval_date_part(function_name, &field, &interval)?
+        }
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
@@ -3927,10 +4085,7 @@ fn eval_to_timestamp_function(function_name: &str, args: Vec<StoredValue>) -> Re
     Ok(StoredValue::Timestamp(dt.timestamp_millis()))
 }
 
-fn eval_make_interval_function(
-    function_name: &str,
-    args: Vec<StoredValue>,
-) -> Result<StoredValue> {
+fn eval_make_interval_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     if args.len() > 7 {
         return Err(Error::Other(format!(
             "DB9 function '{}' accepts at most 7 args, got {}",
@@ -3978,17 +4133,37 @@ fn eval_make_interval_function(
         })?;
 
     let mut millis = 0_i64;
-    millis = checked_add_interval_millis(function_name, millis, i64::from(weeks), 7 * 24 * 60 * 60 * 1000, "weeks")?;
-    millis = checked_add_interval_millis(function_name, millis, i64::from(days), 24 * 60 * 60 * 1000, "days")?;
-    millis = checked_add_interval_millis(function_name, millis, i64::from(hours), 60 * 60 * 1000, "hours")?;
-    millis = checked_add_interval_millis(function_name, millis, i64::from(mins), 60 * 1000, "mins")?;
+    millis = checked_add_interval_millis(
+        function_name,
+        millis,
+        i64::from(weeks),
+        7 * 24 * 60 * 60 * 1000,
+        "weeks",
+    )?;
+    millis = checked_add_interval_millis(
+        function_name,
+        millis,
+        i64::from(days),
+        24 * 60 * 60 * 1000,
+        "days",
+    )?;
+    millis = checked_add_interval_millis(
+        function_name,
+        millis,
+        i64::from(hours),
+        60 * 60 * 1000,
+        "hours",
+    )?;
+    millis =
+        checked_add_interval_millis(function_name, millis, i64::from(mins), 60 * 1000, "mins")?;
     millis = millis
         .checked_add(seconds_to_interval_millis(function_name, seconds)?)
-        .ok_or_else(|| {
-            Error::Other(format!("DB9 function '{}' secs overflowed", function_name))
-        })?;
+        .ok_or_else(|| Error::Other(format!("DB9 function '{}' secs overflowed", function_name)))?;
 
-    Ok(StoredValue::Interval(StoredIntervalValue { months, millis }))
+    Ok(StoredValue::Interval(StoredIntervalValue {
+        months,
+        millis,
+    }))
 }
 
 fn eval_age_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -4007,25 +4182,11 @@ fn eval_age_function(function_name: &str, args: Vec<StoredValue>) -> Result<Stor
     let end_ts = stored_value_to_naive_datetime(function_name, &args[0])?;
     let start_ts = stored_value_to_naive_datetime(function_name, &args[1])?;
 
-    let (end_ts, start_ts, sign) = if end_ts >= start_ts {
-        (end_ts, start_ts, 1i32)
-    } else {
-        (start_ts, end_ts, -1i32)
-    };
-
-    let mut months = (end_ts.date().year() - start_ts.date().year()) * 12
-        + (end_ts.date().month() as i32 - start_ts.date().month() as i32);
-    if (end_ts.date().day(), end_ts.time()) < (start_ts.date().day(), start_ts.time()) {
-        months -= 1;
-    }
-
-    let anchor = add_months(start_ts, months)?;
-    let millis = (end_ts - anchor).num_milliseconds();
-
-    Ok(StoredValue::Interval(StoredIntervalValue {
-        months: sign * months,
-        millis: i64::from(sign) * millis,
-    }))
+    Ok(StoredValue::Interval(age_interval(
+        function_name,
+        end_ts,
+        start_ts,
+    )?))
 }
 
 fn eval_to_char_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -4213,7 +4374,10 @@ fn stored_value_to_naive_datetime(
             .timestamp_millis_opt(*ts)
             .single()
             .ok_or_else(|| {
-                Error::Other(format!("DB9 function '{}' received invalid timestamp", function_name))
+                Error::Other(format!(
+                    "DB9 function '{}' received invalid timestamp",
+                    function_name
+                ))
             })
             .map(|dt| dt.naive_utc()),
         StoredValue::Date(days) => {
@@ -4221,7 +4385,10 @@ fn stored_value_to_naive_datetime(
             Utc.timestamp_millis_opt(ts)
                 .single()
                 .ok_or_else(|| {
-                    Error::Other(format!("DB9 function '{}' received invalid date", function_name))
+                    Error::Other(format!(
+                        "DB9 function '{}' received invalid date",
+                        function_name
+                    ))
                 })
                 .map(|dt| dt.naive_utc())
         }
@@ -4256,16 +4423,159 @@ fn days_in_month(year: i32, month: u32) -> Result<u32> {
     Ok(last_of_month.day())
 }
 
-fn add_months(dt: chrono::NaiveDateTime, months: i32) -> Result<chrono::NaiveDateTime> {
-    let date = dt.date();
-    let total_months = date.year() * 12 + date.month0() as i32 + months;
-    let year = total_months.div_euclid(12);
-    let month0 = total_months.rem_euclid(12) as u32;
-    let month = month0 + 1;
-    let day = date.day().min(days_in_month(year, month)?);
-    let new_date = chrono::NaiveDate::from_ymd_opt(year, month, day)
-        .ok_or_else(|| Error::Other("invalid DB9 date after month addition".to_owned()))?;
-    Ok(new_date.and_time(dt.time()))
+fn age_interval(
+    function_name: &str,
+    left: chrono::NaiveDateTime,
+    right: chrono::NaiveDateTime,
+) -> Result<StoredIntervalValue> {
+    let (left_year, left_month, left_day, left_hour, left_min, left_sec, left_usec) =
+        datetime_fields(left);
+    let (right_year, right_month, right_day, right_hour, right_min, right_sec, right_usec) =
+        datetime_fields(right);
+
+    let reverse = left < right;
+    let mut years = left_year - right_year;
+    let mut months = left_month - right_month;
+    let mut days = left_day - right_day;
+    let mut hours = left_hour - right_hour;
+    let mut minutes = left_min - right_min;
+    let mut seconds = left_sec - right_sec;
+    let mut usecs = left_usec - right_usec;
+
+    if reverse {
+        years = -years;
+        months = -months;
+        days = -days;
+        hours = -hours;
+        minutes = -minutes;
+        seconds = -seconds;
+        usecs = -usecs;
+    }
+
+    while usecs < 0 {
+        usecs += 1_000_000;
+        seconds -= 1;
+    }
+    while seconds < 0 {
+        seconds += 60;
+        minutes -= 1;
+    }
+    while minutes < 0 {
+        minutes += 60;
+        hours -= 1;
+    }
+    while hours < 0 {
+        hours += 24;
+        days -= 1;
+    }
+    while days < 0 {
+        let borrow_days = if reverse {
+            days_in_month(left_year, left_month as u32)?
+        } else {
+            days_in_month(right_year, right_month as u32)?
+        };
+        days += borrow_days as i32;
+        months -= 1;
+    }
+    while months < 0 {
+        months += 12;
+        years -= 1;
+    }
+
+    if reverse {
+        years = -years;
+        months = -months;
+        days = -days;
+        hours = -hours;
+        minutes = -minutes;
+        seconds = -seconds;
+        usecs = -usecs;
+    }
+
+    let total_months = years
+        .checked_mul(12)
+        .and_then(|value| value.checked_add(months))
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })?;
+    let millis = age_submonth_millis(function_name, days, hours, minutes, seconds, usecs)?;
+    Ok(StoredIntervalValue {
+        months: total_months,
+        millis,
+    })
+}
+
+fn datetime_fields(dt: chrono::NaiveDateTime) -> (i32, i32, i32, i32, i32, i32, i32) {
+    (
+        dt.year(),
+        dt.month() as i32,
+        dt.day() as i32,
+        dt.hour() as i32,
+        dt.minute() as i32,
+        dt.second() as i32,
+        dt.and_utc().timestamp_subsec_micros() as i32,
+    )
+}
+
+fn age_submonth_millis(
+    function_name: &str,
+    days: i32,
+    hours: i32,
+    minutes: i32,
+    seconds: i32,
+    usecs: i32,
+) -> Result<i64> {
+    const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
+    const MILLIS_PER_HOUR: i64 = 60 * 60 * 1000;
+    const MILLIS_PER_MINUTE: i64 = 60 * 1000;
+    const MILLIS_PER_SECOND: i64 = 1000;
+
+    let day_millis = i64::from(days).checked_mul(MILLIS_PER_DAY).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 function '{}' interval is out of range",
+            function_name
+        ))
+    })?;
+    let hour_millis = i64::from(hours)
+        .checked_mul(MILLIS_PER_HOUR)
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })?;
+    let minute_millis = i64::from(minutes)
+        .checked_mul(MILLIS_PER_MINUTE)
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })?;
+    let second_millis = i64::from(seconds)
+        .checked_mul(MILLIS_PER_SECOND)
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })?;
+    let usec_millis = i64::from(usecs / 1000);
+
+    day_millis
+        .checked_add(hour_millis)
+        .and_then(|value| value.checked_add(minute_millis))
+        .and_then(|value| value.checked_add(second_millis))
+        .and_then(|value| value.checked_add(usec_millis))
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })
 }
 
 fn stored_decimal_mantissa(decimal: &StoredDecimal) -> u128 {
@@ -4288,7 +4598,9 @@ fn parse_stored_decimal(value: &str) -> Result<StoredDecimal> {
         _ => (false, trimmed),
     };
     if unsigned.is_empty() {
-        return Err(Error::Other(format!("invalid DB9 numeric literal '{value}'")));
+        return Err(Error::Other(format!(
+            "invalid DB9 numeric literal '{value}'"
+        )));
     }
 
     let (int_part, frac_part) = match unsigned.split_once('.') {
@@ -4299,7 +4611,9 @@ fn parse_stored_decimal(value: &str) -> Result<StoredDecimal> {
         || (!frac_part.is_empty() && !frac_part.chars().all(|ch| ch.is_ascii_digit()))
         || (int_part.is_empty() && frac_part.is_empty())
     {
-        return Err(Error::Other(format!("invalid DB9 numeric literal '{value}'")));
+        return Err(Error::Other(format!(
+            "invalid DB9 numeric literal '{value}'"
+        )));
     }
 
     let mut digits = String::with_capacity(int_part.len() + frac_part.len());
@@ -4349,6 +4663,10 @@ fn stored_decimal_to_string(decimal: &StoredDecimal) -> String {
     } else {
         digits
     }
+}
+
+fn stored_decimal_is_zero(decimal: &StoredDecimal) -> bool {
+    stored_decimal_mantissa(decimal) == 0
 }
 
 fn stored_decimal_to_f64(decimal: &StoredDecimal) -> Result<f64> {
