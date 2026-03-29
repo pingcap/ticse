@@ -509,11 +509,21 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
                 )));
             }
         },
-        StoredValue::Interval(StoredIntervalValue { months, millis }) => {
-            return Err(Error::Other(format!(
-                "DB9 value type interval is not supported yet ({months} months, {millis} millis)"
-            )));
-        }
+        StoredValue::Interval(StoredIntervalValue { months, millis }) => match data_type.get_kind()
+        {
+            Db9TypeKind::Db9TypeKindInterval => {
+                let mut interval = kvproto::db9_coprocessor::Db9IntervalValue::default();
+                interval.set_months(months);
+                interval.set_millis(millis);
+                out.set_interval_value(interval);
+            }
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 interval value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
         StoredValue::Uuid(_) => {
             return Err(Error::Other(
                 "DB9 value type uuid is not supported yet".to_owned(),
@@ -983,6 +993,18 @@ fn encode_response_value_supports_temporal_types() {
     .unwrap();
     assert!(date.has_int32_value());
     assert_eq!(date.get_int32_value(), 19_724);
+
+    let interval = encode_response_value(
+        StoredValue::Interval(StoredIntervalValue {
+            months: 2,
+            millis: 90_061_000,
+        }),
+        &test_db9_type(Db9TypeKind::Db9TypeKindInterval),
+    )
+    .unwrap();
+    assert!(interval.has_interval_value());
+    assert_eq!(interval.get_interval_value().get_months(), 2);
+    assert_eq!(interval.get_interval_value().get_millis(), 90_061_000);
 }
 
 #[cfg(test)]
@@ -1018,6 +1040,20 @@ fn decode_wire_value_supports_temporal_types() {
     assert_eq!(
         decode_wire_value(&date, &date_type).unwrap(),
         StoredValue::Date(19_724)
+    );
+
+    let interval_type = test_db9_type(Db9TypeKind::Db9TypeKindInterval);
+    let mut interval = Db9Value::default();
+    let mut interval_value = kvproto::db9_coprocessor::Db9IntervalValue::default();
+    interval_value.set_months(2);
+    interval_value.set_millis(90_061_000);
+    interval.set_interval_value(interval_value);
+    assert_eq!(
+        decode_wire_value(&interval, &interval_type).unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 2,
+            millis: 90_061_000,
+        })
     );
 }
 
@@ -1184,6 +1220,39 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         StoredValue::Timestamp(expected_timestamptz)
     );
     assert_eq!(
+        eval_make_interval_function(
+            "make_interval",
+            vec![
+                StoredValue::Int32(1),
+                StoredValue::Int32(2),
+                StoredValue::Int32(0),
+                StoredValue::Int32(3),
+                StoredValue::Int32(4),
+                StoredValue::Int32(5),
+                StoredValue::Float64(6.5),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 14,
+            millis: 273_906_500,
+        })
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text("2024-01-01 00:00:00".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 0,
+            millis: 131_696_000,
+        })
+    );
+    assert_eq!(
         eval_to_char_function(
             "to_char",
             vec![
@@ -1215,6 +1284,59 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Text("2024-01-02 08:15:23".to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn interval_datetime_functions_cover_defaults_nulls_and_reverse_order() {
+    assert_eq!(
+        eval_make_interval_function("make_interval", vec![]).unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 0,
+            millis: 0,
+        })
+    );
+    assert_eq!(
+        eval_make_interval_function(
+            "make_interval",
+            vec![
+                StoredValue::Int32(1),
+                StoredValue::Int32(2),
+                StoredValue::Int32(0),
+                StoredValue::Int32(3),
+                StoredValue::Int32(4),
+                StoredValue::Int32(5),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Text("2024-01-01 00:00:00".to_owned()),
+                StoredValue::Text("2024-02-01 00:00:00".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: -1,
+            millis: 0,
+        })
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Null,
+                StoredValue::Text("2024-02-01 00:00:00".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
     );
 }
 
@@ -2521,6 +2643,8 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "pi" => eval_pi_function(&function_name, args),
         "round" => eval_round_function(&function_name, args),
         "date" => eval_date_function(&function_name, args),
+        "age" => eval_age_function(&function_name, args),
+        "make_interval" => eval_make_interval_function(&function_name, args),
         "make_date" => eval_make_date_function(&function_name, args),
         "make_time" => eval_make_time_function(&function_name, args),
         "make_timestamp" => eval_make_timestamp_function(&function_name, args),
@@ -3680,6 +3804,107 @@ fn eval_to_timestamp_function(function_name: &str, args: Vec<StoredValue>) -> Re
     Ok(StoredValue::Timestamp(dt.timestamp_millis()))
 }
 
+fn eval_make_interval_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() > 7 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' accepts at most 7 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let years = interval_field_i32(function_name, "years", args.get(0))?;
+    let months = interval_field_i32(function_name, "months", args.get(1))?;
+    let weeks = interval_field_i32(function_name, "weeks", args.get(2))?;
+    let days = interval_field_i32(function_name, "days", args.get(3))?;
+    let hours = interval_field_i32(function_name, "hours", args.get(4))?;
+    let mins = interval_field_i32(function_name, "mins", args.get(5))?;
+    let (Some(years), Some(months), Some(weeks), Some(days), Some(hours), Some(mins)) =
+        (years, months, weeks, days, hours, mins)
+    else {
+        return Ok(StoredValue::Null);
+    };
+
+    let seconds = if args.len() >= 7 {
+        let Some(value) = numeric_value_as_f64_named(function_name, "secs", args[6].clone())?
+        else {
+            return Ok(StoredValue::Null);
+        };
+        if !value.is_finite() {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' secs must be finite",
+                function_name
+            )));
+        }
+        value
+    } else {
+        0.0
+    };
+
+    let months = years
+        .checked_mul(12)
+        .and_then(|value| value.checked_add(months))
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' month fields overflowed",
+                function_name
+            ))
+        })?;
+
+    let mut millis = 0_i64;
+    millis = checked_add_interval_millis(function_name, millis, i64::from(weeks), 7 * 24 * 60 * 60 * 1000, "weeks")?;
+    millis = checked_add_interval_millis(function_name, millis, i64::from(days), 24 * 60 * 60 * 1000, "days")?;
+    millis = checked_add_interval_millis(function_name, millis, i64::from(hours), 60 * 60 * 1000, "hours")?;
+    millis = checked_add_interval_millis(function_name, millis, i64::from(mins), 60 * 1000, "mins")?;
+    millis = millis
+        .checked_add(seconds_to_interval_millis(function_name, seconds)?)
+        .ok_or_else(|| {
+            Error::Other(format!("DB9 function '{}' secs overflowed", function_name))
+        })?;
+
+    Ok(StoredValue::Interval(StoredIntervalValue { months, millis }))
+}
+
+fn eval_age_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    if args.iter().any(StoredValue::is_null) {
+        return Ok(StoredValue::Null);
+    }
+
+    let end_ts = stored_value_to_naive_datetime(function_name, &args[0])?;
+    let start_ts = stored_value_to_naive_datetime(function_name, &args[1])?;
+
+    let (end_ts, start_ts, sign) = if end_ts >= start_ts {
+        (end_ts, start_ts, 1i32)
+    } else {
+        (start_ts, end_ts, -1i32)
+    };
+
+    let mut months = (end_ts.date().year() - start_ts.date().year()) * 12
+        + (end_ts.date().month() as i32 - start_ts.date().month() as i32);
+    if (end_ts.date().day(), end_ts.time()) < (start_ts.date().day(), start_ts.time()) {
+        months -= 1;
+    }
+
+    let anchor = add_months(start_ts, months)?;
+    let millis = (end_ts - anchor).num_milliseconds();
+
+    Ok(StoredValue::Interval(StoredIntervalValue {
+        months: sign * months,
+        millis: i64::from(sign) * millis,
+    }))
+}
+
 fn eval_to_char_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     if args.len() != 2 {
         return Err(Error::Other(format!(
@@ -3707,7 +3932,7 @@ fn eval_to_char_function(function_name: &str, args: Vec<StoredValue>) -> Result<
         return Ok(StoredValue::Null);
     }
 
-    let dt = stored_value_to_naive_datetime_for_to_char(function_name, &value)?;
+    let dt = stored_value_to_naive_datetime(function_name, &value)?;
     let chrono_pattern = pattern
         .replace("HH24", "%H")
         .replace("YYYY", "%Y")
@@ -3831,11 +4056,12 @@ fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
         StoredValue::Timestamp(_) => "timestamp",
         StoredValue::Time(_) => "time",
         StoredValue::Date(_) => "date",
+        StoredValue::Interval(_) => "interval",
         _ => "unknown",
     }
 }
 
-fn stored_value_to_naive_datetime_for_to_char(
+fn stored_value_to_naive_datetime(
     function_name: &str,
     value: &StoredValue,
 ) -> Result<chrono::NaiveDateTime> {
@@ -3869,11 +4095,34 @@ fn stored_value_to_naive_datetime_for_to_char(
                 .map(|dt| dt.naive_utc())
         }
         other => Err(Error::Other(format!(
-            "DB9 function '{}' cannot format {}",
+            "DB9 function '{}' cannot interpret {} as timestamp",
             function_name,
             stored_value_pg_display_name(other)
         ))),
     }
+}
+
+fn days_in_month(year: i32, month: u32) -> Result<u32> {
+    let first_of_next = if month == 12 {
+        chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .ok_or_else(|| Error::Other("invalid DB9 year/month".to_owned()))?;
+    let last_of_month = first_of_next - chrono::Duration::days(1);
+    Ok(last_of_month.day())
+}
+
+fn add_months(dt: chrono::NaiveDateTime, months: i32) -> Result<chrono::NaiveDateTime> {
+    let date = dt.date();
+    let total_months = date.year() * 12 + date.month0() as i32 + months;
+    let year = total_months.div_euclid(12);
+    let month0 = total_months.rem_euclid(12) as u32;
+    let month = month0 + 1;
+    let day = date.day().min(days_in_month(year, month)?);
+    let new_date = chrono::NaiveDate::from_ymd_opt(year, month, day)
+        .ok_or_else(|| Error::Other("invalid DB9 date after month addition".to_owned()))?;
+    Ok(new_date.and_time(dt.time()))
 }
 
 fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
@@ -3883,6 +4132,25 @@ fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
         StoredValue::Int64(value) => Ok(Some(value as f64)),
         StoredValue::Float64(value) => Ok(Some(value)),
         _ => Ok(None),
+    }
+}
+
+fn numeric_value_as_f64_named(
+    function_name: &str,
+    field_name: &str,
+    value: StoredValue,
+) -> Result<Option<f64>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some(value as f64)),
+        StoredValue::Int64(value) => Ok(Some(value as f64)),
+        StoredValue::Float64(value) => Ok(Some(value)),
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' {} must be numeric, got {}",
+            function_name,
+            field_name,
+            stored_value_pg_display_name(&other)
+        ))),
     }
 }
 
@@ -3928,6 +4196,17 @@ fn integer_value_as_i32(
     }
 }
 
+fn interval_field_i32(
+    function_name: &str,
+    field_name: &str,
+    value: Option<&StoredValue>,
+) -> Result<Option<i32>> {
+    match value {
+        None => Ok(Some(0)),
+        Some(value) => integer_value_as_i32(function_name, field_name, value.clone()),
+    }
+}
+
 fn split_seconds_field(function_name: &str, seconds: f64) -> Result<(i32, u32)> {
     if !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
         return Err(Error::Other(format!(
@@ -3939,6 +4218,38 @@ fn split_seconds_field(function_name: &str, seconds: f64) -> Result<(i32, u32)> 
     let whole_seconds = seconds.trunc() as i32;
     let micros = ((seconds - f64::from(whole_seconds)) * 1_000_000.0).trunc() as u32;
     Ok((whole_seconds, micros))
+}
+
+fn checked_add_interval_millis(
+    function_name: &str,
+    total: i64,
+    units: i64,
+    unit_millis: i64,
+    field_name: &str,
+) -> Result<i64> {
+    let delta = units.checked_mul(unit_millis).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 function '{}' {} overflowed",
+            function_name, field_name
+        ))
+    })?;
+    total.checked_add(delta).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 function '{}' {} overflowed",
+            function_name, field_name
+        ))
+    })
+}
+
+fn seconds_to_interval_millis(function_name: &str, seconds: f64) -> Result<i64> {
+    let millis = (seconds * 1000.0).trunc();
+    if millis < i64::MIN as f64 || millis > i64::MAX as f64 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' secs overflowed",
+            function_name
+        )));
+    }
+    Ok(millis as i64)
 }
 
 fn parse_timestamp_millis(value: &str) -> Result<i64> {
@@ -4443,6 +4754,13 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
     }
     if value.has_timestamptz_value() {
         return Ok(StoredValue::Timestamp(value.get_timestamptz_value()));
+    }
+    if value.has_interval_value() {
+        let interval = value.get_interval_value();
+        return Ok(StoredValue::Interval(StoredIntervalValue {
+            months: interval.get_months(),
+            millis: interval.get_millis(),
+        }));
     }
     Err(Error::Other(
         "DB9 constant contains an unsupported wire value".to_owned(),
