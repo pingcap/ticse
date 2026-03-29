@@ -8,9 +8,9 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
     coprocessor::Response,
     db9_coprocessor::{
-        Db9AggregateMode, Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr,
-        Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo,
-        Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
+        Db9AggregateMode, Db9BinaryOp, Db9CastExpr, Db9DagRequest, Db9Expr,
+        Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row,
+        Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
     },
 };
 use protobuf::Message;
@@ -851,6 +851,18 @@ fn test_db9_float64_const_expr(value: f64) -> Db9Expr {
 }
 
 #[cfg(test)]
+fn test_db9_numeric_const_expr(value: &str) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindNumeric));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_text_value(value.to_owned());
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
 fn test_db9_timestamp_const_expr(value: i64) -> Db9Expr {
     let mut expr = Db9Expr::default();
     expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindTimestamp));
@@ -883,6 +895,14 @@ fn test_db9_func_call(function_name: &str, args: Vec<Db9Expr>) -> Db9FuncCallExp
 }
 
 #[cfg(test)]
+fn test_db9_func_expr(function_name: &str, return_kind: Db9TypeKind, args: Vec<Db9Expr>) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(return_kind));
+    expr.set_func_call(test_db9_func_call(function_name, args));
+    expr
+}
+
+#[cfg(test)]
 fn test_db9_column_expr(index: u32, kind: Db9TypeKind) -> Db9Expr {
     let mut expr = Db9Expr::default();
     expr.set_return_type(test_db9_type(kind));
@@ -891,6 +911,17 @@ fn test_db9_column_expr(index: u32, kind: Db9TypeKind) -> Db9Expr {
     column.set_column_name(format!("c{index}"));
     expr.set_column_ref(column);
     expr
+}
+
+#[cfg(test)]
+fn test_db9_cast_expr(expr: Db9Expr, target_kind: Db9TypeKind) -> Db9Expr {
+    let mut out = Db9Expr::default();
+    out.set_return_type(test_db9_type(target_kind));
+    let mut cast = Db9CastExpr::default();
+    cast.set_expr(expr);
+    cast.set_target_type(test_db9_type(target_kind));
+    out.set_cast(cast);
+    out
 }
 
 #[cfg(test)]
@@ -1053,6 +1084,24 @@ fn decode_wire_value_supports_temporal_types() {
         StoredValue::Interval(StoredIntervalValue {
             months: 2,
             millis: 90_061_000,
+        })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_supports_numeric_text_constants() {
+    let numeric_type = test_db9_type(Db9TypeKind::Db9TypeKindNumeric);
+    let mut numeric = Db9Value::default();
+    numeric.set_text_value("5.5".to_owned());
+    assert_eq!(
+        decode_wire_value(&numeric, &numeric_type).unwrap(),
+        StoredValue::Numeric(StoredDecimal {
+            lo: 55,
+            mid: 0,
+            hi: 0,
+            negative: false,
+            scale: 1,
         })
     );
 }
@@ -1239,6 +1288,20 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         })
     );
     assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("epoch".to_owned()),
+                StoredValue::Interval(StoredIntervalValue {
+                    months: 0,
+                    millis: 273_906_500,
+                }),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(273_906.5)
+    );
+    assert_eq!(
         eval_age_function(
             "age",
             vec![
@@ -1284,6 +1347,47 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Text("2024-01-02 08:15:23".to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn cast_expr_supports_text_and_identity_targets() {
+    let row = StoredRow {
+        values: vec![StoredValue::Int32(42)],
+    };
+    let cast_to_text = test_db9_cast_expr(
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+        Db9TypeKind::Db9TypeKindText,
+    );
+    assert_eq!(eval_expr(&cast_to_text, &row).unwrap(), StoredValue::Text("42".to_owned()));
+
+    let identity_cast = test_db9_cast_expr(
+        test_db9_func_expr(
+            "date_part",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![
+                test_db9_text_const_expr("epoch"),
+                test_db9_func_expr(
+                    "make_interval",
+                    Db9TypeKind::Db9TypeKindInterval,
+                    vec![
+                        test_db9_int32_const_expr(0),
+                        test_db9_int32_const_expr(0),
+                        test_db9_int32_const_expr(0),
+                        test_db9_int32_const_expr(2),
+                        test_db9_int32_const_expr(3),
+                        test_db9_int32_const_expr(4),
+                        test_db9_numeric_const_expr("5.5"),
+                    ],
+                ),
+            ],
+        ),
+        Db9TypeKind::Db9TypeKindFloat64,
+    );
+    assert_eq!(
+        eval_expr(&identity_cast, &StoredRow { values: vec![] }).unwrap(),
+        StoredValue::Float64(183_845.5)
     );
 }
 
@@ -2521,11 +2625,31 @@ fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
                 is_null_value
             }))
         }
-        Some(Db9Expr_oneof_expr::Cast(_)) => Err(Error::Other(
-            "DB9 cast pushdown is not implemented yet".to_owned(),
-        )),
+        Some(Db9Expr_oneof_expr::Cast(cast)) => eval_cast_expr(cast, row),
         Some(Db9Expr_oneof_expr::FuncCall(func_call)) => eval_function_call(func_call, row),
         None => Err(Error::Other("DB9 expression is missing payload".to_owned())),
+    }
+}
+
+fn eval_cast_expr(cast: &Db9CastExpr, row: &StoredRow) -> Result<StoredValue> {
+    let value = eval_expr(cast.get_expr(), row)?;
+    eval_cast_value(value, cast.get_target_type())
+}
+
+fn eval_cast_value(value: StoredValue, target_type: &Db9Type) -> Result<StoredValue> {
+    if value.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    match target_type.get_kind() {
+        Db9TypeKind::Db9TypeKindText
+        | Db9TypeKind::Db9TypeKindName
+        | Db9TypeKind::Db9TypeKindVarchar => Ok(StoredValue::Text(stored_value_to_string(&value)?)),
+        kind if stored_value_matches_type_kind(&value, kind) => Ok(value),
+        other => Err(Error::Other(format!(
+            "DB9 cast to {:?} is not implemented yet",
+            other
+        ))),
     }
 }
 
@@ -3387,11 +3511,9 @@ fn eval_float64_unary_math_function<F>(
 where
     F: FnOnce(f64) -> f64,
 {
-    eval_unary_function(function_name, args, |value| match value {
-        StoredValue::Float64(value) => Ok(StoredValue::Float64(f(value))),
-        StoredValue::Int32(value) => Ok(StoredValue::Float64(f(value as f64))),
-        StoredValue::Int64(value) => Ok(StoredValue::Float64(f(value as f64))),
-        _ => Ok(StoredValue::Null),
+    eval_unary_function(function_name, args, |value| match numeric_value_as_f64(value)? {
+        Some(value) => Ok(StoredValue::Float64(f(value))),
+        None => Ok(StoredValue::Null),
     })
 }
 
@@ -3616,35 +3738,36 @@ fn eval_date_part_function(function_name: &str, args: Vec<StoredValue>) -> Resul
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
-    let timestamp = match iter.next().unwrap() {
-        StoredValue::Timestamp(value) => value,
+    let out = match iter.next().unwrap() {
+        StoredValue::Timestamp(timestamp) => {
+            let dt = Utc
+                .timestamp_millis_opt(timestamp)
+                .single()
+                .ok_or_else(|| Error::Other("invalid DB9 timestamp value".to_owned()))?;
+
+            match field.as_str() {
+                "YEAR" => dt.year() as f64,
+                "MONTH" => dt.month() as f64,
+                "DAY" => dt.day() as f64,
+                "HOUR" => dt.hour() as f64,
+                "MINUTE" => dt.minute() as f64,
+                "SECOND" => dt.second() as f64,
+                "DOW" => dt.weekday().num_days_from_sunday() as f64,
+                "DOY" => dt.ordinal() as f64,
+                "WEEK" => dt.iso_week().week() as f64,
+                "QUARTER" => ((dt.month() - 1) / 3 + 1) as f64,
+                "EPOCH" => timestamp as f64 / 1000.0,
+                _ => {
+                    return Err(Error::Other(format!(
+                        "DB9 function '{}' does not support field '{}'",
+                        function_name, field
+                    )));
+                }
+            }
+        }
+        StoredValue::Interval(interval) => extract_interval_date_part(function_name, &field, &interval)?,
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
-    };
-
-    let dt = Utc
-        .timestamp_millis_opt(timestamp)
-        .single()
-        .ok_or_else(|| Error::Other("invalid DB9 timestamp value".to_owned()))?;
-
-    let out = match field.as_str() {
-        "YEAR" => dt.year() as f64,
-        "MONTH" => dt.month() as f64,
-        "DAY" => dt.day() as f64,
-        "HOUR" => dt.hour() as f64,
-        "MINUTE" => dt.minute() as f64,
-        "SECOND" => dt.second() as f64,
-        "DOW" => dt.weekday().num_days_from_sunday() as f64,
-        "DOY" => dt.ordinal() as f64,
-        "WEEK" => dt.iso_week().week() as f64,
-        "QUARTER" => ((dt.month() - 1) / 3 + 1) as f64,
-        "EPOCH" => timestamp as f64 / 1000.0,
-        _ => {
-            return Err(Error::Other(format!(
-                "DB9 function '{}' does not support field '{}'",
-                function_name, field
-            )));
-        }
     };
 
     Ok(StoredValue::Float64(out))
@@ -4038,6 +4161,7 @@ fn stored_value_to_string(value: &StoredValue) -> Result<String> {
         StoredValue::Text(value) => Ok(value.clone()),
         StoredValue::Bytes(value) => Ok(format!("{value:?}")),
         StoredValue::Timestamp(value) => Ok(value.to_string()),
+        StoredValue::Numeric(value) => Ok(stored_decimal_to_string(value)),
         other => Err(Error::Other(format!(
             "DB9 string formatting for {} is not supported yet",
             other.kind_name()
@@ -4057,8 +4181,27 @@ fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
         StoredValue::Time(_) => "time",
         StoredValue::Date(_) => "date",
         StoredValue::Interval(_) => "interval",
+        StoredValue::Numeric(_) => "numeric",
         _ => "unknown",
     }
+}
+
+fn stored_value_matches_type_kind(value: &StoredValue, kind: Db9TypeKind) -> bool {
+    matches!(
+        (value, kind),
+        (StoredValue::Boolean(_), Db9TypeKind::Db9TypeKindBoolean)
+            | (StoredValue::Int32(_), Db9TypeKind::Db9TypeKindInt32)
+            | (StoredValue::Int64(_), Db9TypeKind::Db9TypeKindInt64)
+            | (StoredValue::Float64(_), Db9TypeKind::Db9TypeKindFloat64)
+            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindText)
+            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindName)
+            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindVarchar)
+            | (StoredValue::Timestamp(_), Db9TypeKind::Db9TypeKindTimestamp)
+            | (StoredValue::Time(_), Db9TypeKind::Db9TypeKindTime)
+            | (StoredValue::Date(_), Db9TypeKind::Db9TypeKindDate)
+            | (StoredValue::Interval(_), Db9TypeKind::Db9TypeKindInterval)
+            | (StoredValue::Numeric(_), Db9TypeKind::Db9TypeKindNumeric)
+    )
 }
 
 fn stored_value_to_naive_datetime(
@@ -4125,12 +4268,137 @@ fn add_months(dt: chrono::NaiveDateTime, months: i32) -> Result<chrono::NaiveDat
     Ok(new_date.and_time(dt.time()))
 }
 
+fn stored_decimal_mantissa(decimal: &StoredDecimal) -> u128 {
+    u128::from(decimal.lo) | (u128::from(decimal.mid) << 32) | (u128::from(decimal.hi) << 64)
+}
+
+fn max_stored_decimal_mantissa() -> u128 {
+    u128::from(u32::MAX) | (u128::from(u32::MAX) << 32) | (u128::from(u32::MAX) << 64)
+}
+
+fn parse_stored_decimal(value: &str) -> Result<StoredDecimal> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Other("invalid DB9 numeric literal ''".to_owned()));
+    }
+
+    let (negative, unsigned) = match trimmed.as_bytes()[0] {
+        b'+' => (false, &trimmed[1..]),
+        b'-' => (true, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
+    if unsigned.is_empty() {
+        return Err(Error::Other(format!("invalid DB9 numeric literal '{value}'")));
+    }
+
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, frac_part),
+        None => (unsigned, ""),
+    };
+    if (!int_part.is_empty() && !int_part.chars().all(|ch| ch.is_ascii_digit()))
+        || (!frac_part.is_empty() && !frac_part.chars().all(|ch| ch.is_ascii_digit()))
+        || (int_part.is_empty() && frac_part.is_empty())
+    {
+        return Err(Error::Other(format!("invalid DB9 numeric literal '{value}'")));
+    }
+
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    if digits.is_empty() {
+        digits.push('0');
+    }
+    let scale = frac_part.len() as u32;
+    let digits = digits.trim_start_matches('0');
+    let mantissa = if digits.is_empty() {
+        0
+    } else {
+        digits
+            .parse::<u128>()
+            .map_err(|_| Error::Other(format!("invalid DB9 numeric literal '{value}'")))?
+    };
+    if mantissa > max_stored_decimal_mantissa() {
+        return Err(Error::Other(format!(
+            "DB9 numeric literal '{value}' is out of range"
+        )));
+    }
+
+    Ok(StoredDecimal {
+        lo: mantissa as u32,
+        mid: (mantissa >> 32) as u32,
+        hi: (mantissa >> 64) as u32,
+        negative: negative && mantissa != 0,
+        scale,
+    })
+}
+
+fn stored_decimal_to_string(decimal: &StoredDecimal) -> String {
+    let mantissa = stored_decimal_mantissa(decimal);
+    let mut digits = mantissa.to_string();
+    if decimal.scale > 0 {
+        let scale = decimal.scale as usize;
+        if digits.len() <= scale {
+            let zeros = "0".repeat(scale + 1 - digits.len());
+            digits = format!("{zeros}{digits}");
+        }
+        let split = digits.len() - scale;
+        digits.insert(split, '.');
+    }
+    if decimal.negative && mantissa != 0 {
+        format!("-{digits}")
+    } else {
+        digits
+    }
+}
+
+fn stored_decimal_to_f64(decimal: &StoredDecimal) -> Result<f64> {
+    stored_decimal_to_string(decimal)
+        .parse::<f64>()
+        .map_err(|_| Error::Other("DB9 numeric value is out of range for f64".to_owned()))
+}
+
+fn extract_interval_date_part(
+    function_name: &str,
+    field: &str,
+    interval: &StoredIntervalValue,
+) -> Result<f64> {
+    const MILLIS_PER_MINUTE: i64 = 60 * 1000;
+    const MILLIS_PER_HOUR: i64 = 60 * MILLIS_PER_MINUTE;
+    const MILLIS_PER_DAY: i64 = 24 * MILLIS_PER_HOUR;
+
+    let days = interval.millis / MILLIS_PER_DAY;
+    let remaining_after_days = interval.millis % MILLIS_PER_DAY;
+    let hours = remaining_after_days / MILLIS_PER_HOUR;
+    let remaining_after_hours = remaining_after_days % MILLIS_PER_HOUR;
+    let minutes = remaining_after_hours / MILLIS_PER_MINUTE;
+    let remaining_after_minutes = remaining_after_hours % MILLIS_PER_MINUTE;
+    let seconds = remaining_after_minutes as f64 / 1000.0;
+
+    match field {
+        "YEAR" => Ok((interval.months / 12) as f64),
+        "MONTH" => Ok((interval.months % 12) as f64),
+        "DAY" => Ok(days as f64),
+        "HOUR" => Ok(hours as f64),
+        "MINUTE" => Ok(minutes as f64),
+        "SECOND" => Ok(seconds),
+        "EPOCH" => {
+            let approx_millis = i64::from(interval.months) * 30 * MILLIS_PER_DAY + interval.millis;
+            Ok(approx_millis as f64 / 1000.0)
+        }
+        _ => Err(Error::Other(format!(
+            "DB9 function '{}' does not support field '{}'",
+            function_name, field
+        ))),
+    }
+}
+
 fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
     match value {
         StoredValue::Null => Ok(None),
         StoredValue::Int32(value) => Ok(Some(value as f64)),
         StoredValue::Int64(value) => Ok(Some(value as f64)),
         StoredValue::Float64(value) => Ok(Some(value)),
+        StoredValue::Numeric(value) => Ok(Some(stored_decimal_to_f64(&value)?)),
         _ => Ok(None),
     }
 }
@@ -4145,6 +4413,7 @@ fn numeric_value_as_f64_named(
         StoredValue::Int32(value) => Ok(Some(value as f64)),
         StoredValue::Int64(value) => Ok(Some(value as f64)),
         StoredValue::Float64(value) => Ok(Some(value)),
+        StoredValue::Numeric(value) => Ok(Some(stored_decimal_to_f64(&value)?)),
         other => Err(Error::Other(format!(
             "DB9 function '{}' {} must be numeric, got {}",
             function_name,
@@ -4164,6 +4433,7 @@ fn numeric_value_as_f64_strict(
         StoredValue::Int32(value) => Ok(Some(value as f64)),
         StoredValue::Int64(value) => Ok(Some(value as f64)),
         StoredValue::Float64(value) => Ok(Some(value)),
+        StoredValue::Numeric(value) => Ok(Some(stored_decimal_to_f64(&value)?)),
         other => Err(Error::Other(format!(
             "DB9 function '{}' {} must be numeric, got {}",
             function_name,
@@ -4744,7 +5014,12 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
         return Ok(StoredValue::Float64(value.get_float64_value()));
     }
     if value.has_text_value() {
-        return Ok(StoredValue::Text(value.get_text_value().to_owned()));
+        return Ok(match expected_type.get_kind() {
+            Db9TypeKind::Db9TypeKindNumeric => {
+                StoredValue::Numeric(parse_stored_decimal(value.get_text_value())?)
+            }
+            _ => StoredValue::Text(value.get_text_value().to_owned()),
+        });
     }
     if value.has_bytes_value() {
         return Ok(StoredValue::Bytes(value.get_bytes_value().to_vec()));

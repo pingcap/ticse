@@ -4309,13 +4309,9 @@ mod tests {
         dag.mut_projections().push(db9_named_expr(
             "unsupported",
             db9_func_expr(
-                "overlay",
+                "db9_not_real_builtin",
                 Db9TypeKind::Db9TypeKindText,
-                vec![
-                    db9_column_expr(0, "name", Db9TypeKind::Db9TypeKindText),
-                    db9_text_const_expr("x"),
-                    db9_int32_const_expr(1),
-                ],
+                vec![db9_column_expr(0, "name", Db9TypeKind::Db9TypeKindText)],
             ),
         ));
 
@@ -4334,7 +4330,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error()
-                .contains("DB9 function 'overlay' is not supported yet"),
+                .contains("DB9 function 'db9_not_real_builtin' is not supported yet"),
             "unexpected DB9 other_error: {}",
             resp.get_other_error()
         );
