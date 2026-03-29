@@ -8146,6 +8146,7 @@ dependencies = [
  "concurrency_manager",
  "crc32c",
  "crossbeam",
+ "crossbeam-skiplist",
  "dashmap 5.5.3",
  "derivative",
  "dyn-clone",

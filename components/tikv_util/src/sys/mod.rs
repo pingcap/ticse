@@ -169,14 +169,21 @@ pub fn memory_usage_reaches_high_water(usage: &mut u64) -> bool {
 }
 
 /// Register the throttling level so that
-/// `memory_usage_reaches_throttling_level` is available.
+/// `memory_usage_over_throttling_level` is available.
 pub fn register_memory_usage_throttling_level(mark: u64) {
     MEMORY_USAGE_THROTTLING_LEVEL.store(mark, Ordering::Release);
 }
 
-pub fn memory_usage_reaches_throttling_level() -> bool {
+/// Returns the memory usage over the throttling level and the throttling level.
+pub fn memory_usage_over_throttling_level()
+-> Option<(u64 /* overshoot */, u64 /* throttling level */)> {
     let usage = get_global_memory_usage();
-    usage >= MEMORY_USAGE_THROTTLING_LEVEL.load(Ordering::Acquire)
+    let throttling_level = MEMORY_USAGE_THROTTLING_LEVEL.load(Ordering::Acquire);
+    if usage <= throttling_level {
+        None
+    } else {
+        Some((usage - throttling_level, throttling_level))
+    }
 }
 
 fn limit_cpu_cores_quota_by_env_var(quota: f64) -> f64 {
