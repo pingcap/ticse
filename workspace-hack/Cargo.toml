@@ -36,7 +36,6 @@ futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
-generic-array = { version = "0.14", default-features = false, features = ["more_lengths"] }
 grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
 grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
@@ -59,7 +58,6 @@ num-rational = { version = "0.4", default-features = false, features = ["num-big
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
 openssl = { version = "0.10", features = ["vendored"] }
-openssl-sys = { version = "0.9", default-features = false, features = ["vendored"] }
 phf_shared = { version = "0.11" }
 prost = { version = "0.11" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
@@ -117,7 +115,6 @@ futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
-generic-array = { version = "0.14", default-features = false, features = ["more_lengths"] }
 grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
 grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
@@ -141,7 +138,6 @@ num-rational = { version = "0.4", default-features = false, features = ["num-big
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
 openssl = { version = "0.10", features = ["vendored"] }
-openssl-sys = { version = "0.9", default-features = false, features = ["vendored"] }
 phf_shared = { version = "0.11" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { version = "0.11" }

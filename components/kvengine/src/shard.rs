@@ -1130,19 +1130,9 @@ impl Shard {
         }
 
         let pending_ops = self.pending_ops.read().unwrap();
-        if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
-            return;
-        } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
-            return;
-        } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
-            return;
-        } else if Self::ready_to_manual_major_compaction(pending_ops.manual_major_compaction, &data)
-        {
-            // Set major compaction priority to 2.0 to make it less likely to be picked up
-            // when there are other shards waiting to be compacted.
+        // Set manual major compact the higher priority than inplace compactions for
+        // shard.
+        if Self::ready_to_manual_major_compaction(pending_ops.manual_major_compaction, &data) {
             let is_columnar =
                 pending_ops.manual_major_compaction == MajorCompactionType::EnableColumnar;
             if is_columnar {
@@ -1171,6 +1161,15 @@ impl Shard {
                     schema_version: data.schema_file.as_ref().unwrap().get_version(),
                 })
             };
+            return;
+        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
+            return;
+        } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
+            return;
+        } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
         }
         if !data.blob_tbl_map.is_empty() {

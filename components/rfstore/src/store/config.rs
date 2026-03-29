@@ -577,7 +577,7 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(32),
+            raft_entry_max_size: ReadableSize::mb(16),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
@@ -752,9 +752,9 @@ impl Config {
             ));
         }
 
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::gb(3).0 {
+        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
             return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 3GiB"
+                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
             ));
         }
 

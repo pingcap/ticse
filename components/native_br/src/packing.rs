@@ -244,10 +244,13 @@ impl PackContext {
             Arc::clone(&env.dfs),
             Arc::clone(&env.tmpfs),
         ));
+
         let opt = BackupClusterOptions {
             cluster_meta: backup_meta.clone(),
             path: env.work_path,
             pd_client: env.pd_client.clone(),
+            // pack backup don't need pd-ctl
+            pd_control: None,
             dfs: env.dfs.clone(),
             restore_conf: env.restore_conf,
             object_cache: None,
@@ -482,6 +485,7 @@ impl MigratePackEnv {
 pub struct RestorePackEnv<'a> {
     pub dfs: Arc<dyn Dfs>,
     pub pd_client: Arc<dyn PdClient>,
+    pub pd_control: Option<PdControl>,
     pub target_keyspace: u32,
     pub reporter: Arc<dyn ReportRestoreStepTrait>,
     pub restore_config: RestoreConfig,
@@ -502,6 +506,7 @@ impl RestorePackEnv<'_> {
             &packed,
             self.data_dir.to_owned(),
             self.pd_client.clone(),
+            self.pd_control.clone(),
             self.dfs.clone(),
             self.restore_config.clone(),
             self.target_keyspace,
