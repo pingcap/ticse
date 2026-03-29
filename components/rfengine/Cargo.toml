@@ -22,6 +22,7 @@ error_code = { workspace = true }
 fail = { workspace = true }
 file_system = { workspace = true }
 fslock = { workspace = true }
+futures = { workspace = true }
 kvengine = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
@@ -51,7 +52,6 @@ tracker = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
-futures = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
