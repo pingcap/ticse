@@ -98,7 +98,7 @@ pub(crate) fn new_test_engine_opt(
     key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new(enable_inner_key_off, block_size);
-    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
+    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix, None)
 }
 
 #[cfg(test)]
@@ -109,13 +109,31 @@ pub(crate) fn new_test_engine_opt_with_custom_options(
     customize: impl FnOnce(&mut Options),
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
-    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
+    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix, None)
+}
+
+#[cfg(test)]
+pub(crate) fn new_test_engine_opt_with_legacy_gc_safe_point_cache(
+    enable_inner_key_off: bool,
+    block_size: usize,
+    key_prefix: &str,
+    legacy_gc_safe_point_cache: Arc<dashmap::DashMap<u32, u64>>,
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        key_prefix,
+        Some(legacy_gc_safe_point_cache),
+    )
 }
 
 fn build_test_engine_from_tester(
     tester: EngineTester,
     enable_inner_key_off: bool,
     key_prefix: &str,
+    legacy_gc_safe_point_cache: Option<Arc<dashmap::DashMap<u32, u64>>>,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let meta_change_listener = Box::new(TestMetaChangeListener {
@@ -134,7 +152,7 @@ fn build_test_engine_from_tester(
         meta_change_listener,
         rate_limiter,
         store_limiter,
-        None,
+        legacy_gc_safe_point_cache,
         MasterKey::new(&[1u8; 32]),
         Arc::new(SecurityManager::default()),
         true,
