@@ -493,6 +493,7 @@ fn test_fts_full_l2_compact_drops_tombstone_below_safe_ts() {
             opts.fts_build_options.l2_full_compact_dead_ratio = 0.1;
             opts.fts_build_options.l2_full_compact_dead_bytes = ReadableSize(1);
         });
+    #[allow(deprecated)]
     engine.update_managed_safe_ts(safe_ts);
 
     let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
