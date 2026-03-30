@@ -562,27 +562,22 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 }
 
 #[rstest::rstest]
-#[case::trivial(false, false, false, false, false, false)]
-#[case::with_canonical_override_pack_and_restore(true, false, true, false, false, false)]
-#[case::with_move(false, true, false, false, false, false)]
-#[case::with_legacy_override_pack_and_restore(true, false, true, true, false, false)]
-#[case::with_point_in_time(false, false, false, false, true, false)]
-#[case::with_moved_point_in_time(false, true, false, false, true, false)]
-#[case::trivial_with_lightweight_backup_api(false, false, false, false, false, true)]
+#[case::trivial(false, false, false, false, false)]
+#[case::with_canonical_override_pack(true, false, false, false, false)]
+#[case::with_move(false, true, false, false, false)]
+#[case::with_legacy_override_pack(true, false, true, false, false)]
+#[case::with_point_in_time(false, false, false, true, false)]
+#[case::with_moved_point_in_time(false, true, false, true, false)]
+#[case::trivial_with_lightweight_backup_api(false, false, false, false, true)]
 fn test_native_br_service_x(
     #[case] override_pack: bool,
     #[case] copy_to_another_pfx: bool,
-    #[case] restore_with_override: bool,
     #[case] use_legacy_override_names: bool,
     #[case] with_point_in_time: bool,
     #[case] use_lightweight_backup_api: bool,
 ) {
     native_br::common::step_to_stdout();
     test_util::init_log_for_test();
-    assert!(
-        !(copy_to_another_pfx && restore_with_override),
-        "restore override cannot be combined with moved packed backup in current API"
-    );
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
@@ -754,27 +749,8 @@ fn test_native_br_service_x(
     };
     let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
     let restore_path = if copy_to_another_pfx {
-        let s3_override = S3Override {
-            prefix: Some("far-far-away".to_owned()),
-            bucket: None,
-            use_endpoint: None,
-        };
-        let copy = if use_legacy_override_names {
-            block_on(br_cli.copy_packed_backup_with_legacy_override(
-                3,
-                &packed_backup.path,
-                "somewhere-else",
-                s3_override,
-            ))
-        } else {
-            block_on(br_cli.copy_packed_backup_with_override(
-                3,
-                &packed_backup.path,
-                "somewhere-else",
-                s3_override,
-            ))
-        }
-        .unwrap();
+        let copy = block_on(br_cli.copy_packed_backup(3, &packed_backup.path, "somewhere-else"))
+            .unwrap();
         println!(">>> {copy:?}");
         assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
             let task = block_on(br_cli.get_task_status(3)).unwrap();
@@ -790,41 +766,12 @@ fn test_native_br_service_x(
         packed_backup.path
     };
 
-    let restore = if restore_with_override {
-        let s3_override = S3Override {
-            prefix: Some(if copy_to_another_pfx {
-                "far-far-away".to_owned()
-            } else {
-                dfs_config.prefix.clone()
-            }),
-            bucket: Some(dfs_config.s3_bucket.clone()),
-            use_endpoint: None,
-        };
-        if use_legacy_override_names {
-            block_on(br_cli.restore_packed_backup_with_legacy_override(
-                2,
-                &restore_path,
-                "ks2",
-                with_point_in_time.then_some(datetime0),
-                s3_override,
-            ))
-        } else {
-            block_on(br_cli.restore_packed_backup_with_override(
-                2,
-                &restore_path,
-                "ks2",
-                with_point_in_time.then_some(datetime0),
-                s3_override,
-            ))
-        }
-    } else {
-        block_on(br_cli.restore_packed_backup(
-            2,
-            &restore_path,
-            "ks2",
-            with_point_in_time.then_some(datetime0),
-        ))
-    }
+    let restore = block_on(br_cli.restore_packed_backup(
+        2,
+        &restore_path,
+        "ks2",
+        with_point_in_time.then_some(datetime0),
+    ))
     .unwrap();
     println!(">>> {restore:?}");
 
