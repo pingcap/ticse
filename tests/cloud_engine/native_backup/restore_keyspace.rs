@@ -345,7 +345,7 @@ fn test_restore_keyspace_impl(
         let region_count = client.pd_client().get_regions_number();
         let mut i = 0;
         while i < shuffle_regions {
-            let split_key = rng.gen::<usize>() % data_count;
+            let split_key = rng.r#gen::<usize>() % data_count;
             if let Err(e) = client.try_split(&i_to_key(split_key), 1) {
                 warn!("try split error: {:?}", e);
                 continue;
@@ -357,7 +357,7 @@ fn test_restore_keyspace_impl(
         let split_region_count = client.pd_client().get_regions_number();
 
         for _ in 0..(shuffle_regions / 2) {
-            let source_key = rng.gen::<usize>() % data_count;
+            let source_key = rng.r#gen::<usize>() % data_count;
             if let Err(e) = client.try_merge_adjacent_region(
                 &i_to_key(source_key),
                 Some(&keyspace_prefix),
