@@ -60,7 +60,10 @@ use tikv_util::{
     warn,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
+    set_tls_tracker_token,
+};
 
 use crate::{
     Config,
@@ -600,6 +603,10 @@ async fn handle_remote_coprocessor_internal(
         cop_req.start_ts,
     )));
     set_tls_tracker_token(tracker);
+    defer! {{
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(tracker);
+    }};
     let result = TrackedFuture::new(async move {
         let prefetch_start = Instant::now_coarse();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
@@ -728,7 +735,6 @@ async fn handle_remote_coprocessor_internal(
         }
     })
     .await;
-    GLOBAL_TRACKERS.remove(tracker);
     result
 }
 

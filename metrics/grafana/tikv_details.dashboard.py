@@ -5974,14 +5974,8 @@ def KvEngine() -> RowPanel:
                 description="Count of IA segment hit",
                 targets=[
                     target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "kv_engine_ia_remote_read_segment_duration_seconds_count",
-                            ),
-                            "-",
-                            expr_sum_rate(
-                                "kv_engine_ia_remote_read_segment_cache_miss",
-                            ),
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_remote_read_segment_cache_hit",
                         ),
                         legend_format="count-{{instance}}",
                     ),
@@ -5994,16 +5988,19 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_operator(
-                            "1",
-                            "-",
+                            expr_sum_rate(
+                                "kv_engine_ia_remote_read_segment_cache_hit",
+                                by_labels=["instance"],
+                            ),
+                            "/",
                             expr_operator(
                                 expr_sum_rate(
-                                    "kv_engine_ia_remote_read_segment_cache_miss",
+                                    "kv_engine_ia_remote_read_segment_cache_hit",
                                     by_labels=["instance"],
                                 ),
-                                "/",
+                                "+",
                                 expr_sum_rate(
-                                    "kv_engine_ia_remote_read_segment_duration_seconds_count",
+                                    "kv_engine_ia_remote_read_segment_cache_miss",
                                     by_labels=["instance"],
                                 ),
                             ),

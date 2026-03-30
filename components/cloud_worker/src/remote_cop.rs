@@ -17,8 +17,11 @@ use kvproto::{
 use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, parse_request_and_handle_remote_cop,
 };
-use tikv_util::{info, thd_name, time::Instant, warn};
-use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
+use tikv_util::{defer, info, thd_name, time::Instant, warn};
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
+    set_tls_tracker_token,
+};
 
 use crate::{
     metrics::REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC,
@@ -167,6 +170,10 @@ impl Tikv for CopService {
                 req.start_ts,
             )));
             set_tls_tracker_token(tracker);
+            defer! {{
+                clear_tls_tracker_token();
+                GLOBAL_TRACKERS.remove(tracker);
+            }};
             let process_start = Instant::now_coarse();
             let result = TrackedFuture::new(async move {
                 parse_request_and_handle_remote_cop(
@@ -180,7 +187,6 @@ impl Tikv for CopService {
                 .await
             })
             .await;
-            GLOBAL_TRACKERS.remove(tracker);
             drop(mem_limiter_guard);
 
             if let Ok(response) = &result {
