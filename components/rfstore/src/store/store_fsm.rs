@@ -1548,7 +1548,9 @@ impl<'a> StoreMsgHandler<'a> {
                 "err" => ?e
             );
         }
-        self.store.ticker.schedule_store(STORE_TICK_UPDATE_GC_SAFE_POINT);
+        self.store
+            .ticker
+            .schedule_store(STORE_TICK_UPDATE_GC_SAFE_POINT);
     }
 
     fn on_local_file_gc(&mut self) {
@@ -1569,7 +1571,9 @@ impl<'a> StoreMsgHandler<'a> {
         self.store.start_time = Some(time::get_time());
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
-        self.store.ticker.schedule_store(STORE_TICK_UPDATE_GC_SAFE_POINT);
+        self.store
+            .ticker
+            .schedule_store(STORE_TICK_UPDATE_GC_SAFE_POINT);
         self.store.ticker.schedule_store(STORE_TICK_LOCAL_FILE_GC);
     }
 

@@ -846,8 +846,7 @@ impl Engine {
     }
 
     pub fn fallback_to_legacy_gc_api(&self) -> bool {
-        self.fallback_to_legacy_gc_api
-            .load(Ordering::Acquire)
+        self.fallback_to_legacy_gc_api.load(Ordering::Acquire)
     }
 
     #[deprecated(note = "Legacy code kept for fallback.")]

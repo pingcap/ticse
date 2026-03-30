@@ -1855,8 +1855,7 @@ impl PdRunner {
                         || pd_client::grpc_error_is_unimplemented(&err) =>
                 {
                     kv.set_fallback_to_legacy_gc_api(true);
-                    let first_fallback =
-                        !fallback_to_legacy_gc_api.swap(true, Ordering::AcqRel);
+                    let first_fallback = !fallback_to_legacy_gc_api.swap(true, Ordering::AcqRel);
                     warn!(
                         "GetAllKeyspacesGCStates not supported by the current PD server, fallback to legacy GC API path";
                         "err" => ?err,
@@ -1875,10 +1874,7 @@ impl PdRunner {
     }
 
     fn handle_update_gc_safe_point(&mut self) {
-        if self
-            .fallback_to_legacy_gc_api
-            .load(Ordering::Acquire)
-        {
+        if self.fallback_to_legacy_gc_api.load(Ordering::Acquire) {
             #[allow(deprecated)]
             self.handle_update_safe_ts();
         } else {
