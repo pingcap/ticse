@@ -25,6 +25,7 @@ use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
 use chrono::Utc;
 use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
+use futures::{Future, FutureExt};
 use kvengine::dfs::Dfs;
 use kvproto::raft_serverpb::{RegionLocalState, StoreIdent};
 use protobuf::Message;
@@ -304,6 +305,7 @@ impl RfEngineCore {
                         cfg.rlog_cache_capacity.0 as usize,
                         cfg.rlog_cache_size_threshold.0 as usize,
                         cfg.dfs_worker_memory_limit.as_memory_size() as usize,
+                        cfg.max_wal_chunk_gap_duration,
                     );
                     Some((cfg, dfs.unwrap()))
                 }
@@ -574,8 +576,10 @@ impl RfEngineCore {
     }
 
     // Upload latest wal chunk to object storage
-    pub fn upload_wal_chunk(&self) {
-        self.try_send_task(ServiceTask::Upload);
+    pub fn upload_wal_chunk(&self) -> impl Future<Output = ()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.try_send_task(ServiceTask::Upload(tx));
+        rx.map(|_| ())
     }
 
     pub fn dump_wal_chunk(

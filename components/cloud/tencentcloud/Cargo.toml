@@ -5,19 +5,19 @@ edition = "2021"
 publish = false
 
 [dependencies]
-async-trait = "0.1"
-aws = { path = "../aws" }
-base64 = "0.13"
-chrono = "0.4"
+async-trait = { workspace = true }
+aws = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
 cloud = { workspace = true }
-cloud_encryption = { workspace = true }
-hex = "0.4"
+hex = { workspace = true }
 hmac = "0.12"
-http = "0.2"
-hyper = "0.14"
-hyper-tls = "0.5"
+http = { workspace = true }
+hyper = { workspace = true }
+hyper-tls = { workspace = true }
 rusoto_credential = { workspace = true }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = "0.10"
-thiserror = "1.0"
+thiserror = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../../workspace-hack" }

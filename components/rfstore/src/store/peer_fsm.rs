@@ -22,7 +22,7 @@ use kvengine::{
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
         Request, StatusCmdType, StatusResponse,
@@ -723,7 +723,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.destroy_regions_for_snapshot(regions_to_destroy);
         }
         if self.fsm.peer.any_new_peer_catch_up(from_peer_id) {
-            self.fsm.peer.heartbeat_pd(self.ctx);
+            self.fsm.peer.heartbeat_pd(self.ctx, true);
         }
         result
     }
@@ -1382,7 +1382,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "split_key" => log_wrappers::hex_encode(split_key.clone()),
             );
             // The split key comes from the bucket key, which is the encoded key.
-            self.schedule_ask_split(vec![split_key]);
+            self.schedule_ask_split(vec![split_key], SplitReason::Admin);
         } else {
             warn!(
                 "no need to schedule, split key not found";
@@ -1435,7 +1435,11 @@ impl<'a> PeerMsgHandler<'a> {
             if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
                 // In case the region is under heavy write, we need to update the bucket more
                 // frequently than pd heartbeat.
-                self.fsm.peer.update_buckets(self.ctx);
+                // If the bucket is updated, we need to heartbeat pd to update region size in
+                // pd, otherwise.
+                if self.fsm.peer.update_buckets(self.ctx) {
+                    self.fsm.peer.heartbeat_pd(self.ctx, false);
+                }
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
@@ -1474,7 +1478,10 @@ impl<'a> PeerMsgHandler<'a> {
                         table_count,
                         region_max_size,
                     );
-                    self.schedule_ask_split(vec![Key::from_raw(k.chunk()).into_encoded()]);
+                    self.schedule_ask_split(
+                        vec![Key::from_raw(k.chunk()).into_encoded()],
+                        SplitReason::Size,
+                    );
                     return true;
                 }
             }
@@ -1514,13 +1521,14 @@ impl<'a> PeerMsgHandler<'a> {
             + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
-    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>) {
+    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>, reason: SplitReason) {
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: Callback::None,
+            reason,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1551,7 +1559,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         info!("region {} split by iterate", self.peer.tag());
-        self.schedule_ask_split(keys);
+        self.schedule_ask_split(keys, SplitReason::Size);
     }
 
     // For idle regions, we need tick to trigger switch mem-table and shrink
@@ -1603,6 +1611,7 @@ impl<'a> PeerMsgHandler<'a> {
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
+            reason: SplitReason::Size,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -2208,7 +2217,7 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.is_leader() {
             return;
         }
-        self.fsm.peer.heartbeat_pd(self.ctx);
+        self.fsm.peer.heartbeat_pd(self.ctx, true);
     }
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
