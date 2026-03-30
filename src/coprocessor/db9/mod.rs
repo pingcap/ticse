@@ -15,21 +15,21 @@ use kvproto::{
 use protobuf::Message;
 use serde::Deserialize;
 use tidb_query_common::storage::{
-    scanner::{RangesScanner, RangesScannerOptions},
     Range,
+    scanner::{RangesScanner, RangesScannerOptions},
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use txn_types::Key;
 
 use crate::{
     coprocessor::{
+        Error, ReqContext, RequestHandler, Result,
         dag::TikvStorage,
         metrics::{
             DB9_COP_EVAL_ERRORS, DB9_COP_REQUESTS, DB9_COP_ROWS_RETURNED, DB9_COP_ROWS_SCANNED,
         },
-        Error, ReqContext, RequestHandler, Result,
     },
-    storage::{txn::CloudStore, Snapshot, Statistics, Store},
+    storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
