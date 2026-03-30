@@ -174,7 +174,7 @@ fn test_extra_cf_get_extra_backward_compatible() {
 
     let (ts, write) = match record {
         TxnCommitRecord::SingleRecord { commit_ts, write } => (commit_ts, write),
-        _ => panic!("unexpected txn commit record: {record:?}"),
+        _ => panic!("unexpected txn commit record: {:?}", record),
     };
 
     assert_eq!(ts.into_inner(), commit_ts);
