@@ -351,30 +351,11 @@ impl AzureFsCore {
         }
     }
 
-    fn ensure_container(&self) -> crate::dfs::Result<()> {
-        let handle = self.runtime.as_ref().unwrap().handle().clone();
-        let container_client = Arc::clone(&self.container_client);
-        let container_name = container_client.container_name().to_string();
+    async fn ensure_container_async(&self) -> crate::dfs::Result<()> {
+        let container_name = self.container_client.container_name().to_string();
         let timeout = self.opts.dispatch_timeout.0;
 
-        let join = std::thread::spawn(move || {
-            handle.block_on(async move {
-                tokio::time::timeout(
-                    timeout,
-                    async move { container_client.get_properties().await },
-                )
-                .await
-            })
-        });
-
-        let result = join.join().map_err(|_| {
-            Error::Other(format!(
-                "azure container {} existence check thread panicked",
-                container_name
-            ))
-        })?;
-
-        match result {
+        match tokio::time::timeout(timeout, self.container_client.get_properties()).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(err)) if is_status_code(&err, StatusCode::NOT_FOUND) => Err(Error::Other(
                 format!("azure container {} does not exist", container_name),
@@ -387,6 +368,15 @@ impl AzureFsCore {
                 "azure container {} check timeout after {:?}",
                 container_name, timeout
             ))),
+        }
+    }
+
+    fn ensure_container(&self) -> crate::dfs::Result<()> {
+        let rt = self.runtime.as_ref().unwrap();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| rt.handle().block_on(self.ensure_container_async()))
+        } else {
+            rt.block_on(self.ensure_container_async())
         }
     }
 
@@ -408,7 +398,7 @@ impl AzureFsCore {
 
     fn source_url(&self, source_key: &str) -> crate::dfs::Result<azure_core::Url> {
         let endpoint = self.source_endpoint_url()?;
-        build_source_url(endpoint.as_str(), source_key)
+        build_source_url(&endpoint, source_key)
     }
 
     async fn raw_copy_object_inner(
@@ -1134,13 +1124,16 @@ fn is_status_code(err: &(dyn std::error::Error + 'static), status: StatusCode) -
     }
 }
 
-fn build_source_url(endpoint: &str, source_key: &str) -> crate::dfs::Result<azure_core::Url> {
-    azure_core::Url::parse(&format!(
-        "{}/{}",
-        endpoint.trim_end_matches('/'),
-        source_key
-    ))
-    .map_err(|e| Error::Other(format!("raw_copy_object source url: {}", e)))
+fn build_source_url(
+    endpoint: &azure_core::Url,
+    source_key: &str,
+) -> crate::dfs::Result<azure_core::Url> {
+    let mut base = endpoint.clone();
+    if !base.path().ends_with('/') {
+        base.set_path(&format!("{}/", base.path()));
+    }
+    base.join(source_key)
+        .map_err(|e| Error::Other(format!("raw_copy_object source url: {}", e)))
 }
 
 fn build_list_start_from(prefix: &str, start_after: &str) -> Option<String> {
@@ -1297,15 +1290,16 @@ mod tests {
 
     #[test]
     fn test_build_source_url() {
+        let url = |s| azure_core::Url::parse(s).unwrap();
         assert_eq!(
-            build_source_url("https://acct.blob.core.windows.net", "src/path/to/blob")
+            build_source_url(&url("https://acct.blob.core.windows.net"), "src/path/to/blob")
                 .unwrap()
                 .as_str(),
             "https://acct.blob.core.windows.net/src/path/to/blob"
         );
         assert_eq!(
             build_source_url(
-                "http://127.0.0.1:10000/devstoreaccount1",
+                &url("http://127.0.0.1:10000/devstoreaccount1"),
                 "src/path/to/blob"
             )
             .unwrap()
