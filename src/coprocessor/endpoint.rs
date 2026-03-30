@@ -1928,9 +1928,9 @@ mod tests {
         coprocessor::readpool_impl::build_read_pool_for_test,
         read_pool::ReadPool,
         storage::{
+            Store, TestEngineBuilder,
             kv::RocksEngine,
             txn::tests::{must_commit, must_prewrite_put},
-            Store, TestEngineBuilder,
         },
     };
 

@@ -388,7 +388,6 @@ impl<E: Engine> Tracker<E> {
         );
         self.current_stage = TrackerState::Tracked;
     }
-
 }
 
 impl<E: Engine> Drop for Tracker<E> {
