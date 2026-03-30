@@ -1554,6 +1554,106 @@ fn regex_functions_support_basic_cases() {
 
 #[cfg(test)]
 #[test]
+fn operator_internal_functions_match_pg_semantics() {
+    assert_eq!(
+        eval_like_function(
+            "__db9_ilike",
+            vec![
+                StoredValue::Text("Hello".to_owned()),
+                StoredValue::Text("he%".to_owned()),
+            ],
+            true,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_between_function(
+            "__db9_between",
+            vec![
+                StoredValue::Int32(20),
+                StoredValue::Int32(10),
+                StoredValue::Int32(30),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_in_list_function(
+            "__db9_not_in_list",
+            vec![
+                StoredValue::Int32(20),
+                StoredValue::Int32(10),
+                StoredValue::Null,
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_is_test_function(
+            "__db9_is_unknown",
+            vec![StoredValue::Null],
+            InternalIsTestKind::Unknown,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_is_distinct_from_function(
+            "__db9_is_not_distinct_from",
+            vec![StoredValue::Null, StoredValue::Null],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn bitwise_internal_functions_match_pg_semantics() {
+    assert_eq!(
+        eval_bitwise_binary_function(
+            "__db9_bitand",
+            vec![StoredValue::Int32(6), StoredValue::Int32(3)],
+            "AND",
+            |a, b| a & b,
+        )
+        .unwrap(),
+        StoredValue::Int32(2)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int64(3), StoredValue::Int32(2)],
+            "<<",
+            true,
+        )
+        .unwrap(),
+        StoredValue::Int64(12)
+    );
+    assert_eq!(
+        eval_bitwise_not_function("__db9_bitnot", vec![StoredValue::Int32(1)]).unwrap(),
+        StoredValue::Int32(!1)
+    );
+    let err = eval_shift_function(
+        "__db9_shl",
+        vec![StoredValue::Int32(1), StoredValue::Int32(32)],
+        "<<",
+        true,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("shift count 32 out of range"));
+}
+
+#[cfg(test)]
+#[test]
 fn json_functions_support_basic_cases() {
     assert_eq!(
         eval_json_build_object_function(
@@ -1581,10 +1681,15 @@ fn json_functions_support_basic_cases() {
     assert_eq!(
         eval_json_pretty_function(
             "jsonb_pretty",
-            vec![StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned())],
+            vec![StoredValue::Jsonb(
+                r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()
+            )],
         )
         .unwrap(),
-        StoredValue::Text("{\n    \"a\": {\n        \"x\": 1,\n        \"y\": 2\n    },\n    \"b\": 2\n}".to_owned())
+        StoredValue::Text(
+            "{\n    \"a\": {\n        \"x\": 1,\n        \"y\": 2\n    },\n    \"b\": 2\n}"
+                .to_owned()
+        )
     );
     assert_eq!(
         eval_json_extract_path_text_function(
@@ -3397,6 +3502,40 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "quote_literal" => eval_quote_literal_function(&function_name, args),
         "quote_nullable" => eval_quote_nullable_function(&function_name, args),
         "__db9_make_array" => eval_make_array_function(args),
+        "__db9_like" => eval_like_function(&function_name, args, false, false),
+        "__db9_ilike" => eval_like_function(&function_name, args, true, false),
+        "__db9_not_like" => eval_like_function(&function_name, args, false, true),
+        "__db9_not_ilike" => eval_like_function(&function_name, args, true, true),
+        "__db9_between" => eval_between_function(&function_name, args, false),
+        "__db9_not_between" => eval_between_function(&function_name, args, true),
+        "__db9_in_list" => eval_in_list_function(&function_name, args, false),
+        "__db9_not_in_list" => eval_in_list_function(&function_name, args, true),
+        "__db9_is_true" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::True, false)
+        }
+        "__db9_is_not_true" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::True, true)
+        }
+        "__db9_is_false" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::False, false)
+        }
+        "__db9_is_not_false" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::False, true)
+        }
+        "__db9_is_unknown" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::Unknown, false)
+        }
+        "__db9_is_not_unknown" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::Unknown, true)
+        }
+        "__db9_is_distinct_from" => eval_is_distinct_from_function(&function_name, args, false),
+        "__db9_is_not_distinct_from" => eval_is_distinct_from_function(&function_name, args, true),
+        "__db9_bitand" => eval_bitwise_binary_function(&function_name, args, "AND", |a, b| a & b),
+        "__db9_bitor" => eval_bitwise_binary_function(&function_name, args, "OR", |a, b| a | b),
+        "__db9_bitxor" => eval_bitwise_binary_function(&function_name, args, "XOR", |a, b| a ^ b),
+        "__db9_shl" => eval_shift_function(&function_name, args, "<<", true),
+        "__db9_shr" => eval_shift_function(&function_name, args, ">>", false),
+        "__db9_bitnot" => eval_bitwise_not_function(&function_name, args),
         "__db9_regex_match" => eval_regex_predicate_function(&function_name, args, false, false),
         "__db9_regex_imatch" => eval_regex_predicate_function(&function_name, args, true, false),
         "__db9_regex_not_match" => eval_regex_predicate_function(&function_name, args, false, true),
@@ -3533,6 +3672,13 @@ enum TrimSide {
 enum PadSide {
     Left,
     Right,
+}
+
+#[derive(Clone, Copy)]
+enum InternalIsTestKind {
+    True,
+    False,
+    Unknown,
 }
 
 fn eval_concat_function(args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -4052,6 +4198,426 @@ fn regex_arg_text(value: StoredValue) -> Result<Option<String>> {
         StoredValue::Null => Ok(None),
         StoredValue::Text(value) => Ok(Some(value)),
         other => Ok(Some(stored_value_to_string(&other)?)),
+    }
+}
+
+fn db9_like_match(
+    source: &str,
+    pattern: &str,
+    escape_char: Option<char>,
+    case_insensitive: bool,
+) -> bool {
+    if case_insensitive {
+        return db9_like_match_impl(&source.to_lowercase(), &pattern.to_lowercase(), escape_char);
+    }
+    db9_like_match_impl(source, pattern, escape_char)
+}
+
+fn db9_like_match_impl(source: &str, pattern: &str, escape_char: Option<char>) -> bool {
+    #[inline]
+    fn next_char_at(value: &str, idx: usize) -> Option<(char, usize)> {
+        let ch = value[idx..].chars().next()?;
+        Some((ch, idx + ch.len_utf8()))
+    }
+
+    let mut source_idx = 0usize;
+    let mut pattern_idx = 0usize;
+    let mut backtrack_pattern: Option<usize> = None;
+    let mut backtrack_source = 0usize;
+
+    while source_idx < source.len() {
+        if pattern_idx < pattern.len() {
+            let (pattern_ch, pattern_next) =
+                next_char_at(pattern, pattern_idx).expect("pattern_idx < len");
+
+            if escape_char.is_some_and(|escape| pattern_ch == escape) {
+                if let Some((literal, pattern_after)) = next_char_at(pattern, pattern_next) {
+                    if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
+                        if source_ch == literal {
+                            source_idx = source_next;
+                            pattern_idx = pattern_after;
+                            continue;
+                        }
+                    }
+                } else if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
+                    let escape = escape_char.expect("checked is_some");
+                    if source_ch == escape {
+                        source_idx = source_next;
+                        pattern_idx = pattern_next;
+                        continue;
+                    }
+                }
+            } else if pattern_ch == '%' {
+                let mut pattern_after = pattern_next;
+                while pattern_after < pattern.len() {
+                    let (next_pattern_ch, next_next) =
+                        next_char_at(pattern, pattern_after).expect("pattern_after < len");
+                    if next_pattern_ch != '%' {
+                        break;
+                    }
+                    pattern_after = next_next;
+                }
+                backtrack_pattern = Some(pattern_after);
+                backtrack_source = source_idx;
+                pattern_idx = pattern_after;
+                continue;
+            } else if pattern_ch == '_' {
+                if let Some((_source_ch, source_next)) = next_char_at(source, source_idx) {
+                    source_idx = source_next;
+                    pattern_idx = pattern_next;
+                    continue;
+                }
+            } else if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
+                if source_ch == pattern_ch {
+                    source_idx = source_next;
+                    pattern_idx = pattern_next;
+                    continue;
+                }
+            }
+        }
+
+        if let Some(pattern_after_percent) = backtrack_pattern {
+            if backtrack_source < source.len() {
+                let (_source_ch, source_next) =
+                    next_char_at(source, backtrack_source).expect("backtrack_source < len");
+                backtrack_source = source_next;
+                source_idx = backtrack_source;
+                pattern_idx = pattern_after_percent;
+                continue;
+            }
+        }
+
+        return false;
+    }
+
+    while pattern_idx < pattern.len() {
+        let (pattern_ch, pattern_next) = next_char_at(pattern, pattern_idx).expect("pattern_idx");
+        if pattern_ch == '%' {
+            pattern_idx = pattern_next;
+            continue;
+        }
+        if escape_char.is_some_and(|escape| pattern_ch == escape) && pattern_next == pattern.len() {
+            return true;
+        }
+        return false;
+    }
+
+    true
+}
+
+fn eval_like_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    case_insensitive: bool,
+    negate: bool,
+) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let Some(source) = regex_arg_text(iter.next().unwrap())? else {
+        return Ok(StoredValue::Null);
+    };
+    let Some(pattern) = regex_arg_text(iter.next().unwrap())? else {
+        return Ok(StoredValue::Null);
+    };
+    let escape_char = match iter.next() {
+        Some(value) => {
+            let Some(escape) = regex_arg_text(value)? else {
+                return Ok(StoredValue::Null);
+            };
+            escape.chars().next()
+        }
+        None => None,
+    };
+
+    let matched = db9_like_match(&source, &pattern, escape_char, case_insensitive);
+    Ok(StoredValue::Boolean(if negate {
+        !matched
+    } else {
+        matched
+    }))
+}
+
+fn eval_between_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    negated: bool,
+) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let low = iter.next().unwrap();
+    let high = iter.next().unwrap();
+
+    if value.is_null() || low.is_null() || high.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let ge_low = matches!(
+        compare_values(&value, &low)?,
+        Some(Ordering::Greater | Ordering::Equal)
+    );
+    let le_high = matches!(
+        compare_values(&value, &high)?,
+        Some(Ordering::Less | Ordering::Equal)
+    );
+    let result = ge_low && le_high;
+    Ok(StoredValue::Boolean(if negated { !result } else { result }))
+}
+
+fn eval_in_list_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    negated: bool,
+) -> Result<StoredValue> {
+    if args.is_empty() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects at least 1 arg, got 0",
+            function_name
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let list = iter.collect::<Vec<_>>();
+
+    if list.is_empty() {
+        return Ok(StoredValue::Boolean(negated));
+    }
+    if value.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let mut has_null = false;
+    for item in list {
+        match values_equal(&value, &item)? {
+            Some(true) => {
+                return Ok(StoredValue::Boolean(!negated));
+            }
+            Some(false) => {}
+            None => has_null = true,
+        }
+    }
+
+    if has_null {
+        Ok(StoredValue::Null)
+    } else {
+        Ok(StoredValue::Boolean(negated))
+    }
+}
+
+fn eval_is_test_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    test: InternalIsTestKind,
+    negated: bool,
+) -> Result<StoredValue> {
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let result = match test {
+        InternalIsTestKind::True => matches!(value, StoredValue::Boolean(true)),
+        InternalIsTestKind::False => matches!(value, StoredValue::Boolean(false)),
+        InternalIsTestKind::Unknown => value.is_null(),
+    };
+
+    Ok(StoredValue::Boolean(if negated { !result } else { result }))
+}
+
+fn eval_is_distinct_from_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    negated: bool,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    let not_distinct = match (&left, &right) {
+        (StoredValue::Null, StoredValue::Null) => true,
+        (StoredValue::Null, _) | (_, StoredValue::Null) => false,
+        _ => matches!(values_equal(&left, &right)?, Some(true)),
+    };
+
+    Ok(StoredValue::Boolean(if negated {
+        not_distinct
+    } else {
+        !not_distinct
+    }))
+}
+
+fn stored_value_to_i64(value: &StoredValue) -> Option<i64> {
+    match value {
+        StoredValue::Int32(value) => Some(i64::from(*value)),
+        StoredValue::Int64(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn eval_bitwise_binary_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    op_name: &str,
+    op_fn: fn(i64, i64) -> i64,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let both_i32 = matches!(
+        (&left, &right),
+        (StoredValue::Int32(_), StoredValue::Int32(_))
+    );
+    let left_value = stored_value_to_i64(&left).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 bitwise {} not supported for {}",
+            op_name,
+            left.kind_name()
+        ))
+    })?;
+    let right_value = stored_value_to_i64(&right).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 bitwise {} not supported for {}",
+            op_name,
+            right.kind_name()
+        ))
+    })?;
+
+    let result = op_fn(left_value, right_value);
+    if both_i32 {
+        Ok(StoredValue::Int32(result as i32))
+    } else {
+        Ok(StoredValue::Int64(result))
+    }
+}
+
+fn eval_shift_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    op_name: &str,
+    is_left: bool,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let shift = stored_value_to_i64(&right).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 bitwise {} not supported for {}",
+            op_name,
+            right.kind_name()
+        ))
+    })?;
+
+    match left {
+        StoredValue::Int32(value) => {
+            if !(0..32).contains(&shift) {
+                return Err(Error::Other(format!(
+                    "shift count {} out of range for integer",
+                    shift
+                )));
+            }
+            let shift = shift as u32;
+            let result = if is_left {
+                value.checked_shl(shift).unwrap()
+            } else {
+                value.checked_shr(shift).unwrap()
+            };
+            Ok(StoredValue::Int32(result))
+        }
+        StoredValue::Int64(value) => {
+            if !(0..64).contains(&shift) {
+                return Err(Error::Other(format!(
+                    "shift count {} out of range for bigint",
+                    shift
+                )));
+            }
+            let shift = shift as u32;
+            let result = if is_left {
+                value.checked_shl(shift).unwrap()
+            } else {
+                value.checked_shr(shift).unwrap()
+            };
+            Ok(StoredValue::Int64(result))
+        }
+        other => Err(Error::Other(format!(
+            "DB9 bitwise {} not supported for {}",
+            op_name,
+            other.kind_name()
+        ))),
+    }
+}
+
+fn eval_bitwise_not_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    match iter.next().unwrap() {
+        StoredValue::Null => Ok(StoredValue::Null),
+        StoredValue::Int32(value) => Ok(StoredValue::Int32(!value)),
+        StoredValue::Int64(value) => Ok(StoredValue::Int64(!value)),
+        other => Err(Error::Other(format!(
+            "DB9 bitwise NOT not supported for {}",
+            other.kind_name()
+        ))),
     }
 }
 
