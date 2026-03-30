@@ -1220,7 +1220,7 @@ mod tests {
         build_next_start_after, build_source_url, finalize_list_result,
     };
     use crate::dfs::{
-        FileType, Options, StorageClass,
+        AzureFsCore, FileType, Options, StorageClass,
         config::{AzureConfig, Config},
         new_dfs_from_config,
     };
