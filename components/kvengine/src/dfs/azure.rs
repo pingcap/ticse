@@ -355,8 +355,11 @@ impl AzureFsCore {
         let container_name = self.container_client.container_name().to_string();
         let timeout = self.opts.dispatch_timeout.0;
 
-        match tokio::time::timeout(timeout, self.container_client.get_properties().into_future())
-            .await
+        match tokio::time::timeout(
+            timeout,
+            self.container_client.get_properties().into_future(),
+        )
+        .await
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(err)) if is_status_code(&err, StatusCode::NOT_FOUND) => Err(Error::Other(
@@ -1210,7 +1213,6 @@ mod tests {
     use bytes::Bytes;
     use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectCacheWithHook};
     use rand::Rng;
-
     use tokio::runtime::Runtime;
 
     use super::{
@@ -1227,7 +1229,7 @@ mod tests {
 
     fn azurite_config() -> Config {
         let mut rng = rand::thread_rng();
-        let suffix = rng.gen::<u64>();
+        let suffix = rng.r#gen::<u64>();
         Config {
             backend: "azure".to_string(),
             prefix: format!("azurite-{}", suffix),
@@ -1294,9 +1296,12 @@ mod tests {
     fn test_build_source_url() {
         let url = |s| azure_core::Url::parse(s).unwrap();
         assert_eq!(
-            build_source_url(&url("https://acct.blob.core.windows.net"), "src/path/to/blob")
-                .unwrap()
-                .as_str(),
+            build_source_url(
+                &url("https://acct.blob.core.windows.net"),
+                "src/path/to/blob"
+            )
+            .unwrap()
+            .as_str(),
             "https://acct.blob.core.windows.net/src/path/to/blob"
         );
         assert_eq!(
