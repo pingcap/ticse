@@ -1525,9 +1525,9 @@ pub mod v1x {
         backup::{IncrementalBackupFile, backup_file_full_path},
         common::{get_all_incremental_backups, send_request_to_store},
         packing::{
-            CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
-            PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
-            ReportUnpackStepTrait, UnpackRun, UnpackStep, offline_pd::OfflinePd,
+            CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
+            ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
+            UnpackStep, offline_pd::OfflinePd,
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
@@ -2315,9 +2315,8 @@ pub mod v1x {
                 if let Some(account) = extract_account_name_from_endpoint(ep) {
                     cfg.azure.account_name = account;
                 }
-                // account_key is intentionally left untouched — MI priority is
-                // enforced by build_container_client when AZURE_CLIENT_ID is
-                // set.
+                // Redirecting to another account requires token-based auth.
+                cfg.azure.account_key.clear();
             }
             if let Some(ref bucket) = self.bucket {
                 cfg.azure.container = bucket.clone();
@@ -2743,6 +2742,14 @@ pub mod v1x {
         }
     }
 
+    fn find_present_query_keys<'a>(query: &str, keys: &'a [&'a str]) -> Vec<&'a str> {
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        keys.iter()
+            .copied()
+            .filter(|key| query_pairs.contains_key(*key))
+            .collect()
+    }
+
     async fn handle_get_task(ctx: HttpRequestContext) -> HttpResult<Task> {
         let r: TaskRef = ctx.query_params()?;
         let task = ctx.br.context.get_task_for_api(r.id)?;
@@ -2756,6 +2763,17 @@ pub mod v1x {
     }
 
     async fn handle_copy_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let found = find_present_query_keys(
+            ctx.raw_req.uri().query().unwrap_or(""),
+            &["use_bucket", "use_s3_bucket", "use_prefix", "use_endpoint"],
+        );
+        if !found.is_empty() {
+            return Err(Error::CheckError(format!(
+                "copy backup does not accept local target override parameters: {}",
+                found.join(", ")
+            ))
+            .into());
+        }
         let req: CreateCopyBackupRequest = ctx.query_params()?;
         ctx.br
             .spawn_task(TaskRequest::CopyPacked(req.clone()))
@@ -3187,7 +3205,7 @@ pub mod v1x {
         }
 
         #[test]
-        fn test_apply_as_local_override_preserves_account_key() {
+        fn test_apply_as_local_override_clears_account_key() {
             let mut cfg = DFSConfig::default();
             cfg.azure.account_key = "secret-key".to_owned();
             let s3 = S3Override {
@@ -3195,7 +3213,7 @@ pub mod v1x {
                 ..no_override()
             };
             s3.apply_as_local_override(&mut cfg);
-            assert_eq!(cfg.azure.account_key, "secret-key");
+            assert_eq!(cfg.azure.account_key, "");
         }
 
         #[test]
@@ -3239,6 +3257,17 @@ pub mod v1x {
             }
         }
 
+        #[test]
+        fn test_copy_backup_rejects_local_override_params() {
+            let found = find_present_query_keys(
+                "id=42&exotic_backup=src/backup.meta&copy_to=dst/prefix\
+                &use_bucket=target-bucket&use_prefix=target-prefix\
+                &use_endpoint=https://account2.blob.core.windows.net",
+                &["use_bucket", "use_s3_bucket", "use_prefix", "use_endpoint"],
+            );
+            assert_eq!(found, vec!["use_bucket", "use_prefix", "use_endpoint"]);
+        }
+
         // ── apply_as_local_override tests ────────────────────────────────
 
         #[test]
@@ -3260,8 +3289,8 @@ pub mod v1x {
             // connection_string is NOT cleared by apply_as_local_override.
             // build_container_client skips it when endpoint is non-empty.
             assert!(!cfg.azure.connection_string.is_empty());
-            // account_key is NOT changed
-            assert_eq!(cfg.azure.account_key, "original-key");
+            // account_key must be cleared so redirected access uses MI/token auth
+            assert_eq!(cfg.azure.account_key, "");
             // redirected fields ARE set
             assert_eq!(cfg.azure.endpoint, "https://source.blob.core.windows.net");
             assert_eq!(cfg.azure.account_name, "source");
@@ -3276,6 +3305,7 @@ pub mod v1x {
             let mut cfg = DFSConfig::default();
             cfg.backend = "azure".to_owned();
             cfg.azure.account_name = "localaccount".to_owned();
+            cfg.azure.account_key = "local-key".to_owned();
             cfg.azure.endpoint = "https://localaccount.blob.core.windows.net".to_owned();
             cfg.azure.container = "local-container".to_owned();
             cfg.prefix = "local-prefix".to_owned();
@@ -3296,6 +3326,7 @@ pub mod v1x {
                 "https://tidbcloudd6d5ba515313b26.blob.core.windows.net"
             );
             assert_eq!(cfg.azure.account_name, "tidbcloudd6d5ba515313b26");
+            assert_eq!(cfg.azure.account_key, "");
             assert_eq!(cfg.azure.container, "2034833671956992000-westus3-data");
             assert_eq!(cfg.s3_bucket, "2034833671956992000-westus3-data");
             assert_eq!(cfg.prefix, "cse");

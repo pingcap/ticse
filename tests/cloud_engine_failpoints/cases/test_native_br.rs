@@ -14,7 +14,7 @@ use chrono::{TimeZone, Utc};
 use cloud_worker::native_br::{
     BackupItem, RestoreState,
     test_utils::NativeBrSvcClient,
-    v1x::{Backup, PackedBackupView, S3Override, TaskState},
+    v1x::{Backup, PackedBackupView, TaskState},
 };
 use collections::HashMap;
 use fail::cfg_callback;
@@ -562,17 +562,13 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 }
 
 #[rstest::rstest]
-#[case::trivial(false, false, false, false, false)]
-#[case::with_canonical_override_pack(true, false, false, false, false)]
-#[case::with_move(false, true, false, false, false)]
-#[case::with_legacy_override_pack(true, false, true, false, false)]
-#[case::with_point_in_time(false, false, false, true, false)]
-#[case::with_moved_point_in_time(false, true, false, true, false)]
-#[case::trivial_with_lightweight_backup_api(false, false, false, false, true)]
+#[case::trivial(false, false, false)]
+#[case::with_move(true, false, false)]
+#[case::with_point_in_time(false, true, false)]
+#[case::with_moved_point_in_time(true, true, false)]
+#[case::trivial_with_lightweight_backup_api(false, false, true)]
 fn test_native_br_service_x(
-    #[case] override_pack: bool,
     #[case] copy_to_another_pfx: bool,
-    #[case] use_legacy_override_names: bool,
     #[case] with_point_in_time: bool,
     #[case] use_lightweight_backup_api: bool,
 ) {
@@ -669,26 +665,7 @@ fn test_native_br_service_x(
     let backup_x = TryWaiter::timeout(10)
         .interval(1)
         .try_wait_result(|| {
-            runtime.block_on(async {
-                if override_pack {
-                    let s3_override = S3Override {
-                        prefix: Some(dfs_config.prefix.clone()),
-                        bucket: Some(dfs_config.s3_bucket.clone()),
-                        use_endpoint: None,
-                    };
-                    if use_legacy_override_names {
-                        br_cli
-                            .get_backup_for_pitr_with_legacy_override(target_datetime, s3_override)
-                            .await
-                    } else {
-                        br_cli
-                            .get_backup_for_pitr_with_override(target_datetime, s3_override)
-                            .await
-                    }
-                } else {
-                    br_cli.get_backup_for_pitr(target_datetime).await
-                }
-            })
+            runtime.block_on(async { br_cli.get_backup_for_pitr(target_datetime).await })
         })
         .unwrap();
     info!("backup v1x: {:?}", backup_x);
@@ -704,31 +681,8 @@ fn test_native_br_service_x(
         backup_x.name.clone()
     };
 
-    let pack_backup = if override_pack {
-        let s3_override = S3Override {
-            prefix: Some(dfs_config.prefix.clone()),
-            bucket: Some(dfs_config.s3_bucket.clone()),
-            use_endpoint: None,
-        };
-        if use_legacy_override_names {
-            block_on(br_cli.pack_backup_with_legacy_override(
-                1,
-                &backup_name,
-                &format!("ks{KEYSPACE_ID}"),
-                s3_override,
-            ))
-        } else {
-            block_on(br_cli.pack_backup_with_override(
-                1,
-                &backup_name,
-                &format!("ks{KEYSPACE_ID}"),
-                s3_override,
-            ))
-        }
-    } else {
-        block_on(br_cli.pack_backup(1, &backup_name, &format!("ks{KEYSPACE_ID}")))
-    }
-    .unwrap();
+    let pack_backup =
+        block_on(br_cli.pack_backup(1, &backup_name, &format!("ks{KEYSPACE_ID}"))).unwrap();
     println!(">>> {pack_backup:?}");
 
     assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
@@ -749,8 +703,8 @@ fn test_native_br_service_x(
     };
     let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
     let restore_path = if copy_to_another_pfx {
-        let copy = block_on(br_cli.copy_packed_backup(3, &packed_backup.path, "somewhere-else"))
-            .unwrap();
+        let copy =
+            block_on(br_cli.copy_packed_backup(3, &packed_backup.path, "somewhere-else")).unwrap();
         println!(">>> {copy:?}");
         assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
             let task = block_on(br_cli.get_task_status(3)).unwrap();
