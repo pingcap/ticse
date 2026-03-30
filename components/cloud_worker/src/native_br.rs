@@ -1525,7 +1525,7 @@ pub mod v1x {
         backup::{IncrementalBackupFile, backup_file_full_path},
         common::{get_all_incremental_backups, send_request_to_store},
         packing::{
-            CopiedPackedBackup, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
+            CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
             PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
             ReportUnpackStepTrait, UnpackRun, UnpackStep, offline_pd::OfflinePd,
         },
@@ -2349,9 +2349,9 @@ pub mod v1x {
     impl NativeBrManager {
         /// Build a DFS that keeps the local bucket/prefix intact but enables
         /// cross-account reads via exotic_endpoint.
-        /// Use for copy/restore/query_exotic; local redirect fields (use_bucket/
-        /// use_prefix/use_endpoint) are not accepted — use `overridden_storage_local`
-        /// for list/pack instead.
+        /// Use for copy/restore/query_exotic; local redirect fields
+        /// (use_bucket/ use_prefix/use_endpoint) are not accepted — use
+        /// `overridden_storage_local` for list/pack instead.
         fn overridden_storage(&self, exotic_endpoint: Option<&str>) -> AsyncDropDfs {
             match exotic_endpoint {
                 Some(ep) if !ep.is_empty() => {
@@ -2524,7 +2524,9 @@ pub mod v1x {
         if req.exotic.exotic_backup.is_empty() {
             return Err(Error::CheckError("exotic_backup path cannot be empty".to_string()).into());
         }
-        let dfs = ctx.br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
+        let dfs = ctx
+            .br
+            .overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
         let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
         let meta = env.get_packed_backup();
         let backup_size = estimate_packed_backup_size(meta);
