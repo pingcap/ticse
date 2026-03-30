@@ -139,9 +139,8 @@ fn record_db9_eval_error<T>(
     stage: &str,
     result: Result<T>,
 ) -> Result<T> {
-    result.map_err(|err| {
+    result.inspect_err(|err| {
         observe_db9_eval_error(metric_ctx, stage, &err);
-        err
     })
 }
 
@@ -1395,7 +1394,7 @@ impl<S: Snapshot> Db9DagHandler<S> {
             return Ok(resp.into());
         }
 
-        while limit.map_or(true, |limit| out.get_rows().len() < limit) {
+        while limit.is_none_or(|limit| out.get_rows().len() < limit) {
             let next = {
                 let scanner = self.scanner()?;
                 scanner.next().await.map_err(Error::from)
