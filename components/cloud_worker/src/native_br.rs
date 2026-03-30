@@ -1976,13 +1976,7 @@ pub mod v1x {
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
             let br_cx = &br.context;
-            let dfs = match br.overriden_storage(req.exotic.exotic_backup_endpoint.as_deref()) {
-                Ok(dfs) => dfs,
-                Err(e) => {
-                    br_cx.finish_task(req.id, Result::<CopiedPackedBackup>::Err(e));
-                    return;
-                }
-            };
+            let dfs = br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
 
             let exec = async {
                 let reporter = Arc::new(ApiV1xReporter {
@@ -2007,13 +2001,7 @@ pub mod v1x {
         ) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
-            let dfs = match br.overriden_storage(req.exotic.exotic_backup_endpoint.as_deref()) {
-                Ok(dfs) => dfs,
-                Err(e) => {
-                    br_cx.finish_task(req.id, Result::<RestoredKeyspaceView>::Err(e));
-                    return;
-                }
-            };
+            let dfs = br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
             let pd_cli = br_cx.pd_client.clone();
 
             let exec = async {
@@ -2362,26 +2350,23 @@ pub mod v1x {
         /// Build a DFS that keeps the local bucket/prefix intact but enables
         /// cross-account reads via exotic_endpoint.
         /// Use for copy/restore/query_exotic; local redirect fields (use_bucket/
-        /// use_prefix/use_endpoint) are not accepted — use `overriden_storage_local`
+        /// use_prefix/use_endpoint) are not accepted — use `overridden_storage_local`
         /// for list/pack instead.
-        fn overriden_storage(
-            &self,
-            exotic_endpoint: Option<&str>,
-        ) -> Result<AsyncDropDfs> {
+        fn overridden_storage(&self, exotic_endpoint: Option<&str>) -> AsyncDropDfs {
             match exotic_endpoint {
                 Some(ep) if !ep.is_empty() => {
                     let mut cfg = self.config.read().unwrap().dfs.clone();
                     cfg.azure.exotic_endpoint = ep.to_owned();
-                    Ok(kvengine::dfs::new_dfs_from_config(cfg).into())
+                    kvengine::dfs::new_dfs_from_config(cfg).into()
                 }
-                _ => Ok(self.context.dfs.clone().into()),
+                _ => self.context.dfs.clone().into(),
             }
         }
 
         /// Build a DFS fully redirected to the target account.
         /// Use for operations that read and write entirely in the target
         /// account (list_backups, pack_backup).
-        fn overriden_storage_local(&self, s3_override: &S3Override) -> AsyncDropDfs {
+        fn overridden_storage_local(&self, s3_override: &S3Override) -> AsyncDropDfs {
             if s3_override.enabled() {
                 let mut cfg = self.config.read().unwrap().dfs.clone();
                 s3_override.apply_as_local_override(&mut cfg);
@@ -2539,7 +2524,7 @@ pub mod v1x {
         if req.exotic.exotic_backup.is_empty() {
             return Err(Error::CheckError("exotic_backup path cannot be empty".to_string()).into());
         }
-        let dfs = ctx.br.overriden_storage(req.exotic.exotic_backup_endpoint.as_deref())?;
+        let dfs = ctx.br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
         let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
         let meta = env.get_packed_backup();
         let backup_size = estimate_packed_backup_size(meta);
@@ -2806,7 +2791,7 @@ pub mod v1x {
             .add(chrono::Duration::milliseconds(500))
             .duration_round(chrono::Duration::seconds(1))
             .unwrap();
-        let s3 = ctx.br.overriden_storage_local(&req.s3_override);
+        let s3 = ctx.br.overridden_storage_local(&req.s3_override);
         let (backups, _) = get_all_incremental_backups(
             s3.as_ref(),
             &next_second.date_naive(),
@@ -2860,7 +2845,7 @@ pub mod v1x {
         let cluster_id = ctx.br.get_cluster_id()?;
 
         let params: ListBackupRequest = ctx.query_params()?;
-        let dfs = ctx.br.overriden_storage_local(&params.s3_override);
+        let dfs = ctx.br.overridden_storage_local(&params.s3_override);
         let backup_prefix = "backup/";
         let (files, more, _) = dfs
             .list(
@@ -3385,23 +3370,12 @@ pub mod test_utils {
     #[serde(default)]
     struct DummyRequest {}
 
-    #[derive(Clone, Copy)]
-    enum OverrideQueryNames {
-        Canonical,
-        Legacy,
-    }
-
-    fn append_s3_override_with_names(
+    fn append_s3_override(
         ser: &mut url::form_urlencoded::Serializer<'_, String>,
         s3: &super::v1x::S3Override,
-        names: OverrideQueryNames,
     ) {
-        let bucket_name = match names {
-            OverrideQueryNames::Canonical => "use_bucket",
-            OverrideQueryNames::Legacy => "use_s3_bucket",
-        };
         if let Some(bucket) = s3.bucket.as_deref() {
-            ser.append_pair(bucket_name, bucket);
+            ser.append_pair("use_bucket", bucket);
         }
         if let Some(prefix) = s3.prefix.as_deref() {
             ser.append_pair("use_prefix", prefix);
@@ -3411,18 +3385,19 @@ pub mod test_utils {
         }
     }
 
-    fn append_s3_override(
-        ser: &mut url::form_urlencoded::Serializer<'_, String>,
-        s3: &super::v1x::S3Override,
-    ) {
-        append_s3_override_with_names(ser, s3, OverrideQueryNames::Canonical);
-    }
-
     fn append_s3_override_legacy(
         ser: &mut url::form_urlencoded::Serializer<'_, String>,
         s3: &super::v1x::S3Override,
     ) {
-        append_s3_override_with_names(ser, s3, OverrideQueryNames::Legacy);
+        if let Some(bucket) = s3.bucket.as_deref() {
+            ser.append_pair("use_s3_bucket", bucket);
+        }
+        if let Some(prefix) = s3.prefix.as_deref() {
+            ser.append_pair("use_prefix", prefix);
+        }
+        if let Some(ep) = s3.use_endpoint.as_deref() {
+            ser.append_pair("use_endpoint", ep);
+        }
     }
 
     pub struct NativeBrSvcClient {
