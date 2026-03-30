@@ -330,7 +330,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             return;
         }
         let requested_keyspace = match self.api_version {
-            ApiVersion::V2 if ctx.keyspace_id != txn_types::NULL_KEYSPACE_ID => {
+            ApiVersion::V2
+                if ctx.api_version == ApiVersion::V2
+                    && ctx.keyspace_id != txn_types::NULL_KEYSPACE_ID =>
+            {
                 Some(ctx.keyspace_id)
             }
             _ => None,

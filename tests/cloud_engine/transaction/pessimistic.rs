@@ -540,28 +540,21 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
         };
 
         let store_id = client.get_stores()[0];
-        let entries_1 = wait_for_lock_wait_info_entry(
-            &client,
-            store_id,
-            ApiVersion::V2,
-            KEYSPACE_1,
-            &key_1,
-        );
-        let entries_2 = wait_for_lock_wait_info_entry(
-            &client,
-            store_id,
-            ApiVersion::V2,
-            KEYSPACE_2,
-            &key_2,
-        );
-        let entries_v1 =
-            get_lock_wait_info_entries(&client, store_id, ApiVersion::V1, 0);
+        let entries_1 =
+            wait_for_lock_wait_info_entry(&client, store_id, ApiVersion::V2, KEYSPACE_1, &key_1);
+        let entries_2 =
+            wait_for_lock_wait_info_entry(&client, store_id, ApiVersion::V2, KEYSPACE_2, &key_2);
+        let entries_v1 = get_lock_wait_info_entries(&client, store_id, ApiVersion::V1, 0);
 
         assert_eq!(entries_1[0].key, key_1);
         assert_eq!(entries_1[0].wait_for_txn, txn_1_start_ts.into_inner());
         assert_eq!(entries_2[0].key, key_2);
         assert_eq!(entries_2[0].wait_for_txn, txn_2_start_ts.into_inner());
-        assert!(entries_v1.is_empty(), "api v1 wait entries: {:?}", entries_v1);
+        assert!(
+            entries_v1.is_empty(),
+            "api v1 wait entries: {:?}",
+            entries_v1
+        );
         assert!(
             get_lock_wait_info_entries(&client, store_id, ApiVersion::V2, NULL_KEYSPACE_ID)
                 .is_empty()
