@@ -8657,6 +8657,7 @@ dependencies = [
  "base64 0.13.0",
  "bytes",
  "chrono",
+ "futures 0.3.28",
  "kvenginepb",
  "log_wrappers",
  "serde",
