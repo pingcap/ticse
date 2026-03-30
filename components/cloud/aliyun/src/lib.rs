@@ -5,7 +5,6 @@ use std::{fs, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
 use chrono::{DateTime, Utc};
-use cloud_encryption::MasterKeyConfig;
 use crypto::{hmac::Hmac, mac::Mac, sha1::Sha1};
 use hyper::{Body, Client, Method, Request, client::HttpConnector, header::HeaderValue};
 use hyper_tls::HttpsConnector;
@@ -395,36 +394,39 @@ pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, Credentials
 }
 
 pub async fn decrypt_master_key(
-    master_key_conf: &MasterKeyConfig,
+    cipher_text: &str,
+    region: &str,
+    endpoint_override: &str,
 ) -> Result<Vec<u8>, CredentialsError> {
     let credential_provider = new_credential_provider()?;
     let cred = credential_provider.credentials().await?;
     let fallback_region;
-    let region = if !master_key_conf.region.is_empty() {
-        master_key_conf.region.as_str()
+    let region = if !region.is_empty() {
+        region
     } else {
         fallback_region = std::env::var(REGION_ID)
             .map_err(|_| CredentialsError::new("failed to get region id from env"))?;
         fallback_region.as_str()
     };
-    let resp = decrypt_key_with_credential(master_key_conf, &cred, region).await?;
+    let resp = decrypt_key_with_credential(cipher_text, endpoint_override, &cred, region).await?;
     base64::decode(resp.plaintext).map_err(|_| CredentialsError::new("failed to decode base64"))
 }
 
 async fn decrypt_key_with_credential(
-    master_key_config: &MasterKeyConfig,
+    cipher_text: &str,
+    endpoint_override: &str,
     cred: &AwsCredentials,
     region: &str,
 ) -> Result<DecryptResponse, CredentialsError> {
     let params = vec![
         ("Action", "Decrypt"),
-        ("CiphertextBlob", &master_key_config.cipher_text),
+        ("CiphertextBlob", cipher_text),
         ("Version", "2016-01-20"),
     ];
-    let endpoint = if master_key_config.endpoint.is_empty() {
+    let endpoint = if endpoint_override.is_empty() {
         format!("https://kms.{}.aliyuncs.com", region)
     } else {
-        master_key_config.endpoint.clone()
+        endpoint_override.to_owned()
     };
     let singed_query = build_signed_query("GET", &params, cred);
     let uri = format!("{}/?{}", endpoint, singed_query);

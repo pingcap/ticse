@@ -213,7 +213,7 @@ impl ColumnarFileBuilder {
             add_property(
                 &mut property_buf,
                 PROP_KEY_ENCRYPTION_VER,
-                &encryption_key.current_ver.to_le_bytes(),
+                &encryption_key.encryption_header().to_le_bytes(),
             );
         }
         add_property(

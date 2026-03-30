@@ -1,6 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use api_version::ApiV2;
 use async_trait::async_trait;
@@ -23,6 +26,29 @@ const STRING_DATA_TYPE: u8 = b's';
 const HASH_DATA_TYPE: u8 = b'h';
 
 const MAX_DIFF_VERSION: i64 = 256;
+
+/// The result of a schema synchronization for one keyspace at a specific
+/// snapshot.
+///
+/// Semantics:
+/// - `schema_version` is the newest schema diff version that is fully observed
+///   by this sync. It can be smaller than the schema meta version when some
+///   schema diff keys are missing.
+/// - `table_infos` contains table metas that should be (re)built into the
+///   schema file.
+/// - `removed_table_ids` contains table IDs that should be removed from the
+///   schema file. This includes:
+///   - `SchemaDiff.old_table_id` for truncate/replace-like DDLs; and
+///   - table IDs referenced by diffs but missing table meta at `start_ts`.
+/// - `is_full_sync` indicates whether this sync loaded schemas by scanning meta
+///   (full sync) instead of only applying incremental diffs.
+#[derive(Debug, Default)]
+pub struct SchemaSyncResult {
+    pub schema_version: i64,
+    pub table_infos: Vec<TableInfo>,
+    pub removed_table_ids: Vec<i64>,
+    pub is_full_sync: bool,
+}
 
 // Get schema version from meta.
 pub async fn get_schema_version(
@@ -50,14 +76,14 @@ pub async fn sync_schema(
     keyspace_id: u32,
     cur_version: Option<i64>,
     start_ts: TimeStamp,
-) -> Result<(i64, Vec<TableInfo>), String> {
+) -> Result<SchemaSyncResult, String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter
         .get(&schema_version_key(keyspace_id), start_ts)
         .await?;
     // This is a empty keyspace.
     if schema_version_data.is_none() {
-        return Ok((0, vec![]));
+        return Ok(SchemaSyncResult::default());
     }
     let schema_version = String::from_utf8(schema_version_data.unwrap())
         .unwrap()
@@ -65,9 +91,13 @@ pub async fn sync_schema(
         .unwrap();
     if let Some(cur_version) = cur_version {
         if cur_version == schema_version {
-            return Ok((schema_version, vec![]));
+            return Ok(SchemaSyncResult {
+                schema_version,
+                ..Default::default()
+            });
         }
         let mut table_infos = HashMap::new();
+        let mut removed_table_ids = HashSet::new();
         if cur_version > schema_version {
             debug_assert!(false, "{} {} {}", keyspace_id, cur_version, schema_version);
             warn!("{}: sync_schema: current version > schema meta, need full sync", keyspace_id;
@@ -111,52 +141,94 @@ pub async fn sync_schema(
                 )
                 .await;
             }
-            let db_id = diff.schema_id;
-            if db_id == 1 {
-                continue;
-            }
+            collect_removed_table_ids(&diff, &mut removed_table_ids);
 
-            let table_id = diff.table_id;
-            // If the table info already fetched, skip to avoid useless repeating fetching.
-            if table_infos.contains_key(&table_id) {
-                continue;
-            }
-            let schema_data_key = schema_data_key(keyspace_id, db_id, table_id);
-            let schema_data = kv_getter
-                .get(&schema_data_key, start_ts)
-                .await?
-                .unwrap_or_default();
-            if schema_data.is_empty() {
-                warn!(
-                    "sync_schema, schema data in diff keyspace: {} db: {} table: {}, diff: {} not found, skip",
-                    keyspace_id, db_id, table_id, diff.version
-                );
-                continue;
-            }
-            let res: serde_json::Result<TableInfo> = serde_json::from_slice(&schema_data);
-            match res {
-                Ok(tbl) => {
-                    debug!(
-                        "sync_schema, keyspace {} table {} schema {:?}",
-                        keyspace_id, table_id, tbl
-                    );
-                    if tbl.state == STATE_PUBLIC {
-                        table_infos.insert(table_id, tbl);
-                    }
+            for (db_id, table_id) in diff_table_targets(&diff) {
+                // If the table info already fetched, skip to avoid useless repeating fetching.
+                if table_infos.contains_key(&table_id) {
+                    continue;
                 }
-                Err(err) => {
-                    let val_str = String::from_utf8_lossy(&schema_data);
+                let schema_data_key = schema_data_key(keyspace_id, db_id, table_id);
+                let schema_data = kv_getter
+                    .get(&schema_data_key, start_ts)
+                    .await?
+                    .unwrap_or_default();
+                if schema_data.is_empty() {
                     warn!(
-                        "{}: invalid key {:?}, val {} err {:?}",
-                        keyspace_id, schema_data_key, val_str, err
+                        "sync_schema, schema data in diff keyspace: {} db: {} table: {}, diff: {} not found, mark removed",
+                        keyspace_id, db_id, table_id, diff.version
                     );
+                    removed_table_ids.insert(table_id);
+                    continue;
+                }
+                let res: serde_json::Result<TableInfo> = serde_json::from_slice(&schema_data);
+                match res {
+                    Ok(tbl) => {
+                        debug!(
+                            "sync_schema, keyspace {} table {} schema {:?}",
+                            keyspace_id, table_id, tbl
+                        );
+                        if tbl.state == STATE_PUBLIC {
+                            table_infos.insert(table_id, tbl);
+                        }
+                    }
+                    Err(err) => {
+                        let val_str = String::from_utf8_lossy(&schema_data);
+                        warn!(
+                            "{}: invalid key {:?}, val {} err {:?}",
+                            keyspace_id, schema_data_key, val_str, err
+                        );
+                    }
                 }
             }
         }
 
-        Ok((last_diff_ver, table_infos.into_values().collect()))
+        for table_id in table_infos.keys() {
+            removed_table_ids.remove(table_id);
+        }
+        let mut removed_table_ids = removed_table_ids.into_iter().collect::<Vec<_>>();
+        removed_table_ids.sort_unstable();
+
+        let mut table_infos = table_infos.into_values().collect::<Vec<_>>();
+        table_infos.sort_by_key(|ti| ti.id);
+        Ok(SchemaSyncResult {
+            schema_version: last_diff_ver,
+            table_infos,
+            removed_table_ids,
+            is_full_sync: false,
+        })
     } else {
         sync_all_schemas(kv_getter, kv_scanner, keyspace_id, schema_version, start_ts).await
+    }
+}
+
+fn diff_table_targets(diff: &SchemaDiff) -> Vec<(i64, i64)> {
+    let mut targets = Vec::with_capacity(
+        usize::from(diff.table_id > 0) + diff.affected_opts.as_ref().map_or(0, Vec::len),
+    );
+    if diff.schema_id > 1 && diff.table_id > 0 {
+        targets.push((diff.schema_id, diff.table_id));
+    }
+    if let Some(affected_opts) = diff.affected_opts.as_ref() {
+        for opt in affected_opts {
+            if opt.schema_id > 1 && opt.table_id > 0 {
+                targets.push((opt.schema_id, opt.table_id));
+            }
+        }
+    }
+    targets
+}
+
+fn collect_removed_table_ids(diff: &SchemaDiff, removed_table_ids: &mut HashSet<i64>) {
+    if diff.old_table_id > 0 && diff.old_table_id != diff.table_id {
+        removed_table_ids.insert(diff.old_table_id);
+    }
+    if let Some(affected_opts) = diff.affected_opts.as_ref() {
+        for opt in affected_opts {
+            if opt.old_table_id > 0 && opt.old_table_id != opt.table_id {
+                removed_table_ids.insert(opt.old_table_id);
+            }
+        }
     }
 }
 
@@ -166,7 +238,7 @@ async fn sync_all_schemas(
     keyspace_id: u32,
     schema_version: i64,
     start_ts: TimeStamp,
-) -> Result<(i64, Vec<TableInfo>), String> {
+) -> Result<SchemaSyncResult, String> {
     let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     let db_infos = load_schema(kv_scanner, &keyspace_prefix, start_ts).await?;
 
@@ -181,13 +253,17 @@ async fn sync_all_schemas(
     } else {
         schema_version - 1
     };
-    Ok((
+    let mut table_infos = db_infos
+        .into_iter()
+        .flat_map(|db_info| db_info.tables)
+        .collect::<Vec<_>>();
+    table_infos.sort_by_key(|ti| ti.id);
+    Ok(SchemaSyncResult {
         schema_version,
-        db_infos
-            .into_iter()
-            .flat_map(|db_info| db_info.tables)
-            .collect(),
-    ))
+        table_infos,
+        removed_table_ids: vec![],
+        is_full_sync: true,
+    })
 }
 
 async fn get_schema_diff(
@@ -292,6 +368,175 @@ pub trait KvGetter: Send + Sync {
         keys: &[Vec<u8>],
         start_ts: TimeStamp,
     ) -> Result<Vec<Option<Vec<u8>>>, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Arc};
+
+    use futures::executor::block_on;
+
+    use super::*;
+    use crate::schema::{AffectedOption, SchemaDiff, TableInfo};
+
+    #[derive(Default)]
+    struct MockKv {
+        data: HashMap<Vec<u8>, Vec<u8>>,
+    }
+
+    #[async_trait]
+    impl KvGetter for MockKv {
+        async fn get(&self, key: &[u8], _start_ts: TimeStamp) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.data.get(key).cloned())
+        }
+
+        async fn batch_get(
+            &self,
+            keys: &[Vec<u8>],
+            _start_ts: TimeStamp,
+        ) -> Result<Vec<Option<Vec<u8>>>, String> {
+            Ok(keys.iter().map(|key| self.data.get(key).cloned()).collect())
+        }
+    }
+
+    #[async_trait]
+    impl KvScanner for MockKv {
+        async fn scan(
+            &self,
+            _start: &[u8],
+            _end: &[u8],
+            _start_ts: TimeStamp,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Err("incremental sync tests should not call scan".to_string())
+        }
+    }
+
+    fn public_table(id: i64) -> TableInfo {
+        TableInfo {
+            id,
+            state: STATE_PUBLIC,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_sync_schema_marks_missing_and_replaced_tables_removed() {
+        let keyspace_id = 42;
+        let schema_id = 163;
+        let mut kv = MockKv::default();
+        kv.data
+            .insert(schema_version_key(keyspace_id), b"11".to_vec());
+        kv.data.insert(
+            schema_diff_key(keyspace_id, 10),
+            serde_json::to_vec(&SchemaDiff {
+                version: 10,
+                schema_id,
+                table_id: 487,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        kv.data.insert(
+            schema_diff_key(keyspace_id, 11),
+            serde_json::to_vec(&SchemaDiff {
+                version: 11,
+                schema_id,
+                table_id: 492,
+                old_table_id: 487,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        kv.data.insert(
+            schema_data_key(keyspace_id, schema_id, 492),
+            serde_json::to_vec(&public_table(492)).unwrap(),
+        );
+
+        let kv = Arc::new(kv);
+        let result = block_on(sync_schema(
+            kv.clone(),
+            kv,
+            keyspace_id,
+            Some(9),
+            TimeStamp::default(),
+        ))
+        .unwrap();
+
+        assert_eq!(result.schema_version, 11);
+        assert!(!result.is_full_sync);
+        assert_eq!(result.table_infos.len(), 1);
+        assert_eq!(result.table_infos[0].id, 492);
+        assert_eq!(result.removed_table_ids, vec![487]);
+    }
+
+    #[test]
+    fn test_sync_schema_loads_tables_from_affected_opts() {
+        let keyspace_id = 43;
+        let schema_id = 163;
+        let mut kv = MockKv::default();
+        kv.data
+            .insert(schema_version_key(keyspace_id), b"10".to_vec());
+        kv.data.insert(
+            schema_diff_key(keyspace_id, 10),
+            serde_json::to_vec(&SchemaDiff {
+                version: 10,
+                schema_id,
+                affected_opts: Some(vec![
+                    AffectedOption {
+                        schema_id,
+                        old_schema_id: schema_id,
+                        table_id: 501,
+                        old_table_id: 501,
+                    },
+                    AffectedOption {
+                        schema_id,
+                        old_schema_id: schema_id,
+                        table_id: 502,
+                        old_table_id: 502,
+                    },
+                    AffectedOption {
+                        schema_id,
+                        old_schema_id: schema_id,
+                        table_id: 503,
+                        old_table_id: 500,
+                    },
+                ]),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        kv.data.insert(
+            schema_data_key(keyspace_id, schema_id, 501),
+            serde_json::to_vec(&public_table(501)).unwrap(),
+        );
+        kv.data.insert(
+            schema_data_key(keyspace_id, schema_id, 502),
+            serde_json::to_vec(&public_table(502)).unwrap(),
+        );
+        kv.data.insert(
+            schema_data_key(keyspace_id, schema_id, 503),
+            serde_json::to_vec(&public_table(503)).unwrap(),
+        );
+
+        let kv = Arc::new(kv);
+        let result = block_on(sync_schema(
+            kv.clone(),
+            kv,
+            keyspace_id,
+            Some(9),
+            TimeStamp::default(),
+        ))
+        .unwrap();
+
+        let mut ids = result
+            .table_infos
+            .iter()
+            .map(|ti| ti.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![501, 502, 503]);
+        assert_eq!(result.removed_table_ids, vec![500]);
+    }
 }
 
 #[cfg(feature = "testexport")]
