@@ -18,7 +18,7 @@ use memory::MEMTRACE_APPLY_INFLIGHT;
 use pin_project::pin_project;
 use raft_proto::eraftpb::MessageType;
 use raftstore::store::{
-    local_metrics::{RaftMetrics, StoreWriteMetrics},
+    local_metrics::{RaftMetrics, StoreWriteMetrics, TimeTracker},
     metrics::{
         STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM, STORE_WRITE_RAFTDB_DURATION_HISTOGRAM,
         STORE_WRITE_SEND_DURATION_HISTOGRAM, STORE_WRITE_TRIGGER_SIZE_HISTOGRAM,
@@ -753,6 +753,66 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
 }
 
+fn for_each_raft_wb_entry_tracker(
+    trackers: &mut [Vec<TimeTracker>],
+    mut f: impl FnMut(&mut TimeTracker),
+) {
+    for group in trackers {
+        for tracker in group {
+            f(tracker);
+        }
+    }
+}
+
+fn observe_before_write(
+    trackers: &mut [Vec<TimeTracker>],
+    metrics: &StoreWriteMetrics,
+    now: StdInstant,
+) {
+    if !metrics.waterfall_metrics {
+        return;
+    }
+    for_each_raft_wb_entry_tracker(trackers, |tracker| {
+        tracker.observe(now, &metrics.wf_before_write, |t| {
+            &mut t.metrics.wf_before_write_nanos
+        });
+        tracker.reset(now);
+    });
+}
+
+fn observe_write_end(
+    trackers: &mut [Vec<TimeTracker>],
+    metrics: &StoreWriteMetrics,
+    now: StdInstant,
+) {
+    if !metrics.waterfall_metrics {
+        return;
+    }
+    for_each_raft_wb_entry_tracker(trackers, |tracker| {
+        tracker.observe(now, &metrics.wf_write_end, |t| {
+            &mut t.metrics.wf_write_end_nanos
+        });
+        tracker.reset(now);
+    });
+}
+
+fn flush_idle_raft_write_batch(
+    engine: &rfengine::RfEngine,
+    raft_wb: &mut WriteBatch,
+    raft_wb_entry_trackers: &mut Vec<Vec<TimeTracker>>,
+    metrics: &mut StoreWriteMetrics,
+) {
+    let mut trackers = mem::take(raft_wb_entry_trackers);
+    if !raft_wb.is_empty() {
+        // It is possible the idle peers did raft log gc, we should persist it.
+        observe_before_write(&mut trackers, metrics, StdInstant::now());
+        let wb = mem::take(raft_wb);
+        engine.write(wb).unwrap();
+        observe_write_end(&mut trackers, metrics, StdInstant::now());
+    }
+    metrics.flush();
+}
+
 fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
     if batch_duration > Duration::from_millis(50) {
         info!("raft worker batch loop takes {:?}", batch_duration);
@@ -884,16 +944,7 @@ impl IoWorker {
                 self.wb.merge_write_batch(wb);
             }
             // Waterfall metrics: record the timestamp right before persisting raft entries.
-            if self.metrics.waterfall_metrics {
-                for trackers in &mut task.raft_wb_entry_trackers {
-                    for tracker in trackers {
-                        tracker.observe(now, &self.metrics.wf_before_write, |t| {
-                            &mut t.metrics.wf_before_write_nanos
-                        });
-                        tracker.reset(now);
-                    }
-                }
-            }
+            observe_before_write(&mut task.raft_wb_entry_trackers, &self.metrics, now);
         }
 
         let timer = StdInstant::now();
@@ -916,16 +967,7 @@ impl IoWorker {
         // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
         for mut task in tasks {
-            if self.metrics.waterfall_metrics {
-                for trackers in &mut task.raft_wb_entry_trackers {
-                    for tracker in trackers {
-                        tracker.observe(now, &self.metrics.wf_write_end, |t| {
-                            &mut t.metrics.wf_write_end_nanos
-                        });
-                        tracker.reset(now);
-                    }
-                }
-            }
+            observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 
             for mut ready in task.readies {
                 let raft_messages = mem::take(&mut ready.raft_messages);
@@ -1022,11 +1064,13 @@ pub(crate) struct RaftIdleWorker {
     apply_pool: FuturePool,
     idle_peers: HashMap<u64, PeerInbox>,
     ticker: SegmentTicker,
+    metrics: StoreWriteMetrics,
 }
 
 impl RaftIdleWorker {
     fn new(ctx: RaftContext, rx: Receiver<(u64, Box<PeerMsg>)>, apply_pool: FuturePool) -> Self {
         let mut idle_tick_interval = ctx.cfg.raft_base_tick_interval.as_millis();
+        let waterfall_metrics = ctx.cfg.waterfall_metrics;
         if ctx.cfg.idle_worker_tick_slow {
             // Slow down the idle ticker by double the base tick interval to reduce the
             // heartbeat overhead.
@@ -1039,6 +1083,7 @@ impl RaftIdleWorker {
             apply_pool,
             idle_peers: HashMap::default(),
             ticker,
+            metrics: StoreWriteMetrics::new(waterfall_metrics),
         }
     }
 
@@ -1101,11 +1146,12 @@ impl RaftIdleWorker {
                     idle_peer.process(&mut self.ctx, &self.apply_pool, None);
                 }
             }
-            if !self.ctx.raft_wb.is_empty() {
-                // It is possible the idle peers did raft log gc, we should persist it.
-                let wb = mem::take(&mut self.ctx.raft_wb);
-                self.ctx.global.engines.raft.write(wb).unwrap();
-            }
+            flush_idle_raft_write_batch(
+                &self.ctx.global.engines.raft,
+                &mut self.ctx.raft_wb,
+                &mut self.ctx.raft_wb_entry_trackers,
+                &mut self.metrics,
+            );
             let process_duration = loop_start.saturating_elapsed();
             if self.ctx.global.trans_idle.need_flush() {
                 self.ctx.global.trans_idle.flush();
@@ -1160,6 +1206,66 @@ impl RaftIdleWorker {
             }
         }
         Ok(receive_time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rfengine::RfEngineConfig;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn new_test_rf_engine() -> (rfengine::RfEngine, TempDir) {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let data_dir = tmp_dir.path();
+        let mut cfg = RfEngineConfig::default();
+        cfg.wal_sync_dir = format!("{}/wal", data_dir.display());
+        let engine = rfengine::RfEngine::open(
+            data_dir.join("rfengine").as_path(),
+            &cfg,
+            Some(data_dir),
+            None,
+        )
+        .unwrap();
+        (engine, tmp_dir)
+    }
+
+    #[test]
+    fn test_flush_idle_raft_write_batch_clears_empty_trackers() {
+        let (engine, _tmp_dir) = new_test_rf_engine();
+        let mut raft_wb = WriteBatch::new();
+        let mut trackers = vec![vec![], vec![]];
+        let mut metrics = StoreWriteMetrics::new(false);
+
+        flush_idle_raft_write_batch(&engine, &mut raft_wb, &mut trackers, &mut metrics);
+
+        assert!(raft_wb.is_empty());
+        assert!(trackers.is_empty());
+    }
+
+    #[test]
+    fn test_flush_idle_raft_write_batch_persists_and_clears_trackers() {
+        let (engine, _tmp_dir) = new_test_rf_engine();
+        let mut raft_wb = WriteBatch::new();
+        raft_wb.append_raft_log(
+            1,
+            1,
+            1,
+            &raft_proto::eraftpb::Entry {
+                index: 1,
+                term: 1,
+                ..Default::default()
+            },
+        );
+        let mut trackers = vec![vec![TimeTracker::default()]];
+        let mut metrics = StoreWriteMetrics::new(true);
+
+        flush_idle_raft_write_batch(&engine, &mut raft_wb, &mut trackers, &mut metrics);
+
+        assert!(raft_wb.is_empty());
+        assert!(trackers.is_empty());
+        assert_eq!(engine.get_raft_entry(1, 1).unwrap().index, 1);
     }
 }
 

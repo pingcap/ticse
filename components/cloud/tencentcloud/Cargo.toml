@@ -10,7 +10,6 @@ aws = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 cloud = { workspace = true }
-cloud_encryption = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
 http = { workspace = true }

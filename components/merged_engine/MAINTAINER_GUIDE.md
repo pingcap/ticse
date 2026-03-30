@@ -165,6 +165,12 @@
 ## Recovery flows
 ### Recovery from backup
 - Used when the manifest has no stored progress (fresh or wiped state).
+- Bootstrap treats the local merged rfengine as disposable input:
+  - If `<local_dir>/merged` exists, it is reset before opening rfengine to avoid
+    stale peers from previous runs (see issue #4818).
+  - The first observed stale directory is preserved as `<local_dir>/merged.stale`
+    for troubleshooting. If `merged.stale` already exists, we keep it and
+    remove the current `merged` directory.
 - The latest backup meta is fetched from object storage.
 - Per-store rfengine instances are restored from snapshot + WAL chunks.
 - For each region:
