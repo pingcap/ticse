@@ -355,7 +355,9 @@ impl AzureFsCore {
         let container_name = self.container_client.container_name().to_string();
         let timeout = self.opts.dispatch_timeout.0;
 
-        match tokio::time::timeout(timeout, self.container_client.get_properties()).await {
+        match tokio::time::timeout(timeout, self.container_client.get_properties().into_future())
+            .await
+        {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(err)) if is_status_code(&err, StatusCode::NOT_FOUND) => Err(Error::Other(
                 format!("azure container {} does not exist", container_name),
