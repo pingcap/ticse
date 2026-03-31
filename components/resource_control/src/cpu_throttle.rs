@@ -1736,6 +1736,72 @@ impl CpuThrottleManager {
         global_ratio < burst_threshold && self.global_bucket.available() > 0
     }
 
+    fn try_allocate_global_only(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<(CpuTokenHandle, bool), ThrottleError> {
+        if !self.global_bucket.try_allocate(estimated_cpu_us) {
+            CPU_THROTTLE_ALLOCATIONS
+                .with_label_values(&["global_exhausted"])
+                .inc();
+
+            let debug_enabled = self.debug_enabled.load(Ordering::Acquire);
+            let should_log = if debug_enabled {
+                true
+            } else {
+                let mut last_log = self.last_global_exhausted_log.write().unwrap();
+                if last_log.elapsed() >= Duration::from_secs(5) {
+                    *last_log = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if should_log {
+                tikv_util::warn!(
+                    "[CPU throttle] Global CPU exhausted";
+                    "keyspace_id" => keyspace_id,
+                    "estimated_cpu_us" => estimated_cpu_us,
+                    "global_available" => self.global_bucket.available(),
+                    "global_capacity" => self.global_bucket.capacity(),
+                );
+            }
+            return Err(ThrottleError::GlobalCpuExhausted);
+        }
+
+        CPU_THROTTLE_ALLOCATIONS
+            .with_label_values(&["success"])
+            .inc();
+        let handle = CpuTokenHandle {
+            keyspace_id,
+            allocated_us: AtomicU64::new(estimated_cpu_us),
+            keyspace_allocated_us: AtomicU64::new(0),
+            global_allocated_us: AtomicU64::new(estimated_cpu_us),
+            actual_used_us: AtomicU64::new(0),
+            global_bucket: self.global_bucket.clone(),
+            keyspace_bucket: None,
+            low_priority_bucket: None,
+            keyspace_inflight_allocated_us: None,
+            low_priority_allocated_us: AtomicU64::new(0),
+            is_burst: AtomicBool::new(false),
+            request_deadline,
+            skip_throttle: false,
+            keyspace_burst_allowed: self.is_keyspace_burst_allowed(keyspace_id),
+            cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
+            config: Some(self.build_handle_config()),
+            adaptive_estimator: self.adaptive_estimator.clone(),
+            burst_usage_token: None,
+            burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
+            last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
+            last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
+        };
+        handle.update_available_metrics();
+        Ok((handle, false))
+    }
+
     /// Try to allocate CPU tokens with burst support
     ///
     /// # Arguments
@@ -2115,64 +2181,7 @@ impl CpuThrottleManager {
                 Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)
             }
         } else {
-            // No keyspace limit, allocate from global only
-            if !self.global_bucket.try_allocate(estimated_cpu_us) {
-                CPU_THROTTLE_ALLOCATIONS
-                    .with_label_values(&["global_exhausted"])
-                    .inc();
-
-                let should_log = if debug_enabled {
-                    true
-                } else {
-                    let mut last_log = self.last_global_exhausted_log.write().unwrap();
-                    if last_log.elapsed() >= Duration::from_secs(5) {
-                        *last_log = Instant::now();
-                        true
-                    } else {
-                        false
-                    }
-                };
-
-                if should_log {
-                    tikv_util::warn!(
-                        "[CPU throttle] Global CPU exhausted";
-                        "keyspace_id" => keyspace_id,
-                        "estimated_cpu_us" => estimated_cpu_us,
-                        "global_available" => self.global_bucket.available(),
-                        "global_capacity" => self.global_bucket.capacity(),
-                    );
-                }
-                return Err(ThrottleError::GlobalCpuExhausted);
-            }
-
-            CPU_THROTTLE_ALLOCATIONS
-                .with_label_values(&["success"])
-                .inc();
-            let handle = CpuTokenHandle {
-                keyspace_id,
-                allocated_us: AtomicU64::new(estimated_cpu_us),
-                keyspace_allocated_us: AtomicU64::new(0),
-                global_allocated_us: AtomicU64::new(estimated_cpu_us),
-                actual_used_us: AtomicU64::new(0),
-                global_bucket: self.global_bucket.clone(),
-                keyspace_bucket: None,
-                low_priority_bucket: None,
-                keyspace_inflight_allocated_us: None,
-                low_priority_allocated_us: AtomicU64::new(0),
-                is_burst: AtomicBool::new(false),
-                request_deadline,
-                skip_throttle: false,
-                keyspace_burst_allowed,
-                cpu_usage_monitor: Some(self.cpu_usage_monitor.clone()),
-                config: Some(self.build_handle_config()),
-                adaptive_estimator: self.adaptive_estimator.clone(),
-                burst_usage_token: None,
-                burst_usage_tracker: Some(self.burst_usage_tracker.clone()),
-                last_dynamic_burst_log: self.last_dynamic_burst_log.clone(),
-                last_periodic_allocation_log: self.last_periodic_allocation_log.clone(),
-            };
-            handle.update_available_metrics();
-            Ok((handle, false))
+            self.try_allocate_global_only(keyspace_id, estimated_cpu_us, request_deadline)
         }
     }
 
@@ -2200,8 +2209,11 @@ impl CpuThrottleManager {
     /// Try to allocate CPU tokens for a low-priority DAG request.
     ///
     /// The request must first pass the low-priority DAG global bucket, then
-    /// pass the existing keyspace/global allocation path. If the second stage
-    /// fails, the low-priority allocation is rolled back immediately.
+    /// pass the existing keyspace/global allocation path. Keyspaces without a
+    /// configured quota still charge the shared global bucket in stage 2, so
+    /// low-priority usage remains part of the underlying CPU budget. If the
+    /// second stage fails, the low-priority allocation is rolled back
+    /// immediately.
     pub fn try_allocate_low_priority_dag(
         &self,
         keyspace_id: u32,
@@ -2234,7 +2246,14 @@ impl CpuThrottleManager {
             return Err(ThrottleError::LowPriorityDagGlobalCpuExhausted);
         }
 
-        match self.try_allocate_with_burst(keyspace_id, estimated_cpu_us, request_deadline) {
+        let allocation_result = if self.keyspace_quotas.contains_key(&keyspace_id) {
+            self.try_allocate_with_burst(keyspace_id, estimated_cpu_us, request_deadline)
+        } else {
+            self.global_bucket.refill();
+            self.try_allocate_global_only(keyspace_id, estimated_cpu_us, request_deadline)
+        };
+
+        match allocation_result {
             Ok((mut handle, is_burst)) => {
                 handle
                     .allocated_us
@@ -3046,7 +3065,7 @@ mod tests {
     }
 
     #[test]
-    fn test_low_priority_dag_without_keyspace_quota_still_uses_global_bucket() {
+    fn test_low_priority_dag_without_keyspace_quota_charges_global_bucket() {
         let mut config = CpuThrottleConfig::default();
         config.low_priority_dag_global_enabled = true;
         config.low_priority_dag_global_ratio = 0.5;
@@ -3057,11 +3076,34 @@ mod tests {
         let handle = manager
             .try_allocate_low_priority_dag(42, 1_000, deadline)
             .unwrap();
-        assert!(handle.skip_throttle);
+        assert!(!handle.skip_throttle);
+        assert_eq!(manager.global_available(), 99_000);
         assert_eq!(manager.low_priority_dag_available(), 49_000);
 
         drop(handle);
+        assert_eq!(manager.global_available(), 100_000);
         assert_eq!(manager.low_priority_dag_available(), 50_000);
+    }
+
+    #[test]
+    fn test_low_priority_dag_without_keyspace_quota_fails_when_global_budget_is_exhausted() {
+        let mut config = CpuThrottleConfig::default();
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 1.0;
+
+        let mut keyspace_quotas = std::collections::HashMap::new();
+        keyspace_quotas.insert(1, 1_000);
+
+        let manager = CpuThrottleManager::new(config, 1_000, keyspace_quotas);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let _normal_handle = manager.try_allocate(1, 1_000, deadline).unwrap();
+        assert_eq!(manager.global_available(), 0);
+        assert_eq!(manager.low_priority_dag_available(), 1_000);
+
+        let result = manager.try_allocate_low_priority_dag(42, 500, deadline);
+        assert!(matches!(result, Err(ThrottleError::GlobalCpuExhausted)));
+        assert_eq!(manager.low_priority_dag_available(), 1_000);
     }
 
     #[test]
