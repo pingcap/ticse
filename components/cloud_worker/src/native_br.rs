@@ -2766,8 +2766,6 @@ pub mod v1x {
         }
     }
 
-
-
     async fn handle_get_task(ctx: HttpRequestContext) -> HttpResult<Task> {
         let r: TaskRef = ctx.query_params()?;
         let task = ctx.br.context.get_task_for_api(r.id)?;
