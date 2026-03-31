@@ -2389,8 +2389,12 @@ pub mod v1x {
             exotic_endpoint: Option<&str>,
             s3_override: &S3Override,
         ) -> AsyncDropDfs {
+            let ep = exotic_endpoint.filter(|e| !e.is_empty());
+            if ep.is_none() && !s3_override.enabled() {
+                return self.context.dfs.clone().into();
+            }
             let mut cfg = self.config.read().unwrap().dfs.clone();
-            if let Some(ep) = exotic_endpoint.filter(|e| !e.is_empty()) {
+            if let Some(ep) = ep {
                 cfg.azure.exotic_endpoint = ep.to_owned();
             }
             if s3_override.enabled() {
