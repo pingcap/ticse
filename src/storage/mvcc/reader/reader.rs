@@ -16,7 +16,7 @@ use crate::storage::{
         Cursor, CursorBuilder, Error as KvError, ScanMode, Snapshot as EngineSnapshot, Statistics,
     },
     mvcc::{
-        Result, default_not_found_error,
+        ErrorInner, Result, default_not_found_error,
         reader::{OverlappedWrite, TxnCommitRecord, cloud_reader::CloudReader},
     },
 };
@@ -147,7 +147,12 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
                     WriteType::Put => Some((write, commit_ts)),
                     WriteType::Delete => None,
                     _ => {
-                        panic!("unexpected write type: key={:?}, write={:?}", key, write);
+                        return Err(ErrorInner::Other(box_err!(
+                            "unexpected write type in WRITE CF: key={:?}, write={:?}",
+                            key,
+                            write
+                        ))
+                        .into());
                     }
                 }),
                 None => Ok(None),
