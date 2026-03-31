@@ -242,6 +242,8 @@ impl StoredValue {
 pub struct Db9DagHandler<S: Snapshot> {
     req: Db9DagRequest,
     metric_ctx: Db9MetricContext,
+    scan_prefix: Vec<u8>,
+    max_resp_size: u64,
     scanner_snap: Option<S>,
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
@@ -250,9 +252,16 @@ pub struct Db9DagHandler<S: Snapshot> {
 }
 
 impl<S: Snapshot> Db9DagHandler<S> {
-    pub fn new(req: Db9DagRequest, snap: S, req_ctx: &ReqContext) -> Result<Self> {
+    pub fn new(
+        req: Db9DagRequest,
+        snap: S,
+        req_ctx: &ReqContext,
+        max_resp_size: u64,
+    ) -> Result<Self> {
         Ok(Self {
             metric_ctx: Db9MetricContext::from_request(&req),
+            scan_prefix: expected_scan_prefix(&req)?,
+            max_resp_size,
             req,
             scanner_snap: Some(snap.clone()),
             row_fetch_snap: Some(snap),
@@ -522,11 +531,16 @@ fn encode_database_data_prefix(db_id: u64) -> Vec<u8> {
     key
 }
 
-fn encode_table_data_key(db_id: u64, table_id: u64, row_key: &[u8]) -> Vec<u8> {
+fn encode_table_data_prefix(db_id: u64, table_id: u64) -> Vec<u8> {
     let mut key = encode_database_data_prefix(db_id);
     key.extend_from_slice(DB9_TABLE_DATA_PREFIX);
     key.extend_from_slice(&table_id.to_be_bytes());
     key.push(b'_');
+    key
+}
+
+fn encode_table_data_key(db_id: u64, table_id: u64, row_key: &[u8]) -> Vec<u8> {
+    let mut key = encode_table_data_prefix(db_id, table_id);
     key.extend_from_slice(row_key);
     key
 }
@@ -550,6 +564,27 @@ fn encode_index_key_prefix(db_id: u64, table_id: u64, index_id: u64) -> Vec<u8> 
     key.extend_from_slice(&index_id.to_be_bytes());
     key.push(b'_');
     key
+}
+
+fn expected_scan_prefix(request: &Db9DagRequest) -> Result<Vec<u8>> {
+    match request.get_scan().get_kind() {
+        Db9ScanKind::Db9ScanKindTable => Ok(encode_table_data_prefix(
+            request.get_db_id(),
+            request.get_table().get_table_id(),
+        )),
+        Db9ScanKind::Db9ScanKindIndex
+        | Db9ScanKind::Db9ScanKindIndexRange
+        | Db9ScanKind::Db9ScanKindIndexBoundedRange
+        | Db9ScanKind::Db9ScanKindInList => {
+            find_index_info(request)?;
+            Ok(encode_index_key_prefix(
+                request.get_db_id(),
+                request.get_table().get_table_id(),
+                request.get_scan().get_index_id(),
+            ))
+        }
+        _ => Err(Error::Other(TABLE_SCAN_REQUIRED.to_owned())),
+    }
 }
 
 #[cfg(test)]
@@ -826,6 +861,85 @@ fn timestamp_values_support_equality_and_ordering() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn schema_evolved_column_refs_evaluate_to_null() {
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(7)],
+    };
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut column_ref = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
+    column_ref.set_column_index(1);
+    column_ref.set_column_name("name".to_owned());
+    expr.set_column_ref(column_ref);
+
+    assert_eq!(eval_expr(&expr, &row).unwrap(), StoredValue::Null);
+}
+
+#[cfg(test)]
+#[test]
+fn schema_evolved_missing_columns_work_in_filters() {
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(7)],
+    };
+    let mut column_expr = Db9Expr::default();
+    column_expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut column_ref = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
+    column_ref.set_column_index(1);
+    column_ref.set_column_name("name".to_owned());
+    column_expr.set_column_ref(column_ref);
+
+    let mut filter = Db9Expr::default();
+    filter.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindBoolean));
+    let mut is_null = kvproto::db9_coprocessor::Db9IsNullExpr::default();
+    is_null.set_expr(column_expr);
+    filter.set_is_null(is_null);
+
+    assert!(row_matches_selection(&filter, &row).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn abs_saturates_min_signed_values() {
+    let row = StoredRow { values: vec![] };
+    let mut call = Db9FuncCallExpr::default();
+    call.set_function_name("abs".to_owned());
+    let mut arg = Db9Expr::default();
+    arg.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut value = Db9Value::default();
+    value.set_int64_value(i64::MIN);
+    constant.set_value(value);
+    arg.set_constant(constant);
+    call.mut_args().push(arg);
+
+    assert_eq!(
+        eval_function_call(&call, &row).unwrap(),
+        StoredValue::Int64(i64::MAX)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn int_float_comparisons_remain_exact_above_f64_precision_limit() {
+    let large = 9_007_199_254_740_993_i64;
+    let rounded = 9_007_199_254_740_992_f64;
+
+    assert_eq!(
+        values_equal(&StoredValue::Int64(large), &StoredValue::Float64(rounded)).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Int64(large), &StoredValue::Float64(rounded)).unwrap(),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Float64(rounded), &StoredValue::Int64(large)).unwrap(),
+        Some(Ordering::Less)
+    );
+}
+
 fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
     request
         .get_table()
@@ -944,21 +1058,10 @@ fn scan_visible_prefix_len<'a>(
     expected_prefix: &[u8],
     scanned_key: &'a [u8],
 ) -> Result<(&'a [u8], usize)> {
-    let visible_key = if let Some(prefix) = ApiV2::get_keyspace_prefix(scanned_key) {
-        &scanned_key[prefix.len()..]
-    } else {
-        scanned_key
-    };
+    let visible_key = visible_scanned_key(scanned_key);
 
     if visible_key.starts_with(expected_prefix) {
         return Ok((visible_key, expected_prefix.len()));
-    }
-
-    for trimmed in 1..expected_prefix.len() {
-        let visible_prefix = &expected_prefix[trimmed..];
-        if visible_key.starts_with(visible_prefix) {
-            return Ok((visible_key, visible_prefix.len()));
-        }
     }
 
     Err(Error::Other(format!(
@@ -966,6 +1069,18 @@ fn scan_visible_prefix_len<'a>(
         hex::encode(expected_prefix),
         hex::encode(scanned_key),
     )))
+}
+
+fn scan_key_matches_prefix(expected_prefix: &[u8], scanned_key: &[u8]) -> bool {
+    visible_scanned_key(scanned_key).starts_with(expected_prefix)
+}
+
+fn visible_scanned_key(scanned_key: &[u8]) -> &[u8] {
+    if let Some(prefix) = ApiV2::get_keyspace_prefix(scanned_key) {
+        &scanned_key[prefix.len()..]
+    } else {
+        scanned_key
+    }
 }
 
 fn extract_pk_bytes_from_index_entry(
@@ -1040,17 +1155,11 @@ fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
         Some(Db9Expr_oneof_expr::Constant(constant)) => {
             decode_wire_value(constant.get_value(), expr.get_return_type())
         }
-        Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => row
+        Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => Ok(row
             .values
             .get(column_ref.get_column_index() as usize)
             .cloned()
-            .ok_or_else(|| {
-                Error::Other(format!(
-                    "DB9 column index {} is out of bounds for row width {}",
-                    column_ref.get_column_index(),
-                    row.values.len()
-                ))
-            }),
+            .unwrap_or(StoredValue::Null)),
         Some(Db9Expr_oneof_expr::Binary(binary)) => {
             eval_binary(binary.get_left(), binary.get_op(), binary.get_right(), row)
         }
@@ -1116,8 +1225,8 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
             })
         }
         "abs" => eval_unary_function(&function_name, args, |value| match value {
-            StoredValue::Int32(value) => Ok(StoredValue::Int32(value.abs())),
-            StoredValue::Int64(value) => Ok(StoredValue::Int64(value.abs())),
+            StoredValue::Int32(value) => Ok(StoredValue::Int32(value.saturating_abs())),
+            StoredValue::Int64(value) => Ok(StoredValue::Int64(value.saturating_abs())),
             StoredValue::Float64(value) => Ok(StoredValue::Float64(value.abs())),
             _ => Ok(StoredValue::Null),
         }),
@@ -1237,10 +1346,14 @@ fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>>
         (StoredValue::Int32(left), StoredValue::Int64(right)) => i64::from(*left) == *right,
         (StoredValue::Int64(left), StoredValue::Int32(right)) => *left == i64::from(*right),
         (StoredValue::Int64(left), StoredValue::Int64(right)) => left == right,
-        (StoredValue::Int32(left), StoredValue::Float64(right)) => (*left as f64) == *right,
-        (StoredValue::Float64(left), StoredValue::Int32(right)) => *left == (*right as f64),
-        (StoredValue::Int64(left), StoredValue::Float64(right)) => (*left as f64) == *right,
-        (StoredValue::Float64(left), StoredValue::Int64(right)) => *left == (*right as f64),
+        (StoredValue::Int32(left), StoredValue::Float64(right)) => {
+            int_float_equal(i64::from(*left), *right)?
+        }
+        (StoredValue::Float64(left), StoredValue::Int32(right)) => {
+            int_float_equal(i64::from(*right), *left)?
+        }
+        (StoredValue::Int64(left), StoredValue::Float64(right)) => int_float_equal(*left, *right)?,
+        (StoredValue::Float64(left), StoredValue::Int64(right)) => int_float_equal(*right, *left)?,
         (StoredValue::Float64(left), StoredValue::Float64(right)) => left == right,
         (StoredValue::Text(left), StoredValue::Text(right)) => left == right,
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left == right,
@@ -1268,18 +1381,18 @@ fn compare_values(left: &StoredValue, right: &StoredValue) -> Result<Option<Orde
         (StoredValue::Int32(left), StoredValue::Int64(right)) => i64::from(*left).cmp(right),
         (StoredValue::Int64(left), StoredValue::Int32(right)) => left.cmp(&i64::from(*right)),
         (StoredValue::Int64(left), StoredValue::Int64(right)) => left.cmp(right),
-        (StoredValue::Int32(left), StoredValue::Float64(right)) => (*left as f64)
-            .partial_cmp(right)
-            .ok_or_else(|| Error::Other("DB9 float comparison failed".to_owned()))?,
-        (StoredValue::Float64(left), StoredValue::Int32(right)) => left
-            .partial_cmp(&(*right as f64))
-            .ok_or_else(|| Error::Other("DB9 float comparison failed".to_owned()))?,
-        (StoredValue::Int64(left), StoredValue::Float64(right)) => (*left as f64)
-            .partial_cmp(right)
-            .ok_or_else(|| Error::Other("DB9 float comparison failed".to_owned()))?,
-        (StoredValue::Float64(left), StoredValue::Int64(right)) => left
-            .partial_cmp(&(*right as f64))
-            .ok_or_else(|| Error::Other("DB9 float comparison failed".to_owned()))?,
+        (StoredValue::Int32(left), StoredValue::Float64(right)) => {
+            compare_int64_and_float64(i64::from(*left), *right)?
+        }
+        (StoredValue::Float64(left), StoredValue::Int32(right)) => {
+            compare_int64_and_float64(i64::from(*right), *left)?.reverse()
+        }
+        (StoredValue::Int64(left), StoredValue::Float64(right)) => {
+            compare_int64_and_float64(*left, *right)?
+        }
+        (StoredValue::Float64(left), StoredValue::Int64(right)) => {
+            compare_int64_and_float64(*right, *left)?.reverse()
+        }
         (StoredValue::Float64(left), StoredValue::Float64(right)) => left
             .partial_cmp(right)
             .ok_or_else(|| Error::Other("DB9 float comparison failed".to_owned()))?,
@@ -1296,6 +1409,76 @@ fn compare_values(left: &StoredValue, right: &StoredValue) -> Result<Option<Orde
     };
 
     Ok(Some(ordering))
+}
+
+fn int_float_equal(left: i64, right: f64) -> Result<bool> {
+    if right.is_nan() {
+        return Ok(false);
+    }
+    Ok(compare_int64_and_float64(left, right)? == Ordering::Equal)
+}
+
+fn compare_int64_and_float64(left: i64, right: f64) -> Result<Ordering> {
+    if right.is_nan() {
+        return Err(Error::Other("DB9 float comparison failed".to_owned()));
+    }
+    if right.is_infinite() {
+        return Ok(if right.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    if right == 0.0 {
+        return Ok(left.cmp(&0));
+    }
+
+    let left_is_negative = left < 0;
+    let right_is_negative = right.is_sign_negative();
+    if left_is_negative != right_is_negative {
+        return Ok(if left_is_negative {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+
+    let magnitude_ordering = compare_uint64_and_positive_float64(left.unsigned_abs(), right.abs());
+    Ok(if left_is_negative {
+        magnitude_ordering.reverse()
+    } else {
+        magnitude_ordering
+    })
+}
+
+fn compare_uint64_and_positive_float64(left: u64, right: f64) -> Ordering {
+    let bits = right.to_bits();
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let mantissa = bits & ((1_u64 << 52) - 1);
+    let (significand, exponent) = if exponent_bits == 0 {
+        (mantissa, 1 - 1023 - 52)
+    } else {
+        ((1_u64 << 52) | mantissa, exponent_bits - 1023 - 52)
+    };
+
+    if exponent >= 0 {
+        if exponent > 11 {
+            return Ordering::Less;
+        }
+        let right_int = (significand as u128) << exponent as u32;
+        return (left as u128).cmp(&right_int);
+    }
+
+    let shift = (-exponent) as u32;
+    if shift > 63 {
+        return if left == 0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
+    ((left as u128) << shift).cmp(&(significand as u128))
 }
 
 fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<StoredValue> {
@@ -1334,6 +1517,10 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
     Err(Error::Other(
         "DB9 constant contains an unsupported wire value".to_owned(),
     ))
+}
+
+fn response_exceeds_max_resp_size(response: &Db9SelectResponse, max_resp_size: u64) -> bool {
+    response.compute_size() as u64 > max_resp_size
 }
 
 #[async_trait]
@@ -1403,6 +1590,10 @@ impl<S: Snapshot> Db9DagHandler<S> {
                 break;
             };
 
+            if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
+                continue;
+            }
+
             {
                 let stats = out.mut_stats();
                 stats.set_scanned_keys(stats.get_scanned_keys() + 1);
@@ -1447,6 +1638,13 @@ impl<S: Snapshot> Db9DagHandler<S> {
             )?);
             let stats = out.mut_stats();
             stats.set_returned_rows(stats.get_returned_rows() + 1);
+            if response_exceeds_max_resp_size(&out, self.max_resp_size) {
+                return Err(Error::Other(format!(
+                    "DB9 response size {} exceeds coprocessor max_resp_size {}",
+                    out.compute_size(),
+                    self.max_resp_size,
+                )));
+            }
         }
 
         observe_db9_row_totals(
