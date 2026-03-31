@@ -773,7 +773,7 @@ mod tests {
             chunk_builder.add_entry(
                 InnerKey::from_outer_key(key.as_bytes()),
                 OP_PUT,
-                PessimisticAction::SkipCheck as u8,
+                PessimisticAction::SkipCheck,
                 key.as_bytes(),
             );
         }

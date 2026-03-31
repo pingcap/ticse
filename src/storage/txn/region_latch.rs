@@ -402,7 +402,7 @@ mod tests {
             txn_chunk_builder.add_entry(
                 InnerKey::from_outer_key(&key),
                 OP_PUT,
-                PessimisticAction::SkipCheck as u8,
+                PessimisticAction::SkipCheck,
                 &key,
             );
         }

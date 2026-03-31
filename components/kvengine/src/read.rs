@@ -4106,7 +4106,7 @@ mod tests {
                             builder.add_entry(
                                 InnerKey::from_outer_key(&kb.i_to_key(i)),
                                 OP_PUT,
-                                PessimisticAction::SkipCheck as u8,
+                                PessimisticAction::SkipCheck,
                                 val.as_bytes(),
                             );
                             ref_store.put(key, commit_ts, val.clone());

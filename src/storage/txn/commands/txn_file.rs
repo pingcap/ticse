@@ -1326,7 +1326,7 @@ impl TxnFilePessimisticActionChecker {
         if let Some((ts, write)) = self.reader.get_extra_with_raw_key(&key, self.start_ts) {
             return self.write_conflict_error(key, &write, ts, WriteConflictReason::SelfRolledBack);
         }
-        let should_not_exist = op == OP_INSERT;
+        let should_not_exist = matches!(op, OP_INSERT | OP_CHECK_NOT_EXIST);
         // new version should not exist for insert.
         if !should_not_exist {
             // DoConstraintCheck: For keys that do not acquire pessimistic locks

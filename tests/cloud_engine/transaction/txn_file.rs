@@ -9,7 +9,7 @@ use futures::{executor::block_on, future::join_all};
 use kvengine::{
     dfs::{self, Dfs, FileType},
     table::{
-        InnerKey, TXN_FILE_FORMAT_V2,
+        InnerKey, PessimisticAction, TXN_FILE_FORMAT_V2,
         txn_file::{OP_PUT, TxnChunkBuilder},
     },
 };
@@ -299,6 +299,8 @@ fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
 
     let start_ts = client.get_ts();
     let for_update_ts = client.get_ts();
+
+    let mut txn = client.begin_transaction(Some(start_ts));
     let (_, key_errors) = client
         .kv_pessimistic_lock(
             key.clone(),
@@ -325,6 +327,7 @@ fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
             vec![PrewriteRequestPessimisticAction::DoPessimisticCheck],
             options,
             PrewriteExt::with_for_update_ts(for_update_ts),
+            &mut txn,
         )
         .unwrap();
     assert!(commit_ts > start_ts);
@@ -1928,7 +1931,9 @@ where
 }
 
 fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {
-    build_txn_file_with_pessimistic_action(dfs, start_ts, start, end, |_| 0)
+    build_txn_file_with_pessimistic_action(dfs, start_ts, start, end, |_| {
+        PessimisticAction::SkipCheck
+    })
 }
 
 fn build_txn_file_with_pessimistic_action(
@@ -1936,7 +1941,7 @@ fn build_txn_file_with_pessimistic_action(
     start_ts: u64,
     start: usize,
     end: usize,
-    mut pessimistic_actions_fn: impl FnMut(usize) -> u8,
+    mut pessimistic_actions_fn: impl FnMut(usize) -> PessimisticAction,
 ) -> Vec<u64> {
     let mut chunk_ids = vec![];
     let mut chunk_id = start_ts + 1;

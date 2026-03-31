@@ -182,13 +182,15 @@ pub(crate) async fn create_txn_chunk(
         let op: u8 = body_buf.get_u8();
         let pessimistic_action = if api_version >= TXN_CHUNK_API_V2 {
             let action = body_buf.get_u8();
-            if let Err(e) = PessimisticAction::try_from(action) {
-                return Ok(make_response(StatusCode::BAD_REQUEST, e));
+            match PessimisticAction::try_from(action) {
+                Ok(a) => a,
+                Err(e) => {
+                    return Ok(make_response(StatusCode::BAD_REQUEST, e));
+                }
             }
-            action
         } else {
             // for legacy client that does not contains pessimistic action.
-            0
+            PessimisticAction::SkipCheck
         };
         let val_len = body_buf.get_u32_le() as usize;
         let val = &body_buf[..val_len];

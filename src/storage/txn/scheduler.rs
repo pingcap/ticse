@@ -579,13 +579,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         pessimistic_locks: &mut raftstore::store::PeerPessimisticLocks,
     ) -> Vec<Key> {
         let mut removed_pessimistic_locks = vec![];
-        for (key, (lock, deleted)) in &*pessimistic_locks {
+        for (key, (lock, deleted)) in &mut *pessimistic_locks {
             if lock.start_ts == start_ts && !*deleted {
                 removed_pessimistic_locks.push(key.clone());
-            }
-        }
-        for key in &removed_pessimistic_locks {
-            if let Some((_, deleted)) = pessimistic_locks.get_mut(key) {
                 *deleted = true;
             }
         }
@@ -1801,7 +1797,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         })
                         .collect::<Vec<_>>();
                     if let Some(txn_file) = to_be_write.txn_file.as_ref()
-                        && !txn_file.txn_file_ref.get_lock_val_prefix().is_empty()
                         && txn_types::Lock::parse(txn_file.txn_file_ref.get_lock_val_prefix())
                             .is_ok_and(|lock| !lock.for_update_ts.is_zero())
                     {

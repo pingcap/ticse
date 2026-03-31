@@ -53,6 +53,8 @@ pub enum PessimisticAction {
     DoCheck = 1,
     /// The key doesn't need a pessimistic lock. But we need to do data
     /// constraint checks.
+    /// In the current tidb txn protocol, the corresponding OP is `OP_INSERT`
+    /// or `OP_CHECK_NOT_EXIST`.
     DoConstraintCheck = 2,
 }
 
@@ -1518,7 +1520,7 @@ impl TxnChunkBuilder {
         &mut self,
         inner_key: InnerKey<'_>,
         op: u8,
-        pessimistic_action: u8,
+        pessimistic_action: PessimisticAction,
         val: &[u8],
     ) {
         let key_hash = farmhash::fingerprint64(inner_key.deref());
@@ -1538,7 +1540,9 @@ impl TxnChunkBuilder {
             + key.len()
             + val.len();
         self.block.tmp_ops.push(op);
-        self.block.tmp_pessimistic_actions.push(pessimistic_action);
+        self.block
+            .tmp_pessimistic_actions
+            .push(pessimistic_action as u8);
         self.block.tmp_keys.append(key);
         self.block.tmp_vals.append(val);
         self.block.kv_size += entry_size;
@@ -2254,7 +2258,7 @@ mod tests {
             chunk_builder.add_entry(
                 InnerKey::from_outer_key(&key),
                 op,
-                PessimisticAction::SkipCheck as u8,
+                PessimisticAction::SkipCheck,
                 val.as_bytes(),
             );
         }

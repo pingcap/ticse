@@ -3245,7 +3245,7 @@ mod tests {
             chunk_builder.add_entry(
                 InnerKey::from_outer_key(key),
                 OP_LOCK,
-                PessimisticAction::DoCheck as u8,
+                PessimisticAction::DoCheck,
                 &[],
             );
         }
