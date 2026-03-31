@@ -810,6 +810,8 @@ pub struct PdRunner {
     transfer_leader_limiter: TransferLeaderLimiter,
     skip_storage_size_metrics_threshold: u64,
     fallback_to_legacy_gc_api: Arc<AtomicBool>,
+    fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
+    legacy_gc_api_watch_started: Arc<AtomicBool>,
 
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
@@ -909,6 +911,8 @@ impl PdRunner {
             transfer_leader_limiter,
             skip_storage_size_metrics_threshold,
             fallback_to_legacy_gc_api: Arc::new(AtomicBool::new(false)),
+            fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
 
             stats_monitor,
             health_reporter,
@@ -1827,6 +1831,10 @@ impl PdRunner {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
         let fallback_to_legacy_gc_api = self.fallback_to_legacy_gc_api.clone();
+        let fallback_to_legacy_gc_api_start_time =
+            self.fallback_to_legacy_gc_api_start_time.clone();
+        let legacy_gc_api_watch_started = self.legacy_gc_api_watch_started.clone();
+        let remote = self.remote.clone();
         let f = async move {
             match pd_client.get_all_keyspaces_gc_states().await {
                 Ok(cluster_gc_states) => {
@@ -1855,7 +1863,18 @@ impl PdRunner {
                         || pd_client::grpc_error_is_unimplemented(&err) =>
                 {
                     kv.set_fallback_to_legacy_gc_api(true);
+                    fallback_to_legacy_gc_api_start_time
+                        .store(UnixSecs::now().into_inner(), Ordering::Release);
                     let first_fallback = !fallback_to_legacy_gc_api.swap(true, Ordering::AcqRel);
+                    let watch_started = legacy_gc_api_watch_started.swap(true, Ordering::AcqRel);
+                    if !watch_started {
+                        // Start the watching loop if not started yet. For simplicity, never stop it
+                        // until restarting the node.
+                        let pd_client = pd_client.clone();
+                        remote.spawn(async move {
+                            pd_client.watch_gc_safepoint_v2().await;
+                        });
+                    }
                     warn!(
                         "GetAllKeyspacesGCStates not supported by the current PD server, fallback to legacy GC API path";
                         "err" => ?err,
@@ -1875,6 +1894,26 @@ impl PdRunner {
 
     fn handle_update_gc_safe_point(&mut self) {
         if self.fallback_to_legacy_gc_api.load(Ordering::Acquire) {
+            let fallback_start_time = self
+                .fallback_to_legacy_gc_api_start_time
+                .load(Ordering::Acquire);
+            let fallback_expired = if fallback_start_time == 0 {
+                false
+            } else {
+                let fallback_started_at =
+                    std::time::UNIX_EPOCH + Duration::from_secs(fallback_start_time);
+                std::time::SystemTime::now()
+                    .duration_since(fallback_started_at)
+                    .is_ok_and(|elapsed| elapsed >= Duration::from_secs(600))
+            };
+            if fallback_expired {
+                self.kv.set_fallback_to_legacy_gc_api(false);
+                self.fallback_to_legacy_gc_api
+                    .store(false, Ordering::Release);
+                info!("retry accessing GC states API of PD");
+                self.handle_update_gc_safe_point_with_cluster_gc_states();
+                return;
+            }
             #[allow(deprecated)]
             self.handle_update_safe_ts();
         } else {
