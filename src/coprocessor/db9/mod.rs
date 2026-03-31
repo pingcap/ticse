@@ -140,7 +140,7 @@ fn record_db9_eval_error<T>(
     result: Result<T>,
 ) -> Result<T> {
     result.inspect_err(|err| {
-        observe_db9_eval_error(metric_ctx, stage, &err);
+        observe_db9_eval_error(metric_ctx, stage, err);
     })
 }
 
