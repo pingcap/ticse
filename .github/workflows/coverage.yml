@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p ${COVERAGE_OUTPUT_DIR}
+          # mkdir -p ${COVERAGE_OUTPUT_DIR}
           rm -rf -- "${COVERAGE_OUTPUT_DIR:?}/"*
 
           make coverage-report
