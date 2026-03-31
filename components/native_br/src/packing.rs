@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    any::Any,
     collections::{BTreeMap, HashMap},
     fmt::Display,
     path::{Path, PathBuf},
