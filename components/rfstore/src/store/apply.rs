@@ -700,6 +700,7 @@ impl Applier {
         txn_file.iter_check_entries(snap.data_bound(), &mut checker);
         let count = checker.locks.len();
         let dur = start.saturating_elapsed();
+        RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR.observe(dur.as_secs_f64());
         info!("apply txn_file final phase, collect pessimistic locks"; "tag" => self.tag(), "count" => count, "dur" => ?dur);
         for lock in checker.locks {
             wb.delete(LOCK_CF, &lock, 0);

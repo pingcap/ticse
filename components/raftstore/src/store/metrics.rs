@@ -846,6 +846,13 @@ lazy_static! {
         "Total snapshot generate limit used",
     )
     .unwrap();
+
+    pub static ref RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR: Histogram =
+        register_histogram!(
+            "tikv_raftstore_txn_file_collect_pessimistic_lock_dur",
+            "Bucketed histogram of inspect duration.",
+            exponential_buckets(0.001, 2.0, 15).unwrap() // 1ms ~ 32s.
+        ).unwrap();
 }
 
 lazy_static! {
