@@ -78,6 +78,36 @@ pub struct KeyspaceEncryptionConfig {
     pub region: Option<String>,
     pub endpoint: Option<String>,
 }
+
+impl KeyspaceEncryptionConfig {
+    /// Returns the active encryption intent carried by this keyspace config.
+    ///
+    /// `None` means no active encrypted mode is requested. This keeps legacy
+    /// clusters without per-keyspace config backward compatible.
+    pub fn intended_encryption_method(&self) -> Result<Option<EncryptionMethod>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+
+        let has_vendor = self
+            .vendor
+            .as_ref()
+            .is_some_and(|vendor| !vendor.is_empty());
+        let has_cmek_id = self
+            .cmek_id
+            .as_ref()
+            .is_some_and(|cmek_id| !cmek_id.is_empty());
+
+        match (has_vendor, has_cmek_id) {
+            (false, false) => Ok(Some(EncryptionMethod::Legacy)),
+            (true, true) => Ok(Some(EncryptionMethod::Metadata)),
+            _ => Err(EncryptionKeyError::InvalidEncryptionState(format!(
+                "partial CMEK intent in keyspace encryption config: vendor_present={}, cmek_id_present={}",
+                has_vendor, has_cmek_id
+            ))),
+        }
+    }
+}
 #[derive(Clone)]
 pub struct EncryptionKey {
     pub core: Arc<EncryptionKeyCore>,
@@ -353,7 +383,7 @@ impl Drop for EncryptionKeyCore {
     }
 }
 
-#[derive(Debug, EnumString, Display, PartialEq)]
+#[derive(Clone, Copy, Debug, EnumString, Display, PartialEq, Eq)]
 #[strum(serialize_all = "kebab_case", ascii_case_insensitive)]
 pub enum KmsVendor {
     Aws,
@@ -390,12 +420,16 @@ impl MasterKeyConfig {
         }
     }
 
+    fn parsed_vendor(&self) -> Option<KmsVendor> {
+        self.vendor.parse::<KmsVendor>().ok()
+    }
+
     /// Generates a new master key and its encrypted form using the configured
     /// KMS vendor.
     pub async fn generate_new_master_key(&self) -> Result<(MasterKey, cloud::EncryptedKey)> {
-        let vendor = self.vendor.parse::<KmsVendor>();
+        let vendor = self.parsed_vendor();
         match vendor {
-            Ok(KmsVendor::Aws) => {
+            Some(KmsVendor::Aws) => {
                 let mut kms_cfg = MasterKeyKms::default();
                 kms_cfg.key_id = self.key_id.clone();
                 kms_cfg.vendor = self.vendor.clone();
@@ -406,33 +440,37 @@ impl MasterKeyConfig {
                 let kms = aws::AwsKms::new(conf).unwrap();
                 let key_pair = kms.generate_data_key().await?;
 
-                let master_key = MasterKey::new(key_pair.plaintext.as_slice());
+                let master_key =
+                    MasterKey::new_with_kms_vendor(key_pair.plaintext.as_slice(), KmsVendor::Aws);
                 let master_key_ciphertext =
                     cloud::EncryptedKey::new(key_pair.encrypted.into_inner()).unwrap();
                 Ok((master_key, master_key_ciphertext))
             }
-            Ok(KmsVendor::Aliyun) => {
+            Some(KmsVendor::Aliyun) => {
                 // TODO: support Aliyun master key generation.
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
-            Ok(KmsVendor::Tencentcloud) => {
+            Some(KmsVendor::Tencentcloud) => {
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
-            Ok(KmsVendor::Test) => {
+            Some(KmsVendor::Test) => {
                 let mut master_key = self.key_id.as_bytes().to_vec();
                 master_key.resize(32, 11);
                 let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone()).unwrap(); // no encryption
-                Ok((MasterKey::new(&master_key), master_key_ciphertext))
+                Ok((
+                    MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test),
+                    master_key_ciphertext,
+                ))
             }
-            _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
+            None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
         }
     }
 
     /// Decrypts the encrypted master key using the configured KMS vendor.
     pub async fn decrypt(&self) -> Result<MasterKey> {
-        let vendor = self.vendor.parse::<KmsVendor>();
+        let vendor = self.parsed_vendor();
         match vendor {
-            Ok(KmsVendor::Aws) => {
+            Some(KmsVendor::Aws) => {
                 let encrypted_key_bytes = base64::decode(&self.cipher_text).map_err(|e| {
                     EncryptionKeyError::InvalidEncryptionMeta(format!(
                         "invalid master key ciphertext: {}",
@@ -454,16 +492,22 @@ impl MasterKeyConfig {
                 let conf = cloud::kms::Config::from_proto(kms_cfg)?;
                 let aws_kms = aws::AwsKms::new(conf)?;
                 let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
-                Ok(MasterKey::new(&master_key_plain_text))
+                Ok(MasterKey::new_with_kms_vendor(
+                    &master_key_plain_text,
+                    KmsVendor::Aws,
+                ))
             }
-            Ok(KmsVendor::Aliyun) => {
+            Some(KmsVendor::Aliyun) => {
                 let master_key_plain_text =
                     aliyun::decrypt_master_key(&self.cipher_text, &self.region, &self.endpoint)
                         .await
                         .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                Ok(MasterKey::new(&master_key_plain_text))
+                Ok(MasterKey::new_with_kms_vendor(
+                    &master_key_plain_text,
+                    KmsVendor::Aliyun,
+                ))
             }
-            Ok(KmsVendor::Tencentcloud) => {
+            Some(KmsVendor::Tencentcloud) => {
                 let master_key_plain_text = tencentcloud::decrypt_master_key(
                     &self.cipher_text,
                     &self.region,
@@ -471,14 +515,17 @@ impl MasterKeyConfig {
                 )
                 .await
                 .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                Ok(MasterKey::new(&master_key_plain_text))
+                Ok(MasterKey::new_with_kms_vendor(
+                    &master_key_plain_text,
+                    KmsVendor::Tencentcloud,
+                ))
             }
-            Ok(KmsVendor::Test) => {
+            Some(KmsVendor::Test) => {
                 let mut master_key = self.key_id.as_bytes().to_vec();
                 master_key.resize(32, 11);
-                Ok(MasterKey::new(&master_key))
+                Ok(MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test))
             }
-            _ => {
+            None => {
                 // Use an empty key so downstream encryption-key operations fail closed.
                 Ok(MasterKey::new(&[]))
             }
@@ -493,9 +540,18 @@ pub struct MasterKey {
 
 impl MasterKey {
     pub fn new(plain_text: &[u8]) -> Self {
+        Self::new_with_non_test_vendor(plain_text, false)
+    }
+
+    pub fn new_with_kms_vendor(plain_text: &[u8], vendor: KmsVendor) -> Self {
+        Self::new_with_non_test_vendor(plain_text, vendor != KmsVendor::Test)
+    }
+
+    fn new_with_non_test_vendor(plain_text: &[u8], has_non_test_vendor: bool) -> Self {
         Self {
             core: Arc::new(MasterKeyCore {
                 master_key: plain_text.to_vec(),
+                has_non_test_vendor,
             }),
         }
     }
@@ -530,11 +586,16 @@ impl std::fmt::Debug for ExportedMasterKey {
 
 pub struct MasterKeyCore {
     master_key: Vec<u8>,
+    has_non_test_vendor: bool,
 }
 
 impl MasterKeyCore {
     pub fn is_valid(&self) -> bool {
         !self.master_key.is_empty()
+    }
+
+    pub fn has_non_test_vendor(&self) -> bool {
+        self.has_non_test_vendor
     }
 
     pub fn generate_encryption_key(&self) -> EncryptionKey {
@@ -689,6 +750,10 @@ impl EncryptionKeyManager {
                 Ok(())
             }
         }
+    }
+
+    pub fn current_mode(&self) -> Option<EncryptionMethod> {
+        *self.mode.lock().unwrap()
     }
 
     /// Registers the given `EncryptionMeta` if it's newer than the cached
@@ -1308,5 +1373,58 @@ mod tests {
             .assert_or_set_mode(EncryptionMethod::Metadata)
             .expect_err("mixed modes should be rejected");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+    }
+
+    #[test]
+    fn test_keyspace_encryption_config_intended_method() {
+        assert_eq!(
+            KeyspaceEncryptionConfig::default()
+                .intended_encryption_method()
+                .unwrap(),
+            None
+        );
+
+        assert_eq!(
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                ..Default::default()
+            }
+            .intended_encryption_method()
+            .unwrap(),
+            Some(EncryptionMethod::Legacy)
+        );
+
+        assert_eq!(
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("cmek-1".into()),
+                vendor: Some("aws".into()),
+                ..Default::default()
+            }
+            .intended_encryption_method()
+            .unwrap(),
+            Some(EncryptionMethod::Metadata)
+        );
+
+        let err = KeyspaceEncryptionConfig {
+            enabled: true,
+            vendor: Some("aws".into()),
+            ..Default::default()
+        }
+        .intended_encryption_method()
+        .expect_err("partial CMEK intent should be rejected");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+    }
+
+    #[test]
+    fn test_master_key_non_test_vendor_state() {
+        let aws_master_key = MasterKey::new_with_kms_vendor(&[1; 32], KmsVendor::Aws);
+        assert!(aws_master_key.has_non_test_vendor());
+
+        let test_master_key = MasterKey::new_with_kms_vendor(&[2; 32], KmsVendor::Test);
+        assert!(!test_master_key.has_non_test_vendor());
+
+        let plain_master_key = MasterKey::new(&[3; 32]);
+        assert!(!plain_master_key.has_non_test_vendor());
     }
 }

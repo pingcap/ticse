@@ -795,6 +795,14 @@ Encryption flow.
   - split generation must not batch legacy and CMEK payloads together
   - processes latch to the first mode they use and reject the other mode
     until an explicit migration design is added
+- Split-time admission for still-plain regions is conservative:
+  - explicit CMEK intent comes from keyspace config carrying both `vendor` and
+    `cmek_id`
+  - if the global master key is backed by a real non-test KMS vendor, plain
+    regions are treated as legacy-preferred and split rejects new CMEK intent
+  - if split intent disagrees with the parent shard's existing encryption mode
+    or with the process latch, the split is rejected instead of silently
+    switching formats
 - `ProposalContext::ENCRYPTED` marks entries to be encrypted on proposal.
 - Encrypted entries are decrypted in `util::parse_raft_cmd`.
 - Custom logs that are metadata only are not encrypted.

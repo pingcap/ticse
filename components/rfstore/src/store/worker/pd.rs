@@ -18,7 +18,7 @@ use api_version::{
     ApiV2,
     api_v2::{is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
-use cloud_encryption::{KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig};
+use cloud_encryption::{EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
@@ -32,7 +32,7 @@ use health_controller::{
     reporters::{Config as ReporterConfig, RfStoreReporter},
 };
 use kvengine::{
-    Shard,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, Shard,
     table::{DataBound, InnerKey},
     table_id::get_table_id_from_data_bound,
 };
@@ -932,14 +932,38 @@ impl PdRunner {
         callback: Callback,
         task: String,
         remote: Remote<yatp::task::future::TaskCell>,
-        dfs: Arc<dyn kvengine::dfs::Dfs>,
-        master_key: MasterKey,
+        kv: kvengine::Engine,
     ) {
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
             return;
         }
+        let parent_mode = match current_split_shard_mode(kv.get_shard(region.get_id()).as_deref()) {
+            Ok(mode) => mode,
+            Err(err) => {
+                error!(
+                    "split rejected due to invalid parent encryption properties";
+                    "region" => tag,
+                    "err" => %err,
+                );
+                return;
+            }
+        };
+        let latched_mode = kv.get_encryption_key_manager().current_mode();
+        if let (Some(parent_mode), Some(latched_mode)) = (parent_mode, latched_mode)
+            && parent_mode != latched_mode
+        {
+            error!(
+                "split rejected due to encryption mode latch mismatch";
+                "region" => tag,
+                "parent_mode" => ?parent_mode,
+                "latched_mode" => ?latched_mode,
+            );
+            return;
+        }
+        let master_key = kv.get_master_key();
+        let dfs = kv.get_dfs();
         let mut encryption_keys = vec![];
         let mut encryption_cfgs = vec![];
         for i in 0..=split_keys.len() {
@@ -976,32 +1000,48 @@ impl PdRunner {
                         return;
                     }
                     Ok(cfg) => {
-                        if cfg.enabled {
-                            let vendor = cfg.vendor.clone().unwrap_or_default();
-                            let cmek_id = cfg.cmek_id.clone().unwrap_or_default();
-                            if !vendor.is_empty() && !cmek_id.is_empty() {
-                                info!(
-                                    "CMEK config found during keyspace split";
+                        let split_mode = match resolve_split_encryption_method(
+                            keyspace_id,
+                            &cfg,
+                            parent_mode,
+                            latched_mode,
+                            &master_key,
+                        ) {
+                            Ok(mode) => mode,
+                            Err(err) => {
+                                error!(
+                                    "split rejected due to encryption intent mismatch";
+                                    "region" => tag,
                                     "keyspace_id" => keyspace_id,
-                                    "config" => format!("{:?}", cfg),
+                                    "err" => %err,
+                                    "config" => ?cfg,
+                                    "parent_mode" => ?parent_mode,
+                                    "latched_mode" => ?latched_mode,
                                 );
-                                encryption_cfgs.push((keyspace_id, cfg));
-                            } else {
-                                if !master_key.is_valid() {
-                                    error!(
-                                        "keyspace encryption is enabled, but master key is invalid";
-                                        "region" => tag,
+                                return;
+                            }
+                        };
+                        if parent_mode.is_none() {
+                            match split_mode {
+                                Some(EncryptionMethod::Metadata) => {
+                                    info!(
+                                        "CMEK config found during keyspace split";
                                         "keyspace_id" => keyspace_id,
+                                        "config" => format!("{:?}", cfg),
                                     );
-                                    return;
+                                    encryption_cfgs.push((keyspace_id, cfg));
                                 }
-                                let encryption_key = master_key.generate_encryption_key().export();
-                                info!(
-                                    "keyspace generate encryption key";
-                                    "keyspace_id" => keyspace_id,
-                                    "encryption_key" => ?encryption_key,
-                                );
-                                encryption_keys.push((keyspace_id, encryption_key));
+                                Some(EncryptionMethod::Legacy) => {
+                                    let encryption_key =
+                                        master_key.generate_encryption_key().export();
+                                    info!(
+                                        "keyspace generate encryption key";
+                                        "keyspace_id" => keyspace_id,
+                                        "encryption_key" => ?encryption_key,
+                                    );
+                                    encryption_keys.push((keyspace_id, encryption_key));
+                                }
+                                None => {}
                             }
                         }
                     }
@@ -2015,8 +2055,7 @@ impl Runnable for PdRunner {
                 callback,
                 String::from("batch_split"),
                 self.remote.clone(),
-                self.kv.get_dfs(),
-                self.kv.get_master_key(),
+                self.kv.clone(),
             ),
 
             PdTask::Heartbeat(hb_task) => {
@@ -2251,6 +2290,86 @@ fn new_batch_split_region_request(
     req
 }
 
+fn current_split_shard_mode(shard: Option<&Shard>) -> Result<Option<EncryptionMethod>, String> {
+    let Some(shard) = shard else {
+        return Ok(None);
+    };
+
+    match (
+        shard.get_property(ENCRYPTION_KEY),
+        shard.get_property(ENCRYPTION_META_KEY),
+    ) {
+        (Some(_), Some(_)) => Err(format!(
+            "parent shard {} carries both {} and {}",
+            shard.id, ENCRYPTION_KEY, ENCRYPTION_META_KEY
+        )),
+        (Some(_), None) => Ok(Some(EncryptionMethod::Legacy)),
+        (None, Some(_)) => Ok(Some(EncryptionMethod::Metadata)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn resolve_split_encryption_method(
+    keyspace_id: u32,
+    cfg: &KeyspaceEncryptionConfig,
+    parent_mode: Option<EncryptionMethod>,
+    latched_mode: Option<EncryptionMethod>,
+    master_key: &MasterKey,
+) -> Result<Option<EncryptionMethod>, String> {
+    let intended_mode = cfg.intended_encryption_method().map_err(|err| {
+        format!(
+            "invalid keyspace {} encryption config: {}",
+            keyspace_id, err
+        )
+    })?;
+
+    if let Some(parent_mode) = parent_mode {
+        if let Some(intended_mode) = intended_mode
+            && intended_mode != parent_mode
+        {
+            return Err(format!(
+                "keyspace {} split intends {:?} but parent shard already uses {:?}",
+                keyspace_id, intended_mode, parent_mode
+            ));
+        }
+        return Ok(Some(parent_mode));
+    }
+
+    match intended_mode {
+        Some(EncryptionMethod::Legacy) => {
+            if let Some(EncryptionMethod::Metadata) = latched_mode {
+                return Err(format!(
+                    "keyspace {} split intends legacy encryption but the process is already latched to metadata mode",
+                    keyspace_id
+                ));
+            }
+            if !master_key.is_valid() {
+                return Err(format!(
+                    "keyspace {} split intends legacy encryption but the global master key is invalid",
+                    keyspace_id
+                ));
+            }
+            Ok(Some(EncryptionMethod::Legacy))
+        }
+        Some(EncryptionMethod::Metadata) => {
+            if let Some(EncryptionMethod::Legacy) = latched_mode {
+                return Err(format!(
+                    "keyspace {} split intends metadata encryption but the process is already latched to legacy mode",
+                    keyspace_id
+                ));
+            }
+            if master_key.has_non_test_vendor() {
+                return Err(format!(
+                    "keyspace {} split intends metadata encryption but the cluster has a global non-test master key vendor",
+                    keyspace_id
+                ));
+            }
+            Ok(Some(EncryptionMethod::Metadata))
+        }
+        None => Ok(None),
+    }
+}
+
 fn new_transfer_leader_request(peer: metapb::Peer) -> AdminRequest {
     let mut req = AdminRequest::default();
     req.set_cmd_type(AdminCmdType::TransferLeader);
@@ -2382,6 +2501,20 @@ pub async fn prepare_and_persist_encryption_metas(
     let rt = dfs.get_runtime();
 
     for (idx, (keyspace_id, cfg)) in encryption_cfgs.iter().enumerate() {
+        match cfg.intended_encryption_method().map_err(|err| {
+            format!(
+                "invalid keyspace {} encryption config: {}",
+                keyspace_id, err
+            )
+        })? {
+            Some(EncryptionMethod::Metadata) => {}
+            mode => {
+                return Err(format!(
+                    "keyspace {} does not carry CMEK metadata intent: {:?}",
+                    keyspace_id, mode
+                ));
+            }
+        }
         let file_id = first_file_id + idx as u64;
         let encryption_meta = build_encryption_meta(*keyspace_id, file_id, cfg, rt).await?;
         encryption_metas.push(encryption_meta);
@@ -2484,5 +2617,82 @@ pub async fn build_encryption_meta(
             "tokio join error during master key generation: {}",
             err
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cloud_encryption::KmsVendor;
+
+    use super::*;
+
+    #[test]
+    fn test_resolve_split_encryption_method_rejects_metadata_when_global_master_key_has_real_vendor()
+     {
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("cmek-1".into()),
+            vendor: Some("aws".into()),
+            ..Default::default()
+        };
+        let master_key = MasterKey::new_with_kms_vendor(&[7; 32], KmsVendor::Aws);
+
+        let err = resolve_split_encryption_method(11, &cfg, None, None, &master_key)
+            .expect_err("metadata intent should be rejected on legacy-preferred plain clusters");
+        assert!(err.contains("global non-test master key vendor"));
+    }
+
+    #[test]
+    fn test_resolve_split_encryption_method_rejects_parent_intent_mismatch() {
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("cmek-1".into()),
+            vendor: Some("aws".into()),
+            ..Default::default()
+        };
+
+        let err = resolve_split_encryption_method(
+            11,
+            &cfg,
+            Some(EncryptionMethod::Legacy),
+            Some(EncryptionMethod::Legacy),
+            &MasterKey::new(&[3; 32]),
+        )
+        .expect_err("metadata intent should not be allowed on legacy parent shards");
+        assert!(err.contains("parent shard already uses Legacy"));
+    }
+
+    #[test]
+    fn test_resolve_split_encryption_method_respects_latched_mode() {
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+
+        let err = resolve_split_encryption_method(
+            11,
+            &cfg,
+            None,
+            Some(EncryptionMethod::Metadata),
+            &MasterKey::new(&[5; 32]),
+        )
+        .expect_err("legacy intent should be rejected after metadata mode is latched");
+        assert!(err.contains("latched to metadata mode"));
+    }
+
+    #[test]
+    fn test_resolve_split_encryption_method_allows_metadata_without_real_global_vendor() {
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("cmek-1".into()),
+            vendor: Some("aws".into()),
+            ..Default::default()
+        };
+        let master_key = MasterKey::new_with_kms_vendor(&[9; 32], KmsVendor::Test);
+
+        assert_eq!(
+            resolve_split_encryption_method(11, &cfg, None, None, &master_key).unwrap(),
+            Some(EncryptionMethod::Metadata)
+        );
     }
 }
