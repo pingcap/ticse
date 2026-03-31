@@ -2107,7 +2107,7 @@ mod tests {
         .unwrap();
         assert!(
             resp.get_other_error().is_empty(),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
 
@@ -2422,7 +2422,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error().is_empty(),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
         assert!(!resp.has_region_error());
@@ -2495,7 +2495,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error().is_empty(),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
         assert!(!resp.has_region_error());
@@ -2576,7 +2576,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error().is_empty(),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
         assert!(!resp.has_region_error());
@@ -2719,7 +2719,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error().is_empty(),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
         assert!(!resp.has_region_error());
@@ -2807,7 +2807,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error().is_empty(),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
         assert!(!resp.has_region_error());
@@ -2958,7 +2958,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error().is_empty(),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
         assert!(!resp.has_region_error());
@@ -3113,7 +3113,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error().is_empty(),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
 
@@ -3188,7 +3188,7 @@ mod tests {
         assert!(
             resp.get_other_error()
                 .contains("DB9 function 'substr' is not supported yet"),
-            "unexpected DB9 other_error: {}",
+            "unexpected other_error: {}",
             resp.get_other_error()
         );
         assert!(
