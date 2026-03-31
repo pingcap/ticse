@@ -106,11 +106,20 @@ impl Config {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct AzureConfig {
+    // Local fields — never overwritten at runtime by S3Override.
     pub connection_string: String,
     pub account_name: String,
     pub account_key: String,
     pub container: String,
     pub endpoint: String,
+
+    // Exotic source endpoint — cross-account read source.
+    // The full source path (container + blob key) comes from `exotic_backup`
+    // in the API request; only the endpoint needs to be stored here.
+    // TODO: exotic_endpoint should not be part of DFS config long-term.
+    // It should be passed as a plain parameter (like exotic_backup) instead
+    // of being baked into the DFS instance.
+    pub exotic_endpoint: String,
 }
 
 impl AzureConfig {
@@ -120,6 +129,7 @@ impl AzureConfig {
         Config::env_or_default("DFS_AZURE_ACCOUNT_KEY", &mut self.account_key);
         Config::env_or_default("DFS_AZURE_CONTAINER", &mut self.container);
         Config::env_or_default("DFS_AZURE_ENDPOINT", &mut self.endpoint);
+        Config::env_or_default("DFS_AZURE_EXOTIC_ENDPOINT", &mut self.exotic_endpoint);
     }
 }
 
