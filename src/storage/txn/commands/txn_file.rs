@@ -13,14 +13,17 @@ use kvengine::{
     txn_chunk_manager::TxnChunkManager,
 };
 use kvenginepb::TxnFileRef;
-use kvproto::kvrpcpb::{CommandPri, WriteConflictReason};
+use kvproto::{
+    errorpb,
+    kvrpcpb::{CommandPri, WriteConflictReason},
+};
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
 use txn_types::{Key, LockType, TimeStamp, WriteType};
 
 use crate::storage::{
-    ProcessResult, TxnStatus,
+    ProcessResult, TxnStatus, kv,
     lock_manager::LockManager,
     mvcc,
     mvcc::{
@@ -39,8 +42,83 @@ use crate::storage::{
     types,
 };
 
+const TXN_FILE_LOCK_LIMIT_REACHED_REASON: &str = "txn file lock limit reached";
+
+pub(crate) enum TxnFileLockLimitRejectStage {
+    BuildFastPath,
+    ProcessPrewrite,
+}
+
+impl TxnFileLockLimitRejectStage {
+    fn metric(&self) -> crate::storage::metrics::TxnFilePrewriteRejectStage {
+        match self {
+            Self::BuildFastPath => {
+                crate::storage::metrics::TxnFilePrewriteRejectStage::build_fast_path
+            }
+            Self::ProcessPrewrite => {
+                crate::storage::metrics::TxnFilePrewriteRejectStage::process_prewrite
+            }
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::BuildFastPath => "build_fast_path",
+            Self::ProcessPrewrite => "process_prewrite",
+        }
+    }
+}
+
+pub(crate) fn rejected_new_txn_file_prewrite_lock_count(
+    lock_txn_files: &[TxnFile],
+    threshold: usize,
+    start_ts: u64,
+) -> Option<usize> {
+    let visible_lock_count = lock_txn_files.len();
+    if visible_lock_count < threshold {
+        return None;
+    }
+    if lock_txn_files
+        .iter()
+        .any(|txn_file| txn_file.start_ts() == start_ts)
+    {
+        return None;
+    }
+    Some(visible_lock_count)
+}
+
+pub(crate) fn txn_file_lock_limit_error(
+    stage: TxnFileLockLimitRejectStage,
+    region_id: u64,
+    start_ts: u64,
+    visible_lock_count: usize,
+    threshold: usize,
+) -> kv::Error {
+    crate::storage::metrics::TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER_VEC
+        .get(stage.metric())
+        .inc();
+    debug!("reject txn-file prewrite by lock limit";
+        "region_id" => region_id,
+        "start_ts" => start_ts,
+        "visible_lock_count" => visible_lock_count,
+        "threshold" => threshold,
+        "check_stage" => stage.as_str(),
+    );
+    let mut err = errorpb::Error::default();
+    err.mut_server_is_busy()
+        .set_reason(TXN_FILE_LOCK_LIMIT_REACHED_REASON.to_owned());
+    kv::ErrorInner::Request(err).into()
+}
+
+enum TxnFileLockMergeResult {
+    NotFound,
+    FoundEqual,
+    FoundUpdated,
+}
+
 pub struct TxnFileCommand {
     pub txn_file_ref: TxnFileRef,
+    max_txn_file_locks_per_region: usize,
     modified: bool,
     pub lock_prefix: Option<txn_types::Lock>,
     // `txn_file` represents the request data from command. Get existed locks from
@@ -52,7 +130,12 @@ pub struct TxnFileCommand {
 impl TxnFileCommand {
     ///   Return a  `TypedCommand`  that encapsulates the result of executing
     /// this command.
-    pub fn new(inner_cmd: Command, txn_file_ref: TxnFileRef, txn_file: TxnFile) -> Command {
+    pub fn new(
+        inner_cmd: Command,
+        txn_file_ref: TxnFileRef,
+        txn_file: TxnFile,
+        max_txn_file_locks_per_region: usize,
+    ) -> Command {
         let lock_prefix = if txn_file_ref.lock_val_prefix.is_empty() {
             None
         } else {
@@ -64,6 +147,7 @@ impl TxnFileCommand {
         );
         Command::TxnFile(TxnFileCommand {
             inner_cmd: Some(Box::new(inner_cmd)),
+            max_txn_file_locks_per_region,
             modified: false,
             txn_file_ref,
             lock_prefix,
@@ -194,6 +278,7 @@ impl TxnFileCommand {
         cmd: Command,
         snapshot: S,
         txn_chunk_manager: TxnChunkManager,
+        max_txn_file_locks_per_region: usize,
     ) -> Result<Command> {
         let snap = snapshot.get_kvengine_snap().unwrap();
         let txn_file_ref = Self::try_build_txn_file_ref(&cmd, snap)?;
@@ -208,7 +293,12 @@ impl TxnFileCommand {
         }
         let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
         let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx).unwrap();
-        Ok(Self::new(cmd, txn_file_ref, txn_file))
+        Ok(Self::new(
+            cmd,
+            txn_file_ref,
+            txn_file,
+            max_txn_file_locks_per_region,
+        ))
     }
 
     fn build_txn_file_ref_from_region(
@@ -326,7 +416,7 @@ impl TxnFileCommand {
     fn try_merge_txn_file_locks(
         &mut self,
         snap_access: &SnapAccess,
-    ) -> crate::storage::mvcc::Result<bool /* is_existed_and_equal */> {
+    ) -> crate::storage::mvcc::Result<TxnFileLockMergeResult> {
         if let Some(existed) = snap_access.get_lock_txn_file(self.txn_file.start_ts()) {
             // The only scene to merge txn file locks is region merge after parts of txn
             // chunks have been prewrite.
@@ -347,7 +437,7 @@ impl TxnFileCommand {
                 && self.txn_file.upper_bound() == existed.upper_bound()
             {
                 info!("txn file locks are equal"; "start_ts" => self.ts(), "txn_file" => ?self.txn_file, "existed" => ?existed);
-                return Ok(true);
+                return Ok(TxnFileLockMergeResult::FoundEqual);
             }
 
             let merged_chunks = TxnFile::merge_chunks(&self.txn_file, &existed);
@@ -363,8 +453,9 @@ impl TxnFileCommand {
             self.txn_file_ref.set_chunk_ids(self.txn_file.chunk_ids());
             self.txn_file_ref
                 .set_lock_val_prefix(self.txn_file.get_lock_val_prefix().to_vec());
+            return Ok(TxnFileLockMergeResult::FoundUpdated);
         }
-        Ok(false)
+        Ok(TxnFileLockMergeResult::NotFound)
     }
 
     #[maybe_async::both]
@@ -380,19 +471,36 @@ impl TxnFileCommand {
             return Err(box_err!("txn file has no data in region"));
         }
 
-        let lock_is_existed_and_equal = self.try_merge_txn_file_locks(snap_access)?;
-        if lock_is_existed_and_equal {
+        let merge_result = self.try_merge_txn_file_locks(snap_access)?;
+        if matches!(merge_result, TxnFileLockMergeResult::FoundEqual) {
             info!("process_prewrite: ignore duplicated prewrite"; "start_ts" => self.ts());
-        } else if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
-            if conflict_lock.ts != self.ts() {
-                return Err(ErrorInner::KeyIsLocked(conflict_lock.into_lock_info(key)).into());
-            }
-            error!("unexpected lock of same transaction"; "start_ts" => self.ts(), "conflict_lock" => ?conflict_lock, "key" => &LogValue::key(&key));
-            return Err(box_err!(
-                "unexpected lock of same transaction, start_ts: {}",
-                self.ts()
-            ));
         } else {
+            if matches!(merge_result, TxnFileLockMergeResult::NotFound) {
+                if let Some(visible_lock_count) = rejected_new_txn_file_prewrite_lock_count(
+                    snap_access.get_lock_txn_files(),
+                    self.max_txn_file_locks_per_region,
+                    self.txn_file.start_ts(),
+                ) {
+                    return Err(txn_file_lock_limit_error(
+                        TxnFileLockLimitRejectStage::ProcessPrewrite,
+                        self.txn_file.id().shard_id,
+                        self.txn_file.start_ts(),
+                        visible_lock_count,
+                        self.max_txn_file_locks_per_region,
+                    )
+                    .into());
+                }
+            }
+            if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
+                if conflict_lock.ts != self.ts() {
+                    return Err(ErrorInner::KeyIsLocked(conflict_lock.into_lock_info(key)).into());
+                }
+                error!("unexpected lock of same transaction"; "start_ts" => self.ts(), "conflict_lock" => ?conflict_lock, "key" => &LogValue::key(&key));
+                return Err(box_err!(
+                    "unexpected lock of same transaction, start_ts: {}",
+                    self.ts()
+                ));
+            }
             if let Some(commit_ts) = self.check_txn_commit_record(snap_access).await? {
                 // already committed
                 let lock = self.lock_prefix.as_ref().unwrap();
