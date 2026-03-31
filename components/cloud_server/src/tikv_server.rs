@@ -990,6 +990,34 @@ impl TikvServer {
             )),
         );
 
+        // register cdc observer before node start.
+        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
+        let cdc_comps = if self.config.cdc.enable {
+            // Create cdc.
+            let cdc_worker = Box::new(LazyWorker::new("cdc"));
+            let cdc_scheduler = cdc_worker.scheduler();
+            let txn_extra_scheduler =
+                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
+
+            // Register cdc.
+            let cdc_ob = cdc::CdcObserver::new(
+                cdc_scheduler.clone(),
+                cdc_memory_quota.clone(),
+                self.raw_engines.kv.clone(),
+            );
+            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+            // Register cdc config manager.
+            cfg_controller.register(
+                tikv::config::Module::Cdc,
+                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
+            );
+
+            Some((cdc_scheduler, cdc_ob, cdc_worker))
+        } else {
+            None
+        };
+
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
             &self.config.import,
@@ -1035,38 +1063,8 @@ impl TikvServer {
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
-        // RfstoreConfigManager is only available after node started.
-        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
-        cfg_controller.register(
-            tikv::config::Module::Raftstore,
-            Box::new(rfstore_cfg_manager),
-        );
-
-        initial_metric(&self.config.metric);
-
-        // Start CDC.
-        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
-        let cdc_scheduler = if self.config.cdc.enable {
-            // Create cdc.
-            let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
-            let cdc_scheduler = cdc_worker.scheduler();
-            let txn_extra_scheduler =
-                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
-            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
-
-            // Register cdc.
-            let cdc_ob = cdc::CdcObserver::new(
-                cdc_scheduler.clone(),
-                cdc_memory_quota.clone(),
-                self.raw_engines.kv.clone(),
-            );
-            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-            // Register cdc config manager.
-            cfg_controller.register(
-                tikv::config::Module::Cdc,
-                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
-            );
-
+        // Start CDC. CDC must be started after node start.
+        let cdc_scheduler = if let Some((cdc_scheduler, cdc_ob, mut cdc_worker)) = cdc_comps {
             #[allow(unused_mut)]
             let mut cdc_endpoint = cdc::Endpoint::new(
                 self.config.server.cluster_id,
@@ -1095,11 +1093,19 @@ impl TikvServer {
 
             cdc_worker.start_with_timer(cdc_endpoint);
             self.to_stop.push(cdc_worker);
-
             Some(cdc_scheduler)
         } else {
             None
         };
+
+        // RfstoreConfigManager is only available after node started.
+        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
+        cfg_controller.register(
+            tikv::config::Module::Raftstore,
+            Box::new(rfstore_cfg_manager),
+        );
+
+        initial_metric(&self.config.metric);
 
         self.servers = Some(Servers {
             cdc_scheduler,
