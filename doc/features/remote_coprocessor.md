@@ -1,78 +1,115 @@
-# Remote Coprocessor Functionality
+# Remote Coprocessor (Current Code Behavior)
 
-This document elaborates the key code path associated with the **Remote Coprocessor** feature, presented in the sequence of processing procedure.
+This document describes the behavior in the current `cloud-storage-engine` codebase.
+It focuses on actual entry points and decision logic in TiKV/tikv-worker.
 
-There are two different implementations of  the remote coprocessor. The main call path of the first way is `tidb` -> `tikv-worker` -> `tikv` -> `tikv-worker` -> `tidb`. The second way's call path is `tidb` -> `tikv` -> `tikv-worker` -> `tikv` -> `tidb`. The second way is easier to operate in the production environment, so we use the second way to enable the remote coprocessor.
+## Execution Paths
 
-## First way
+There are two remote-coprocessor paths in the current code.
 
-### tidb-server side
+1. Server-side offload path (default in production)
+   - `TiDB -> TiKV -> tikv-worker (/coprocessor HTTP) -> TiKV parser -> TiDB`
+   - Main entry points:
+     - `components/cloud_server/src/tikv_server.rs` (`set_remote_url`)
+     - `src/coprocessor/endpoint.rs`
+     - `components/cloud_worker/src/server.rs`
 
-The code is housed in [tidb-server](https://github.com/tidbcloud/tidb-cse/pull/395):
+2. Worker delegate path (legacy/compat path)
+   - `TiDB -> tikv-worker (gRPC coprocessor) -> TiKV delegate -> tikv-worker parser -> TiDB`
+   - Main entry points:
+     - `components/cloud_worker/src/lib.rs` (`config.cop_addr`)
+     - `components/cloud_worker/src/remote_cop.rs`
 
-- The tidb-server configures the remote-coprocessor address in the config file.
-- It utilizes a session variable to regulate the usage of the remote coprocessor.
-- When enabled, coprocessor requests are directed to the remote-coprocessor address, bypassing the tikv-server.
+## Configuration Mapping
 
-### tikv-worker side
+Relevant `kvengine` fields:
 
-The tikv-worker, running a `RemoteCopServer`, handles the remote-coprocessor requests.
+- `remote-worker-addr`:
+  - Used by Analyze/Checksum remote requests (`RemoteContext.remote_worker_url`).
+- `remote-coprocessor-addr`:
+  - Used by DAG offload provider (`StaticCopWorkerProvider`).
+- `remote-coprocessor-min-blocks-size`:
+  - Size threshold for DAG offload.
+- `remote-coprocessor-num-ranges`:
+  - Range-count threshold used in DAG offload logic.
+- `remote-coprocessor-min-process-duration`:
+  - Lazy-pattern offload threshold.
 
-Upon receipt of the `Coprocessor` request, the tikv-worker:
+`RemoteContext` is enabled when either `remote-worker-addr` or `remote-coprocessor-addr` is non-empty.
 
-- Constructs a `DelegateRequest` and dispatches it to the tikv-server.
+## Behavior by Request Type
 
-### tikv-server side
+- `REQ_TYPE_DAG`:
+  - May be offloaded through `try_remote_dag_handler`.
+  - Offload is conditional (detailed below).
+- `REQ_TYPE_ANALYZE` / `REQ_TYPE_CHECKSUM`:
+  - If `RemoteContext` exists, request is sent to `remote-worker-addr`.
+  - No fallback to local execution when remote execution fails.
 
-Upon receipt of the `DelegateRequest`, the tikv-server:
+## DAG Offload Decision Flow
 
-- Executes `check_memory_locks`.
-- Acquires the `SnapAccess` and forms a `CloudStore`.
-- Checks locks and assembles the memory table data via `new_memtable_iterator`.
-- Responds to the tikv-worker with the collected memory table data and snapshot change set.
+The DAG offload decision is made in `src/coprocessor/remote_dispatcher.rs::try_remote_dag_handler`.
 
-### tikv-worker side
+1. Basic availability checks:
+   - `RemoteContext` exists.
+   - `SnapAccess` exists.
+   - `cop_worker_provider.get(keyspace_id, start_ts)` returns worker URL.
 
-Upon receipt of the `DelegateResponse`, the tikv-worker:
+2. Early rejection for small paging index full scan:
+   - If DAG is a single `IndexScan` executor and `paging_size <= 4096`, do not offload.
 
-- Constructs the SnapAccess using the received memory table data and snapshot change set.
-- Reads the SST files in the Moka cache. If a cache miss occurs, it reads from S3.
-- Handle the request via `parse_request_and_handle_remote_cop`.
+3. Lazy-pattern branch:
+   - `RemoteContext::extract` generates a lazy pattern only for:
+     - large-range pattern (`ranges.len() >= cop_num_ranges`), or
+     - `Selection + Limit` tail pattern.
+   - If a lazy pattern exists, offload only when `should_offload(pattern)` is true.
+   - `should_offload` requires at least two recorded local samples and checks:
+     - average processed size > `cop_min_blocks_size`, or
+     - average process duration > `cop_min_process_duration`.
 
-## Second way
+4. Non-lazy branch:
+   - If the last DAG executor has `LIMIT`, do not offload.
 
-### tikv-server side
+5. Size gating:
+   - If `ranges.len() < cop_num_ranges`, compute `blocks_size` from
+     `SnapAccess::estimated_range_blocks_size`.
+   - Otherwise, skip estimation and set `blocks_size = cop_min_blocks_size`.
+   - Compare against `min_blocks_size = calc_min_blocks_size(start_ts, cop_min_blocks_size)`.
+   - If `blocks_size < min_blocks_size`, do not offload.
 
-The tikv-server can be configured to offload resource-intensive coprocessor requests to remote workers. Before the offloading, the tikv-server check the range blocks of the coprocessor request. If the size exceeds the threshold, tikv-server will offload the request to the remote worker.
-This can significantly improve service stability in the case of unexpected large queries exhaust the cluster resource.
+6. If all checks pass:
+   - Build remote DAG request.
+   - Force `paging_size = u32::MAX` in the offloaded request.
+   - Dispatch through `RemoteDagDispatcher` with retry/backoff on remote network/service-unavailable errors.
 
-example config:
-```
-[kvengine]
-remote-coprocessor-addr = "http://127.0.0.1:19000/coprocessor"
-remote-coprocessor-min-blocks-size = 32000000
-```
+## Important Implementation Notes
 
-- The `remote-coprocessor-addr` parameter specifies the address of the remote coprocessor worker to which heavy coprocessor requests will be offloaded.
-- The `remote-coprocessor-min-blocks-size` parameter defines the blocks size threshold for offloading a coprocessor request to the remote worker.
+- `estimated_range_blocks_size` only estimates write-CF L1+ data and ignores L0.
+  This can make estimated offload size lower than observed runtime scan pressure.
+- Worker-side parser is called with `StubAccessor::none()` in both HTTP and gRPC paths.
+  This means the worker path does not provide extra-region storage accessor.
+- Remote DAG parser currently sets `req_ctx_inner.bypass_locks = TsSet::All` (code has `FIXME`).
 
-The tikv-server encodes the offload request with related memtable and snapshot data, and then dispatches the encoded request to worker using http/https.
+## Operational Signals
 
-### tikv-worker side
+Useful logs/metrics:
 
-The tikv-worker using `/coprocessor` endpoint to handle the offload request.
+- TiKV offload decision success log:
+  - `send remote coprocessor blocks_size:... ranges:...`
+- Worker completion log:
+  - `finished remote coprocessor`
+- Metrics:
+  - `tikv_coprocessor_remote_dag_estimate_blocks`
+  - `tikv_worker_remote_cop_*`
 
-- Decode the request to get the memtable data and snapshot data.
-- Construct the SnapAccess using the received memory table data and snapshot change set.
-- Reads the SST files in the cachefs.
-- Handle the request via `parse_request_and_handle_remote_cop`.
+If the "send remote coprocessor" log is absent for a DAG request, the request stayed local due to one of the early-return conditions above.
 
-### cop-limiter
+## Cop Limiter (Worker Side)
 
-The cop-limit is configured on the tikv-worker to throttle the coprocessor requests when the memory
-usage exceeds the threshold to avoid OOM.
+The worker `cop-limiter` throttles remote cop requests under memory pressure to avoid OOM.
 
-example config:
+Example:
+
 ```
 [cop-limiter]
 high-mem-ratio = 0.8
@@ -81,8 +118,4 @@ wait-max-duration = "3s"
 sample-ttl = "60s"
 ```
 
-When the memory usage above `high-mem-ratio`, the cop-limiter will throttle the coprocessor requests.
-Each throttled request will wait until the memory usage drops below the `high-mem-ratio`.
-To avoid thundering herd, a single wait sleeps for a random duration between `wait-min-duration` and `wait-max-duration`.
-Each request's response size is sampled and collected in a sliding window to calculate each keyspace's throughput.
-The `sample-ttl` defined the sliding window duration.
+When memory usage is above `high-mem-ratio`, throttled requests wait with randomized sleep between `wait-min-duration` and `wait-max-duration`.
