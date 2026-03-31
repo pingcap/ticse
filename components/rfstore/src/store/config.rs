@@ -384,6 +384,18 @@ pub struct Config {
     #[online_config(hidden)]
     pub store_busy_apply_check_window: ReadableDuration,
 
+    /// Number of deterministic peer startup batches for stores with many local
+    /// peers.
+    ///
+    /// If this value is less than or equal to 1, batched startup is disabled.
+    #[online_config(skip)]
+    pub startup_batch_count: usize,
+
+    /// Minimum local peer count required to enable deterministic batched peer
+    /// startup.
+    #[online_config(skip)]
+    pub startup_batch_region_threshold: u64,
+
     #[online_config(hidden)]
     // Interval to inspect the latency of rfstore for slow store detection.
     pub inspect_interval: ReadableDuration,
@@ -637,6 +649,8 @@ impl Default for Config {
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
+            startup_batch_count: 10,
+            startup_batch_region_threshold: 10_000,
             peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
@@ -662,6 +676,14 @@ impl Config {
 
     pub fn raft_heartbeat_interval(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
+    }
+
+    pub fn raft_election_timeout(&self) -> Duration {
+        self.raft_base_tick_interval.0 * self.raft_election_timeout_ticks as u32
+    }
+
+    pub fn startup_batch_wait_timeout(&self) -> Duration {
+        self.raft_election_timeout() * 2
     }
 
     pub fn raft_log_gc_count_limit(&self) -> u64 {
@@ -1069,6 +1091,8 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        startup-batch-count = 16
+        startup-batch-region-threshold = 20480
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1080,6 +1104,8 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(cfg.startup_batch_count, 16);
+        assert_eq!(cfg.startup_batch_region_threshold, 20_480);
     }
 
     #[test]

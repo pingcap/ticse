@@ -63,7 +63,7 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
     sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
-    time::Instant,
+    time::{Instant, duration_to_sec},
     warn,
     worker::{Builder, LazyWorker, Scheduler, Worker},
 };
@@ -270,6 +270,18 @@ impl RaftBatchSystem {
             let mut store_meta_guard = store_meta.lock().unwrap();
             self.load_peers(&ctx, &mut store_meta_guard)?
         };
+        let startup_batch_state = StartupBatchState::new(
+            &ctx.cfg.value(),
+            region_peers.iter().map(PeerFsm::region_id),
+        );
+        if startup_batch_state.enabled {
+            GLOBAL_SERVER_READINESS
+                .startup_peer_activation_completed
+                .store(false, Ordering::SeqCst);
+            for peer_fsm in &region_peers {
+                peer_fsm.startup_state.manage_as_inactive();
+            }
+        }
         let readers = store_meta.lock().unwrap().readers.clone();
         let readers = readers.pin();
         for peer_fsm in &region_peers {
@@ -277,12 +289,13 @@ impl RaftBatchSystem {
             readers.insert(peer_fsm.region_id(), ReadDelegate::from_peer(peer));
         }
         drop(readers);
-        let mut region_ids = Vec::with_capacity(region_peers.len());
-        let mut store_ctx =
-            StoreContext::new(RaftContext::new(ctx.clone(), WorkerType::Main), store_meta);
+        let mut store_ctx = StoreContext::new(
+            RaftContext::new(ctx.clone(), WorkerType::Main),
+            store_meta,
+            startup_batch_state,
+        );
         let mut store_fsm = self.store_fsm.take().unwrap();
         for peer in region_peers.drain(..) {
-            region_ids.push(peer.peer.region_id);
             let mut store_handler = StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
             store_handler.register(peer);
         }
@@ -396,9 +409,6 @@ impl RaftBatchSystem {
         self.router.send_store(StoreMsg::Start {
             store: ctx.store.clone(),
         });
-        for region_id in region_ids {
-            self.router.send(region_id, PeerMsg::Start);
-        }
         // Spawn statistics task in background worker to periodically update
         // metrics of storage usage
         self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
@@ -1047,6 +1057,216 @@ impl BusyApplyStatus {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct StartupBatchState {
+    pub(crate) local_peer_count: u64,
+    pub(crate) batch_count: usize,
+    pub(crate) enabled: bool,
+    pub(crate) activation_completed: bool,
+    batches: Vec<Vec<u64>>,
+    current_batch: Option<usize>,
+    last_activated_batch: Option<usize>,
+    current_batch_pending_activation_peers: HashSet<u64>,
+    current_batch_connected_peers: HashSet<u64>,
+    current_batch_wait_timeout: Option<Duration>,
+    current_batch_started_at: Option<Instant>,
+    current_batch_deadline: Option<Instant>,
+}
+
+impl StartupBatchState {
+    #[inline]
+    fn batch_id_for(region_id: u64, batch_count: usize) -> usize {
+        debug_assert!(batch_count > 0);
+        // Mix all bits before taking modulo so sequential or low-bit-skewed region IDs
+        // still spread evenly across startup batches.
+        let mut hash = region_id;
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        hash ^= hash >> 33;
+        (hash % batch_count as u64) as usize
+    }
+
+    pub(crate) fn new(cfg: &Config, region_ids: impl IntoIterator<Item = u64>) -> Self {
+        let region_ids = region_ids.into_iter().collect::<Vec<_>>();
+        let local_peer_count = region_ids.len() as u64;
+        if cfg.startup_batch_count <= 1 || local_peer_count <= cfg.startup_batch_region_threshold {
+            return Self {
+                local_peer_count,
+                batch_count: cfg.startup_batch_count,
+                enabled: false,
+                activation_completed: true,
+                ..Default::default()
+            };
+        }
+
+        let mut batches = vec![Vec::new(); cfg.startup_batch_count];
+        for region_id in region_ids {
+            let batch_id = Self::batch_id_for(region_id, cfg.startup_batch_count);
+            batches[batch_id].push(region_id);
+        }
+        Self {
+            local_peer_count,
+            batch_count: cfg.startup_batch_count,
+            enabled: true,
+            activation_completed: false,
+            batches,
+            ..Default::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current_batch(&self) -> Option<usize> {
+        self.current_batch
+    }
+
+    #[inline]
+    pub(crate) fn current_batch_size(&self) -> usize {
+        self.current_batch
+            .map(|batch_id| self.batches[batch_id].len())
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn current_batch_connected_count(&self) -> usize {
+        self.current_batch_connected_peers.len()
+    }
+
+    #[inline]
+    pub(crate) fn current_batch_is_fully_activated(&self) -> bool {
+        self.current_batch.is_some() && self.current_batch_pending_activation_peers.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_tracking(&self) -> bool {
+        self.enabled && !self.activation_completed
+    }
+
+    fn next_batch_after(&self, current_batch: Option<usize>) -> Option<usize> {
+        if !self.is_tracking() {
+            return None;
+        }
+        let start = current_batch.map_or(0, |batch_id| batch_id + 1);
+        (start..self.batches.len()).find(|&batch_id| !self.batches[batch_id].is_empty())
+    }
+
+    pub(crate) fn next_batch_to_activate(&self) -> Option<usize> {
+        self.next_batch_after(self.current_batch.or(self.last_activated_batch))
+    }
+
+    pub(crate) fn has_pending_batch_after(&self, batch_id: usize) -> bool {
+        self.next_batch_after(Some(batch_id)).is_some()
+    }
+
+    pub(crate) fn batch_peer_ids(&self, batch_id: usize) -> &[u64] {
+        &self.batches[batch_id]
+    }
+
+    pub(crate) fn start_batch(&mut self, batch_id: usize, wait_timeout: Option<Duration>) {
+        self.current_batch = Some(batch_id);
+        self.last_activated_batch = Some(batch_id);
+        self.current_batch_pending_activation_peers =
+            self.batches[batch_id].iter().copied().collect();
+        self.current_batch_connected_peers.clear();
+        self.current_batch_wait_timeout = wait_timeout;
+        self.current_batch_started_at = None;
+        self.current_batch_deadline = None;
+    }
+
+    pub(crate) fn current_batch_started_at(&self) -> Option<Instant> {
+        self.current_batch_started_at
+    }
+
+    pub(crate) fn current_batch_wait_timeout(&self) -> Option<Duration> {
+        self.current_batch_wait_timeout
+    }
+
+    pub(crate) fn current_batch_deadline(&self) -> Option<Instant> {
+        self.current_batch_deadline
+    }
+
+    #[inline]
+    fn is_current_batch_peer(&self, region_id: u64) -> bool {
+        self.current_batch
+            .is_some_and(|batch_id| self.batch_id(region_id) == batch_id)
+    }
+
+    pub(crate) fn mark_peer_activated(&mut self, region_id: u64) -> bool {
+        if !self.is_current_batch_peer(region_id) {
+            return false;
+        }
+        self.current_batch_pending_activation_peers
+            .remove(&region_id)
+    }
+
+    pub(crate) fn arm_current_batch_wait(&mut self, started_at: Instant) {
+        if self.current_batch_started_at.is_some() {
+            return;
+        }
+        self.current_batch_started_at = Some(started_at);
+        self.current_batch_deadline = self
+            .current_batch_wait_timeout
+            .map(|timeout| started_at + timeout);
+    }
+
+    pub(crate) fn clear_current_batch(&mut self) {
+        self.current_batch = None;
+        self.current_batch_pending_activation_peers.clear();
+        self.current_batch_connected_peers.clear();
+        self.current_batch_wait_timeout = None;
+        self.current_batch_started_at = None;
+        self.current_batch_deadline = None;
+    }
+
+    pub(crate) fn mark_activation_completed(&mut self) {
+        self.activation_completed = true;
+        self.clear_current_batch();
+    }
+
+    #[inline]
+    fn batch_id(&self, region_id: u64) -> usize {
+        Self::batch_id_for(region_id, self.batch_count)
+    }
+
+    pub(crate) fn mark_peer_connected(&mut self, region_id: u64) -> bool {
+        if !self.is_current_batch_peer(region_id) {
+            return false;
+        }
+        let batch_id = self.current_batch.unwrap();
+        if !self.current_batch_connected_peers.insert(region_id) {
+            return false;
+        }
+        self.current_batch_connected_peers.len() >= self.batches[batch_id].len()
+    }
+
+    pub(crate) fn remove_peer(&mut self, region_id: u64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let batch_id = self.batch_id(region_id);
+        let removed_from_batch = self
+            .batches
+            .get_mut(batch_id)
+            .is_some_and(|batch| remove_batch_peer(batch, region_id));
+        if self.current_batch == Some(batch_id) {
+            let removed_from_current = self
+                .current_batch_pending_activation_peers
+                .remove(&region_id)
+                || self.current_batch_connected_peers.remove(&region_id);
+            return removed_from_batch || removed_from_current;
+        }
+        removed_from_batch
+    }
+}
+
+#[inline]
+fn remove_batch_peer(batch: &mut Vec<u64>, region_id: u64) -> bool {
+    let original_len = batch.len();
+    batch.retain(|&id| id != region_id);
+    batch.len() != original_len
+}
+
 pub(crate) struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
@@ -1074,6 +1294,7 @@ pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
     pub(crate) peers: Vec<HashMap<u64, PeerStates>>,
     pub(crate) store_meta: Arc<Mutex<StoreMeta>>,
+    pub(crate) startup_batch_state: StartupBatchState,
     pub(crate) idle_regions: HashSet<u64>,
     pub(crate) idle_sender: Option<Sender<(u64, Box<PeerMsg>)>>,
 }
@@ -1081,11 +1302,16 @@ pub(crate) struct StoreContext {
 pub(crate) const PEER_SEGMENTS: usize = 128;
 
 impl StoreContext {
-    pub(crate) fn new(raft_ctx: RaftContext, store_meta: Arc<Mutex<StoreMeta>>) -> StoreContext {
+    pub(crate) fn new(
+        raft_ctx: RaftContext,
+        store_meta: Arc<Mutex<StoreMeta>>,
+        startup_batch_state: StartupBatchState,
+    ) -> StoreContext {
         StoreContext {
             raft_ctx,
             peers: vec![HashMap::new(); PEER_SEGMENTS],
             store_meta,
+            startup_batch_state,
             idle_regions: HashSet::new(),
             idle_sender: None,
         }
@@ -1309,6 +1535,14 @@ impl<'a> StoreMsgHandler<'a> {
                 tikv_util::set_current_region_thread_local(region_id);
                 apply_region = self.on_apply_result(region_id, peer_id);
             }
+            StoreMsg::PeerStartupActivated(region_id) => {
+                tikv_util::set_current_region_thread_local(region_id);
+                self.on_peer_startup_activated(region_id);
+            }
+            StoreMsg::PeerStartupConnected(region_id) => {
+                tikv_util::set_current_region_thread_local(region_id);
+                self.on_peer_startup_connected(region_id);
+            }
             StoreMsg::DependentsEmpty(region_id) => {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_dependents_empty(region_id);
@@ -1398,6 +1632,205 @@ impl<'a> StoreMsgHandler<'a> {
                 .pd_scheduler
                 .schedule(PdTask::UpdateRaftCpuUtil);
         }
+        self.check_startup_batch_timeout();
+    }
+
+    fn update_startup_batch_metrics(&self) {
+        let state = &self.ctx.startup_batch_state;
+        STARTUP_BATCH_LOADED_PEERS_GAUGE.set(state.local_peer_count as i64);
+        STARTUP_BATCH_ENABLED_GAUGE.set(state.enabled as i64);
+        STARTUP_BATCH_CURRENT_BATCH_GAUGE.set(state.current_batch().map_or(-1, |id| id as i64));
+        STARTUP_BATCH_CURRENT_BATCH_PEERS_GAUGE.set(state.current_batch_size() as i64);
+        STARTUP_BATCH_CURRENT_BATCH_CONNECTED_PEERS_GAUGE
+            .set(state.current_batch_connected_count() as i64);
+    }
+
+    fn mark_startup_activation_completed(&mut self) {
+        if !self.ctx.startup_batch_state.activation_completed {
+            self.ctx.startup_batch_state.mark_activation_completed();
+        }
+        self.update_startup_batch_metrics();
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            info!("ServerReadiness: Startup peer activation batches are fully activated");
+        }
+    }
+
+    fn start_all_loaded_peers(&mut self) {
+        for peer_map in &self.ctx.peers {
+            for region_id in peer_map.keys() {
+                self.ctx.global.router.send(*region_id, PeerMsg::Start);
+            }
+        }
+    }
+
+    fn activate_next_startup_batch(&mut self) {
+        let Some(batch_id) = self.ctx.startup_batch_state.next_batch_to_activate() else {
+            self.mark_startup_activation_completed();
+            return;
+        };
+        let has_following_batch = self
+            .ctx
+            .startup_batch_state
+            .has_pending_batch_after(batch_id);
+        let wait_timeout = has_following_batch.then_some(self.ctx.cfg.startup_batch_wait_timeout());
+        let region_ids = self
+            .ctx
+            .startup_batch_state
+            .batch_peer_ids(batch_id)
+            .to_vec();
+        let activated_peer_count = region_ids.len();
+        self.ctx
+            .startup_batch_state
+            .start_batch(batch_id, wait_timeout);
+        self.update_startup_batch_metrics();
+        info!(
+            "activate startup peer batch";
+            "store_id" => self.store.id,
+            "batch_id" => batch_id,
+            "batch_peers" => activated_peer_count,
+            "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
+            "wait_timeout" => wait_timeout.map(|timeout| timeout.as_millis() as u64),
+            "final_batch" => !has_following_batch,
+        );
+        for region_id in region_ids {
+            if let Some(peer) = self.ctx.try_get_peer(region_id) {
+                if peer.startup_state.activate() {
+                    self.ctx.global.router.send(region_id, PeerMsg::Start);
+                }
+            }
+        }
+    }
+
+    fn maybe_progress_startup_batch(&mut self, now: Instant) {
+        if !self.ctx.startup_batch_state.is_tracking() {
+            return;
+        }
+        let Some(batch_id) = self.ctx.startup_batch_state.current_batch() else {
+            return;
+        };
+        if !self
+            .ctx
+            .startup_batch_state
+            .current_batch_is_fully_activated()
+        {
+            self.update_startup_batch_metrics();
+            return;
+        }
+
+        let wait_timeout = self.ctx.startup_batch_state.current_batch_wait_timeout();
+        if self
+            .ctx
+            .startup_batch_state
+            .current_batch_started_at()
+            .is_none()
+        {
+            self.ctx.startup_batch_state.arm_current_batch_wait(now);
+            info!(
+                "startup peer batch fully activated";
+                "store_id" => self.store.id,
+                "batch_id" => batch_id,
+                "batch_peers" => self.ctx.startup_batch_state.current_batch_size(),
+                "final_batch" => wait_timeout.is_none(),
+            );
+            self.update_startup_batch_metrics();
+        }
+
+        if wait_timeout.is_none() {
+            info!(
+                "startup peer activation reached final batch";
+                "store_id" => self.store.id,
+                "batch_id" => batch_id,
+            );
+            self.mark_startup_activation_completed();
+            return;
+        }
+
+        if self.ctx.startup_batch_state.current_batch_connected_count()
+            < self.ctx.startup_batch_state.current_batch_size()
+        {
+            return;
+        }
+
+        let batch_size = self.ctx.startup_batch_state.current_batch_size();
+        let wait_duration = self
+            .ctx
+            .startup_batch_state
+            .current_batch_started_at()
+            .map(|started_at| started_at.saturating_elapsed())
+            .unwrap_or_default();
+        STARTUP_BATCH_WAIT_DURATION_HISTOGRAM.observe(duration_to_sec(wait_duration));
+        info!(
+            "startup peer batch completed";
+            "store_id" => self.store.id,
+            "batch_id" => batch_id,
+            "batch_peers" => batch_size,
+            "connected_peers" => self.ctx.startup_batch_state.current_batch_connected_count(),
+            "wait_duration" => ?wait_duration,
+        );
+        self.ctx.startup_batch_state.clear_current_batch();
+        self.update_startup_batch_metrics();
+        self.activate_next_startup_batch();
+    }
+
+    fn on_peer_startup_activated(&mut self, region_id: u64) {
+        if !self.ctx.startup_batch_state.is_tracking() {
+            return;
+        }
+        if !self.ctx.startup_batch_state.mark_peer_activated(region_id) {
+            return;
+        }
+        self.maybe_progress_startup_batch(Instant::now());
+    }
+
+    fn on_peer_startup_connected(&mut self, region_id: u64) {
+        if !self.ctx.startup_batch_state.is_tracking() {
+            return;
+        }
+        if !self.ctx.startup_batch_state.mark_peer_connected(region_id) {
+            self.update_startup_batch_metrics();
+            return;
+        }
+        self.maybe_progress_startup_batch(Instant::now());
+    }
+
+    fn check_startup_batch_timeout(&mut self) {
+        if !self.ctx.startup_batch_state.is_tracking() {
+            return;
+        }
+        let Some(deadline) = self.ctx.startup_batch_state.current_batch_deadline() else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+
+        let batch_id = self.ctx.startup_batch_state.current_batch().unwrap();
+        let batch_size = self.ctx.startup_batch_state.current_batch_size();
+        let connected_peers = self.ctx.startup_batch_state.current_batch_connected_count();
+        let wait_duration = self
+            .ctx
+            .startup_batch_state
+            .current_batch_started_at()
+            .map(|started_at| started_at.saturating_elapsed())
+            .unwrap_or_default();
+        STARTUP_BATCH_TIMEOUT_COUNTER.inc();
+        STARTUP_BATCH_WAIT_DURATION_HISTOGRAM.observe(duration_to_sec(wait_duration));
+        info!(
+            "startup peer batch timed out";
+            "store_id" => self.store.id,
+            "batch_id" => batch_id,
+            "batch_peers" => batch_size,
+            "connected_peers" => connected_peers,
+            "remaining_peers" => batch_size.saturating_sub(connected_peers),
+            "wait_duration" => ?wait_duration,
+        );
+        self.ctx.startup_batch_state.clear_current_batch();
+        self.update_startup_batch_metrics();
+        self.activate_next_startup_batch();
     }
 
     fn check_store_is_busy_on_apply(
@@ -1500,7 +1933,7 @@ impl<'a> StoreMsgHandler<'a> {
 
             if GLOBAL_SERVER_READINESS
                 .raft_peers_caught_up
-                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
                 // Log when the server readiness condition changes.
@@ -1566,6 +1999,35 @@ impl<'a> StoreMsgHandler<'a> {
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
         self.store.ticker.schedule_store(STORE_TICK_UPDATE_SAFE_TS);
         self.store.ticker.schedule_store(STORE_TICK_LOCAL_FILE_GC);
+        self.update_startup_batch_metrics();
+        if !self.ctx.startup_batch_state.enabled {
+            let disabled_reason = if self.ctx.cfg.startup_batch_count <= 1 {
+                "startup_batch_count <= 1"
+            } else {
+                "local peer count does not exceed threshold"
+            };
+            info!(
+                "startup peer batching disabled";
+                "store_id" => self.store.id,
+                "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
+                "startup_batch_count" => self.ctx.cfg.startup_batch_count,
+                "startup_batch_region_threshold" => self.ctx.cfg.startup_batch_region_threshold,
+                "reason" => disabled_reason,
+            );
+            self.start_all_loaded_peers();
+            self.mark_startup_activation_completed();
+            return;
+        }
+
+        info!(
+            "startup peer batching enabled";
+            "store_id" => self.store.id,
+            "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
+            "startup_batch_count" => self.ctx.cfg.startup_batch_count,
+            "startup_batch_region_threshold" => self.ctx.cfg.startup_batch_region_threshold,
+            "startup_batch_wait_timeout" => self.ctx.cfg.startup_batch_wait_timeout().as_millis() as u64,
+        );
+        self.activate_next_startup_batch();
     }
 
     fn on_store_unreachable(&mut self, store_id: u64) {
@@ -2338,6 +2800,7 @@ impl<'a> StoreMsgHandler<'a> {
             RegionChangeEvent::Destroy,
             peer_fsm.peer.get_role(),
         );
+        let startup_batch_updated = self.ctx.startup_batch_state.remove_peer(region_id);
         // Clear the busy apply status for this peer.
         {
             let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
@@ -2371,6 +2834,10 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx.remove_peer(region_id);
         self.ctx.global.engines.kv.remove_shard(region_id);
         self.ctx.global.destroying.insert(region_id);
+        self.update_startup_batch_metrics();
+        if startup_batch_updated && !self.ctx.startup_batch_state.activation_completed {
+            self.maybe_progress_startup_batch(Instant::now());
+        }
     }
 
     fn on_snapshot_ready(&mut self, region_id: u64) -> Option<u64> {
@@ -2820,5 +3287,185 @@ mod tests {
         assert!(!status.rearm_peer_apply_tracking(1));
         assert!(status.busy_apply_peers.is_empty());
         assert_eq!(status.completed_apply_peers_count, None);
+    }
+
+    #[test]
+    fn test_startup_batch_state_disabled_when_threshold_not_exceeded() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_count = 10;
+        cfg.startup_batch_region_threshold = 3;
+
+        let state = StartupBatchState::new(&cfg, [1, 2, 3]);
+        assert!(!state.enabled);
+        assert!(state.activation_completed);
+        assert_eq!(state.local_peer_count, 3);
+    }
+
+    #[test]
+    fn test_startup_batch_state_progression_and_removal() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_count = 4;
+        cfg.startup_batch_region_threshold = 0;
+
+        let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(state.enabled);
+        let batch_id = (0..cfg.startup_batch_count)
+            .find(|&batch_id| {
+                state.batch_peer_ids(batch_id).len() >= 2 && state.has_pending_batch_after(batch_id)
+            })
+            .unwrap();
+        let batch_peers = state.batch_peer_ids(batch_id).to_vec();
+
+        state.start_batch(batch_id, Some(Duration::from_secs(1)));
+        for region_id in batch_peers.iter().take(batch_peers.len() - 1) {
+            assert!(state.mark_peer_activated(*region_id));
+        }
+        assert_eq!(state.current_batch_started_at(), None);
+        assert!(state.remove_peer(*batch_peers.last().unwrap()));
+        assert!(state.current_batch_is_fully_activated());
+        let armed_at = Instant::now();
+        state.arm_current_batch_wait(armed_at);
+        assert_eq!(state.current_batch_started_at(), Some(armed_at));
+        let remaining_peers = &batch_peers[..batch_peers.len() - 1];
+        for region_id in remaining_peers
+            .iter()
+            .take(remaining_peers.len().saturating_sub(1))
+        {
+            assert!(!state.mark_peer_connected(*region_id));
+        }
+        assert!(state.mark_peer_connected(*remaining_peers.last().unwrap()));
+
+        state.clear_current_batch();
+        let next_batch = state.next_batch_to_activate().unwrap();
+        assert!(next_batch > batch_id);
+        assert_eq!(
+            next_batch,
+            ((batch_id + 1)..cfg.startup_batch_count)
+                .find(|&candidate| !state.batch_peer_ids(candidate).is_empty())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_startup_batch_state_disabled_when_batch_count_le_one() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_count = 1;
+        cfg.startup_batch_region_threshold = 0;
+
+        let state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
+        assert!(!state.enabled);
+        assert!(state.activation_completed);
+        assert_eq!(state.local_peer_count, 4);
+    }
+
+    #[test]
+    fn test_startup_batch_state_completes_when_all_peers_connected() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_count = 3;
+        cfg.startup_batch_region_threshold = 0;
+
+        let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
+        assert!(state.enabled);
+
+        let batch0 = state.next_batch_to_activate().unwrap();
+        let batch0_peers = state.batch_peer_ids(batch0).to_vec();
+        state.start_batch(batch0, Some(Duration::from_secs(1)));
+        for region_id in &batch0_peers {
+            assert!(state.mark_peer_activated(*region_id));
+        }
+        let batch0_started_at = Instant::now();
+        state.arm_current_batch_wait(batch0_started_at);
+        for region_id in batch0_peers
+            .iter()
+            .take(batch0_peers.len().saturating_sub(1))
+        {
+            assert!(!state.mark_peer_connected(*region_id));
+        }
+        assert!(state.mark_peer_connected(*batch0_peers.last().unwrap()));
+        state.clear_current_batch();
+
+        let batch1 = state.next_batch_to_activate().unwrap();
+        let batch1_peers = state.batch_peer_ids(batch1).to_vec();
+        state.start_batch(batch1, Some(Duration::from_secs(1)));
+        for region_id in &batch1_peers {
+            assert!(state.mark_peer_activated(*region_id));
+        }
+        state.arm_current_batch_wait(Instant::now());
+        assert!(!state.mark_peer_connected(batch0_peers[0]));
+        for region_id in batch1_peers
+            .iter()
+            .take(batch1_peers.len().saturating_sub(1))
+        {
+            assert!(!state.mark_peer_connected(*region_id));
+        }
+        assert!(state.mark_peer_connected(*batch1_peers.last().unwrap()));
+    }
+
+    #[test]
+    fn test_startup_batch_state_balances_low_bit_skewed_region_ids() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_count = 10;
+        cfg.startup_batch_region_threshold = 0;
+
+        let state = StartupBatchState::new(&cfg, (1..=20_000).step_by(2));
+        let batch_sizes: Vec<_> = (0..cfg.startup_batch_count)
+            .map(|batch_id| state.batch_peer_ids(batch_id).len())
+            .collect();
+
+        assert_eq!(batch_sizes.iter().sum::<usize>(), 10_000);
+        assert!(batch_sizes.iter().all(|&size| (900..=1100).contains(&size)));
+    }
+
+    #[test]
+    fn test_startup_batch_state_arms_wait_after_full_activation() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_count = 3;
+        cfg.startup_batch_region_threshold = 0;
+
+        let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
+        let batch_id = state.next_batch_to_activate().unwrap();
+        let batch_peers = state.batch_peer_ids(batch_id).to_vec();
+
+        state.start_batch(batch_id, Some(Duration::from_secs(1)));
+        for region_id in batch_peers.iter().take(batch_peers.len().saturating_sub(1)) {
+            assert!(state.mark_peer_activated(*region_id));
+            assert!(!state.current_batch_is_fully_activated());
+            assert_eq!(state.current_batch_started_at(), None);
+            assert_eq!(state.current_batch_deadline(), None);
+        }
+
+        assert!(state.mark_peer_activated(*batch_peers.last().unwrap()));
+        assert!(state.current_batch_is_fully_activated());
+        assert_eq!(state.current_batch_started_at(), None);
+        assert_eq!(state.current_batch_deadline(), None);
+
+        let armed_at = Instant::now();
+        state.arm_current_batch_wait(armed_at);
+        assert_eq!(state.current_batch_started_at(), Some(armed_at));
+        assert_eq!(
+            state.current_batch_deadline(),
+            Some(armed_at + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn test_startup_batch_state_remove_peer_ignores_untracked_peer() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_count = 4;
+        cfg.startup_batch_region_threshold = 0;
+
+        let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
+        let batch_id = state.next_batch_to_activate().unwrap();
+        state.start_batch(batch_id, Some(Duration::from_secs(1)));
+
+        let unrelated_region_id = (1..10_000)
+            .find(|region_id| {
+                !state.batch_peer_ids(batch_id).contains(region_id)
+                    && StartupBatchState::batch_id_for(*region_id, cfg.startup_batch_count)
+                        == batch_id
+            })
+            .unwrap();
+        assert!(!state.remove_peer(unrelated_region_id));
+        assert_eq!(state.current_batch_size(), state.batch_peer_ids(batch_id).len());
     }
 }

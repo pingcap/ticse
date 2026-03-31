@@ -52,7 +52,7 @@ prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }
 raft = { workspace = true }
 raft-proto = { workspace = true }
-raftstore = { workspace = true }
+raftstore = { workspace = true, features = ["engine_rocks"] }
 rand = { workspace = true }
 resource_control = { workspace = true }
 resource_metering = { workspace = true }
@@ -73,7 +73,7 @@ tikv_util = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
-tracker ={ workspace = true }
+tracker = { workspace = true }
 txn_types = { workspace = true }
 uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }

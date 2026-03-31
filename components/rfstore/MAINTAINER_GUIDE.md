@@ -232,6 +232,13 @@ Tick segmentation.
 - Peer ticks are segmented by region id hash.
 - This spreads tick work over multiple loops.
 - Idle peers use a slower tick interval to reduce overhead.
+- Large stores can enable deterministic startup batching based on a stable hash
+  of `region_id`, then `mod startup_batch_count`.
+- Startup batching only delays periodic tick activation for loaded peers.
+- Loaded peers are still registered immediately, so incoming Raft messages can
+  step them before their startup batch is activated.
+- A startup batch only begins its connectivity wait timeout after every peer in
+  the batch has consumed `PeerMsg::Start` and initialized its ticker.
 
 Apply batching.
 - Apply work is queued per region as `ApplyTask` items (each holds a batch of `ApplyMsg`).
