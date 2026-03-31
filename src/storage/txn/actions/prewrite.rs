@@ -693,28 +693,29 @@ impl<'a> PrewriteMutation<'a> {
         reader: &mut SnapshotReader<S>,
         last_write: &LastWrite,
     ) -> Result<LastWrite> {
-        let reload_ts = match last_write {
-            LastWrite::NotLoaded => {
-                MVCC_PREWRITE_ASSERTION_PERF_COUNTER_VEC
-                    .write_not_loaded_reload
-                    .inc();
-                Some(TimeStamp::max())
+        // Determine if reload is needed based on write state
+        let need_reload = match last_write {
+            LastWrite::NotLoaded => true,
+            LastWrite::Loaded(Some((w, _))) => {
+                // In CSE, WRITE CF only contains Put/Delete (parse_write guarantees this).
+                // Rollback/Lock records are stored in EXTRA CF, and gc_fence is always None.
+                assert!(
+                    w.write_type == WriteType::Put || w.write_type == WriteType::Delete,
+                    "unexpected write type in WRITE CF: {:?}",
+                    w.write_type
+                );
+                false
             }
-            LastWrite::Loaded(Some((w, ts)))
-                if w.write_type != WriteType::Put && w.write_type != WriteType::Delete
-                    || matches!(w.gc_fence, Some(gc_fence_ts) if !gc_fence_ts.is_zero()) =>
-            {
-                MVCC_PREWRITE_ASSERTION_PERF_COUNTER_VEC
-                    .non_data_version_reload
-                    .inc();
-                Some(*ts)
-            }
-            LastWrite::Loaded(Some(_)) | LastWrite::Loaded(None) => None,
+            LastWrite::Loaded(None) => false,
         };
 
-        if let Some(reload_ts) = reload_ts {
+        if need_reload {
+            MVCC_PREWRITE_ASSERTION_PERF_COUNTER_VEC
+                .write_not_loaded_reload
+                .inc();
+
             let reloaded_write = reader
-                .get_write_with_commit_ts(&self.key, reload_ts)
+                .get_write_with_commit_ts(&self.key, TimeStamp::max())
                 .await?;
             Ok(LastWrite::Loaded(reloaded_write))
         } else {
@@ -1017,6 +1018,9 @@ async fn amend_pessimistic_lock<S: Snapshot>(
 }
 
 /// Helper function to check EXTRA CF conflicts for prewrite operations
+// TODO: `primary: vec![]` loses primary key info in WriteConflict errors,
+// reducing diagnosability. Inline this into PrewriteMutation to access
+// txn_props.primary.
 fn find_extra_cf_conflict(
     cloud_reader: &mut crate::storage::mvcc::CloudReader,
     key: &Key,
