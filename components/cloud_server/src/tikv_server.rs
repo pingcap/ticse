@@ -733,6 +733,35 @@ impl TikvServer {
 
         let raft_kv = self.raft_kv.as_mut().unwrap();
 
+        // register txn_extra_scheduler before raft_kv is used.
+        // cdc_observer should be registered before raftstore start.
+        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
+        let cdc_comps = if self.config.cdc.enable {
+            // Create cdc.
+            let cdc_worker = Box::new(LazyWorker::new("cdc"));
+            let cdc_scheduler = cdc_worker.scheduler();
+            let txn_extra_scheduler =
+                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
+
+            // Register cdc.
+            let cdc_ob = cdc::CdcObserver::new(
+                cdc_scheduler.clone(),
+                cdc_memory_quota.clone(),
+                self.raw_engines.kv.clone(),
+            );
+            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+            // Register cdc config manager.
+            cfg_controller.register(
+                tikv::config::Module::Cdc,
+                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
+            );
+
+            Some((cdc_scheduler, cdc_ob, cdc_worker))
+        } else {
+            None
+        };
+
         // Bound pending tasks to avoid unbounded memory growth when a large number of
         // regions start (e.g. leader elections + PD heartbeats) or PD is
         // slow/unavailable.
@@ -989,34 +1018,6 @@ impl TikvServer {
                 copr_config_manager,
             )),
         );
-
-        // register cdc observer before node start.
-        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
-        let cdc_comps = if self.config.cdc.enable {
-            // Create cdc.
-            let cdc_worker = Box::new(LazyWorker::new("cdc"));
-            let cdc_scheduler = cdc_worker.scheduler();
-            let txn_extra_scheduler =
-                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
-            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
-
-            // Register cdc.
-            let cdc_ob = cdc::CdcObserver::new(
-                cdc_scheduler.clone(),
-                cdc_memory_quota.clone(),
-                self.raw_engines.kv.clone(),
-            );
-            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-            // Register cdc config manager.
-            cfg_controller.register(
-                tikv::config::Module::Cdc,
-                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
-            );
-
-            Some((cdc_scheduler, cdc_ob, cdc_worker))
-        } else {
-            None
-        };
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
