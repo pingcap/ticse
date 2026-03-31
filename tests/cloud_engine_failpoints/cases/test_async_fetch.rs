@@ -282,12 +282,5 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
 
     client.put_kv(1000..1100, i_to_key, |i| format!("v{i}").into_bytes());
     client.verify_data_with_ref_store();
-
-    // The assertions above already cover the recovery path this test cares
-    // about. Force stop the cluster during cleanup to avoid flaky shutdown
-    // hangs from background raft/GC work after the restarted peer catches up.
-    for &node_id in &nodes {
-        cluster.stop_node_force(node_id, true);
-    }
     cluster.stop();
 }
