@@ -1976,7 +1976,10 @@ pub mod v1x {
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
             let br_cx = &br.context;
-            let dfs = br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
+            let dfs = br.overridden_storage_full(
+                req.exotic.exotic_backup_endpoint.as_deref(),
+                &req.s3_override,
+            );
 
             let exec = async {
                 let reporter = Arc::new(ApiV1xReporter {
@@ -2213,6 +2216,8 @@ pub mod v1x {
         id: u64,
         #[serde(flatten)]
         exotic: ExoticSource,
+        #[serde(flatten)]
+        s3_override: S3Override,
         /// Copy the backup to the specified prefix.
         copy_to: String,
     }
@@ -2373,6 +2378,25 @@ pub mod v1x {
             } else {
                 self.context.dfs.clone().into()
             }
+        }
+
+        /// Build a DFS that both redirects local storage AND enables
+        /// cross-account reads via exotic_endpoint.
+        /// Use for copy_backup where we read from exotic and write to
+        /// a redirected local target.
+        fn overridden_storage_full(
+            &self,
+            exotic_endpoint: Option<&str>,
+            s3_override: &S3Override,
+        ) -> AsyncDropDfs {
+            let mut cfg = self.config.read().unwrap().dfs.clone();
+            if let Some(ep) = exotic_endpoint.filter(|e| !e.is_empty()) {
+                cfg.azure.exotic_endpoint = ep.to_owned();
+            }
+            if s3_override.enabled() {
+                s3_override.apply_as_local_override(&mut cfg);
+            }
+            kvengine::dfs::new_dfs_from_config(cfg).into()
         }
 
         fn spawn_task(self: &Arc<Self>, request: TaskRequest) -> Result<Task> {
@@ -2742,13 +2766,7 @@ pub mod v1x {
         }
     }
 
-    fn find_present_query_keys<'a>(query: &str, keys: &'a [&'a str]) -> Vec<&'a str> {
-        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-        keys.iter()
-            .copied()
-            .filter(|key| query_pairs.contains_key(*key))
-            .collect()
-    }
+
 
     async fn handle_get_task(ctx: HttpRequestContext) -> HttpResult<Task> {
         let r: TaskRef = ctx.query_params()?;
@@ -2763,17 +2781,6 @@ pub mod v1x {
     }
 
     async fn handle_copy_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
-        let found = find_present_query_keys(
-            ctx.raw_req.uri().query().unwrap_or(""),
-            &["use_bucket", "use_s3_bucket", "use_prefix", "use_endpoint"],
-        );
-        if !found.is_empty() {
-            return Err(Error::CheckError(format!(
-                "copy backup does not accept local target override parameters: {}",
-                found.join(", ")
-            ))
-            .into());
-        }
         let req: CreateCopyBackupRequest = ctx.query_params()?;
         ctx.br
             .spawn_task(TaskRequest::CopyPacked(req.clone()))
@@ -3258,14 +3265,19 @@ pub mod v1x {
         }
 
         #[test]
-        fn test_copy_backup_rejects_local_override_params() {
-            let found = find_present_query_keys(
+        fn test_copy_backup_accepts_local_override_params() {
+            let req = parse_query::<CreateCopyBackupRequest>(
                 "id=42&exotic_backup=src/backup.meta&copy_to=dst/prefix\
                 &use_bucket=target-bucket&use_prefix=target-prefix\
                 &use_endpoint=https://account2.blob.core.windows.net",
-                &["use_bucket", "use_s3_bucket", "use_prefix", "use_endpoint"],
+            )
+            .unwrap();
+            assert_eq!(req.s3_override.bucket.as_deref(), Some("target-bucket"));
+            assert_eq!(req.s3_override.prefix.as_deref(), Some("target-prefix"));
+            assert_eq!(
+                req.s3_override.use_endpoint.as_deref(),
+                Some("https://account2.blob.core.windows.net")
             );
-            assert_eq!(found, vec!["use_bucket", "use_prefix", "use_endpoint"]);
         }
 
         // ── apply_as_local_override tests ────────────────────────────────

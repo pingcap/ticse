@@ -116,6 +116,9 @@ pub struct AzureConfig {
     // Exotic source endpoint — cross-account read source.
     // The full source path (container + blob key) comes from `exotic_backup`
     // in the API request; only the endpoint needs to be stored here.
+    // TODO: exotic_endpoint should not be part of DFS config long-term.
+    // It should be passed as a plain parameter (like exotic_backup) instead
+    // of being baked into the DFS instance.
     pub exotic_endpoint: String,
 }
 
