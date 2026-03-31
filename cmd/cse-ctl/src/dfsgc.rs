@@ -170,8 +170,7 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
             thread::sleep(Duration::from_secs(*interval));
         } else {
             if let Err(err) = gc() {
-                error!("execute gc error: {:?}", err);
-                std::process::exit(1);
+                panic!("execute gc error: {:?}", err);
             }
             break;
         }

@@ -1733,10 +1733,6 @@ impl Dfs for S3Fs {
         self.prefix.clone()
     }
 
-    fn get_storage_name(&self) -> String {
-        self.get_bucket()
-    }
-
     async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
         // Use HEAD to check and get size from Content-Length where possible
         let key = self.file_key(file_id, opts.file_type);

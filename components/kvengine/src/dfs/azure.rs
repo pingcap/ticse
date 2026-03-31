@@ -14,7 +14,6 @@ use async_trait::async_trait;
 use azure_core::{
     ClientOptions, Context, Error as AzureError, ExponentialRetryOptions, Policy, PolicyResult,
     Request, RetryOptions,
-    auth::TokenCredential,
     error::ErrorKind,
     prelude::{Delimiter, MaxResults, Prefix, Range},
 };
@@ -70,30 +69,6 @@ impl Policy for AzureListStartFromPolicy {
     }
 }
 
-#[derive(Clone, Debug)]
-struct AzureCopySourceAuth(String);
-
-#[derive(Clone, Debug, Default)]
-struct AzureCopySourceAuthPolicy;
-
-#[async_trait]
-impl Policy for AzureCopySourceAuthPolicy {
-    async fn send(
-        &self,
-        ctx: &Context,
-        request: &mut Request,
-        next: &[Arc<dyn Policy>],
-    ) -> PolicyResult {
-        if let Some(auth) = ctx.get::<AzureCopySourceAuth>() {
-            request.insert_header(
-                azure_core::headers::HeaderName::from_static("x-ms-copy-source-authorization"),
-                &auth.0,
-            );
-        }
-        next[0].send(ctx, request, &next[1..]).await
-    }
-}
-
 #[derive(Clone)]
 pub struct AzureFs {
     core: Arc<AzureFsCore>,
@@ -124,8 +99,6 @@ pub struct AzureFsCore {
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
-    exotic_endpoint: String,
-    exotic_token_credential: Option<Arc<dyn TokenCredential>>,
 }
 
 impl AzureFsCore {
@@ -143,36 +116,15 @@ impl AzureFsCore {
             ));
         }
 
-        // Always create a dedicated runtime for synchronous DFS operations
-        // (get_object, list, etc.) which call get_runtime().block_on().
-        let runtime = Some(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .thread_name("azure")
-                .build()
-                .unwrap(),
-        );
-
-        // Azure cross-region latency is much higher than same-region S3 (~1s vs
-        // <10ms). Increase dispatch_timeout to 30s to avoid spurious timeouts
-        // under concurrent flush load.
-        let mut conn_options = conn_options;
-        let min_azure_dispatch_timeout = Duration::from_secs(30);
-        if conn_options.dispatch_timeout.0 < min_azure_dispatch_timeout {
-            conn_options.dispatch_timeout.0 = min_azure_dispatch_timeout;
-        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("azure")
+            .build()
+            .unwrap();
 
         let retry_options = Self::retry_options(&conn_options);
-        let exotic_endpoint = azure.exotic_endpoint.clone();
         let container_client = Self::build_container_client(&azure, &retry_options)?;
-        let exotic_token_credential: Option<Arc<dyn TokenCredential>> =
-            if !exotic_endpoint.is_empty() {
-                Some(Arc::new(DefaultAzureCredential::default()))
-            } else {
-                None
-            };
-
         if prefix.is_empty() {
             prefix.push_str("default");
         }
@@ -180,13 +132,11 @@ impl AzureFsCore {
         let core = Self {
             container_client,
             prefix,
-            runtime,
+            runtime: Some(runtime),
             read_only,
             opts: conn_options,
-            exotic_endpoint,
-            exotic_token_credential,
         };
-        core.ensure_container()?;
+        core.ensure_container();
         Ok(core)
     }
 
@@ -205,9 +155,6 @@ impl AzureFsCore {
             .per_call_policies_mut()
             .push(Arc::new(AzureListStartFromPolicy));
         client_options
-            .per_call_policies_mut()
-            .push(Arc::new(AzureCopySourceAuthPolicy));
-        client_options
     }
 
     fn build_container_client(
@@ -216,21 +163,17 @@ impl AzureFsCore {
     ) -> crate::dfs::Result<Arc<ContainerClient>> {
         let container = azure.container.clone();
 
-        // Try connection string authentication first.
-        // Skip when endpoint is explicitly set: an explicit endpoint means the
-        // caller wants to reach a different account, so the connection_string
-        // (which encodes the *original* account credentials) must not take effect.
-        if !azure.connection_string.is_empty() && azure.endpoint.is_empty() {
+        // Try connection string authentication first
+        if !azure.connection_string.is_empty() {
             let connection_string = ConnectionString::new(azure.connection_string.as_str())
                 .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
             if connection_string.use_development_storage == Some(true) {
                 let options = Self::client_options(retry_options);
-                let client = Arc::new(
+                return Ok(Arc::new(
                     ClientBuilder::emulator()
                         .client_options(options)
                         .container_client(container),
-                );
-                return Ok(client);
+                ));
             }
             let account_name = connection_string.account_name.ok_or_else(|| {
                 Error::Other("azure connection string missing account name".to_string())
@@ -247,14 +190,8 @@ impl AzureFsCore {
             return Ok(Arc::new(container_client));
         }
 
-        // Try account name/key authentication.
-        // Skip when AZURE_CLIENT_ID is set so Managed Identity takes priority:
-        // cross-account operations need a token credential for the Bearer header
-        // in raw_copy_object, and MI provides one while account_key does not.
-        if !azure.account_name.is_empty()
-            && !azure.account_key.is_empty()
-            && std::env::var(AZURE_CLIENT_ID_ENV).is_err()
-        {
+        // Try account name/key authentication
+        if !azure.account_name.is_empty() && !azure.account_key.is_empty() {
             let credentials = StorageCredentials::access_key(
                 azure.account_name.clone(),
                 azure.account_key.clone(),
@@ -292,6 +229,12 @@ impl AzureFsCore {
                 }
             };
 
+            // Use DefaultAzureCredential which handles managed identity authentication
+            // It automatically tries multiple authentication methods in order:
+            // 1. Environment variables (AZURE_CLIENT_ID, AZURE_TENANT_ID,
+            //    AZURE_CLIENT_SECRET)
+            // 2. Managed Identity (uses AZURE_CLIENT_ID if set for user-assigned identity)
+            // 3. Azure CLI credentials
             let azure_client_id = std::env::var(AZURE_CLIENT_ID_ENV).ok();
             if let Some(ref client_id) = azure_client_id {
                 info!(
@@ -302,8 +245,8 @@ impl AzureFsCore {
                 info!("AZURE_CLIENT_ID not set, will use system-assigned managed identity");
             }
 
-            let credential: Arc<dyn TokenCredential> = Arc::new(DefaultAzureCredential::default());
-            let credentials = StorageCredentials::token_credential(credential);
+            let credential = DefaultAzureCredential::default();
+            let credentials = StorageCredentials::token_credential(Arc::new(credential));
 
             let options = Self::client_options(retry_options);
             let container_client = ClientBuilder::with_location(cloud_location, credentials)
@@ -351,106 +294,26 @@ impl AzureFsCore {
         }
     }
 
-    async fn ensure_container_async(&self) -> crate::dfs::Result<()> {
-        let container_name = self.container_client.container_name().to_string();
-        let timeout = self.opts.dispatch_timeout.0;
-
-        match tokio::time::timeout(
-            timeout,
-            self.container_client.get_properties().into_future(),
-        )
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) if is_status_code(&err, StatusCode::NOT_FOUND) => Err(Error::Other(
-                format!("azure container {} does not exist", container_name),
-            )),
-            Ok(Err(err)) => Err(Error::Other(format!(
-                "azure container {} check error: {}",
-                container_name, err
-            ))),
-            Err(_) => Err(Error::Other(format!(
-                "azure container {} check timeout after {:?}",
-                container_name, timeout
-            ))),
-        }
-    }
-
-    fn ensure_container(&self) -> crate::dfs::Result<()> {
-        let rt = self.runtime.as_ref().unwrap();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(|| rt.handle().block_on(self.ensure_container_async()))
-        } else {
-            rt.block_on(self.ensure_container_async())
-        }
+    fn ensure_container(&self) {
+        let runtime = self.runtime.as_ref().unwrap();
+        runtime.block_on(async {
+            let result = self
+                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+                    self.container_client.create().await
+                })
+                .await;
+            match result {
+                Ok(_) => {}
+                Err(err) if is_status_code(&err, StatusCode::CONFLICT) => {}
+                Err(err) => {
+                    warn!("failed to create azure container: {}", err);
+                }
+            }
+        });
     }
 
     fn blob_client(&self, key: &str) -> BlobClient {
         self.container_client.blob_client(key)
-    }
-
-    fn source_endpoint_url(&self) -> crate::dfs::Result<azure_core::Url> {
-        if !self.exotic_endpoint.is_empty() {
-            return azure_core::Url::parse(self.exotic_endpoint.trim_end_matches('/'))
-                .map_err(|e| Error::Other(format!("raw_copy_object source endpoint: {}", e)));
-        }
-
-        self.container_client
-            .service_client()
-            .url()
-            .map_err(|e| Error::Other(format!("raw_copy_object source endpoint: {}", e)))
-    }
-
-    fn source_url(&self, source_key: &str) -> crate::dfs::Result<azure_core::Url> {
-        let endpoint = self.source_endpoint_url()?;
-        build_source_url(&endpoint, source_key)
-    }
-
-    async fn raw_copy_object_inner(
-        &self,
-        source_key: &str,
-        target_key: &str,
-    ) -> crate::dfs::Result<()> {
-        if self.read_only {
-            return Err(Error::Other("raw_copy_object: read only".into()));
-        }
-        let target_blob = self.blob_client(target_key);
-
-        let is_cross_account = !self.exotic_endpoint.is_empty();
-        let source_url = self.source_url(source_key)?;
-
-        let mut ctx = Context::new();
-        if is_cross_account {
-            debug!(
-                "cross-account copy: {} -> {} via exotic endpoint {}",
-                source_key, target_key, self.exotic_endpoint
-            );
-            if let Some(ref cred) = self.exotic_token_credential {
-                let token = cred
-                    .get_token(&["https://storage.azure.com/.default"])
-                    .await
-                    .map_err(|e| Error::Other(format!("raw_copy_object get_token: {}", e)))?;
-                ctx.insert(AzureCopySourceAuth(format!(
-                    "Bearer {}",
-                    token.token.secret()
-                )));
-            } else {
-                warn!(
-                    "cross-account copy without exotic token credential, source may reject the request"
-                );
-            }
-        }
-
-        self.timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-            target_blob
-                .copy_from_url(source_url)
-                .is_synchronous(true)
-                .context(ctx)
-                .await
-        })
-        .await
-        .map_err(|e| Error::Other(format!("raw_copy_object: {}", e)))?;
-        Ok(())
     }
 
     async fn timeout_or_io_err<T, F>(&self, timeout: Duration, fut: F) -> Result<T, AzureError>
@@ -891,12 +754,12 @@ impl Dfs for AzureFs {
         prefix: Option<&str>,
         max_keys: Option<u32>,
     ) -> crate::dfs::Result<(Vec<ListObjectContent>, bool, Option<String>)> {
-        // The caller is responsible for routing to the correct account via
-        // apply_as_local_override before building this DFS instance.
-        let (client, base_prefix) = (&self.container_client, self.prefix.as_str());
-        let prefix = format!("{}/{}", base_prefix, prefix.unwrap_or_default());
+        let prefix = format!("{}/{}", self.prefix, prefix.unwrap_or_default());
         let start_from = build_list_start_from(&prefix, start_after);
-        let mut builder = client.list_blobs().prefix(Prefix::new(prefix.clone()));
+        let mut builder = self
+            .container_client
+            .list_blobs()
+            .prefix(Prefix::new(prefix.clone()));
         if let Some(request_max_keys) = build_list_request_max_keys(max_keys, start_from.is_some())
         {
             if let Some(max_results) = NonZeroU32::new(request_max_keys) {
@@ -1098,20 +961,6 @@ impl Dfs for AzureFs {
     fn get_prefix(&self) -> String {
         self.prefix.clone()
     }
-
-    fn get_storage_name(&self) -> String {
-        self.container_client.container_name().to_string()
-    }
-
-    async fn raw_copy_object(
-        &self,
-        source_key: &str,
-        target_key: &str,
-        _target_tagging: Option<&crate::dfs::Tagging>,
-        _target_storage_class: Option<&str>,
-    ) -> crate::dfs::Result<()> {
-        self.raw_copy_object_inner(source_key, target_key).await
-    }
 }
 
 fn is_status_code(err: &(dyn std::error::Error + 'static), status: StatusCode) -> bool {
@@ -1127,18 +976,6 @@ fn is_status_code(err: &(dyn std::error::Error + 'static), status: StatusCode) -
         } => *err_status == status.as_u16(),
         _ => false,
     }
-}
-
-fn build_source_url(
-    endpoint: &azure_core::Url,
-    source_key: &str,
-) -> crate::dfs::Result<azure_core::Url> {
-    let mut base = endpoint.clone();
-    if !base.path().ends_with('/') {
-        base.set_path(&format!("{}/", base.path()));
-    }
-    base.join(source_key)
-        .map_err(|e| Error::Other(format!("raw_copy_object source url: {}", e)))
 }
 
 fn build_list_start_from(prefix: &str, start_after: &str) -> Option<String> {
@@ -1213,14 +1050,13 @@ mod tests {
     use bytes::Bytes;
     use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectCacheWithHook};
     use rand::Rng;
-    use tokio::runtime::Runtime;
 
     use super::{
         DEVELOPMENT_STORAGE_CONNECTION_STRING, build_list_request_max_keys, build_list_start_from,
-        build_next_start_after, build_source_url, finalize_list_result,
+        build_next_start_after, finalize_list_result,
     };
     use crate::dfs::{
-        AzureFsCore, FileType, Options, StorageClass,
+        FileType, Options, StorageClass,
         config::{AzureConfig, Config},
         new_dfs_from_config,
     };
@@ -1229,7 +1065,7 @@ mod tests {
 
     fn azurite_config() -> Config {
         let mut rng = rand::thread_rng();
-        let suffix = rng.r#gen::<u64>();
+        let suffix = rng.gen::<u64>();
         Config {
             backend: "azure".to_string(),
             prefix: format!("azurite-{}", suffix),
@@ -1240,16 +1076,6 @@ mod tests {
             },
             ..Default::default()
         }
-    }
-
-    fn create_azurite_container(cfg: &Config) {
-        let retry_options = AzureFsCore::retry_options(&cfg.conn_options);
-        let container_client = AzureFsCore::build_container_client(&cfg.azure, &retry_options)
-            .expect("build azurite container client");
-        let runtime = Runtime::new().unwrap();
-        runtime.block_on(async {
-            container_client.create().await.unwrap();
-        });
     }
 
     #[test]
@@ -1290,29 +1116,6 @@ mod tests {
         assert_eq!(build_list_request_max_keys(Some(3), false), Some(3));
         assert_eq!(build_list_request_max_keys(Some(3), true), Some(4));
         assert_eq!(build_list_request_max_keys(Some(0), true), Some(0));
-    }
-
-    #[test]
-    fn test_build_source_url() {
-        let url = |s| azure_core::Url::parse(s).unwrap();
-        assert_eq!(
-            build_source_url(
-                &url("https://acct.blob.core.windows.net"),
-                "src/path/to/blob"
-            )
-            .unwrap()
-            .as_str(),
-            "https://acct.blob.core.windows.net/src/path/to/blob"
-        );
-        assert_eq!(
-            build_source_url(
-                &url("http://127.0.0.1:10000/devstoreaccount1"),
-                "src/path/to/blob"
-            )
-            .unwrap()
-            .as_str(),
-            "http://127.0.0.1:10000/devstoreaccount1/src/path/to/blob"
-        );
     }
 
     #[test]
@@ -1471,9 +1274,7 @@ mod tests {
         }
         std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
 
-        let cfg = azurite_config();
-        create_azurite_container(&cfg);
-        let dfs = new_dfs_from_config(cfg);
+        let dfs = new_dfs_from_config(azurite_config());
         let runtime = dfs.get_runtime();
 
         let file_data = Bytes::from_static(b"azurite-file");
@@ -1633,29 +1434,5 @@ mod tests {
         runtime
             .block_on(dfs.delete_object(object_key, "test".to_string()))
             .unwrap();
-    }
-
-    #[test]
-    fn test_azurite_init_inside_runtime() {
-        test_util::init_log_for_test();
-        if std::env::var("TIKV_AZURITE_TEST").ok().as_deref() != Some("1") {
-            eprintln!("skip azurite runtime-init test; set TIKV_AZURITE_TEST=1 to enable");
-            return;
-        }
-        std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
-
-        let cfg = azurite_config();
-        create_azurite_container(&cfg);
-
-        let outer_runtime = Runtime::new().unwrap();
-        let _guard = outer_runtime.enter();
-        let dfs = new_dfs_from_config(cfg);
-        let runtime = dfs.get_runtime();
-        let (objects, has_more, next_start_after) = runtime
-            .block_on(dfs.list("", Some("objects/"), Some(1)))
-            .unwrap();
-        assert!(objects.is_empty());
-        assert!(!has_more);
-        assert_eq!(next_start_after, None);
     }
 }

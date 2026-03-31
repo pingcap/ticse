@@ -563,6 +563,7 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 
 #[rstest::rstest]
 #[case::trivial(false, false, false, false)]
+#[case::with_override_pack(true, false, false, false)]
 #[case::with_move(false, true, false, false)]
 #[case::with_point_in_time(false, false, true, false)]
 #[case::with_moved_point_in_time(false, true, true, false)]
@@ -668,13 +669,14 @@ fn test_native_br_service_x(
         .try_wait_result(|| {
             runtime.block_on(async {
                 if override_pack {
-                    let s3_override = S3Override {
-                        prefix: Some(dfs_config.prefix.clone()),
-                        bucket: Some(dfs_config.s3_bucket.clone()),
-                        use_endpoint: None,
-                    };
                     br_cli
-                        .get_backup_for_pitr_with_override(target_datetime, s3_override)
+                        .get_backup_for_pitr_with_override(
+                            target_datetime,
+                            S3Override {
+                                prefix: Some(dfs_config.prefix.clone()),
+                                bucket: Some(dfs_config.s3_bucket.clone()),
+                            },
+                        )
                         .await
                 } else {
                     br_cli.get_backup_for_pitr(target_datetime).await
@@ -696,16 +698,14 @@ fn test_native_br_service_x(
     };
 
     let pack_backup = if override_pack {
-        let s3_override = S3Override {
-            prefix: Some(dfs_config.prefix.clone()),
-            bucket: Some(dfs_config.s3_bucket.clone()),
-            use_endpoint: None,
-        };
         block_on(br_cli.pack_backup_with_override(
             1,
             &backup_name,
             &format!("ks{KEYSPACE_ID}"),
-            s3_override,
+            S3Override {
+                prefix: Some(dfs_config.prefix.clone()),
+                bucket: Some(dfs_config.s3_bucket.clone()),
+            },
         ))
     } else {
         block_on(br_cli.pack_backup(1, &backup_name, &format!("ks{KEYSPACE_ID}")))
@@ -731,8 +731,16 @@ fn test_native_br_service_x(
     };
     let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
     let restore_path = if copy_to_another_pfx {
-        let copy =
-            block_on(br_cli.copy_packed_backup(3, &packed_backup.path, "somewhere-else")).unwrap();
+        let copy = block_on(br_cli.copy_packed_backup_with_override(
+            3,
+            &packed_backup.path,
+            "somewhere-else",
+            S3Override {
+                prefix: Some("far-far-away".to_owned()),
+                bucket: None,
+            },
+        ))
+        .unwrap();
         println!(">>> {copy:?}");
         assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
             let task = block_on(br_cli.get_task_status(3)).unwrap();
