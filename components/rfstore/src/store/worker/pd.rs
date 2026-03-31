@@ -1846,7 +1846,7 @@ impl PdRunner {
                         raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
                             .set(gc_safe_point.into_inner() as i64);
                     }
-                    info!(
+                    debug!(
                         "updating gc_safe_point (keyspace, gc_safe_point)";
                         "keyspace_gc_safe_points" => ?cluster_gc_states
                             .keyspace_gc_states
