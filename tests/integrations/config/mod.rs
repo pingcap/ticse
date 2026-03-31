@@ -44,6 +44,11 @@ fn test_toml_serde() {
     assert_eq!(value, load);
 }
 
+#[test]
+fn test_storage_default_txn_file_lock_limit() {
+    assert_eq!(StorageConfig::default().max_txn_file_locks_per_region, 32);
+}
+
 // Read a file in project directory. It is similar to `include_str!`,
 // but `include_str!` a large string literal increases compile time.
 // See more: https://github.com/rust-lang/rust/issues/39352
@@ -675,6 +680,7 @@ fn test_serde_custom_tikv_config() {
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
+        max_txn_file_locks_per_region: 0,
         check_backup_ts: false,
         api_version: 1,
         enable_ttl: true,
