@@ -607,7 +607,7 @@ async fn handle_remote_coprocessor_internal(
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker);
     }};
-    let result = TrackedFuture::new(async move {
+    TrackedFuture::new(async move {
         let prefetch_start = Instant::now_coarse();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
             match tikv::coprocessor::prefetch_ia_remote_segments(
@@ -734,8 +734,7 @@ async fn handle_remote_coprocessor_internal(
             }
         }
     })
-    .await;
-    result
+    .await
 }
 
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
