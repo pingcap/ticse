@@ -21,7 +21,7 @@ use kvengine::{
     ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
     PendingFileType, PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
     TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch, encode_extra_txn_status_key,
-    encryption_key_from_shard_properties, get_shard_property, mvcc,
+    encryption_key_from_shard_properties, mvcc,
     table::{InnerKey, memtable::WriteBatchEntry},
     util::PropertiesHelper,
 };
@@ -1286,9 +1286,11 @@ impl Applier {
             .iter()
             .find(|s| s.get_shard_id() == self.region_id())
         {
-            let master_key = ctx.engine.get_master_key();
-            get_shard_property(ENCRYPTION_KEY, properties)
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
+            encryption_key_from_shard_properties(
+                properties,
+                ctx.engine.get_encryption_key_manager(),
+                &ctx.engine.get_master_key(),
+            )
         } else {
             None
         };
@@ -2503,11 +2505,13 @@ pub(crate) fn build_split_pb(
                 keyspace_encryption_metas = decode_split_flag_encryption_metas(flag_data);
             }
             SPLIT_FLAG_ENCRYPTION_BUNDLE => {
-                (keyspace_encryption_keys, keyspace_encryption_metas) =
-                    decode_split_flag_encryption_bundle(flag_data);
+                panic!("mixed legacy and CMEK split flag data is unsupported");
             }
             flag => panic!("unexpected split encryption flag {}", flag),
         }
+    }
+    if parent_encryption_key.is_some() && parent_encryption_meta.is_some() {
+        panic!("parent shard carries both ENCRYPTION_KEY and ENCRYPTION_META_KEY");
     }
     for new_region in new_regions {
         let raw_start = raw_start_key(new_region);

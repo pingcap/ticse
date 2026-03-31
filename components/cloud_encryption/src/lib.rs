@@ -64,6 +64,12 @@ pub enum EncryptionKeyError {
     Cloud(#[from] cloud::Error),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncryptionMethod {
+    Legacy,
+    Metadata,
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct KeyspaceEncryptionConfig {
     pub enabled: bool,
@@ -621,6 +627,7 @@ pub fn current_data_key_from_encryption_meta_bytes(
     m: Arc<EncryptionKeyManager>,
     encryption_meta_bytes: &[u8],
 ) -> Result<EncryptionKey> {
+    m.assert_or_set_mode(EncryptionMethod::Metadata)?;
     let key = m.register_encryption_meta_if_needed(encryption_meta_bytes);
     key.map(|k| k.with_key_manager(m))
 }
@@ -629,6 +636,11 @@ pub fn current_data_key_from_encryption_meta_bytes(
 pub struct EncryptionKeyManager {
     // Tokio runtime for handling KMS operations (master key decryption).
     runtime: Arc<tokio::runtime::Runtime>,
+
+    // The current process is expected to operate in a single encryption mode
+    // at a time. Mixing legacy exported-key mode and EncryptionMeta/CMEK mode
+    // is intentionally rejected until an explicit migration path is added.
+    mode: Mutex<Option<EncryptionMethod>>,
 
     // shard_id -> (keyspace_id, data_key_id)
     shard_to_current_key: DashMap<u64, EncryptionKeyRef>,
@@ -656,8 +668,26 @@ impl EncryptionKeyManager {
 
         Self {
             runtime,
+            mode: Mutex::new(None),
             shard_to_current_key: DashMap::new(),
             keyspace_to_encryption_entry: DashMap::new(),
+        }
+    }
+
+    pub fn assert_or_set_mode(&self, next: EncryptionMethod) -> Result<()> {
+        let mut mode = self.mode.lock().unwrap();
+        match *mode {
+            Some(current) if current != next => {
+                Err(EncryptionKeyError::InvalidEncryptionState(format!(
+                    "mixed encryption modes are unsupported in one process: current {:?}, incoming {:?}",
+                    current, next
+                )))
+            }
+            Some(_) => Ok(()),
+            None => {
+                *mode = Some(next);
+                Ok(())
+            }
         }
     }
 
@@ -1267,6 +1297,16 @@ mod tests {
         let err = mgr
             .register_current_key_for_shard(9, encryption_key)
             .expect_err("missing keyspace id should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+    }
+
+    #[test]
+    fn test_encryption_key_manager_rejects_mixed_modes() {
+        let mgr = EncryptionKeyManager::new();
+        mgr.assert_or_set_mode(EncryptionMethod::Legacy).unwrap();
+        let err = mgr
+            .assert_or_set_mode(EncryptionMethod::Metadata)
+            .expect_err("mixed modes should be rejected");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
     }
 }

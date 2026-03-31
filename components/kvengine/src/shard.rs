@@ -16,7 +16,8 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, MasterKey, current_data_key_from_encryption_meta_bytes,
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, MasterKey,
+    current_data_key_from_encryption_meta_bytes,
 };
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
@@ -2402,19 +2403,32 @@ pub fn encryption_key_from_shard_properties(
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
 ) -> Option<EncryptionKey> {
-    get_shard_property(ENCRYPTION_META_KEY, props)
-        .map(|v| {
+    let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
+    let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
+
+    match (encryption_meta, legacy_key) {
+        (Some(_), Some(_)) => {
+            panic!(
+                "shard {} has both {} and {}; mixed encryption property modes are unsupported",
+                props.shard_id, ENCRYPTION_META_KEY, ENCRYPTION_KEY
+            );
+        }
+        (Some(v), None) => Some(
             current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v)
-                .expect("failed to get key from ENCRYPTION_META_KEY")
-        })
-        .or_else(|| {
-            let legacy_bytes = get_shard_property(ENCRYPTION_KEY, props)?;
+                .expect("failed to get key from ENCRYPTION_META_KEY"),
+        ),
+        (None, Some(v)) => {
+            encryption_key_manager
+                .assert_or_set_mode(EncryptionMethod::Legacy)
+                .expect("failed to lock encryption mode to legacy");
             Some(
                 legacy_master_key
-                    .decrypt_encryption_key(&legacy_bytes)
+                    .decrypt_encryption_key(&v)
                     .expect("failed to get key from ENCRYPTION_KEY"),
             )
-        })
+        }
+        (None, None) => None,
+    }
 }
 
 impl BoundedDataSet for Shard {
@@ -4070,6 +4084,8 @@ impl fmt::Debug for ShardRange {
 
 #[cfg(test)]
 mod tests {
+    use protobuf::Message;
+
     use super::*;
 
     #[test]
@@ -4200,6 +4216,44 @@ mod tests {
             assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000200".as_bytes(),)));
             assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000300".as_bytes(),)));
         }
+    }
+
+    #[test]
+    fn test_encryption_key_from_shard_properties_rejects_mixed_properties() {
+        let master_key = MasterKey::new(&[7; 32]);
+        let legacy_key = master_key.generate_encryption_key();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap();
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(11);
+        meta.mut_current().set_data_key_id(1);
+        let mut master_key_pb = kvenginepb::MasterKey::default();
+        master_key_pb.set_vendor("test".into());
+        master_key_pb.set_cmek_id("cmek-11".into());
+        master_key_pb.set_ciphertext(master_key.export().to_vec());
+        meta.set_master_key(master_key_pb);
+        let mut data_key_pb = kvenginepb::DataKey::default();
+        data_key_pb.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(1, data_key_pb);
+
+        let mut props = kvenginepb::Properties::default();
+        props.shard_id = 42;
+        props.mut_keys().push(ENCRYPTION_KEY.to_string());
+        props.mut_values().push(legacy_key.export());
+        props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+        props.mut_values().push(meta.write_to_bytes().unwrap());
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = encryption_key_from_shard_properties(
+                &props,
+                Arc::new(EncryptionKeyManager::new()),
+                &master_key,
+            );
+        }));
+        panic.expect_err("mixed shard encryption properties should panic");
     }
 
     #[test]

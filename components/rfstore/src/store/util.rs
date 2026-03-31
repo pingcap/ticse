@@ -34,10 +34,7 @@ use tikv_util::{
 
 use crate::{
     Error, RaftRouter, Result,
-    store::{
-        ProposalContext, SPLIT_FLAG_ENCRYPTION_BUNDLE, SPLIT_FLAG_ENCRYPTION_KEYS,
-        SPLIT_FLAG_ENCRYPTION_METAS, StoreMsg,
-    },
+    store::{ProposalContext, SPLIT_FLAG_ENCRYPTION_KEYS, SPLIT_FLAG_ENCRYPTION_METAS, StoreMsg},
 };
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
@@ -401,59 +398,6 @@ pub(crate) fn decode_split_flag_encryption_metas(
         num_keys -= 1;
     }
     keyspace_encryption_metas
-}
-
-pub(crate) fn encode_split_flag_encryption_bundle(
-    encryption_keys: Vec<(u32, Vec<u8>)>,
-    encryption_metas: Vec<EncryptionMeta>,
-) -> Vec<u8> {
-    let mut buf = vec![];
-    buf.put_u64(SPLIT_FLAG_ENCRYPTION_BUNDLE);
-    buf.put_u32(encryption_keys.len() as u32);
-    for (keyspace_id, key) in encryption_keys {
-        buf.put_u32(keyspace_id);
-        buf.put_u32(key.len() as u32);
-        buf.extend_from_slice(&key);
-    }
-    buf.put_u32(encryption_metas.len() as u32);
-    for encryption_meta in encryption_metas {
-        let encoded = encryption_meta.write_to_bytes().unwrap();
-        buf.put_u32(encoded.len() as u32);
-        buf.extend_from_slice(&encoded);
-    }
-    buf
-}
-
-pub(crate) fn decode_split_flag_encryption_bundle(
-    mut flag_data: &[u8],
-) -> (HashMap<u32, Vec<u8>>, HashMap<u32, EncryptionMeta>) {
-    let mut keyspace_encryption_keys = HashMap::new();
-    let mut keyspace_encryption_metas = HashMap::new();
-    let flag = flag_data.get_u64();
-    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_BUNDLE);
-
-    let mut num_keys = flag_data.get_u32();
-    while num_keys > 0 {
-        let keyspace_id = flag_data.get_u32();
-        let key_len = flag_data.get_u32() as usize;
-        let key = &flag_data[..key_len];
-        keyspace_encryption_keys.insert(keyspace_id, key.to_vec());
-        flag_data = &flag_data[key_len..];
-        num_keys -= 1;
-    }
-
-    let mut num_metas = flag_data.get_u32();
-    while num_metas > 0 {
-        let key_len = flag_data.get_u32() as usize;
-        let key_bytes = &flag_data[..key_len];
-        let mut encryption_meta = EncryptionMeta::default();
-        encryption_meta.merge_from_bytes(key_bytes).unwrap();
-        keyspace_encryption_metas.insert(encryption_meta.keyspace_id, encryption_meta);
-        flag_data = &flag_data[key_len..];
-        num_metas -= 1;
-    }
-
-    (keyspace_encryption_keys, keyspace_encryption_metas)
 }
 
 pub struct PdIdAllocator {

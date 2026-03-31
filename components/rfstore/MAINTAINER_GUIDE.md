@@ -787,6 +787,14 @@ rfstore integrates with encryption for user data.
 
 Encryption flow.
 - A per shard encryption key can be stored in shard properties.
+- The runtime currently supports two on-disk property formats:
+  - legacy `ENCRYPTION_KEY`
+  - CMEK/keyspace-aware `ENCRYPTION_META_KEY`
+- Mixed-mode metadata is intentionally rejected for now:
+  - a region/snapshot/split request must not carry both properties
+  - split generation must not batch legacy and CMEK payloads together
+  - processes latch to the first mode they use and reject the other mode
+    until an explicit migration design is added
 - `ProposalContext::ENCRYPTED` marks entries to be encrypted on proposal.
 - Encrypted entries are decrypted in `util::parse_raft_cmd`.
 - Custom logs that are metadata only are not encrypted.

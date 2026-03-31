@@ -246,6 +246,11 @@ impl StatusServer {
         encryption_key: Option<Bytes>,
         encryption_meta: Option<Bytes>,
     ) -> Result<kvenginepb::ChangeSet> {
+        if encryption_key.is_some() && encryption_meta.is_some() {
+            return Err(crate::server::Error::Other(box_err!(
+                "mixed ENCRYPTION_KEY and ENCRYPTION_META_KEY are unsupported"
+            )));
+        }
         let region_local_state = match load_region_state(rf, peer_id, ver) {
             Some(val) => val,
             None => {

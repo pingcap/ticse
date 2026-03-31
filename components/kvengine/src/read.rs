@@ -1010,6 +1010,17 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
+        if self.encryption_meta_bytes.is_some()
+            && matches!(
+                self.encryption_key.as_ref(),
+                Some(encryption_key) if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
+            )
+        {
+            panic!(
+                "shard {} has both ENCRYPTION_KEY and ENCRYPTION_META_KEY",
+                properties.shard_id
+            );
+        }
         if let Some(encryption_key) = &self.encryption_key {
             if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY {
                 properties.mut_keys().push(ENCRYPTION_KEY.to_string());

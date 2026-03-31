@@ -15,7 +15,8 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{
-    EncryptionKey, EncryptionKeyManager, MasterKey, current_data_key_from_encryption_meta_bytes,
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, MasterKey,
+    current_data_key_from_encryption_meta_bytes,
 };
 use fail::fail_point;
 use file_system::IoType;
@@ -257,6 +258,11 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+        if !req.exported_encryption_meta.is_empty() && !req.exported_encryption_key.is_empty() {
+            panic!(
+                "compaction request carries both exported_encryption_key and exported_encryption_meta"
+            );
+        }
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
             Some(
                 current_data_key_from_encryption_meta_bytes(
@@ -266,6 +272,9 @@ impl CompactionClient {
                 .unwrap(),
             )
         } else if !req.exported_encryption_key.is_empty() {
+            self.encryption_key_manager
+                .assert_or_set_mode(EncryptionMethod::Legacy)
+                .unwrap();
             Some(
                 self.master_key
                     .decrypt_encryption_key(&req.exported_encryption_key)

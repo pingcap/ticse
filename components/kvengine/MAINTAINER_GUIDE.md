@@ -135,6 +135,12 @@ Rules of thumb:
 - Some properties must be persisted before advancing data sequence.
 - Some properties are intentionally skipped during initial flush.
 - Property handling is a common source of divergence after restore/split/merge.
+- Encryption properties are single-mode today:
+  - legacy regions use `ENCRYPTION_KEY`
+  - CMEK/keyspace-aware regions use `ENCRYPTION_META_KEY`
+  - a shard carrying both is invalid and must be rejected
+  - the same process currently latches to the first encryption mode it uses
+    and rejects the other mode until an explicit migration path exists
 
 ## 4. Key Encoding, Ranges, And Versioning
 
@@ -948,6 +954,9 @@ Why:
 - rfstore issues a split ChangeSet after Raft commit.
 - kvengine creates new shards for each split range.
 - New shards share parent files until initial flush completes.
+- Split metadata must stay in exactly one encryption format per request.
+  Mixed legacy-key and CMEK-metadata split payloads are rejected instead of
+  building a combined compatibility bundle.
 
 Key steps:
 

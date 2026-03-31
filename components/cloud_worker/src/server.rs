@@ -364,6 +364,12 @@ async fn execute_remote_compaction(
         }
     };
 
+    if !comp_req.exported_encryption_meta.is_empty() && !comp_req.exported_encryption_key.is_empty()
+    {
+        panic!(
+            "remote compaction request carries both exported_encryption_key and exported_encryption_meta"
+        );
+    }
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
         Some(
             cloud_encryption::current_data_key_from_encryption_meta_bytes(
@@ -373,6 +379,9 @@ async fn execute_remote_compaction(
             .unwrap(),
         )
     } else if !comp_req.exported_encryption_key.is_empty() {
+        ctx.encryption_key_manager
+            .assert_or_set_mode(cloud_encryption::EncryptionMethod::Legacy)
+            .unwrap();
         Some(
             master_key
                 .decrypt_encryption_key(&comp_req.exported_encryption_key)

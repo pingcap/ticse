@@ -78,9 +78,8 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, StoreInfo, StoreMsg, encode_split_flag_encryption_bundle,
-        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
-        raw_start_key,
+        RegionIdVer, RegionMap, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
+        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
     },
 };
 
@@ -1042,13 +1041,18 @@ impl PdRunner {
                     let region_id = region.get_id();
                     let epoch = region.take_region_epoch();
                     let mut req = new_admin_command(region_id, epoch, peer, admin_req);
+                    if !encryption_keys.is_empty() && !encryption_metas.is_empty() {
+                        error!(
+                            "mixed legacy and CMEK encryption modes in one split batch are unsupported";
+                            "region" => tag,
+                            "legacy_keyspaces" => ?encryption_keys.iter().map(|(keyspace_id, _)| *keyspace_id).collect::<Vec<_>>(),
+                            "meta_keyspaces" => ?encryption_metas.iter().map(|meta| meta.keyspace_id).collect::<Vec<_>>(),
+                        );
+                        return;
+                    }
                     if !encryption_keys.is_empty() || !encryption_metas.is_empty() {
                         let header = req.mut_header();
-                        let flag_data = if !encryption_keys.is_empty()
-                            && !encryption_metas.is_empty()
-                        {
-                            encode_split_flag_encryption_bundle(encryption_keys, encryption_metas)
-                        } else if !encryption_metas.is_empty() {
+                        let flag_data = if !encryption_metas.is_empty() {
                             encode_split_flag_encryption_metas(encryption_metas)
                         } else {
                             encode_split_flag_encryption_keys(encryption_keys)
