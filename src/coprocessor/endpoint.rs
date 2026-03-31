@@ -4156,14 +4156,14 @@ mod tests {
                 .get_metric_with_label_values(&["db9_unknown", "error"])
                 .unwrap()
                 .get()
-                >= request_errors_before + 1
+                > request_errors_before
         );
         assert!(
             DB9_COP_EVAL_ERRORS
                 .get_metric_with_label_values(&["db9_unknown", "decode_request"])
                 .unwrap()
                 .get()
-                >= decode_errors_before + 1
+                > decode_errors_before
         );
     }
 
@@ -4265,7 +4265,7 @@ mod tests {
                 .get_metric_with_label_values(&["db9_select", "ok"])
                 .unwrap()
                 .get()
-                >= requests_before + 1
+                > requests_before
         );
         assert!(
             DB9_COP_ROWS_SCANNED
@@ -4339,14 +4339,14 @@ mod tests {
                 .get_metric_with_label_values(&["db9_select", "error"])
                 .unwrap()
                 .get()
-                >= request_errors_before + 1
+                > request_errors_before
         );
         assert!(
             DB9_COP_EVAL_ERRORS
                 .get_metric_with_label_values(&["db9_select", "projection"])
                 .unwrap()
                 .get()
-                >= projection_errors_before + 1
+                > projection_errors_before
         );
     }
 

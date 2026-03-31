@@ -103,9 +103,9 @@ log = { workspace = true }
 log_wrappers = { workspace = true }
 match-template = { workspace = true }
 maybe-async = { workspace = true }
+md5 = { workspace = true }
 memory_profile = { workspace = true }
 memory_trace_macros = { workspace = true }
-md5 = { workspace = true }
 mime = { workspace = true }
 more-asserts = { workspace = true }
 mur3 = { workspace = true }

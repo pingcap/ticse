@@ -12355,6 +12355,7 @@ dependencies = [
  "reqwest",
  "rustls 0.21.11",
  "serde",
+ "serde_core",
  "serde_json",
  "slog",
  "smallvec",

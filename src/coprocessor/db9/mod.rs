@@ -153,9 +153,8 @@ fn record_db9_eval_error<T>(
     stage: &str,
     result: Result<T>,
 ) -> Result<T> {
-    result.map_err(|err| {
-        observe_db9_eval_error(metric_ctx, stage, &err);
-        err
+    result.inspect_err(|err| {
+        observe_db9_eval_error(metric_ctx, stage, err);
     })
 }
 
@@ -5041,9 +5040,9 @@ fn eval_array_to_string_function(
 
     let parts = array
         .into_iter()
-        .filter_map(|value| match value {
-            StoredValue::Null => Some(Ok(null_text.clone())),
-            other => Some(stored_scalar_text(&other, elem_type).map(Some)),
+        .map(|value| match value {
+            StoredValue::Null => Ok(null_text.clone()),
+            other => stored_scalar_text(&other, elem_type).map(Some),
         })
         .filter_map(|value| match value {
             Ok(Some(value)) => Some(Ok(value)),
@@ -5488,9 +5487,9 @@ fn format_jsonb_pg_str(raw: &str) -> String {
     }
 }
 
-fn sorted_jsonb_object_items<'a>(
-    values: &'a serde_json::Map<String, serde_json::Value>,
-) -> Vec<(&'a String, &'a serde_json::Value)> {
+fn sorted_jsonb_object_items(
+    values: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<(&String, &serde_json::Value)> {
     use std::cmp::Ordering;
 
     let mut items: Vec<(&String, &serde_json::Value)> = values.iter().collect();
@@ -6995,20 +6994,16 @@ fn eval_sign_function(function_name: &str, args: Vec<StoredValue>) -> Result<Sto
     }
 
     match args.into_iter().next().unwrap() {
-        StoredValue::Int32(value) => Ok(StoredValue::Float64(if value > 0 {
-            1
-        } else if value < 0 {
-            -1
-        } else {
-            0
-        } as f64)),
-        StoredValue::Int64(value) => Ok(StoredValue::Float64(if value > 0 {
-            1
-        } else if value < 0 {
-            -1
-        } else {
-            0
-        } as f64)),
+        StoredValue::Int32(value) => Ok(StoredValue::Float64(match value.cmp(&0) {
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+        })),
+        StoredValue::Int64(value) => Ok(StoredValue::Float64(match value.cmp(&0) {
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+        })),
         StoredValue::Float64(value) => Ok(StoredValue::Float64(if value > 0.0 {
             1.0
         } else if value < 0.0 {
@@ -7121,45 +7116,35 @@ fn pg_hash_bytes(bytes: &[u8]) -> u32 {
     }
 
     let tail = &bytes[offset..];
-    match remaining {
-        11 => c = c.wrapping_add((tail[10] as u32) << 24),
-        _ => {}
+    if remaining == 11 {
+        c = c.wrapping_add((tail[10] as u32) << 24);
     }
-    match remaining {
-        10 | 11 => c = c.wrapping_add((tail[9] as u32) << 16),
-        _ => {}
+    if remaining >= 10 {
+        c = c.wrapping_add((tail[9] as u32) << 16);
     }
-    match remaining {
-        9..=11 => c = c.wrapping_add((tail[8] as u32) << 8),
-        _ => {}
+    if remaining >= 9 {
+        c = c.wrapping_add((tail[8] as u32) << 8);
     }
-    match remaining {
-        8..=11 => b = b.wrapping_add((tail[7] as u32) << 24),
-        _ => {}
+    if remaining >= 8 {
+        b = b.wrapping_add((tail[7] as u32) << 24);
     }
-    match remaining {
-        7..=11 => b = b.wrapping_add((tail[6] as u32) << 16),
-        _ => {}
+    if remaining >= 7 {
+        b = b.wrapping_add((tail[6] as u32) << 16);
     }
-    match remaining {
-        6..=11 => b = b.wrapping_add((tail[5] as u32) << 8),
-        _ => {}
+    if remaining >= 6 {
+        b = b.wrapping_add((tail[5] as u32) << 8);
     }
-    match remaining {
-        5..=11 => b = b.wrapping_add(tail[4] as u32),
-        _ => {}
+    if remaining >= 5 {
+        b = b.wrapping_add(tail[4] as u32);
     }
-    match remaining {
-        4..=11 => a = a.wrapping_add((tail[3] as u32) << 24),
-        _ => {}
+    if remaining >= 4 {
+        a = a.wrapping_add((tail[3] as u32) << 24);
     }
-    match remaining {
-        3..=11 => a = a.wrapping_add((tail[2] as u32) << 16),
-        _ => {}
+    if remaining >= 3 {
+        a = a.wrapping_add((tail[2] as u32) << 16);
     }
-    match remaining {
-        2..=11 => a = a.wrapping_add((tail[1] as u32) << 8),
-        _ => {}
+    if remaining >= 2 {
+        a = a.wrapping_add((tail[1] as u32) << 8);
     }
     if remaining >= 1 {
         a = a.wrapping_add(tail[0] as u32);
@@ -7482,7 +7467,7 @@ fn eval_make_interval_function(function_name: &str, args: Vec<StoredValue>) -> R
         )));
     }
 
-    let years = interval_field_i32(function_name, "years", args.get(0))?;
+    let years = interval_field_i32(function_name, "years", args.first())?;
     let months = interval_field_i32(function_name, "months", args.get(1))?;
     let weeks = interval_field_i32(function_name, "weeks", args.get(2))?;
     let days = interval_field_i32(function_name, "days", args.get(3))?;
@@ -8081,10 +8066,7 @@ fn normalize_decimal_parts(decimal: &StoredDecimal) -> (bool, String, String) {
         rendered = rest.to_owned();
     }
 
-    let (int_part_raw, frac_part_raw) = rendered
-        .split_once('.')
-        .map(|(int_part, frac_part)| (int_part, frac_part))
-        .unwrap_or((rendered.as_str(), ""));
+    let (int_part_raw, frac_part_raw) = rendered.split_once('.').unwrap_or((rendered.as_str(), ""));
     let int_part = int_part_raw.trim_start_matches('0');
     let int_part = if int_part.is_empty() { "0" } else { int_part };
     let frac_part = frac_part_raw.trim_end_matches('0');
@@ -8977,7 +8959,7 @@ impl<S: Snapshot> Db9DagHandler<S> {
             return Ok(resp.into());
         }
 
-        while limit.map_or(true, |limit| out.get_rows().len() < limit) {
+        while limit.is_none_or(|limit| out.get_rows().len() < limit) {
             let next = {
                 let scanner = self.scanner()?;
                 scanner.next().await.map_err(Error::from)
@@ -9049,20 +9031,8 @@ impl<S: Snapshot> Db9DagHandler<S> {
     }
 
     async fn handle_partial_aggregate_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        let aggregate_specs = self
-            .req
-            .get_aggregate()
-            .get_aggregates()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        let group_key_exprs = self
-            .req
-            .get_aggregate()
-            .get_group_keys()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let aggregate_specs = self.req.get_aggregate().get_aggregates().to_vec();
+        let group_key_exprs = self.req.get_aggregate().get_group_keys().to_vec();
         let mut states = if group_key_exprs.is_empty() {
             Some(
                 aggregate_specs
@@ -9132,9 +9102,8 @@ impl<S: Snapshot> Db9DagHandler<S> {
                     .iter()
                     .map(|expr| eval_expr(expr, &row))
                     .collect::<Result<Vec<_>>>()
-                    .map_err(|err| {
-                        observe_db9_eval_error(&self.metric_ctx, "group_key", &err);
-                        err
+                    .inspect_err(|err| {
+                        observe_db9_eval_error(&self.metric_ctx, "group_key", err);
                     })?;
                 let group_key = record_db9_eval_error(
                     &self.metric_ctx,
