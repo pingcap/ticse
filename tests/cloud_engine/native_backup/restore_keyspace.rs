@@ -432,6 +432,7 @@ fn test_restore_keyspace_impl(
         s3fs.clone(),
         restore_config.clone(),
         cluster.get_pd_client(),
+        None,
         runtime,
         truncate_ts,
         reporter.clone(),
@@ -477,6 +478,7 @@ fn test_restore_keyspace_impl(
             s3fs,
             restore_config,
             cluster.get_pd_client(),
+            None,
             runtime,
             Some(truncate_ts_pitr),
             reporter,
@@ -705,7 +707,8 @@ fn test_restore_archived_keyspace_impl(
         info!("backup_cluster result: {:?}", backup_meta);
 
         for node_id in cluster.get_nodes() {
-            cluster.get_rfengine(node_id).upload_wal_chunk();
+            // This wait can be done when archiving.
+            futures::executor::block_on(cluster.get_rfengine(node_id).upload_wal_chunk());
         }
 
         // Archive backup.
@@ -889,6 +892,7 @@ fn test_restore_archived_keyspace_impl(
                 s3fs.clone(),
                 restore_config,
                 cluster.get_pd_client(),
+                None,
                 runtime,
                 None,
                 reporter.clone(),
@@ -1098,6 +1102,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             s3fs.clone(),
             restore_config.clone(),
             cluster.get_pd_client(),
+            None,
             &runtime,
             None,
             reporter.clone(),
@@ -1152,6 +1157,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             s3fs,
             restore_config,
             cluster.get_pd_client(),
+            None,
             &runtime,
             Some(truncate_ts_a),
             reporter,
@@ -1281,6 +1287,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
             s3fs_ks1,
             restore_config_ks1,
             pd_client_ks1,
+            None,
             &runtime,
             None,
             reporter_ks1,
@@ -1310,6 +1317,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
             s3fs_ks2,
             restore_config_ks2,
             pd_client_ks2,
+            None,
             &runtime,
             None,
             reporter_ks2,
@@ -1407,6 +1415,7 @@ fn test_restore_keyspace_with_no_chunk() {
         s3fs,
         restore_config,
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter,
@@ -1514,6 +1523,7 @@ fn test_restore_keyspace_with_slow_dfs() {
             s3fs.clone(),
             restore_config.clone(),
             cluster.get_pd_client(),
+            None,
             &runtime,
             None,
             reporter.clone(),
@@ -1660,6 +1670,7 @@ fn test_restore_keyspace_with_schema() {
         s3fs.clone(),
         restore_config,
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter,
@@ -1849,6 +1860,7 @@ fn test_restore_keyspace_with_failed_store(
         s3fs.clone(),
         restore_config.clone(),
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter.clone(),
@@ -1876,6 +1888,7 @@ fn test_restore_keyspace_with_failed_store(
         s3fs,
         restore_config,
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         reporter,
@@ -2105,7 +2118,7 @@ fn test_restore_packed_backup(
     let (mut packed_path, _) = runtime.block_on(ctx.execute(&path)).unwrap();
     // flush all shards
     for node in cluster.get_nodes() {
-        cluster.get_rfengine(node).upload_wal_chunk();
+        futures::executor::block_on(cluster.get_rfengine(node).upload_wal_chunk());
     }
     cluster.stop();
 
@@ -2171,6 +2184,7 @@ fn test_restore_packed_backup(
             ..Default::default()
         },
         cluster.get_pd_client(),
+        None,
         &runtime,
         None,
         Arc::new(DummyStepReporter::default()),

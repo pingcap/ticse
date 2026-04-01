@@ -294,9 +294,11 @@ fn execute_show_schema_meta(args: ShowSchemaArgs) {
 
             let meta_schema_version =
                 schema::get_schema_version(kv_getter.clone(), args.keyspace_id, start_ts).await?;
-            let (synced_schema_version, mut tables) =
+            let sync_result =
                 schema::sync_schema(kv_getter, kv_scanner, args.keyspace_id, None, start_ts)
                     .await?;
+            let synced_schema_version = sync_result.schema_version;
+            let mut tables = sync_result.table_infos;
             if let Some(table_id) = args.table_id {
                 tables.retain(|t| t.id == table_id);
             }
