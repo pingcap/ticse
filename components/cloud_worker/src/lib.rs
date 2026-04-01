@@ -685,10 +685,13 @@ impl CloudWorker {
             handle.join().unwrap();
         }
         if let Some((ctx, svc_handles)) = self.ctx.take().zip(self.svc_handles.take()) {
-            // Keep the server context alive until the hyper thread exits. The
-            // context owns `EncryptionKeyManager`, which in turn owns a private
-            // Tokio runtime; dropping the last `Arc<Context>` on a hyper worker
-            // thread would drop that runtime inside an async context and panic.
+            // Keep the last `Arc<Context>` alive until the hyper thread fully
+            // exits. `Context` owns `EncryptionKeyManager`, and that manager
+            // owns a dedicated Tokio runtime. Dropping the final runtime owner
+            // from inside a hyper task would try to tear down the runtime from
+            // an async context, which Tokio treats as a panic-worthy shutdown
+            // path. Joining the server thread first ensures `stop_services(...)`
+            // runs on the caller thread instead of a hyper worker.
             stop_services(ctx, svc_handles, force);
         }
         // Final shutdown sequence for all background tasks (centralized macro)

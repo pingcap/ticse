@@ -591,6 +591,7 @@ impl<
 
 #[cfg(test)]
 mod tests {
+    use protobuf::Message;
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
@@ -631,5 +632,31 @@ mod tests {
             }
         }
         assert_eq!(prefix, cpu_ref.thread_prefix());
+    }
+
+    #[test]
+    fn test_split_flag_encryption_meta_roundtrip() {
+        let mut meta1 = EncryptionMeta::default();
+        meta1.set_keyspace_id(11);
+        meta1.mut_current().set_file_id(101);
+        meta1.mut_current().set_data_key_id(7);
+
+        let mut meta2 = EncryptionMeta::default();
+        meta2.set_keyspace_id(22);
+        meta2.mut_current().set_file_id(202);
+        meta2.mut_current().set_data_key_id(8);
+
+        let encoded = encode_split_flag_encryption_metas(vec![meta1.clone(), meta2.clone()]);
+        let decoded = decode_split_flag_encryption_metas(&encoded);
+
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(
+            decoded.get(&11).unwrap().write_to_bytes().unwrap(),
+            meta1.write_to_bytes().unwrap()
+        );
+        assert_eq!(
+            decoded.get(&22).unwrap().write_to_bytes().unwrap(),
+            meta2.write_to_bytes().unwrap()
+        );
     }
 }

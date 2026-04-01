@@ -216,8 +216,7 @@ impl Engine {
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
         en.encryption_key_manager
-            .bootstrap_mode_from_global_master_key(&en.master_key)
-            .map_err(|err| Error::Other(box_err!(err)))?;
+            .bootstrap_mode_from_global_master_key(&en.master_key);
         if set_loaded {
             en.set_loaded();
         }
@@ -1486,7 +1485,7 @@ pub fn new_blob_filename(file_id: u64) -> PathBuf {
 }
 
 pub fn new_encryption_dict_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.dict", file_id))
+    PathBuf::from(format!("{:016x}.encdict", file_id))
 }
 
 pub fn new_schema_filename(file_id: u64) -> PathBuf {

@@ -945,7 +945,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         &engine.key_builder.i_to_outer_key(600),
     );
     let inner_key_off = shard.get_data().inner_key_off;
-    let shard = Shard::new_with_encryption_key_manager(
+    let shard = Shard::new(
         shard.engine_id,
         &shard.properties.to_pb(shard.id),
         shard.ver,
@@ -1062,7 +1062,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         &engine.key_builder.i_to_outer_key(600),
     );
     let inner_key_off = shard.get_data().inner_key_off;
-    let shard = Shard::new_with_encryption_key_manager(
+    let shard = Shard::new(
         shard.engine_id,
         &shard.properties.to_pb(shard.id),
         shard.ver,

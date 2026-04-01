@@ -247,9 +247,10 @@ impl StatusServer {
         encryption_meta: Option<Bytes>,
     ) -> Result<kvenginepb::ChangeSet> {
         if encryption_key.is_some() && encryption_meta.is_some() {
-            return Err(crate::server::Error::Other(box_err!(
-                "mixed ENCRYPTION_KEY and ENCRYPTION_META_KEY are unsupported"
-            )));
+            warn!(
+                "engine meta snapshot carries both encryption property formats, prefer ENCRYPTION_META_KEY";
+                "region_id" => region_id,
+            );
         }
         let region_local_state = match load_region_state(rf, peer_id, ver) {
             Some(val) => val,
@@ -284,9 +285,11 @@ impl StatusServer {
         props.set_shard_id(region_id);
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(term.to_le_bytes().to_vec());
-        if let Some(encryption_key) = encryption_key {
-            props.mut_keys().push(ENCRYPTION_KEY.to_string());
-            props.mut_values().push(encryption_key.to_vec());
+        if encryption_meta.is_none() {
+            if let Some(encryption_key) = encryption_key {
+                props.mut_keys().push(ENCRYPTION_KEY.to_string());
+                props.mut_values().push(encryption_key.to_vec());
+            }
         }
         if let Some(encryption_meta) = encryption_meta {
             props.mut_keys().push(ENCRYPTION_META_KEY.to_string());

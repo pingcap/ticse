@@ -238,7 +238,7 @@ pub trait Dfs: Any + Sync + Send {
                 format!("{}/fts/{:02x}/{:016x}.ftsded", prefix, idx, file_id)
             }
             FileType::EncryptionDict => {
-                format!("{}/encryption/{:02x}/{:016x}.dict", prefix, idx, file_id)
+                format!("{}/encdict/{:02x}/{:016x}.encdict", prefix, idx, file_id)
             }
         }
     }
@@ -515,7 +515,7 @@ impl LocalFs {
         PathBuf::from(format!("{:016x}.ftspack", file_id))
     }
     pub fn encryption_dict_filename(&self, file_id: u64) -> PathBuf {
-        PathBuf::from(format!("{:016x}.dict", file_id))
+        PathBuf::from(format!("{:016x}.encdict", file_id))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self

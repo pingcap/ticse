@@ -41,7 +41,8 @@ pub struct CheckMergeResult {
     pub source_require_empty: bool,
     pub target_require_empty: bool,
 
-    // source and target shards belong to same keyspace but with different encryption key.
+    // source and target shards belong to same keyspace but with different
+    // encryption properties.
     pub inconsistent_encryption_key: bool,
     // source and target shards belong to same keyspace but with different storage class spec.
     pub inconsistent_storage_class_spec: bool,
@@ -87,7 +88,7 @@ impl Engine {
                 (ShardRange::new(start_key, end_key), old_data.inner_key_off)
             };
             // Note: properties of new shards are processed in `build_split_pb`.
-            let mut new_shard = Shard::new_with_encryption_key_manager(
+            let mut new_shard = Shard::new(
                 self.get_engine_id(),
                 &new_shard_props[i],
                 new_ver,
@@ -328,8 +329,8 @@ impl Engine {
         // keyspace restoration. In such cases, merging should be avoided.
         // If the source and target shards are from different keyspaces, the encryption
         // key property will be removed in `commit_merge`.
-        let inconsistent_encryption_key = belongs_to_same_keyspace
-            && source_shard
+        let inconsistent_encryption_key = if belongs_to_same_keyspace {
+            let encryption_key_mismatch = source_shard
                 .get_encryption_key()
                 .as_ref()
                 .map(|k| k.cipher_text.clone())
@@ -337,6 +338,18 @@ impl Engine {
                     .get_encryption_key()
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
+            let source_meta = source_shard.get_property(ENCRYPTION_META_KEY);
+            let target_meta = target_shard.get_property(ENCRYPTION_META_KEY);
+            let encryption_meta_mismatch = match (&source_meta, &target_meta) {
+                (None, None) => false,
+                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a != b,
+                (Some(_), Some(_)) => true,
+                (Some(_), None) | (None, Some(_)) => true,
+            };
+            encryption_key_mismatch || encryption_meta_mismatch
+        } else {
+            false
+        };
 
         let inconsistent_sc_spec = if belongs_to_same_keyspace {
             if !source_sc_spec.is_specified() && !target_sc_spec.is_specified() {
@@ -440,6 +453,8 @@ impl Engine {
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
             old_shard.del_property(ENCRYPTION_META_KEY);
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(shard_id);
         }
 
         let (clear_source, clear_target) =
@@ -793,7 +808,7 @@ impl Engine {
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
         let engine_id = self.get_engine_id();
         let inner_key_off = old_shard.get_data().inner_key_off;
-        let new_shard = Shard::new_with_encryption_key_manager(
+        let new_shard = Shard::new(
             engine_id,
             &old_shard.properties.to_pb(old_shard.id),
             old_shard.ver + 1,

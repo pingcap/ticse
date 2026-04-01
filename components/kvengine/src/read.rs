@@ -1010,21 +1010,17 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if self.encryption_meta_bytes.is_some()
-            && matches!(
-                self.encryption_key.as_ref(),
-                Some(encryption_key) if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
-            )
-        {
-            panic!(
-                "shard {} has both ENCRYPTION_KEY and ENCRYPTION_META_KEY",
-                properties.shard_id
-            );
-        }
         if let Some(encryption_key) = &self.encryption_key {
-            if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY {
+            if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
+                && self.encryption_meta_bytes.is_none()
+            {
                 properties.mut_keys().push(ENCRYPTION_KEY.to_string());
                 properties.mut_values().push(encryption_key.export());
+            } else if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY {
+                warn!(
+                    "snapshot builder carries both encryption property formats, prefer ENCRYPTION_META_KEY";
+                    "shard_id" => properties.shard_id,
+                );
             }
         }
         if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
@@ -3706,6 +3702,7 @@ mod tests {
             0,
             opt,
             &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
 
         let mut vector_indexes = VectorIndexes::default();
@@ -3792,6 +3789,7 @@ mod tests {
             0,
             opt,
             &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         create_snapshot_tables(
@@ -3951,6 +3949,7 @@ mod tests {
                     inner_key_off,
                     opt,
                     &master_key,
+                    Arc::new(cloud_encryption::EncryptionKeyManager::new()),
                 );
                 let mut builder = ShardDataBuilder::new(shard.get_data());
                 builder.set_mem_tbls(mem_tbls);

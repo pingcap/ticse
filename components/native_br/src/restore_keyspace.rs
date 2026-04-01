@@ -2525,9 +2525,10 @@ impl BackupCluster {
             let encryption_meta = self.get_keyspace_exported_encryption_meta();
             let encryption_key = self.get_keyspace_exported_encryption_key();
             if encryption_meta.is_some() && encryption_key.is_some() {
-                return Err(box_err!(
-                    "mixed ENCRYPTION_KEY and ENCRYPTION_META_KEY are unsupported"
-                ));
+                warn!(
+                    "backup shard meta carries both encryption property formats, prefer ENCRYPTION_META_KEY";
+                    "keyspace_id" => self.keyspace_id,
+                );
             }
             if let Some(encryption_meta) = encryption_meta {
                 meta.set_property(ENCRYPTION_META_KEY, encryption_meta.as_slice());

@@ -80,7 +80,6 @@ const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
-pub(crate) const SPLIT_FLAG_ENCRYPTION_BUNDLE: u64 = 0x03;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
 

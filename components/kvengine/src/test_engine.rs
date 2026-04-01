@@ -95,7 +95,7 @@ pub(crate) fn new_test_engine_with_master_key(
     master_key: MasterKey,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
-    build_test_engine_from_tester_with_master_key(tester, false, "", master_key)
+    build_test_engine_from_tester(tester, false, "", master_key)
 }
 
 pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
@@ -108,7 +108,12 @@ pub(crate) fn new_test_engine_opt(
     key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new(enable_inner_key_off, block_size);
-    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        key_prefix,
+        MasterKey::new(&[1u8; 32]),
+    )
 }
 
 #[cfg(test)]
@@ -119,15 +124,7 @@ pub(crate) fn new_test_engine_opt_with_custom_options(
     customize: impl FnOnce(&mut Options),
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
-    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix)
-}
-
-fn build_test_engine_from_tester(
-    tester: EngineTester,
-    enable_inner_key_off: bool,
-    key_prefix: &str,
-) -> (TestEngine, mpsc::Sender<ApplyTask>) {
-    build_test_engine_from_tester_with_master_key(
+    build_test_engine_from_tester(
         tester,
         enable_inner_key_off,
         key_prefix,
@@ -135,7 +132,7 @@ fn build_test_engine_from_tester(
     )
 }
 
-fn build_test_engine_from_tester_with_master_key(
+fn build_test_engine_from_tester(
     tester: EngineTester,
     enable_inner_key_off: bool,
     key_prefix: &str,

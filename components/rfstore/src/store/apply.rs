@@ -2504,14 +2504,20 @@ pub(crate) fn build_split_pb(
             SPLIT_FLAG_ENCRYPTION_METAS => {
                 keyspace_encryption_metas = decode_split_flag_encryption_metas(flag_data);
             }
-            SPLIT_FLAG_ENCRYPTION_BUNDLE => {
-                panic!("mixed legacy and CMEK split flag data is unsupported");
+            flag => {
+                warn!(
+                    "unexpected split encryption flag, ignore split encryption payload";
+                    "region_id" => region_id,
+                    "flag" => flag,
+                );
             }
-            flag => panic!("unexpected split encryption flag {}", flag),
         }
     }
     if parent_encryption_key.is_some() && parent_encryption_meta.is_some() {
-        panic!("parent shard carries both ENCRYPTION_KEY and ENCRYPTION_META_KEY");
+        warn!(
+            "parent shard carries both encryption property formats, prefer ENCRYPTION_META_KEY";
+            "region_id" => region_id,
+        );
     }
     for new_region in new_regions {
         let raw_start = raw_start_key(new_region);

@@ -66,7 +66,15 @@ pub enum EncryptionKeyError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncryptionMethod {
+    /// Legacy exported-key properties stored as `ENCRYPTION_KEY`.
+    ///
+    /// A process should use this mode consistently once legacy-encrypted
+    /// shards are active.
     Legacy,
+    /// Per-keyspace encryption metadata stored as `ENCRYPTION_META_KEY`.
+    ///
+    /// This mode is used for CMEK-aware keyspaces and should not be mixed with
+    /// legacy mode within the same steady-state process.
     Metadata,
 }
 
@@ -540,18 +548,18 @@ pub struct MasterKey {
 
 impl MasterKey {
     pub fn new(plain_text: &[u8]) -> Self {
-        Self::new_with_non_test_vendor(plain_text, false)
+        Self::new_with_real_kms_vendor(plain_text, false)
     }
 
     pub fn new_with_kms_vendor(plain_text: &[u8], vendor: KmsVendor) -> Self {
-        Self::new_with_non_test_vendor(plain_text, vendor != KmsVendor::Test)
+        Self::new_with_real_kms_vendor(plain_text, vendor != KmsVendor::Test)
     }
 
-    fn new_with_non_test_vendor(plain_text: &[u8], has_non_test_vendor: bool) -> Self {
+    fn new_with_real_kms_vendor(plain_text: &[u8], uses_real_kms_vendor: bool) -> Self {
         Self {
             core: Arc::new(MasterKeyCore {
                 master_key: plain_text.to_vec(),
-                has_non_test_vendor,
+                uses_real_kms_vendor,
             }),
         }
     }
@@ -586,7 +594,7 @@ impl std::fmt::Debug for ExportedMasterKey {
 
 pub struct MasterKeyCore {
     master_key: Vec<u8>,
-    has_non_test_vendor: bool,
+    uses_real_kms_vendor: bool,
 }
 
 impl MasterKeyCore {
@@ -594,8 +602,8 @@ impl MasterKeyCore {
         !self.master_key.is_empty()
     }
 
-    pub fn has_non_test_vendor(&self) -> bool {
-        self.has_non_test_vendor
+    pub fn uses_real_kms_vendor(&self) -> bool {
+        self.uses_real_kms_vendor
     }
 
     pub fn generate_encryption_key(&self) -> EncryptionKey {
@@ -688,7 +696,6 @@ pub fn current_data_key_from_encryption_meta_bytes(
     m: Arc<EncryptionKeyManager>,
     encryption_meta_bytes: &[u8],
 ) -> Result<EncryptionKey> {
-    m.assert_or_set_mode(EncryptionMethod::Metadata)?;
     let key = m.register_encryption_meta_if_needed(encryption_meta_bytes);
     key.map(|k| k.with_key_manager(m))
 }
@@ -698,9 +705,10 @@ pub struct EncryptionKeyManager {
     // Tokio runtime for handling KMS operations (master key decryption).
     runtime: Arc<tokio::runtime::Runtime>,
 
-    // The current process is expected to operate in a single encryption mode
-    // at a time. Mixing legacy exported-key mode and EncryptionMeta/CMEK mode
-    // is intentionally rejected until an explicit migration path is added.
+    // The current process is expected to settle on one encryption mode at a
+    // time. The latch mainly guides future transitions so the process does not
+    // silently switch between legacy exported-key mode and EncryptionMeta/CMEK
+    // mode without an explicit migration path.
     mode: Mutex<Option<EncryptionMethod>>,
 
     // shard_id -> (keyspace_id, data_key_id)
@@ -735,20 +743,10 @@ impl EncryptionKeyManager {
         }
     }
 
-    pub fn assert_or_set_mode(&self, next: EncryptionMethod) -> Result<()> {
+    pub fn set_mode_if_unset(&self, next: EncryptionMethod) {
         let mut mode = self.mode.lock().unwrap();
-        match *mode {
-            Some(current) if current != next => {
-                Err(EncryptionKeyError::InvalidEncryptionState(format!(
-                    "mixed encryption modes are unsupported in one process: current {:?}, incoming {:?}",
-                    current, next
-                )))
-            }
-            Some(_) => Ok(()),
-            None => {
-                *mode = Some(next);
-                Ok(())
-            }
+        if mode.is_none() {
+            *mode = Some(next);
         }
     }
 
@@ -756,11 +754,10 @@ impl EncryptionKeyManager {
         *self.mode.lock().unwrap()
     }
 
-    pub fn bootstrap_mode_from_global_master_key(&self, master_key: &MasterKey) -> Result<()> {
-        if self.current_mode().is_none() && master_key.has_non_test_vendor() {
-            self.assert_or_set_mode(EncryptionMethod::Legacy)?;
+    pub fn bootstrap_mode_from_global_master_key(&self, master_key: &MasterKey) {
+        if self.current_mode().is_none() && master_key.uses_real_kms_vendor() {
+            self.set_mode_if_unset(EncryptionMethod::Legacy);
         }
-        Ok(())
     }
 
     /// Registers the given `EncryptionMeta` if it's newer than the cached
@@ -1375,11 +1372,9 @@ mod tests {
     #[test]
     fn test_encryption_key_manager_rejects_mixed_modes() {
         let mgr = EncryptionKeyManager::new();
-        mgr.assert_or_set_mode(EncryptionMethod::Legacy).unwrap();
-        let err = mgr
-            .assert_or_set_mode(EncryptionMethod::Metadata)
-            .expect_err("mixed modes should be rejected");
-        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+        mgr.set_mode_if_unset(EncryptionMethod::Legacy);
+        mgr.set_mode_if_unset(EncryptionMethod::Metadata);
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Legacy));
     }
 
     #[test]
@@ -1426,33 +1421,30 @@ mod tests {
     #[test]
     fn test_master_key_non_test_vendor_state() {
         let aws_master_key = MasterKey::new_with_kms_vendor(&[1; 32], KmsVendor::Aws);
-        assert!(aws_master_key.has_non_test_vendor());
+        assert!(aws_master_key.uses_real_kms_vendor());
 
         let test_master_key = MasterKey::new_with_kms_vendor(&[2; 32], KmsVendor::Test);
-        assert!(!test_master_key.has_non_test_vendor());
+        assert!(!test_master_key.uses_real_kms_vendor());
 
         let plain_master_key = MasterKey::new(&[3; 32]);
-        assert!(!plain_master_key.has_non_test_vendor());
+        assert!(!plain_master_key.uses_real_kms_vendor());
     }
 
     #[test]
     fn test_encryption_key_manager_bootstrap_mode_from_global_master_key() {
         let mgr = EncryptionKeyManager::new();
         let aws_master_key = MasterKey::new_with_kms_vendor(&[1; 32], KmsVendor::Aws);
-        mgr.bootstrap_mode_from_global_master_key(&aws_master_key)
-            .unwrap();
+        mgr.bootstrap_mode_from_global_master_key(&aws_master_key);
         assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Legacy));
 
         let mgr = EncryptionKeyManager::new();
         let test_master_key = MasterKey::new_with_kms_vendor(&[2; 32], KmsVendor::Test);
-        mgr.bootstrap_mode_from_global_master_key(&test_master_key)
-            .unwrap();
+        mgr.bootstrap_mode_from_global_master_key(&test_master_key);
         assert_eq!(mgr.current_mode(), None);
 
         let mgr = EncryptionKeyManager::new();
-        mgr.assert_or_set_mode(EncryptionMethod::Metadata).unwrap();
-        mgr.bootstrap_mode_from_global_master_key(&aws_master_key)
-            .unwrap();
+        mgr.set_mode_if_unset(EncryptionMethod::Metadata);
+        mgr.bootstrap_mode_from_global_master_key(&aws_master_key);
         assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
     }
 }

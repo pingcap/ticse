@@ -267,27 +267,6 @@ impl Shard {
         inner_key_off: usize,
         opt: Arc<Options>,
         master_key: &MasterKey,
-    ) -> Self {
-        Self::new_with_encryption_key_manager(
-            engine_id,
-            props,
-            ver,
-            range,
-            inner_key_off,
-            opt,
-            master_key,
-            Arc::new(EncryptionKeyManager::new()),
-        )
-    }
-
-    pub(crate) fn new_with_encryption_key_manager(
-        engine_id: u64,
-        props: &pb::Properties,
-        ver: u64,
-        range: ShardRange,
-        inner_key_off: usize,
-        opt: Arc<Options>,
-        master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
         let encryption_key =
@@ -370,7 +349,7 @@ impl Shard {
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
-        let mut shard = Self::new_with_encryption_key_manager(
+        let mut shard = Self::new(
             engine_id,
             snap.get_properties(),
             cs.shard_ver,
@@ -2398,6 +2377,9 @@ impl Shard {
 /// Returns the encryption key for a shard from its properties.
 /// - `ENCRYPTION_META_KEY` is the additive CMEK format.
 /// - `ENCRYPTION_KEY` is the legacy exported-key format.
+///
+/// If both properties exist unexpectedly, prefer `ENCRYPTION_META_KEY` and
+/// warn so the shard can keep running while operators investigate.
 pub fn encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
@@ -2406,29 +2388,51 @@ pub fn encryption_key_from_shard_properties(
     let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
     let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
 
-    match (encryption_meta, legacy_key) {
-        (Some(_), Some(_)) => {
-            panic!(
-                "shard {} has both {} and {}; mixed encryption property modes are unsupported",
-                props.shard_id, ENCRYPTION_META_KEY, ENCRYPTION_KEY
-            );
+    if encryption_meta.is_some() && legacy_key.is_some() {
+        warn!(
+            "shard carries both encryption property formats, prefer ENCRYPTION_META_KEY";
+            "shard_id" => props.shard_id,
+            "preferred" => ENCRYPTION_META_KEY,
+            "ignored" => ENCRYPTION_KEY,
+        );
+    }
+
+    if let Some(v) = encryption_meta {
+        if let Some(current_mode) = encryption_key_manager.current_mode() {
+            if current_mode != EncryptionMethod::Metadata {
+                warn!(
+                    "shard encryption metadata does not match current process mode, continuing with ENCRYPTION_META_KEY";
+                    "shard_id" => props.shard_id,
+                    "current_mode" => ?current_mode,
+                    "incoming_mode" => ?EncryptionMethod::Metadata,
+                );
+            }
+        } else {
+            encryption_key_manager.set_mode_if_unset(EncryptionMethod::Metadata);
         }
-        (Some(v), None) => Some(
+        return Some(
             current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v)
                 .expect("failed to get key from ENCRYPTION_META_KEY"),
-        ),
-        (None, Some(v)) => {
-            encryption_key_manager
-                .assert_or_set_mode(EncryptionMethod::Legacy)
-                .expect("failed to lock encryption mode to legacy");
-            Some(
-                legacy_master_key
-                    .decrypt_encryption_key(&v)
-                    .expect("failed to get key from ENCRYPTION_KEY"),
-            )
-        }
-        (None, None) => None,
+        );
     }
+
+    legacy_key.map(|v| {
+        if let Some(current_mode) = encryption_key_manager.current_mode() {
+            if current_mode != EncryptionMethod::Legacy {
+                warn!(
+                    "legacy shard encryption does not match current process mode, continuing with ENCRYPTION_KEY";
+                    "shard_id" => props.shard_id,
+                    "current_mode" => ?current_mode,
+                    "incoming_mode" => ?EncryptionMethod::Legacy,
+                );
+            }
+        } else {
+            encryption_key_manager.set_mode_if_unset(EncryptionMethod::Legacy);
+        }
+        legacy_master_key
+            .decrypt_encryption_key(&v)
+            .expect("failed to get key from ENCRYPTION_KEY")
+    })
 }
 
 impl BoundedDataSet for Shard {
@@ -4219,7 +4223,7 @@ mod tests {
     }
 
     #[test]
-    fn test_encryption_key_from_shard_properties_rejects_mixed_properties() {
+    fn test_encryption_key_from_shard_properties_prefers_meta_when_mixed() {
         let master_key = MasterKey::new(&[7; 32]);
         let legacy_key = master_key.generate_encryption_key();
         let data_key = master_key
@@ -4246,14 +4250,16 @@ mod tests {
         props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
         props.mut_values().push(meta.write_to_bytes().unwrap());
 
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = encryption_key_from_shard_properties(
-                &props,
-                Arc::new(EncryptionKeyManager::new()),
-                &master_key,
-            );
-        }));
-        panic.expect_err("mixed shard encryption properties should panic");
+        let encryption_key = encryption_key_from_shard_properties(
+            &props,
+            Arc::new(EncryptionKeyManager::new()),
+            &master_key,
+        )
+        .unwrap();
+        assert_eq!(
+            encryption_key.get_type(),
+            cloud_encryption::KEY_TYPE_AES_256_CTR
+        );
     }
 
     #[test]

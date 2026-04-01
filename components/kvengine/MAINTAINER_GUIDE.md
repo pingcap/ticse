@@ -138,11 +138,13 @@ Rules of thumb:
 - Encryption properties are single-mode today:
   - legacy regions use `ENCRYPTION_KEY`
   - CMEK/keyspace-aware regions use `ENCRYPTION_META_KEY`
-  - a shard carrying both is invalid and must be rejected
+  - mixed shard properties are something we avoid; if they appear
+    unexpectedly, the runtime prefers `ENCRYPTION_META_KEY` and warns
   - the same process currently latches to the first encryption mode it uses
-    and rejects the other mode until an explicit migration path exists
+    and uses that latch to avoid silent future mode switches until an explicit
+    migration path exists
   - if startup loads only plain shards but the global master key comes from a
-    real non-test KMS vendor, the process bootstraps into legacy mode so later
+    real KMS vendor, the process bootstraps into legacy mode so later
     plain -> encrypted transitions cannot drift into CMEK mode
 
 ## 4. Key Encoding, Ranges, And Versioning
@@ -958,8 +960,8 @@ Why:
 - kvengine creates new shards for each split range.
 - New shards share parent files until initial flush completes.
 - Split metadata must stay in exactly one encryption format per request.
-  Mixed legacy-key and CMEK-metadata split payloads are rejected instead of
-  building a combined compatibility bundle.
+  The code intentionally avoids mixing legacy-key and CMEK-metadata split
+  payloads instead of building a combined compatibility bundle.
 
 Key steps:
 

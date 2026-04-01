@@ -1188,7 +1188,7 @@ impl EngineCore {
         let range = ShardRange::from_snap(snap);
         // Increase shard version to make change sets generated before restore shard
         // stale.
-        let new_shard = Shard::new_with_encryption_key_manager(
+        let new_shard = Shard::new(
             self.get_engine_id(),
             snap.get_properties(),
             cs.shard_ver + 1,
