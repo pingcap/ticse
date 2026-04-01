@@ -141,6 +141,9 @@ Rules of thumb:
   - a shard carrying both is invalid and must be rejected
   - the same process currently latches to the first encryption mode it uses
     and rejects the other mode until an explicit migration path exists
+  - if startup loads only plain shards but the global master key comes from a
+    real non-test KMS vendor, the process bootstraps into legacy mode so later
+    plain -> encrypted transitions cannot drift into CMEK mode
 
 ## 4. Key Encoding, Ranges, And Versioning
 

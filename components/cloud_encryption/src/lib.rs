@@ -756,6 +756,13 @@ impl EncryptionKeyManager {
         *self.mode.lock().unwrap()
     }
 
+    pub fn bootstrap_mode_from_global_master_key(&self, master_key: &MasterKey) -> Result<()> {
+        if self.current_mode().is_none() && master_key.has_non_test_vendor() {
+            self.assert_or_set_mode(EncryptionMethod::Legacy)?;
+        }
+        Ok(())
+    }
+
     /// Registers the given `EncryptionMeta` if it's newer than the cached
     /// version, and returns the current data key.
     fn register_encryption_meta_if_needed(
@@ -1426,5 +1433,26 @@ mod tests {
 
         let plain_master_key = MasterKey::new(&[3; 32]);
         assert!(!plain_master_key.has_non_test_vendor());
+    }
+
+    #[test]
+    fn test_encryption_key_manager_bootstrap_mode_from_global_master_key() {
+        let mgr = EncryptionKeyManager::new();
+        let aws_master_key = MasterKey::new_with_kms_vendor(&[1; 32], KmsVendor::Aws);
+        mgr.bootstrap_mode_from_global_master_key(&aws_master_key)
+            .unwrap();
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Legacy));
+
+        let mgr = EncryptionKeyManager::new();
+        let test_master_key = MasterKey::new_with_kms_vendor(&[2; 32], KmsVendor::Test);
+        mgr.bootstrap_mode_from_global_master_key(&test_master_key)
+            .unwrap();
+        assert_eq!(mgr.current_mode(), None);
+
+        let mgr = EncryptionKeyManager::new();
+        mgr.assert_or_set_mode(EncryptionMethod::Metadata).unwrap();
+        mgr.bootstrap_mode_from_global_master_key(&aws_master_key)
+            .unwrap();
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
     }
 }

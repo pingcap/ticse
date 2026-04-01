@@ -12,6 +12,8 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use async_trait::async_trait;
+#[cfg(test)]
+use cloud_encryption::KmsVendor;
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
@@ -88,6 +90,14 @@ pub fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE, "")
 }
 
+#[cfg(test)]
+pub(crate) fn new_test_engine_with_master_key(
+    master_key: MasterKey,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
+    build_test_engine_from_tester_with_master_key(tester, false, "", master_key)
+}
+
 pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(true, DEF_BLOCK_SIZE, "")
 }
@@ -117,6 +127,20 @@ fn build_test_engine_from_tester(
     enable_inner_key_off: bool,
     key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    build_test_engine_from_tester_with_master_key(
+        tester,
+        enable_inner_key_off,
+        key_prefix,
+        MasterKey::new(&[1u8; 32]),
+    )
+}
+
+fn build_test_engine_from_tester_with_master_key(
+    tester: EngineTester,
+    enable_inner_key_off: bool,
+    key_prefix: &str,
+    master_key: MasterKey,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
@@ -135,7 +159,7 @@ fn build_test_engine_from_tester(
         rate_limiter,
         store_limiter,
         None,
-        MasterKey::new(&[1u8; 32]),
+        master_key,
         Arc::new(SecurityManager::default()),
         true,
     )
@@ -494,4 +518,19 @@ pub fn new_test_options(
     opts.max_del_range_delay = Duration::from_secs(1);
     opts.read_columnar = true;
     opts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_bootstraps_legacy_mode_from_global_master_key_vendor() {
+        let master_key = MasterKey::new_with_kms_vendor(&[9u8; 32], KmsVendor::Aws);
+        let (engine, _) = new_test_engine_with_master_key(master_key);
+        assert_eq!(
+            engine.get_encryption_key_manager().current_mode(),
+            Some(cloud_encryption::EncryptionMethod::Legacy)
+        );
+    }
 }

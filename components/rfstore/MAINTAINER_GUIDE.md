@@ -795,6 +795,9 @@ Encryption flow.
   - split generation must not batch legacy and CMEK payloads together
   - processes latch to the first mode they use and reject the other mode
     until an explicit migration design is added
+  - startup can also bootstrap the latch into legacy mode when all loaded
+    shards are plain but the global master key comes from a real non-test KMS
+    vendor
 - Split-time admission for still-plain regions is conservative:
   - explicit CMEK intent comes from keyspace config carrying both `vendor` and
     `cmek_id`

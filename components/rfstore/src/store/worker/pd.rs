@@ -950,8 +950,9 @@ impl PdRunner {
                 return;
             }
         };
-        let latched_mode = kv.get_encryption_key_manager().current_mode();
-        if let (Some(parent_mode), Some(latched_mode)) = (parent_mode, latched_mode)
+        let encryption_key_manager = kv.get_encryption_key_manager();
+        let mut effective_mode = encryption_key_manager.current_mode();
+        if let (Some(parent_mode), Some(latched_mode)) = (parent_mode, effective_mode)
             && parent_mode != latched_mode
         {
             error!(
@@ -1004,7 +1005,7 @@ impl PdRunner {
                             keyspace_id,
                             &cfg,
                             parent_mode,
-                            latched_mode,
+                            effective_mode,
                             &master_key,
                         ) {
                             Ok(mode) => mode,
@@ -1016,11 +1017,17 @@ impl PdRunner {
                                     "err" => %err,
                                     "config" => ?cfg,
                                     "parent_mode" => ?parent_mode,
-                                    "latched_mode" => ?latched_mode,
+                                    "latched_mode" => ?effective_mode,
                                 );
                                 return;
                             }
                         };
+                        if parent_mode.is_none()
+                            && let Some(split_mode) = split_mode
+                            && effective_mode.is_none()
+                        {
+                            effective_mode = Some(split_mode);
+                        }
                         if parent_mode.is_none() {
                             match split_mode {
                                 Some(EncryptionMethod::Metadata) => {
@@ -1046,6 +1053,20 @@ impl PdRunner {
                         }
                     }
                 }
+            }
+        }
+        if parent_mode.is_none()
+            && let Some(split_mode) = effective_mode
+            && encryption_key_manager.current_mode().is_none()
+        {
+            if let Err(err) = encryption_key_manager.assert_or_set_mode(split_mode) {
+                error!(
+                    "split rejected due to encryption mode latch failure";
+                    "region" => tag,
+                    "mode" => ?split_mode,
+                    "err" => %err,
+                );
+                return;
             }
         }
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
