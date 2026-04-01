@@ -22,6 +22,7 @@ collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crc32c = { workspace = true }
 crossbeam = { workspace = true }
+crossbeam-skiplist = { workspace = true }
 dashmap = { workspace = true }
 derivative = { workspace = true }
 dyn-clone = { workspace = true }

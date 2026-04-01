@@ -146,6 +146,7 @@ fn test_restore_keyspace_throughput_limit() {
             s3fs.clone(),
             restore_config.clone(),
             cluster.get_pd_client(),
+            None,
             &runtime,
             None,
             reporter.clone(),

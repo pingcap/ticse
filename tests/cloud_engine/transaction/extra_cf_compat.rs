@@ -13,7 +13,7 @@ use kvengine::{
 use kvenginepb::{ChangeSet as PbChangeSet, Properties, Snapshot};
 use security::SecurityManager;
 use tempfile::TempDir;
-use tikv::storage::mvcc::CloudReader;
+use tikv::storage::mvcc::{CloudReader, TxnCommitRecord};
 use txn_types::{Key, TimeStamp, WriteType};
 
 struct EmptyMetaIter {
@@ -150,7 +150,7 @@ fn test_extra_cf_get_extra_backward_compatible() {
     let key_desc = kvengine::encode_extra_txn_status_key_desc(&raw_key, start_ts);
     let key_revbits = kvengine::encode_extra_txn_status_key_revbits(&raw_key, start_ts);
     let primary_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
-    assert_eq!(primary_key.as_ref(), key_revbits.as_ref());
+    assert_eq!(primary_key.as_ref(), key_desc.as_ref());
     let non_primary_key = if primary_key.as_ref() == key_desc.as_ref() {
         key_revbits.to_vec()
     } else {
@@ -168,11 +168,67 @@ fn test_extra_cf_get_extra_backward_compatible() {
 
     let snapshot = engine.get_snap_access(shard_id).unwrap();
     let mut reader = CloudReader::new(snapshot, false);
-    let (ts, write) = reader
-        .get_extra(&Key::from_raw(&raw_key), TimeStamp::new(start_ts))
-        .expect("extra record exists");
+    let record = reader
+        .get_txn_commit_record(&Key::from_raw(&raw_key), TimeStamp::new(start_ts))
+        .expect("extra lookup succeeds");
+
+    let (ts, write) = match record {
+        TxnCommitRecord::SingleRecord { commit_ts, write } => (commit_ts, write),
+        _ => panic!("unexpected txn commit record: {:?}", record),
+    };
 
     assert_eq!(ts.into_inner(), commit_ts);
     assert_eq!(write.write_type, WriteType::Lock);
+    assert_eq!(write.start_ts.into_inner(), start_ts);
+}
+
+/// Verify that rollback-style EXTRA_CF records (commit_ts == 0) written with
+/// the legacy encoding are still readable after switching the writer to desc.
+#[test]
+fn test_extra_cf_get_extra_backward_compatible_rollback() {
+    let (engine, _tmp_dir) = open_test_engine();
+
+    let shard_id = 1;
+    let start_seq = 1;
+    let pb_cs = make_single_shard_changeset(shard_id, start_seq);
+    engine
+        .ingest(kvengine::ChangeSet::new(pb_cs), true)
+        .unwrap();
+
+    let raw_key = b"xkey_00000002".to_vec();
+    let start_ts = 200;
+    let commit_ts = 0; // rollback record
+
+    // Write using the legacy (non-primary) encoding to simulate a historical
+    // rollback record written before the encoding switch.
+    let key_revbits = kvengine::encode_extra_txn_status_key_revbits(&raw_key, start_ts);
+    let primary_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts);
+    // Confirm primary is now desc, so revbits is the legacy path.
+    assert_ne!(primary_key.as_ref(), key_revbits.as_ref());
+
+    let shard = engine.get_shard(shard_id).unwrap();
+    let mut wb = WriteBatch::default();
+    wb.reset(shard_id);
+    wb.set_sequence(shard.get_write_sequence() + 1);
+    let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+    wb.put(
+        EXTRA_CF,
+        key_revbits.as_ref(),
+        &[0],
+        0,
+        &user_meta,
+        start_ts, // rollback version = start_ts
+    );
+    engine.write(&mut wb, &[]);
+
+    let snapshot = engine.get_snap_access(shard_id).unwrap();
+    let mut reader = CloudReader::new(snapshot, false);
+    let (ts, write) = reader
+        .get_extra(&Key::from_raw(&raw_key), TimeStamp::new(start_ts))
+        .expect("rollback extra record should be found via fallback");
+
+    // For rollback records, get_extra returns (start_ts, Rollback).
+    assert_eq!(ts.into_inner(), start_ts);
+    assert_eq!(write.write_type, WriteType::Rollback);
     assert_eq!(write.start_ts.into_inner(), start_ts);
 }
