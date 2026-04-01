@@ -468,13 +468,14 @@ where
     ) -> Result<Vec<u8>> {
         let table_row_key =
             build_table_row_key_from_index_entry(&self.req, index_key, index_value)?;
-        let (snapshot_row_key, row_bytes) =
-            if let Some(accessor) = self.extra_storage_accessor.as_ref() {
-                fetch_row_from_region_storage(accessor, &table_row_key).await?
-            } else {
-                let row_fetch_store = self.row_fetch_store()?;
-                fetch_row_from_store(row_fetch_store, &table_row_key)?
-            };
+        let extra_storage_accessor = self.extra_storage_accessor.clone();
+        let row_fetch_store = self.row_fetch_store()?;
+        let (snapshot_row_key, row_bytes) = fetch_row_from_store_or_region_storage(
+            row_fetch_store,
+            extra_storage_accessor.as_ref(),
+            &table_row_key,
+        )
+        .await?;
         row_bytes.ok_or_else(|| {
             let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
                 .unwrap_or_default();
@@ -513,6 +514,23 @@ fn fetch_row_from_store<S: Store>(
         .unwrap_or_else(|| table_row_key.to_vec());
     let row_bytes = store.incremental_get(&Key::from_raw(&snapshot_row_key))?;
     Ok((snapshot_row_key, row_bytes))
+}
+
+async fn fetch_row_from_store_or_region_storage<S, A>(
+    store: &mut S,
+    accessor: Option<&A>,
+    table_row_key: &[u8],
+) -> Result<(Vec<u8>, Option<Vec<u8>>)>
+where
+    S: Store,
+    A: RegionStorageAccessor,
+    A::Storage: Store,
+{
+    let local = fetch_row_from_store(store, table_row_key)?;
+    if local.1.is_some() || accessor.is_none() {
+        return Ok(local);
+    }
+    fetch_row_from_region_storage(accessor.unwrap(), table_row_key).await
 }
 
 async fn fetch_row_from_region_storage<A>(
@@ -1023,6 +1041,48 @@ fn row_fetch_uses_region_storage_accessor() {
 }
 
 #[cfg(test)]
+#[derive(Clone)]
+struct PanicRegionStorageAccessor;
+
+#[cfg(test)]
+#[async_trait]
+impl RegionStorageAccessor for PanicRegionStorageAccessor {
+    type Storage = crate::storage::txn::FixtureStore;
+
+    async fn find_region_by_key(&self, _key: &[u8]) -> FindRegionResult {
+        panic!("unexpected region lookup for local row fetch hit");
+    }
+
+    async fn get_local_region_storage(
+        &self,
+        _region: &kvproto::metapb::Region,
+        _key_ranges: &[KeyRange],
+    ) -> tidb_query_common::storage::Result<Self::Storage> {
+        panic!("unexpected region storage fetch for local row fetch hit");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn row_fetch_prefers_local_store_before_region_storage() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let mut data = std::collections::BTreeMap::new();
+    data.insert(Key::from_raw(&raw_key), Ok(b"row".to_vec()));
+    let mut store = crate::storage::txn::FixtureStore::new(data);
+
+    let (snapshot_row_key, row_bytes) =
+        futures::executor::block_on(fetch_row_from_store_or_region_storage(
+            &mut store,
+            Some(&PanicRegionStorageAccessor),
+            &raw_key,
+        ))
+        .unwrap();
+
+    assert_eq!(snapshot_row_key, raw_key);
+    assert_eq!(row_bytes, Some(b"row".to_vec()));
+}
+
+#[cfg(test)]
 #[test]
 fn row_fetch_rejects_cross_region_storage_accessor() {
     let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
@@ -1044,6 +1104,36 @@ fn row_fetch_rejects_cross_region_storage_accessor() {
         "unexpected err: {}",
         err
     );
+}
+
+#[cfg(test)]
+#[test]
+fn response_size_tracker_matches_protobuf_compute_size() {
+    let mut response = Db9SelectResponse::default();
+    response.mut_stats().set_scanned_keys(3);
+    response.mut_stats().set_scanned_rows(2);
+    response.mut_stats().set_decoded_rows(2);
+    response.mut_stats().set_returned_rows(2);
+
+    let mut tracker = Db9ResponseSizeTracker::default();
+
+    let mut first_value = Db9Value::default();
+    first_value.set_text_value("alpha".to_owned());
+    let mut first_row = Db9Row::default();
+    first_row.mut_values().push(first_value);
+    tracker.add_row(&first_row);
+    response.mut_rows().push(first_row);
+
+    let mut second_value = Db9Value::default();
+    second_value.set_int64_value(42);
+    let mut second_row = Db9Row::default();
+    second_row.mut_values().push(second_value);
+    tracker.add_row(&second_row);
+    response.mut_rows().push(second_row);
+
+    let total_size = tracker.total_size(&response);
+    assert_eq!(total_size, response.compute_size() as u64);
+    assert!(response.compute_size() as u64 > total_size - 1);
 }
 
 #[cfg(test)]
@@ -1800,8 +1890,44 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
     ))
 }
 
-fn response_exceeds_max_resp_size(response: &Db9SelectResponse, max_resp_size: u64) -> bool {
-    response.compute_size() as u64 > max_resp_size
+fn db9_length_delimited_field_size(payload_size: u32) -> u64 {
+    1 + protobuf::rt::compute_raw_varint32_size(payload_size) as u64 + payload_size as u64
+}
+
+#[derive(Default)]
+struct Db9ResponseSizeTracker {
+    rows_size: u64,
+}
+
+impl Db9ResponseSizeTracker {
+    fn add_row(&mut self, row: &Db9Row) {
+        self.rows_size = self
+            .rows_size
+            .saturating_add(db9_length_delimited_field_size(row.compute_size()));
+    }
+
+    fn total_size(&self, response: &Db9SelectResponse) -> u64 {
+        self.rows_size
+            .saturating_add(db9_stats_field_size(response.get_stats()))
+            .saturating_add(db9_warning_fields_size(response))
+    }
+}
+
+fn db9_stats_field_size(stats: &kvproto::db9_coprocessor::Db9ExecStats) -> u64 {
+    let stats_size = stats.compute_size();
+    if stats_size == 0 {
+        0
+    } else {
+        db9_length_delimited_field_size(stats_size)
+    }
+}
+
+fn db9_warning_fields_size(response: &Db9SelectResponse) -> u64 {
+    response
+        .get_warnings()
+        .iter()
+        .map(|warning| db9_length_delimited_field_size(warning.len() as u32))
+        .sum()
 }
 
 #[async_trait]
@@ -1886,6 +2012,7 @@ where
 
         let limit = record_db9_eval_error(&self.metric_ctx, "limit", self.limit())?;
         let mut out = Db9SelectResponse::default();
+        let mut response_size_tracker = Db9ResponseSizeTracker::default();
         let uses_index_row_fetch = self.uses_index_row_fetch();
 
         if matches!(limit, Some(0)) {
@@ -1960,20 +2087,22 @@ where
                 continue;
             }
 
-            out.mut_rows().push(record_db9_eval_error(
+            let projected_row = record_db9_eval_error(
                 &self.metric_ctx,
                 "projection",
                 project_row(&self.req, &row),
-            )?);
+            )?;
+            response_size_tracker.add_row(&projected_row);
+            out.mut_rows().push(projected_row);
             let stats = out.mut_stats();
             stats.set_returned_rows(stats.get_returned_rows() + 1);
             self.apply_exec_stats(&out);
             apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
-            if response_exceeds_max_resp_size(&out, self.max_resp_size) {
+            let response_size = response_size_tracker.total_size(&out);
+            if response_size > self.max_resp_size {
                 return Err(Error::Other(format!(
                     "DB9 response size {} exceeds coprocessor max_resp_size {}",
-                    out.compute_size(),
-                    self.max_resp_size,
+                    response_size, self.max_resp_size,
                 )));
             }
         }
