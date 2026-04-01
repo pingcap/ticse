@@ -53,6 +53,11 @@ const DB9_TABLE_DATA_PREFIX: &[u8] = b"t_";
 const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
 const INDEX_ENTRY_PK_SENTINEL: &[u8] = &[0x01];
 const INDEX_SCAN_ROW_FETCH_REQUIRED: &str = "DB9 index scan requires row fetch for the engine MVP";
+const INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY: &str =
+    "DB9 index scan row fetch only supports plain local SI requests";
+const INDEX_SCAN_CROSS_REGION_UNSUPPORTED: &str =
+    "DB9 index scan does not support cross-region row fetch";
+const INDEX_SCAN_SOURCE_REGION_ROW_FETCH_FAILED: &str = "DB9 index scan source-region row fetch returned no row; cross-region row fetch is unsupported and inconsistent index entries are not distinguished";
 const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MVP";
 const DB9_REQ_LABEL_SELECT: &str = "db9_select";
 const DB9_REQ_LABEL_INDEX: &str = "db9_index";
@@ -267,25 +272,30 @@ struct Db9ExecStats {
 }
 
 impl Db9ExecStats {
-    fn executor_iterations(self, has_selection: bool) -> u64 {
-        self.scanned_rows + if has_selection { self.scanned_rows } else { 0 }
+    fn executor_iterations(self, has_index_row_fetch: bool, has_selection: bool) -> u64 {
+        let mut iterations = self.scanned_rows;
+        if has_index_row_fetch {
+            iterations = iterations.saturating_add(self.scanned_rows);
+        }
+        if has_selection {
+            iterations = iterations.saturating_add(self.scanned_rows);
+        }
+        iterations
     }
 
     fn collect_executor_inputs(
         self,
-        scan_kind: Db9ScanKind,
+        has_index_row_fetch: bool,
         has_selection: bool,
         dest: &mut kvrpcpb::ExecutorInputs,
     ) {
-        if matches!(
-            scan_kind,
-            Db9ScanKind::Db9ScanKindIndex
-                | Db9ScanKind::Db9ScanKindIndexRange
-                | Db9ScanKind::Db9ScanKindIndexBoundedRange
-                | Db9ScanKind::Db9ScanKindInList
-        ) {
+        if has_index_row_fetch {
             dest.set_tikv_coprocessor_executor_work_total_batch_index_scan(
                 dest.get_tikv_coprocessor_executor_work_total_batch_index_scan()
+                    + self.scanned_rows,
+            );
+            dest.set_tikv_coprocessor_executor_work_total_batch_table_scan(
+                dest.get_tikv_coprocessor_executor_work_total_batch_table_scan()
                     + self.scanned_rows,
             );
         } else {
@@ -374,6 +384,12 @@ where
         if !self.req.get_scan().get_require_row_fetch() {
             return Err(Error::Other(INDEX_SCAN_ROW_FETCH_REQUIRED.to_owned()));
         }
+        if self.req_ctx.context.get_isolation_level() != kvrpcpb::IsolationLevel::Si
+            || self.req_ctx.context.get_stale_read()
+            || self.req_ctx.context.get_replica_read()
+        {
+            return Err(Error::Other(INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY.to_owned()));
+        }
         find_index_info(&self.req)?;
         Ok(())
     }
@@ -460,20 +476,20 @@ where
                 fetch_row_from_store(row_fetch_store, &table_row_key)?
             };
         row_bytes.ok_or_else(|| {
-                let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
-                    .unwrap_or_default();
-                Error::Other(format!(
-                    "DB9 index entry resolved to missing table row for db_id={} table_id={} index_id={} index_key={} index_value={} pk_bytes={} row_key={} snapshot_row_key={}",
-                    self.req.get_db_id(),
-                    self.req.get_table().get_table_id(),
-                    self.req.get_scan().get_index_id(),
-                    hex::encode(index_key),
-                    hex::encode(index_value),
-                    hex::encode(&pk_bytes),
-                    hex::encode(&table_row_key),
-                    hex::encode(&snapshot_row_key),
-                ))
-            })
+            let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
+                .unwrap_or_default();
+            Error::Other(format!(
+                "{INDEX_SCAN_SOURCE_REGION_ROW_FETCH_FAILED}; db_id={} table_id={} index_id={} index_key={} index_value={} pk_bytes={} row_key={} snapshot_row_key={}",
+                self.req.get_db_id(),
+                self.req.get_table().get_table_id(),
+                self.req.get_scan().get_index_id(),
+                hex::encode(index_key),
+                hex::encode(index_value),
+                hex::encode(&pk_bytes),
+                hex::encode(&table_row_key),
+                hex::encode(&snapshot_row_key),
+            ))
+        })
     }
 }
 
@@ -512,7 +528,19 @@ where
         FindRegionResult::Found {
             region,
             role: StateRole::Leader,
-        } => region,
+        } => {
+            if let Some(original_region_id) = accessor.get_original_region_id() {
+                if region.get_id() != original_region_id {
+                    return Err(Error::Other(format!(
+                        "{INDEX_SCAN_CROSS_REGION_UNSUPPORTED}: original_region_id={} target_region_id={} row_key={}",
+                        original_region_id,
+                        region.get_id(),
+                        hex::encode(table_row_key),
+                    )));
+                }
+            }
+            region
+        }
         FindRegionResult::Found { region, role } => {
             return Err(Error::Other(format!(
                 "DB9 row fetch requires local leader region access for row_key={}, found role {:?} in region {}",
@@ -922,6 +950,7 @@ fn snapshot_scoped_txn_raw_key_leaves_unprefixed_snapshots_unchanged() {
 struct FixtureRegionStorageAccessor {
     raw_key: Vec<u8>,
     region: kvproto::metapb::Region,
+    original_region_id: Option<u64>,
     data: std::collections::BTreeMap<Key, Vec<u8>>,
 }
 
@@ -953,6 +982,10 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
                 .collect(),
         ))
     }
+
+    fn get_original_region_id(&self) -> Option<u64> {
+        self.original_region_id
+    }
 }
 
 #[cfg(test)]
@@ -978,6 +1011,7 @@ fn row_fetch_uses_region_storage_accessor() {
             id: 7,
             ..Default::default()
         },
+        original_region_id: Some(7),
         data,
     };
 
@@ -986,6 +1020,30 @@ fn row_fetch_uses_region_storage_accessor() {
 
     assert_eq!(snapshot_row_key, raw_key);
     assert_eq!(row_bytes, Some(b"row".to_vec()));
+}
+
+#[cfg(test)]
+#[test]
+fn row_fetch_rejects_cross_region_storage_accessor() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let accessor = FixtureRegionStorageAccessor {
+        raw_key: raw_key.clone(),
+        region: kvproto::metapb::Region {
+            id: 8,
+            ..Default::default()
+        },
+        original_region_id: Some(7),
+        data: Default::default(),
+    };
+
+    let err = futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("DB9 index scan does not support cross-region row fetch"),
+        "unexpected err: {}",
+        err
+    );
 }
 
 #[cfg(test)]
@@ -1807,7 +1865,7 @@ where
 
     fn collect_executor_inputs(&self, dest: &mut kvrpcpb::ExecutorInputs) {
         self.exec_stats.collect_executor_inputs(
-            self.req.get_scan().get_kind(),
+            self.uses_index_row_fetch(),
             self.req.has_selection(),
             dest,
         );
@@ -1815,7 +1873,7 @@ where
 
     fn collect_executor_iterations(&self) -> u64 {
         self.exec_stats
-            .executor_iterations(self.req.has_selection())
+            .executor_iterations(self.uses_index_row_fetch(), self.req.has_selection())
     }
 }
 

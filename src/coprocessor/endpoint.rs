@@ -3210,6 +3210,88 @@ mod tests {
     }
 
     #[test]
+    fn test_db9_index_scan_rejects_non_plain_local_si_context() {
+        let db_id = 19;
+        let table_id = 48;
+        let index_id = 3;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let range_start = db9_test_scope_raw_key(&engine, index_key.clone());
+        let range_end = db9_test_scope_raw_key(
+            &engine,
+            crate::coprocessor::db9::test_prefix_end(&index_key),
+        );
+
+        let build_req = || {
+            let mut dag = Db9DagRequest::default();
+            dag.set_codec_version(1);
+            dag.set_db_id(db_id);
+            dag.mut_table().set_table_id(table_id);
+            dag.mut_table()
+                .mut_columns()
+                .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+            dag.mut_table()
+                .mut_columns()
+                .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+            dag.mut_table()
+                .mut_indexes()
+                .push(db9_index(index_id, "name_idx", &["name"], false));
+            dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+            dag.mut_scan().set_index_id(index_id);
+            dag.mut_scan().set_require_row_fetch(true);
+            make_db9_unary_request(dag, range_start.clone(), range_end.clone())
+        };
+
+        let mut stale_req = build_req();
+        stale_req.mut_context().set_stale_read(true);
+        let stale_resp = block_on(copr.parse_and_handle_unary_request(stale_req, None));
+        assert!(
+            stale_resp
+                .get_other_error()
+                .contains("DB9 index scan row fetch only supports plain local SI requests"),
+            "unexpected stale_read error: {}",
+            stale_resp.get_other_error()
+        );
+
+        let mut replica_req = build_req();
+        replica_req.mut_context().set_replica_read(true);
+        let replica_resp = block_on(copr.parse_and_handle_unary_request(replica_req, None));
+        assert!(
+            replica_resp
+                .get_other_error()
+                .contains("DB9 index scan row fetch only supports plain local SI requests"),
+            "unexpected replica_read error: {}",
+            replica_resp.get_other_error()
+        );
+
+        let mut rc_req = build_req();
+        rc_req.mut_context().set_isolation_level(IsolationLevel::Rc);
+        let rc_resp = block_on(copr.parse_and_handle_unary_request(rc_req, None));
+        assert!(
+            rc_resp
+                .get_other_error()
+                .contains("DB9 index scan row fetch only supports plain local SI requests"),
+            "unexpected non-SI error: {}",
+            rc_resp.get_other_error()
+        );
+    }
+
+    #[test]
     fn test_db9_invalid_req_body() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let read_pool = ReadPool::from(build_read_pool_for_test(
@@ -3481,6 +3563,159 @@ mod tests {
             1
         );
         assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
+    }
+
+    #[test]
+    fn test_db9_index_scan_ru_v2_metrics_include_row_fetch() {
+        let db_id = 34;
+        let table_id = 44;
+        let index_id = 8;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(9),
+        ]);
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(9),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            10,
+            11,
+        );
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_require_row_fetch(true);
+        dag.set_selection(db9_bool_const_expr(true));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+
+        let ru_v2 = resp.get_exec_details_v2().get_ru_v2();
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_index_scan(),
+            1
+        );
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            1
+        );
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_selection(),
+            1
+        );
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 3);
+    }
+
+    #[test]
+    fn test_db9_index_scan_missing_source_region_row_fails_closed() {
+        let db_id = 35;
+        let table_id = 45;
+        let index_id = 9;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(11),
+        ]);
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_require_row_fetch(true);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("DB9 index scan source-region row fetch returned no row"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(
+            resp.get_other_error()
+                .contains("cross-region row fetch is unsupported"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
     }
 
     #[test]
