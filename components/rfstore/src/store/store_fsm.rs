@@ -301,6 +301,7 @@ impl RaftBatchSystem {
             raft_cpu_util_collector,
             resource_controller.get_transfer_leader_limiter().unwrap(),
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
+            ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,
         );
         assert!(workers.pd_worker.start(pd_runner));

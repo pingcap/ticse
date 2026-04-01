@@ -809,6 +809,8 @@ pub struct PdRunner {
     raft_cpu_collector: CpuUtilCollector,
     transfer_leader_limiter: TransferLeaderLimiter,
     skip_storage_size_metrics_threshold: u64,
+    #[allow(dead_code)]
+    enable_safe_point_v2: bool,
     fallback_to_legacy_gc_api: Arc<AtomicBool>,
     fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
     legacy_gc_api_watch_started: Arc<AtomicBool>,
@@ -863,6 +865,7 @@ impl PdRunner {
         raft_cpu_collector: CpuUtilCollector,
         transfer_leader_limiter: TransferLeaderLimiter,
         skip_storage_size_metrics_threshold: u64,
+        enable_safe_point_v2: bool,
         health_controller: HealthController,
     ) -> PdRunner {
         // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
@@ -910,6 +913,7 @@ impl PdRunner {
             raft_cpu_collector,
             transfer_leader_limiter,
             skip_storage_size_metrics_threshold,
+            enable_safe_point_v2,
             fallback_to_legacy_gc_api: Arc::new(AtomicBool::new(false)),
             fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
@@ -1866,14 +1870,17 @@ impl PdRunner {
                     fallback_to_legacy_gc_api_start_time
                         .store(UnixSecs::now().into_inner(), Ordering::Release);
                     let first_fallback = !fallback_to_legacy_gc_api.swap(true, Ordering::AcqRel);
-                    let watch_started = legacy_gc_api_watch_started.swap(true, Ordering::AcqRel);
-                    if !watch_started {
-                        // Start the watching loop if not started yet. For simplicity, never stop it
-                        // until restarting the node.
-                        let pd_client = pd_client.clone();
-                        remote.spawn(async move {
-                            pd_client.watch_gc_safepoint_v2().await;
-                        });
+                    if self.enable_safe_point_v2 {
+                        let watch_started =
+                            legacy_gc_api_watch_started.swap(true, Ordering::AcqRel);
+                        if !watch_started {
+                            // Start the watching loop if not started yet. For simplicity, never
+                            // stop it until restarting the node.
+                            let pd_client = pd_client.clone();
+                            remote.spawn(async move {
+                                pd_client.watch_gc_safepoint_v2().await;
+                            });
+                        }
                     }
                     warn!(
                         "GetAllKeyspacesGCStates not supported by the current PD server, fallback to legacy GC API path";
