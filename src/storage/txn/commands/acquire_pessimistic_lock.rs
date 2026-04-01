@@ -73,10 +73,10 @@ impl CommandExt for AcquirePessimisticLock {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
-        if self.allow_lock_with_conflict && self.keys.len() > 1 {
-            // Currently multiple keys with `allow_lock_with_conflict` set is not supported.
+        if self.allow_lock_with_conflict {
+            // Fair locking (allow_lock_with_conflict) is not supported on cloud-engine.
             return Err(Error::from(ErrorInner::Other(box_err!(
-                "multiple keys in a single request with allowed_lock_with_conflict set is not allowed"
+                "allow_lock_with_conflict is not supported on cloud-engine"
             ))));
         }
 

@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    any::Any,
     collections::BTreeMap,
     fmt::Display,
     path::{Path, PathBuf},
@@ -13,7 +12,7 @@ use chrono::Utc;
 use futures::{TryStreamExt, stream::FuturesUnordered};
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
-    dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
+    dfs::{DFSConfig, Dfs, FileType, OverlaidFs, new_dfs_from_config},
     util::TxnFileRefPropertyHelper,
 };
 use kvenginepb::{ChangeSet, FileRef, PackedBackup};
@@ -115,8 +114,8 @@ pub fn pack_backup_with_cfg(
 
 pub struct PackEnv {
     pub pd_client: Arc<dyn PdClient>,
-    pub dfs: Arc<S3Fs>,
-    pub tmpfs: Arc<S3Fs>,
+    pub dfs: Arc<dyn Dfs>,
+    pub tmpfs: Arc<dyn Dfs>,
     pub offline: bool,
 
     pub work_path: PathBuf,
@@ -154,12 +153,7 @@ impl PackContext {
     }
 
     pub fn create_from_config(config: &PackConfig) -> Result<Self> {
-        if config.dfs.backend == "azure" {
-            return Err(Error::Incompatible(
-                "Packing backup from Azure DFS is not supported yet.".to_string(),
-            ));
-        }
-        let dfs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
+        let dfs = new_dfs_from_config(config.dfs.clone());
         let hnd = dfs.get_runtime().handle();
 
         let (backup_meta, archive_reader) =
@@ -209,7 +203,7 @@ impl PackContext {
             &tmpfs_config.prefix,
             &format!("native/{}/new_tables", config.backup_name),
         );
-        let tmpfs = Arc::new(S3Fs::new_from_config(tmpfs_config));
+        let tmpfs = new_dfs_from_config(tmpfs_config);
 
         let env = PackEnv {
             pd_client,
@@ -314,7 +308,7 @@ impl PackContext {
             }
             size
         });
-        packed.set_content_bucket(self.dfs.base_fs().get_bucket());
+        packed.set_content_bucket(self.dfs.base_fs().get_storage_name());
         // Note: we need to get the actual size from the backup meta after they were
         // added. This size is probably not accurate.
         packed.set_engine_size(self.cluster.get_kvengine().size());
@@ -385,7 +379,7 @@ impl PackContext {
                 output_path.clone(),
             )
             .await?;
-        let abs_output_path = format!("{}/{}", self.dfs.base_fs().get_bucket(), output_path);
+        let abs_output_path = format!("{}/{}", self.dfs.base_fs().get_storage_name(), output_path);
         Ok((abs_output_path, manifest))
     }
 }
@@ -402,9 +396,9 @@ impl MigratePackEnv {
     }
 
     pub fn bucket(&self) -> String {
-        let any = self.dfs.as_ref() as &dyn Any;
-        if let Some(s3fs) = any.downcast_ref::<S3Fs>() {
-            return s3fs.get_bucket();
+        let name = self.dfs.get_storage_name();
+        if !name.is_empty() {
+            return name;
         }
         self.packed.content_bucket.clone()
     }
