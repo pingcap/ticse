@@ -184,6 +184,7 @@ impl CloudTestSuiteBuilder {
     pub fn new() -> CloudTestSuiteBuilder {
         CloudTestSuiteBuilder {
             cfg_fun: Box::new(|_id, cfg| {
+                cfg.cdc.enable = true;
                 cfg.storage.check_backup_ts = false;
             }),
             num_nodes: 1,
@@ -196,7 +197,11 @@ impl CloudTestSuiteBuilder {
     where
         F: Fn(u16, &mut TikvConfig) + 'static,
     {
-        self.cfg_fun = Box::new(f);
+        let prev = self.cfg_fun;
+        self.cfg_fun = Box::new(move |id, cfg| {
+            prev(id, cfg);
+            f(id, cfg);
+        });
         self
     }
 
@@ -255,7 +260,7 @@ impl CloudTestSuiteBuilder {
                         if res.is_err() {
                             // TODO? (if needed): save `tx` and provide a method to manually refresh the new started nodes.
                             warn!("!!!!!! now the test framework losts all extra tracking to a node after its restart.\
-                                packet filters, endpoints references, etc. won't work for this node then."; 
+                                packet filters, endpoints references, etc. won't work for this node then.";
                                 "node_id" => i);
                         }
                         let mut updated_cfg = CdcConfig::default();
@@ -279,7 +284,7 @@ impl CloudTestSuiteBuilder {
         let mut send_filters = HashMap::default();
         let mut recv_filters = HashMap::default();
         for _ in 0..self.num_nodes {
-            let (id, sched, cm, ob, sf, rf) = rx.recv().unwrap();
+            let (id, sched, cm, ob, sf, rf) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let store_id = svc_ext.cluster.get_store_id(id);
             endpoints.insert(store_id, sched);
             obs.insert(store_id, ob);
@@ -806,6 +811,7 @@ impl TestSuite {
     }
 
     pub fn cfg_for_cdc(cfg: &mut TikvConfig) {
+        cfg.cdc.enable = true;
         // Increase the Raft tick interval to make this test case running reliably.
         configure_for_lease_read_cfg(cfg, Some(100), None);
         // Disable background renew to make timestamp predictable.
