@@ -1344,7 +1344,7 @@ fn response_batch_commands_request<F, T>(
         let cleanup_inflight = || {
             if stream_inflight_requests
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                    count.checked_sub(1)
+                    if count > 0 { Some(count - 1) } else { None }
                 })
                 .is_ok()
             {
