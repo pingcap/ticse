@@ -2,6 +2,7 @@
 #![feature(let_chains)]
 #![feature(box_patterns)]
 
+mod bootstrap;
 mod error;
 mod manifest;
 mod metrics;
@@ -114,6 +115,10 @@ macro_rules! try_force_stop_err {
 // Used to check whether the Raft log is committed.
 const QUORUM_SIZE: u8 = 2;
 
+const MANIFEST_DIR_NAME: &str = "manifest";
+const MERGED_DIR_NAME: &str = "merged";
+const MERGED_STALE_DIR_NAME: &str = "merged.stale";
+
 const ALL_KV_ENGINE_META_KEYS: &[&[u8]] = &[
     rfengine::KV_ENGINE_META_KEY,
     rfengine::KV_ENGINE_META_DIFF_KEY,
@@ -131,6 +136,20 @@ pub struct MergedEngineContext {
 
     #[allow(dead_code)]
     pub force_stop: ForceStop, // For test purpose.
+}
+
+impl MergedEngineContext {
+    fn manifest_dir(&self) -> PathBuf {
+        self.local_dir.join(MANIFEST_DIR_NAME)
+    }
+
+    fn merged_dir(&self) -> PathBuf {
+        self.local_dir.join(MERGED_DIR_NAME)
+    }
+
+    fn merged_stale_dir(&self) -> PathBuf {
+        self.local_dir.join(MERGED_STALE_DIR_NAME)
+    }
 }
 
 /// Policy for selecting pinned shards in lazy shard loading mode.
@@ -532,7 +551,18 @@ impl MergedEngine {
         backup_meta: Option<ClusterBackupMeta>,
         init_opts: MergedEngineInitOpts,
     ) -> Result<Self> {
-        let merged_dir = ctx.local_dir.join("merged");
+        let manifest_dir = ctx.manifest_dir();
+        let mut manifest = box_try!(Manifest::open(&manifest_dir));
+        let is_bootstrap = manifest.store_progresses.is_empty();
+        let merged_dir = ctx.merged_dir();
+        if is_bootstrap && box_try!(merged_dir.try_exists()) {
+            let merged_stale_dir = ctx.merged_stale_dir();
+            box_try!(bootstrap::reset_merged_dir_on_bootstrap(
+                &merged_dir,
+                &merged_stale_dir,
+            ));
+        }
+
         let mut merged_cfg = rfengine::RfEngineConfig::default();
         merged_cfg.disable_rlog_offloading();
         let raft = box_try!(RfEngine::open(
@@ -556,9 +586,7 @@ impl MergedEngine {
             rfengine::save_store_ident(&raft, &store_ident);
         }
         raft.set_engine_id(merged_store_id);
-        let manifest_dir = ctx.local_dir.join("manifest");
-        let mut manifest = box_try!(Manifest::open(&manifest_dir));
-        let (mut region_progresses, tombstone_regions) = if manifest.store_progresses.is_empty() {
+        let (mut region_progresses, tombstone_regions) = if is_bootstrap {
             let (region_progresses, store_progresses, backup_meta) =
                 box_try!(Self::recover_from_backup(&ctx, backup_meta, &raft));
             manifest.store_progresses = store_progresses;
@@ -1745,7 +1773,7 @@ impl MergedEngine {
         self.sync_merged_for_regions(ctx, &updated_regions)?;
         self.handle_prepared_msgs(ctx);
         self.remove_dependents(ctx, &mut updated_regions);
-        self.update_progress_and_truncate(&updated_regions, ctx.raft_wb);
+        self.update_progress_and_truncate(&updated_regions, ctx.raft_wb)?;
         self.destroy_regions(ctx);
         if !ctx.raft_wb.is_empty() {
             try_force_stop_err!(self);
@@ -2172,7 +2200,11 @@ impl MergedEngine {
         progress.persist_progress.update(log_idx, affect_memtable);
     }
 
-    fn update_progress_and_truncate(&mut self, regions: &HashSet<u64>, raft_wb: &mut WriteBatch) {
+    fn update_progress_and_truncate(
+        &mut self,
+        regions: &HashSet<u64>,
+        raft_wb: &mut WriteBatch,
+    ) -> Result<()> {
         for &region_id in regions {
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(self.merged_store_id(), IdVer::new(region_id, 0));
@@ -2192,7 +2224,13 @@ impl MergedEngine {
                 tag, synced_index, truncate_raft_log;
                 "truncate_idx" => truncate_index,
             );
+
+            if raft_wb.estimated_size() > self.ctx.config.raft_write_batch_size.0 as usize {
+                try_force_stop_err!(self);
+                self.raft.write(mem::take(raft_wb)).expect("raft write");
+            }
         }
+        Ok(())
     }
 
     fn truncate_region_raft_log(
