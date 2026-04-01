@@ -65,7 +65,9 @@ use crate::{
         config_manager::CopConfigManager,
         interceptors::*,
         metrics::*,
-        remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
+        remote_dispatcher::{
+            RemoteContext, RemoteRequest, try_remote_dag_handler, try_remote_db9_handler,
+        },
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
         *,
@@ -455,9 +457,18 @@ impl<E: Engine> Endpoint<E> {
 
                 let scan_limiter = self.build_scan_limiter(&req_ctx);
                 let quota_limiter = self.quota_limiter.clone();
+                let remote_ctx = self.remote_ctx.clone();
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
+                    if let Some(handler) =
+                        try_remote_db9_handler(snap.get_kvengine_snap(), &db9, req_ctx, remote_ctx)
+                    {
+                        with_tls_tracker(|tracker| {
+                            tracker.req_info.is_remote = true;
+                        });
+                        return Ok(handler);
+                    }
                     let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
                         req_ctx.clone(),
                         region_info_accessor.clone(),
@@ -4568,6 +4579,57 @@ mod tests {
             responses[0]
                 .get_other_error()
                 .contains(crate::coprocessor::db9::STREAMING_DB9_DAG_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn test_db9_request_uses_remote_cop_when_configured() {
+        let db_id = 21;
+        let table_id = 51;
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let row_key =
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes);
+        put_db9_committed_row(
+            &mut engine,
+            row_key,
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(7),
+            ]),
+            120,
+            121,
+        );
+
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(
+            String::new(),
+            "%%%invalid-db9-remote-uri%%%".to_owned(),
+            0,
+            1,
+            Duration::from_millis(1),
+        );
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().contains("invalid"),
+            "unexpected DB9 remote error: {}",
+            resp.get_other_error()
         );
     }
 
