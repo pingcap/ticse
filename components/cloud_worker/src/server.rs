@@ -43,7 +43,7 @@ use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
     coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
+        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
         remote_dispatcher::decode_remote_cop_request,
     },
     server::status_server::StatusServer,
@@ -694,7 +694,7 @@ async fn handle_remote_coprocessor_internal(
     );
 
     match req_type {
-        REQ_TYPE_DAG => {
+        REQ_TYPE_DAG | REQ_TYPE_DB9_DAG => {
             REMOTE_COPR_DAG_REQ_COUNTER.inc();
             REMOTE_COPR_DAG_RESP_SIZE.inc_by(response.data.len() as u64);
         }
@@ -735,6 +735,7 @@ pub fn get_cop_req_tag(cop_req: &kvproto::coprocessor::Request) -> String {
     let req_type = cop_req.get_tp();
     let req_type_str = match req_type {
         REQ_TYPE_DAG => "dag".to_string(),
+        REQ_TYPE_DB9_DAG => "db9_dag".to_string(),
         REQ_TYPE_ANALYZE => "analyze".to_string(),
         REQ_TYPE_CHECKSUM => "checksum".to_string(),
         _ => "".to_string(),
@@ -782,4 +783,23 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
         .split(',')
         .map(|s| s.trim())
         .any(|s| s == "gzip" || s.starts_with("gzip;"))
+}
+
+#[cfg(test)]
+mod tests {
+    use kvproto::coprocessor::Request;
+
+    use super::*;
+
+    #[test]
+    fn test_get_cop_req_tag_formats_db9_requests() {
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_start_ts(42);
+        req.mut_context().keyspace_id = 7;
+        req.mut_context().set_region_id(9);
+        req.mut_context().mut_region_epoch().set_version(11);
+
+        assert_eq!(get_cop_req_tag(&req), "db9_dag ks7:9:11:42");
+    }
 }
