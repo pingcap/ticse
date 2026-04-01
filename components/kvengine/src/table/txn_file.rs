@@ -1622,7 +1622,7 @@ impl TxnChunkBuilder {
         for i in 0..num_entries {
             self.data_buf.put_u32_le(entry_offset);
             let key = self.block.tmp_keys.get_entry(i);
-            let val: &[u8] = self.block.tmp_vals.get_entry(i);
+            let val = self.block.tmp_vals.get_entry(i);
             entry_offset += (2 + key.len() + entry_op_len + val.len() - common_prefix_len) as u32;
         }
         self.data_buf.put_u32_le(entry_offset);

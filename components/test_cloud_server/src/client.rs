@@ -315,7 +315,7 @@ impl Clone for ClusterClient {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Copy, Clone)]
 pub struct PrewriteExt {
     pub resolve_lock: bool,
     pub lock_ttl: Duration,
@@ -405,8 +405,8 @@ impl ClusterClient {
         }
 
         let start_ts = *options.start_ts.get_or_insert_with(|| self.get_ts());
-        // the initial value is false, this is the same as the impl in client-go.
-        let is_txn_file = Arc::new(AtomicBool::new(false));
+        let mut txn = self.begin_transaction(options.start_ts);
+        let primary_region_prewrite_finished = txn.primary_region_prewrite_finished.clone();
         let lock_ttl = Duration::from_secs(20);
         let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
 
@@ -419,7 +419,7 @@ impl ClusterClient {
                 start_ts,
                 for_update_ts,
                 lock_ttl,
-                is_txn_file.clone(),
+                primary_region_prewrite_finished.clone(),
                 hb_rx,
             )?;
             pessi_actions =
@@ -432,10 +432,6 @@ impl ClusterClient {
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
-        if options.write_method == TxnWriteMethod::FileBased {
-            is_txn_file.store(true, Ordering::Release);
-        }
-        let mut txn = self.begin_transaction(options.start_ts);
         let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
         let mut prewrite_ext = PrewriteExt::default();
         if let Some(ts) = options.for_update_ts {
@@ -536,63 +532,7 @@ impl ClusterClient {
         G: Fn(usize) -> Vec<u8>,
     {
         let start_ts = *options.start_ts.get_or_insert_with(|| self.get_ts());
-
-        let mut mutations = vec![];
-        for i in rng {
-            let mut m = Mutation::default();
-            m.set_op(Op::Put);
-            m.set_key(gen_key(i));
-            m.set_value(gen_val(i));
-            mutations.push(m)
-        }
-        if let Some(gen_index) = options.gen_index.as_ref() {
-            let index_kv = gen_index(start_ts.into_inner(), &mutations);
-            for (key, value) in index_kv {
-                mutations.push(Mutation {
-                    op: Op::Put,
-                    key,
-                    value,
-                    ..Default::default()
-                });
-            }
-
-            mutations.sort_by(|a, b| a.key.cmp(&b.key));
-        }
-
-        let first = mutations.first().unwrap().clone();
-        let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
-        let no_verify = options.no_verify;
-        let put_time = Instant::now();
-        let commit_ts = self.prewrite_and_commit(mutations, options, PrewriteExt::default())?;
-
-        if !no_commit && !no_verify {
-            self.verify_key_value(
-                first.get_key(),
-                Some(first.get_value()),
-                commit_ts.into_inner(),
-                put_time,
-                &RequestOptions::default(),
-            )?;
-        }
-        Ok(commit_ts)
-    }
-
-    pub fn try_put_kv_pessimistic<R, F, G>(
-        &mut self,
-        rng: R,
-        gen_key: F,
-        gen_val: G,
-        mut options: MutateOptions,
-    ) -> Result<TimeStamp /* commit_ts */>
-    where
-        R: IntoIterator<Item = usize>,
-        F: Fn(usize) -> Vec<u8>,
-        G: Fn(usize) -> Vec<u8>,
-    {
-        let start_ts = *options.start_ts.get_or_insert_with(|| self.get_ts());
-        let for_update_ts = *options.for_update_ts.get_or_insert_with(|| self.get_ts());
-        assert!(options.for_update_ts.unwrap() > options.start_ts.unwrap());
-        let lock_ttl = Duration::from_secs(20);
+        let for_update_ts = options.for_update_ts;
 
         let mut mutations = vec![];
         for i in rng {
@@ -630,29 +570,32 @@ impl ClusterClient {
                 }
             }
         }
-
-        let mut txn = self.begin_transaction(Some(start_ts));
         assert!(!lock_keys.is_empty());
-        // the initial value is false, this is the same as the impl in client-go.
-        let primary_prewrite_finished = txn.primary_region_prewrite_finished.clone();
+        let lock_ttl = Duration::from_secs(20);
+        let mut txn = self.begin_transaction(Some(start_ts));
         let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
-        self.do_pessimistic_lock_keys(
-            &lock_keys,
-            start_ts,
-            for_update_ts,
-            lock_ttl,
-            primary_prewrite_finished.clone(),
-            hb_rx,
-        )?;
+        if let Some(update_ts) = for_update_ts {
+            // the initial value is false, this is the same as the impl in client-go.
+            let primary_prewrite_finished = txn.primary_region_prewrite_finished.clone();
+            self.do_pessimistic_lock_keys(
+                &lock_keys,
+                start_ts,
+                update_ts,
+                lock_ttl,
+                primary_prewrite_finished.clone(),
+                hb_rx,
+            )?;
+        }
 
         let first = mutations.first().unwrap().clone();
         let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
         let no_verify = options.no_verify;
         let put_time = Instant::now();
         let mut prewrite_ext = PrewriteExt::default();
-        prewrite_ext.lock_ttl = lock_ttl;
-        prewrite_ext.for_update_ts = for_update_ts;
-
+        if let Some(update_ts) = for_update_ts {
+            prewrite_ext.lock_ttl = lock_ttl;
+            prewrite_ext.for_update_ts = update_ts;
+        }
         let commit_ts = self.prewrite_pessimistic_and_commit(
             mutations,
             pessimistic_actions,
@@ -738,7 +681,7 @@ impl ClusterClient {
         rng: R,
         gen_key: F,
         gen_val: G,
-        options: MutateOptions,
+        mut options: MutateOptions,
         is_pessimistic: bool,
     ) -> Result<TimeStamp /* commit_ts */>
     where
@@ -747,10 +690,10 @@ impl ClusterClient {
         G: Fn(usize) -> Vec<u8>,
     {
         if is_pessimistic {
-            self.try_put_kv_pessimistic(rng, gen_key, gen_val, options)
-        } else {
-            self.try_put_kv(rng, gen_key, gen_val, options)
+            options.start_ts.get_or_insert_with(|| self.get_ts());
+            options.for_update_ts.get_or_insert_with(|| self.get_ts());
         }
+        self.try_put_kv(rng, gen_key, gen_val, options)
     }
 
     pub fn prewrite_and_commit(
