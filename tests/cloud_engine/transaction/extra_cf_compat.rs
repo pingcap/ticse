@@ -223,9 +223,14 @@ fn test_extra_cf_get_extra_backward_compatible_rollback() {
 
     let snapshot = engine.get_snap_access(shard_id).unwrap();
     let mut reader = CloudReader::new(snapshot, false);
-    let (ts, write) = reader
-        .get_extra(&Key::from_raw(&raw_key), TimeStamp::new(start_ts))
-        .expect("rollback extra record should be found via fallback");
+    let record = reader
+        .get_txn_commit_record(&Key::from_raw(&raw_key), TimeStamp::new(start_ts))
+        .expect("extra lookup succeeds");
+
+    let (ts, write) = match record {
+        TxnCommitRecord::SingleRecord { commit_ts, write } => (commit_ts, write),
+        _ => panic!("unexpected txn commit record: {:?}", record),
+    };
 
     // For rollback records, get_extra returns (start_ts, Rollback).
     assert_eq!(ts.into_inner(), start_ts);
