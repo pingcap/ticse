@@ -423,7 +423,7 @@ fn test_not_leader_read_lease() {
 /// 3. Put a key and get the latest applied index.
 /// 4. Propose another read index request.
 /// 5. Remove the filter and check whether the latter read index is greater than
-/// applied index.
+///    applied index.
 ///
 /// In previous implementation, these two read index request will be batched and
 /// will get the same read index which breaks the correctness because the latter

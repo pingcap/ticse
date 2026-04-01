@@ -5,7 +5,6 @@ use std::{
     sync::{Arc, Mutex, RwLock, atomic::*, mpsc::Sender},
     thread, time,
     time::Duration,
-    usize,
 };
 
 use collections::{HashMap, HashSet};
@@ -762,7 +761,7 @@ impl Filter for LeadingDuplicatedSnapshotFilter {
         let mut to_send = vec![];
         for msg in msgs.drain(..) {
             if msg.get_message().get_msg_type() == MessageType::MsgSnapshot && !stale {
-                if last_msg.as_ref().map_or(false, |l| l != &msg) {
+                if last_msg.as_ref().is_some_and(|l| l != &msg) {
                     to_send.push(last_msg.take().unwrap());
                     if self.together {
                         to_send.push(msg);

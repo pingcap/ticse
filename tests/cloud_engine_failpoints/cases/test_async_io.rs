@@ -25,9 +25,12 @@ fn test_rfstore_async_io_commit_without_leader_persist() {
     fail::cfg(raft_before_save_on_store_1_fp, "pause").unwrap();
 
     for i in 2..10 {
-        let _ = cluster
-            .async_put(format!("k{}", i).as_bytes(), b"v1")
-            .unwrap();
+        let _ = tikv_util::future::block_on_timeout(
+            cluster
+                .async_put(format!("k{}", i).as_bytes(), b"v1")
+                .unwrap(),
+            std::time::Duration::from_secs(5),
+        );
     }
 
     // Although leader cannot persist entries, followers can still commit them.

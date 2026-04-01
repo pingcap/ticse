@@ -687,7 +687,7 @@ fn test_merge_with_slow_promote() {
 /// - A (-∞, k2), B [k2, +∞) on store 1,2,4
 /// - store 4 is isolated
 /// - B merge to A (target peer A is not created on store 4. It‘s just exist
-/// logically)
+///   logically)
 /// - A split => C (-∞, k3), A [k3, +∞)
 /// - Then network recovery
 // No v2, it requires all peers to be available to check trim status.

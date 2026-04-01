@@ -9,10 +9,7 @@ use std::{
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
-use rfstore::{
-    Result,
-    store::{Callback, WriteResponse},
-};
+use rfstore::store::{Callback, WriteResponse};
 use test_pd_client::PdClientExt;
 use test_raftstore::{
     find_peer, new_admin_request, new_get_cmd, new_peer, new_request, peer_on_store, sleep_ms,
@@ -756,21 +753,6 @@ fn test_catch_up_peers_after_split() {
     // Ensure new split region has no pending peers.
     for p in right_region.get_peers() {
         assert!(!pending_peers.contains_key(&p.id))
-    }
-}
-
-// A filter that disable read index by heartbeat.
-#[derive(Clone)]
-struct EraseHeartbeatContext;
-
-impl Filter for EraseHeartbeatContext {
-    fn before(&self, msgs: &mut Vec<RaftMessage>) -> Result<()> {
-        for msg in msgs {
-            if msg.get_message().get_msg_type() == MessageType::MsgHeartbeat {
-                msg.mut_message().clear_context();
-            }
-        }
-        Ok(())
     }
 }
 
