@@ -12,8 +12,9 @@ use crate::{
     childkey::ChildKey,
     partition_meta::{Level, PartitionKey, PartitionMetadata},
     quantize::rabitq::{
-        LeafValueRabitqDecodedRef, LeafValueRabitqRef, RabitqQueryContext,
-        estimate_distance_and_bound, extend_leaf_signed_mags,
+        LeafValueRabitqDecodedRef, LeafValueRabitqRef, RabitqQueryContext, dot_f32_i8_x2,
+        estimate_distance_and_bound, estimate_distance_and_bound_with_dot_sum,
+        extend_leaf_signed_mags,
     },
     search_set::{SearchResult, SearchSet},
     vector::{measure_distance, norm},
@@ -36,6 +37,93 @@ pub const MAX_PARTITION_SIZE: u32 = 8192;
 // candidate counter exact.
 const LEAF_SEARCH_DURATION_SAMPLE_MASK: u64 = 0xff; // 1/256
 static LEAF_SEARCH_DURATION_SAMPLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// Leaf search computes distances for every vector, but most candidates are
+// dropped before they ever matter globally. Keep only child indexes here so
+// the hot path avoids cloning `Bytes` for losers.
+#[derive(Clone, Debug, PartialEq)]
+struct LeafSearchCandidate {
+    child_idx: usize,
+    query_distance: f64,
+    error_bound: f64,
+    centroid_distance: f64,
+}
+
+impl LeafSearchCandidate {
+    fn compare(&self, other: &Self, child_keys: &[ChildKey]) -> std::cmp::Ordering {
+        match self.query_distance.total_cmp(&other.query_distance) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+
+        match self.error_bound.total_cmp(&other.error_bound) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+
+        child_keys[self.child_idx].compare(&child_keys[other.child_idx])
+    }
+}
+
+// `/vector_search` does not request centroid distances. Keep the default leaf
+// candidate struct smaller on that path so we write less per scanned vector.
+#[derive(Clone, Debug, PartialEq)]
+struct LeafSearchCandidateNoCentroid {
+    child_idx: usize,
+    query_distance: f64,
+    error_bound: f64,
+}
+
+impl LeafSearchCandidateNoCentroid {
+    fn compare(&self, other: &Self, child_keys: &[ChildKey]) -> std::cmp::Ordering {
+        match self.query_distance.total_cmp(&other.query_distance) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+
+        match self.error_bound.total_cmp(&other.error_bound) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+
+        child_keys[self.child_idx].compare(&child_keys[other.child_idx])
+    }
+}
+
+fn prune_leaf_search_candidates(
+    candidates: &mut Vec<LeafSearchCandidate>,
+    child_keys: &[ChildKey],
+    max_results: usize,
+) {
+    if max_results == 0 {
+        candidates.clear();
+        return;
+    }
+
+    if candidates.len() > max_results {
+        candidates.select_nth_unstable_by(max_results, |a, b| a.compare(b, child_keys));
+        candidates.truncate(max_results);
+    }
+    // The retained set is all the caller needs here. `SearchSet` re-sorts after
+    // merging candidates across partitions, so per-partition output order does
+    // not affect correctness.
+}
+
+fn prune_leaf_search_candidates_without_centroid(
+    candidates: &mut Vec<LeafSearchCandidateNoCentroid>,
+    child_keys: &[ChildKey],
+    max_results: usize,
+) {
+    if max_results == 0 {
+        candidates.clear();
+        return;
+    }
+
+    if candidates.len() > max_results {
+        candidates.select_nth_unstable_by(max_results, |a, b| a.compare(b, child_keys));
+        candidates.truncate(max_results);
+    }
+}
 
 #[inline]
 fn should_sample_leaf_search_durations() -> bool {
@@ -407,92 +495,267 @@ impl Partition {
                 }
 
                 let query_ctx = RabitqQueryContext::new(distance_metric, query_vector);
-                let centroid_ctx = if include_centroid_distances
-                    && matches!(
-                        distance_metric,
-                        DistanceMetric::L2Squared | DistanceMetric::InnerProduct
-                    ) {
-                    Some(RabitqQueryContext::new(distance_metric, centroid))
-                } else {
-                    None
-                };
-                let centroid_norm = if include_centroid_distances
-                    && matches!(distance_metric, DistanceMetric::Cosine)
-                {
-                    Some(norm(centroid))
-                } else {
-                    None
-                };
-                let centroid_dot_ctx = if include_centroid_distances
-                    && matches!(distance_metric, DistanceMetric::Cosine)
-                {
-                    Some(RabitqQueryContext::new(
-                        DistanceMetric::InnerProduct,
-                        centroid,
-                    ))
-                } else {
-                    None
-                };
-
                 let record_durations = should_sample_leaf_search_durations();
                 let leaf_search_start = record_durations.then(Instant::now);
                 let mut scanned = 0usize;
-                for (idx, child_key) in self.child_keys.iter().enumerate() {
-                    if let Some(ref match_key) = match_key {
-                        match child_key {
-                            ChildKey::VectorKey(bytes) if bytes.as_ref() == match_key.as_ref() => {}
-                            _ => continue,
-                        }
-                    }
 
-                    let leaf_value = leaf.value(idx);
-                    let (query_distance, error_bound) =
-                        estimate_distance_and_bound(&query_ctx, &leaf_value);
-
-                    let centroid_distance = if include_centroid_distances {
-                        match distance_metric {
-                            DistanceMetric::Cosine => {
-                                let centroid_norm =
-                                    centroid_norm.expect("centroid_norm must be computed");
-                                let centroid_dot_ctx = centroid_dot_ctx
-                                    .as_ref()
-                                    .expect("centroid_dot_ctx must be computed");
-                                let x_norm = (leaf_value.rough_bias as f64).max(0.0).sqrt();
-                                if centroid_norm == 0.0 || x_norm == 0.0 {
-                                    1.0
-                                } else {
-                                    let (dot_dist, _dot_bound) =
-                                        estimate_distance_and_bound(centroid_dot_ctx, &leaf_value);
-                                    let dot_hat = -dot_dist;
-                                    let cosine_dist = 1.0 - dot_hat / (centroid_norm * x_norm);
-                                    cosine_dist.clamp(0.0, 2.0)
+                if !include_centroid_distances {
+                    if match_key.is_some() {
+                        for (idx, child_key) in self.child_keys.iter().enumerate() {
+                            if let Some(ref match_key) = match_key {
+                                match child_key {
+                                    ChildKey::VectorKey(bytes)
+                                        if bytes.as_ref() == match_key.as_ref() => {}
+                                    _ => continue,
                                 }
                             }
-                            _ => {
-                                let centroid_ctx =
-                                    centroid_ctx.as_ref().expect("centroid_ctx must be present");
-                                let (dist, _bound) =
-                                    estimate_distance_and_bound(centroid_ctx, &leaf_value);
-                                dist
-                            }
+
+                            let leaf_value = leaf.value(idx);
+                            let (query_distance, error_bound) =
+                                estimate_distance_and_bound(&query_ctx, &leaf_value);
+
+                            search_set.add(SearchResult {
+                                query_distance,
+                                error_bound,
+                                centroid_distance: 0.0,
+                                parent_partition_key: partition_key,
+                                child_key: child_key.clone(),
+                                vector: None,
+                            });
+
+                            scanned = scanned.saturating_add(1);
+                            break;
                         }
                     } else {
-                        0.0
-                    };
+                        let max_results = search_set.max_results_limit();
+                        let mut leaf_candidates =
+                            Vec::<LeafSearchCandidateNoCentroid>::with_capacity(
+                                self.child_keys.len(),
+                            );
+                        let query = query_vector.data();
+                        let mut idx = 0usize;
+                        while idx + 2 <= self.child_keys.len() {
+                            let leaf_value0 = leaf.value(idx);
+                            let leaf_value1 = leaf.value(idx + 1);
+                            let (dot0, dot1) = dot_f32_i8_x2(
+                                query,
+                                leaf_value0.signed_mags,
+                                leaf_value1.signed_mags,
+                            );
 
-                    let result = SearchResult {
-                        query_distance,
-                        error_bound,
-                        centroid_distance,
-                        parent_partition_key: partition_key,
-                        child_key: child_key.clone(),
-                        vector: None,
-                    };
-                    search_set.add(result);
+                            let (query_distance0, error_bound0) =
+                                estimate_distance_and_bound_with_dot_sum(
+                                    &query_ctx,
+                                    &leaf_value0,
+                                    dot0,
+                                );
+                            leaf_candidates.push(LeafSearchCandidateNoCentroid {
+                                child_idx: idx,
+                                query_distance: query_distance0,
+                                error_bound: error_bound0,
+                            });
 
-                    scanned = scanned.saturating_add(1);
+                            let (query_distance1, error_bound1) =
+                                estimate_distance_and_bound_with_dot_sum(
+                                    &query_ctx,
+                                    &leaf_value1,
+                                    dot1,
+                                );
+                            leaf_candidates.push(LeafSearchCandidateNoCentroid {
+                                child_idx: idx + 1,
+                                query_distance: query_distance1,
+                                error_bound: error_bound1,
+                            });
+
+                            scanned = scanned.saturating_add(2);
+                            idx += 2;
+                        }
+
+                        if idx < self.child_keys.len() {
+                            let leaf_value = leaf.value(idx);
+                            let (query_distance, error_bound) =
+                                estimate_distance_and_bound(&query_ctx, &leaf_value);
+                            leaf_candidates.push(LeafSearchCandidateNoCentroid {
+                                child_idx: idx,
+                                query_distance,
+                                error_bound,
+                            });
+                            scanned = scanned.saturating_add(1);
+                        }
+
+                        prune_leaf_search_candidates_without_centroid(
+                            &mut leaf_candidates,
+                            &self.child_keys,
+                            max_results,
+                        );
+                        for candidate in leaf_candidates {
+                            search_set.add(SearchResult {
+                                query_distance: candidate.query_distance,
+                                error_bound: candidate.error_bound,
+                                centroid_distance: 0.0,
+                                parent_partition_key: partition_key,
+                                child_key: self.child_keys[candidate.child_idx].clone(),
+                                vector: None,
+                            });
+                        }
+                    }
+                } else {
+                    let centroid_ctx = if matches!(
+                        distance_metric,
+                        DistanceMetric::L2Squared | DistanceMetric::InnerProduct
+                    ) {
+                        Some(RabitqQueryContext::new(distance_metric, centroid))
+                    } else {
+                        None
+                    };
+                    let centroid_norm = if matches!(distance_metric, DistanceMetric::Cosine) {
+                        Some(norm(centroid))
+                    } else {
+                        None
+                    };
+                    let centroid_dot_ctx = if matches!(distance_metric, DistanceMetric::Cosine) {
+                        Some(RabitqQueryContext::new(
+                            DistanceMetric::InnerProduct,
+                            centroid,
+                        ))
+                    } else {
+                        None
+                    };
+                    let centroid_distance_for =
+                        |leaf_value: &LeafValueRabitqDecodedRef<'_>| -> f64 {
+                            match distance_metric {
+                                DistanceMetric::Cosine => {
+                                    let centroid_norm =
+                                        centroid_norm.expect("centroid_norm must be computed");
+                                    let centroid_dot_ctx = centroid_dot_ctx
+                                        .as_ref()
+                                        .expect("centroid_dot_ctx must be computed");
+                                    let x_norm = (leaf_value.rough_bias as f64).max(0.0).sqrt();
+                                    if centroid_norm == 0.0 || x_norm == 0.0 {
+                                        1.0
+                                    } else {
+                                        let (dot_dist, _dot_bound) = estimate_distance_and_bound(
+                                            centroid_dot_ctx,
+                                            leaf_value,
+                                        );
+                                        let dot_hat = -dot_dist;
+                                        let cosine_dist = 1.0 - dot_hat / (centroid_norm * x_norm);
+                                        cosine_dist.clamp(0.0, 2.0)
+                                    }
+                                }
+                                _ => {
+                                    let centroid_ctx = centroid_ctx
+                                        .as_ref()
+                                        .expect("centroid_ctx must be present");
+                                    let (dist, _bound) =
+                                        estimate_distance_and_bound(centroid_ctx, leaf_value);
+                                    dist
+                                }
+                            }
+                        };
+
                     if match_key.is_some() {
-                        break;
+                        for (idx, child_key) in self.child_keys.iter().enumerate() {
+                            if let Some(ref match_key) = match_key {
+                                match child_key {
+                                    ChildKey::VectorKey(bytes)
+                                        if bytes.as_ref() == match_key.as_ref() => {}
+                                    _ => continue,
+                                }
+                            }
+
+                            let leaf_value = leaf.value(idx);
+                            let (query_distance, error_bound) =
+                                estimate_distance_and_bound(&query_ctx, &leaf_value);
+                            let centroid_distance = centroid_distance_for(&leaf_value);
+
+                            search_set.add(SearchResult {
+                                query_distance,
+                                error_bound,
+                                centroid_distance,
+                                parent_partition_key: partition_key,
+                                child_key: child_key.clone(),
+                                vector: None,
+                            });
+
+                            scanned = scanned.saturating_add(1);
+                            break;
+                        }
+                    } else {
+                        let max_results = search_set.max_results_limit();
+                        let mut leaf_candidates = Vec::with_capacity(self.child_keys.len());
+                        let query = query_vector.data();
+                        let mut idx = 0usize;
+                        while idx + 2 <= self.child_keys.len() {
+                            let leaf_value0 = leaf.value(idx);
+                            let leaf_value1 = leaf.value(idx + 1);
+                            let (dot0, dot1) = dot_f32_i8_x2(
+                                query,
+                                leaf_value0.signed_mags,
+                                leaf_value1.signed_mags,
+                            );
+
+                            let (query_distance0, error_bound0) =
+                                estimate_distance_and_bound_with_dot_sum(
+                                    &query_ctx,
+                                    &leaf_value0,
+                                    dot0,
+                                );
+                            let centroid_distance0 = centroid_distance_for(&leaf_value0);
+                            leaf_candidates.push(LeafSearchCandidate {
+                                child_idx: idx,
+                                query_distance: query_distance0,
+                                error_bound: error_bound0,
+                                centroid_distance: centroid_distance0,
+                            });
+
+                            let (query_distance1, error_bound1) =
+                                estimate_distance_and_bound_with_dot_sum(
+                                    &query_ctx,
+                                    &leaf_value1,
+                                    dot1,
+                                );
+                            let centroid_distance1 = centroid_distance_for(&leaf_value1);
+                            leaf_candidates.push(LeafSearchCandidate {
+                                child_idx: idx + 1,
+                                query_distance: query_distance1,
+                                error_bound: error_bound1,
+                                centroid_distance: centroid_distance1,
+                            });
+
+                            scanned = scanned.saturating_add(2);
+                            idx += 2;
+                        }
+
+                        if idx < self.child_keys.len() {
+                            let leaf_value = leaf.value(idx);
+                            let (query_distance, error_bound) =
+                                estimate_distance_and_bound(&query_ctx, &leaf_value);
+                            let centroid_distance = centroid_distance_for(&leaf_value);
+                            leaf_candidates.push(LeafSearchCandidate {
+                                child_idx: idx,
+                                query_distance,
+                                error_bound,
+                                centroid_distance,
+                            });
+                            scanned = scanned.saturating_add(1);
+                        }
+
+                        prune_leaf_search_candidates(
+                            &mut leaf_candidates,
+                            &self.child_keys,
+                            max_results,
+                        );
+                        for candidate in leaf_candidates {
+                            search_set.add(SearchResult {
+                                query_distance: candidate.query_distance,
+                                error_bound: candidate.error_bound,
+                                centroid_distance: candidate.centroid_distance,
+                                parent_partition_key: partition_key,
+                                child_key: self.child_keys[candidate.child_idx].clone(),
+                                vector: None,
+                            });
+                        }
                     }
                 }
 
@@ -554,9 +817,18 @@ pub fn create_empty_partition(metadata: PartitionMetadata) -> Partition {
 mod tests {
 
     use bytes::Bytes;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
 
     use super::*;
-    use crate::{DistanceMetric, partition_meta::LEAF_LEVEL, test_util::search_set_with_limit};
+    use crate::{
+        DistanceMetric,
+        partition_meta::LEAF_LEVEL,
+        quantize::rabitq::{
+            RabitqQueryContext, decode_leaf_value_rabitq, dot_f32_i8_x2, encode_leaf_value_rabitq,
+            estimate_distance_and_bound, estimate_distance_and_bound_with_dot_sum,
+        },
+        test_util::search_set_with_limit,
+    };
 
     fn create_test_metadata(level: Level, centroid: Vector) -> PartitionMetadata {
         PartitionMetadata::new_ready(level, centroid)
@@ -731,6 +1003,197 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert!(search_set.pop_results().is_empty());
+    }
+
+    #[test]
+    fn test_leaf_rabitq_search_matches_full_scan_topk() {
+        let dims = 32;
+        let centroid = Vector::copy_from_f32(&vec![0.0; dims]);
+        let metadata = create_test_metadata(LEAF_LEVEL, centroid);
+
+        let mut rng = StdRng::seed_from_u64(0x5bf1_3b37);
+        let query = (0..dims)
+            .map(|_| rng.gen_range(-1.0f32..1.0))
+            .collect::<Vec<_>>();
+        let query_ref = VectorRef::from_f32(&query);
+
+        let mut leaf = LeafRabitqPartition::new_empty(dims);
+        let mut child_keys = Vec::new();
+        for i in 0..200usize {
+            let v = (0..dims)
+                .map(|_| rng.gen_range(-1.0f32..1.0))
+                .collect::<Vec<_>>();
+            let payload = encode_leaf_value_rabitq(VectorRef::from_f32(&v));
+            let decoded = decode_leaf_value_rabitq(&payload, dims).unwrap();
+            leaf.push_value(decoded);
+
+            let handle = Bytes::copy_from_slice(&(i as u64).to_le_bytes());
+            child_keys.push(ChildKey::VectorKey(handle));
+        }
+
+        let partition = Partition::new_leaf_rabitq(metadata, child_keys.clone(), leaf);
+
+        let max_results = 15;
+        let query_ctx = RabitqQueryContext::new(DistanceMetric::L2Squared, query_ref);
+        let leaf = partition
+            .leaf_rabitq_partition()
+            .expect("expected leaf rabitq partition");
+
+        // Expected results: full scan + sort by SearchResult ordering.
+        let mut expected = Vec::new();
+        let query_slice = query_ref.data();
+        let mut idx = 0usize;
+        while idx + 2 <= child_keys.len() {
+            let v0 = leaf.value(idx);
+            let v1 = leaf.value(idx + 1);
+            let (dot0, dot1) = dot_f32_i8_x2(query_slice, v0.signed_mags, v1.signed_mags);
+            let (dist0, bound0) = estimate_distance_and_bound_with_dot_sum(&query_ctx, &v0, dot0);
+            let (dist1, bound1) = estimate_distance_and_bound_with_dot_sum(&query_ctx, &v1, dot1);
+
+            expected.push(SearchResult {
+                query_distance: dist0,
+                error_bound: bound0,
+                centroid_distance: 0.0,
+                parent_partition_key: 1,
+                child_key: child_keys[idx].clone(),
+                vector: None,
+            });
+            expected.push(SearchResult {
+                query_distance: dist1,
+                error_bound: bound1,
+                centroid_distance: 0.0,
+                parent_partition_key: 1,
+                child_key: child_keys[idx + 1].clone(),
+                vector: None,
+            });
+
+            idx += 2;
+        }
+        if idx < child_keys.len() {
+            let v = leaf.value(idx);
+            let (dist, bound) = estimate_distance_and_bound(&query_ctx, &v);
+            expected.push(SearchResult {
+                query_distance: dist,
+                error_bound: bound,
+                centroid_distance: 0.0,
+                parent_partition_key: 1,
+                child_key: child_keys[idx].clone(),
+                vector: None,
+            });
+        }
+        expected.sort_unstable_by(|a, b| a.compare(b));
+        expected.truncate(max_results);
+
+        let mut search_set = search_set_with_limit(max_results);
+        partition
+            .search(1, query_ref, &mut search_set, DistanceMetric::L2Squared)
+            .unwrap();
+        let actual = search_set.pop_results();
+
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected.iter()) {
+            assert_eq!(
+                actual.child_key.compare(&expected.child_key),
+                std::cmp::Ordering::Equal
+            );
+            assert_eq!(actual.query_distance, expected.query_distance);
+            assert_eq!(actual.error_bound, expected.error_bound);
+        }
+    }
+
+    #[test]
+    fn test_prune_leaf_search_candidates_keeps_full_sort_top_k() {
+        let child_keys = vec![
+            ChildKey::VectorKey(Bytes::from_static(b"key-c")),
+            ChildKey::VectorKey(Bytes::from_static(b"key-a")),
+            ChildKey::VectorKey(Bytes::from_static(b"key-b")),
+            ChildKey::VectorKey(Bytes::from_static(b"key-d")),
+        ];
+        let mut candidates = vec![
+            LeafSearchCandidate {
+                child_idx: 0,
+                query_distance: 3.0,
+                error_bound: 0.1,
+                centroid_distance: 0.0,
+            },
+            LeafSearchCandidate {
+                child_idx: 1,
+                query_distance: 1.0,
+                error_bound: 0.5,
+                centroid_distance: 0.0,
+            },
+            LeafSearchCandidate {
+                child_idx: 2,
+                query_distance: 1.0,
+                error_bound: 0.5,
+                centroid_distance: 0.0,
+            },
+            LeafSearchCandidate {
+                child_idx: 3,
+                query_distance: 2.0,
+                error_bound: 0.0,
+                centroid_distance: 0.0,
+            },
+        ];
+
+        let mut expected = candidates.clone();
+        expected.sort_unstable_by(|a, b| a.compare(b, &child_keys));
+        expected.truncate(2);
+
+        prune_leaf_search_candidates(&mut candidates, &child_keys, 2);
+
+        candidates.sort_unstable_by(|a, b| a.compare(b, &child_keys));
+        assert_eq!(candidates, expected);
+    }
+
+    #[test]
+    fn test_prune_leaf_search_candidates_without_centroid_keeps_full_sort_top_k() {
+        let child_keys = vec![
+            ChildKey::VectorKey(Bytes::from_static(b"key-c")),
+            ChildKey::VectorKey(Bytes::from_static(b"key-a")),
+            ChildKey::VectorKey(Bytes::from_static(b"key-b")),
+            ChildKey::VectorKey(Bytes::from_static(b"key-d")),
+        ];
+        let mut candidates = vec![
+            LeafSearchCandidateNoCentroid {
+                child_idx: 0,
+                query_distance: 3.0,
+                error_bound: 0.1,
+            },
+            LeafSearchCandidateNoCentroid {
+                child_idx: 1,
+                query_distance: 1.0,
+                error_bound: 0.5,
+            },
+            LeafSearchCandidateNoCentroid {
+                child_idx: 2,
+                query_distance: 1.0,
+                error_bound: 0.5,
+            },
+            LeafSearchCandidateNoCentroid {
+                child_idx: 3,
+                query_distance: 2.0,
+                error_bound: 0.0,
+            },
+        ];
+
+        let mut expected = candidates.clone();
+        expected.sort_unstable_by(|a, b| a.compare(b, &child_keys));
+        expected.truncate(2);
+
+        prune_leaf_search_candidates_without_centroid(&mut candidates, &child_keys, 2);
+
+        candidates.sort_unstable_by(|a, b| a.compare(b, &child_keys));
+        assert_eq!(candidates, expected);
+    }
+
+    #[test]
+    fn test_leaf_search_candidate_without_centroid_is_compact() {
+        assert_eq!(
+            std::mem::size_of::<LeafSearchCandidateNoCentroid>(),
+            24,
+            "hot-path leaf candidates should not carry centroid distances when they are unused",
+        );
     }
 
     #[test]

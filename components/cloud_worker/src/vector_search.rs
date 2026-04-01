@@ -72,7 +72,10 @@ const MAX_TOP_K: u32 = 1024;
 const MAX_QUERY_DIMS: usize = 4096;
 const MAX_REQUIRED_COLUMNS: usize = 256;
 const MAX_OVERSAMPLE_FACTOR: u32 = 16;
-const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR: u32 = 2;
+// Best-effort default tuned for `make search-1m-local` (1M / 768D / top_k=100 /
+// beam=512) to preserve recall>=0.95 while reducing rerank key count.
+const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR: u32 = 3;
+const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR_DENOM: u32 = 2;
 const DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE: u32 = 512;
 const DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES: usize = 4096;
 // Default to a larger batch size to avoid issuing multiple sequential
@@ -106,6 +109,16 @@ pub struct VectorSearchConfig {
     /// `VectorSearchRequest.oversample_factor` is 0.
     pub default_oversample_factor: u32,
 
+    /// Default oversample denominator used when
+    /// `VectorSearchRequest.oversample_factor` is 0.
+    ///
+    /// Effective worker default is:
+    ///
+    /// `default_oversample_factor / default_oversample_factor_denom`.
+    ///
+    /// Defaults to 1.
+    pub default_oversample_factor_denom: u32,
+
     /// Caps the number of rough candidates that will be reranked via table
     /// lookup per request.
     pub max_rerank_candidates: usize,
@@ -124,6 +137,7 @@ impl Default for VectorSearchConfig {
     fn default() -> Self {
         Self {
             default_oversample_factor: DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR,
+            default_oversample_factor_denom: DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR_DENOM,
             max_rerank_candidates: DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES,
             default_base_beam_size: DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE,
             slow_search_log_threshold: DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD,
@@ -134,14 +148,25 @@ impl Default for VectorSearchConfig {
 
 impl VectorSearchConfig {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.default_oversample_factor_denom == 0 {
+            return Err("vector_search.default_oversample_factor_denom must be > 0".into());
+        }
         if self.default_oversample_factor == 0 {
             return Err("vector_search.default_oversample_factor must be > 0".into());
         }
-        if self.default_oversample_factor > MAX_OVERSAMPLE_FACTOR {
+        let max_default_numerator = (MAX_OVERSAMPLE_FACTOR as u64)
+            .saturating_mul(self.default_oversample_factor_denom as u64);
+        if (self.default_oversample_factor as u64) > max_default_numerator {
             return Err(format!(
-                "vector_search.default_oversample_factor must be <= {MAX_OVERSAMPLE_FACTOR}"
+                "vector_search.default_oversample_factor/default_oversample_factor_denom must be <= {MAX_OVERSAMPLE_FACTOR}"
             )
             .into());
+        }
+        if self.default_oversample_factor < self.default_oversample_factor_denom {
+            return Err(
+                "vector_search.default_oversample_factor/default_oversample_factor_denom must be >= 1"
+                    .into(),
+            );
         }
         if self.max_rerank_candidates == 0 {
             return Err("vector_search.max_rerank_candidates must be > 0".into());
@@ -166,12 +191,44 @@ fn effective_base_beam_size(requested_base_beam_size: u32, default_base_beam_siz
     non_zero_or(requested_base_beam_size, default_base_beam_size)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OversampleRatio {
+    numerator: u32,
+    denominator: u32,
+}
+
 #[inline]
-fn effective_oversample_factor(
+fn effective_oversample_ratio(
     requested_oversample_factor: u32,
     default_oversample_factor: u32,
-) -> u32 {
-    non_zero_or(requested_oversample_factor, default_oversample_factor)
+    default_oversample_factor_denom: u32,
+) -> OversampleRatio {
+    if requested_oversample_factor != 0 {
+        return OversampleRatio {
+            numerator: requested_oversample_factor,
+            denominator: 1,
+        };
+    }
+
+    OversampleRatio {
+        numerator: default_oversample_factor,
+        denominator: default_oversample_factor_denom,
+    }
+}
+
+#[inline]
+fn compute_rough_candidates(top_k: u32, oversample: OversampleRatio) -> Option<usize> {
+    if oversample.denominator == 0 {
+        return None;
+    }
+    let numerator = oversample.numerator as u128;
+    let denominator = oversample.denominator as u128;
+    let scaled = (top_k as u128).checked_mul(numerator)?;
+    let rough = scaled.div_ceil(denominator);
+    if rough > (usize::MAX as u128) {
+        return None;
+    }
+    Some(rough as usize)
 }
 
 #[inline]
@@ -185,6 +242,7 @@ pub(crate) struct VectorSearchManager {
     index_manager: IndexManager,
     worker_limiter: WorkerLimiter,
     default_oversample_factor: u32,
+    default_oversample_factor_denom: u32,
     max_rerank_candidates: usize,
     default_base_beam_size: u32,
     slow_search_log_threshold: Duration,
@@ -205,6 +263,7 @@ impl VectorSearchManager {
         index_manager: IndexManager,
         worker_limiter: WorkerLimiter,
         default_oversample_factor: u32,
+        default_oversample_factor_denom: u32,
         max_rerank_candidates: usize,
         default_base_beam_size: u32,
         slow_search_log_threshold: Duration,
@@ -216,6 +275,7 @@ impl VectorSearchManager {
             index_manager,
             worker_limiter,
             default_oversample_factor,
+            default_oversample_factor_denom,
             max_rerank_candidates,
             default_base_beam_size,
             slow_search_log_threshold,
@@ -274,18 +334,20 @@ impl VectorSearchManager {
             ));
         }
 
-        let oversample_factor = effective_oversample_factor(
-            req.get_oversample_factor(),
-            self.default_oversample_factor,
-        );
-        if oversample_factor > MAX_OVERSAMPLE_FACTOR {
+        let requested_oversample_factor = req.get_oversample_factor();
+        if requested_oversample_factor > MAX_OVERSAMPLE_FACTOR {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "oversample_factor too large: {oversample_factor} > {MAX_OVERSAMPLE_FACTOR}"
+                    "oversample_factor too large: {requested_oversample_factor} > {MAX_OVERSAMPLE_FACTOR}"
                 ),
             ));
         }
+        let oversample = effective_oversample_ratio(
+            requested_oversample_factor,
+            self.default_oversample_factor,
+            self.default_oversample_factor_denom,
+        );
 
         let effective_beam =
             effective_base_beam_size(req.get_base_beam_size(), self.default_base_beam_size);
@@ -432,8 +494,7 @@ impl VectorSearchManager {
             (active, metric, query_vector, read_only, vector_column_id)
         };
 
-        let rough_candidates = (top_k as usize)
-            .checked_mul(oversample_factor as usize)
+        let rough_candidates = compute_rough_candidates(top_k, oversample)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "top_k overflow".to_string()))?;
         let max_results = rough_candidates.min(self.max_rerank_candidates);
 
@@ -485,10 +546,10 @@ impl VectorSearchManager {
         let rerank_start = Instant::now_coarse();
         for batch in candidates.chunks(self.max_keys_per_batch) {
             // Construct row keys for this batch and map handle -> batch idx.
-            let mut handle_to_idx = HashMap::with_capacity(batch.len());
+            let mut handle_to_idx: HashMap<&[u8], usize> = HashMap::with_capacity(batch.len());
             let mut keys = Vec::with_capacity(batch.len());
             for (i, cand) in batch.iter().enumerate() {
-                handle_to_idx.insert(cand.handle.clone(), i);
+                handle_to_idx.insert(cand.handle.as_ref(), i);
                 let mut k = Vec::with_capacity(row_prefix.len() + cand.handle.len());
                 k.extend_from_slice(row_prefix.as_slice());
                 k.extend_from_slice(cand.handle.as_ref());
@@ -535,7 +596,7 @@ impl VectorSearchManager {
             }
 
             for (cand, value) in batch.iter().zip(values_by_idx.into_iter()) {
-                reranker.offer_candidate(cand.handle.clone(), value);
+                reranker.offer_candidate(cand.handle.clone(), value, cand.lower_bound());
             }
         }
 
@@ -944,11 +1005,28 @@ fn decode_f32_le_bytes(bytes: &[u8], dims: usize) -> Result<Vec<f32>, (StatusCod
     Ok(out)
 }
 
+// RaBitQ bound checks are verified with a small floating-point tolerance, so
+// every lower-bound consumer keeps the same slack to stay conservative.
+const ROUGH_BOUND_NUMERIC_SLACK: f64 = 1e-6;
+
+#[inline]
+fn conservative_rough_lower_bound(query_distance: f64, error_bound: f64) -> Option<f64> {
+    let lower = query_distance - error_bound - ROUGH_BOUND_NUMERIC_SLACK;
+    lower.is_finite().then_some(lower)
+}
+
 #[derive(Clone, Debug)]
 struct RoughCandidate {
     handle: Bytes,
     query_distance: f64,
     error_bound: f64,
+}
+
+impl RoughCandidate {
+    #[inline]
+    fn lower_bound(&self) -> Option<f64> {
+        conservative_rough_lower_bound(self.query_distance, self.error_bound)
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -999,12 +1077,14 @@ impl Ord for RerankHeapEntry {
 struct ExactReranker<'a> {
     metric: DistanceMetric,
     query: &'a [f32],
-    query_norm: f64,
     vector_column_id: i64,
     top_k: usize,
     projection: Option<&'a RowProjection>,
     heap: BinaryHeap<RerankHeapEntry>,
     counters: ExactRerankCounters,
+    /// Scratch buffer used to realign misaligned vector payloads so we can
+    /// reuse the SIMD distance implementations in `spfresh::vector`.
+    aligned_scratch: Vec<f32>,
 }
 
 impl<'a> ExactReranker<'a> {
@@ -1015,27 +1095,79 @@ impl<'a> ExactReranker<'a> {
         top_k: usize,
         projection: Option<&'a RowProjection>,
     ) -> Self {
-        let query_norm = match metric {
-            DistanceMetric::Cosine => spfresh::vector::norm(VectorRef::from_f32(query)),
-            _ => 0.0,
-        };
+        let aligned_scratch = vec![0.0f32; query.len()];
         Self {
             metric,
             query,
-            query_norm,
             vector_column_id,
             top_k,
             projection,
             heap: BinaryHeap::with_capacity(top_k),
             counters: ExactRerankCounters::default(),
+            aligned_scratch,
         }
     }
 
-    fn offer_candidate(&mut self, handle: Bytes, row_value: Option<Value>) {
+    #[inline]
+    fn measure_distance_misaligned(&mut self, data_bytes: &[u8]) -> Option<f64> {
+        if data_bytes.len() != self.query.len().saturating_mul(4) {
+            return None;
+        }
+
+        // Copy raw bytes into an aligned `Vec<f32>` so we can use the SIMD
+        // distance implementations. This is usually faster than doing
+        // per-element `read_unaligned()` in a scalar loop.
+        debug_assert_eq!(self.aligned_scratch.len(), self.query.len());
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.aligned_scratch.as_mut_ptr() as *mut u8,
+                data_bytes.len(),
+            )
+        };
+        dst.copy_from_slice(data_bytes);
+
+        Some(spfresh::vector::measure_distance(
+            self.metric,
+            VectorRef::from_f32(self.query),
+            VectorRef::from_f32(&self.aligned_scratch),
+        ))
+    }
+
+    #[inline]
+    fn should_skip_candidate(&self, handle: &[u8], rough_lower_bound: Option<f64>) -> bool {
+        if self.heap.len() < self.top_k {
+            return false;
+        }
+
+        let Some(lower_bound) = rough_lower_bound else {
+            return false;
+        };
+        let Some(worst) = self.heap.peek() else {
+            return false;
+        };
+
+        // Exact rerank sorts by distance, then handle bytes. If the
+        // conservative rough lower bound is already worse than the current
+        // worst exact result (or ties it but loses the handle tie-break), this
+        // row can never enter top-k.
+        lower_bound > worst.distance
+            || (lower_bound == worst.distance && handle >= worst.handle.as_ref())
+    }
+
+    fn offer_candidate(
+        &mut self,
+        handle: Bytes,
+        row_value: Option<Value>,
+        rough_lower_bound: Option<f64>,
+    ) {
         let Some(row_value) = row_value else {
             self.counters.rows_missing = self.counters.rows_missing.saturating_add(1);
             return;
         };
+
+        if self.should_skip_candidate(handle.as_ref(), rough_lower_bound) {
+            return;
+        }
 
         let vector_payload = match spfresh::tikv_row_vector::extract_vector_payload(
             &row_value,
@@ -1073,19 +1205,9 @@ impl<'a> ExactReranker<'a> {
                 VectorRef::from_f32(self.query),
                 VectorRef::from_f32(aligned),
             ),
-            None => match self.metric {
-                DistanceMetric::L2Squared => {
-                    scalar_l2_squared(self.query, decoded.data_bytes).unwrap_or(f64::INFINITY)
-                }
-                DistanceMetric::InnerProduct => {
-                    scalar_inner_product_distance(self.query, decoded.data_bytes)
-                        .unwrap_or(f64::INFINITY)
-                }
-                DistanceMetric::Cosine => {
-                    scalar_cosine_distance(self.query, self.query_norm, decoded.data_bytes)
-                        .unwrap_or(f64::INFINITY)
-                }
-            },
+            None => self
+                .measure_distance_misaligned(decoded.data_bytes)
+                .unwrap_or(f64::INFINITY),
         };
 
         if !distance.is_finite() {
@@ -1149,67 +1271,14 @@ impl<'a> ExactReranker<'a> {
     }
 }
 
-fn scalar_l2_squared(query: &[f32], data_bytes: &[u8]) -> Option<f64> {
-    if data_bytes.len() != query.len().saturating_mul(4) {
-        return None;
-    }
-    let mut sum = 0.0f64;
-    for (q, chunk) in query.iter().zip(data_bytes.chunks_exact(4)) {
-        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if !x.is_finite() {
-            return None;
-        }
-        let diff = (*q as f64) - (x as f64);
-        sum += diff * diff;
-    }
-    Some(sum)
-}
-
-fn scalar_inner_product_distance(query: &[f32], data_bytes: &[u8]) -> Option<f64> {
-    if data_bytes.len() != query.len().saturating_mul(4) {
-        return None;
-    }
-    let mut dot = 0.0f64;
-    for (q, chunk) in query.iter().zip(data_bytes.chunks_exact(4)) {
-        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if !x.is_finite() {
-            return None;
-        }
-        dot += (*q as f64) * (x as f64);
-    }
-    Some(-dot)
-}
-
-fn scalar_cosine_distance(query: &[f32], query_norm: f64, data_bytes: &[u8]) -> Option<f64> {
-    if data_bytes.len() != query.len().saturating_mul(4) {
-        return None;
-    }
-    let mut dot = 0.0f64;
-    let mut x_norm2 = 0.0f64;
-    for (q, chunk) in query.iter().zip(data_bytes.chunks_exact(4)) {
-        let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if !x.is_finite() {
-            return None;
-        }
-        let xf = x as f64;
-        dot += (*q as f64) * xf;
-        x_norm2 += xf * xf;
-    }
-    if query_norm == 0.0 || x_norm2 == 0.0 {
-        return Some(1.0);
-    }
-    let x_norm = x_norm2.sqrt();
-    let dist = 1.0 - dot / (query_norm * x_norm);
-    Some(dist.clamp(0.0, 2.0))
-}
-
 /// Prunes rerank candidates using conservative distance bounds.
 ///
 /// `candidates` must be sorted by increasing rough distance (as returned by
-/// `SearchSet::pop_results`). We always keep the first `top_k` candidates, then
-/// keep any additional candidates whose lower bound is within the upper bound
-/// of the rough top-k. This reduces table lookups while preserving correctness
-/// as long as bounds are sound.
+/// `SearchSet::pop_results`). We keep candidates whose conservative lower
+/// bound (`dist - bound`) may overlap the conservative top-k upper bound.
+///
+/// This reduces table lookups while preserving correctness as long as bounds
+/// are sound.
 fn prune_rerank_candidates(candidates: &mut Vec<RoughCandidate>, top_k: usize) {
     if top_k == 0 {
         return;
@@ -1220,17 +1289,57 @@ fn prune_rerank_candidates(candidates: &mut Vec<RoughCandidate>, top_k: usize) {
         return;
     }
 
-    let mut threshold_upper = f64::NEG_INFINITY;
-    for cand in candidates.iter().take(k) {
-        let upper = cand.query_distance + cand.error_bound;
-        if upper > threshold_upper {
-            threshold_upper = upper;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct TotalF64(f64);
+
+    impl Eq for TotalF64 {}
+
+    impl PartialOrd for TotalF64 {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
         }
     }
 
-    let mut write = k;
-    for idx in k..candidates.len() {
-        let lower = candidates[idx].query_distance - candidates[idx].error_bound;
+    impl Ord for TotalF64 {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.0.total_cmp(&other.0)
+        }
+    }
+
+    // Let `threshold_upper` be the k-th smallest upper bound across all
+    // candidates. If a candidate's lower bound is above this value, then at
+    // least `k` other candidates are guaranteed to have exact distances below
+    // it, so the candidate cannot be in the final exact top-k.
+    let mut heap: BinaryHeap<TotalF64> = BinaryHeap::with_capacity(k);
+    for cand in candidates.iter() {
+        let mut upper = cand.query_distance + cand.error_bound;
+        if upper.is_nan() {
+            upper = f64::INFINITY;
+        }
+
+        if heap.len() < k {
+            heap.push(TotalF64(upper));
+            continue;
+        }
+
+        let threshold = heap.peek().map(|v| v.0).unwrap_or(f64::INFINITY);
+        if upper < threshold {
+            let _ = heap.pop();
+            heap.push(TotalF64(upper));
+        }
+    }
+    let mut threshold_upper = heap.peek().map(|v| v.0).unwrap_or(f64::INFINITY);
+    if threshold_upper.is_nan() {
+        threshold_upper = f64::INFINITY;
+    }
+
+    let mut write = 0;
+    for idx in 0..candidates.len() {
+        let lower = conservative_rough_lower_bound(
+            candidates[idx].query_distance,
+            candidates[idx].error_bound,
+        )
+        .unwrap_or(f64::NEG_INFINITY);
         if lower <= threshold_upper {
             if idx != write {
                 candidates.swap(write, idx);
@@ -1238,7 +1347,11 @@ fn prune_rerank_candidates(candidates: &mut Vec<RoughCandidate>, top_k: usize) {
             write += 1;
         }
     }
-    candidates.truncate(write);
+    // `threshold_upper` is computed from the k-th smallest upper bound, so at
+    // least k candidates must survive the lower-bound filter under sound
+    // bounds. Keep the fallback assertion implicit and simply avoid
+    // panicking/underflowing in release builds.
+    candidates.truncate(write.max(k));
 }
 
 async fn search_candidates(
@@ -1429,21 +1542,72 @@ mod tests {
     }
 
     #[test]
+    fn test_prune_rerank_candidates_keeps_within_bound_slack() {
+        let mut candidates = vec![
+            rough(b"a", 1.0, 0.0),
+            rough(b"b", 1.0 + 5e-7, 0.0),
+            rough(b"c", 2.0, 0.0),
+        ];
+
+        prune_rerank_candidates(&mut candidates, 1);
+
+        let mut handles: Vec<Vec<u8>> = candidates.iter().map(|c| c.handle.to_vec()).collect();
+        handles.sort();
+        assert_eq!(handles, vec![b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
     fn test_effective_base_beam_size_uses_worker_default_when_request_is_unset() {
         assert_eq!(effective_base_beam_size(0, 321), 321);
         assert_eq!(effective_base_beam_size(128, 321), 128);
     }
 
     #[test]
-    fn test_effective_oversample_factor_uses_worker_default_when_request_is_unset() {
-        assert_eq!(effective_oversample_factor(0, 3), 3);
-        assert_eq!(effective_oversample_factor(2, 3), 2);
+    fn test_effective_oversample_ratio_uses_worker_default_when_request_is_unset() {
+        assert_eq!(
+            effective_oversample_ratio(0, 3, 2),
+            OversampleRatio {
+                numerator: 3,
+                denominator: 2
+            }
+        );
+        assert_eq!(
+            effective_oversample_ratio(2, 3, 2),
+            OversampleRatio {
+                numerator: 2,
+                denominator: 1
+            }
+        );
     }
 
     #[test]
     fn test_should_log_slow_search_uses_threshold() {
         assert!(should_log_slow_search(200_000, Duration::from_millis(200)));
         assert!(!should_log_slow_search(199_999, Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn test_compute_rough_candidates_applies_ceil_ratio() {
+        assert_eq!(
+            compute_rough_candidates(
+                100,
+                OversampleRatio {
+                    numerator: 3,
+                    denominator: 2
+                }
+            ),
+            Some(150)
+        );
+        assert_eq!(
+            compute_rough_candidates(
+                101,
+                OversampleRatio {
+                    numerator: 3,
+                    denominator: 2
+                }
+            ),
+            Some(152)
+        );
     }
 
     #[test]
@@ -1459,14 +1623,42 @@ mod tests {
     }
 
     #[test]
-    fn test_vector_search_config_validate_rejects_too_large_default_oversample_factor() {
+    fn test_vector_search_config_validate_rejects_zero_default_oversample_factor_denom() {
         let cfg = VectorSearchConfig {
-            default_oversample_factor: MAX_OVERSAMPLE_FACTOR + 1,
+            default_oversample_factor_denom: 0,
             ..VectorSearchConfig::default()
         };
         assert_eq!(
             cfg.validate().unwrap_err().to_string(),
-            format!("vector_search.default_oversample_factor must be <= {MAX_OVERSAMPLE_FACTOR}")
+            "vector_search.default_oversample_factor_denom must be > 0"
+        );
+    }
+
+    #[test]
+    fn test_vector_search_config_validate_rejects_default_oversample_ratio_below_1() {
+        let cfg = VectorSearchConfig {
+            default_oversample_factor: 1,
+            default_oversample_factor_denom: 2,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "vector_search.default_oversample_factor/default_oversample_factor_denom must be >= 1"
+        );
+    }
+
+    #[test]
+    fn test_vector_search_config_validate_rejects_too_large_default_oversample_ratio() {
+        let cfg = VectorSearchConfig {
+            default_oversample_factor: (MAX_OVERSAMPLE_FACTOR * 2) + 1,
+            default_oversample_factor_denom: 2,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            format!(
+                "vector_search.default_oversample_factor/default_oversample_factor_denom must be <= {MAX_OVERSAMPLE_FACTOR}"
+            )
         );
     }
 
@@ -1523,6 +1715,10 @@ mod tests {
         assert_eq!(
             VectorSearchConfig::default().default_oversample_factor,
             DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR
+        );
+        assert_eq!(
+            VectorSearchConfig::default().default_oversample_factor_denom,
+            DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR_DENOM
         );
         assert_eq!(
             VectorSearchConfig::default().max_rerank_candidates,
@@ -1707,16 +1903,10 @@ mod tests {
                 VectorRef::from_f32(&query),
                 VectorRef::from_f32(&vec),
             );
-            let got = match metric {
-                DistanceMetric::L2Squared => scalar_l2_squared(&query, decoded.data_bytes).unwrap(),
-                DistanceMetric::InnerProduct => {
-                    scalar_inner_product_distance(&query, decoded.data_bytes).unwrap()
-                }
-                DistanceMetric::Cosine => {
-                    let q_norm = spfresh::vector::norm(VectorRef::from_f32(&query));
-                    scalar_cosine_distance(&query, q_norm, decoded.data_bytes).unwrap()
-                }
-            };
+            let mut reranker = ExactReranker::new(metric, &query, 0, 1, None);
+            let got = reranker
+                .measure_distance_misaligned(decoded.data_bytes)
+                .expect("expected distance from misaligned payload");
             assert!(
                 (expected - got).abs() <= 1e-6,
                 "metric={:?} expected={} got={}",
@@ -1772,8 +1962,8 @@ mod tests {
             1,
             Some(&projection),
         );
-        reranker.offer_candidate(Bytes::from_static(b"good"), Some(good_row));
-        reranker.offer_candidate(Bytes::from_static(b"bad"), Some(bad_row));
+        reranker.offer_candidate(Bytes::from_static(b"good"), Some(good_row), None);
+        reranker.offer_candidate(Bytes::from_static(b"bad"), Some(bad_row), None);
 
         let (rows, counters) = reranker.finish().unwrap();
         assert_eq!(counters.rows_missing, 0);
@@ -1784,5 +1974,87 @@ mod tests {
         assert_eq!(rows[0].get_handle_bytes(), b"good");
         assert_eq!(rows[0].get_column_values().len(), 1);
         assert!(!rows[0].get_column_values()[0].is_empty());
+    }
+
+    #[test]
+    fn test_exact_reranker_skips_decode_for_bound_loser() {
+        use tidb_query_datatype::codec::{
+            datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
+            mysql::VectorFloat32,
+        };
+
+        let query = vec![0.0f32, 0.0];
+        let vec_good = VectorFloat32::copy_from_f32(&[0.0, 0.0]);
+        let mut good_row = Vec::new();
+        good_row.write_column_id_datum(2).unwrap();
+        good_row
+            .write_evaluable_datum_vector_float32(vec_good.as_ref())
+            .unwrap();
+
+        let mut reranker =
+            ExactReranker::new(DistanceMetric::L2Squared, query.as_slice(), 2, 1, None);
+        reranker.offer_candidate(Bytes::from_static(b"a"), Some(good_row), Some(0.0));
+        reranker.offer_candidate(Bytes::from_static(b"z"), Some(vec![1, 2, 3]), Some(1.0));
+
+        let (rows, counters) = reranker.finish().unwrap();
+        assert_eq!(counters.vector_decode_errors, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_handle_bytes(), b"a");
+    }
+
+    #[test]
+    fn test_exact_reranker_does_not_skip_equal_distance_smaller_handle() {
+        use tidb_query_datatype::codec::{
+            datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
+            mysql::VectorFloat32,
+        };
+
+        let query = vec![0.0f32, 0.0];
+        let vec_good = VectorFloat32::copy_from_f32(&[0.0, 0.0]);
+        let mut good_row = Vec::new();
+        good_row.write_column_id_datum(2).unwrap();
+        good_row
+            .write_evaluable_datum_vector_float32(vec_good.as_ref())
+            .unwrap();
+
+        let mut reranker =
+            ExactReranker::new(DistanceMetric::L2Squared, query.as_slice(), 2, 1, None);
+        reranker.offer_candidate(Bytes::from_static(b"b"), Some(good_row), Some(0.0));
+        reranker.offer_candidate(Bytes::from_static(b"a"), Some(vec![1, 2, 3]), Some(0.0));
+
+        let (rows, counters) = reranker.finish().unwrap();
+        assert_eq!(counters.vector_decode_errors, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_handle_bytes(), b"b");
+    }
+
+    #[test]
+    fn test_exact_reranker_does_not_skip_within_bound_slack() {
+        use tidb_query_datatype::codec::{
+            datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
+            mysql::VectorFloat32,
+        };
+
+        let query = vec![0.0f32, 0.0];
+        let vec_good = VectorFloat32::copy_from_f32(&[0.0, 0.0]);
+        let mut good_row = Vec::new();
+        good_row.write_column_id_datum(2).unwrap();
+        good_row
+            .write_evaluable_datum_vector_float32(vec_good.as_ref())
+            .unwrap();
+
+        let mut reranker =
+            ExactReranker::new(DistanceMetric::L2Squared, query.as_slice(), 2, 1, None);
+        reranker.offer_candidate(Bytes::from_static(b"a"), Some(good_row), Some(0.0));
+        reranker.offer_candidate(
+            Bytes::from_static(b"z"),
+            Some(vec![1, 2, 3]),
+            rough(b"z", 5e-7, 0.0).lower_bound(),
+        );
+
+        let (rows, counters) = reranker.finish().unwrap();
+        assert_eq!(counters.vector_decode_errors, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_handle_bytes(), b"a");
     }
 }

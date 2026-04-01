@@ -206,6 +206,28 @@ Why a single HTTP server?
 - We can enforce resource limits consistently.
 - The hyper runtime can be sized to match request volume.
 
+### `/vector_search` exact rerank invariants
+
+The `/vector_search` handler is split into two phases:
+- rough candidate generation inside `spfresh`,
+- exact rerank after `snapshot.batch_get` on table rows.
+
+Important maintenance rules for the exact rerank phase:
+- Rough candidates carry a conservative lower bound:
+  `query_distance - error_bound - 1e-6`.
+  - Rationale: `quantize::rabitq` bound tests only promise correctness up to a
+    small floating-point tolerance, so rerank pruning/skip must keep the same
+    slack instead of treating the raw subtraction as exact.
+- `ExactReranker` may skip vector payload decode / exact distance work only
+  after it already has `top_k` exact matches and a candidate's lower bound is
+  worse than the current worst exact result.
+- Equal-distance cases still have to respect the final handle-byte tie-break.
+  A candidate is only skippable on equality when its handle would also lose
+  that tie-break.
+- Keep this as a CPU-side optimization inside the existing single
+  `snapshot.batch_get` pass unless you have fresh end-to-end evidence that an
+  extra RPC or more aggressive rerank reordering is worth it.
+
 --------------------------------------------------------------------------
 ## Cross-Cutting Resource Controls
 

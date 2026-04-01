@@ -357,6 +357,7 @@ fn start_server_impl(
         vector_load_manager.index_manager(),
         coprocessor_limiter.clone(),
         config.vector_search.default_oversample_factor,
+        config.vector_search.default_oversample_factor_denom,
         config.vector_search.max_rerank_candidates,
         config.vector_search.default_base_beam_size,
         config.vector_search.slow_search_log_threshold.0,

@@ -209,6 +209,11 @@ impl SearchSet {
         self.candidates.len()
     }
 
+    /// max_results_limit returns the configured result cap for this search set.
+    pub(crate) fn max_results_limit(&self) -> usize {
+        self.max_results
+    }
+
     /// clear removes all candidates from the set, but does not otherwise
     /// disturb other settings.
     pub fn clear(&mut self) {

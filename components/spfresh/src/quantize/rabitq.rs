@@ -68,8 +68,9 @@ pub(crate) fn encode_leaf_value_rabitq(vec: VectorRef<'_>) -> Vec<u8> {
         max_abs / (EX_CODE_MAX as f32)
     };
 
-    let mut err_sq = 0.0f64;
-    let mut norm2_hat = 0.0f64;
+    let mut dot_vq = 0.0f64;
+    let mut norm2_q = 0.0f64;
+    let mut norm2_v = 0.0f64;
 
     // Encode into a single buffer to keep the write path allocation-light.
     // Layout (little-endian f32 header):
@@ -106,15 +107,27 @@ pub(crate) fn encode_leaf_value_rabitq(vec: VectorRef<'_>) -> Vec<u8> {
         } else {
             -(mag as i32)
         };
-        let v_hat = scale * (signed_mag as f32);
-        let diff = (v_finite as f64) - (v_hat as f64);
-        err_sq += diff * diff;
-        norm2_hat += (v_hat as f64) * (v_hat as f64);
+        let v_finite = v_finite as f64;
+        let signed_mag = signed_mag as f64;
+        dot_vq += v_finite * signed_mag;
+        norm2_q += signed_mag * signed_mag;
+        norm2_v += v_finite * v_finite;
     }
 
-    let vl = scale;
-    let rough_bias = norm2_hat as f32;
-    let rough_error = err_sq.sqrt() as f32;
+    // The sign/magnitude codes are fixed at this point; store the least-
+    // squares scale for those codes so `vl`, `rough_bias`, and `rough_error`
+    // describe the best reconstruction representable by the payload.
+    let vl = if norm2_q == 0.0 {
+        0.0f32
+    } else {
+        (dot_vq / norm2_q) as f32
+    };
+    let vl = vl.max(0.0);
+    let vl64 = vl as f64;
+    let rough_bias64 = vl64 * dot_vq;
+    let rough_error_sq = (norm2_v - 2.0 * vl64 * dot_vq + rough_bias64).max(0.0);
+    let rough_bias = rough_bias64 as f32;
+    let rough_error = rough_error_sq.sqrt() as f32;
 
     header[0..4].copy_from_slice(&vl.to_le_bytes());
     header[4..8].copy_from_slice(&rough_bias.to_le_bytes());
@@ -188,6 +201,11 @@ pub(crate) fn extend_leaf_signed_mags(
     debug_assert_eq!(binary_code.len(), binary_code_len(dims));
     debug_assert_eq!(ex_code.len(), ex_code_len(dims));
 
+    let start_len = dst.len();
+    dst.reserve(dims);
+    let out = dst.spare_capacity_mut();
+    let out = &mut out[..dims];
+
     // Layout:
     // - `binary_code`: 1 sign bit per dimension, LSB-first.
     // - `ex_code`: 6 magnitude bits per dimension, packed, LSB-first.
@@ -200,7 +218,7 @@ pub(crate) fn extend_leaf_signed_mags(
     let mut ex_bits = 0u32;
     let ex_mask = EX_CODE_MAX as u32;
 
-    for _ in 0..dims {
+    for slot in out.iter_mut() {
         let sign_positive = (bin_byte & bin_mask) != 0;
         bin_mask <<= 1;
         if bin_mask == 0 {
@@ -221,7 +239,12 @@ pub(crate) fn extend_leaf_signed_mags(
         ex_bits -= EX_BITS as u32;
 
         let signed_mag = if sign_positive { mag } else { -mag };
-        dst.push(signed_mag);
+        slot.write(signed_mag);
+    }
+
+    // Safety: we wrote `dims` initialized `i8`s into the spare capacity above.
+    unsafe {
+        dst.set_len(start_len + dims);
     }
 }
 
@@ -233,6 +256,15 @@ pub(crate) fn estimate_distance_and_bound(
     debug_assert_eq!(leaf.signed_mags.len(), ctx.query.len());
 
     let dot_sum = dot_f32_i8(ctx.query, leaf.signed_mags);
+    estimate_distance_and_bound_with_dot_sum(ctx, leaf, dot_sum)
+}
+
+#[inline]
+pub(crate) fn estimate_distance_and_bound_with_dot_sum(
+    ctx: &RabitqQueryContext<'_>,
+    leaf: &LeafValueRabitqDecodedRef<'_>,
+    dot_sum: f32,
+) -> (f64, f64) {
     let dot_hat = (leaf.vl as f64) * (dot_sum as f64);
 
     let err_norm = (leaf.rough_error as f64).max(0.0);
@@ -278,6 +310,51 @@ fn dot_f32_i8_scalar(query: &[f32], signed_mags: &[i8]) -> f32 {
 }
 
 #[inline]
+fn dot_f32_i8_x2_scalar(query: &[f32], mags0: &[i8], mags1: &[i8]) -> (f32, f32) {
+    debug_assert_eq!(query.len(), mags0.len());
+    debug_assert_eq!(query.len(), mags1.len());
+
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+    for ((&q, &m0), &m1) in query.iter().zip(mags0.iter()).zip(mags1.iter()) {
+        sum0 += q * (m0 as f32);
+        sum1 += q * (m1 as f32);
+    }
+    (sum0, sum1)
+}
+
+#[inline]
+pub(crate) fn dot_f32_i8_x2(query: &[f32], mags0: &[i8], mags1: &[i8]) -> (f32, f32) {
+    debug_assert_eq!(query.len(), mags0.len());
+    debug_assert_eq!(query.len(), mags1.len());
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if dot_f32_i8_has_avx512() && query.len() >= 16 {
+            // Safety: guarded by `is_x86_feature_detected!("avx512f")`,
+            // `is_x86_feature_detected!("avx512bw")`, and
+            // `is_x86_feature_detected!("avx512vl")`.
+            unsafe { return dot_f32_i8_x2_avx512(query, mags0, mags1) };
+        }
+        if dot_f32_i8_has_avx2() && query.len() >= 8 {
+            // Safety: guarded by `is_x86_feature_detected!("avx2")`.
+            unsafe { return dot_f32_i8_x2_avx2(query, mags0, mags1) };
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if query.len() >= 16 {
+            // Safety: aarch64 targets have NEON available on all supported
+            // TiKV platforms.
+            unsafe { return dot_f32_i8_x2_neon(query, mags0, mags1) };
+        }
+    }
+
+    dot_f32_i8_x2_scalar(query, mags0, mags1)
+}
+
+#[inline]
 fn dot_f32_i8(query: &[f32], signed_mags: &[i8]) -> f32 {
     debug_assert_eq!(query.len(), signed_mags.len());
 
@@ -295,7 +372,148 @@ fn dot_f32_i8(query: &[f32], signed_mags: &[i8]) -> f32 {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    {
+        if query.len() >= 16 {
+            // Safety: aarch64 targets have NEON available on all supported
+            // TiKV platforms.
+            unsafe { return dot_f32_i8_neon(query, signed_mags) };
+        }
+    }
+
     dot_f32_i8_scalar(query, signed_mags)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_i8_neon(query: &[f32], signed_mags: &[i8]) -> f32 {
+    use std::arch::aarch64::*;
+
+    debug_assert_eq!(query.len(), signed_mags.len());
+
+    let len = query.len();
+    let query_ptr = query.as_ptr();
+    let mags_ptr = signed_mags.as_ptr();
+
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut idx = 0usize;
+
+    #[inline]
+    unsafe fn accumulate_block_16(
+        query_ptr: *const f32,
+        mags_ptr: *const i8,
+        base: usize,
+        acc0: &mut float32x4_t,
+        acc1: &mut float32x4_t,
+    ) {
+        let q0 = vld1q_f32(query_ptr.add(base));
+        let q1 = vld1q_f32(query_ptr.add(base + 4));
+        let q2 = vld1q_f32(query_ptr.add(base + 8));
+        let q3 = vld1q_f32(query_ptr.add(base + 12));
+
+        let m16 = vld1q_s8(mags_ptr.add(base));
+        let m_lo = vmovl_s8(vget_low_s8(m16));
+        let m_hi = vmovl_s8(vget_high_s8(m16));
+
+        let m0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(m_lo)));
+        let m1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(m_lo)));
+        let m2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(m_hi)));
+        let m3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(m_hi)));
+
+        *acc0 = vmlaq_f32(*acc0, q0, m0);
+        *acc0 = vmlaq_f32(*acc0, q1, m1);
+        *acc1 = vmlaq_f32(*acc1, q2, m2);
+        *acc1 = vmlaq_f32(*acc1, q3, m3);
+    }
+
+    while idx + 32 <= len {
+        accumulate_block_16(query_ptr, mags_ptr, idx, &mut acc0, &mut acc1);
+        accumulate_block_16(query_ptr, mags_ptr, idx + 16, &mut acc0, &mut acc1);
+        idx += 32;
+    }
+
+    while idx + 16 <= len {
+        accumulate_block_16(query_ptr, mags_ptr, idx, &mut acc0, &mut acc1);
+        idx += 16;
+    }
+
+    let acc = vaddq_f32(acc0, acc1);
+    let mut dot_sum = vaddvq_f32(acc);
+
+    while idx < len {
+        dot_sum += *query_ptr.add(idx) * (*mags_ptr.add(idx) as f32);
+        idx += 1;
+    }
+    dot_sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_i8_x2_neon(query: &[f32], mags0: &[i8], mags1: &[i8]) -> (f32, f32) {
+    use std::arch::aarch64::*;
+
+    debug_assert_eq!(query.len(), mags0.len());
+    debug_assert_eq!(query.len(), mags1.len());
+
+    let len = query.len();
+    let query_ptr = query.as_ptr();
+    let mags0_ptr = mags0.as_ptr();
+    let mags1_ptr = mags1.as_ptr();
+
+    let mut acc0_0 = vdupq_n_f32(0.0);
+    let mut acc0_1 = vdupq_n_f32(0.0);
+    let mut acc1_0 = vdupq_n_f32(0.0);
+    let mut acc1_1 = vdupq_n_f32(0.0);
+    let mut idx = 0usize;
+    while idx + 16 <= len {
+        let q0 = vld1q_f32(query_ptr.add(idx));
+        let q1 = vld1q_f32(query_ptr.add(idx + 4));
+        let q2 = vld1q_f32(query_ptr.add(idx + 8));
+        let q3 = vld1q_f32(query_ptr.add(idx + 12));
+
+        let m0_16 = vld1q_s8(mags0_ptr.add(idx));
+        let m0_lo = vmovl_s8(vget_low_s8(m0_16));
+        let m0_hi = vmovl_s8(vget_high_s8(m0_16));
+
+        let m0_0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(m0_lo)));
+        let m0_1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(m0_lo)));
+        let m0_2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(m0_hi)));
+        let m0_3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(m0_hi)));
+
+        acc0_0 = vmlaq_f32(acc0_0, q0, m0_0);
+        acc0_0 = vmlaq_f32(acc0_0, q1, m0_1);
+        acc0_1 = vmlaq_f32(acc0_1, q2, m0_2);
+        acc0_1 = vmlaq_f32(acc0_1, q3, m0_3);
+
+        let m1_16 = vld1q_s8(mags1_ptr.add(idx));
+        let m1_lo = vmovl_s8(vget_low_s8(m1_16));
+        let m1_hi = vmovl_s8(vget_high_s8(m1_16));
+
+        let m1_0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(m1_lo)));
+        let m1_1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(m1_lo)));
+        let m1_2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(m1_hi)));
+        let m1_3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(m1_hi)));
+
+        acc1_0 = vmlaq_f32(acc1_0, q0, m1_0);
+        acc1_0 = vmlaq_f32(acc1_0, q1, m1_1);
+        acc1_1 = vmlaq_f32(acc1_1, q2, m1_2);
+        acc1_1 = vmlaq_f32(acc1_1, q3, m1_3);
+
+        idx += 16;
+    }
+
+    let mut dot_sum0 = vaddvq_f32(vaddq_f32(acc0_0, acc0_1));
+    let mut dot_sum1 = vaddvq_f32(vaddq_f32(acc1_0, acc1_1));
+
+    while idx < len {
+        let q = *query_ptr.add(idx);
+        dot_sum0 += q * (*mags0_ptr.add(idx) as f32);
+        dot_sum1 += q * (*mags1_ptr.add(idx) as f32);
+        idx += 1;
+    }
+
+    (dot_sum0, dot_sum1)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -337,20 +555,100 @@ unsafe fn dot_f32_i8_avx512(query: &[f32], signed_mags: &[i8]) -> f32 {
         let mi32 = _mm512_cvtepi8_epi32(m16);
         let mf = _mm512_cvtepi32_ps(mi32);
 
-        acc = _mm512_add_ps(acc, _mm512_mul_ps(q, mf));
+        acc = _mm512_fmadd_ps(q, mf, acc);
         idx += 16;
     }
 
-    // Reduce the 16-lane accumulator.
-    let mut tmp = [0.0f32; 16];
-    _mm512_storeu_ps(tmp.as_mut_ptr(), acc);
-    let mut dot_sum: f32 = tmp.iter().copied().sum();
+    #[inline]
+    unsafe fn hsum_ps_sse2(v: __m128) -> f32 {
+        // Horizontal sum without requiring SSE3.
+        let shuf = _mm_shuffle_ps(v, v, 0xB1);
+        let sums = _mm_add_ps(v, shuf);
+        let shuf2 = _mm_shuffle_ps(sums, sums, 0x4E);
+        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    }
+
+    // Reduce 16 lanes -> 8 -> 4 -> 1 without spilling to memory.
+    let hi = _mm512_extractf32x8_ps(acc, 1);
+    let lo = _mm512_castps512_ps256(acc);
+    let sum256 = _mm256_add_ps(lo, hi);
+    let hi128 = _mm256_extractf128_ps(sum256, 1);
+    let lo128 = _mm256_castps256_ps128(sum256);
+    let mut dot_sum = hsum_ps_sse2(_mm_add_ps(lo128, hi128));
 
     while idx < len {
         dot_sum += *query_ptr.add(idx) * (*mags_ptr.add(idx) as f32);
         idx += 1;
     }
     dot_sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn dot_f32_i8_x2_avx512(query: &[f32], mags0: &[i8], mags1: &[i8]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(query.len(), mags0.len());
+    debug_assert_eq!(query.len(), mags1.len());
+
+    let len = query.len();
+    let query_ptr = query.as_ptr();
+    let mags0_ptr = mags0.as_ptr();
+    let mags1_ptr = mags1.as_ptr();
+
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut idx = 0usize;
+    while idx + 16 <= len {
+        let q = _mm512_loadu_ps(query_ptr.add(idx));
+
+        let m0 = _mm_loadu_si128(mags0_ptr.add(idx) as *const __m128i);
+        let mi0 = _mm512_cvtepi8_epi32(m0);
+        let mf0 = _mm512_cvtepi32_ps(mi0);
+        acc0 = _mm512_fmadd_ps(q, mf0, acc0);
+
+        let m1 = _mm_loadu_si128(mags1_ptr.add(idx) as *const __m128i);
+        let mi1 = _mm512_cvtepi8_epi32(m1);
+        let mf1 = _mm512_cvtepi32_ps(mi1);
+        acc1 = _mm512_fmadd_ps(q, mf1, acc1);
+
+        idx += 16;
+    }
+
+    #[inline]
+    unsafe fn hsum_ps_sse2(v: __m128) -> f32 {
+        let shuf = _mm_shuffle_ps(v, v, 0xB1);
+        let sums = _mm_add_ps(v, shuf);
+        let shuf2 = _mm_shuffle_ps(sums, sums, 0x4E);
+        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    }
+
+    let mut dot_sum0 = {
+        let hi = _mm512_extractf32x8_ps(acc0, 1);
+        let lo = _mm512_castps512_ps256(acc0);
+        let sum256 = _mm256_add_ps(lo, hi);
+        let hi128 = _mm256_extractf128_ps(sum256, 1);
+        let lo128 = _mm256_castps256_ps128(sum256);
+        hsum_ps_sse2(_mm_add_ps(lo128, hi128))
+    };
+
+    let mut dot_sum1 = {
+        let hi = _mm512_extractf32x8_ps(acc1, 1);
+        let lo = _mm512_castps512_ps256(acc1);
+        let sum256 = _mm256_add_ps(lo, hi);
+        let hi128 = _mm256_extractf128_ps(sum256, 1);
+        let lo128 = _mm256_castps256_ps128(sum256);
+        hsum_ps_sse2(_mm_add_ps(lo128, hi128))
+    };
+
+    while idx < len {
+        let q = *query_ptr.add(idx);
+        dot_sum0 += q * (*mags0_ptr.add(idx) as f32);
+        dot_sum1 += q * (*mags1_ptr.add(idx) as f32);
+        idx += 1;
+    }
+
+    (dot_sum0, dot_sum1)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -396,6 +694,68 @@ unsafe fn dot_f32_i8_avx2(query: &[f32], signed_mags: &[i8]) -> f32 {
         idx += 1;
     }
     dot_sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_f32_i8_x2_avx2(query: &[f32], mags0: &[i8], mags1: &[i8]) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(query.len(), mags0.len());
+    debug_assert_eq!(query.len(), mags1.len());
+
+    let len = query.len();
+    let query_ptr = query.as_ptr();
+    let mags0_ptr = mags0.as_ptr();
+    let mags1_ptr = mags1.as_ptr();
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut idx = 0usize;
+    while idx + 8 <= len {
+        let q = _mm256_loadu_ps(query_ptr.add(idx));
+
+        let m0 = _mm_loadl_epi64(mags0_ptr.add(idx) as *const __m128i);
+        let mi0 = _mm256_cvtepi8_epi32(m0);
+        let mf0 = _mm256_cvtepi32_ps(mi0);
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(q, mf0));
+
+        let m1 = _mm_loadl_epi64(mags1_ptr.add(idx) as *const __m128i);
+        let mi1 = _mm256_cvtepi8_epi32(m1);
+        let mf1 = _mm256_cvtepi32_ps(mi1);
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(q, mf1));
+
+        idx += 8;
+    }
+
+    #[inline]
+    unsafe fn hsum_ps_sse2(v: __m128) -> f32 {
+        let shuf = _mm_shuffle_ps(v, v, 0xB1);
+        let sums = _mm_add_ps(v, shuf);
+        let shuf2 = _mm_shuffle_ps(sums, sums, 0x4E);
+        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+    }
+
+    let mut dot_sum0 = {
+        let hi = _mm256_extractf128_ps(acc0, 1);
+        let lo = _mm256_castps256_ps128(acc0);
+        hsum_ps_sse2(_mm_add_ps(lo, hi))
+    };
+
+    let mut dot_sum1 = {
+        let hi = _mm256_extractf128_ps(acc1, 1);
+        let lo = _mm256_castps256_ps128(acc1);
+        hsum_ps_sse2(_mm_add_ps(lo, hi))
+    };
+
+    while idx < len {
+        let q = *query_ptr.add(idx);
+        dot_sum0 += q * (*mags0_ptr.add(idx) as f32);
+        dot_sum1 += q * (*mags1_ptr.add(idx) as f32);
+        idx += 1;
+    }
+
+    (dot_sum0, dot_sum1)
 }
 
 #[inline]
@@ -543,6 +903,42 @@ mod tests {
     }
 
     #[test]
+    fn test_dot_f32_i8_x2_matches_scalar() {
+        let dims = 768;
+        let mut rng = StdRng::seed_from_u64(0x1ced_cafe);
+        let query = (0..dims)
+            .map(|_| rng.gen_range(-1.0f32..1.0))
+            .collect::<Vec<_>>();
+        let mags0 = (0..dims)
+            .map(|_| rng.gen_range(-63i8..=63i8))
+            .collect::<Vec<_>>();
+        let mags1 = (0..dims)
+            .map(|_| rng.gen_range(-63i8..=63i8))
+            .collect::<Vec<_>>();
+
+        let (dot0, dot1) = dot_f32_i8_x2(&query, &mags0, &mags1);
+        let scalar0 = dot_f32_i8_scalar(&query, &mags0);
+        let scalar1 = dot_f32_i8_scalar(&query, &mags1);
+
+        let tol0 = 1e-3f32 * scalar0.abs().max(1.0);
+        let tol1 = 1e-3f32 * scalar1.abs().max(1.0);
+        assert!(
+            (scalar0 - dot0).abs() <= tol0,
+            "scalar0={}, dot0={}, tol0={}",
+            scalar0,
+            dot0,
+            tol0
+        );
+        assert!(
+            (scalar1 - dot1).abs() <= tol1,
+            "scalar1={}, dot1={}, tol1={}",
+            scalar1,
+            dot1,
+            tol1
+        );
+    }
+
+    #[test]
     fn test_leaf_value_rabitq_bound_covers_exact_distance() {
         let dims = 64;
         let mut rng = StdRng::seed_from_u64(0xdecafbad);
@@ -590,6 +986,46 @@ mod tests {
                 bound
             );
         }
+    }
+
+    #[test]
+    fn test_leaf_value_rabitq_metadata_matches_best_reconstruction_for_codes() {
+        let data = [0.23f32, -0.51, 0.77, -0.12, 0.44];
+        let encoded = encode_leaf_value_rabitq(VectorRef::from_f32(&data));
+        let leaf = decode_leaf_value_rabitq(&encoded, data.len()).unwrap();
+
+        let mut signed_mags = Vec::with_capacity(data.len());
+        extend_leaf_signed_mags(&mut signed_mags, data.len(), leaf.binary_code, leaf.ex_code);
+
+        let (dot_vq, norm2_q, norm2_v) = data.iter().zip(signed_mags.iter()).fold(
+            (0.0f64, 0.0f64, 0.0f64),
+            |(dot_vq, norm2_q, norm2_v), (&v, &q)| {
+                let v = v as f64;
+                let q = q as f64;
+                (dot_vq + v * q, norm2_q + q * q, norm2_v + v * v)
+            },
+        );
+        let expected_vl = (dot_vq / norm2_q) as f32;
+        let expected_bias = (expected_vl as f64) * dot_vq;
+        let expected_error_sq =
+            (norm2_v - 2.0 * (expected_vl as f64) * dot_vq + expected_bias).max(0.0);
+        let expected_error = expected_error_sq.sqrt() as f32;
+
+        assert!(
+            (leaf.vl - expected_vl).abs() <= 1e-7,
+            "vl={}, expected_vl={expected_vl}",
+            leaf.vl
+        );
+        assert!(
+            (leaf.rough_bias - expected_bias as f32).abs() <= 1e-6,
+            "rough_bias={}, expected_bias={expected_bias}",
+            leaf.rough_bias
+        );
+        assert!(
+            (leaf.rough_error - expected_error).abs() <= 1e-6,
+            "rough_error={}, expected_error={expected_error}",
+            leaf.rough_error
+        );
     }
 
     #[test]

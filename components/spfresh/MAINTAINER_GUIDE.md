@@ -108,6 +108,17 @@ Vector entries live under the same index prefix:
     - Current format is SPFresh RaBitQ (see `quantize::rabitq`, encoded by
       `encode_leaf_value_rabitq`), a fixed-size absolute-vector quantization (1-bit sign + 6-bit
       magnitude per dim) so split/merge can move/copy raw value bytes by `child_key`.
+    - Treat this as a repo-local `RaBitQ7`, not a paper-equivalent RaBitQ implementation:
+      the payload also stores per-vector `vl`, `rough_bias`, and `rough_error`. `vl` is the
+      least-squares scale for the already-chosen sign/magnitude codes (not merely the initial
+      `max_abs/63` quant step), so the stored norm/error describe the tightest reconstruction
+      representable by that payload. The runtime leaf search path then expands the bitstreams into
+      flattened signed magnitudes before calling the `dot_f32_i8*` kernels with the original `f32`
+      query.
+    - Consequence: "try 1-bit / 3-bit" is not a small `EX_BITS` tweak in the current design.
+      It would require a new payload format, in-memory leaf layout, query-time kernel, and bound
+      derivation; simply shrinking the stored magnitudes does not automatically reduce the current
+      leaf-search RAM/CPU hot path.
 
 - Leaf partition payloads are stored as RaBitQ7-quantized bytes in storage/ROT space; exact distances require fetching original vectors from the base table (rerank) when needed.
 
@@ -266,6 +277,13 @@ Important user-facing behavior:
     `SearchResult.error_bound`.
   - Leaf results never include vectors; callers must fetch base-table vectors to rerank or return
     exact row vectors.
+- Quantized leaf search keeps partition-local top candidates by child index before pushing into the
+  global `SearchSet`.
+  - Rationale: avoid cloning `ChildKey::VectorKey(Bytes)` for candidates that will be discarded
+    locally anyway.
+  - Invariant: each partition only needs to contribute its own top `SearchSet::max_results`
+    candidates, because a worse candidate from the same partition cannot enter the global top-k once
+    that partition already has `k` better candidates.
 
 ## 7. ROT and metric invariants
 
