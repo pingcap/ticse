@@ -4,26 +4,37 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     convert::{TryFrom, TryInto},
+    sync::Arc,
+    time::Instant,
 };
 
 use api_version::{ApiV1, ApiV2};
 use async_trait::async_trait;
 use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
-    coprocessor::Response,
+    coprocessor::{KeyRange, Response},
     db9_coprocessor::{
         Db9AggregateMode, Db9BinaryOp, Db9CastExpr, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr,
         Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind,
         Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
     },
+    kvrpcpb,
 };
 use protobuf::Message;
 use serde::Deserialize;
-use tidb_query_common::storage::{
-    Range,
-    scanner::{RangesScanner, RangesScannerOptions},
+use tidb_query_common::{
+    execute_stats::ExecSummary,
+    storage::{
+        FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
+        scanner::{RangesScanner, RangesScannerOptions},
+    },
+    util::convert_to_prefix_next,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
+use tikv_util::{
+    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
+    quota_limiter::QuotaLimiter,
+};
 use txn_types::Key;
 
 use crate::{
@@ -33,6 +44,7 @@ use crate::{
         metrics::{
             DB9_COP_EVAL_ERRORS, DB9_COP_REQUESTS, DB9_COP_ROWS_RETURNED, DB9_COP_ROWS_SCANNED,
         },
+        scan_limiter::ScanLimiterRef,
     },
     storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
@@ -158,6 +170,16 @@ fn record_db9_eval_error<T>(
     })
 }
 
+fn validate_codec_version(codec_version: u32) -> Result<()> {
+    if codec_version != DB9_CODEC_VERSION {
+        return Err(Error::Other(format!(
+            "unsupported DB9 codec_version {}, expected {}",
+            codec_version, DB9_CODEC_VERSION
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn observe_db9_request_parse_error(err: &Error) {
     let metric_ctx = Db9MetricContext::unknown();
     observe_db9_request_result(&metric_ctx, DB9_REQ_STATUS_ERROR);
@@ -252,46 +274,108 @@ impl StoredValue {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct Db9ExecStats {
+    scanned_rows: u64,
+    returned_rows: u64,
+    read_bytes: usize,
+    process_nanos: u64,
+}
+
+impl Db9ExecStats {
+    fn executor_iterations(self, has_selection: bool) -> u64 {
+        self.scanned_rows + if has_selection { self.scanned_rows } else { 0 }
+    }
+
+    fn collect_executor_inputs(
+        self,
+        scan_kind: Db9ScanKind,
+        has_selection: bool,
+        dest: &mut kvrpcpb::ExecutorInputs,
+    ) {
+        if matches!(
+            scan_kind,
+            Db9ScanKind::Db9ScanKindIndex
+                | Db9ScanKind::Db9ScanKindIndexRange
+                | Db9ScanKind::Db9ScanKindIndexBoundedRange
+                | Db9ScanKind::Db9ScanKindInList
+        ) {
+            dest.set_tikv_coprocessor_executor_work_total_batch_index_scan(
+                dest.get_tikv_coprocessor_executor_work_total_batch_index_scan()
+                    + self.scanned_rows,
+            );
+        } else {
+            dest.set_tikv_coprocessor_executor_work_total_batch_table_scan(
+                dest.get_tikv_coprocessor_executor_work_total_batch_table_scan()
+                    + self.scanned_rows,
+            );
+        }
+        if has_selection {
+            dest.set_tikv_coprocessor_executor_work_total_batch_selection(
+                dest.get_tikv_coprocessor_executor_work_total_batch_selection() + self.scanned_rows,
+            );
+        }
+    }
+
+    fn collect_scan_summary(self, dest: &mut ExecSummary) {
+        dest.time_processed_ns = self.process_nanos.min(usize::MAX as u64) as usize;
+        dest.num_produced_rows = self.returned_rows.min(usize::MAX as u64) as usize;
+        dest.num_iterations = self.scanned_rows.min(usize::MAX as u64) as usize;
+    }
+}
+
 /// Minimal DB9 cop handler for the MVP table scan path.
-pub struct Db9DagHandler<S: Snapshot> {
+pub struct Db9DagHandler<S: Snapshot, A = StubAccessor<CloudStore<S>>>
+where
+    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+{
     req: Db9DagRequest,
     metric_ctx: Db9MetricContext,
     scan_prefix: Vec<u8>,
     max_resp_size: u64,
+    extra_storage_accessor: Option<A>,
+    scan_limiter: Option<ScanLimiterRef>,
+    quota_limiter: Arc<QuotaLimiter>,
     scanner_snap: Option<S>,
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
     row_fetch_store: Option<CloudStore<S>>,
     scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
+    exec_stats: Db9ExecStats,
 }
 
-impl<S: Snapshot> Db9DagHandler<S> {
+impl<S: Snapshot, A> Db9DagHandler<S, A>
+where
+    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+{
     pub fn new(
         req: Db9DagRequest,
         snap: S,
         req_ctx: &ReqContext,
         max_resp_size: u64,
+        extra_storage_accessor: Option<A>,
+        scan_limiter: Option<ScanLimiterRef>,
+        quota_limiter: Arc<QuotaLimiter>,
     ) -> Result<Self> {
         Ok(Self {
             metric_ctx: Db9MetricContext::from_request(&req),
             scan_prefix: expected_scan_prefix(&req)?,
             max_resp_size,
+            extra_storage_accessor,
+            scan_limiter,
+            quota_limiter,
             req,
             scanner_snap: Some(snap.clone()),
             row_fetch_snap: Some(snap),
             req_ctx: req_ctx.clone(),
             row_fetch_store: None,
             scanner: None,
+            exec_stats: Db9ExecStats::default(),
         })
     }
 
     fn validate_request(&self) -> Result<()> {
-        if self.req.get_codec_version() > DB9_CODEC_VERSION {
-            return Err(Error::Other(format!(
-                "unsupported DB9 codec_version {}",
-                self.req.get_codec_version()
-            )));
-        }
+        validate_codec_version(self.req.get_codec_version())?;
         match self.req.get_scan().get_kind() {
             Db9ScanKind::Db9ScanKindTable => self.validate_aggregate_request(),
             Db9ScanKind::Db9ScanKindIndex
@@ -410,6 +494,11 @@ impl<S: Snapshot> Db9DagHandler<S> {
         Ok(self.row_fetch_store.as_mut().unwrap())
     }
 
+    fn apply_exec_stats(&mut self, out: &Db9SelectResponse) {
+        self.exec_stats.scanned_rows = out.get_stats().get_scanned_rows();
+        self.exec_stats.returned_rows = out.get_stats().get_returned_rows();
+    }
+
     async fn fetch_row_for_index_entry(
         &mut self,
         index_key: &[u8],
@@ -417,18 +506,13 @@ impl<S: Snapshot> Db9DagHandler<S> {
     ) -> Result<Vec<u8>> {
         let table_row_key =
             build_table_row_key_from_index_entry(&self.req, index_key, index_value)?;
-        let (snapshot_row_key, row_bytes) = {
-            let row_fetch_store = self.row_fetch_store()?;
-            let snapshot_row_key = row_fetch_store
-                .get_kvengine_snap()
-                .as_ref()
-                .map(|snap| {
-                    encode_snapshot_scoped_txn_raw_key(snap.get_start_key(), &table_row_key)
-                })
-                .unwrap_or_else(|| table_row_key.clone());
-            let row_bytes = row_fetch_store.incremental_get(&Key::from_raw(&snapshot_row_key))?;
-            (snapshot_row_key, row_bytes)
-        };
+        let (snapshot_row_key, row_bytes) =
+            if let Some(accessor) = self.extra_storage_accessor.as_ref() {
+                fetch_row_from_region_storage(accessor, &table_row_key).await?
+            } else {
+                let row_fetch_store = self.row_fetch_store()?;
+                fetch_row_from_store(row_fetch_store, &table_row_key)?
+            };
         row_bytes.ok_or_else(|| {
                 let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
                     .unwrap_or_default();
@@ -445,6 +529,76 @@ impl<S: Snapshot> Db9DagHandler<S> {
                 ))
             })
     }
+}
+
+fn build_point_key_range(raw_key: &[u8]) -> KeyRange {
+    let mut range = KeyRange::default();
+    let mut end = raw_key.to_vec();
+    convert_to_prefix_next(&mut end);
+    range.set_start(raw_key.to_vec());
+    range.set_end(end);
+    range
+}
+
+fn fetch_row_from_store<S: Store>(
+    store: &mut S,
+    table_row_key: &[u8],
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let snapshot_row_key = store
+        .get_kvengine_snap()
+        .as_ref()
+        .map(|snap| encode_snapshot_scoped_txn_raw_key(snap.get_start_key(), table_row_key))
+        .unwrap_or_else(|| table_row_key.to_vec());
+    let row_bytes = store.incremental_get(&Key::from_raw(&snapshot_row_key))?;
+    Ok((snapshot_row_key, row_bytes))
+}
+
+async fn fetch_row_from_region_storage<A>(
+    accessor: &A,
+    table_row_key: &[u8],
+) -> Result<(Vec<u8>, Option<Vec<u8>>)>
+where
+    A: RegionStorageAccessor,
+    A::Storage: Store,
+{
+    let key = Key::from_raw(table_row_key);
+    let region = match accessor.find_region_by_key(key.as_encoded()).await {
+        FindRegionResult::Found {
+            region,
+            role: StateRole::Leader,
+        } => region,
+        FindRegionResult::Found { region, role } => {
+            return Err(Error::Other(format!(
+                "DB9 row fetch requires local leader region access for row_key={}, found role {:?} in region {}",
+                hex::encode(table_row_key),
+                role,
+                region.get_id(),
+            )));
+        }
+        FindRegionResult::NotFound { next_region_start } => {
+            return Err(Error::Other(format!(
+                "DB9 row fetch could not locate a local region for row_key={}, next_region_start={}",
+                hex::encode(table_row_key),
+                next_region_start.map(hex::encode).unwrap_or_default(),
+            )));
+        }
+    };
+
+    let mut storage = accessor
+        .get_local_region_storage(&region, &[build_point_key_range(table_row_key)])
+        .await
+        .map_err(Error::from)?;
+    fetch_row_from_store(&mut storage, table_row_key)
+}
+
+async fn apply_scan_limiter(
+    scan_limiter: Option<ScanLimiterRef>,
+    batch_bytes: usize,
+) -> Result<()> {
+    if let Some(limiter) = scan_limiter {
+        limiter.on_batch(batch_bytes).await.map_err(Error::from)?;
+    }
+    Ok(())
 }
 
 fn decode_stored_row(data: &[u8]) -> Result<StoredRow> {
@@ -1059,6 +1213,77 @@ fn snapshot_scoped_txn_raw_key_leaves_unprefixed_snapshots_unchanged() {
     let scoped = encode_snapshot_scoped_txn_raw_key(b"", &raw_key);
 
     assert_eq!(scoped, raw_key);
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct FixtureRegionStorageAccessor {
+    raw_key: Vec<u8>,
+    region: kvproto::metapb::Region,
+    data: std::collections::BTreeMap<Key, Vec<u8>>,
+}
+
+#[cfg(test)]
+#[async_trait]
+impl RegionStorageAccessor for FixtureRegionStorageAccessor {
+    type Storage = crate::storage::txn::FixtureStore;
+
+    async fn find_region_by_key(&self, key: &[u8]) -> FindRegionResult {
+        assert_eq!(key, Key::from_raw(&self.raw_key).as_encoded());
+        FindRegionResult::with_found(self.region.clone(), StateRole::Leader)
+    }
+
+    async fn get_local_region_storage(
+        &self,
+        region: &kvproto::metapb::Region,
+        key_ranges: &[KeyRange],
+    ) -> tidb_query_common::storage::Result<Self::Storage> {
+        assert_eq!(region.get_id(), self.region.get_id());
+        assert_eq!(key_ranges.len(), 1);
+        assert_eq!(key_ranges[0].get_start(), self.raw_key.as_slice());
+        let mut end = self.raw_key.clone();
+        convert_to_prefix_next(&mut end);
+        assert_eq!(key_ranges[0].get_end(), end.as_slice());
+        Ok(crate::storage::txn::FixtureStore::new(
+            self.data
+                .iter()
+                .map(|(key, value)| (key.clone(), Ok(value.clone())))
+                .collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn codec_version_zero_is_rejected() {
+    let err = validate_codec_version(0).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported DB9 codec_version 0, expected 1")
+    );
+    validate_codec_version(1).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn row_fetch_uses_region_storage_accessor() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let mut data = std::collections::BTreeMap::new();
+    data.insert(Key::from_raw(&raw_key), b"row".to_vec());
+    let accessor = FixtureRegionStorageAccessor {
+        raw_key: raw_key.clone(),
+        region: kvproto::metapb::Region {
+            id: 7,
+            ..Default::default()
+        },
+        data,
+    };
+
+    let (snapshot_row_key, row_bytes) =
+        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key)).unwrap();
+
+    assert_eq!(snapshot_row_key, raw_key);
+    assert_eq!(row_bytes, Some(b"row".to_vec()));
 }
 
 #[cfg(test)]
@@ -9085,9 +9310,27 @@ fn response_exceeds_max_resp_size(response: &Db9SelectResponse, max_resp_size: u
 }
 
 #[async_trait]
-impl<S: Snapshot> RequestHandler for Db9DagHandler<S> {
+impl<S: Snapshot, A> RequestHandler for Db9DagHandler<S, A>
+where
+    A: RegionStorageAccessor<Storage = CloudStore<S>> + Send + Sync,
+{
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        match self.handle_request_inner().await {
+        let begin = Instant::now();
+        let mut sample = self.quota_limiter.new_sample(true);
+        let (cpu_time, result) = sample.observe_cpu_async(self.handle_request_inner()).await;
+        sample.add_cpu_time(cpu_time);
+        if self.exec_stats.read_bytes > 0 {
+            sample.add_read_bytes(self.exec_stats.read_bytes);
+        }
+        let quota_delay = self.quota_limiter.consume_sample(sample, true).await;
+        if !quota_delay.is_zero() {
+            NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
+                .get(ThrottleType::dag)
+                .inc_by(quota_delay.as_micros() as u64);
+        }
+        self.exec_stats.process_nanos = begin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+        match result {
             Ok(resp) => {
                 observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_OK);
                 Ok(resp)
@@ -9120,9 +9363,29 @@ impl<S: Snapshot> RequestHandler for Db9DagHandler<S> {
             scanner.collect_storage_stats(dest);
         }
     }
+
+    fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
+        self.exec_stats.collect_scan_summary(dest);
+    }
+
+    fn collect_executor_inputs(&self, dest: &mut kvrpcpb::ExecutorInputs) {
+        self.exec_stats.collect_executor_inputs(
+            self.req.get_scan().get_kind(),
+            self.req.has_selection(),
+            dest,
+        );
+    }
+
+    fn collect_executor_iterations(&self) -> u64 {
+        self.exec_stats
+            .executor_iterations(self.req.has_selection())
+    }
 }
 
-impl<S: Snapshot> Db9DagHandler<S> {
+impl<S: Snapshot, A> Db9DagHandler<S, A>
+where
+    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+{
     async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
         record_db9_eval_error(&self.metric_ctx, "validate", self.validate_request())?;
 
@@ -9143,6 +9406,7 @@ impl<S: Snapshot> Db9DagHandler<S> {
             )?;
             let mut resp = Response::default();
             resp.set_data(data);
+            self.apply_exec_stats(&out);
             return Ok(resp.into());
         }
 
@@ -9154,8 +9418,11 @@ impl<S: Snapshot> Db9DagHandler<S> {
             let Some(kv) = record_db9_eval_error(&self.metric_ctx, "scan", next)? else {
                 break;
             };
+            let mut batch_bytes = kv.key().len().saturating_add(kv.value().len());
+            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(batch_bytes);
 
             if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
+                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
 
@@ -9169,12 +9436,16 @@ impl<S: Snapshot> Db9DagHandler<S> {
                 let row_bytes = record_db9_eval_error(&self.metric_ctx, "row_fetch", row_fetch)?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                batch_bytes = batch_bytes.saturating_add(row_bytes.len());
                 row_bytes
             } else {
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 kv.value().to_vec()
             };
+            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(
+                batch_bytes.saturating_sub(kv.key().len().saturating_add(kv.value().len())),
+            );
 
             let row = record_db9_eval_error(
                 &self.metric_ctx,
@@ -9185,6 +9456,7 @@ impl<S: Snapshot> Db9DagHandler<S> {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
             }
+            self.apply_exec_stats(&out);
 
             if self.req.has_selection()
                 && !record_db9_eval_error(
@@ -9193,6 +9465,7 @@ impl<S: Snapshot> Db9DagHandler<S> {
                     row_matches_selection(self.req.get_selection(), &row),
                 )?
             {
+                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
 
@@ -9203,6 +9476,8 @@ impl<S: Snapshot> Db9DagHandler<S> {
             )?);
             let stats = out.mut_stats();
             stats.set_returned_rows(stats.get_returned_rows() + 1);
+            self.apply_exec_stats(&out);
+            apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
             if response_exceeds_max_resp_size(&out, self.max_resp_size) {
                 return Err(Error::Other(format!(
                     "DB9 response size {} exceeds coprocessor max_resp_size {}",
@@ -9225,6 +9500,7 @@ impl<S: Snapshot> Db9DagHandler<S> {
         )?;
         let mut resp = Response::default();
         resp.set_data(data);
+        self.apply_exec_stats(&out);
         Ok(resp.into())
     }
 
