@@ -13,7 +13,7 @@ use kvengine::{
 use kvenginepb::{ChangeSet as PbChangeSet, Properties, Snapshot};
 use security::SecurityManager;
 use tempfile::TempDir;
-use tikv::storage::mvcc::CloudReader;
+use tikv::storage::mvcc::{CloudReader, TxnCommitRecord};
 use txn_types::{Key, TimeStamp, WriteType};
 
 struct EmptyMetaIter {
@@ -168,9 +168,14 @@ fn test_extra_cf_get_extra_backward_compatible() {
 
     let snapshot = engine.get_snap_access(shard_id).unwrap();
     let mut reader = CloudReader::new(snapshot, false);
-    let (ts, write) = reader
-        .get_extra(&Key::from_raw(&raw_key), TimeStamp::new(start_ts))
-        .expect("extra record exists");
+    let record = reader
+        .get_txn_commit_record(&Key::from_raw(&raw_key), TimeStamp::new(start_ts))
+        .expect("extra lookup succeeds");
+
+    let (ts, write) = match record {
+        TxnCommitRecord::SingleRecord { commit_ts, write } => (commit_ts, write),
+        _ => panic!("unexpected txn commit record: {:?}", record),
+    };
 
     assert_eq!(ts.into_inner(), commit_ts);
     assert_eq!(write.write_type, WriteType::Lock);
