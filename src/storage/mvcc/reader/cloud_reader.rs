@@ -217,7 +217,7 @@ impl CloudReader {
 
     // do not use it for conflict check, use `check_write_conflict_in_extra_cf`
     // instead.
-    fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
+    pub fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
         let raw_key = key.to_raw().unwrap();
         let user_meta = self.lookup_extra_user_meta(&raw_key, start_ts)?;
         Some(if user_meta.is_rollback() {
