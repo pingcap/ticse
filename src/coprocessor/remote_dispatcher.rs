@@ -9,6 +9,7 @@ use http::{StatusCode, header};
 use kvengine::{LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_HEADER};
 use kvproto::{
     coprocessor::{KeyRange, Response},
+    db9_coprocessor::Db9DagRequest,
     kvrpcpb::ExecDetailsV2,
 };
 use protobuf::Message;
@@ -27,7 +28,8 @@ use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result, metrics::*,
+        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext, RequestHandler, Result,
+        metrics::*,
     },
     storage::txn::check_locks,
 };
@@ -258,12 +260,6 @@ pub(crate) fn try_remote_dag_handler(
     paging_size: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
-    let start_ts = req_ctx.txn_start_ts.into_inner();
-    let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
-        .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
-    let keyspace_id = snap.get_keyspace_id();
     if let Some(paging_size) = paging_size {
         if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
             // Do not offload index full scan with small paging size because the upper layer
@@ -287,6 +283,53 @@ pub(crate) fn try_remote_dag_handler(
         }
         ""
     };
+    try_remote_cop_handler(
+        snap,
+        REQ_TYPE_DAG,
+        dag.write_to_bytes().unwrap(),
+        req_ctx,
+        Some(remote_ctx),
+        lazy_remote_pattern,
+        Some(u32::MAX as u64),
+    )
+}
+
+pub(crate) fn try_remote_db9_handler(
+    snap: Option<&kvengine::SnapAccess>,
+    db9: &Db9DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<RemoteContext>,
+) -> Option<Box<dyn RequestHandler>> {
+    if db9.has_limit() {
+        return None;
+    }
+    try_remote_cop_handler(
+        snap,
+        REQ_TYPE_DB9_DAG,
+        db9.write_to_bytes().unwrap(),
+        req_ctx,
+        remote_ctx,
+        "",
+        None,
+    )
+}
+
+fn try_remote_cop_handler(
+    snap: Option<&kvengine::SnapAccess>,
+    req_type: i64,
+    req_data: Vec<u8>,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<RemoteContext>,
+    lazy_remote_pattern: &str,
+    remote_paging_size: Option<u64>,
+) -> Option<Box<dyn RequestHandler>> {
+    let remote_ctx = remote_ctx?;
+    let start_ts = req_ctx.txn_start_ts.into_inner();
+    let snap = snap.cloned()?;
+    let worker_addr = remote_ctx
+        .cop_worker_provider
+        .get(snap.get_keyspace_id(), start_ts)?;
+    let keyspace_id = snap.get_keyspace_id();
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -322,15 +365,17 @@ pub(crate) fn try_remote_dag_handler(
     // reassemble a coprocessor request.
     let mut cop_req = kvproto::coprocessor::Request::default();
     cop_req.set_context(req_ctx.context.clone());
-    cop_req.tp = REQ_TYPE_DAG;
+    cop_req.tp = req_type;
     cop_req.start_ts = req_ctx.txn_start_ts.into_inner();
-    cop_req.data = dag.write_to_bytes().unwrap();
+    cop_req.data = req_data;
     cop_req.ranges = req_ctx.ranges.clone().into();
-    // Set the `paging_size` to a large enough value to reduce the number of
-    // requests.
-    cop_req.paging_size = u32::MAX as u64;
+    if let Some(remote_paging_size) = remote_paging_size {
+        // Set the `paging_size` to a large enough value to reduce the number
+        // of requests.
+        cop_req.paging_size = remote_paging_size;
+    }
     Some(
-        RemoteDagDispatcher::new(
+        RemoteCopDispatcher::new(
             cop_req,
             snap,
             ranges,
@@ -349,7 +394,7 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
 }
 
-pub struct RemoteDagDispatcher {
+pub struct RemoteCopDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
     ranges: Vec<(Bytes, Bytes)>,
@@ -361,7 +406,7 @@ pub struct RemoteDagDispatcher {
     deadline: Deadline,
 }
 
-impl RemoteDagDispatcher {
+impl RemoteCopDispatcher {
     fn new(
         req: kvproto::coprocessor::Request,
         snap: SnapAccess,
@@ -449,7 +494,7 @@ impl RemoteDagDispatcher {
 }
 
 #[async_trait]
-impl RequestHandler for RemoteDagDispatcher {
+impl RequestHandler for RemoteCopDispatcher {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
         self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
