@@ -2,7 +2,11 @@
 
 //! Test for test_cloud_server & test_pd_client themselves.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use api_version::ApiV2;
 use bstr::ByteSlice;
@@ -33,6 +37,8 @@ use crate::{
     oss::prepare_dfs,
     try_wait, try_wait_result_async,
 };
+
+static BUILTIN_DFS_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 #[test]
 fn it_works() {
@@ -735,6 +741,9 @@ fn test_tikv_worker() {
 
 #[test]
 fn test_builtin_dfs() {
+    let _guard = BUILTIN_DFS_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(6);
     let cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
@@ -754,12 +763,15 @@ fn test_builtin_dfs() {
 
     // move region to store [1, 2, 3]
     let mut region = pd_client.get_region(b"").unwrap();
-    let stores: Vec<u64> = pd_client
+    let mut stores: Vec<u64> = pd_client
         .get_stores()
         .unwrap()
         .into_iter()
         .map(|s| s.get_id())
         .collect();
+    // The PD test client stores its metadata in a HashMap, so sort before
+    // slicing stores for deterministic peer placement.
+    stores.sort_unstable();
     region_must_peer_stores(&pd_client, &region, stores[..3].to_vec());
     region = pd_client.get_region(b"").unwrap();
 
@@ -806,6 +818,9 @@ fn test_builtin_dfs() {
 
 #[test]
 fn test_builtin_dfs_create_excludes_learner() {
+    let _guard = BUILTIN_DFS_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(6);
     let mut cluster = ServerCluster::new(node_ids, |_, conf| {
@@ -817,12 +832,13 @@ fn test_builtin_dfs_create_excludes_learner() {
     let fs = cluster.get_dfs().unwrap();
 
     let mut region = pd_client.get_region(b"").unwrap();
-    let stores: Vec<u64> = pd_client
+    let mut stores: Vec<u64> = pd_client
         .get_stores()
         .unwrap()
         .into_iter()
         .map(|s| s.get_id())
         .collect();
+    stores.sort_unstable();
     region_must_peer_stores(&pd_client, &region, stores[..3].to_vec());
 
     let learner_store_id = stores[3];
@@ -905,20 +921,33 @@ fn test_builtin_dfs_create_excludes_learner() {
 }
 
 fn region_must_peer_stores(pd_client: &TestPdClient, region: &metapb::Region, store_ids: Vec<u64>) {
-    for (i, &store_id) in store_ids.iter().enumerate() {
-        let Some(peer) = region.peers.iter().find(|p| p.store_id == store_id) else {
-            let peer = new_peer(store_id, 10000 + store_id);
-            pd_client.must_add_peer(region.id, peer.clone());
-            if i == 0 {
-                pd_client.must_transfer_leader(region.id, peer);
-            }
+    let target_leader_store_id = *store_ids.first().expect("store_ids must not be empty");
+
+    for &store_id in &store_ids {
+        if region.peers.iter().any(|p| p.store_id == store_id) {
             continue;
-        };
-        if i == 0 {
-            pd_client.must_transfer_leader(region.id, peer.clone());
         }
+
+        let peer = new_peer(store_id, 10000 + store_id);
+        pd_client.must_add_peer(region.id, peer.clone());
+        pd_client.must_none_pending_peer(peer);
     }
-    for peer in region.peers.iter() {
+
+    let mut current_region = block_on(pd_client.get_region_by_id(region.id))
+        .unwrap()
+        .expect("region must exist");
+    let target_leader = current_region
+        .peers
+        .iter()
+        .find(|p| p.store_id == target_leader_store_id)
+        .cloned()
+        .expect("target leader peer must exist");
+    pd_client.must_transfer_leader(region.id, target_leader);
+
+    current_region = block_on(pd_client.get_region_by_id(region.id))
+        .unwrap()
+        .expect("region must exist");
+    for peer in current_region.peers.iter() {
         if !store_ids.contains(&peer.store_id) {
             pd_client.must_remove_peer(region.id, peer.clone());
         }

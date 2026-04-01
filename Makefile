@@ -495,7 +495,7 @@ pre-test:
 UNIT_TEST_PACKAGES := \
 	kvengine rfstore rfengine \
 	cse-ctl tikv-worker cloud_worker \
-	test_pd_client \
+	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
 	cloud_server pd_client api_version \
 	concurrency_manager cdc \
