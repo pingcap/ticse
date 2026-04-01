@@ -55,10 +55,10 @@ impl UserMeta {
 
 /// Encode EXTRA_CF key using the default write-path encoding.
 ///
-/// Default writer stays on the legacy `reverse_bits` format for safe
-/// mixed-version rollout. Keep read path backward-compatible with both formats.
+/// Uses TiKV-style descending timestamp encoding (`!start_ts` as big-endian).
+/// Read path remains backward-compatible with the legacy `reverse_bits` format.
 pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
-    encode_extra_txn_status_key_revbits(key, start_ts)
+    encode_extra_txn_status_key_desc(key, start_ts)
 }
 
 /// Encode EXTRA_CF key using the legacy (pre-#3484) format.
