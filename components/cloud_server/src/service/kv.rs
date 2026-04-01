@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -70,7 +70,26 @@ use crate::server::{Error, Result as ServerResult};
 
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
+// BatchCommands usually carries requests continuously on each long-lived
+// stream. If a stream stays idle past this threshold, log once so we can
+// correlate a suspiciously quiet stream with timeout reports without creating
+// noisy logs.
+const NO_INCOMING_BATCH_COMMANDS_REQUEST_LOG_THRESHOLD_SECS: i64 = 20;
 const UNIMPLEMENTED_MSG: &str = "not implemented";
+
+static NEXT_BATCH_COMMANDS_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+// Some peers (for example TiFlash nodes) may not fill `last_observed_time`.
+// Skip receive-delay observation in that case instead of turning "missing send
+// timestamp" into a misleadingly large delay sample.
+fn batch_raft_receive_delay_secs(last_observed_time: u64, now: SystemTime) -> Option<f64> {
+    if last_observed_time == 0 {
+        return None;
+    }
+
+    let now = now.duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    Some(nanos_to_secs(now.saturating_sub(last_observed_time)))
+}
 
 macro_rules! has_data_in_prefix {
     ($snap:expr, $prefix:expr) => {{
@@ -635,12 +654,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             let res = stream
                 .map_err(Error::from)
                 .try_for_each(move |mut batch_msg| {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos() as u64;
-                    let elapsed = nanos_to_secs(now.saturating_sub(batch_msg.last_observed_time));
-                    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
+                    if let Some(elapsed) = batch_raft_receive_delay_secs(
+                        batch_msg.get_last_observed_time(),
+                        SystemTime::now(),
+                    ) {
+                        RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
+                    }
 
                     let len = batch_msg.get_msgs().len();
                     RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
@@ -849,6 +868,10 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let copr_v2 = self.copr_v2.clone();
         let pool_size = storage.get_normal_pool_size();
         let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
+        let stream_id = NEXT_BATCH_COMMANDS_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let mut last_request_received_at_second = Instant::now_coarse().second();
+        let stream_inflight_requests = Arc::new(AtomicI64::new(0));
+        let request_stream_inflight_requests = Arc::clone(&stream_inflight_requests);
         let mut health_feedback_attacher = HealthFeedbackAttacher::new(
             self.store_id,
             self.health_controller.clone(),
@@ -857,6 +880,23 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         );
         let request_handler = stream.try_for_each(move |mut req| {
             let request_ids = req.take_request_ids();
+            let now = Instant::now_coarse().second();
+            let last = last_request_received_at_second;
+            last_request_received_at_second = now;
+            let missing_request_secs = now.saturating_sub(last);
+            if missing_request_secs >= NO_INCOMING_BATCH_COMMANDS_REQUEST_LOG_THRESHOLD_SECS {
+                warn!(
+                    "batch_commands stream receives no request for too long";
+                    "peer" => peer.as_str(),
+                    "stream_id" => stream_id,
+                    "missing_request_secs" => missing_request_secs,
+                    "request_count" => request_ids.len(),
+                    "inflight_requests" => request_stream_inflight_requests.load(Ordering::SeqCst)
+                );
+            }
+            let request_count = request_ids.len() as i64;
+            request_stream_inflight_requests.fetch_add(request_count, Ordering::SeqCst);
+            GRPC_BATCH_COMMANDS_INFLIGHT_GAUGE.add(request_count);
             let requests: Vec<_> = req.take_requests().into();
             let queue = storage.get_readpool_queue_per_worker();
             let mut batcher = batch_builder.build(queue, request_ids.len());
@@ -871,6 +911,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     id,
                     req,
                     &tx,
+                    Arc::clone(&request_stream_inflight_requests),
                 );
                 if let Some(batch) = batcher.as_mut() {
                     batch.maybe_commit(&storage, &tx);
@@ -881,40 +922,64 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             }
             future::ok(())
         });
-        ctx.spawn(request_handler.unwrap_or_else(|e| error!("batch_commands error"; "err" => %e)));
+        let request_peer = ctx.peer();
+        ctx.spawn(request_handler.unwrap_or_else(move |e| {
+            GRPC_MSG_FAIL_COUNTER.batch_commands.inc();
+            warn!(
+                "batch_commands error";
+                "err" => %e,
+                "peer" => request_peer.as_str(),
+                "stream_id" => stream_id
+            );
+        }));
 
         let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
-        let response_retriever = BatchReceiver::new(
+        let mut response_retriever = BatchReceiver::new(
             rx,
             GRPC_MSG_MAX_BATCH_SIZE,
             MeasuredBatchResponse::default,
             collect_batch_resp,
         );
-
-        let mut response_retriever = response_retriever.map(move |mut item| {
-            handle_measures_for_batch_commands(&mut item);
-            let mut r = item.batch_resp;
-            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
-            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
-            health_feedback_attacher.attach_if_needed(&mut r);
-            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
-                r,
-                WriteFlags::default().buffer_hint(false),
-            ))
-        });
-
+        let send_peer = ctx.peer();
+        let send_stream_inflight_requests = Arc::clone(&stream_inflight_requests);
         let send_task = async move {
-            sink.send_all(&mut response_retriever).await?;
-            sink.close().await?;
-            Ok(())
-        }
-        .map_err(|e: grpcio::Error| {
-            debug!("kv rpc failed";
-                "request" => "batch_commands",
-                "err" => ?e
-            );
-        })
-        .map(|_| ());
+            let send_result = async {
+                while let Some(mut item) = response_retriever.next().await {
+                    let response_ready_instants = handle_measures_for_batch_commands(&mut item);
+                    let mut batch_resp = item.batch_resp;
+                    let request_count = batch_resp.request_ids.len() as i64;
+                    GRPC_RESP_BATCH_COMMANDS_SIZE.observe(request_count as f64);
+                    batch_resp.set_transport_layer_load(grpc_thread_load.total_load() as u64);
+                    health_feedback_attacher.attach_if_needed(&mut batch_resp);
+                    sink.send((batch_resp, WriteFlags::default().buffer_hint(false)))
+                        .await?;
+                    for response_ready_instant in response_ready_instants {
+                        GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM
+                            .observe(response_ready_instant.saturating_elapsed().as_secs_f64());
+                    }
+                    send_stream_inflight_requests.fetch_sub(request_count, Ordering::SeqCst);
+                    GRPC_BATCH_COMMANDS_INFLIGHT_GAUGE.sub(request_count);
+                }
+                sink.close().await
+            }
+            .await;
+
+            let remaining_inflight_requests =
+                send_stream_inflight_requests.swap(0, Ordering::SeqCst);
+            if remaining_inflight_requests > 0 {
+                GRPC_BATCH_COMMANDS_INFLIGHT_GAUGE.sub(remaining_inflight_requests);
+            }
+            if let Err(e) = send_result {
+                GRPC_MSG_FAIL_COUNTER.batch_commands.inc();
+                warn!(
+                    "kv rpc failed";
+                    "request" => "batch_commands",
+                    "err" => ?e,
+                    "peer" => send_peer.as_str(),
+                    "stream_id" => stream_id
+                );
+            }
+        };
 
         ctx.spawn(send_task);
     }
@@ -1245,13 +1310,21 @@ fn respond_unimplemented_batch(
     tx: &Sender<MeasuredSingleResponse>,
     label: GrpcTypeKind,
     cmd: batch_commands_response::response::Cmd,
+    stream_inflight_requests: Arc<AtomicI64>,
 ) {
     let begin_instant = Instant::now();
     let resp = future::ok(batch_commands_response::Response {
         cmd: Some(cmd),
         ..Default::default()
     });
-    response_batch_commands_request(id, resp, tx.clone(), begin_instant, label);
+    response_batch_commands_request(
+        id,
+        resp,
+        tx.clone(),
+        begin_instant,
+        label,
+        stream_inflight_requests,
+    );
 }
 
 fn response_batch_commands_request<F, T>(
@@ -1260,17 +1333,37 @@ fn response_batch_commands_request<F, T>(
     tx: Sender<MeasuredSingleResponse>,
     begin: Instant,
     label: GrpcTypeKind,
+    stream_inflight_requests: Arc<AtomicI64>,
 ) where
     MemoryTraceGuard<batch_commands_response::Response>: From<T>,
     F: Future<Output = Result<T, ()>> + Send + 'static,
 {
     let task = async move {
-        if let Ok(resp) = resp.await {
-            let measure = GrpcRequestDuration::new(begin, label, String::default());
-            let task = MeasuredSingleResponse::new(id, resp, measure);
-            if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
-                error!("KvService response batch commands fail"; "err" => ?e);
+        // If the request future fails or its response can no longer be queued, it
+        // will never reach the send loop, so inflight must be cleaned up here.
+        let cleanup_inflight = || {
+            if stream_inflight_requests
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                    count.checked_sub(1)
+                })
+                .is_ok()
+            {
+                GRPC_BATCH_COMMANDS_INFLIGHT_GAUGE.sub(1);
             }
+        };
+
+        let resp = match resp.await {
+            Ok(resp) => resp,
+            Err(()) => {
+                cleanup_inflight();
+                return;
+            }
+        };
+        let measure = GrpcRequestDuration::new(begin, label, String::default());
+        let task = MeasuredSingleResponse::new(id, resp, measure);
+        if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
+            cleanup_inflight();
+            error!("KvService response batch commands fail"; "err" => ?e);
         }
     };
     poll_future_notify(task);
@@ -1285,6 +1378,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     id: u64,
     req: batch_commands_request::Request,
     tx: &Sender<MeasuredSingleResponse>,
+    stream_inflight_requests: Arc<AtomicI64>,
 ) {
     match req.cmd {
         None => {
@@ -1296,6 +1390,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::invalid,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::Get(req)) => {
@@ -1318,6 +1413,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                     tx.clone(),
                     begin_instant,
                     GrpcTypeKind::kv_get,
+                    stream_inflight_requests,
                 );
             }
         }
@@ -1337,6 +1433,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::coprocessor,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::Scan(req)) => {
@@ -1353,6 +1450,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_scan,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::Prewrite(req)) => {
@@ -1369,6 +1467,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_prewrite,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::Commit(req)) => {
@@ -1385,6 +1484,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_commit,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::Cleanup(req)) => {
@@ -1401,6 +1501,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_cleanup,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::BatchGet(req)) => {
@@ -1417,6 +1518,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_batch_get,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::BatchRollback(req)) => {
@@ -1433,6 +1535,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_batch_rollback,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::TxnHeartBeat(req)) => {
@@ -1449,6 +1552,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_txn_heart_beat,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::CheckTxnStatus(req)) => {
@@ -1465,6 +1569,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_check_txn_status,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::CheckSecondaryLocks(req)) => {
@@ -1483,6 +1588,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_check_secondary_locks,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::ScanLock(req)) => {
@@ -1499,6 +1605,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_scan_lock,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::ResolveLock(req)) => {
@@ -1515,6 +1622,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_resolve_lock,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::Gc(req)) => {
@@ -1531,6 +1639,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_gc,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::DeleteRange(req)) => {
@@ -1547,6 +1656,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_delete_range,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::Import(_)) => {
@@ -1557,6 +1667,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::invalid,
                 batch_commands_response::response::Cmd::Import(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawGet(_)) => {
@@ -1567,6 +1678,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_get,
                 batch_commands_response::response::Cmd::RawGet(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawBatchGet(_)) => {
@@ -1577,6 +1689,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_batch_get,
                 batch_commands_response::response::Cmd::RawBatchGet(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawPut(_)) => {
@@ -1587,6 +1700,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_put,
                 batch_commands_response::response::Cmd::RawPut(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawBatchPut(_)) => {
@@ -1597,6 +1711,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_batch_put,
                 batch_commands_response::response::Cmd::RawBatchPut(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawDelete(_)) => {
@@ -1607,6 +1722,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_delete,
                 batch_commands_response::response::Cmd::RawDelete(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawBatchDelete(_)) => {
@@ -1617,6 +1733,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_batch_delete,
                 batch_commands_response::response::Cmd::RawBatchDelete(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawScan(_)) => {
@@ -1627,6 +1744,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_scan,
                 batch_commands_response::response::Cmd::RawScan(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawDeleteRange(_)) => {
@@ -1637,6 +1755,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_delete_range,
                 batch_commands_response::response::Cmd::RawDeleteRange(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawBatchScan(_)) => {
@@ -1647,6 +1766,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_batch_scan,
                 batch_commands_response::response::Cmd::RawBatchScan(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::RawCoprocessor(_)) => {
@@ -1657,6 +1777,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::raw_coprocessor,
                 batch_commands_response::response::Cmd::RawCoprocessor(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::PrepareFlashbackToVersion(_)) => {
@@ -1667,6 +1788,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::kv_prepare_flashback_to_version,
                 batch_commands_response::response::Cmd::PrepareFlashbackToVersion(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::FlashbackToVersion(_)) => {
@@ -1677,6 +1799,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx,
                 GrpcTypeKind::kv_flashback_to_version,
                 batch_commands_response::response::Cmd::FlashbackToVersion(resp),
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::PessimisticLock(req)) => {
@@ -1695,6 +1818,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_pessimistic_lock,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::PessimisticRollback(req)) => {
@@ -1713,6 +1837,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::kv_pessimistic_rollback,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::Empty(req)) => {
@@ -1729,6 +1854,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::invalid,
+                stream_inflight_requests,
             );
         }
         Some(batch_commands_request::request::Cmd::GetHealthFeedback(_req)) => {
@@ -1750,6 +1876,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::get_health_feedback,
+                stream_inflight_requests,
             );
         }
         Some(_) => {
@@ -1761,13 +1888,15 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 tx.clone(),
                 begin_instant,
                 GrpcTypeKind::invalid,
+                stream_inflight_requests,
             );
         }
     }
 }
 
-fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
+fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) -> Vec<Instant> {
     use BatchCommandsResponse_Response_oneof_cmd::*;
+    let mut response_ready_instants = Vec::with_capacity(measures.measures.len());
     for (resp, measure) in measures
         .batch_resp
         .mut_responses()
@@ -1780,6 +1909,7 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             source,
             sent,
         } = measure;
+        response_ready_instants.push(sent);
         let elapsed = begin.saturating_elapsed();
         let wait = sent.saturating_elapsed();
         GRPC_MSG_HISTOGRAM_STATIC
@@ -1812,6 +1942,7 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
                 .set_kv_grpc_wait_time_ns(wait.as_nanos() as u64);
         }
     }
+    response_ready_instants
 }
 
 async fn future_handle_empty(
@@ -2620,5 +2751,20 @@ mod tests {
                 i
             );
         }
+    }
+
+    #[test]
+    fn test_batch_raft_receive_delay_skips_missing_send_time() {
+        let now = UNIX_EPOCH + Duration::from_secs(42);
+        assert_eq!(batch_raft_receive_delay_secs(0, now), None);
+    }
+
+    #[test]
+    fn test_batch_raft_receive_delay_uses_send_time() {
+        let send_time = Duration::from_secs(7).as_nanos() as u64;
+        let now = UNIX_EPOCH + Duration::from_secs(12);
+        let elapsed = batch_raft_receive_delay_secs(send_time, now).unwrap();
+
+        assert!((elapsed - 5.0).abs() < f64::EPSILON);
     }
 }
