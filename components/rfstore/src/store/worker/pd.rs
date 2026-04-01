@@ -40,7 +40,7 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::DfsStatItem,
+    pdpb::{DfsStatItem, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -77,8 +77,8 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        raw_end_key, raw_start_key,
+        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        encode_split_flag_encryption_keys, raw_end_key, raw_start_key,
     },
 };
 
@@ -135,6 +135,7 @@ pub enum PdTask {
         // If true, right Region derives origin region_id.
         right_derive: bool,
         callback: Callback,
+        reason: SplitReason,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -813,6 +814,8 @@ pub struct PdRunner {
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
     _health_controller: HealthController,
+
+    split_validator: SplitValidator,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -909,6 +912,8 @@ impl PdRunner {
             stats_monitor,
             health_reporter,
             _health_controller: health_controller,
+
+            split_validator: SplitValidator::new(),
         }
     }
 
@@ -924,18 +929,23 @@ impl PdRunner {
         router: RaftRouter,
         _scheduler: Scheduler<PdTask>,
         pd_client: Arc<dyn PdClient>,
+        split_validator: SplitValidator,
         mut region: metapb::Region,
         split_keys: Vec<Vec<u8>>,
         peer: metapb::Peer,
         right_derive: bool,
         callback: Callback,
         task: String,
+        reason: SplitReason,
         remote: Remote<yatp::task::future::TaskCell>,
         master_key: MasterKey,
     ) {
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
+            return;
+        }
+        if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
             return;
         }
         let mut encryption_keys = vec![];
@@ -994,7 +1004,7 @@ impl PdRunner {
                 }
             }
         }
-        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
+        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
                 Ok(mut resp) => {
@@ -1529,13 +1539,22 @@ impl PdRunner {
         let router = self.router.clone();
         let store_id = self.store_id;
         let transfer_leader_limiter = self.transfer_leader_limiter.clone();
+        let split_validator = self.split_validator.clone();
 
         let fut = self.pd_client
-            .handle_region_heartbeat_response(store_id, Box::new(move |mut resp: pdpb::RegionHeartbeatResponse| {
+            .handle_region_heartbeat_response(store_id, Box::new(move |mut resp| {
                 let region_id = resp.get_region_id();
                 let epoch = resp.take_region_epoch();
                 let peer = resp.take_target_peer();
                 let tag = PeerTag::new(store_id, RegionIdVer::new(region_id, epoch.version));
+
+                if resp.has_change_split() {
+                    if resp.get_change_split().get_auto_split_enabled() {
+                        split_validator.enable(region_id);
+                    } else {
+                        split_validator.disable(region_id);
+                    }
+                }
 
                 if resp.has_change_peer() {
                     PD_HEARTBEAT_COUNTER_VEC
@@ -1962,17 +1981,20 @@ impl Runnable for PdRunner {
                 peer,
                 right_derive,
                 callback,
+                reason,
             } => Self::handle_ask_batch_split(
                 self.peer_tag(&region),
                 self.router.clone(),
                 self.scheduler.clone(),
                 self.pd_client.clone(),
+                self.split_validator.clone(),
                 region,
                 split_keys,
                 peer,
                 right_derive,
                 callback,
                 String::from("batch_split"),
+                reason,
                 self.remote.clone(),
                 self.kv.get_master_key(),
             ),
