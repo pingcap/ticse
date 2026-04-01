@@ -367,30 +367,7 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     lazy_remote_pattern,
                 );
-                let scan_limiter = self.resource_controller.as_ref().and_then(|controller| {
-                    if !controller.get_enabled() {
-                        return None;
-                    }
-                    let keyspace_id = req_ctx.context.keyspace_id;
-                    let region_id = req_ctx.context.region_id;
-                    let task_id = req_ctx.context.task_id;
-                    let dry_run = controller.get_dry_run();
-                    let debug = controller.get_debug();
-                    self.read_limiter
-                        .as_ref()
-                        .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
-                        .map(|limiter| {
-                            Arc::new(ScanRateLimiter::new(
-                                limiter,
-                                req_ctx.deadline.to_std_instant(),
-                                dry_run,
-                                debug,
-                                keyspace_id,
-                                region_id,
-                                task_id,
-                            )) as ScanLimiterRef
-                        })
-                });
+                let scan_limiter = self.build_scan_limiter(&req_ctx);
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
                     tracker.req_info.start_ts = start_ts;
@@ -476,9 +453,26 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
+                let scan_limiter = self.build_scan_limiter(&req_ctx);
+                let quota_limiter = self.quota_limiter.clone();
+                let region_info_accessor = self.region_info_accessor.clone();
+                let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    db9::Db9DagHandler::new(db9, snap, req_ctx, max_resp_size)
-                        .map(|h| h.into_boxed())
+                    let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
+                        req_ctx.clone(),
+                        region_info_accessor.clone(),
+                        concurrency_manager.clone(),
+                    );
+                    db9::Db9DagHandler::new(
+                        db9,
+                        snap,
+                        req_ctx,
+                        max_resp_size,
+                        extra_storage_accessor,
+                        scan_limiter.clone(),
+                        quota_limiter.clone(),
+                    )
+                    .map(|h| h.into_boxed())
                 });
             }
             REQ_TYPE_ANALYZE => {
@@ -597,6 +591,33 @@ impl<E: Engine> Endpoint<E> {
         } else {
             self.batch_row_limit
         }
+    }
+
+    fn build_scan_limiter(&self, req_ctx: &ReqContext) -> Option<ScanLimiterRef> {
+        self.resource_controller.as_ref().and_then(|controller| {
+            if !controller.get_enabled() {
+                return None;
+            }
+            let keyspace_id = req_ctx.context.keyspace_id;
+            let region_id = req_ctx.context.region_id;
+            let task_id = req_ctx.context.task_id;
+            let dry_run = controller.get_dry_run();
+            let debug = controller.get_debug();
+            self.read_limiter
+                .as_ref()
+                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
+                .map(|limiter| {
+                    Arc::new(ScanRateLimiter::new(
+                        limiter,
+                        req_ctx.deadline.to_std_instant(),
+                        dry_run,
+                        debug,
+                        keyspace_id,
+                        region_id,
+                        task_id,
+                    )) as ScanLimiterRef
+                })
+        })
     }
 
     fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
@@ -1401,7 +1422,15 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tracker.req_info.request_type = RequestType::CoprocessorDag;
                 tracker.req_info.start_ts = start_ts;
             });
-            Box::new(db9::Db9DagHandler::new(db9, snap, &req_ctx, max_resp_size)?)
+            Box::new(db9::Db9DagHandler::new(
+                db9,
+                snap,
+                &req_ctx,
+                max_resp_size,
+                tidb_query_common::storage::StubAccessor::none(),
+                None,
+                quota_limiter.clone(),
+            )?)
         }
         REQ_TYPE_ANALYZE => {
             let analyze = {
@@ -3231,6 +3260,51 @@ mod tests {
     }
 
     #[test]
+    fn test_db9_rejects_missing_codec_version() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_db_id(1);
+        dag.mut_table().set_table_id(1);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_start_ts(u64::MAX);
+        let mut range = coppb::KeyRange::default();
+        range.set_start(b"a".to_vec());
+        range.set_end(b"z".to_vec());
+        req.mut_ranges().push(range);
+        req.set_data(dag.write_to_bytes().unwrap());
+
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(
+            resp.get_other_error()
+                .contains("unsupported DB9 codec_version 0, expected 1"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
     fn test_db9_streaming_request_is_rejected() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let read_pool = ReadPool::from(build_read_pool_for_test(
@@ -3352,6 +3426,61 @@ mod tests {
                 .get()
                 >= returned_before + 2
         );
+    }
+
+    #[test]
+    fn test_db9_ru_v2_metrics_are_recorded() {
+        let db_id = 33;
+        let table_id = 43;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        dag.set_selection(db9_bool_const_expr(true));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+
+        let ru_v2 = resp.get_exec_details_v2().get_ru_v2();
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            1
+        );
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_selection(),
+            1
+        );
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
     }
 
     #[test]
