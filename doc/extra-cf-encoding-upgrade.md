@@ -8,22 +8,14 @@ This repository supports **two EXTRA_CF key encodings** for transaction status r
 Reads are **backward-compatible** (they try both encodings).
 
 Current write behavior:
-- `encode_extra_txn_status_key` uses the **legacy** encoding by default.
-- There is **no** compilation flag for switching EXTRA_CF write encoding.
+- `encode_extra_txn_status_key` uses the **new** TiKV-style descending encoding.
+- Read path remains backward-compatible with both legacy and new encodings.
 
-## Recommended Upgrade Strategy
+## Upgrade History
 
-Use a two-phase rollout to avoid missing `EXTRA_CF` records during upgrade.
-
-1. **Phase 1 (transitional binary: read-both, write-legacy)**
-   - Deploy this version cluster-wide.
-   - All nodes can decode both formats while continuing to write legacy keys.
-
-2. **Phase 2 (new writer: read-both, write-new)**
-   - After all nodes complete Phase 1, switch the write-path default from
-     `encode_extra_txn_status_key_revbits` to `encode_extra_txn_status_key_desc`
-     in code.
-   - Keep dual-format read logic to preserve compatibility with historical data.
+1. **Phase 1 (PR #4464)**: Deployed read-both + write-legacy across all clusters.
+2. **Phase 2 (current)**: Write default switched to `encode_extra_txn_status_key_desc`.
+   Dual-format read logic preserved for historical data compatibility.
 
 ## Build
 
