@@ -110,6 +110,10 @@ make_auto_flush_static_metric! {
         receive_delay,
     }
 
+    pub label_enum BatchCommandsDurationKind {
+        post_send,
+    }
+
     pub struct GcCommandCounterVec: LocalIntCounter {
         "type" => GcCommandKind,
     }
@@ -153,6 +157,10 @@ make_auto_flush_static_metric! {
 
     pub struct RaftMessageDurationVec: LocalHistogram {
         "type" => RaftMessageDurationKind,
+    }
+
+    pub struct BatchCommandsDurationVec: LocalHistogram {
+        "type" => BatchCommandsDurationKind,
     }
 }
 
@@ -258,9 +266,10 @@ lazy_static! {
         "Current number of logical batch commands requests received but not fully sent"
     )
     .unwrap();
-    pub static ref GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM: Histogram = register_histogram!(
+    pub static ref GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_grpc_batch_commands_post_send_duration_seconds",
         "Bucketed histogram of grpc server batch commands response-ready to send-complete duration",
+        &["type"],
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
@@ -331,6 +340,10 @@ lazy_static! {
     pub static ref REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC: ReplicaReadLockCheckHistogramVec = auto_flush_from!(
         REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC,
         ReplicaReadLockCheckHistogramVec
+    );
+    pub static ref GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM_STATIC: BatchCommandsDurationVec = auto_flush_from!(
+        GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM_VEC,
+        BatchCommandsDurationVec
     );
     pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER_STATIC: SnapLimitTransportBytesVec = auto_flush_from!(
         SNAP_LIMIT_TRANSPORT_BYTES_COUNTER,

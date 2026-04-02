@@ -954,7 +954,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     sink.send((batch_resp, WriteFlags::default().buffer_hint(false)))
                         .await?;
                     for response_ready_instant in response_ready_instants {
-                        GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM
+                        GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM_STATIC
+                            .post_send
                             .observe(response_ready_instant.saturating_elapsed().as_secs_f64());
                     }
                     send_stream_inflight_requests.fetch_sub(request_count, Ordering::SeqCst);
