@@ -19,7 +19,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use rand::prelude::*;
 use rstest::rstest;
-use tikv_util::{mpsc, time::Instant};
+use tikv_util::{config::ReadableDuration, mpsc, time::Instant};
 use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
 
 use crate::{
@@ -37,6 +37,11 @@ use crate::{
     tests::test_txn_file::{build_txn_chunk, make_lock_prefix, make_txn_file_refs},
     *,
 };
+
+const EXTRA_CF_KVENGINE_FUZZ_DURATION_ENV: &str = "CSE_EXTRA_CF_KVENGINE_FUZZ_DURATION";
+const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
+const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
+const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 macro_rules! unwrap_or_return {
     ($e:expr, $m:expr) => {
@@ -1854,18 +1859,44 @@ fn test_build_pruned_extra_cf_iters_concatenates_multiple_stable_survivors() {
 #[test]
 fn test_build_pruned_extra_cf_iters_matches_full_scan_randomized() {
     ::test_util::init_log_for_test();
-    for seed in [
-        0xC5E0_0001_u64,
-        0xC5E0_0002,
-        0xC5E0_0003,
-        0xC5E0_0004,
-        0xC5E0_0005,
-        0xC5E0_0006,
-        0xC5E0_0007,
-        0xC5E0_0008,
-    ] {
-        run_randomized_pruned_extra_cf_diff(seed, 64);
+
+    let duration_override = extra_cf_fuzz_duration_from_env(EXTRA_CF_KVENGINE_FUZZ_DURATION_ENV);
+    let root_seed = rand::thread_rng().next_u64();
+    println!(
+        "extra cf kvengine differential fuzz start: root_seed={root_seed:#x} duration_override={duration_override:?} default_rounds={} cases_per_round={}",
+        EXTRA_CF_KVENGINE_DEFAULT_ROUNDS,
+        EXTRA_CF_KVENGINE_CASES_PER_ROUND,
+    );
+
+    let start = Instant::now();
+    let mut next_report = EXTRA_CF_KVENGINE_REPORT_INTERVAL;
+    let mut completed_rounds = 0;
+    let mut round_seed_rng = StdRng::seed_from_u64(root_seed);
+    while should_continue_extra_cf_fuzz(
+        duration_override,
+        start,
+        completed_rounds,
+        EXTRA_CF_KVENGINE_DEFAULT_ROUNDS,
+    ) {
+        let round_seed = round_seed_rng.next_u64();
+        run_randomized_pruned_extra_cf_diff(round_seed, EXTRA_CF_KVENGINE_CASES_PER_ROUND);
+        completed_rounds += 1;
+
+        let elapsed = start.saturating_elapsed();
+        while duration_override.is_some() && elapsed >= next_report {
+            println!(
+                "extra cf kvengine differential fuzz progress: root_seed={root_seed:#x} elapsed={elapsed:?} rounds={completed_rounds} cases={}",
+                completed_rounds * EXTRA_CF_KVENGINE_CASES_PER_ROUND,
+            );
+            next_report += EXTRA_CF_KVENGINE_REPORT_INTERVAL;
+        }
     }
+
+    println!(
+        "extra cf kvengine differential fuzz done: root_seed={root_seed:#x} elapsed={:?} rounds={completed_rounds} cases={}",
+        start.saturating_elapsed(),
+        completed_rounds * EXTRA_CF_KVENGINE_CASES_PER_ROUND,
+    );
 }
 
 fn collect_pruned_extra_cf_user_metas(
@@ -1908,7 +1939,7 @@ fn run_randomized_pruned_extra_cf_diff(seed: u64, cases: usize) {
         keys
     };
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut next_file_id = 80_000_u64 + seed * 1_000;
+    let mut next_file_id = 80_000_u64;
 
     for case_idx in 0..cases {
         let mut used_start_ts = HashSet::new();
@@ -1980,6 +2011,28 @@ fn run_randomized_pruned_extra_cf_diff(seed: u64, cases: usize) {
             "seed={seed} case={case_idx} threshold={threshold} entries={:?}",
             debug_extra_cf_entries(&all_entries)
         );
+    }
+}
+
+fn should_continue_extra_cf_fuzz(
+    duration_override: Option<Duration>,
+    start: Instant,
+    completed_rounds: usize,
+    default_rounds: usize,
+) -> bool {
+    match duration_override {
+        Some(duration) => completed_rounds == 0 || start.saturating_elapsed() < duration,
+        None => completed_rounds < default_rounds,
+    }
+}
+
+fn extra_cf_fuzz_duration_from_env(env_var: &str) -> Option<Duration> {
+    match std::env::var(env_var) {
+        Ok(value) => Some(Duration::from(value.parse::<ReadableDuration>().unwrap_or_else(
+            |err| panic!("invalid {}={value:?}: {}", env_var, err),
+        ))),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => panic!("failed to read {}: {}", env_var, err),
     }
 }
 

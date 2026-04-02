@@ -1,8 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
 use kvproto::kvrpcpb::{self, PrewriteRequestPessimisticAction, WriteConflictReason};
-use rand::{RngCore, SeedableRng};
+use rand::{rngs::StdRng, RngCore, SeedableRng};
 use rand_xorshift::XorShiftRng;
 use test_cloud_server::{
     alloc_node_id_vec,
@@ -15,6 +17,7 @@ use tikv::storage::config::{
     current_extra_cf_pruning_enabled, extra_cf_shadow_validate_enabled,
     set_current_extra_cf_pruning_enabled, set_extra_cf_shadow_validate_for_tests,
 };
+use tikv_util::config::ReadableDuration;
 use txn_types::TimeStamp;
 
 use super::{
@@ -23,11 +26,9 @@ use super::{
 };
 use crate::{i_to_key, i_to_val};
 
-const DIFFERENTIAL_SEEDS: [u64; 3] = [
-    0x5eed_5eed_0000_0001,
-    0x5eed_5eed_0000_0002,
-    0x5eed_5eed_0000_0003,
-];
+const EXTRA_CF_TXN_FUZZ_DURATION_ENV: &str = "CSE_EXTRA_CF_TXN_FUZZ_DURATION";
+const EXTRA_CF_TXN_DEFAULT_ROUNDS: usize = 3;
+const EXTRA_CF_TXN_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConflictSummary {
@@ -84,19 +85,53 @@ impl Drop for ExtraCfModeGuard {
 fn test_extra_cf_transaction_semantics_match_between_modes() {
     test_util::init_log_for_test();
 
-    for seed in DIFFERENTIAL_SEEDS {
-        let legacy = run_seeded_scenarios(seed, false);
-        let pruned = run_seeded_scenarios(seed, true);
+    let duration_override = extra_cf_fuzz_duration_from_env(EXTRA_CF_TXN_FUZZ_DURATION_ENV);
+    let nodes = alloc_node_id_vec(1);
+    let root_seed = rand::thread_rng().next_u64();
+    println!(
+        "extra cf txn differential fuzz start: root_seed={root_seed:#x} nodes={nodes:?} duration_override={duration_override:?} default_rounds={}",
+        EXTRA_CF_TXN_DEFAULT_ROUNDS,
+    );
+
+    let start = Instant::now();
+    let mut next_report = EXTRA_CF_TXN_REPORT_INTERVAL;
+    let mut completed_rounds = 0;
+    let mut round_seed_rng = StdRng::seed_from_u64(root_seed);
+    while should_continue_extra_cf_fuzz(
+        duration_override,
+        start,
+        completed_rounds,
+        EXTRA_CF_TXN_DEFAULT_ROUNDS,
+    ) {
+        let seed = round_seed_rng.next_u64();
+        let legacy = run_seeded_scenarios(&nodes, seed, false);
+        let pruned = run_seeded_scenarios(&nodes, seed, true);
         assert_eq!(
             legacy, pruned,
             "extra cf differential mismatch for seed {seed:#x}\nlegacy={legacy:#?}\npruned={pruned:#?}"
         );
+        completed_rounds += 1;
+
+        let elapsed = start.elapsed();
+        while duration_override.is_some() && elapsed >= next_report {
+            println!(
+                "extra cf txn differential fuzz progress: root_seed={root_seed:#x} elapsed={elapsed:?} rounds={completed_rounds} scenarios={}",
+                completed_rounds * 7,
+            );
+            next_report += EXTRA_CF_TXN_REPORT_INTERVAL;
+        }
     }
+
+    println!(
+        "extra cf txn differential fuzz done: root_seed={root_seed:#x} elapsed={:?} rounds={completed_rounds} scenarios={}",
+        start.elapsed(),
+        completed_rounds * 7,
+    );
 }
 
-fn run_seeded_scenarios(seed: u64, pruning_enabled: bool) -> Vec<ScenarioRecord> {
+fn run_seeded_scenarios(nodes: &[u16], seed: u64, pruning_enabled: bool) -> Vec<ScenarioRecord> {
     let _guard = ExtraCfModeGuard::new(pruning_enabled);
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+    let mut cluster = ServerCluster::new(nodes.to_vec(), |_, cfg| {
         cfg.storage.check_backup_ts = false;
     });
     cluster.wait_region_replicated(&[], 1);
@@ -117,6 +152,28 @@ fn run_seeded_scenarios(seed: u64, pruning_enabled: bool) -> Vec<ScenarioRecord>
     client.verify_data_with_ref_store();
     cluster.stop();
     records
+}
+
+fn should_continue_extra_cf_fuzz(
+    duration_override: Option<Duration>,
+    start: Instant,
+    completed_rounds: usize,
+    default_rounds: usize,
+) -> bool {
+    match duration_override {
+        Some(duration) => completed_rounds == 0 || start.elapsed() < duration,
+        None => completed_rounds < default_rounds,
+    }
+}
+
+fn extra_cf_fuzz_duration_from_env(env_var: &str) -> Option<Duration> {
+    match std::env::var(env_var) {
+        Ok(value) => Some(Duration::from(value.parse::<ReadableDuration>().unwrap_or_else(
+            |err| panic!("invalid {}={value:?}: {}", env_var, err),
+        ))),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => panic!("failed to read {}: {}", env_var, err),
+    }
 }
 
 fn run_optimistic_extra_cf_conflict(
