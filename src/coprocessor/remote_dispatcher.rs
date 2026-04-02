@@ -40,6 +40,7 @@ pub const REMOTE_COP_FORMAT_V1: u32 = 1;
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
+const REMOTE_DAG_PAGING_SIZE: u64 = u32::MAX as u64;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
@@ -290,7 +291,8 @@ pub(crate) fn try_remote_dag_handler(
         req_ctx,
         Some(remote_ctx),
         lazy_remote_pattern,
-        Some(u32::MAX as u64),
+        // Remote DAG uses an oversized paging size to reduce worker round trips.
+        Some(REMOTE_DAG_PAGING_SIZE),
     )
 }
 
@@ -310,8 +312,27 @@ pub(crate) fn try_remote_db9_handler(
         req_ctx,
         remote_ctx,
         "",
+        // DB9 returns a unary response and does not participate in DAG paging.
         None,
     )
+}
+
+fn build_remote_cop_request(
+    req_type: i64,
+    req_data: Vec<u8>,
+    req_ctx: &ReqContext,
+    remote_paging_size: Option<u64>,
+) -> kvproto::coprocessor::Request {
+    let mut cop_req = kvproto::coprocessor::Request::default();
+    cop_req.set_context(req_ctx.context.clone());
+    cop_req.tp = req_type;
+    cop_req.start_ts = req_ctx.txn_start_ts.into_inner();
+    cop_req.data = req_data;
+    cop_req.ranges = req_ctx.ranges.clone().into();
+    if let Some(remote_paging_size) = remote_paging_size {
+        cop_req.paging_size = remote_paging_size;
+    }
+    cop_req
 }
 
 fn try_remote_cop_handler(
@@ -362,18 +383,7 @@ fn try_remote_cop_handler(
         blocks_size,
         ranges.len(),
     );
-    // reassemble a coprocessor request.
-    let mut cop_req = kvproto::coprocessor::Request::default();
-    cop_req.set_context(req_ctx.context.clone());
-    cop_req.tp = req_type;
-    cop_req.start_ts = req_ctx.txn_start_ts.into_inner();
-    cop_req.data = req_data;
-    cop_req.ranges = req_ctx.ranges.clone().into();
-    if let Some(remote_paging_size) = remote_paging_size {
-        // Set the `paging_size` to a large enough value to reduce the number
-        // of requests.
-        cop_req.paging_size = remote_paging_size;
-    }
+    let cop_req = build_remote_cop_request(req_type, req_data, req_ctx, remote_paging_size);
     Some(
         RemoteCopDispatcher::new(
             cop_req,
@@ -941,6 +951,33 @@ mod tests {
             inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan(),
             11
         );
+    }
+
+    #[test]
+    fn test_build_remote_cop_request_sets_dag_paging_size_constant() {
+        let req_ctx = ReqContext::default_for_test();
+        let req = build_remote_cop_request(
+            REQ_TYPE_DAG,
+            vec![1, 2, 3],
+            &req_ctx,
+            Some(REMOTE_DAG_PAGING_SIZE),
+        );
+
+        assert_eq!(req.get_tp(), REQ_TYPE_DAG);
+        assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
+        assert_eq!(req.get_data(), &[1, 2, 3]);
+        assert_eq!(req.get_paging_size(), REMOTE_DAG_PAGING_SIZE);
+    }
+
+    #[test]
+    fn test_build_remote_cop_request_leaves_db9_paging_size_unset() {
+        let req_ctx = ReqContext::default_for_test();
+        let req = build_remote_cop_request(REQ_TYPE_DB9_DAG, vec![7], &req_ctx, None);
+
+        assert_eq!(req.get_tp(), REQ_TYPE_DB9_DAG);
+        assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
+        assert_eq!(req.get_data(), &[7]);
+        assert_eq!(req.get_paging_size(), 0);
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {

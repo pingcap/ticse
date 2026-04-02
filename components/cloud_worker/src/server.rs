@@ -693,21 +693,7 @@ async fn handle_remote_coprocessor_internal(
         "handle_duration" => ?handle_duration,
     );
 
-    match req_type {
-        REQ_TYPE_DAG | REQ_TYPE_DB9_DAG => {
-            REMOTE_COPR_DAG_REQ_COUNTER.inc();
-            REMOTE_COPR_DAG_RESP_SIZE.inc_by(response.data.len() as u64);
-        }
-        REQ_TYPE_ANALYZE => {
-            REMOTE_ANALYZE_REQ_COUNTER.inc();
-            REMOTE_ANALYZE_RESP_SIZE.inc_by(response.data.len() as u64);
-        }
-        REQ_TYPE_CHECKSUM => {
-            REMOTE_CHECKSUM_REQ_COUNTER.inc();
-            REMOTE_CHECKSUM_RESP_SIZE.inc_by(response.data.len() as u64);
-        }
-        _ => {}
-    }
+    observe_remote_cop_request_metrics(req_type, response.data.len());
     match response.write_to_bytes() {
         Ok(response_data) => http_response!(http::StatusCode::OK, response_data),
         Err(err) => {
@@ -726,6 +712,35 @@ fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
         .get(DFS_REMOTE_CACHE_ADDR_HEADER)?
         .to_str()
         .ok()
+}
+
+fn observe_remote_cop_request_metrics(req_type: i64, response_size: usize) {
+    let response_size = response_size as u64;
+    match req_type {
+        REQ_TYPE_DAG => {
+            REMOTE_COPR_REQUESTS_COUNTER_VEC.dag.inc();
+            REMOTE_COPR_RESP_SIZE_COUNTER_VEC.dag.inc_by(response_size);
+        }
+        REQ_TYPE_DB9_DAG => {
+            REMOTE_COPR_REQUESTS_COUNTER_VEC.db9_dag.inc();
+            REMOTE_COPR_RESP_SIZE_COUNTER_VEC
+                .db9_dag
+                .inc_by(response_size);
+        }
+        REQ_TYPE_ANALYZE => {
+            REMOTE_COPR_REQUESTS_COUNTER_VEC.analyze.inc();
+            REMOTE_COPR_RESP_SIZE_COUNTER_VEC
+                .analyze
+                .inc_by(response_size);
+        }
+        REQ_TYPE_CHECKSUM => {
+            REMOTE_COPR_REQUESTS_COUNTER_VEC.checksum.inc();
+            REMOTE_COPR_RESP_SIZE_COUNTER_VEC
+                .checksum
+                .inc_by(response_size);
+        }
+        _ => {}
+    }
 }
 
 pub fn get_cop_req_tag(cop_req: &kvproto::coprocessor::Request) -> String {
@@ -801,5 +816,22 @@ mod tests {
         req.mut_context().mut_region_epoch().set_version(11);
 
         assert_eq!(get_cop_req_tag(&req), "db9_dag ks7:9:11:42");
+    }
+
+    #[test]
+    fn test_observe_remote_cop_request_metrics_tracks_db9_requests_separately() {
+        let requests_before = REMOTE_COPR_REQUESTS_COUNTER_VEC.db9_dag.get();
+        let bytes_before = REMOTE_COPR_RESP_SIZE_COUNTER_VEC.db9_dag.get();
+
+        observe_remote_cop_request_metrics(REQ_TYPE_DB9_DAG, 128);
+
+        assert_eq!(
+            REMOTE_COPR_REQUESTS_COUNTER_VEC.db9_dag.get(),
+            requests_before + 1
+        );
+        assert_eq!(
+            REMOTE_COPR_RESP_SIZE_COUNTER_VEC.db9_dag.get(),
+            bytes_before + 128
+        );
     }
 }
