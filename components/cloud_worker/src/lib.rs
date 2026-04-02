@@ -143,7 +143,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .build()
             .unwrap(),
     );
-
+    let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let running_ctl = RunningController::default();
     let (server, ctx, svc_handles) = start_server(
         config,
@@ -152,6 +152,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
         hyper_runtime.clone(),
         pd,
         &running_ctl,
+        encryption_key_manager,
     );
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     if cfg!(unix) {
@@ -184,6 +185,7 @@ fn start_server(
     hyper_runtime: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     tikv_util::init_task_local_sync(|| {
         start_server_impl(
@@ -193,6 +195,7 @@ fn start_server(
             hyper_runtime,
             pd,
             running_ctl,
+            encryption_key_manager,
         )
     })
 }
@@ -204,6 +207,7 @@ fn start_server_impl(
     hyper_runtime: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
@@ -281,6 +285,7 @@ fn start_server_impl(
         worker_scaler_opt,
         config.worker_scaler.clone(),
         load_data_config,
+        encryption_key_manager.clone(),
     ));
 
     let native_br_data_dir = PathBuf::from(&config.data_dir).join("native_br");
@@ -366,6 +371,7 @@ fn start_server_impl(
             config.security.clone(),
             config.replication_worker.clone(),
             thread_pool.clone(),
+            encryption_key_manager.clone(),
         )
         .map(|mut replication_worker| {
             let scheduler = replication_worker.scheduler();
@@ -403,6 +409,7 @@ fn start_server_impl(
         rep_scheduler,
         txn_chunk_handler,
         master_key,
+        encryption_key_manager,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
         block_cache,
@@ -580,6 +587,7 @@ pub struct CloudWorker {
     close_tx: oneshot::Sender<()>,
     close_rx: Option<oneshot::Receiver<()>>,
     running_ctl: RunningController,
+    encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 impl CloudWorker {
@@ -605,7 +613,8 @@ impl CloudWorker {
                 .build()
                 .unwrap(),
         );
-        let (close_tx, close_rx) = oneshot::channel();
+        let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
+        let (close_tx, close_rx) = oneshot::channel::<()>();
         CloudWorker {
             config,
             config_file_path,
@@ -618,6 +627,7 @@ impl CloudWorker {
             close_tx,
             close_rx: Some(close_rx),
             running_ctl: RunningController::default(),
+            encryption_key_manager,
         }
     }
 
@@ -635,6 +645,7 @@ impl CloudWorker {
             self.hyper_runtime.clone(),
             self.pd.clone(),
             &self.running_ctl,
+            self.encryption_key_manager.clone(),
         );
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
@@ -667,14 +678,21 @@ impl CloudWorker {
 
     pub fn shutdown_opt(mut self, force: bool) {
         self.running_ctl.stop();
-        if let Some((ctx, svc_handles)) = self.ctx.take().zip(self.svc_handles.take()) {
-            stop_services(ctx, svc_handles, force);
-        }
         if let Some(handle) = self.server_handle.take() {
             if self.close_tx.send(()).is_err() {
                 warn!("notify shutdown failed");
             }
             handle.join().unwrap();
+        }
+        if let Some((ctx, svc_handles)) = self.ctx.take().zip(self.svc_handles.take()) {
+            // Keep the last `Arc<Context>` alive until the hyper thread fully
+            // exits. `Context` owns `EncryptionKeyManager`, and that manager
+            // owns a dedicated Tokio runtime. Dropping the final runtime owner
+            // from inside a hyper task would try to tear down the runtime from
+            // an async context, which Tokio treats as a panic-worthy shutdown
+            // path. Joining the server thread first ensures `stop_services(...)`
+            // runs on the caller thread instead of a hyper worker.
+            stop_services(ctx, svc_handles, force);
         }
         // Final shutdown sequence for all background tasks (centralized macro)
         shutdown_runtimes!(self.hyper_runtime, self.thread_pool);

@@ -9,7 +9,6 @@ use std::{
 };
 
 use api_version::ApiV2;
-use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
@@ -548,8 +547,8 @@ fn prepare_cluster(
                 data_keys.push(Key::from_raw(&key).into_encoded());
             }
         }
-
-        let cfg = KeyspaceEncryptionConfig { enabled: rng.gen() };
+        let encryption_enabled = rng.gen();
+        let cfg = random_keyspace_encryption_config(&mut rng, encryption_enabled);
         match pd_client.set_keyspace_encryption(keyspace_id, cfg) {
             Ok(_) => {}
             Err(err) => {

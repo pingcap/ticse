@@ -535,6 +535,7 @@ impl BackupReader {
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: kv.get_encryption_key_manager(),
         };
         Self {
             ts,

@@ -180,6 +180,7 @@ impl ReplicationWorker {
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
         runtime: Arc<tokio::runtime::Runtime>,
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Result<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
@@ -197,6 +198,7 @@ impl ReplicationWorker {
             config: config.merged_engine.clone(),
             master_key,
             force_stop: force_stop.clone(),
+            encryption_key_manager,
         };
         let http_client = ctx
             .pd

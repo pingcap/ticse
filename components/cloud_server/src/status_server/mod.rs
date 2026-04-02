@@ -31,8 +31,8 @@ use hyper::{
 use hyper_rustls::acceptor::TlsStream;
 use keys::next_key;
 use kvengine::{
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdVer, Shard, ShardStats, ShardTag, WRITE_CF,
-    WRITE_CF_BOTTOM_LEVEL,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdVer, Shard, ShardStats, ShardTag,
+    WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
     dfs::FileType,
     table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
     util::new_table_create_pb,
@@ -243,7 +243,8 @@ impl StatusServer {
         term: u64,
         inner_key_off: u32,
         new_cs: Option<ChangeSet>,
-        prop_encryption_val: Option<Bytes>,
+        encryption_key: Option<Bytes>,
+        encryption_meta: Option<Bytes>,
     ) -> Result<kvenginepb::ChangeSet> {
         let region_local_state = match load_region_state(rf, peer_id, ver) {
             Some(val) => val,
@@ -278,9 +279,15 @@ impl StatusServer {
         props.set_shard_id(region_id);
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(term.to_le_bytes().to_vec());
-        if let Some(prop_encryption_val) = prop_encryption_val {
-            props.mut_keys().push(ENCRYPTION_KEY.to_string());
-            props.mut_values().push(prop_encryption_val.to_vec());
+        if encryption_meta.is_none() {
+            if let Some(encryption_key) = encryption_key {
+                props.mut_keys().push(ENCRYPTION_KEY.to_string());
+                props.mut_values().push(encryption_key.to_vec());
+            }
+        }
+        if let Some(encryption_meta) = encryption_meta {
+            props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+            props.mut_values().push(encryption_meta.to_vec());
         }
 
         let cs_val = cs.write_to_bytes().unwrap();
@@ -1485,7 +1492,8 @@ impl StatusServer {
             let mut properties = kvengine::Properties::new();
             properties = properties.apply_pb(snap.get_properties());
             let meta_term = properties.get(TERM_KEY).unwrap().get_u64_le();
-            let prop_encryption_val = properties.get(ENCRYPTION_KEY);
+            let encryption_key = properties.get(ENCRYPTION_KEY);
+            let encryption_meta = properties.get(ENCRYPTION_META_KEY);
 
             // Add a delta to term make sure it's greater than term in pd cache.
             let term = std::cmp::max(raft_log_term, meta_term) + UNSAFE_RECOVER_DELTA;
@@ -1501,7 +1509,8 @@ impl StatusServer {
                 term,
                 inner_key_off,
                 cs_snap.clone(),
-                prop_encryption_val,
+                encryption_key,
+                encryption_meta,
             ) {
                 Ok(cs) => {
                     info!(
