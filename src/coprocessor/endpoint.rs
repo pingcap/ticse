@@ -442,7 +442,9 @@ impl<E: Engine> Endpoint<E> {
                         peer,
                         Some(db9.get_scan().get_desc()),
                         start_ts.into(),
-                        cache_match_version,
+                        // DB9 does not populate the normal DAG cache metadata, so
+                        // it must not use the generic request-cache fast path.
+                        None,
                         None,
                     )
                     .into()
@@ -1421,7 +1423,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 peer,
                 Some(db9.get_scan().get_desc()),
                 start_ts.into(),
-                cache_match_version,
+                // DB9 does not populate the normal DAG cache metadata, so
+                // it must not use the generic request-cache fast path.
+                None,
                 None,
             );
             req_ctx_inner.bypass_locks = TsSet::All;
@@ -3510,6 +3514,62 @@ mod tests {
             "unexpected other_error: {}",
             resp.get_other_error()
         );
+    }
+
+    #[test]
+    fn test_db9_request_cache_is_ignored_even_with_matching_version() {
+        let db_id = 32;
+        let table_id = 42;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let mut req = make_db9_unary_request(dag, range_start, range_end);
+        req.set_is_cache_enabled(true);
+        req.set_cache_if_match_version(42);
+
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .unwrap();
+        assert!(
+            parsed.req_ctx.cache_match_version.is_none(),
+            "DB9 request should ignore generic request-cache metadata"
+        );
+
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(
+            !resp.get_is_cache_hit(),
+            "DB9 request must not hit generic cache path"
+        );
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 11);
     }
 
     #[test]
