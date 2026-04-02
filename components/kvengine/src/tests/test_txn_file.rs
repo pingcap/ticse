@@ -3,7 +3,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::bail;
+use bytes::Bytes;
 use cloud_encryption::EncryptionKey;
+use collections::HashMap;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use rstest::rstest;
@@ -19,7 +21,7 @@ use crate::{
         DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, TestEngine, generate_encryption_key, new_test_engine_opt,
         write_data,
     },
-    util::test_util::KeyBuilder,
+    util::{TxnFileLocks, test_util::KeyBuilder},
 };
 
 #[rstest]
@@ -404,6 +406,45 @@ pub(crate) fn make_lock_prefix(primary: Vec<u8>, start_ts: u64) -> Vec<u8> {
     );
     lock.is_txn_file = true;
     lock.to_bytes()
+}
+
+#[test]
+fn test_txn_file_locks_reconstruct_lock_infos() {
+    ::test_util::init_log_for_test();
+    let raw_key = b"target-key".to_vec();
+    let mut inner = HashMap::default();
+    inner.insert(
+        100,
+        Bytes::from(make_lock_prefix(b"primary-a".to_vec(), 100)),
+    );
+    inner.insert(
+        200,
+        Bytes::from(make_lock_prefix(b"primary-b".to_vec(), 200)),
+    );
+    let locks = TxnFileLocks::new(inner);
+
+    let mut lock_infos = locks.get_lock_infos(&raw_key).unwrap();
+    lock_infos.sort_by_key(|lock| lock.get_lock_version());
+    assert_eq!(lock_infos.len(), 2);
+    assert_eq!(lock_infos[0].get_lock_version(), 100);
+    assert_eq!(lock_infos[0].get_key(), raw_key.as_slice());
+    assert_eq!(lock_infos[0].get_primary_lock(), b"primary-a");
+    assert!(lock_infos[0].get_is_txn_file());
+    assert_eq!(lock_infos[1].get_lock_version(), 200);
+    assert_eq!(lock_infos[1].get_primary_lock(), b"primary-b");
+    assert!(lock_infos[1].get_is_txn_file());
+
+    let selected = locks.get_lock_infos_by_start_tss(&raw_key, [200]).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].get_lock_version(), 200);
+    assert_eq!(selected[0].get_primary_lock(), b"primary-b");
+
+    let key_errors = locks.get_key_errors(&raw_key).unwrap();
+    assert_eq!(key_errors.len(), 2);
+    assert!(key_errors.iter().all(|err| err.has_locked()));
+    locks
+        .get_lock_infos_by_start_tss(&raw_key, [300])
+        .unwrap_err();
 }
 
 fn check_txn_file_constraint<F: Fn(usize) -> u8>(

@@ -579,6 +579,13 @@ This integrates with the txn file feature described in `doc/features/txn_file.md
 Design note.
 - The custom request carries a `TxnFileRef`, not the file content.
 - The actual file data is stored in DFS and loaded by kvengine.
+- cloud_server also starts a dedicated `txn-file-lock-resolve-worker` for
+  split-triggered active resolution of old txn-file locks.
+- That worker owns a current-thread tokio runtime and a single
+  `tikv_client::TransactionClient` built in `api_v2_no_prefix` mode from PD
+  endpoints plus `SecurityConfig`.
+- It resolves locks through the normal online `resolve_locks` path, so region
+  routing comes from each lock key instead of the original region id.
 
 ### Replica read lock check
 `ReplicaReadLockChecker` is registered as a read index observer.

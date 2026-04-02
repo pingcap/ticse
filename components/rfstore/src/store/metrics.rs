@@ -177,4 +177,28 @@ lazy_static! {
         "Counter for how many times manual major compaction proposal failed for ingest"
     )
     .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "rfstore_txn_file_active_resolve_schedule_total",
+            "Total number of active txn-file lock resolve scheduling outcomes",
+            &["source", "result"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "rfstore_txn_file_active_resolve_task_duration_seconds",
+            "Bucketed histogram of active txn-file lock resolve task duration",
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "rfstore_txn_file_active_resolve_locks_total",
+            "Total number of active txn-file locks by resolve result",
+            &["result"]
+        )
+        .unwrap();
 }
