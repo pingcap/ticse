@@ -19,7 +19,7 @@ use txn_types::{Key, TimeStamp};
 pub(crate) const KEY_PREFIX: &str = "x123";
 
 const FEW_VERSION_COUNT: usize = 4;
-const LONG_HISTORY_OLD_VERSIONS: usize = 4096;
+const LONG_HISTORY_OLD_VERSIONS: usize = 1 << 16;
 const LONG_HISTORY_TAIL_VERSIONS: usize = 64;
 const BATCH_KEY_COUNT: usize = 64;
 const BATCH_HISTORY_VERSIONS: usize = 64;

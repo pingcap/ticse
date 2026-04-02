@@ -11,8 +11,6 @@ use crate::util::{
 };
 
 fn main() {
-    test_util::init_log_for_test();
-
     let single_key_cases = build_single_key_cases();
     let batch_cases = build_batch_cases();
 
