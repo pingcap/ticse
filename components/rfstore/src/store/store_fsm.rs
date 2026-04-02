@@ -3466,6 +3466,9 @@ mod tests {
             })
             .unwrap();
         assert!(!state.remove_peer(unrelated_region_id));
-        assert_eq!(state.current_batch_size(), state.batch_peer_ids(batch_id).len());
+        assert_eq!(
+            state.current_batch_size(),
+            state.batch_peer_ids(batch_id).len()
+        );
     }
 }
