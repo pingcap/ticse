@@ -718,14 +718,12 @@ fn observe_remote_cop_request_metrics(req_type: i64, response_size: usize) {
     let response_size = response_size as u64;
     match req_type {
         REQ_TYPE_DAG => {
-            REMOTE_COPR_DAG_REQ_COUNTER.inc();
-            REMOTE_COPR_DAG_RESP_SIZE.inc_by(response_size);
+            REMOTE_COPR_DAG_REQ_COUNTER.dag.inc();
+            REMOTE_COPR_DAG_RESP_SIZE.dag.inc_by(response_size);
         }
         REQ_TYPE_DB9_DAG => {
-            REMOTE_COPR_REQUESTS_COUNTER_VEC.db9_dag.inc();
-            REMOTE_COPR_RESP_SIZE_COUNTER_VEC
-                .db9_dag
-                .inc_by(response_size);
+            REMOTE_COPR_DAG_REQ_COUNTER.db9_dag.inc();
+            REMOTE_COPR_DAG_RESP_SIZE.db9_dag.inc_by(response_size);
         }
         REQ_TYPE_ANALYZE => {
             REMOTE_ANALYZE_REQ_COUNTER.inc();
@@ -816,17 +814,17 @@ mod tests {
 
     #[test]
     fn test_observe_remote_cop_request_metrics_tracks_db9_requests_separately() {
-        let requests_before = REMOTE_COPR_REQUESTS_COUNTER_VEC.db9_dag.get();
-        let bytes_before = REMOTE_COPR_RESP_SIZE_COUNTER_VEC.db9_dag.get();
+        let requests_before = REMOTE_COPR_DAG_REQ_COUNTER.db9_dag.get();
+        let bytes_before = REMOTE_COPR_DAG_RESP_SIZE.db9_dag.get();
 
         observe_remote_cop_request_metrics(REQ_TYPE_DB9_DAG, 128);
 
         assert_eq!(
-            REMOTE_COPR_REQUESTS_COUNTER_VEC.db9_dag.get(),
+            REMOTE_COPR_DAG_REQ_COUNTER.db9_dag.get(),
             requests_before + 1
         );
         assert_eq!(
-            REMOTE_COPR_RESP_SIZE_COUNTER_VEC.db9_dag.get(),
+            REMOTE_COPR_DAG_RESP_SIZE.db9_dag.get(),
             bytes_before + 128
         );
     }
