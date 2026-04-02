@@ -40,7 +40,6 @@ pub const REMOTE_COP_FORMAT_V1: u32 = 1;
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
-const REMOTE_DAG_PAGING_SIZE: u64 = u32::MAX as u64;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
@@ -291,8 +290,8 @@ pub(crate) fn try_remote_dag_handler(
         req_ctx,
         Some(remote_ctx),
         lazy_remote_pattern,
-        // Remote DAG uses an oversized paging size to reduce worker round trips.
-        Some(REMOTE_DAG_PAGING_SIZE),
+        // Preserve the existing remote DAG behavior by using an oversized paging size.
+        Some(u32::MAX as u64),
     )
 }
 
@@ -954,19 +953,20 @@ mod tests {
     }
 
     #[test]
-    fn test_build_remote_cop_request_sets_dag_paging_size_constant() {
+    fn test_build_remote_cop_request_preserves_existing_dag_paging_size() {
+        let paging_size = u32::MAX as u64;
         let req_ctx = ReqContext::default_for_test();
         let req = build_remote_cop_request(
             REQ_TYPE_DAG,
             vec![1, 2, 3],
             &req_ctx,
-            Some(REMOTE_DAG_PAGING_SIZE),
+            Some(paging_size),
         );
 
         assert_eq!(req.get_tp(), REQ_TYPE_DAG);
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
         assert_eq!(req.get_data(), &[1, 2, 3]);
-        assert_eq!(req.get_paging_size(), REMOTE_DAG_PAGING_SIZE);
+        assert_eq!(req.get_paging_size(), paging_size);
     }
 
     #[test]
