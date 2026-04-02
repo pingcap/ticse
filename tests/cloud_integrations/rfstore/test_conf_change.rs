@@ -544,6 +544,7 @@ fn test_conf_change_safe() {
 
     // Ensure it works to remove one node from the cluster that has only two healthy
     // nodes.
+    cluster.must_transfer_leader(region_id, new_peer(3, 3));
     pd_client.must_remove_peer(region_id, new_peer(2, 2));
 }
 
