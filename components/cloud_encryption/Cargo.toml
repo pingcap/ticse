@@ -16,6 +16,7 @@ fxhash = { workspace = true }
 hmac = "0.10.1"
 kvenginepb = { workspace = true, default-features = false }
 kvproto = { workspace = true }
+log = { workspace = true }
 openssl = { workspace = true }
 protobuf = { workspace = true }
 rand = { workspace = true }

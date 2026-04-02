@@ -1920,6 +1920,7 @@ dependencies = [
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
+ "log",
  "openssl",
  "protobuf",
  "rand 0.8.5",

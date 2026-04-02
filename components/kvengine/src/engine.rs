@@ -216,7 +216,7 @@ impl Engine {
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
         en.encryption_key_manager
-            .bootstrap_mode_from_global_master_key(&en.master_key);
+            .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
             en.set_loaded();
         }

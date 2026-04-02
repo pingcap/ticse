@@ -4,7 +4,6 @@ use std::{collections::HashMap, fs, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
-use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use http::StatusCode;
 use hyper::{Body, Client, Request};
@@ -19,6 +18,7 @@ use load_data::task::{LoadDataConfig, LoadDataContext};
 use log_wrappers::hex;
 use pd_client::PdClient;
 use protobuf::Message;
+use rstest::rstest;
 use test_cloud_server::{
     ServerCluster,
     client::RequestOptions,
@@ -29,7 +29,7 @@ use tidb_query_datatype::codec::table;
 use tikv::config::TikvConfig;
 use tikv_util::{codec::bytes::encode_bytes, info};
 
-use crate::{alloc_node_id_vec, request_major_compact_on_store};
+use crate::{TestEncryptionMode, alloc_node_id_vec, request_major_compact_on_store};
 
 const KEYSPACE_ID: u32 = 123;
 const DATA_COUNT: usize = 2000;
@@ -38,8 +38,10 @@ const DATA_BATCH_SIZE: usize = 10;
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[test]
-fn test_load_data() {
+#[rstest]
+#[case(TestEncryptionMode::Legacy)]
+#[case(TestEncryptionMode::Metadata)]
+fn test_load_data(#[case] encryption_mode: TestEncryptionMode) {
     test_util::init_log_for_test();
     let base_dir = tempfile::Builder::new()
         .prefix("test_load_data")
@@ -75,15 +77,9 @@ fn test_load_data() {
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
 
-    match pd_client.set_keyspace_encryption(
-        KEYSPACE_ID,
-        KeyspaceEncryptionConfig {
-            enabled: true,
-            cmek_id: Some("random".into()),
-            vendor: Some("test".into()),
-            ..Default::default()
-        },
-    ) {
+    match pd_client
+        .set_keyspace_encryption(KEYSPACE_ID, encryption_mode.keyspace_encryption_config())
+    {
         Ok(_) => {}
         Err(err) if pd_client::grpc_error_is_unimplemented(&err) => {
             info!("set_keyspace_encryption is not supported, skip");

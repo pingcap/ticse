@@ -83,11 +83,15 @@ pub(crate) fn random_keyspace_encryption_config<R: Rng + ?Sized>(
         return KeyspaceEncryptionConfig::default();
     }
     if rng.gen() {
+        // Legacy mode keeps exercising the old exported-key path that stores
+        // `ENCRYPTION_KEY` in shard properties.
         KeyspaceEncryptionConfig {
             enabled: true,
             ..Default::default()
         }
     } else {
+        // Metadata mode exercises the per-keyspace CMEK path that stores
+        // `ENCRYPTION_META_KEY` and updates the key manager through metadata.
         KeyspaceEncryptionConfig {
             enabled: true,
             cmek_id: Some("random".into()),

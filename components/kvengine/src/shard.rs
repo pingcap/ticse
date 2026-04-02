@@ -2397,41 +2397,19 @@ pub fn encryption_key_from_shard_properties(
         );
     }
 
-    if let Some(v) = encryption_meta {
-        if let Some(current_mode) = encryption_key_manager.current_mode() {
-            if current_mode != EncryptionMethod::Metadata {
-                warn!(
-                    "shard encryption metadata does not match current process mode, continuing with ENCRYPTION_META_KEY";
-                    "shard_id" => props.shard_id,
-                    "current_mode" => ?current_mode,
-                    "incoming_mode" => ?EncryptionMethod::Metadata,
-                );
-            }
-        } else {
-            encryption_key_manager.set_mode_if_unset(EncryptionMethod::Metadata);
-        }
-        return Some(
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v)
-                .expect("failed to get key from ENCRYPTION_META_KEY"),
-        );
-    }
+    let (mode, value) = encryption_meta
+        .map(|value| (EncryptionMethod::Metadata, value))
+        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))?;
+    encryption_key_manager.set_mode_if_unset(mode);
 
-    legacy_key.map(|v| {
-        if let Some(current_mode) = encryption_key_manager.current_mode() {
-            if current_mode != EncryptionMethod::Legacy {
-                warn!(
-                    "legacy shard encryption does not match current process mode, continuing with ENCRYPTION_KEY";
-                    "shard_id" => props.shard_id,
-                    "current_mode" => ?current_mode,
-                    "incoming_mode" => ?EncryptionMethod::Legacy,
-                );
-            }
-        } else {
-            encryption_key_manager.set_mode_if_unset(EncryptionMethod::Legacy);
+    Some(match mode {
+        EncryptionMethod::Metadata => {
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value)
+                .expect("failed to get key from ENCRYPTION_META_KEY")
         }
-        legacy_master_key
-            .decrypt_encryption_key(&v)
-            .expect("failed to get key from ENCRYPTION_KEY")
+        EncryptionMethod::Legacy => legacy_master_key
+            .decrypt_encryption_key(&value)
+            .expect("failed to get key from ENCRYPTION_KEY"),
     })
 }
 

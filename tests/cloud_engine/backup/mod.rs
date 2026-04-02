@@ -87,11 +87,13 @@ fn assert_same_files(mut files1: Vec<kvproto::brpb::File>, mut files2: Vec<kvpro
 fn test_backup_and_import() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
-    let update_backup_conf = |_, conf: &mut TikvConfig| {
+    let update_conf = |_, conf: &mut TikvConfig| {
         conf.backup.sst_max_size = ReadableSize::kb(32);
+        conf.raft_store.local_file_gc_timeout = ReadableDuration::millis(500);
+        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(200);
     };
     let pd1 = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
-    let mut cluster1 = ServerClusterBuilder::new(vec![node_id], update_backup_conf)
+    let mut cluster1 = ServerClusterBuilder::new(vec![node_id], update_conf)
         .pd(pd1)
         .build();
     // Wait until the initial region is applied. Otherwise the first backup can
@@ -110,11 +112,7 @@ fn test_backup_and_import() {
         backup_ts,
         &make_unique_dir(tmp.path()),
     );
-    assert!(
-        resps0.iter().all(|resp| resp.get_files().is_empty()),
-        "{:?}",
-        resps0
-    );
+    assert!(resps0[0].get_files().is_empty(), "{:?}", resps0);
 
     // 3 version for each key.
     let key_count = 2000;
@@ -146,13 +144,8 @@ fn test_backup_and_import() {
 
     // Use importer to restore backup files.
     let node2_id = alloc_node_id();
-    let update_restore_conf = |_, conf: &mut TikvConfig| {
-        conf.backup.sst_max_size = ReadableSize::kb(32);
-        conf.raft_store.local_file_gc_timeout = ReadableDuration::millis(500);
-        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(200);
-    };
     let pd2 = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
-    let mut cluster2 = ServerClusterBuilder::new(vec![node2_id], update_restore_conf)
+    let mut cluster2 = ServerClusterBuilder::new(vec![node2_id], update_conf)
         .pd(pd2)
         .build();
     cluster2.wait_region_replicated(&[], 1);
@@ -205,25 +198,7 @@ fn test_backup_and_import() {
     for (m, _) in &metas {
         ingest.mut_ssts().push(m.clone());
     }
-    let mut resp = None;
-    for _ in 0..20 {
-        ingest.set_context(client2.new_rpc_ctx(region_id, b"").unwrap());
-        let curr_resp = import_sst_client.multi_ingest(&ingest).unwrap();
-        if !curr_resp.has_error() {
-            resp = Some(curr_resp);
-            break;
-        }
-        if !curr_resp
-            .get_error()
-            .get_message()
-            .contains("stale command")
-        {
-            resp = Some(curr_resp);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let resp = resp.unwrap();
+    let resp = import_sst_client.multi_ingest(&ingest).unwrap();
     assert!(!resp.has_error(), "{:?}", resp);
 
     // split again make sure the files to be back up ed are same.

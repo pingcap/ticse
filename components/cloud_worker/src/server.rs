@@ -370,18 +370,8 @@ async fn execute_remote_compaction(
                 "remote compaction request carries both encryption payload formats, prefer exported_encryption_meta"
             );
         }
-        if let Some(current_mode) = ctx.encryption_key_manager.current_mode() {
-            if current_mode != cloud_encryption::EncryptionMethod::Metadata {
-                warn!(
-                    "remote compaction metadata payload does not match current process mode, continuing with metadata";
-                    "current_mode" => ?current_mode,
-                    "incoming_mode" => ?cloud_encryption::EncryptionMethod::Metadata,
-                );
-            }
-        } else {
-            ctx.encryption_key_manager
-                .set_mode_if_unset(cloud_encryption::EncryptionMethod::Metadata);
-        }
+        ctx.encryption_key_manager
+            .set_mode_if_unset(cloud_encryption::EncryptionMethod::Metadata);
         Some(
             cloud_encryption::current_data_key_from_encryption_meta_bytes(
                 ctx.encryption_key_manager.clone(),
@@ -390,18 +380,8 @@ async fn execute_remote_compaction(
             .unwrap(),
         )
     } else if !comp_req.exported_encryption_key.is_empty() {
-        if let Some(current_mode) = ctx.encryption_key_manager.current_mode() {
-            if current_mode != cloud_encryption::EncryptionMethod::Legacy {
-                warn!(
-                    "remote compaction legacy payload does not match current process mode, continuing with legacy payload";
-                    "current_mode" => ?current_mode,
-                    "incoming_mode" => ?cloud_encryption::EncryptionMethod::Legacy,
-                );
-            }
-        } else {
-            ctx.encryption_key_manager
-                .set_mode_if_unset(cloud_encryption::EncryptionMethod::Legacy);
-        }
+        ctx.encryption_key_manager
+            .set_mode_if_unset(cloud_encryption::EncryptionMethod::Legacy);
         Some(
             master_key
                 .decrypt_encryption_key(&comp_req.exported_encryption_key)

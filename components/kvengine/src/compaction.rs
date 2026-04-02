@@ -264,18 +264,8 @@ impl CompactionClient {
                     "compaction request carries both encryption payload formats, prefer exported_encryption_meta"
                 );
             }
-            if let Some(current_mode) = self.encryption_key_manager.current_mode() {
-                if current_mode != EncryptionMethod::Metadata {
-                    warn!(
-                        "compaction metadata payload does not match current process mode, continuing with metadata";
-                        "current_mode" => ?current_mode,
-                        "incoming_mode" => ?EncryptionMethod::Metadata,
-                    );
-                }
-            } else {
-                self.encryption_key_manager
-                    .set_mode_if_unset(EncryptionMethod::Metadata);
-            }
+            self.encryption_key_manager
+                .set_mode_if_unset(EncryptionMethod::Metadata);
             Some(
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
@@ -284,18 +274,8 @@ impl CompactionClient {
                 .unwrap(),
             )
         } else if !req.exported_encryption_key.is_empty() {
-            if let Some(current_mode) = self.encryption_key_manager.current_mode() {
-                if current_mode != EncryptionMethod::Legacy {
-                    warn!(
-                        "compaction legacy payload does not match current process mode, continuing with legacy payload";
-                        "current_mode" => ?current_mode,
-                        "incoming_mode" => ?EncryptionMethod::Legacy,
-                    );
-                }
-            } else {
-                self.encryption_key_manager
-                    .set_mode_if_unset(EncryptionMethod::Legacy);
-            }
+            self.encryption_key_manager
+                .set_mode_if_unset(EncryptionMethod::Legacy);
             Some(
                 self.master_key
                     .decrypt_encryption_key(&req.exported_encryption_key)

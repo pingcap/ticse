@@ -300,13 +300,7 @@ fn test_build_vector_index() {
     let mut outer_end_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
     outer_end_key.extend_from_slice(&end_table_key);
 
-    for (snap_idx, shard_snap) in shard_snaps.into_iter().enumerate() {
-        let snap_label = match snap_idx {
-            0 => "local",
-            1 => "remote-first",
-            2 => "remote-second",
-            _ => "unknown",
-        };
+    for shard_snap in shard_snaps {
         let mut ann_query = AnnQueryInfo::new();
         ann_query.set_enable_distance_proj(false);
         let ann_query_arc = Arc::new(ann_query);
@@ -328,13 +322,7 @@ fn test_build_vector_index() {
         block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
         let mut block = Block::new(&schema);
         let cnt = block_on(vector_reader.read_block(&mut block, 5)).unwrap();
-        assert!(
-            cnt >= 2,
-            "snapshot #{} ({}) cnt: {}",
-            snap_idx,
-            snap_label,
-            cnt
-        );
+        assert!(cnt >= 3, "cnt: {}", cnt);
         // NOTE: If the block is read from columnar file, the result is not
         // sorted by distance. We should check the read result in case
         // `test_read_distance_from_vector_index_and_table`.

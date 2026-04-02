@@ -744,9 +744,23 @@ impl EncryptionKeyManager {
     }
 
     pub fn set_mode_if_unset(&self, next: EncryptionMethod) {
-        let mut mode = self.mode.lock().unwrap();
-        if mode.is_none() {
-            *mode = Some(next);
+        let current_mode = {
+            let mut mode = self.mode.lock().unwrap();
+            match *mode {
+                Some(current_mode) => current_mode,
+                None => {
+                    *mode = Some(next);
+                    return;
+                }
+            }
+        };
+
+        if current_mode != next {
+            log::warn!(
+                "incoming encryption mode does not match current process mode, continuing: current_mode={:?}, incoming_mode={:?}",
+                current_mode,
+                next
+            );
         }
     }
 
@@ -754,7 +768,7 @@ impl EncryptionKeyManager {
         *self.mode.lock().unwrap()
     }
 
-    pub fn bootstrap_mode_from_global_master_key(&self, master_key: &MasterKey) {
+    pub fn try_set_legacy_mode_from_global_master_key(&self, master_key: &MasterKey) {
         if self.current_mode().is_none() && master_key.uses_real_kms_vendor() {
             self.set_mode_if_unset(EncryptionMethod::Legacy);
         }
@@ -1370,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn test_encryption_key_manager_rejects_mixed_modes() {
+    fn test_encryption_key_manager_keeps_first_mode() {
         let mgr = EncryptionKeyManager::new();
         mgr.set_mode_if_unset(EncryptionMethod::Legacy);
         mgr.set_mode_if_unset(EncryptionMethod::Metadata);
@@ -1431,20 +1445,20 @@ mod tests {
     }
 
     #[test]
-    fn test_encryption_key_manager_bootstrap_mode_from_global_master_key() {
+    fn test_encryption_key_manager_try_set_legacy_mode_from_global_master_key() {
         let mgr = EncryptionKeyManager::new();
         let aws_master_key = MasterKey::new_with_kms_vendor(&[1; 32], KmsVendor::Aws);
-        mgr.bootstrap_mode_from_global_master_key(&aws_master_key);
+        mgr.try_set_legacy_mode_from_global_master_key(&aws_master_key);
         assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Legacy));
 
         let mgr = EncryptionKeyManager::new();
         let test_master_key = MasterKey::new_with_kms_vendor(&[2; 32], KmsVendor::Test);
-        mgr.bootstrap_mode_from_global_master_key(&test_master_key);
+        mgr.try_set_legacy_mode_from_global_master_key(&test_master_key);
         assert_eq!(mgr.current_mode(), None);
 
         let mgr = EncryptionKeyManager::new();
         mgr.set_mode_if_unset(EncryptionMethod::Metadata);
-        mgr.bootstrap_mode_from_global_master_key(&aws_master_key);
+        mgr.try_set_legacy_mode_from_global_master_key(&aws_master_key);
         assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
     }
 }

@@ -2513,12 +2513,6 @@ pub(crate) fn build_split_pb(
             }
         }
     }
-    if parent_encryption_key.is_some() && parent_encryption_meta.is_some() {
-        warn!(
-            "parent shard carries both encryption property formats, prefer ENCRYPTION_META_KEY";
-            "region_id" => region_id,
-        );
-    }
     for new_region in new_regions {
         let raw_start = raw_start_key(new_region);
         let raw_end = raw_end_key(new_region);

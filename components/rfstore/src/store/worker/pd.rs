@@ -2268,38 +2268,24 @@ fn resolve_split_encryption_method(
         )
     })?;
 
-    match intended_mode {
-        Some(EncryptionMethod::Legacy) => {
-            if let Some(EncryptionMethod::Metadata) = latched_mode {
-                return Err(format!(
-                    "keyspace {} split intends legacy encryption but the process is already latched to metadata mode",
-                    keyspace_id
-                ));
-            }
-            if !master_key.is_valid() {
-                return Err(format!(
-                    "keyspace {} split intends legacy encryption but the global master key is invalid",
-                    keyspace_id
-                ));
-            }
-            Ok(Some(EncryptionMethod::Legacy))
-        }
-        Some(EncryptionMethod::Metadata) => {
-            if let Some(EncryptionMethod::Legacy) = latched_mode {
-                return Err(format!(
-                    "keyspace {} split intends metadata encryption but the process is already latched to legacy mode",
-                    keyspace_id
-                ));
-            }
-            if master_key.uses_real_kms_vendor() {
-                return Err(format!(
-                    "keyspace {} split intends metadata encryption but the cluster uses a real KMS-backed global master key",
-                    keyspace_id
-                ));
-            }
-            Ok(Some(EncryptionMethod::Metadata))
-        }
-        None => Ok(None),
+    match (intended_mode, latched_mode) {
+        (Some(EncryptionMethod::Legacy), Some(EncryptionMethod::Metadata)) => Err(format!(
+            "keyspace {} split intends legacy encryption but the process is already latched to metadata mode",
+            keyspace_id
+        )),
+        (Some(EncryptionMethod::Metadata), Some(EncryptionMethod::Legacy)) => Err(format!(
+            "keyspace {} split intends metadata encryption but the process is already latched to legacy mode",
+            keyspace_id
+        )),
+        (Some(EncryptionMethod::Legacy), _) if !master_key.is_valid() => Err(format!(
+            "keyspace {} split intends legacy encryption but the global master key is invalid",
+            keyspace_id
+        )),
+        (Some(EncryptionMethod::Metadata), _) if master_key.uses_real_kms_vendor() => Err(format!(
+            "keyspace {} split intends metadata encryption but the cluster uses a real KMS-backed global master key",
+            keyspace_id
+        )),
+        (mode, _) => Ok(mode),
     }
 }
 
