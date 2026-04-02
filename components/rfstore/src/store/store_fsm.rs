@@ -1222,6 +1222,7 @@ impl StartupBatchState {
     pub(crate) fn mark_activation_completed(&mut self) {
         self.activation_completed = true;
         self.clear_current_batch();
+        self.batches = vec![];
     }
 
     #[inline]
@@ -1241,7 +1242,7 @@ impl StartupBatchState {
     }
 
     pub(crate) fn remove_peer(&mut self, region_id: u64) -> bool {
-        if !self.enabled {
+        if !self.is_tracking() {
             return false;
         }
         let batch_id = self.batch_id(region_id);
