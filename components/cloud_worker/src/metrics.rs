@@ -11,7 +11,8 @@ make_static_metric! {
         black_list,
     }
 
-    pub label_enum RemoteDb9CopRequestType {
+    pub label_enum RemoteCopDagType {
+        dag,
         db9_dag,
     }
 
@@ -23,12 +24,12 @@ make_static_metric! {
         "type" => ServiceFailureType,
     }
 
-    pub struct RemoteDb9CopRequestsCounterVec: IntCounter {
-        "type" => RemoteDb9CopRequestType,
+    pub struct RemoteCopDagRequestsCounterVec: IntCounter {
+        "type" => RemoteCopDagType,
     }
 
-    pub struct RemoteDb9CopResponseSizeCounterVec: IntCounter {
-        "type" => RemoteDb9CopRequestType,
+    pub struct RemoteCopDagResponseSizeCounterVec: IntCounter {
+        "type" => RemoteCopDagType,
     }
 }
 
@@ -61,15 +62,19 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref REMOTE_COPR_DAG_REQ_COUNTER: IntCounter = register_int_counter!(
+    pub static ref REMOTE_COPR_DAG_REQ_COUNTER: RemoteCopDagRequestsCounterVec = register_static_int_counter_vec!(
+        RemoteCopDagRequestsCounterVec,
         "tikv_worker_remote_cop_dag_request_counter",
-        "Total count of remote copr requests",
+        "Total count of remote copr requests, by request type",
+        &["type"]
     )
     .unwrap();
 
-    pub static ref REMOTE_COPR_DAG_RESP_SIZE: IntCounter = register_int_counter!(
+    pub static ref REMOTE_COPR_DAG_RESP_SIZE: RemoteCopDagResponseSizeCounterVec = register_static_int_counter_vec!(
+        RemoteCopDagResponseSizeCounterVec,
         "tikv_worker_remote_cop_dag_response_size",
-        "Total size of remote copr responses",
+        "Total size of remote copr responses, by request type",
+        &["type"]
     )
     .unwrap();
 
@@ -94,21 +99,6 @@ lazy_static! {
     pub static ref REMOTE_CHECKSUM_RESP_SIZE: IntCounter = register_int_counter!(
         "tikv_worker_remote_checksum_response_size",
         "Total size of remote checksum responses",
-    )
-    .unwrap();
-
-    pub static ref REMOTE_COPR_REQUESTS_COUNTER_VEC: RemoteDb9CopRequestsCounterVec = register_static_int_counter_vec!(
-        RemoteDb9CopRequestsCounterVec,
-        "tikv_worker_remote_cop_request_counter",
-        "Total count of remote coprocessor-family requests, by request type",
-        &["type"]
-    )
-    .unwrap();
-    pub static ref REMOTE_COPR_RESP_SIZE_COUNTER_VEC: RemoteDb9CopResponseSizeCounterVec = register_static_int_counter_vec!(
-        RemoteDb9CopResponseSizeCounterVec,
-        "tikv_worker_remote_cop_response_size",
-        "Total size of remote coprocessor-family responses, by request type",
-        &["type"]
     )
     .unwrap();
 
