@@ -53,8 +53,12 @@ use tidb_query_common::{
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
-    codec::bytes::encode_bytes, deadline::set_deadline_exceeded_busy_error,
-    quota_limiter::QuotaLimiter, store::find_peer, sys::SysQuota, time::Instant,
+    codec::bytes::encode_bytes,
+    deadline::set_deadline_exceeded_busy_error,
+    quota_limiter::QuotaLimiter,
+    store::find_peer,
+    sys::SysQuota,
+    time::{Instant, duration_to_us},
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
@@ -66,7 +70,7 @@ use crate::{
         cache::CachedRequestHandler,
         config_manager::CopConfigManager,
         interceptors::*,
-        keyspace_cpu::get_keyspace_cpu_local_metric,
+        keyspace_cpu::report_keyspace_cpu_time,
         metrics::*,
         remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
@@ -689,6 +693,7 @@ impl<E: Engine> Endpoint<E> {
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
         let total_size = storage_stats.total_size;
+        tracker.collect_storage_statistics(storage_stats);
         let (exec_details, exec_details_v2) = tracker.get_exec_details();
         tracker.on_finish_all_items();
         // Using "process_wall_time_ns"(in exec_details) here is better than
@@ -696,7 +701,6 @@ impl<E: Engine> Endpoint<E> {
         // task suspending duration.
         let processed_time =
             Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
-        tracker.collect_storage_statistics(storage_stats);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
@@ -1836,7 +1840,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
 }
 
 struct KeyspaceCpuCounter {
-    cpu_us: prometheus::local::LocalIntCounter,
+    cpu_us: u64,
     last_updated_at: Instant,
 }
 
@@ -1857,19 +1861,11 @@ impl ThreadLocalKeyspaceCpuStats {
     const FLUSH_METRICS_DUR: Duration = Duration::from_secs(1);
     fn record_cpu_time(&mut self, keyspace_id: u32, dur: Duration) {
         let now = Instant::now_coarse();
+        let cpu_us = duration_to_us(dur);
         if let Some(entry) = self.cpu_metrics.get_mut(&keyspace_id) {
-            // if the local metrics is not updated for a long time, it may be evicted from
-            // the global register, so we should refresh it.
-            if now.saturating_duration_since(entry.last_updated_at)
-                >= Self::EVICT_LOCAL_METRICS_IDLE_DUR
-            {
-                entry.cpu_us = get_keyspace_cpu_local_metric(keyspace_id);
-            }
-            entry.cpu_us.inc_by(dur.as_micros() as u64);
+            entry.cpu_us += cpu_us;
             entry.last_updated_at = now;
         } else {
-            let cpu_us = get_keyspace_cpu_local_metric(keyspace_id);
-            cpu_us.inc_by(dur.as_micros() as u64);
             self.cpu_metrics.insert(
                 keyspace_id,
                 KeyspaceCpuCounter {
@@ -1884,17 +1880,17 @@ impl ThreadLocalKeyspaceCpuStats {
     #[inline]
     fn maybe_flush_metrics(&mut self, now: Instant) {
         if now.saturating_duration_since(self.last_flush_time) >= Self::FLUSH_METRICS_DUR {
-            self.cpu_metrics.retain(|_ks: &u32, metric| {
-                if now.saturating_duration_since(metric.last_updated_at)
-                    > Self::EVICT_LOCAL_METRICS_IDLE_DUR
-                {
-                    return false;
+            let mut usages = Vec::with_capacity(self.cpu_metrics.len());
+            self.cpu_metrics.retain(|keyspace_id, metric| {
+                if metric.cpu_us > 0 {
+                    usages.push((*keyspace_id, metric.cpu_us));
+                    metric.cpu_us = 0;
                 }
-                metric.cpu_us.flush();
-                true
+                now.saturating_duration_since(metric.last_updated_at)
+                    <= Self::EVICT_LOCAL_METRICS_IDLE_DUR
             });
+            report_keyspace_cpu_time(usages);
             self.cpu_metrics.shrink_to_fit();
-
             self.last_flush_time = now;
         }
     }

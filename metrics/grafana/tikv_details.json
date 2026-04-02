@@ -46144,7 +46144,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The Total Request  Handle Duration(Wall Time) per-Keyspace",
+          "description": "Average coprocessor CPU cores used by each keyspace over the recent window",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -46214,7 +46214,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_coprocessor_keyspace_handle_duration_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "expr": "sum((\n    tikv_coprocessor_keyspace_handle_cpu_cores\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance, keyspace_id) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -46222,7 +46222,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}-{{keyspace_id}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_coprocessor_keyspace_handle_duration_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, keyspace_id) ",
+              "query": "sum((\n    tikv_coprocessor_keyspace_handle_cpu_cores\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance, keyspace_id) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -46231,7 +46231,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Request Handle Duration per Keyspace",
+          "title": "Coprocessor CPU Usage per Keyspace",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -46250,7 +46250,7 @@
           "yaxes": [
             {
               "decimals": null,
-              "format": "\u00b5s",
+              "format": "short",
               "label": null,
               "logBase": 1,
               "max": null,

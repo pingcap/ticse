@@ -4366,13 +4366,13 @@ def CoprocessorOverview() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Request Handle Duration per Keyspace",
-                description="The Total Request  Handle Duration(Wall Time) per-Keyspace",
-                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                title="Coprocessor CPU Usage per Keyspace",
+                description="Average coprocessor CPU cores used by each keyspace over the recent window",
+                yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
-                        expr=expr_sum_rate(
-                            "tikv_coprocessor_keyspace_handle_duration_total",
+                        expr=expr_sum(
+                            "tikv_coprocessor_keyspace_handle_cpu_cores",
                             by_labels=["instance", "keyspace_id"],
                         ),
                         legend_format="{{instance}}-{{keyspace_id}}",
