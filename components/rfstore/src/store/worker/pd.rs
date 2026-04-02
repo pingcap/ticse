@@ -1839,6 +1839,7 @@ impl PdRunner {
             self.fallback_to_legacy_gc_api_start_time.clone();
         let legacy_gc_api_watch_started = self.legacy_gc_api_watch_started.clone();
         let remote = self.remote.clone();
+        let enable_safe_point_v2 = self.enable_safe_point_v2;
         let f = async move {
             match pd_client.get_all_keyspaces_gc_states().await {
                 Ok(cluster_gc_states) => {
@@ -1870,7 +1871,7 @@ impl PdRunner {
                     fallback_to_legacy_gc_api_start_time
                         .store(UnixSecs::now().into_inner(), Ordering::Release);
                     let first_fallback = !fallback_to_legacy_gc_api.swap(true, Ordering::AcqRel);
-                    if self.enable_safe_point_v2 {
+                    if enable_safe_point_v2 {
                         let watch_started =
                             legacy_gc_api_watch_started.swap(true, Ordering::AcqRel);
                         if !watch_started {
