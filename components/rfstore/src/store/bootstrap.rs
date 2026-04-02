@@ -66,11 +66,33 @@ pub fn load_store_ident(engines: &Engines) -> Option<StoreIdent> {
     }
 }
 
+fn local_peer_id(engines: &Engines, region: &metapb::Region) -> Result<u64> {
+    let Some(ident) = load_store_ident(engines) else {
+        return Err(box_err!("store ident is missing during bootstrap"));
+    };
+    let store_id = ident.get_store_id();
+    // Fixed-id node clusters persist the same region metadata on every store.
+    // The local raft state still has to be written under the peer that belongs
+    // to this store, or restart will reload the region without local state.
+    region
+        .get_peers()
+        .iter()
+        .find(|peer| peer.get_store_id() == store_id)
+        .map(|peer| peer.get_id())
+        .ok_or_else(|| {
+            box_err!(
+                "region {} has no local peer on store {} during bootstrap",
+                region.get_id(),
+                store_id
+            )
+        })
+}
+
 /// The first phase of bootstrap cluster
 ///
 /// Write the first region meta and prepare state.
 pub fn prepare_bootstrap_cluster(engines: &Engines, region: &metapb::Region) -> Result<()> {
-    let peer_id = region.get_peers().first().unwrap().id;
+    let peer_id = local_peer_id(engines, region)?;
     let mut state = RegionLocalState::default();
     state.set_region(region.clone());
     let mut raft_wb = rfengine::WriteBatch::new();
@@ -115,7 +137,7 @@ fn new_initial_properties(shard_id: u64) -> kvenginepb::Properties {
 pub fn clear_prepare_bootstrap_cluster(engines: &Engines, region: &metapb::Region) -> Result<()> {
     let region_id = region.get_id();
     let region_ver = region.get_region_epoch().get_version();
-    let peer_id = region.get_peers().first().unwrap().id;
+    let peer_id = local_peer_id(engines, region)?;
     let mut wb = rfengine::WriteBatch::new();
     wb.set_state(0, 0, 0, PREPARE_BOOTSTRAP_KEY, &[]);
     let state_key = region_state_key(region_ver);
