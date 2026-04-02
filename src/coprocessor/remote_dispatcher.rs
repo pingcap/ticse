@@ -9,7 +9,7 @@ use http::{StatusCode, header};
 use kvengine::{LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_HEADER};
 use kvproto::{
     coprocessor::{KeyRange, Response},
-    db9_coprocessor::Db9DagRequest,
+    db9_coprocessor::{Db9DagRequest, Db9ScanKind},
     kvrpcpb::ExecDetailsV2,
 };
 use protobuf::Message;
@@ -302,6 +302,19 @@ pub(crate) fn try_remote_db9_handler(
     remote_ctx: Option<RemoteContext>,
 ) -> Option<Box<dyn RequestHandler>> {
     if db9.has_limit() {
+        return None;
+    }
+    // Index scans require base-table row fetches. The remote snapshot only covers
+    // the index key ranges, and the worker uses StubAccessor::none(), so any
+    // cross-region row fetch silently returns a miss. Reject index scans here to
+    // avoid unpredictable results in production.
+    if matches!(
+        db9.get_scan().get_kind(),
+        Db9ScanKind::Db9ScanKindIndex
+            | Db9ScanKind::Db9ScanKindIndexRange
+            | Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | Db9ScanKind::Db9ScanKindInList
+    ) {
         return None;
     }
     try_remote_cop_handler(

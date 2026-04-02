@@ -431,7 +431,6 @@ impl<E: Engine> Endpoint<E> {
                 let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
                 if let Err(err) = db9.merge_from(&mut input) {
                     let err = Error::Other(err.to_string());
-                    db9::observe_db9_request_parse_error(&err);
                     return Err(err);
                 }
                 req_tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
@@ -1411,7 +1410,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
                 if let Err(err) = db9.merge_from(&mut input) {
                     let err = Error::Other(err.to_string());
-                    db9::observe_db9_request_parse_error(&err);
                     return Err(err);
                 }
                 db9
@@ -4468,31 +4466,8 @@ mod tests {
         req.set_tp(REQ_TYPE_DB9_DAG);
         req.set_data(vec![1, 2, 3]);
 
-        let request_errors_before = DB9_COP_REQUESTS
-            .get_metric_with_label_values(&["db9_unknown", "error"])
-            .unwrap()
-            .get();
-        let decode_errors_before = DB9_COP_EVAL_ERRORS
-            .get_metric_with_label_values(&["db9_unknown", "decode_request"])
-            .unwrap()
-            .get();
-
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(!resp.get_other_error().is_empty());
-        assert!(
-            DB9_COP_REQUESTS
-                .get_metric_with_label_values(&["db9_unknown", "error"])
-                .unwrap()
-                .get()
-                > request_errors_before
-        );
-        assert!(
-            DB9_COP_EVAL_ERRORS
-                .get_metric_with_label_values(&["db9_unknown", "decode_request"])
-                .unwrap()
-                .get()
-                > decode_errors_before
-        );
     }
 
     #[test]
@@ -4669,19 +4644,6 @@ mod tests {
             .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
 
-        let requests_before = DB9_COP_REQUESTS
-            .get_metric_with_label_values(&["db9_select", "ok"])
-            .unwrap()
-            .get();
-        let scanned_before = DB9_COP_ROWS_SCANNED
-            .get_metric_with_label_values(&["db9_select"])
-            .unwrap()
-            .get();
-        let returned_before = DB9_COP_ROWS_RETURNED
-            .get_metric_with_label_values(&["db9_select"])
-            .unwrap()
-            .get();
-
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
             None,
@@ -4690,28 +4652,6 @@ mod tests {
             resp.get_other_error().is_empty(),
             "unexpected DB9 other_error: {}",
             resp.get_other_error()
-        );
-
-        assert!(
-            DB9_COP_REQUESTS
-                .get_metric_with_label_values(&["db9_select", "ok"])
-                .unwrap()
-                .get()
-                > requests_before
-        );
-        assert!(
-            DB9_COP_ROWS_SCANNED
-                .get_metric_with_label_values(&["db9_select"])
-                .unwrap()
-                .get()
-                >= scanned_before + 2
-        );
-        assert!(
-            DB9_COP_ROWS_RETURNED
-                .get_metric_with_label_values(&["db9_select"])
-                .unwrap()
-                .get()
-                >= returned_before + 2
         );
     }
 
@@ -4955,15 +4895,6 @@ mod tests {
             ),
         ));
 
-        let request_errors_before = DB9_COP_REQUESTS
-            .get_metric_with_label_values(&["db9_select", "error"])
-            .unwrap()
-            .get();
-        let projection_errors_before = DB9_COP_EVAL_ERRORS
-            .get_metric_with_label_values(&["db9_select", "projection"])
-            .unwrap()
-            .get();
-
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
             None,
@@ -4973,20 +4904,6 @@ mod tests {
                 .contains("DB9 function 'db9_not_real_builtin' is not supported yet"),
             "unexpected DB9 other_error: {}",
             resp.get_other_error()
-        );
-        assert!(
-            DB9_COP_REQUESTS
-                .get_metric_with_label_values(&["db9_select", "error"])
-                .unwrap()
-                .get()
-                > request_errors_before
-        );
-        assert!(
-            DB9_COP_EVAL_ERRORS
-                .get_metric_with_label_values(&["db9_select", "projection"])
-                .unwrap()
-                .get()
-                > projection_errors_before
         );
     }
 

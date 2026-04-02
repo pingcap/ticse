@@ -41,9 +41,6 @@ use crate::{
     coprocessor::{
         Error, ReqContext, RequestHandler, Result,
         dag::TikvStorage,
-        metrics::{
-            DB9_COP_EVAL_ERRORS, DB9_COP_REQUESTS, DB9_COP_ROWS_RETURNED, DB9_COP_ROWS_SCANNED,
-        },
         scan_limiter::ScanLimiterRef,
     },
     storage::{Snapshot, Statistics, Store, txn::CloudStore},
@@ -70,110 +67,11 @@ const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MV
 const DB9_AGGREGATE_LIMIT_UNSUPPORTED: &str = "DB9 aggregate requests do not support LIMIT";
 const DB9_AGGREGATE_PROJECTION_UNSUPPORTED: &str =
     "DB9 aggregate requests do not support projection lists";
-const DB9_REQ_LABEL_SELECT: &str = "db9_select";
-const DB9_REQ_LABEL_INDEX: &str = "db9_index";
-const DB9_REQ_LABEL_UNKNOWN: &str = "db9_unknown";
-const DB9_REQ_STATUS_OK: &str = "ok";
-const DB9_REQ_STATUS_ERROR: &str = "error";
 const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
 const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
 
 static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, regex::Regex>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
-
-#[derive(Debug, Clone, Copy)]
-struct Db9MetricContext {
-    req_label: &'static str,
-    db_id: u64,
-    table_id: u64,
-    index_id: u64,
-    scan_kind: Db9ScanKind,
-}
-
-impl Db9MetricContext {
-    fn from_request(request: &Db9DagRequest) -> Self {
-        Self {
-            req_label: db9_metric_req_label(request.get_scan().get_kind()),
-            db_id: request.get_db_id(),
-            table_id: request.get_table().get_table_id(),
-            index_id: request.get_scan().get_index_id(),
-            scan_kind: request.get_scan().get_kind(),
-        }
-    }
-
-    fn unknown() -> Self {
-        Self {
-            req_label: DB9_REQ_LABEL_UNKNOWN,
-            db_id: 0,
-            table_id: 0,
-            index_id: 0,
-            scan_kind: Db9ScanKind::Db9ScanKindUnspecified,
-        }
-    }
-}
-
-fn db9_metric_req_label(scan_kind: Db9ScanKind) -> &'static str {
-    if matches!(
-        scan_kind,
-        Db9ScanKind::Db9ScanKindIndex
-            | Db9ScanKind::Db9ScanKindIndexRange
-            | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList
-    ) {
-        DB9_REQ_LABEL_INDEX
-    } else {
-        DB9_REQ_LABEL_SELECT
-    }
-}
-
-fn observe_db9_request_result(metric_ctx: &Db9MetricContext, status: &str) {
-    DB9_COP_REQUESTS
-        .with_label_values(&[metric_ctx.req_label, status])
-        .inc();
-}
-
-fn observe_db9_row_totals(metric_ctx: &Db9MetricContext, scanned_rows: u64, returned_rows: u64) {
-    if scanned_rows > 0 {
-        DB9_COP_ROWS_SCANNED
-            .with_label_values(&[metric_ctx.req_label])
-            .inc_by(scanned_rows);
-    }
-    if returned_rows > 0 {
-        DB9_COP_ROWS_RETURNED
-            .with_label_values(&[metric_ctx.req_label])
-            .inc_by(returned_rows);
-    }
-}
-
-fn observe_db9_eval_error(metric_ctx: &Db9MetricContext, stage: &str, err: &Error) {
-    if !matches!(err, Error::Other(_)) {
-        return;
-    }
-
-    DB9_COP_EVAL_ERRORS
-        .with_label_values(&[metric_ctx.req_label, stage])
-        .inc();
-    warn!(
-        "DB9 cop request failed";
-        "req" => metric_ctx.req_label,
-        "stage" => stage,
-        "db_id" => metric_ctx.db_id,
-        "table_id" => metric_ctx.table_id,
-        "index_id" => metric_ctx.index_id,
-        "scan_kind" => ?metric_ctx.scan_kind,
-        "error" => %err,
-    );
-}
-
-fn record_db9_eval_error<T>(
-    metric_ctx: &Db9MetricContext,
-    stage: &str,
-    result: Result<T>,
-) -> Result<T> {
-    result.inspect_err(|err| {
-        observe_db9_eval_error(metric_ctx, stage, err);
-    })
-}
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
@@ -183,12 +81,6 @@ fn validate_codec_version(codec_version: u32) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-pub(crate) fn observe_db9_request_parse_error(err: &Error) {
-    let metric_ctx = Db9MetricContext::unknown();
-    observe_db9_request_result(&metric_ctx, DB9_REQ_STATUS_ERROR);
-    observe_db9_eval_error(&metric_ctx, "decode_request", err);
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -340,7 +232,6 @@ where
     A: RegionStorageAccessor<Storage = CloudStore<S>>,
 {
     req: Db9DagRequest,
-    metric_ctx: Db9MetricContext,
     scan_prefix: Vec<u8>,
     max_resp_size: u64,
     extra_storage_accessor: Option<A>,
@@ -368,7 +259,6 @@ where
         quota_limiter: Arc<QuotaLimiter>,
     ) -> Result<Self> {
         Ok(Self {
-            metric_ctx: Db9MetricContext::from_request(&req),
             scan_prefix: expected_scan_prefix(&req)?,
             max_resp_size,
             extra_storage_accessor,
@@ -9514,29 +9404,11 @@ where
         }
         self.exec_stats.process_nanos = begin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
-        match result {
-            Ok(resp) => {
-                observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_OK);
-                Ok(resp)
-            }
-            Err(err) => {
-                observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_ERROR);
-                Err(err)
-            }
-        }
+        result
     }
 
     async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
-        match self.handle_streaming_request_inner().await {
-            Ok(resp) => {
-                observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_OK);
-                Ok(resp)
-            }
-            Err(err) => {
-                observe_db9_request_result(&self.metric_ctx, DB9_REQ_STATUS_ERROR);
-                Err(err)
-            }
-        }
+        self.handle_streaming_request_inner().await
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -9571,24 +9443,19 @@ where
     A: RegionStorageAccessor<Storage = CloudStore<S>>,
 {
     async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        record_db9_eval_error(&self.metric_ctx, "validate", self.validate_request())?;
-
+        self.validate_request()?;
         if self.req.has_aggregate() {
             return self.handle_partial_aggregate_request().await;
         }
-
-        let limit = record_db9_eval_error(&self.metric_ctx, "limit", self.limit())?;
+        let limit = self.limit()?;
         let mut out = Db9SelectResponse::default();
         let mut response_size_tracker = Db9ResponseSizeTracker::default();
         let uses_index_row_fetch = self.uses_index_row_fetch();
 
         if matches!(limit, Some(0)) {
-            let data = record_db9_eval_error(
-                &self.metric_ctx,
-                "encode_response",
-                out.write_to_bytes()
-                    .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}"))),
-            )?;
+            let data = out
+                .write_to_bytes()
+                .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}")))?;
             let mut resp = Response::default();
             resp.set_data(data);
             self.apply_exec_stats(&out);
@@ -9600,7 +9467,7 @@ where
                 let scanner = self.scanner()?;
                 scanner.next().await.map_err(Error::from)
             };
-            let Some(kv) = record_db9_eval_error(&self.metric_ctx, "scan", next)? else {
+            let Some(kv) = next? else {
                 break;
             };
             let mut batch_bytes = kv.key().len().saturating_add(kv.value().len());
@@ -9618,7 +9485,7 @@ where
 
             let row_bytes = if uses_index_row_fetch {
                 let row_fetch = self.fetch_row_for_index_entry(kv.key(), kv.value()).await;
-                let row_bytes = record_db9_eval_error(&self.metric_ctx, "row_fetch", row_fetch)?;
+                let row_bytes = row_fetch?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 batch_bytes = batch_bytes.saturating_add(row_bytes.len());
@@ -9632,11 +9499,7 @@ where
                 batch_bytes.saturating_sub(kv.key().len().saturating_add(kv.value().len())),
             );
 
-            let row = record_db9_eval_error(
-                &self.metric_ctx,
-                "decode_row",
-                decode_stored_row(&row_bytes),
-            )?;
+            let row = decode_stored_row(&row_bytes)?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
@@ -9644,21 +9507,13 @@ where
             self.apply_exec_stats(&out);
 
             if self.req.has_selection()
-                && !record_db9_eval_error(
-                    &self.metric_ctx,
-                    "selection",
-                    row_matches_selection(self.req.get_selection(), &row),
-                )?
+                && !row_matches_selection(self.req.get_selection(), &row)?
             {
                 apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
 
-            let projected_row = record_db9_eval_error(
-                &self.metric_ctx,
-                "projection",
-                project_row(&self.req, &row),
-            )?;
+            let projected_row = project_row(&self.req, &row)?;
             response_size_tracker.add_row(&projected_row);
             out.mut_rows().push(projected_row);
             let stats = out.mut_stats();
@@ -9674,17 +9529,9 @@ where
             }
         }
 
-        observe_db9_row_totals(
-            &self.metric_ctx,
-            out.get_stats().get_scanned_rows(),
-            out.get_stats().get_returned_rows(),
-        );
-        let data = record_db9_eval_error(
-            &self.metric_ctx,
-            "encode_response",
-            out.write_to_bytes()
-                .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}"))),
-        )?;
+        let data = out
+            .write_to_bytes()
+            .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}")))?;
         let mut resp = Response::default();
         resp.set_data(data);
         self.apply_exec_stats(&out);
@@ -9713,7 +9560,7 @@ where
                 let scanner = self.scanner()?;
                 scanner.next().await.map_err(Error::from)
             };
-            let Some(kv) = record_db9_eval_error(&self.metric_ctx, "scan", next)? else {
+            let Some(kv) = next? else {
                 break;
             };
 
@@ -9723,8 +9570,7 @@ where
             }
 
             let row_bytes = if uses_index_row_fetch {
-                let row_fetch = self.fetch_row_for_index_entry(kv.key(), kv.value()).await;
-                let row_bytes = record_db9_eval_error(&self.metric_ctx, "row_fetch", row_fetch)?;
+                let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 row_bytes
@@ -9734,102 +9580,65 @@ where
                 kv.value().to_vec()
             };
 
-            let row = record_db9_eval_error(
-                &self.metric_ctx,
-                "decode_row",
-                decode_stored_row(&row_bytes),
-            )?;
+            let row = decode_stored_row(&row_bytes)?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
             }
 
-            if self.req.has_selection()
-                && !record_db9_eval_error(
-                    &self.metric_ctx,
-                    "selection",
-                    row_matches_selection(self.req.get_selection(), &row),
-                )?
-            {
+            if self.req.has_selection() && !row_matches_selection(self.req.get_selection(), &row)? {
                 continue;
             }
 
             if let Some(states) = states.as_mut() {
                 for (state, spec) in states.iter_mut().zip(aggregate_specs.iter()) {
-                    record_db9_eval_error(&self.metric_ctx, "aggregate", state.update(spec, &row))?;
+                    state.update(spec, &row)?;
                 }
             } else {
                 let group_values = group_key_exprs
                     .iter()
                     .map(|expr| eval_expr(expr, &row))
-                    .collect::<Result<Vec<_>>>()
-                    .inspect_err(|err| {
-                        observe_db9_eval_error(&self.metric_ctx, "group_key", err);
-                    })?;
-                let group_key = record_db9_eval_error(
-                    &self.metric_ctx,
-                    "group_key_encode",
-                    encode_stored_group_key(&group_values),
-                )?;
+                    .collect::<Result<Vec<_>>>()?;
+                let group_key = encode_stored_group_key(&group_values)?;
                 if !groups.contains_key(&group_key) {
-                    let group_state = record_db9_eval_error(
-                        &self.metric_ctx,
-                        "group_state_init",
-                        PartialAggregateGroupState::new(&aggregate_specs, group_values.clone()),
-                    )?;
+                    let group_state =
+                        PartialAggregateGroupState::new(&aggregate_specs, group_values.clone())?;
                     groups.insert(group_key.clone(), group_state);
                 }
                 let group_state = groups.get_mut(&group_key).ok_or_else(|| {
                     Error::Other("DB9 aggregate group state is missing".to_owned())
                 })?;
                 for (state, spec) in group_state.states.iter_mut().zip(aggregate_specs.iter()) {
-                    record_db9_eval_error(&self.metric_ctx, "aggregate", state.update(spec, &row))?;
+                    state.update(spec, &row)?;
                 }
             }
         }
 
         if let Some(states) = states {
-            out.mut_rows().push(record_db9_eval_error(
-                &self.metric_ctx,
-                "aggregate_projection",
-                encode_partial_aggregate_row(&self.req, states),
-            )?);
+            out.mut_rows()
+                .push(encode_partial_aggregate_row(&self.req, states)?);
         } else {
             for group_state in groups.into_values() {
-                out.mut_rows().push(record_db9_eval_error(
-                    &self.metric_ctx,
-                    "aggregate_projection",
-                    encode_partial_aggregate_group_row(
+                out.mut_rows().push(encode_partial_aggregate_group_row(
                         &self.req,
                         &group_state.group_values,
                         group_state.states,
-                    ),
-                )?);
+                    )?);
             }
         }
         let returned_rows = out.get_rows().len() as u64;
         let stats = out.mut_stats();
         stats.set_returned_rows(returned_rows);
 
-        observe_db9_row_totals(
-            &self.metric_ctx,
-            out.get_stats().get_scanned_rows(),
-            out.get_stats().get_returned_rows(),
-        );
-        let data = record_db9_eval_error(
-            &self.metric_ctx,
-            "encode_response",
-            out.write_to_bytes()
-                .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}"))),
-        )?;
+        let data = out
+            .write_to_bytes()
+            .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}")))?;
         let mut resp = Response::default();
         resp.set_data(data);
         Ok(resp.into())
     }
 
     async fn handle_streaming_request_inner(&mut self) -> Result<(Option<Response>, bool)> {
-        let err = Error::Other(STREAMING_DB9_DAG_UNSUPPORTED.to_owned());
-        observe_db9_eval_error(&self.metric_ctx, "streaming", &err);
-        Err(err)
+        Err(Error::Other(STREAMING_DB9_DAG_UNSUPPORTED.to_owned()))
     }
 }
