@@ -594,7 +594,7 @@ async fn handle_remote_coprocessor_internal(
     let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
 
     let prefetch_start = Instant::now_coarse();
-    if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
+    if should_prefetch_ia_remote_segments(req_type, ctx.ia_ctx.is_enabled()) {
         match tikv::coprocessor::prefetch_ia_remote_segments(
             &tag,
             &snap_ctx,
@@ -704,6 +704,10 @@ async fn handle_remote_coprocessor_internal(
             )
         }
     }
+}
+
+fn should_prefetch_ia_remote_segments(req_type: i64, ia_enabled: bool) -> bool {
+    ia_enabled && matches!(req_type, REQ_TYPE_DAG | REQ_TYPE_DB9_DAG)
 }
 
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
@@ -827,5 +831,13 @@ mod tests {
             REMOTE_COPR_DAG_RESP_SIZE.db9_dag.get(),
             bytes_before + 128
         );
+    }
+
+    #[test]
+    fn test_should_prefetch_ia_remote_segments_includes_db9_requests() {
+        assert!(should_prefetch_ia_remote_segments(REQ_TYPE_DAG, true));
+        assert!(should_prefetch_ia_remote_segments(REQ_TYPE_DB9_DAG, true));
+        assert!(!should_prefetch_ia_remote_segments(REQ_TYPE_ANALYZE, true));
+        assert!(!should_prefetch_ia_remote_segments(REQ_TYPE_DB9_DAG, false));
     }
 }
