@@ -718,8 +718,8 @@ fn observe_remote_cop_request_metrics(req_type: i64, response_size: usize) {
     let response_size = response_size as u64;
     match req_type {
         REQ_TYPE_DAG => {
-            REMOTE_COPR_REQUESTS_COUNTER_VEC.dag.inc();
-            REMOTE_COPR_RESP_SIZE_COUNTER_VEC.dag.inc_by(response_size);
+            REMOTE_COPR_DAG_REQ_COUNTER.inc();
+            REMOTE_COPR_DAG_RESP_SIZE.inc_by(response_size);
         }
         REQ_TYPE_DB9_DAG => {
             REMOTE_COPR_REQUESTS_COUNTER_VEC.db9_dag.inc();
@@ -728,16 +728,12 @@ fn observe_remote_cop_request_metrics(req_type: i64, response_size: usize) {
                 .inc_by(response_size);
         }
         REQ_TYPE_ANALYZE => {
-            REMOTE_COPR_REQUESTS_COUNTER_VEC.analyze.inc();
-            REMOTE_COPR_RESP_SIZE_COUNTER_VEC
-                .analyze
-                .inc_by(response_size);
+            REMOTE_ANALYZE_REQ_COUNTER.inc();
+            REMOTE_ANALYZE_RESP_SIZE.inc_by(response_size);
         }
         REQ_TYPE_CHECKSUM => {
-            REMOTE_COPR_REQUESTS_COUNTER_VEC.checksum.inc();
-            REMOTE_COPR_RESP_SIZE_COUNTER_VEC
-                .checksum
-                .inc_by(response_size);
+            REMOTE_CHECKSUM_REQ_COUNTER.inc();
+            REMOTE_CHECKSUM_RESP_SIZE.inc_by(response_size);
         }
         _ => {}
     }
