@@ -39,8 +39,7 @@ use crate::{
             ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
             SchemaFile, HANDLE_COL_ID,
         },
-        memtable::{CfTable, Hint, SkipList, WriteBatch},
-        memtable::skl_ext::SkipListExt,
+        memtable::{skl_ext::SkipListExt, CfTable, Hint, SkipList, WriteBatch},
         sstable::{L0Table, SsTable},
         table,
         vector_index::VectorItemsReader,
@@ -899,7 +898,8 @@ impl SnapAccessCore {
                 continue;
             };
             if let Some(bound) = key_bound {
-                let bound = DataBound::new(bound.lower_bound, bound.upper_bound, bound.upper_inclusive);
+                let bound =
+                    DataBound::new(bound.lower_bound, bound.upper_bound, bound.upper_inclusive);
                 if !tbl.data_bound().overlap_bound(bound) {
                     continue;
                 }
@@ -919,9 +919,10 @@ impl SnapAccessCore {
                 continue;
             }
             // Keep the stable-level filter conservative at the equality boundary:
-            // if `max_ts == ts_threshold`, this level cannot produce `version > ts_threshold`,
-            // but preserving the legacy include-on-equality behavior avoids changing delta-scan
-            // source selection. The cost is only extra scanning of a no-match level/table.
+            // if `max_ts == ts_threshold`, this level cannot produce `version >
+            // ts_threshold`, but preserving the legacy include-on-equality
+            // behavior avoids changing delta-scan source selection. The cost is
+            // only extra scanning of a no-match level/table.
             if key_bound.is_none() && lh.max_ts < ts_threshold {
                 stats.candidate_stables += lh.tables.len();
                 stats.pruned_stables_by_max_ts += lh.tables.len();

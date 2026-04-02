@@ -102,9 +102,7 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
 mod tests {
     use super::*;
     use crate::storage::{
-        config::{
-            current_extra_cf_pruning_enabled, set_current_extra_cf_pruning_enabled, Config,
-        },
+        config::{current_extra_cf_pruning_enabled, set_current_extra_cf_pruning_enabled, Config},
         lock_manager::MockLockManager,
         TestStorageBuilderApiV1,
     };

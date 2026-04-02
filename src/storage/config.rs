@@ -55,7 +55,7 @@ pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
-const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "legacy";
+const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "pruned";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtraCfScanMode {
@@ -95,7 +95,7 @@ impl TryFrom<String> for ExtraCfScanMode {
     }
 }
 
-static EXTRA_CF_PRUNING_ENABLED_RUNTIME: AtomicBool = AtomicBool::new(false);
+static EXTRA_CF_PRUNING_ENABLED_RUNTIME: AtomicBool = AtomicBool::new(true);
 
 #[cfg(any(test, feature = "testexport"))]
 static EXTRA_CF_SHADOW_VALIDATE_RUNTIME: AtomicBool = AtomicBool::new(false);
@@ -637,6 +637,8 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
+        assert_eq!(cfg.extra_cf_scan_mode, "pruned");
+        assert!(cfg.extra_cf_pruning_enabled());
         cfg.validate().unwrap();
 
         let max_pool_size = std::cmp::max(4, SysQuota::cpu_cores_quota() as usize);
@@ -648,6 +650,10 @@ mod tests {
 
         cfg.scheduler_worker_pool_size = max_pool_size + 1;
         cfg.validate().unwrap_err();
+
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "legacy".to_owned();
+        cfg.validate().unwrap();
 
         cfg.scheduler_worker_pool_size = max_pool_size;
         cfg.extra_cf_scan_mode = "pruned".to_owned();

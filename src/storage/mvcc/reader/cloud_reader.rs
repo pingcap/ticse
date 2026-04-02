@@ -3,14 +3,13 @@
 use std::{ops::Deref, sync::Arc};
 
 use bytes::Bytes;
-use kvengine::{
-    table::InnerKey,
-    UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF,
-};
+use kvengine::{table::InnerKey, UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
 use kvproto::errorpb::{self, EpochNotMatch, StaleCommand};
 use raftstore::store::TxnExt;
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
+#[cfg(any(test, feature = "testexport"))]
+use crate::storage::config::extra_cf_shadow_validate_enabled;
 use crate::storage::{
     config::current_extra_cf_pruning_enabled,
     kv::Error as KvError,
@@ -22,9 +21,6 @@ use crate::storage::{
         Result, TxnCommitRecord,
     },
 };
-
-#[cfg(any(test, feature = "testexport"))]
-use crate::storage::config::extra_cf_shadow_validate_enabled;
 
 // context for scanning in-memory pessimistic locks.
 #[derive(Clone)]
@@ -100,11 +96,7 @@ impl CloudReader {
             stats.pruned_memtables_by_max_ts,
         );
         Self::inc_extra_cf_pruning_datasets("filtered", "l0", stats.pruned_l0s_by_max_ts);
-        Self::inc_extra_cf_pruning_datasets(
-            "filtered",
-            "stable",
-            stats.pruned_stables_by_max_ts,
-        );
+        Self::inc_extra_cf_pruning_datasets("filtered", "stable", stats.pruned_stables_by_max_ts);
 
         Self::inc_extra_cf_pruning_datasets("selected", "memtable", stats.surviving_memtables);
         Self::inc_extra_cf_pruning_datasets("selected", "l0", stats.surviving_l0s);
@@ -340,7 +332,8 @@ impl CloudReader {
     }
 
     /// Reference implementation: scan the full EXTRA_CF key history without
-    /// dataset pruning. Kept explicit for future shadow validation and fallback.
+    /// dataset pruning. Kept explicit for future shadow validation and
+    /// fallback.
     ///
     /// Does NOT check self-rollback — the caller is expected to handle that
     /// separately before invoking this method (same as `_pruned`).
@@ -356,9 +349,9 @@ impl CloudReader {
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
         // High-level iterator: keys are outer keys (no inner-key prefix).
-        let mut extra_iter = self
-            .snapshot
-            .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
+        let mut extra_iter =
+            self.snapshot
+                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
         extra_iter.seek(&raw_key);
 
         let mut iterations = 0usize;
