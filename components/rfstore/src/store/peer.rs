@@ -2431,6 +2431,9 @@ impl PreprocessRef<'_> {
             return Ok(());
         }
         if shard_meta.has_txn_file_locks() {
+            // Keep this path side-effect free. Leader-local split paths can
+            // opportunistically schedule background active resolve, but
+            // preprocess is replay-sensitive and remains the final safety gate.
             warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
                 "txn_file_locks" => %self.shard_meta().txn_file_locks(),
             );

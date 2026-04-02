@@ -270,6 +270,14 @@ Side effects of switching:
 - Txn file refs are stored in the `TXN_FILE_REF` property.
 - Write path loads txn files via TxnChunkManager.
 - Locks are merged into shard state; commit entries go into memtables.
+- `TxnFileLocks` stores `start_ts -> lock_value_prefix` so shard metadata keeps
+  only the lock payload prefix and avoids duplicating full user keys.
+- `TxnFileLocks::get_lock_infos` and
+  `TxnFileLocks::get_lock_infos_by_start_tss` reconstruct `LockInfo` on demand
+  from metadata plus a caller-provided raw key for routing.
+- `TxnFileLocks::get_key_errors` is derived from the same reconstructed
+  `LockInfo`, so rfstore split checks and background resolve use one source of
+  truth.
 
 Why:
 

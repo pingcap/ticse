@@ -145,4 +145,60 @@ lazy_static! {
         "tikv_raft_enable_unpersisted_apply_regions",
         "The number of regions that enable apply unpersisted raft log."
     ).unwrap();
+
+    pub static ref APPLY_HANDLE_BATCH_COUNT_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_apply_handle_msgs_batch_number",
+            "The number of apply batch handled in one apply futher.",
+            exponential_buckets(1.0, 2.0, 10).unwrap()
+        ).unwrap();
+
+    pub static ref APPLY_POLL_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_apply_running_duration_secs",
+            "Bucketed histogram of apply future running time duration.",
+            exponential_buckets(0.00001, 2.0, 26).unwrap()
+        ).unwrap();
+
+    pub static ref INGEST_TRIGGER_COMPACTION_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_trigger_compaction_total",
+        "Counter for how many times ingest triggered a new major compaction due to L0 overlap"
+    )
+    .unwrap();
+
+    pub static ref INGEST_WAIT_COMPACTION_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_wait_compaction_total",
+        "Counter for how many times ingest had to wait for an ongoing compaction"
+    )
+    .unwrap();
+
+    pub static ref INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_compaction_proposal_failed_total",
+        "Counter for how many times manual major compaction proposal failed for ingest"
+    )
+    .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "rfstore_txn_file_active_resolve_schedule_total",
+            "Total number of active txn-file lock resolve scheduling outcomes",
+            &["source", "result"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "rfstore_txn_file_active_resolve_task_duration_seconds",
+            "Bucketed histogram of active txn-file lock resolve task duration",
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "rfstore_txn_file_active_resolve_locks_total",
+            "Total number of active txn-file locks by resolve result",
+            &["result"]
+        )
+        .unwrap();
 }
