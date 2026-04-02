@@ -9,6 +9,7 @@ use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
 use tikv_util::box_err;
+use txn_types::Lock;
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
@@ -435,6 +436,22 @@ impl fmt::Display for TxnFileLocks {
 }
 
 impl TxnFileLocks {
+    fn parse_lock_info(
+        start_ts: u64,
+        lock_val_prefix: &[u8],
+        raw_key: &[u8],
+    ) -> crate::Result<kvrpcpb::LockInfo> {
+        let lock = Lock::parse(lock_val_prefix).map_err(|err| {
+            crate::Error::Other(box_err!(
+                "failed to parse lock: start_ts {}, lock_val_prefix {:?}, err {:?}",
+                start_ts,
+                lock_val_prefix,
+                err
+            ))
+        })?;
+        Ok(lock.into_lock_info(raw_key.to_vec()))
+    }
+
     pub fn from_lock_txn_files(seq: u64, lock_txn_files: &[TxnFile]) -> Self {
         let locks = lock_txn_files
             .iter()
@@ -488,6 +505,37 @@ impl TxnFileLocks {
         self.inner.remove(&start_ts).is_some()
     }
 
+    /// Reconstruct lock infos for all stored txn-file locks.
+    ///
+    /// `raw_key` is used only for region routing during resolve-lock handling
+    /// and does not need to be a real key from the txn file.
+    pub fn get_lock_infos(&self, raw_key: &[u8]) -> crate::Result<Vec<kvrpcpb::LockInfo>> {
+        let mut lock_infos = Vec::with_capacity(self.inner.len());
+        for (start_ts, lock_val_prefix) in &self.inner {
+            lock_infos.push(Self::parse_lock_info(*start_ts, lock_val_prefix, raw_key)?);
+        }
+        Ok(lock_infos)
+    }
+
+    /// Reconstruct lock infos for the specified txn start timestamps.
+    pub fn get_lock_infos_by_start_tss<I>(
+        &self,
+        raw_key: &[u8],
+        start_tss: I,
+    ) -> crate::Result<Vec<kvrpcpb::LockInfo>>
+    where
+        I: IntoIterator<Item = u64>,
+    {
+        let mut lock_infos = Vec::new();
+        for start_ts in start_tss {
+            let lock_val_prefix = self.inner.get(&start_ts).ok_or_else(|| {
+                crate::Error::Other(box_err!("missing txn file lock for start_ts {}", start_ts))
+            })?;
+            lock_infos.push(Self::parse_lock_info(start_ts, lock_val_prefix, raw_key)?);
+        }
+        Ok(lock_infos)
+    }
+
     // Note:
     // * `raw_key` is used to locate the region, it's not necessary to be in the txn
     //   file. Resolving txn file locks do not depend on the key.
@@ -495,16 +543,7 @@ impl TxnFileLocks {
     //   same key. But currently TiDB/client-go does not complain about it.
     pub fn get_key_errors(&self, raw_key: &[u8]) -> crate::Result<Vec<kvrpcpb::KeyError>> {
         let mut key_errors = Vec::with_capacity(self.inner.len());
-        for (start_ts, lock_val_prefix) in self.inner.iter() {
-            let lock = txn_types::Lock::parse(lock_val_prefix).map_err(|err| {
-                crate::Error::Other(box_err!(
-                    "failed to parse lock: start_ts {}, lock_val_prefix {:?}, err {:?}",
-                    start_ts,
-                    lock_val_prefix,
-                    err
-                ))
-            })?;
-            let lock_info = lock.into_lock_info(raw_key.to_vec());
+        for lock_info in self.get_lock_infos(raw_key)? {
             let mut key_err = kvrpcpb::KeyError::default();
             key_err.set_locked(lock_info);
             key_errors.push(key_err);

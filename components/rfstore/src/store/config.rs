@@ -312,6 +312,9 @@ pub struct Config {
 
     // Interval (ms) to check region whether need to be split or not.
     pub split_region_check_tick_interval: ReadableDuration,
+    /// Leader-local split paths proactively enqueue active txn-file lock
+    /// resolution only for locks older than this threshold.
+    pub txn_file_lock_active_resolve_threshold: ReadableDuration,
 
     pub pd_heartbeat_tick_interval: ReadableDuration,
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
@@ -580,6 +583,7 @@ impl Default for Config {
             // usage can be higher than OP; pick a more conservative default.
             max_apply_unpersisted_log_limit: 16384,
             split_region_check_tick_interval: ReadableDuration::secs(3),
+            txn_file_lock_active_resolve_threshold: ReadableDuration::secs(15),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
             max_peer_down_duration: ReadableDuration::minutes(10),

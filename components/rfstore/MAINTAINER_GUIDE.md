@@ -598,6 +598,12 @@ Apply phase.
 Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.
 - Split validation can return key errors derived from txn file locks.
+- The leader-local split path can also schedule best-effort active resolve for
+  old txn file locks before asking PD for split ids.
+- Active resolve reconstructs `LockInfo` from `TxnFileLocks` by using the first
+  split key only for region routing; it does not need the original txn-file key.
+- Scheduling is deduplicated per region so repeated split checks do not flood
+  the resolver worker.
 - Merge preparation is rejected when txn file locks exist.
 - This prevents range changes while txn file data is incomplete.
 
@@ -688,6 +694,11 @@ Split flow (high level).
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
+- `schedule_ask_split` is the last leader-local gate before PD split
+  scheduling. When it sees txn file locks, it skips the PD request and may
+  enqueue active resolve for locks older than the configured threshold.
+- `validate_split_region` keeps returning `KeyErrors` for txn file locks, but it
+  can also enqueue active resolve for old locks to shorten retry time.
 - A split proposal carries a change set to update shard metadata.
 - Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
@@ -946,6 +957,8 @@ Split and merge behavior.
 - `split_region_check_tick_interval` controls periodic split checks.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
+- `txn_file_lock_active_resolve_threshold` gates when split-time txn-file locks
+  are old enough for best-effort active resolve.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.

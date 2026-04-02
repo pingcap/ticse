@@ -7,6 +7,7 @@ mod metrics;
 mod pd;
 mod read;
 pub mod schema;
+mod txn_file_lock_resolve;
 
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
@@ -15,4 +16,5 @@ pub use self::{
     pd::{FlowStatsReporter, HeartbeatTask, PdRunner, PdTask},
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
+    txn_file_lock_resolve::{ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveScheduler},
 };
