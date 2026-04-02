@@ -1496,12 +1496,6 @@ impl Engine {
         let mut col_over_bounds = vec![];
         let mut total_size = 0;
         for (&id, f) in &meta.files {
-            // Keep this aligned with `trim_over_bound`: blob files are auxiliary
-            // storage for row SSTs, and trim-over-bound rewrites only the row
-            // tables while preserving their blob refs.
-            if f.file_type == FileType::Blob {
-                continue;
-            }
             let shard_bound = meta.range.data_bound();
             let file_bound = f.data_bound();
             if !shard_bound.overlap_bound(file_bound) {
@@ -7411,12 +7405,6 @@ fn is_compaction_blocked(keyspace_id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        meta::{FileMeta, ShardMeta},
-        shard::ShardRange,
-        test_engine::new_test_engine,
-        util::new_blob_create_pb,
-    };
 
     #[test]
     fn test_compaction_request_gc_safe_point_serde_compatibility() {
@@ -7569,26 +7557,6 @@ mod tests {
                 "snap_version": 0,
                 "target_level": 0
             }} }} }}"#
-        );
-    }
-
-    #[test]
-    fn test_trim_over_bound_by_meta_skips_blob_files() {
-        let (engine, _apply_tx) = new_test_engine();
-        let mut meta = ShardMeta {
-            id: 1,
-            ver: 1,
-            range: ShardRange::new(b"a", b"m"),
-            ..Default::default()
-        };
-        let blob = new_blob_create_pb(42, b"g".to_vec(), b"z".to_vec(), 0);
-        meta.add_file(42, FileMeta::from_blob_table(&blob));
-
-        let cs = futures::executor::block_on(engine.trim_over_bound_by_meta(&meta)).unwrap();
-        assert!(
-            !cs.has_trim_over_bound(),
-            "blob files should not be treated as trim-over-bound row tables: {:?}",
-            cs
         );
     }
 
