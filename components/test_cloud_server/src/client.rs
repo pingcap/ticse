@@ -74,7 +74,8 @@ pub struct PrewriteOptions {
     pub ttl: u64,
     pub for_update_ts: TimeStamp,
     pub skip_constraint_check: bool,
-    // pessimistic_action applies to all keys. Change it to a vec when needed
+    // Fallback action for pessimistic prewrite requests that do not already
+    // carry per-mutation actions.
     pub pessimistic_action: PrewriteRequestPessimisticAction,
     pub is_retry: bool,
     // Future parameters can be added here without breaking the API
@@ -1023,10 +1024,16 @@ impl ClusterClient {
             prewrite_req.assertion_level = kvrpcpb::AssertionLevel::Strict;
             if options.for_update_ts.into_inner() > 0 {
                 prewrite_req.set_for_update_ts(options.for_update_ts.into_inner());
-                prewrite_req.set_pessimistic_actions(vec![
-                    options.pessimistic_action;
-                    prewrite_req.mutations.len()
-                ]);
+                // Preserve per-mutation actions already attached by `TxnMutations`
+                // so pessimistic insert/check-not-exists requests keep their
+                // deferred constraint checks.
+                if prewrite_req.pessimistic_actions.is_empty() && !prewrite_req.mutations.is_empty()
+                {
+                    prewrite_req.set_pessimistic_actions(vec![
+                        options.pessimistic_action;
+                        prewrite_req.mutations.len()
+                    ]);
+                }
             }
             if let Some(secondary_keys) = secondary_keys {
                 if muts.primary() == pk {
