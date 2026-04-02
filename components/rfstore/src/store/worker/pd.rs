@@ -2255,6 +2255,9 @@ fn new_batch_split_region_request(
     req
 }
 
+// Best-effort split-time gate for enabling encryption on a new keyspace. The
+// latch is only a process signal inferred from loaded shard properties or from
+// a real-vendor global master key at startup.
 fn resolve_split_encryption_method(
     keyspace_id: u32,
     cfg: &KeyspaceEncryptionConfig,

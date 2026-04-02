@@ -140,12 +140,10 @@ Rules of thumb:
   - CMEK/keyspace-aware regions use `ENCRYPTION_META_KEY`
   - mixed shard properties are something we avoid; if they appear
     unexpectedly, the runtime prefers `ENCRYPTION_META_KEY` and warns
-  - the same process currently latches to the first encryption mode it uses
-    and uses that latch to avoid silent future mode switches until an explicit
-    migration path exists
-  - if startup loads only plain shards but the global master key comes from a
-    real KMS vendor, the process bootstraps into legacy mode so later
-    plain -> encrypted transitions cannot drift into CMEK mode
+  - the process latch is only a best-effort signal for enabling encryption on
+    new keyspaces; existing shard reads still follow shard properties
+  - that signal comes from loaded shard properties or, if startup sees only
+    plain shards, from a real-vendor global master key that seeds legacy mode
 
 ## 4. Key Encoding, Ranges, And Versioning
 

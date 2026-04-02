@@ -2379,7 +2379,9 @@ impl Shard {
 /// - `ENCRYPTION_KEY` is the legacy exported-key format.
 ///
 /// If both properties exist unexpectedly, prefer `ENCRYPTION_META_KEY` and
-/// warn so the shard can keep running while operators investigate.
+/// warn so the shard can keep running while operators investigate. This path
+/// does not treat the process latch as authoritative; it just prefers metadata
+/// first and otherwise falls back to the legacy key.
 pub fn encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,

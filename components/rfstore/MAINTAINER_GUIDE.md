@@ -794,11 +794,10 @@ Encryption flow.
   - shard/snapshot state should carry only one encryption property format
   - if both properties appear unexpectedly, the runtime prefers
     `ENCRYPTION_META_KEY` and warns
-  - processes latch to the first mode they use and use that latch to avoid
-    incompatible new split-time transitions until an explicit migration design
-    is added
-  - startup can also bootstrap the latch into legacy mode when all loaded
-    shards are plain but the global master key comes from a real KMS vendor
+  - the process latch is only a best-effort signal for enabling encryption on
+    new keyspaces; read/recovery paths still follow shard properties
+  - that signal comes from loaded shard properties or, at startup, from a
+    real-vendor global master key that seeds legacy mode
 - Split-time admission for still-plain regions is conservative:
   - explicit CMEK intent comes from keyspace config carrying both `vendor` and
     `cmek_id`

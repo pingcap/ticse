@@ -705,10 +705,10 @@ pub struct EncryptionKeyManager {
     // Tokio runtime for handling KMS operations (master key decryption).
     runtime: Arc<tokio::runtime::Runtime>,
 
-    // The current process is expected to settle on one encryption mode at a
-    // time. The latch mainly guides future transitions so the process does not
-    // silently switch between legacy exported-key mode and EncryptionMeta/CMEK
-    // mode without an explicit migration path.
+    // Best-effort process signal used only to gate enabling encryption for new
+    // keyspaces. Its intent comes from loaded shard properties or, at startup,
+    // from a real-vendor global master key. Existing shard reads still follow
+    // shard properties, not this latch.
     mode: Mutex<Option<EncryptionMethod>>,
 
     // shard_id -> (keyspace_id, data_key_id)
@@ -743,6 +743,8 @@ impl EncryptionKeyManager {
         }
     }
 
+    // Records the best-effort signal for future new-keyspace admission. If a
+    // different signal is already present, warn and keep going.
     pub fn set_mode_if_unset(&self, next: EncryptionMethod) {
         let current_mode = {
             let mut mode = self.mode.lock().unwrap();
@@ -768,6 +770,7 @@ impl EncryptionKeyManager {
         *self.mode.lock().unwrap()
     }
 
+    // Seeds the best-effort signal from a real-vendor global master key.
     pub fn try_set_legacy_mode_from_global_master_key(&self, master_key: &MasterKey) {
         if self.current_mode().is_none() && master_key.uses_real_kms_vendor() {
             self.set_mode_if_unset(EncryptionMethod::Legacy);
