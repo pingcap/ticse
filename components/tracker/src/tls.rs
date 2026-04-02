@@ -207,7 +207,7 @@ mod tests {
         set_tls_trace_ctx(prev_trace_ctx.clone());
 
         let result = catch_unwind(AssertUnwindSafe(|| poll_once(future.as_mut())));
-        assert!(result.is_err());
+        result.unwrap_err();
         assert_eq!(get_tls_tracker_token(), prev_tracker);
         assert_trace_ctx_eq(get_tls_trace_ctx(), &prev_trace_ctx);
 
