@@ -23,7 +23,9 @@ use crate::metrics::{ENGINE_ARENA_GROW_DURATION_HISTOGRAM, elapsed_secs};
 pub const NULL_ARENA_ADDR: u64 = 0;
 
 const NULL_BLOCK_OFF: u32 = 0xffff_ffff;
-const MAX_VAL_SIZE: u32 = 32 * 1024 * 1024; // 32MB
+
+// NOTE: Arena not support max value size over 16MB
+const MAX_VAL_SIZE: u32 = 16 * 1024 * 1024 - 1; // 16MB - 1
 
 const BLOCK_ALIGN: u32 = 8;
 const ALIGN_MASK: u32 = 0xffff_fff8;

@@ -86,6 +86,11 @@ pub trait Dfs: Any + Sync + Send {
     /// prefix returns the prefix used by the DFS.
     fn get_prefix(&self) -> String;
 
+    /// Returns the storage name (S3 bucket or Azure container).
+    fn get_storage_name(&self) -> String {
+        String::new()
+    }
+
     /// Copy object from `source_key` to `target_key`.
     ///
     /// "raw" means the source key will be directly put to `x-amz-copy-source`.
