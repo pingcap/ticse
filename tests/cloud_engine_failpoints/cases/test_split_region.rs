@@ -67,7 +67,7 @@ const SPLIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 fn recv_or_panic<T>(rx: &mpsc::Receiver<T>, timeout: Duration, context: &str) -> T {
     rx.recv_timeout(timeout)
-        .unwrap_or_else(|err| panic!("{context}: {err:?}"))
+        .unwrap_or_else(|err| panic!("{}: {:?}", context, err))
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration, context: &str) {
@@ -78,7 +78,7 @@ fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration, context: &
         }
         sleep_ms(SPLIT_POLL_INTERVAL.as_millis() as u64);
     }
-    panic!("timed out waiting for {context}");
+    panic!("timed out waiting for {}", context);
 }
 
 #[test]

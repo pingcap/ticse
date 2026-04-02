@@ -12,7 +12,7 @@ use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
 use raftstore::coprocessor::CoprocessorHost;
-use resource_control::ResourceController;
+use resource_control::{ResourceController, TransferLeaderLimiter};
 use rfstore::{
     Error as RaftError, RaftRouter, Result,
     router::RaftStoreRouter,
@@ -154,6 +154,13 @@ impl Simulator for NodeCluster {
             router.clone(),
         );
 
+        let mut resource_controller = ResourceController::new(Default::default());
+        // Production nodes always install the transfer-leader limiter before rfstore
+        // starts. Tests that boot rfstore directly need the same wiring to
+        // avoid spawn-time unwraps.
+        resource_controller
+            .set_transfer_leader_limiter(TransferLeaderLimiter::new(cfg.resource_control.clone()));
+
         node.start(
             engines,
             Box::new(simulate_trans.clone()),
@@ -163,7 +170,7 @@ impl Simulator for NodeCluster {
             coprocessor_host,
             importer,
             cm,
-            ResourceController::new(Default::default()),
+            resource_controller,
             HealthController::default(),
         )?;
         assert!(node_id == 0 || node_id == node.id());

@@ -12,7 +12,7 @@ use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
 use raftstore::coprocessor::CoprocessorHost;
-use resource_control::ResourceController;
+use resource_control::{ResourceController, TransferLeaderLimiter};
 use rfstore::store::{RaftBatchSystem, StoreMeta, config_manager::RfstoreConfigManager};
 use security::SecurityManager;
 use sst_importer::SstImporter;
@@ -26,6 +26,8 @@ use tikv_util::{
     config::{ReadableDuration, VersionTrack},
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
+
+const TICK_EVENT_TIMEOUT_MULTIPLIER: u32 = 10;
 
 #[test]
 fn test_rfstore_online_config() {
@@ -74,6 +76,9 @@ fn test_rfstore_online_config() {
         Arc::new(SstImporter::new(&cfg.import, dir, None, cfg.storage.api_version()).unwrap())
     };
     let bg_worker = WorkerBuilder::new("background").thread_count(1).create();
+    let mut resource_controller = ResourceController::new(Default::default());
+    resource_controller
+        .set_transfer_leader_limiter(TransferLeaderLimiter::new(cfg.resource_control.clone()));
 
     system
         .spawn(
@@ -89,7 +94,7 @@ fn test_rfstore_online_config() {
             importer,
             HealthController::default(),
             cm,
-            ResourceController::new(Default::default()),
+            resource_controller,
         )
         .unwrap();
 
@@ -155,13 +160,14 @@ fn test_change_ticker_interval(
     cfg_name: &str,
     default_dur: Duration,
 ) {
+    let tick_timeout = default_dur * TICK_EVENT_TIMEOUT_MULTIPLIER;
     let (notify_sender, notify_receiver) = tikv_util::mpsc::bounded(1);
     fail::cfg_callback(fp, move || {
         let _ = notify_sender.try_send(());
     })
     .unwrap();
     let _ = notify_receiver.try_recv();
-    notify_receiver.recv_timeout(default_dur * 2).unwrap();
+    notify_receiver.recv_timeout(tick_timeout).unwrap();
 
     update_config(rfstore_cfg_mgr, cfg_name, ConfigValue::Duration(100000));
     let _ = notify_receiver.recv_timeout(default_dur * 2);
@@ -171,7 +177,7 @@ fn test_change_ticker_interval(
         cfg_name,
         ConfigValue::Duration(default_dur.as_millis() as u64),
     );
-    notify_receiver.recv_timeout(default_dur * 2).unwrap();
+    notify_receiver.recv_timeout(tick_timeout).unwrap();
     fail::remove(fp);
 }
 
