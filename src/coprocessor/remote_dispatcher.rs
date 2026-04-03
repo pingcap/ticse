@@ -969,12 +969,8 @@ mod tests {
     fn test_build_remote_cop_request_preserves_existing_dag_paging_size() {
         let paging_size = u32::MAX as u64;
         let req_ctx = ReqContext::default_for_test();
-        let req = build_remote_cop_request(
-            REQ_TYPE_DAG,
-            vec![1, 2, 3],
-            &req_ctx,
-            Some(paging_size),
-        );
+        let req =
+            build_remote_cop_request(REQ_TYPE_DAG, vec![1, 2, 3], &req_ctx, Some(paging_size));
 
         assert_eq!(req.get_tp(), REQ_TYPE_DAG);
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
