@@ -881,9 +881,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let request_handler = stream.try_for_each(move |mut req| {
             let request_ids = req.take_request_ids();
             let now = Instant::now_coarse().second();
-            let last = last_request_received_at_second;
+            let missing_request_secs = now.saturating_sub(last_request_received_at_second);
             last_request_received_at_second = now;
-            let missing_request_secs = now.saturating_sub(last);
             if missing_request_secs >= NO_INCOMING_BATCH_COMMANDS_REQUEST_LOG_THRESHOLD_SECS {
                 warn!(
                     "batch_commands stream receives no request for too long";
@@ -977,7 +976,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     "request" => "batch_commands",
                     "err" => ?e,
                     "peer" => send_peer.as_str(),
-                    "stream_id" => stream_id
+                    "stream_id" => stream_id,
+                    "remaining_inflight_requests" => remaining_inflight_requests
                 );
             }
         };
