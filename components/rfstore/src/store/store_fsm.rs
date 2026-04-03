@@ -1090,25 +1090,33 @@ impl StartupBatchState {
 
     pub(crate) fn new(cfg: &Config, region_ids: impl IntoIterator<Item = u64>) -> Self {
         let region_ids = region_ids.into_iter().collect::<Vec<_>>();
-        let local_peer_count = region_ids.len() as u64;
-        if cfg.startup_batch_count <= 1 || local_peer_count <= cfg.startup_batch_region_threshold {
+        let local_peer_count_usize = region_ids.len();
+        let local_peer_count = local_peer_count_usize as u64;
+        let batch_count = if cfg.startup_peer_per_batch == 0 {
+            1
+        } else {
+            local_peer_count_usize
+                .div_ceil(cfg.startup_peer_per_batch)
+                .max(1)
+        };
+        if batch_count <= 1 || local_peer_count <= cfg.startup_batch_region_threshold {
             return Self {
                 local_peer_count,
-                batch_count: cfg.startup_batch_count,
+                batch_count,
                 enabled: false,
                 activation_completed: true,
                 ..Default::default()
             };
         }
 
-        let mut batches = vec![Vec::new(); cfg.startup_batch_count];
+        let mut batches = vec![Vec::new(); batch_count];
         for region_id in region_ids {
-            let batch_id = Self::batch_id_for(region_id, cfg.startup_batch_count);
+            let batch_id = Self::batch_id_for(region_id, batch_count);
             batches[batch_id].push(region_id);
         }
         Self {
             local_peer_count,
-            batch_count: cfg.startup_batch_count,
+            batch_count,
             enabled: true,
             activation_completed: false,
             batches,
@@ -2076,8 +2084,8 @@ impl<'a> StoreMsgHandler<'a> {
         self.store.ticker.schedule_store(STORE_TICK_LOCAL_FILE_GC);
         self.update_startup_batch_metrics();
         if !self.ctx.startup_batch_state.enabled {
-            let disabled_reason = if self.ctx.cfg.startup_batch_count <= 1 {
-                "startup_batch_count <= 1"
+            let disabled_reason = if self.ctx.startup_batch_state.batch_count <= 1 {
+                "computed startup_batch_count <= 1"
             } else {
                 "local peer count does not exceed threshold"
             };
@@ -2085,7 +2093,8 @@ impl<'a> StoreMsgHandler<'a> {
                 "startup peer batching disabled";
                 "store_id" => self.store.id,
                 "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
-                "startup_batch_count" => self.ctx.cfg.startup_batch_count,
+                "startup_peer_per_batch" => self.ctx.cfg.startup_peer_per_batch,
+                "startup_batch_count" => self.ctx.startup_batch_state.batch_count,
                 "startup_batch_region_threshold" => self.ctx.cfg.startup_batch_region_threshold,
                 "startup_batch_connected_threshold_percent" => self
                     .ctx
@@ -2102,7 +2111,8 @@ impl<'a> StoreMsgHandler<'a> {
             "startup peer batching enabled";
             "store_id" => self.store.id,
             "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
-            "startup_batch_count" => self.ctx.cfg.startup_batch_count,
+            "startup_peer_per_batch" => self.ctx.cfg.startup_peer_per_batch,
+            "startup_batch_count" => self.ctx.startup_batch_state.batch_count,
             "startup_batch_region_threshold" => self.ctx.cfg.startup_batch_region_threshold,
             "startup_batch_connected_threshold_percent" => self
                 .ctx
@@ -3375,7 +3385,7 @@ mod tests {
     #[test]
     fn test_startup_batch_state_disabled_when_threshold_not_exceeded() {
         let mut cfg = Config::new();
-        cfg.startup_batch_count = 10;
+        cfg.startup_peer_per_batch = 1;
         cfg.startup_batch_region_threshold = 3;
 
         let state = StartupBatchState::new(&cfg, [1, 2, 3]);
@@ -3387,12 +3397,13 @@ mod tests {
     #[test]
     fn test_startup_batch_state_progression_and_removal() {
         let mut cfg = Config::new();
-        cfg.startup_batch_count = 4;
+        cfg.startup_peer_per_batch = 2;
         cfg.startup_batch_region_threshold = 0;
 
         let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(state.enabled);
-        let batch_id = (0..cfg.startup_batch_count)
+        let batch_count = state.batch_count;
+        let batch_id = (0..batch_count)
             .find(|&batch_id| {
                 state.batch_peer_ids(batch_id).len() >= 2 && state.has_pending_batch_after(batch_id)
             })
@@ -3425,7 +3436,7 @@ mod tests {
         assert!(next_batch > batch_id);
         assert_eq!(
             next_batch,
-            ((batch_id + 1)..cfg.startup_batch_count)
+            ((batch_id + 1)..batch_count)
                 .find(|&candidate| !state.batch_peer_ids(candidate).is_empty())
                 .unwrap()
         );
@@ -3434,7 +3445,7 @@ mod tests {
     #[test]
     fn test_startup_batch_state_disabled_when_batch_count_le_one() {
         let mut cfg = Config::new();
-        cfg.startup_batch_count = 1;
+        cfg.startup_peer_per_batch = 10_000;
         cfg.startup_batch_region_threshold = 0;
 
         let state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
@@ -3446,7 +3457,7 @@ mod tests {
     #[test]
     fn test_startup_batch_state_completes_when_all_peers_connected() {
         let mut cfg = Config::new();
-        cfg.startup_batch_count = 3;
+        cfg.startup_peer_per_batch = 2;
         cfg.startup_batch_region_threshold = 0;
 
         let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
@@ -3493,11 +3504,12 @@ mod tests {
     #[test]
     fn test_startup_batch_state_meets_connected_threshold() {
         let mut cfg = Config::new();
-        cfg.startup_batch_count = 2;
+        cfg.startup_peer_per_batch = 16;
         cfg.startup_batch_region_threshold = 0;
 
         let mut state = StartupBatchState::new(&cfg, 1..=32);
-        let batch_id = (0..cfg.startup_batch_count)
+        let batch_count = state.batch_count;
+        let batch_id = (0..batch_count)
             .find(|&batch_id| state.batch_peer_ids(batch_id).len() >= 10)
             .unwrap();
         let batch_peers = state.batch_peer_ids(batch_id).to_vec();
@@ -3524,11 +3536,12 @@ mod tests {
     #[test]
     fn test_startup_batch_state_balances_low_bit_skewed_region_ids() {
         let mut cfg = Config::new();
-        cfg.startup_batch_count = 10;
+        cfg.startup_peer_per_batch = 1000;
         cfg.startup_batch_region_threshold = 0;
 
         let state = StartupBatchState::new(&cfg, (1..=20_000).step_by(2));
-        let batch_sizes: Vec<_> = (0..cfg.startup_batch_count)
+        assert_eq!(state.batch_count, 10);
+        let batch_sizes: Vec<_> = (0..state.batch_count)
             .map(|batch_id| state.batch_peer_ids(batch_id).len())
             .collect();
 
@@ -3539,7 +3552,7 @@ mod tests {
     #[test]
     fn test_startup_batch_state_arms_wait_after_full_activation() {
         let mut cfg = Config::new();
-        cfg.startup_batch_count = 3;
+        cfg.startup_peer_per_batch = 2;
         cfg.startup_batch_region_threshold = 0;
 
         let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
@@ -3571,7 +3584,7 @@ mod tests {
     #[test]
     fn test_startup_batch_state_remove_peer_ignores_untracked_peer() {
         let mut cfg = Config::new();
-        cfg.startup_batch_count = 4;
+        cfg.startup_peer_per_batch = 1;
         cfg.startup_batch_region_threshold = 0;
 
         let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
@@ -3581,8 +3594,7 @@ mod tests {
         let unrelated_region_id = (1..10_000)
             .find(|region_id| {
                 !state.batch_peer_ids(batch_id).contains(region_id)
-                    && StartupBatchState::batch_id_for(*region_id, cfg.startup_batch_count)
-                        == batch_id
+                    && StartupBatchState::batch_id_for(*region_id, state.batch_count) == batch_id
             })
             .unwrap();
         assert!(!state.remove_peer(unrelated_region_id));

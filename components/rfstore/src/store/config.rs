@@ -384,12 +384,16 @@ pub struct Config {
     #[online_config(hidden)]
     pub store_busy_apply_check_window: ReadableDuration,
 
-    /// Number of deterministic peer startup batches for stores with many local
-    /// peers.
+    /// Number of peers per deterministic startup batch for stores with many
+    /// local peers.
     ///
-    /// If this value is less than or equal to 1, batched startup is disabled.
+    /// The number of startup batches is derived from:
+    /// `local_peer_count.div_ceil(startup_peer_per_batch)`.
+    ///
+    /// If the derived batch count is less than or equal to 1, batched startup
+    /// is disabled.
     #[online_config(skip)]
-    pub startup_batch_count: usize,
+    pub startup_peer_per_batch: usize,
 
     /// Minimum local peer count required to enable deterministic batched peer
     /// startup.
@@ -657,7 +661,7 @@ impl Default for Config {
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
-            startup_batch_count: 10,
+            startup_peer_per_batch: 10_000,
             startup_batch_region_threshold: 30_000,
             startup_batch_connected_threshold_percent: 90,
             peer_idle_duration: ReadableDuration::secs(180),
@@ -991,6 +995,10 @@ impl Config {
             ));
         }
 
+        if self.startup_peer_per_batch == 0 {
+            return Err(box_err!("startup-peer-per-batch must be greater than 0"));
+        }
+
         if !(1..=100).contains(&self.startup_batch_connected_threshold_percent) {
             return Err(box_err!(
                 "startup_batch_connected_threshold_percent must be between 1 and 100"
@@ -1106,7 +1114,7 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
-        startup-batch-count = 16
+        startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
 
@@ -1120,7 +1128,7 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
-        assert_eq!(cfg.startup_batch_count, 16);
+        assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
     }

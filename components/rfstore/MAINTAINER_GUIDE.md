@@ -233,7 +233,8 @@ Tick segmentation.
 - This spreads tick work over multiple loops.
 - Idle peers use a slower tick interval to reduce overhead.
 - Large stores can enable deterministic startup batching based on a stable hash
-  of `region_id`, then `mod startup_batch_count`.
+  of `region_id`, then `mod startup_batch_count` (derived as
+  `ceil(local_peer_count / startup_peer_per_batch)`).
 - Startup batching only delays periodic tick activation for loaded peers.
 - Loaded peers are still registered immediately, so incoming Raft messages can
   step them before their startup batch is activated.

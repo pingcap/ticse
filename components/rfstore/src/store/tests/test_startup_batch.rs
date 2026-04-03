@@ -57,7 +57,7 @@ fn test_startup_batch_activates_and_advances_on_connected() {
 
     let (engines, _tmp_dir) = new_test_engines();
     let mut raft_ctx = new_test_raft_ctx(engines, None);
-    raft_ctx.cfg.startup_batch_count = 4;
+    raft_ctx.cfg.startup_peer_per_batch = 2;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
     raft_ctx.cfg.startup_batch_connected_threshold_percent = 100;
 
@@ -66,7 +66,7 @@ fn test_startup_batch_activates_and_advances_on_connected() {
     assert!(startup_batch_state.enabled);
     let first_batch = startup_batch_state.next_batch_to_activate().unwrap();
     let first_batch_peers = startup_batch_state.batch_peer_ids(first_batch).to_vec();
-    let second_batch = ((first_batch + 1)..raft_ctx.cfg.startup_batch_count)
+    let second_batch = ((first_batch + 1)..startup_batch_state.batch_count)
         .find(|&batch_id| !startup_batch_state.batch_peer_ids(batch_id).is_empty())
         .unwrap();
     let second_batch_peers = startup_batch_state.batch_peer_ids(second_batch).to_vec();
@@ -207,12 +207,31 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
         .store(false, Ordering::SeqCst);
     let (engines, _tmp_dir) = new_test_engines();
     let mut raft_ctx = new_test_raft_ctx(engines, None);
-    raft_ctx.cfg.startup_batch_count = 4;
+    raft_ctx.cfg.startup_peer_per_batch = 1;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
 
-    let region_id = 42;
-    let startup_batch_state = StartupBatchState::new(&raft_ctx.cfg, [region_id]);
-    let batch_id = startup_batch_state.next_batch_to_activate().unwrap();
+    // Pick two region IDs that end up in the same startup batch so the first
+    // activated batch is also the final batch (no connectivity progress needed
+    // to complete activation).
+    let mut chosen_region_ids = None;
+    for first in 1..=1024 {
+        for second in (first + 1)..=1024 {
+            let state = StartupBatchState::new(&raft_ctx.cfg, [first, second]);
+            if !state.enabled {
+                continue;
+            }
+            let first_batch = state.next_batch_to_activate().unwrap();
+            if !state.has_pending_batch_after(first_batch) {
+                chosen_region_ids = Some(([first, second], state, first_batch));
+                break;
+            }
+        }
+        if chosen_region_ids.is_some() {
+            break;
+        }
+    }
+    let (region_ids, startup_batch_state, batch_id) =
+        chosen_region_ids.expect("failed to find region ids that map into a single batch");
 
     let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
     let mut store_ctx = StoreContext::new(raft_ctx, store_meta, startup_batch_state);
@@ -228,20 +247,22 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
     epoch.set_version(INIT_EPOCH_VER);
     epoch.set_conf_ver(INIT_EPOCH_CONF_VER);
 
-    let peer = new_peer(1, 1000 + region_id);
-    let peer_fsm = PeerFsm::replicate(
-        1,
-        &store_ctx.cfg,
-        store_ctx.global.engines.clone(),
-        region_id,
-        epoch,
-        peer,
-        store_ctx.global.read_scheduler.clone(),
-    )
-    .unwrap();
-    peer_fsm.startup_state.manage_as_inactive();
-    let applier = Applier::new_from_peer(&peer_fsm);
-    store_ctx.insert_peer(region_id, PeerStates::new(applier, peer_fsm));
+    for region_id in region_ids {
+        let peer = new_peer(1, 1000 + region_id);
+        let peer_fsm = PeerFsm::replicate(
+            1,
+            &store_ctx.cfg,
+            store_ctx.global.engines.clone(),
+            region_id,
+            epoch.clone(),
+            peer,
+            store_ctx.global.read_scheduler.clone(),
+        )
+        .unwrap();
+        peer_fsm.startup_state.manage_as_inactive();
+        let applier = Applier::new_from_peer(&peer_fsm);
+        store_ctx.insert_peer(region_id, PeerStates::new(applier, peer_fsm));
+    }
 
     let mut handler = StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
     let mut store = metapb::Store::default();
@@ -264,7 +285,10 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
             started.push(region_id);
         }
     }
-    assert_eq!(started, vec![region_id]);
+    started.sort_unstable();
+    let mut expected_started = region_ids.to_vec();
+    expected_started.sort_unstable();
+    assert_eq!(started, expected_started);
     assert_eq!(
         handler.ctx.startup_batch_state.current_batch_started_at(),
         None
@@ -274,7 +298,9 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
         None
     );
 
-    handler.handle_msg(StoreMsg::PeerStartupActivated(region_id));
+    for region_id in region_ids {
+        handler.handle_msg(StoreMsg::PeerStartupActivated(region_id));
+    }
     assert!(
         GLOBAL_SERVER_READINESS
             .startup_peer_activation_completed

@@ -46,8 +46,9 @@ which is intentionally small and not suitable for large startup fan-in.
 Batch activation is enabled only when the number of local peers loaded at
 startup is greater than a threshold:
 
-- `startup_batch_region_threshold = 10000` by default;
-- `startup_batch_count = 10` by default.
+- `startup_batch_region_threshold = 30000` by default;
+- `startup_peer_per_batch = 10000` by default;
+- derived `startup_batch_count = ceil(local_peer_count / startup_peer_per_batch)`.
 
 Here `local peer count` means the number of persisted local peers loaded on the
 current store during startup, not the global region count of the whole cluster.
@@ -60,9 +61,10 @@ Batches are activated in increasing batch order:
 
 - `0, 1, 2, ..., startup_batch_count - 1`
 
-Because the batch function depends only on `region_id` and the global batch
-count, the same region is activated in the same batch on every store that hosts
-that region.
+Within a store, the batch function depends only on `region_id` and the derived
+`startup_batch_count`, so activation order is deterministic for that store. The
+derived batch count depends on the local peer count, so strict cross-store batch
+alignment is not guaranteed.
 
 ## Why this is safe
 The proposal does not delay peer loading or peer registration.
@@ -105,10 +107,11 @@ At startup:
 1. Load all peers from disk as today.
 2. Register all peers in the store context as today.
 3. Compute `local_peer_count`.
-4. If `local_peer_count <= startup_batch_region_threshold` or
+4. Derive `startup_batch_count = ceil(local_peer_count / startup_peer_per_batch)`.
+5. If `local_peer_count <= startup_batch_region_threshold` or
    `startup_batch_count <= 1`:
    - keep the existing startup behavior.
-5. Otherwise:
+6. Otherwise:
    - mark all peers as startup-inactive;
    - activate only peers in the first non-empty
      `stable_hash(region_id) % startup_batch_count` batch;
@@ -193,7 +196,7 @@ StartupBatchState::new(region_ids)
                               send StoreMsg::PeerStartupConnected(region_id)
                                   |
                                   v
-                              are all peers in current batch connected?
+                              are all/over threshold peers in current batch connected?
                                   |
                                   +-- yes --> clear_current_batch
                                   |            |
@@ -249,22 +252,22 @@ behavior, regardless of whether some peers only progressed by timeout rather
 than by positive `Connected` observation.
 
 ## Configuration
-Add two rfstore configuration items:
+rfstore configuration items:
 
-- `startup_batch_count: usize`
-  - default: `100`
-- `startup_batch_region_threshold: u64`
+- `startup_peer_per_batch: usize`
   - default: `10000`
+- `startup_batch_region_threshold: u64`
+  - default: `30000`
 - `startup_batch_connected_threshold_percent: u64`
   - default: `90`
 
-`startup_batch_count` must be consistent across all stores in the same cluster.
-Mixed values are unsupported because they would break deterministic batch
-alignment for the same region across different nodes.
+Derived value (per store):
+
+- `startup_batch_count = ceil(local_peer_count / startup_peer_per_batch)`
 
 Behavior:
 
-- if `startup_batch_count <= 1`, batching is disabled;
+- if derived `startup_batch_count <= 1`, batching is disabled;
 - if `local_peer_count <= startup_batch_region_threshold`, batching is
   disabled;
 - otherwise batching is enabled and `stable_hash(region_id) %
@@ -367,17 +370,18 @@ Mitigation:
 
 - add a startup-completion readiness gate.
 
-### Risk: very large stores still have too-large batches with `N = 10`
+### Risk: very large stores still have too-large batches
 Mitigation:
 
-- keep batch count configurable;
+- keep `startup_peer_per_batch` configurable;
 - use conservative defaults first and tune later based on production data.
 
 ## Testing
 ### Unit tests
 1. Threshold behavior:
-   - batching disabled when `local_peer_count <= 10000`;
-   - batching enabled when `local_peer_count > 10000`.
+   - batching disabled when `local_peer_count <= startup_batch_region_threshold`;
+   - batching enabled when `local_peer_count > startup_batch_region_threshold` and
+     derived `startup_batch_count > 1`.
 2. Batch assignment:
    - peers are assigned by `stable_hash(region_id) % startup_batch_count`.
 3. Tick suppression:
@@ -390,8 +394,6 @@ Mitigation:
 1. Large store restart:
    - build a test store with more than the threshold number of peers;
    - verify startup activates batches in deterministic order.
-2. Multi-store restart:
-   - verify the same region is activated in the same batch on multiple stores.
 3. Slow-peer case:
    - inject a peer that cannot quickly establish communication;
    - verify startup progresses after timeout instead of deadlocking.
@@ -399,14 +401,14 @@ Mitigation:
    - verify `/ready` does not become healthy before startup batching completes.
 
 ## Rollout
-- Default behavior for stores with `<= 10000` peers remains unchanged.
+- Default behavior for stores with `<= startup_batch_region_threshold` peers remains unchanged.
 - Default behavior for large stores becomes deterministic batched activation.
 - The configuration should be documented and surfaced in startup logs so
   operators can confirm when the feature is active.
 
 ## Implementation steps
 1. Add rfstore config fields:
-   - `startup_batch_count`
+   - `startup_peer_per_batch`
    - `startup_batch_region_threshold`
    - `startup_batch_connected_threshold_percent`
 2. Add store-level startup controller state to track:
