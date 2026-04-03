@@ -1427,6 +1427,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let resource_tag = self.inner.resource_tag_factory.new_tag(task.cmd.ctx());
         async {
             let tag = task.cmd.tag();
+            let is_resumed_pessimistic_lock =
+                tag == CommandKind::acquire_pessimistic_lock_resumed;
+            // AcquirePessimisticLockResumed is an internal re-schedule after lock wait
+            // instead of a new RPC ingress. Reusing the original request size or
+            // command write_bytes here can double count and even misattribute
+            // network/logical-write usage, so keep those metrics disabled until the
+            // resumed path preserves per-request accounting context explicitly.
             fail_point!("scheduler_async_snapshot_finish");
             SCHED_STAGE_COUNTER_VEC.get(tag).process.inc();
 
@@ -1452,14 +1459,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
 
             fail_point!("scheduler_process");
-            GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
-                record_network_in_bytes(tracker.metrics.grpc_req_size);
-            });
+            if !is_resumed_pessimistic_lock {
+                GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
+                    record_network_in_bytes(tracker.metrics.grpc_req_size);
+                });
+            }
             if task.cmd.readonly() {
                 self.process_read(snapshot, task, &mut statistics).await;
                 record_logical_read_bytes(statistics.processed_size as u64);
             } else {
-                record_logical_write_bytes(task.cmd.write_bytes() as u64);
+                if !is_resumed_pessimistic_lock {
+                    record_logical_write_bytes(task.cmd.write_bytes() as u64);
+                }
                 self.process_write(snapshot, task, &mut statistics).await;
             };
             tls_collect_scan_details(tag.get_str(), &statistics);
