@@ -1427,8 +1427,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let resource_tag = self.inner.resource_tag_factory.new_tag(task.cmd.ctx());
         async {
             let tag = task.cmd.tag();
-            let is_resumed_pessimistic_lock =
-                tag == CommandKind::acquire_pessimistic_lock_resumed;
+            let is_resumed_pessimistic_lock = tag == CommandKind::acquire_pessimistic_lock_resumed;
             // AcquirePessimisticLockResumed is an internal re-schedule after lock wait
             // instead of a new RPC ingress. Reusing the original request size or
             // command write_bytes here can double count and even misattribute

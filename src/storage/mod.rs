@@ -678,8 +678,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let snapshot_wait_time =
                     stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
                 let wait_wall_time = snapshot_wait_time;
-                let process_wall_time =
-                    stage_finished_ts.saturating_duration_since(begin_instant);
+                let process_wall_time = stage_finished_ts.saturating_duration_since(begin_instant);
                 let latency_stats = StageLatencyStats {
                     schedule_wait_time_ns: 0,
                     snapshot_wait_time_ns: snapshot_wait_time.as_nanos() as u64,
@@ -690,7 +689,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     with_tls_tracker(|tracker| {
                         tracker.metrics.read_pool_schedule_wait_nanos = begin_instant
                             .saturating_duration_since(stage_scheduled_ts)
-                            .as_nanos() as u64;
+                            .as_nanos()
+                            as u64;
                     });
                 }
                 record_logical_read_bytes(statistics.processed_size as u64);
