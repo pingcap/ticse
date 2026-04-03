@@ -2,7 +2,7 @@
 
 //! Prometheus metrics for storage functionality.
 
-use std::{cell::RefCell, mem, sync::Arc};
+use std::{cell::RefCell, mem, sync::Arc, time::Duration};
 
 use collections::HashMap;
 use kvproto::{kvrpcpb::KeyRange, metapb, pdpb::QueryKind};
@@ -20,6 +20,7 @@ use crate::{
 struct StorageLocalMetrics {
     local_scan_details: HashMap<CommandKind, Statistics>,
     local_read_stats: ReadStats,
+    last_collect_time: tikv_util::time::Instant,
 }
 
 thread_local! {
@@ -27,6 +28,7 @@ thread_local! {
         StorageLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats:ReadStats::default(),
+            last_collect_time: tikv_util::time::Instant::now_coarse(),
         }
     );
 }
@@ -56,7 +58,23 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     });
 }
 
-#[cfg(test)]
+const TLS_TAKE_READ_STATS_DURATION: Duration = Duration::from_secs(3);
+
+pub fn tls_maybe_take_read_stats() -> Option<ReadStats> {
+    TLS_STORAGE_METRICS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.local_read_stats.is_empty() {
+            return None;
+        }
+        if m.last_collect_time.saturating_elapsed() > TLS_TAKE_READ_STATS_DURATION {
+            m.last_collect_time = tikv_util::time::Instant::now_coarse();
+        } else {
+            return None;
+        }
+        Some(mem::take(&mut m.local_read_stats))
+    })
+}
+
 pub(crate) fn tls_merge_read_stats(read_stats: ReadStats) {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
