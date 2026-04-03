@@ -996,6 +996,7 @@ fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
 #[serde(rename_all = "kebab-case")]
 pub enum BlockCacheType {
     #[default]
+    #[serde(alias = "moka")] // TODO: remove after compatibility period.
     Quick = 1,
     None = 2,
 }
@@ -1903,5 +1904,20 @@ mod tests {
 
         SsTable::get_meta_data(&[]).unwrap_err();
         SsTable::get_meta_data(&[0xff; SsTable::footer_size()]).unwrap_err();
+    }
+
+    #[test]
+    fn test_deprecated_moka_block_cache_type_still_uses_cache() {
+        let cfg: crate::config::Config = serde_json::from_str(
+            r#"
+            {"block-cache-type":"moka"}
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.block_cache_type, BlockCacheType::Quick);
+        assert!(matches!(
+            BlockCache::new(cfg.block_cache_type, 1024, 16),
+            BlockCache::Quick(_)
+        ));
     }
 }
