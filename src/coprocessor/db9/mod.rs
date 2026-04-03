@@ -39,9 +39,7 @@ use txn_types::Key;
 
 use crate::{
     coprocessor::{
-        Error, ReqContext, RequestHandler, Result,
-        dag::TikvStorage,
-        scan_limiter::ScanLimiterRef,
+        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
     },
     storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
@@ -9506,9 +9504,7 @@ where
             }
             self.apply_exec_stats(&out);
 
-            if self.req.has_selection()
-                && !row_matches_selection(self.req.get_selection(), &row)?
-            {
+            if self.req.has_selection() && !row_matches_selection(self.req.get_selection(), &row)? {
                 apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
@@ -9620,10 +9616,10 @@ where
         } else {
             for group_state in groups.into_values() {
                 out.mut_rows().push(encode_partial_aggregate_group_row(
-                        &self.req,
-                        &group_state.group_values,
-                        group_state.states,
-                    )?);
+                    &self.req,
+                    &group_state.group_values,
+                    group_state.states,
+                )?);
             }
         }
         let returned_rows = out.get_rows().len() as u64;

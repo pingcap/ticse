@@ -827,10 +827,7 @@ mod tests {
             REMOTE_COPR_DAG_REQ_COUNTER.db9_dag.get(),
             requests_before + 1
         );
-        assert_eq!(
-            REMOTE_COPR_DAG_RESP_SIZE.db9_dag.get(),
-            bytes_before + 128
-        );
+        assert_eq!(REMOTE_COPR_DAG_RESP_SIZE.db9_dag.get(), bytes_before + 128);
     }
 
     #[test]

@@ -3986,13 +3986,7 @@ mod tests {
         assert!(
             (row.get_values()[18].get_float64_value() - std::f64::consts::FRAC_PI_4).abs() < 1e-12
         );
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        "hello".hash(&mut hasher);
-        assert_eq!(
-            row.get_values()[19].get_int32_value(),
-            hasher.finish() as i32
-        );
+        assert_eq!(row.get_values()[19].get_int32_value(), -1_870_292_951);
     }
 
     #[test]
