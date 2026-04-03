@@ -191,6 +191,39 @@ lazy_static! {
         "tikv_coprocessor_remote_total_size",
         "Total size of remote coprocessor processed total data",
     ).unwrap();
+    pub static ref COPR_REMOTE_WORKER_AVAILABLE_ENDPOINTS: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_coprocessor_remote_worker_available_endpoints",
+        "Current number of available remote copr-worker endpoints discovered via SRV",
+        &["query"]
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_WORKER_SRV_REFRESH_SUCCESS: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_worker_srv_refresh_success_total",
+        "Total number of successful remote copr-worker SRV refreshes",
+        &["query"]
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_WORKER_SRV_REFRESH_FAILURE: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_worker_srv_refresh_failure_total",
+        "Total number of failed remote copr-worker SRV refreshes",
+        &["query"]
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_WORKER_NO_CANDIDATE: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_worker_no_candidate_total",
+        "Total number of remote coprocessor selections with no routable worker candidate"
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_DAG_FALLBACK_LOCAL_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_dag_fallback_local_total",
+        "Total number of remote DAG requests that fallback to local execution"
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_DAG_FALLBACK_LOCAL_SUCCESS_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_remote_dag_fallback_local_success_total",
+        "Total number of remote DAG local fallback executions that succeed"
+    )
+    .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",

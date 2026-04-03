@@ -90,6 +90,10 @@ pub struct Config {
     /// and performs SRV discovery on it.
     pub load_balancing: bool,
 
+    /// Allow remote DAG requests to fall back to local execution when all
+    /// remote copr-workers are temporarily unavailable.
+    pub remote_coprocessor_fallback_local: bool,
+
     /// The minimum number of blocks for a coprocessor request to be run on
     /// remote worker.
     pub remote_coprocessor_min_blocks_size: usize,
@@ -191,6 +195,7 @@ impl Default for Config {
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             load_balancing: false,
+            remote_coprocessor_fallback_local: false,
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),

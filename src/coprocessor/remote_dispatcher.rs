@@ -305,6 +305,7 @@ impl CopWorkerEndpoint {
 
 struct SrvCopWorkerProvider {
     fallback_url: String,
+    fallback_local: bool,
     endpoints: Arc<RwLock<Vec<Arc<CopWorkerEndpoint>>>>,
 }
 
@@ -312,6 +313,7 @@ impl SrvCopWorkerProvider {
     fn new(
         fallback_url: String,
         discovery_url: String,
+        fallback_local: bool,
         runtime: tokio::runtime::Handle,
     ) -> std::result::Result<Arc<dyn CopWorkerProvider>, String> {
         let resolver = TokioAsyncResolver::tokio_from_system_conf()
@@ -348,13 +350,44 @@ impl SrvCopWorkerProvider {
                             refreshed.push(Arc::new(CopWorkerEndpoint::new(url)));
                         }
                         if !refreshed.is_empty() {
+                            COPR_REMOTE_WORKER_SRV_REFRESH_SUCCESS
+                                .with_label_values(&[srv_name.as_str()])
+                                .inc();
                             let mut guard = endpoints_for_task.write();
+                            let refreshed_urls: std::collections::HashSet<_> =
+                                refreshed.iter().map(|endpoint| endpoint.url.clone()).collect();
+                            let removed_urls: Vec<_> = guard
+                                .iter()
+                                .filter(|endpoint| !refreshed_urls.contains(&endpoint.url))
+                                .map(|endpoint| endpoint.url.clone())
+                                .collect();
                             let mut existing =
                                 std::collections::HashMap::<String, Arc<CopWorkerEndpoint>>::new();
                             for endpoint in guard.iter() {
                                 existing.insert(endpoint.url.clone(), endpoint.clone());
                             }
-                            *guard = refreshed
+                            let added_urls: Vec<_> = refreshed
+                                .iter()
+                                .filter(|endpoint| !existing.contains_key(&endpoint.url))
+                                .map(|endpoint| endpoint.url.clone())
+                                .collect();
+                            if !added_urls.is_empty() {
+                                info!(
+                                    "discovered new copr-worker endpoints";
+                                    "query" => &srv_name,
+                                    "count" => added_urls.len(),
+                                    "endpoints" => ?added_urls
+                                );
+                            }
+                            if !removed_urls.is_empty() {
+                                info!(
+                                    "removed copr-worker endpoints";
+                                    "query" => &srv_name,
+                                    "count" => removed_urls.len(),
+                                    "endpoints" => ?removed_urls
+                                );
+                            }
+                            let next_endpoints: Vec<_> = refreshed
                                 .into_iter()
                                 .map(|endpoint| {
                                     existing
@@ -362,9 +395,21 @@ impl SrvCopWorkerProvider {
                                         .unwrap_or(endpoint)
                                 })
                                 .collect();
+                            info!(
+                                "refreshed copr-worker endpoints";
+                                "query" => &srv_name,
+                                "available_endpoints" => next_endpoints.len()
+                            );
+                            COPR_REMOTE_WORKER_AVAILABLE_ENDPOINTS
+                                .with_label_values(&[srv_name.as_str()])
+                                .set(next_endpoints.len() as i64);
+                            *guard = next_endpoints;
                         }
                     }
                     Err(err) => {
+                        COPR_REMOTE_WORKER_SRV_REFRESH_FAILURE
+                            .with_label_values(&[srv_name.as_str()])
+                            .inc();
                         warn!("refresh copr-worker SRV record failed"; "query" => &srv_name, "err" => %err);
                     }
                 }
@@ -374,6 +419,7 @@ impl SrvCopWorkerProvider {
 
         Ok(Arc::new(Self {
             fallback_url,
+            fallback_local,
             endpoints,
         }))
     }
@@ -399,6 +445,10 @@ impl CopWorkerProvider for SrvCopWorkerProvider {
             .filter_map(|endpoint| Self::score(endpoint).map(|score| (endpoint.clone(), score)))
             .collect();
         if candidates.is_empty() {
+            COPR_REMOTE_WORKER_NO_CANDIDATE.inc();
+            if self.fallback_local {
+                return None;
+            }
             if self.fallback_url.is_empty() {
                 return None;
             }
@@ -539,6 +589,7 @@ impl RemoteContext {
         remote_worker_url: String,
         cop_worker_url: String,
         cop_worker_load_balancing: bool,
+        cop_worker_fallback_local: bool,
         cop_min_blocks_size: usize,
         cop_num_ranges: usize,
         cop_min_process_duration: Duration,
@@ -568,6 +619,7 @@ impl RemoteContext {
         let cop_worker_provider = SrvCopWorkerProvider::new(
             cop_worker_url.clone(),
             cop_worker_discovery_url,
+            cop_worker_fallback_local,
             runtime.clone(),
         )
         .unwrap_or_else(|err| {
@@ -875,7 +927,9 @@ impl RemoteDagDispatcher {
                 .cop_worker_provider
                 .get(self.snap.get_keyspace_id(), self.req.start_ts)
             else {
-                return Err(Error::Other("no remote copr-worker available".to_string()));
+                return Err(Error::RemoteAllWorkersUnavailable(
+                    "no remote copr-worker available".to_string(),
+                ));
             };
             let request_start = Instant::now();
             match remote_request(
@@ -1277,6 +1331,7 @@ mod tests {
         let remote_ctx = RemoteContext::new(
             "a".to_string(),
             "b".to_string(),
+            false,
             false,
             100,
             2,

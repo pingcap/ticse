@@ -1039,6 +1039,7 @@ impl TikvServer {
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
             self.config.kvengine.load_balancing,
+            self.config.kvengine.remote_coprocessor_fallback_local,
             self.config.kvengine.remote_coprocessor_min_blocks_size,
             self.config.kvengine.remote_coprocessor_num_ranges,
             self.config

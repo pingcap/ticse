@@ -189,6 +189,8 @@ pub struct Endpoint<E: Engine> {
 
     remote_pool: Option<Arc<tokio::runtime::Runtime>>,
 
+    remote_coprocessor_fallback_local: bool,
+
     pub overload_protector: Option<OverloadProtector>,
 
     security_mgr: Arc<SecurityManager>,
@@ -261,6 +263,7 @@ impl<E: Engine> Endpoint<E> {
             quota_limiter,
             remote_ctx: None,
             remote_pool: None,
+            remote_coprocessor_fallback_local: false,
             overload_protector,
             security_mgr,
             resource_publisher: None,
@@ -280,6 +283,7 @@ impl<E: Engine> Endpoint<E> {
         remote_worker_url: String,
         remote_cop_url: String,
         remote_cop_load_balancing: bool,
+        remote_cop_fallback_local: bool,
         remote_cop_min_blocks_size: usize,
         remote_cop_num_ranges: usize,
         remote_cop_min_process_duration: Duration,
@@ -301,6 +305,7 @@ impl<E: Engine> Endpoint<E> {
             remote_worker_url,
             remote_cop_url,
             remote_cop_load_balancing,
+            remote_cop_fallback_local,
             remote_cop_min_blocks_size,
             remote_cop_num_ranges,
             remote_cop_min_process_duration,
@@ -309,6 +314,7 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         );
         self.remote_pool = Some(pool);
+        self.remote_coprocessor_fallback_local = remote_cop_fallback_local;
     }
 
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
@@ -432,13 +438,45 @@ impl<E: Engine> Endpoint<E> {
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
+                let dag_for_local = dag.clone();
+                let req_is_cache_enabled = req.get_is_cache_enabled();
                 let remote_ctx = self.remote_ctx.clone();
+                let remote_coprocessor_fallback_local = self.remote_coprocessor_fallback_local;
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     let paging_size = match req.get_paging_size() {
                         0 => None,
                         i => Some(i),
+                    };
+                    let req_ctx_for_local = req_ctx.clone();
+                    let build_local_handler = move |snap: E::Snap| {
+                        let data_version = snap.ext().get_data_version();
+                        let store = CloudStore::new(
+                            snap,
+                            start_ts,
+                            req_ctx_for_local.bypass_locks.clone(),
+                            !req_ctx_for_local.context.get_not_fill_cache(),
+                        );
+                        dag::DagHandlerBuilder::new(
+                            dag_for_local.clone(),
+                            req_ctx_for_local.ranges.clone(),
+                            store,
+                            ExtraSnapStoreAccessor::<E>::new(
+                                req_ctx_for_local.clone(),
+                                region_info_accessor.clone(),
+                                concurrency_manager.clone(),
+                            ),
+                            req_ctx_for_local.deadline,
+                            batch_row_limit,
+                            req_is_cache_enabled,
+                            paging_size,
+                            max_resp_size,
+                            quota_limiter.clone(),
+                        )
+                        .scan_limiter(scan_limiter.clone())
+                        .data_version(data_version)
+                        .build::<F>()
                     };
                     if let Some(handler) = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
@@ -450,34 +488,25 @@ impl<E: Engine> Endpoint<E> {
                         with_tls_tracker(|tracker| {
                             tracker.req_info.is_remote = true;
                         });
+                        if remote_coprocessor_fallback_local {
+                            return Ok(FallbackRemoteDagHandler {
+                                remote_handler: handler,
+                                local_handler: None,
+                                local_handler_builder: Some(Box::new(move || {
+                                    build_local_handler(snap)
+                                })),
+                                tag: format!(
+                                    "ks{}:{}:{}",
+                                    req_ctx.context.keyspace_id,
+                                    req_ctx.context.region_id,
+                                    req_ctx.txn_start_ts.into_inner(),
+                                ),
+                            }
+                            .into_boxed());
+                        }
                         return Ok(handler);
                     }
-                    let data_version = snap.ext().get_data_version();
-                    let store = CloudStore::new(
-                        snap,
-                        start_ts,
-                        req_ctx.bypass_locks.clone(),
-                        !req_ctx.context.get_not_fill_cache(),
-                    );
-                    dag::DagHandlerBuilder::new(
-                        dag,
-                        req_ctx.ranges.clone(),
-                        store,
-                        ExtraSnapStoreAccessor::<E>::new(
-                            req_ctx.clone(),
-                            region_info_accessor,
-                            concurrency_manager,
-                        ),
-                        req_ctx.deadline,
-                        batch_row_limit,
-                        req.get_is_cache_enabled(),
-                        paging_size,
-                        max_resp_size,
-                        quota_limiter,
-                    )
-                    .scan_limiter(scan_limiter.clone())
-                    .data_version(data_version)
-                    .build::<F>()
+                    build_local_handler(snap)
                 });
             }
             REQ_TYPE_DB9_DAG => {
@@ -1741,6 +1770,66 @@ impl<E: Engine> Endpoint<E> {
     }
 }
 
+struct FallbackRemoteDagHandler {
+    remote_handler: Box<dyn RequestHandler>,
+    local_handler: Option<Box<dyn RequestHandler>>,
+    local_handler_builder: Option<Box<dyn FnOnce() -> Result<Box<dyn RequestHandler>> + Send>>,
+    tag: String,
+}
+
+#[async_trait]
+impl RequestHandler for FallbackRemoteDagHandler {
+    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+        match self.remote_handler.handle_request().await {
+            Err(Error::RemoteAllWorkersUnavailable(_)) => {
+                COPR_REMOTE_DAG_FALLBACK_LOCAL_TOTAL.inc();
+                warn!(
+                    "remote copr-workers are unavailable, falling back to local DAG execution";
+                    "tag" => &self.tag
+                );
+                if self.local_handler.is_none() {
+                    let local_handler_builder = self
+                        .local_handler_builder
+                        .take()
+                        .expect("local handler builder should exist before local fallback");
+                    self.local_handler = Some(local_handler_builder()?);
+                }
+                let resp = self
+                    .local_handler
+                    .as_mut()
+                    .expect("local handler should exist after local fallback")
+                    .handle_request()
+                    .await;
+                if resp.is_ok() {
+                    COPR_REMOTE_DAG_FALLBACK_LOCAL_SUCCESS_TOTAL.inc();
+                }
+                resp
+            }
+            result => result,
+        }
+    }
+
+    async fn handle_streaming_request(&mut self) -> HandlerStreamStepResult {
+        unimplemented!()
+    }
+
+    fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+        if let Some(local_handler) = self.local_handler.as_mut() {
+            local_handler.collect_scan_statistics(dest);
+        } else {
+            self.remote_handler.collect_scan_statistics(dest);
+        }
+    }
+
+    fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
+        if let Some(local_handler) = self.local_handler.as_mut() {
+            local_handler.collect_scan_summary(dest);
+        } else {
+            self.remote_handler.collect_scan_summary(dest);
+        }
+    }
+}
+
 fn check_memory_locks_for_ranges(
     concurrency_manager: &ConcurrencyManager,
     req_ctx: &ReqContext,
@@ -2153,6 +2242,10 @@ macro_rules! make_error_response_common {
                 $tag = "remote_service_unavailable";
                 $resp.set_other_error($e.to_string());
             }
+            Error::RemoteAllWorkersUnavailable(_) => {
+                $tag = "remote_service_unavailable";
+                $resp.set_other_error($e.to_string());
+            }
             Error::InvalidMaxTsUpdate(e) => {
                 $tag = "invalid_max_ts_update";
                 let mut err = errorpb::Error::default();
@@ -2249,6 +2342,10 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             errorpb.set_message(e.to_string());
             errorpb.set_server_is_busy(server_is_busy_err);
             resp.set_region_error(errorpb);
+        }
+        Error::RemoteAllWorkersUnavailable(_) => {
+            tag = "remote_service_unavailable";
+            resp.set_other_error(e.to_string());
         }
         Error::Other(_) => {
             tag = "other";
@@ -5722,6 +5819,45 @@ mod tests {
             "message should contain original error, got: {}",
             region_err.get_message()
         );
+    }
+
+    #[test]
+    fn test_fallback_remote_dag_handler_falls_back_to_local() {
+        let remote_handler = UnaryFixture::new(Err(Error::RemoteAllWorkersUnavailable(
+            "all workers unavailable".to_string(),
+        )))
+        .into_boxed();
+        let mut local_resp = coppb::Response::default();
+        local_resp.set_data(b"local".to_vec());
+        let mut handler = FallbackRemoteDagHandler {
+            remote_handler,
+            local_handler: None,
+            local_handler_builder: Some(Box::new(move || {
+                Ok(UnaryFixture::new(Ok(local_resp)).into_boxed())
+            })),
+            tag: "test".to_string(),
+        };
+
+        let resp = block_on(handler.handle_request()).unwrap();
+        assert_eq!(resp.get_data(), b"local");
+    }
+
+    #[test]
+    fn test_fallback_remote_dag_handler_does_not_fallback_on_other_errors() {
+        let remote_handler =
+            UnaryFixture::new(Err(Error::RemoteServiceUnavailable("busy".to_string())))
+                .into_boxed();
+        let mut handler = FallbackRemoteDagHandler {
+            remote_handler,
+            local_handler: None,
+            local_handler_builder: Some(Box::new(move || {
+                panic!("local fallback should not be triggered")
+            })),
+            tag: "test".to_string(),
+        };
+
+        let err = block_on(handler.handle_request()).unwrap_err();
+        assert_matches!(err, Error::RemoteServiceUnavailable(_));
     }
 
     // A default ReqContext that support to access another snapshot in a
