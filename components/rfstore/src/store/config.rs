@@ -823,7 +823,9 @@ impl Config {
                 > limit
         {
             return Err(box_err!(
-                "apply-pool-size should be greater than 0 and less than or equal to: {}, apply-pool-size: {}, apply-low-priority-pool-size: {}",
+                "total apply pool size (apply-pool-size + apply-low-priority-pool-size) \
+                should be greater than 0 and less than or equal to: {}, \
+                current values: apply-pool-size={}, apply-low-priority-pool-size={}",
                 limit,
                 self.apply_batch_system.pool_size,
                 self.apply_batch_system.low_priority_pool_size
