@@ -1032,6 +1032,22 @@ impl PdRunner {
                 }
             }
         }
+
+        // CRITICAL: mixed encryption intents in one batch split can silently drop
+        // encryption info, because flag_data can only carry one payload kind
+        // (legacy keys OR metadata metas).
+        if let Some((legacy_keyspaces, meta_keyspaces)) =
+            mixed_batch_split_encryption_intents(&encryption_keys, &encryption_cfgs)
+        {
+            error!(
+                "reject batch split carrying mixed encryption intents";
+                "region" => tag,
+                "legacy_keyspaces" => ?legacy_keyspaces,
+                "meta_keyspaces" => ?meta_keyspaces,
+            );
+            return;
+        }
+
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
@@ -2012,6 +2028,24 @@ impl PdRunner {
     }
 }
 
+fn mixed_batch_split_encryption_intents(
+    encryption_keys: &[(u32, Vec<u8>)],
+    encryption_cfgs: &[(u32, KeyspaceEncryptionConfig)],
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    if encryption_keys.is_empty() || encryption_cfgs.is_empty() {
+        return None;
+    }
+    let legacy_keyspaces = encryption_keys
+        .iter()
+        .map(|(keyspace_id, _)| *keyspace_id)
+        .collect::<Vec<_>>();
+    let meta_keyspaces = encryption_cfgs
+        .iter()
+        .map(|(keyspace_id, _)| *keyspace_id)
+        .collect::<Vec<_>>();
+    Some((legacy_keyspaces, meta_keyspaces))
+}
+
 impl Runnable for PdRunner {
     type Task = PdTask;
 
@@ -2279,9 +2313,34 @@ fn new_batch_split_region_request(
     req
 }
 
+fn reject_process_mode_mismatch(
+    keyspace_id: u32,
+    intended_mode: EncryptionMethod,
+    current_encryption_mode: EncryptionMethod,
+) -> Result<(), String> {
+    match (intended_mode, current_encryption_mode) {
+        (EncryptionMethod::Legacy, EncryptionMethod::Metadata) => Err(format!(
+            "keyspace {} split intends legacy encryption but the process already uses metadata mode",
+            keyspace_id
+        )),
+        (EncryptionMethod::Metadata, EncryptionMethod::Legacy) => Err(format!(
+            "keyspace {} split intends metadata encryption but the process already uses legacy mode",
+            keyspace_id
+        )),
+        // Both are covered above but keep it future-proof.
+        _ => Err(format!(
+            "keyspace {} split intends {:?} encryption but the process already uses {:?} mode",
+            keyspace_id, intended_mode, current_encryption_mode
+        )),
+    }
+}
+
 // Best-effort split-time gate for enabling encryption on a new keyspace. The
 // process signal is inferred from loaded shard properties or from
-// a real-vendor global master key at startup.
+// a real-vendor global master key at startup. Testexport builds may opt out of
+// the process-wide mixed-mode rejection per config via `bypass_mode_check` so
+// one run can exercise both legacy and metadata keyspaces in the same process
+// without relaxing the gate globally.
 fn resolve_encryption_method(
     keyspace_id: u32,
     cfg: &KeyspaceEncryptionConfig,
@@ -2295,24 +2354,28 @@ fn resolve_encryption_method(
         )
     })?;
 
-    match (intended_mode, current_encryption_mode) {
-        (Some(EncryptionMethod::Legacy), Some(EncryptionMethod::Metadata)) => Err(format!(
-            "keyspace {} split intends legacy encryption but the process already uses metadata mode",
-            keyspace_id
-        )),
-        (Some(EncryptionMethod::Metadata), Some(EncryptionMethod::Legacy)) => Err(format!(
-            "keyspace {} split intends metadata encryption but the process already uses legacy mode",
-            keyspace_id
-        )),
-        (Some(EncryptionMethod::Legacy), _) if !master_key.is_valid() => Err(format!(
+    match intended_mode {
+        Some(EncryptionMethod::Legacy) if !master_key.is_valid() => Err(format!(
             "keyspace {} split intends legacy encryption but the global master key is invalid",
             keyspace_id
         )),
-        (Some(EncryptionMethod::Metadata), _) if master_key.uses_real_kms_vendor() => Err(format!(
+        Some(EncryptionMethod::Metadata) if master_key.uses_real_kms_vendor() => Err(format!(
             "keyspace {} split intends metadata encryption but the cluster uses a real KMS-backed global master key",
             keyspace_id
         )),
-        (mode, _) => Ok(mode),
+        _ => {
+            if let (Some(intended), Some(current)) = (intended_mode, current_encryption_mode) {
+                #[cfg(feature = "testexport")]
+                let bypass_mode_check = cfg.bypass_mode_check;
+                #[cfg(not(feature = "testexport"))]
+                let bypass_mode_check = false;
+
+                if intended != current && !bypass_mode_check {
+                    reject_process_mode_mismatch(keyspace_id, intended, current)?;
+                }
+            }
+            Ok(intended_mode)
+        }
     }
 }
 
@@ -2556,6 +2619,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_batch_split_rejects_mixed_encryption_intents() {
+        // Simulate a batch split that spans multiple keyspaces with mixed intents:
+        // one legacy-intended and one metadata-intended.
+        let encryption_keys = vec![(11_u32, vec![1, 2, 3])];
+        let encryption_cfgs = vec![(
+            22_u32,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("cmek-1".into()),
+                vendor: Some("aws".into()),
+                ..Default::default()
+            },
+        )];
+
+        let (legacy_keyspaces, meta_keyspaces) =
+            mixed_batch_split_encryption_intents(&encryption_keys, &encryption_cfgs)
+                .expect("mixed intents must be detected");
+        assert_eq!(legacy_keyspaces, vec![11]);
+        assert_eq!(meta_keyspaces, vec![22]);
+    }
+
+    #[test]
     fn test_resolve_encryption_method_rejects_metadata_when_global_master_key_has_real_vendor() {
         let cfg = KeyspaceEncryptionConfig {
             enabled: true,
@@ -2571,19 +2656,11 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_encryption_method_rejects_metadata_when_process_uses_legacy_mode() {
-        let cfg = KeyspaceEncryptionConfig {
-            enabled: true,
-            cmek_id: Some("cmek-1".into()),
-            vendor: Some("aws".into()),
-            ..Default::default()
-        };
-
-        let err = resolve_encryption_method(
+    fn test_reject_process_mode_mismatch_rejects_metadata_when_process_uses_legacy_mode() {
+        let err = reject_process_mode_mismatch(
             11,
-            &cfg,
-            Some(EncryptionMethod::Legacy),
-            &MasterKey::new(&[3; 32]),
+            EncryptionMethod::Metadata,
+            EncryptionMethod::Legacy,
         )
         .expect_err(
             "metadata intent should not be allowed when the process already uses legacy mode",
@@ -2592,20 +2669,36 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_encryption_method_respects_current_process_mode() {
+    fn test_reject_process_mode_mismatch_rejects_legacy_when_process_uses_metadata_mode() {
+        let err =
+            reject_process_mode_mismatch(11, EncryptionMethod::Legacy, EncryptionMethod::Metadata)
+                .expect_err(
+                    "legacy intent should be rejected after metadata mode is already in use",
+                );
+        assert!(err.contains("process already uses metadata mode"));
+    }
+
+    #[cfg(feature = "testexport")]
+    #[test]
+    fn test_resolve_encryption_method_skips_process_mode_gate_in_tests() {
         let cfg = KeyspaceEncryptionConfig {
             enabled: true,
+            cmek_id: Some("cmek-1".into()),
+            vendor: Some("aws".into()),
+            bypass_mode_check: true,
             ..Default::default()
         };
 
-        let err = resolve_encryption_method(
-            11,
-            &cfg,
-            Some(EncryptionMethod::Metadata),
-            &MasterKey::new(&[5; 32]),
-        )
-        .expect_err("legacy intent should be rejected after metadata mode is already in use");
-        assert!(err.contains("process already uses metadata mode"));
+        assert_eq!(
+            resolve_encryption_method(
+                11,
+                &cfg,
+                Some(EncryptionMethod::Legacy),
+                &MasterKey::new(&[3; 32]),
+            )
+            .unwrap(),
+            Some(EncryptionMethod::Metadata)
+        );
     }
 
     #[test]

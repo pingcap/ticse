@@ -85,6 +85,10 @@ pub struct KeyspaceEncryptionConfig {
     pub vendor: Option<String>,
     pub region: Option<String>,
     pub endpoint: Option<String>,
+    /// Test-only escape hatch for split-time mixed-mode admission.
+    #[cfg(feature = "testexport")]
+    #[serde(default)]
+    pub bypass_mode_check: bool,
 }
 
 impl KeyspaceEncryptionConfig {

@@ -87,6 +87,7 @@ pub(crate) fn random_keyspace_encryption_config<R: Rng + ?Sized>(
         // `ENCRYPTION_KEY` in shard properties.
         KeyspaceEncryptionConfig {
             enabled: true,
+            bypass_mode_check: true,
             ..Default::default()
         }
     } else {
@@ -96,6 +97,7 @@ pub(crate) fn random_keyspace_encryption_config<R: Rng + ?Sized>(
             enabled: true,
             cmek_id: Some("random".into()),
             vendor: Some("test".into()),
+            bypass_mode_check: true,
             ..Default::default()
         }
     }
