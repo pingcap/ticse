@@ -52,7 +52,7 @@ prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }
 raft = { workspace = true }
 raft-proto = { workspace = true }
-raftstore = { workspace = true, features = ["engine_rocks"] }
+raftstore = { workspace = true }
 rand = { workspace = true }
 resource_control = { workspace = true }
 resource_metering = { workspace = true }

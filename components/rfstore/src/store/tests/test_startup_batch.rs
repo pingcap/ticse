@@ -59,6 +59,7 @@ fn test_startup_batch_activates_and_advances_on_connected() {
     let mut raft_ctx = new_test_raft_ctx(engines, None);
     raft_ctx.cfg.startup_batch_count = 4;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
+    raft_ctx.cfg.startup_batch_connected_threshold_percent = 100;
 
     let region_ids = vec![4, 8, 1, 5, 2, 6];
     let startup_batch_state = StartupBatchState::new(&raft_ctx.cfg, region_ids.iter().copied());

@@ -229,6 +229,7 @@ catch-up.
 A batch completes when either:
 
 - all peers in the batch reach `Connected`; or
+- the connected peer ratio reaches `startup_batch_connected_threshold_percent`; or
 - a batch wait timeout expires.
 
 Recommended first-version timeout:
@@ -251,9 +252,11 @@ than by positive `Connected` observation.
 Add two rfstore configuration items:
 
 - `startup_batch_count: usize`
-  - default: `10`
+  - default: `100`
 - `startup_batch_region_threshold: u64`
   - default: `10000`
+- `startup_batch_connected_threshold_percent: u64`
+  - default: `90`
 
 `startup_batch_count` must be consistent across all stores in the same cluster.
 Mixed values are unsupported because they would break deterministic batch
@@ -265,7 +268,11 @@ Behavior:
 - if `local_peer_count <= startup_batch_region_threshold`, batching is
   disabled;
 - otherwise batching is enabled and `stable_hash(region_id) %
-  startup_batch_count` selects the batch.
+  startup_batch_count` selects the batch;
+- once a batch is fully activated, it can advance when all peers connect, when
+  the connected peer ratio reaches
+  `startup_batch_connected_threshold_percent`, or when the wait timeout
+  expires.
 
 The first version can keep the batch timeout internal rather than user-facing if
 we want to minimize config surface area.
@@ -401,6 +408,7 @@ Mitigation:
 1. Add rfstore config fields:
    - `startup_batch_count`
    - `startup_batch_region_threshold`
+   - `startup_batch_connected_threshold_percent`
 2. Add store-level startup controller state to track:
    - whether batching is enabled;
    - current batch id;

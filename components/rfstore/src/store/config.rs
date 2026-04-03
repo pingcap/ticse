@@ -396,6 +396,14 @@ pub struct Config {
     #[online_config(skip)]
     pub startup_batch_region_threshold: u64,
 
+    /// Minimum connected peer percentage required to advance a startup batch
+    /// before all peers in the batch are connected.
+    ///
+    /// Should be between 1 and 100. Set to 100 to keep the previous "all
+    /// connected or timeout" behavior.
+    #[online_config(skip)]
+    pub startup_batch_connected_threshold_percent: u64,
+
     #[online_config(hidden)]
     // Interval to inspect the latency of rfstore for slow store detection.
     pub inspect_interval: ReadableDuration,
@@ -650,7 +658,8 @@ impl Default for Config {
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
             startup_batch_count: 10,
-            startup_batch_region_threshold: 10_000,
+            startup_batch_region_threshold: 30_000,
+            startup_batch_connected_threshold_percent: 90,
             peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
@@ -982,6 +991,12 @@ impl Config {
             ));
         }
 
+        if !(1..=100).contains(&self.startup_batch_connected_threshold_percent) {
+            return Err(box_err!(
+                "startup_batch_connected_threshold_percent must be between 1 and 100"
+            ));
+        }
+
         // For tests only.
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
@@ -1093,6 +1108,7 @@ mod tests {
         raft-log-gc-no-kv-count = 55
         startup-batch-count = 16
         startup-batch-region-threshold = 20480
+        startup-batch-connected-threshold-percent = 95
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1106,6 +1122,7 @@ mod tests {
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
         assert_eq!(cfg.startup_batch_count, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
+        assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
     }
 
     #[test]
@@ -1184,6 +1201,26 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("raft base tick interval must greater than 0")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_startup_batch_connected_threshold_percent() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_connected_threshold_percent = 101;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
         );
     }
 }

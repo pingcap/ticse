@@ -1134,6 +1134,23 @@ impl StartupBatchState {
     }
 
     #[inline]
+    pub(crate) fn current_batch_has_all_peers_connected(&self) -> bool {
+        let batch_size = self.current_batch_size();
+        batch_size > 0 && self.current_batch_connected_count() >= batch_size
+    }
+
+    #[inline]
+    pub(crate) fn current_batch_meets_connected_threshold(
+        &self,
+        connected_threshold_percent: u64,
+    ) -> bool {
+        let batch_size = self.current_batch_size();
+        batch_size > 0
+            && (self.current_batch_connected_count() as u128) * 100
+                >= (batch_size as u128) * connected_threshold_percent as u128
+    }
+
+    #[inline]
     pub(crate) fn current_batch_is_fully_activated(&self) -> bool {
         self.current_batch.is_some() && self.current_batch_pending_activation_peers.is_empty()
     }
@@ -1234,11 +1251,7 @@ impl StartupBatchState {
         if !self.is_current_batch_peer(region_id) {
             return false;
         }
-        let batch_id = self.current_batch.unwrap();
-        if !self.current_batch_connected_peers.insert(region_id) {
-            return false;
-        }
-        self.current_batch_connected_peers.len() >= self.batches[batch_id].len()
+        self.current_batch_connected_peers.insert(region_id)
     }
 
     pub(crate) fn remove_peer(&mut self, region_id: u64) -> bool {
@@ -1266,6 +1279,24 @@ fn remove_batch_peer(batch: &mut Vec<u64>, region_id: u64) -> bool {
     let original_len = batch.len();
     batch.retain(|&id| id != region_id);
     batch.len() != original_len
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupBatchAdvanceReason {
+    AllConnected,
+    ConnectedThreshold,
+    WaitTimeout,
+}
+
+impl StartupBatchAdvanceReason {
+    #[inline]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AllConnected => "all_connected",
+            Self::ConnectedThreshold => "connected_threshold",
+            Self::WaitTimeout => "wait_timeout",
+        }
+    }
 }
 
 pub(crate) struct RaftContext {
@@ -1706,6 +1737,95 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
+    fn current_startup_batch_advance_reason(
+        &self,
+        now: Instant,
+        allow_timeout: bool,
+    ) -> Option<StartupBatchAdvanceReason> {
+        self.ctx.startup_batch_state.current_batch_started_at()?;
+        if self
+            .ctx
+            .startup_batch_state
+            .current_batch_has_all_peers_connected()
+        {
+            return Some(StartupBatchAdvanceReason::AllConnected);
+        }
+        if self
+            .ctx
+            .startup_batch_state
+            .current_batch_meets_connected_threshold(
+                self.ctx.cfg.startup_batch_connected_threshold_percent,
+            )
+        {
+            return Some(StartupBatchAdvanceReason::ConnectedThreshold);
+        }
+        if allow_timeout
+            && self
+                .ctx
+                .startup_batch_state
+                .current_batch_deadline()
+                .is_some_and(|deadline| now >= deadline)
+        {
+            return Some(StartupBatchAdvanceReason::WaitTimeout);
+        }
+        None
+    }
+
+    fn advance_current_startup_batch(&mut self, reason: StartupBatchAdvanceReason) {
+        let batch_id = self.ctx.startup_batch_state.current_batch().unwrap();
+        let batch_size = self.ctx.startup_batch_state.current_batch_size();
+        let connected_peers = self.ctx.startup_batch_state.current_batch_connected_count();
+        let wait_duration = self
+            .ctx
+            .startup_batch_state
+            .current_batch_started_at()
+            .map(|started_at| started_at.saturating_elapsed())
+            .unwrap_or_default();
+        if reason == StartupBatchAdvanceReason::WaitTimeout {
+            STARTUP_BATCH_TIMEOUT_COUNTER.inc();
+        }
+        STARTUP_BATCH_WAIT_DURATION_HISTOGRAM.observe(duration_to_sec(wait_duration));
+        match reason {
+            StartupBatchAdvanceReason::ConnectedThreshold => info!(
+                "startup peer batch reached connected threshold";
+                "store_id" => self.store.id,
+                "batch_id" => batch_id,
+                "batch_peers" => batch_size,
+                "connected_peers" => connected_peers,
+                "remaining_peers" => batch_size.saturating_sub(connected_peers),
+                "wait_duration" => ?wait_duration,
+                "reason" => reason.as_str(),
+                "threshold_percent" => self
+                    .ctx
+                    .cfg
+                    .startup_batch_connected_threshold_percent,
+            ),
+            StartupBatchAdvanceReason::AllConnected => info!(
+                "startup peer batch completed";
+                "store_id" => self.store.id,
+                "batch_id" => batch_id,
+                "batch_peers" => batch_size,
+                "connected_peers" => connected_peers,
+                "remaining_peers" => batch_size.saturating_sub(connected_peers),
+                "wait_duration" => ?wait_duration,
+                "reason" => reason.as_str(),
+            ),
+            StartupBatchAdvanceReason::WaitTimeout => info!(
+                "startup peer batch timed out";
+                "store_id" => self.store.id,
+                "batch_id" => batch_id,
+                "batch_peers" => batch_size,
+                "connected_peers" => connected_peers,
+                "remaining_peers" => batch_size.saturating_sub(connected_peers),
+                "wait_duration" => ?wait_duration,
+                "reason" => reason.as_str(),
+            ),
+        }
+        self.ctx.startup_batch_state.clear_current_batch();
+        self.update_startup_batch_metrics();
+        self.activate_next_startup_batch();
+    }
+
     fn maybe_progress_startup_batch(&mut self, now: Instant) {
         if !self.ctx.startup_batch_state.is_tracking() {
             return;
@@ -1750,31 +1870,10 @@ impl<'a> StoreMsgHandler<'a> {
             return;
         }
 
-        if self.ctx.startup_batch_state.current_batch_connected_count()
-            < self.ctx.startup_batch_state.current_batch_size()
-        {
+        let Some(reason) = self.current_startup_batch_advance_reason(now, false) else {
             return;
-        }
-
-        let batch_size = self.ctx.startup_batch_state.current_batch_size();
-        let wait_duration = self
-            .ctx
-            .startup_batch_state
-            .current_batch_started_at()
-            .map(|started_at| started_at.saturating_elapsed())
-            .unwrap_or_default();
-        STARTUP_BATCH_WAIT_DURATION_HISTOGRAM.observe(duration_to_sec(wait_duration));
-        info!(
-            "startup peer batch completed";
-            "store_id" => self.store.id,
-            "batch_id" => batch_id,
-            "batch_peers" => batch_size,
-            "connected_peers" => self.ctx.startup_batch_state.current_batch_connected_count(),
-            "wait_duration" => ?wait_duration,
-        );
-        self.ctx.startup_batch_state.clear_current_batch();
-        self.update_startup_batch_metrics();
-        self.activate_next_startup_batch();
+        };
+        self.advance_current_startup_batch(reason);
     }
 
     fn on_peer_startup_activated(&mut self, region_id: u64) {
@@ -1802,36 +1901,11 @@ impl<'a> StoreMsgHandler<'a> {
         if !self.ctx.startup_batch_state.is_tracking() {
             return;
         }
-        let Some(deadline) = self.ctx.startup_batch_state.current_batch_deadline() else {
+        let now = Instant::now();
+        let Some(reason) = self.current_startup_batch_advance_reason(now, true) else {
             return;
         };
-        if Instant::now() < deadline {
-            return;
-        }
-
-        let batch_id = self.ctx.startup_batch_state.current_batch().unwrap();
-        let batch_size = self.ctx.startup_batch_state.current_batch_size();
-        let connected_peers = self.ctx.startup_batch_state.current_batch_connected_count();
-        let wait_duration = self
-            .ctx
-            .startup_batch_state
-            .current_batch_started_at()
-            .map(|started_at| started_at.saturating_elapsed())
-            .unwrap_or_default();
-        STARTUP_BATCH_TIMEOUT_COUNTER.inc();
-        STARTUP_BATCH_WAIT_DURATION_HISTOGRAM.observe(duration_to_sec(wait_duration));
-        info!(
-            "startup peer batch timed out";
-            "store_id" => self.store.id,
-            "batch_id" => batch_id,
-            "batch_peers" => batch_size,
-            "connected_peers" => connected_peers,
-            "remaining_peers" => batch_size.saturating_sub(connected_peers),
-            "wait_duration" => ?wait_duration,
-        );
-        self.ctx.startup_batch_state.clear_current_batch();
-        self.update_startup_batch_metrics();
-        self.activate_next_startup_batch();
+        self.advance_current_startup_batch(reason);
     }
 
     fn check_store_is_busy_on_apply(
@@ -2013,6 +2087,10 @@ impl<'a> StoreMsgHandler<'a> {
                 "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
                 "startup_batch_count" => self.ctx.cfg.startup_batch_count,
                 "startup_batch_region_threshold" => self.ctx.cfg.startup_batch_region_threshold,
+                "startup_batch_connected_threshold_percent" => self
+                    .ctx
+                    .cfg
+                    .startup_batch_connected_threshold_percent,
                 "reason" => disabled_reason,
             );
             self.start_all_loaded_peers();
@@ -2026,6 +2104,10 @@ impl<'a> StoreMsgHandler<'a> {
             "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
             "startup_batch_count" => self.ctx.cfg.startup_batch_count,
             "startup_batch_region_threshold" => self.ctx.cfg.startup_batch_region_threshold,
+            "startup_batch_connected_threshold_percent" => self
+                .ctx
+                .cfg
+                .startup_batch_connected_threshold_percent,
             "startup_batch_wait_timeout" => self.ctx.cfg.startup_batch_wait_timeout().as_millis() as u64,
         );
         self.activate_next_startup_batch();
@@ -3332,9 +3414,11 @@ mod tests {
             .iter()
             .take(remaining_peers.len().saturating_sub(1))
         {
-            assert!(!state.mark_peer_connected(*region_id));
+            assert!(state.mark_peer_connected(*region_id));
+            assert!(!state.current_batch_has_all_peers_connected());
         }
         assert!(state.mark_peer_connected(*remaining_peers.last().unwrap()));
+        assert!(state.current_batch_has_all_peers_connected());
 
         state.clear_current_batch();
         let next_batch = state.next_batch_to_activate().unwrap();
@@ -3380,9 +3464,11 @@ mod tests {
             .iter()
             .take(batch0_peers.len().saturating_sub(1))
         {
-            assert!(!state.mark_peer_connected(*region_id));
+            assert!(state.mark_peer_connected(*region_id));
+            assert!(!state.current_batch_has_all_peers_connected());
         }
         assert!(state.mark_peer_connected(*batch0_peers.last().unwrap()));
+        assert!(state.current_batch_has_all_peers_connected());
         state.clear_current_batch();
 
         let batch1 = state.next_batch_to_activate().unwrap();
@@ -3397,9 +3483,42 @@ mod tests {
             .iter()
             .take(batch1_peers.len().saturating_sub(1))
         {
-            assert!(!state.mark_peer_connected(*region_id));
+            assert!(state.mark_peer_connected(*region_id));
+            assert!(!state.current_batch_has_all_peers_connected());
         }
         assert!(state.mark_peer_connected(*batch1_peers.last().unwrap()));
+        assert!(state.current_batch_has_all_peers_connected());
+    }
+
+    #[test]
+    fn test_startup_batch_state_meets_connected_threshold() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_count = 2;
+        cfg.startup_batch_region_threshold = 0;
+
+        let mut state = StartupBatchState::new(&cfg, 1..=32);
+        let batch_id = (0..cfg.startup_batch_count)
+            .find(|&batch_id| state.batch_peer_ids(batch_id).len() >= 10)
+            .unwrap();
+        let batch_peers = state.batch_peer_ids(batch_id).to_vec();
+
+        state.start_batch(batch_id, Some(Duration::from_secs(1)));
+        for region_id in &batch_peers {
+            assert!(state.mark_peer_activated(*region_id));
+        }
+        state.arm_current_batch_wait(Instant::now());
+
+        let connected_threshold = (batch_peers.len() * 90).div_ceil(100);
+        for region_id in batch_peers
+            .iter()
+            .take(connected_threshold.saturating_sub(1))
+        {
+            assert!(state.mark_peer_connected(*region_id));
+            assert!(!state.current_batch_meets_connected_threshold(90));
+        }
+        assert!(state.mark_peer_connected(batch_peers[connected_threshold - 1]));
+        assert!(state.current_batch_meets_connected_threshold(90));
+        assert!(!state.current_batch_has_all_peers_connected());
     }
 
     #[test]

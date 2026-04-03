@@ -239,6 +239,9 @@ Tick segmentation.
   step them before their startup batch is activated.
 - A startup batch only begins its connectivity wait timeout after every peer in
   the batch has consumed `PeerMsg::Start` and initialized its ticker.
+- Once the wait begins, the batch can advance after all peers connect, once the
+  connected peer ratio reaches `startup_batch_connected_threshold_percent`, or
+  when the wait timeout expires.
 
 Apply batching.
 - Apply work is queued per region as `ApplyTask` items (each holds a batch of `ApplyMsg`).
