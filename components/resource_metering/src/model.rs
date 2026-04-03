@@ -166,10 +166,11 @@ where
     }
 }
 
-/// Pick top n agged raw records, then append picked topN records and merge
-/// unpicked ones to others. If enable_network_io_collection is true, pick top n
-/// records by cpu_time, network_io and logical_io, otherwise, pick top n
-/// records by cpu_time only.
+/// Pick top-N aggregated raw records, then append picked records and merge the rest into `others`.
+///
+/// When `enable_network_io_collection` is true, this picks the union of the top-N records by CPU
+/// time, network traffic, and logical I/O (so the picked set can be larger than N). Otherwise it
+/// only picks by CPU time.
 pub fn handle_records_impl<'a, K, T>(
     records: &'a mut T,
     enable_network_io_collection: bool,
