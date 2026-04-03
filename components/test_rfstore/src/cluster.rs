@@ -696,8 +696,8 @@ impl<T: Simulator> Cluster<T> {
             bootstrap_store(engines, self.id(), id).unwrap();
         }
 
-        for engines in self.engines.values() {
-            prepare_bootstrap_cluster(engines, &region)?;
+        for (&id, engines) in &self.engines {
+            prepare_bootstrap_cluster(engines, &region, id)?;
         }
 
         self.bootstrap_cluster(region);
@@ -726,7 +726,7 @@ impl<T: Simulator> Cluster<T> {
         let peer_id = 1;
 
         let region = initial_region(node_id, region_id, peer_id);
-        prepare_bootstrap_cluster(&self.engines[&node_id], &region).unwrap();
+        prepare_bootstrap_cluster(&self.engines[&node_id], &region, peer_id).unwrap();
         self.bootstrap_cluster(region);
         region_id
     }
