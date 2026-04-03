@@ -31,7 +31,13 @@ pub struct Config {
     /// Data reporting interval.
     pub report_receiver_interval: ReadableDuration,
 
-    /// The maximum number of groups by [ResourceMeteringTag].
+    /// The upper bound used when selecting top-N resource groups.
+    ///
+    /// When `enable_network_io_collection` is enabled, the reporter selects the union of the
+    /// top-N groups by CPU time, network traffic, and logical I/O. As a result, the number of
+    /// reported groups is not strictly bounded by `max_resource_groups` and can be as high as
+    /// `3 * max_resource_groups` tag records plus `3 * max_resource_groups` region records per
+    /// interval in the worst case.
     ///
     /// [ResourceMeteringTag]: crate::ResourceMeteringTag
     pub max_resource_groups: usize,
