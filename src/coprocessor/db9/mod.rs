@@ -2768,6 +2768,64 @@ fn extended_string_functions_match_server_semantics() {
         StoredValue::Text("Bravo".to_owned())
     );
     assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("a,b,c,d".to_owned()),
+                StoredValue::Text(",".to_owned()),
+                StoredValue::Int64(-2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("c".to_owned())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text(String::new()),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("abc".to_owned())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text(String::new()),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text(String::new())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text(String::new()),
+                StoredValue::Int32(-1),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("abc".to_owned())
+    );
+    let err = eval_split_part_function(
+        "split_part",
+        vec![
+            StoredValue::Text("a,b,c".to_owned()),
+            StoredValue::Text(",".to_owned()),
+            StoredValue::Int32(0),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("field position must not be zero"));
+    assert_eq!(
         eval_translate_function(
             "translate",
             vec![
@@ -4474,19 +4532,38 @@ fn eval_split_part_function(function_name: &str, args: Vec<StoredValue>) -> Resu
         return Ok(StoredValue::Null);
     };
     let field_num = match iter.next().unwrap() {
-        StoredValue::Int32(value) => value,
-        StoredValue::Int64(value) => value as i32,
+        StoredValue::Int32(value) => i64::from(value),
+        StoredValue::Int64(value) => value,
         _ => return Ok(StoredValue::Null),
     };
-    if field_num <= 0 {
-        return Ok(StoredValue::Text(String::new()));
+    Ok(StoredValue::Text(split_part_impl(
+        &text, &delimiter, field_num,
+    )?))
+}
+
+fn split_part_impl(text: &str, delimiter: &str, field_num: i64) -> Result<String> {
+    if field_num == 0 {
+        return Err(Error::Other("field position must not be zero".to_owned()));
+    }
+    if delimiter.is_empty() {
+        return Ok(if field_num == 1 || field_num == -1 {
+            text.to_owned()
+        } else {
+            String::new()
+        });
     }
 
-    let parts: Vec<&str> = text.split(&delimiter).collect();
-    let index = (field_num - 1) as usize;
-    Ok(StoredValue::Text(
-        parts.get(index).copied().unwrap_or("").to_owned(),
-    ))
+    let parts: Vec<&str> = text.split(delimiter).collect();
+    let index = if field_num > 0 {
+        field_num - 1
+    } else {
+        (parts.len() as i64).saturating_add(field_num)
+    };
+    Ok(if index < 0 {
+        String::new()
+    } else {
+        parts.get(index as usize).copied().unwrap_or("").to_owned()
+    })
 }
 
 fn eval_translate_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
