@@ -9549,6 +9549,7 @@ where
         };
         let mut groups: HashMap<Vec<u8>, PartialAggregateGroupState> = HashMap::new();
         let mut out = Db9SelectResponse::default();
+        let mut response_size_tracker = Db9ResponseSizeTracker::default();
         let uses_index_row_fetch = self.uses_index_row_fetch();
 
         loop {
@@ -9559,6 +9560,13 @@ where
             let Some(kv) = next? else {
                 break;
             };
+            let mut batch_bytes = kv.key().len().saturating_add(kv.value().len());
+            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(batch_bytes);
+
+            if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
+                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
+                continue;
+            }
 
             {
                 let stats = out.mut_stats();
@@ -9569,20 +9577,26 @@ where
                 let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                batch_bytes = batch_bytes.saturating_add(row_bytes.len());
                 row_bytes
             } else {
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 kv.value().to_vec()
             };
+            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(
+                batch_bytes.saturating_sub(kv.key().len().saturating_add(kv.value().len())),
+            );
 
             let row = decode_stored_row(&row_bytes)?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
             }
+            self.apply_exec_stats(&out);
 
             if self.req.has_selection() && !row_matches_selection(self.req.get_selection(), &row)? {
+                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
 
@@ -9608,29 +9622,63 @@ where
                     state.update(spec, &row)?;
                 }
             }
+            apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
         }
 
         if let Some(states) = states {
-            out.mut_rows()
-                .push(encode_partial_aggregate_row(&self.req, states)?);
+            let row = encode_partial_aggregate_row(&self.req, states)?;
+            response_size_tracker.add_row(&row);
+            out.mut_rows().push(row);
+            let stats = out.mut_stats();
+            stats.set_returned_rows(stats.get_returned_rows() + 1);
+            self.apply_exec_stats(&out);
+            let response_size = response_size_tracker.total_size(&out);
+            if response_size > self.max_resp_size {
+                return Err(Error::Other(format!(
+                    "DB9 response size {} exceeds coprocessor max_resp_size {}",
+                    response_size, self.max_resp_size,
+                )));
+            }
         } else {
             for group_state in groups.into_values() {
-                out.mut_rows().push(encode_partial_aggregate_group_row(
+                let row = encode_partial_aggregate_group_row(
                     &self.req,
                     &group_state.group_values,
                     group_state.states,
-                )?);
+                )?;
+                response_size_tracker.add_row(&row);
+                out.mut_rows().push(row);
+                let stats = out.mut_stats();
+                stats.set_returned_rows(stats.get_returned_rows() + 1);
+                self.apply_exec_stats(&out);
+                let response_size = response_size_tracker.total_size(&out);
+                if response_size > self.max_resp_size {
+                    return Err(Error::Other(format!(
+                        "DB9 response size {} exceeds coprocessor max_resp_size {}",
+                        response_size, self.max_resp_size,
+                    )));
+                }
             }
         }
-        let returned_rows = out.get_rows().len() as u64;
-        let stats = out.mut_stats();
-        stats.set_returned_rows(returned_rows);
+
+        if out.get_rows().is_empty() {
+            self.apply_exec_stats(&out);
+        } else {
+            let response_size = response_size_tracker.total_size(&out);
+            if response_size > self.max_resp_size {
+                return Err(Error::Other(format!(
+                    "DB9 response size {} exceeds coprocessor max_resp_size {}",
+                    response_size, self.max_resp_size,
+                )));
+            }
+        }
 
         let data = out
             .write_to_bytes()
             .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}")))?;
         let mut resp = Response::default();
         resp.set_data(data);
+        self.apply_exec_stats(&out);
         Ok(resp.into())
     }
 

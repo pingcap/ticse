@@ -1951,9 +1951,10 @@ mod tests {
     use futures::executor::{block_on, block_on_stream};
     use kvproto::{
         db9_coprocessor::{
-            Db9BinaryExpr, Db9BinaryOp, Db9ColumnInfo, Db9ColumnRefExpr, Db9ConstantExpr,
-            Db9DagRequest, Db9Expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9ScanKind,
-            Db9SelectResponse, Db9Type, Db9TypeKind, Db9Value,
+            Db9AggregateMode, Db9AggregatePlan, Db9AggregateSpec, Db9BinaryExpr, Db9BinaryOp,
+            Db9ColumnInfo, Db9ColumnRefExpr, Db9ConstantExpr, Db9DagRequest, Db9Expr,
+            Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9ScanKind, Db9SelectResponse, Db9Type,
+            Db9TypeKind, Db9Value,
         },
         kvrpcpb::{IsolationLevel, LockInfo},
     };
@@ -2453,6 +2454,33 @@ mod tests {
         let mut out = Db9NamedExpr::default();
         out.set_output_name(name.to_owned());
         out.set_expr(expr);
+        out
+    }
+
+    fn db9_aggregate_spec(
+        function_name: &str,
+        arg: Option<Db9Expr>,
+        partial_state_kinds: &[Db9TypeKind],
+    ) -> Db9AggregateSpec {
+        let mut out = Db9AggregateSpec::default();
+        out.set_function_name(function_name.to_owned());
+        if let Some(arg) = arg {
+            out.set_arg(arg);
+        }
+        for kind in partial_state_kinds {
+            out.mut_partial_state_types().push(db9_type(*kind));
+        }
+        out
+    }
+
+    fn db9_partial_aggregate_plan(
+        group_keys: Vec<Db9Expr>,
+        aggregates: Vec<Db9AggregateSpec>,
+    ) -> Db9AggregatePlan {
+        let mut out = Db9AggregatePlan::default();
+        out.set_mode(Db9AggregateMode::Db9AggregateModePartialOnly);
+        out.set_group_keys(group_keys.into());
+        out.set_aggregates(aggregates.into());
         out
     }
 
@@ -4993,6 +5021,201 @@ mod tests {
             .mut_columns()
             .push(db9_column("payload", Db9TypeKind::Db9TypeKindText));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("exceeds coprocessor max_resp_size"),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_partial_aggregate_ignores_out_of_scope_keys_in_wide_snapshot_range() {
+        let db_id = 36;
+        let table_id = 46;
+        let other_table_id = 47;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            20,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, other_table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(99),
+            ]),
+            30,
+            40,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.set_aggregate(db9_partial_aggregate_plan(
+            vec![],
+            vec![db9_aggregate_spec(
+                "count",
+                Some(db9_column_expr(0, "value", Db9TypeKind::Db9TypeKindInt64)),
+                &[Db9TypeKind::Db9TypeKindInt64],
+            )],
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values().len(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+    }
+
+    #[test]
+    fn test_db9_partial_aggregate_ru_v2_metrics_are_recorded() {
+        let db_id = 37;
+        let table_id = 48;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.set_selection(db9_bool_const_expr(true));
+        dag.set_aggregate(db9_partial_aggregate_plan(
+            vec![],
+            vec![db9_aggregate_spec(
+                "count",
+                Some(db9_column_expr(0, "value", Db9TypeKind::Db9TypeKindInt64)),
+                &[Db9TypeKind::Db9TypeKindInt64],
+            )],
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+
+        let ru_v2 = resp.get_exec_details_v2().get_ru_v2();
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            1
+        );
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_selection(),
+            1
+        );
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
+    }
+
+    #[test]
+    fn test_db9_partial_aggregate_response_respects_max_resp_size() {
+        let db_id = 38;
+        let table_id = 49;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        for value in 0_i64..20 {
+            put_db9_committed_row(
+                &mut engine,
+                crate::coprocessor::db9::test_encode_table_data_key(
+                    db_id,
+                    table_id,
+                    &[0, value as u8],
+                ),
+                crate::coprocessor::db9::test_encode_row(vec![
+                    crate::coprocessor::db9::TestStoredValue::Int64(value),
+                    crate::coprocessor::db9::TestStoredValue::Int64(value),
+                ]),
+                10 + value as u64,
+                110 + value as u64,
+            );
+        }
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let mut config = Config::default();
+        config.cop_max_resp_size = tikv_util::config::ReadableSize(64);
+        let copr = build_db9_test_endpoint_with_config(
+            engine.clone(),
+            config,
+            ConcurrencyManager::new(1.into()),
+        );
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("group_key", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.set_aggregate(db9_partial_aggregate_plan(
+            vec![db9_column_expr(
+                0,
+                "group_key",
+                Db9TypeKind::Db9TypeKindInt64,
+            )],
+            vec![db9_aggregate_spec(
+                "count",
+                Some(db9_column_expr(1, "value", Db9TypeKind::Db9TypeKindInt64)),
+                &[Db9TypeKind::Db9TypeKindInt64],
+            )],
+        ));
 
         let resp = block_on(copr.parse_and_handle_unary_request(
             make_db9_unary_request(dag, range_start, range_end),
