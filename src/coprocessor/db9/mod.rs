@@ -803,7 +803,7 @@ fn parse_db9_array_text_items(value: &str) -> Result<Vec<(String, bool)>> {
         }
     }
 
-    if !current.is_empty() || inner.ends_with(',') {
+    if !current.is_empty() || inner.ends_with(',') || quoted {
         result.push((current.trim().to_owned(), quoted));
     }
 
@@ -1627,6 +1627,29 @@ fn decode_wire_value_supports_numeric_text_constants() {
 
 #[cfg(test)]
 #[test]
+fn parse_db9_array_text_items_preserves_quoted_empty_final_element() {
+    assert_eq!(
+        parse_db9_array_text_items("{\"\"}").unwrap(),
+        vec![(String::new(), true)]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_preserves_quoted_empty_array_text_elements() {
+    let mut array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+
+    let mut array_wire = Db9Value::default();
+    array_wire.set_text_value("{\"\"}".to_owned());
+    assert_eq!(
+        decode_wire_value(&array_wire, &array_type).unwrap(),
+        StoredValue::Array(vec![StoredValue::Text(String::new())])
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn uuid_and_jsonb_wire_values_use_bytes_payloads() {
     let uuid = encode_response_value(
         StoredValue::Uuid([0x33; 16]),
@@ -2158,6 +2181,17 @@ fn array_functions_match_pg_edge_cases() {
             StoredValue::Text("b".to_owned()),
             StoredValue::Text("c".to_owned()),
         ])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![
+                StoredValue::Text(String::new()),
+                StoredValue::Text(",".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Text(String::new())])
     );
 }
 
