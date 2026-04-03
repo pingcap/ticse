@@ -823,13 +823,15 @@ impl Config {
                 > limit
         {
             return Err(box_err!(
-                "apply-pool-size should be greater than 0 and less than or equal to: {}",
-                limit
+                "apply-pool-size should be greater than 0 and less than or equal to: {}, apply-pool-size: {}, apply-low-priority-pool-size: {}",
+                limit,
+                self.apply_batch_system.pool_size,
+                self.apply_batch_system.low_priority_pool_size
             ));
         }
         if self.apply_batch_system.low_priority_pool_size > 0 {
             warn!(
-                "apply_batch_system.low_priority_pool_size is larger than 0, enlarge apply pool size to also include its value"
+                "apply-low-priority-pool-size is larger than 0, enlarge apply pool size to also include its value"
             );
             self.apply_batch_system.pool_size += self.apply_batch_system.low_priority_pool_size;
             self.apply_batch_system.low_priority_pool_size = 0;
@@ -1080,6 +1082,26 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+    }
+
+    #[test]
+    fn test_validate_apply_pool_size() {
+        let content = r#"
+        apply-pool-size = 1
+        apply-low-priority-pool-size = 1
+        apply-max-batch-size = 2048
+        "#;
+        let mut cfg: Config = toml::from_str(content).unwrap();
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        assert_eq!(cfg.apply_batch_system.pool_size, 2);
+        assert_eq!(cfg.apply_batch_system.low_priority_pool_size, 0);
+        assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
     #[test]
