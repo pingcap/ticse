@@ -1043,10 +1043,10 @@ impl Config {
     pub fn write_into_metrics(&self) {}
 }
 
-// the maximum thread count of apply pool size is MAX(2, CPU_CORES/2).
+// the maximum thread count of apply pool size is MAX(2, ceil(CPU_CORES/2)).
 pub(crate) fn get_max_apply_pool_size() -> usize {
     let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
-    std::cmp::max(cpu_quota / 2, 2)
+    std::cmp::max(cpu_quota.div_ceil(2), 2)
 }
 
 #[cfg(test)]
