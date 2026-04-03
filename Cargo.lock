@@ -91,6 +91,7 @@ dependencies = [
  "aws",
  "base64 0.13.0",
  "chrono",
+ "cloud",
  "http 0.2.9",
  "hyper",
  "hyper-tls",
@@ -1872,6 +1873,7 @@ dependencies = [
  "concurrency_manager",
  "crossbeam",
  "encryption",
+ "encryption_conf_change",
  "encryption_export",
  "engine_rocks",
  "engine_traits",
@@ -1918,6 +1920,7 @@ dependencies = [
  "recovery",
  "regex",
  "resolved_ts",
+ "resource_control",
  "resource_metering",
  "rev_lines",
  "rfengine",
@@ -1972,6 +1975,7 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "dashmap 4.0.2",
+ "encryption_conf_change",
  "file_system",
  "flate2",
  "futures 0.3.28",
@@ -2448,6 +2452,7 @@ dependencies = [
  "chrono",
  "clap 3.2.22",
  "cloud_encryption",
+ "encryption_conf_change",
  "engine_traits",
  "farmhash",
  "futures 0.3.28",
@@ -2885,6 +2890,29 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "encryption_conf_change"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "cloud_encryption",
+ "hyper",
+ "kvengine",
+ "kvenginepb",
+ "kvproto",
+ "lazy_static",
+ "log",
+ "pd_client",
+ "prometheus",
+ "protobuf",
+ "security",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "txn_types",
 ]
 
 [[package]]
@@ -4666,7 +4694,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#1907922fbd18b46f00651f2d11ab5876a008e7c8"
+source = "git+https://github.com/pingcap/kvproto.git#f3cc977452223626ecf070d9780eed5d3915ff9b"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -5402,6 +5430,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
  "proptest",
@@ -5412,6 +5441,7 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
+ "schema",
  "security",
  "serde",
  "serde_derive",
@@ -7289,6 +7319,41 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+]
+
+[[package]]
+name = "resource_control"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "bytes",
+ "cpu-time",
+ "dashmap 4.0.2",
+ "fs2",
+ "futures-timer",
+ "futures-util",
+ "http 0.2.9",
+ "hyper",
+ "kvengine",
+ "kvproto",
+ "lazy_static",
+ "online_config",
+ "pd_client",
+ "pin-project",
+ "prometheus",
+ "prometheus-static-metric",
+ "rand 0.8.5",
+ "security",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "test_util",
+ "tikv-client",
+ "tikv_util",
+ "tokio",
 ]
 
 [[package]]
@@ -9236,6 +9301,7 @@ dependencies = [
  "libc 0.2.172",
  "load_data",
  "log_wrappers",
+ "native_br",
  "nix 0.24.3",
  "pd_client",
  "protobuf",
@@ -9327,6 +9393,7 @@ dependencies = [
  "pd_client",
  "raft",
  "security",
+ "serde_json",
  "slog",
  "slog-global",
  "test_pd",
@@ -9539,6 +9606,7 @@ dependencies = [
  "crossbeam",
  "dashmap 4.0.2",
  "encryption",
+ "encryption_conf_change",
  "engine_rocks",
  "engine_rocks_helper",
  "engine_test",
@@ -9931,6 +9999,7 @@ dependencies = [
  "recovery",
  "regex",
  "reqwest",
+ "resource_control",
  "resource_metering",
  "rev_lines",
  "rfengine",

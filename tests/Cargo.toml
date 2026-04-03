@@ -139,6 +139,7 @@ crc64fast = "0.1"
 crossbeam = "0.8"
 dashmap = "4.0"
 encryption = { workspace = true }
+encryption_conf_change = { workspace = true }
 engine_rocks_helper = { workspace = true }
 error_code = { workspace = true }
 fail = "0.5"

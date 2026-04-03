@@ -15,7 +15,7 @@ use std::{
 
 use bstr::ByteSlice;
 use bytes::Bytes;
-use http::{Method, Request};
+use http::{Method, Request, StatusCode};
 use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
 use hyper_rustls::{HttpsConnector, TlsAcceptor};
 use rustls::server::AllowAnyAnonymousOrAuthenticatedClient;
@@ -172,10 +172,14 @@ impl RestfulClient {
         endpoints: Vec<String>,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Self> {
+        let endpoints = Self::trim_schema(endpoints);
+        if endpoints.is_empty() {
+            return Err(box_err!("{}: no endpoints configured", tag.as_ref()));
+        }
         let endpoint_idx = (endpoints.len() > 1).then(|| AtomicUsize::new(0));
         Ok(Self {
             tag: tag.as_ref().to_owned(),
-            endpoints: Self::trim_schema(endpoints),
+            endpoints,
             security_mgr,
             last_endpoint_idx: endpoint_idx,
             retry_timeout: Duration::from_secs(3),
@@ -239,7 +243,92 @@ impl RestfulClient {
                 }
             }
         }
-        Err(err.expect("there must be error"))
+        Err(err.unwrap_or_else(|| {
+            box_err!(
+                "{}:{}:{}: request failed within retry timeout {:?}",
+                self.tag,
+                method.as_str(),
+                path,
+                self.retry_timeout
+            )
+        }))
+    }
+
+    pub async fn request_with_status(
+        &self,
+        path: impl AsRef<str>,
+        method: Method,
+        body_data: Option<Bytes>,
+    ) -> Result<(StatusCode, Bytes)> {
+        let path = path.as_ref();
+        let client = self.security_mgr.http_client(hyper::Client::builder())?;
+        let mut err = None;
+        let last_ep_idx = self.last_endpoint_idx();
+        let mut idx = 0;
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < self.retry_timeout {
+            let current_ep_idx = (last_ep_idx + idx) % self.endpoints.len();
+            idx += 1;
+            let endpoint = &self.endpoints[current_ep_idx];
+
+            let uri = self.security_mgr.build_uri(format!("{endpoint}/{path}"))?;
+            let tag = format!("{}:{}:{}", self.tag, method.as_str(), uri);
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .body(match body_data {
+                    Some(ref data) => Body::from(data.clone()),
+                    None => Body::empty(),
+                })
+                .unwrap();
+            let resp = client.request(req).await;
+            match resp {
+                Err(e) => err = Some(box_err!("{tag}: return error: {}", e.to_string())),
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                    if status.is_success() {
+                        debug!("{}: success: {}", tag, body.to_str_lossy());
+                        if current_ep_idx != last_ep_idx {
+                            self.set_last_endpoint_idx(current_ep_idx);
+                        }
+                        return Ok((status, body));
+                    } else if status.is_client_error() {
+                        debug!("{}: client error: {}", tag, body.to_str_lossy());
+                        return Ok((status, body));
+                    } else {
+                        err = Some(box_err!(
+                            "{tag}: return error: {status}: {}",
+                            body.to_str_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+        Err(err.unwrap_or_else(|| {
+            box_err!(
+                "{}:{}:{}: request_with_status failed within retry timeout {:?}",
+                self.tag,
+                method.as_str(),
+                path,
+                self.retry_timeout
+            )
+        }))
+    }
+
+    pub async fn get_with_status<T>(&self, path: impl AsRef<str>) -> Result<(StatusCode, Option<T>)>
+    where
+        T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+    {
+        let path = path.as_ref();
+        let (status, resp) = self.request_with_status(path, Method::GET, None).await?;
+        if status.is_success() {
+            let t: T = serde_json::from_slice(&resp)?;
+            debug!("{}: get", self.tag; "path" => path, "resp" => ?t);
+            Ok((status, Some(t)))
+        } else {
+            Ok((status, None))
+        }
     }
 
     pub async fn get<T>(&self, path: impl AsRef<str>) -> Result<T>

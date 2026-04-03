@@ -1156,6 +1156,15 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs) => self.on_generate_engine_meta_change(cs),
+            StoreMsg::ProposeEngineChangeSet {
+                region_id,
+                cs,
+                expected_region_epoch,
+                callback,
+            } => {
+                tikv_util::set_current_region_thread_local(region_id);
+                self.on_propose_engine_change_set(region_id, cs, expected_region_epoch, callback);
+            }
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
                 self.on_raft_message(msg)
@@ -1215,8 +1224,10 @@ impl<'a> StoreMsgHandler<'a> {
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
-                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency { inspector })
-                    {
+                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
+                        start_ts: TiInstant::now(),
+                        inspector,
+                    }) {
                         warn!(
                             "failed to schedule disk check task";
                             "error" => ?e,
@@ -1728,6 +1739,55 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx.global.router.send(id, peer_msg);
     }
 
+    fn on_propose_engine_change_set(
+        &mut self,
+        region_id: u64,
+        change_set: kvenginepb::ChangeSet,
+        expected_region_epoch: Option<RegionEpoch>,
+        callback: Callback,
+    ) {
+        if change_set.get_property_key() == kvengine::ENCRYPTION_META_KEY
+            && change_set.get_property_value().is_empty()
+        {
+            let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
+            resp.mut_header().mut_error().set_message(format!(
+                "region {} empty encryption meta is invalid",
+                region_id
+            ));
+            callback.invoke_with_response(resp);
+            return;
+        }
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => {
+                callback.invoke_with_response(crate::store::cmd_resp::new_error(
+                    crate::Error::RegionNotFound(region_id, None),
+                ));
+                return;
+            }
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        let peer_meta = peer_fsm.peer.peer.clone();
+        let region_epoch = expected_region_epoch
+            .unwrap_or_else(|| peer_fsm.peer.region().get_region_epoch().clone());
+        let term = peer_fsm.peer.term();
+
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(region_id);
+        req.mut_header().set_peer(peer_meta);
+        req.mut_header().set_region_epoch(region_epoch);
+        req.mut_header().set_term(term);
+
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&change_set);
+        req.set_custom_request(custom_builder.build());
+
+        let raft_ctx = &mut self.ctx.raft_ctx;
+        let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
+        handler.propose_raft_command(req, TraceContext::default(), callback, None);
+    }
+
     /// If target peer doesn't exist, create it.
     ///
     /// return false to indicate that target peer is in invalid state or
@@ -1857,7 +1917,7 @@ impl<'a> StoreMsgHandler<'a> {
             .set_shard_active(region_id, is_leader);
         let tag = peer_fsm.peer.tag();
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             // Notify pd immediately to let it update the region meta.
             info!(
                 "notify pd with split";
@@ -1955,7 +2015,7 @@ impl<'a> StoreMsgHandler<'a> {
             if is_leader {
                 // The new peer is likely to become leader, send a heartbeat immediately to
                 // reduce client query miss.
-                new_peer.peer.heartbeat_pd(self.ctx);
+                new_peer.peer.heartbeat_pd(self.ctx, true);
             }
             self.ctx.global.coprocessor_host.on_region_changed(
                 &new_region,
@@ -2073,7 +2133,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "region" => ?peer_fsm.peer.region(),
             );
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
 
             // Remove or demote leader will cause this raft group unavailable
             // until new leader elected, but we can't revert this operation
@@ -2370,6 +2430,9 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::RestoreShard { cs } => {
                         self.on_restore_shard_result(cs);
                     }
+                    ExecResult::SyncEncryptionMeta { region_id } => {
+                        self.on_sync_encryption_meta_result(region_id);
+                    }
                 }
             }
             {
@@ -2440,7 +2503,7 @@ impl<'a> StoreMsgHandler<'a> {
             RegionChangeReason::PrepareMerge,
         );
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             info!(
                 "notify pd with prepare merge";
                 "tag" => peer_fsm.peer.tag(),
@@ -2516,7 +2579,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let tag = peer_fsm.peer.tag();
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             // Notify pd immediately to let it update the region meta.
             info!(
                 "notify pd with commit merge";
@@ -2562,7 +2625,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "commit_index" => commit,
             );
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
         }
     }
 
@@ -2605,13 +2668,29 @@ impl<'a> StoreMsgHandler<'a> {
 
         if is_leader {
             let tag = peer_fsm.peer.tag();
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             info!(
                 "{} store_fsm::on_restore_shard_result: notify pd, peer_id: {}",
                 tag,
                 peer_fsm.peer_id(),
             );
         }
+    }
+
+    fn on_sync_encryption_meta_result(&mut self, region_id: u64) {
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => return,
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        // Reload encryption_key from peer's store
+        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+
+        info!(
+            "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",
+            peer_fsm.peer.tag(),
+        );
     }
 }
 

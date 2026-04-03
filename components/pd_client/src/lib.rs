@@ -209,6 +209,24 @@ impl Default for BucketStat {
     }
 }
 
+impl From<&metapb::BucketMeta> for BucketMeta {
+    fn from(bucket_meta: &metapb::BucketMeta) -> Self {
+        let mut bm = BucketMeta::default();
+        bm.version = bucket_meta.get_version();
+        bm.keys = bucket_meta.get_keys().to_vec();
+        bm
+    }
+}
+
+impl From<&BucketMeta> for metapb::BucketMeta {
+    fn from(bucket_meta: &BucketMeta) -> Self {
+        let mut bm = metapb::BucketMeta::default();
+        bm.set_version(bucket_meta.version);
+        bm.set_keys(bucket_meta.keys.clone().into());
+        bm
+    }
+}
+
 impl BucketStat {
     pub fn new(meta: Arc<BucketMeta>, stats: metapb::BucketStats) -> Self {
         Self {
@@ -338,6 +356,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Returns PD leader client URLs for HTTP APIs.
+    fn get_leader_client_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Creates the cluster with cluster ID, node, stores and first Region.
     /// If the cluster is already bootstrapped, return ClusterBootstrapped
     /// error. When a node starts, if it finds nothing in the node and
@@ -459,6 +482,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         _leader: metapb::Peer,
         _region_stat: RegionStat,
         _replication_status: Option<RegionReplicationStatus>,
+        _bucket_stat: Option<metapb::BucketMeta>,
     ) -> PdFuture<()> {
         unimplemented!();
     }
@@ -793,6 +817,25 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Patch keyspace config in PD.
+    ///
+    /// The config is a string map stored in PD keyspace meta.
+    ///
+    /// This uses PD's JSON Merge Patch semantics:
+    /// - `Some(value)` sets / overwrites the config entry.
+    /// - `None` deletes the config entry.
+    ///
+    /// Note: In real PD, updating config is done via PD HTTP API. The default
+    /// `RpcClient` implementation uses HTTP, while mock/test PD may implement
+    /// this method in-memory.
+    fn patch_keyspace_config(
+        &self,
+        _keyspace_id: u32,
+        _config: HashMap<String, Option<String>>,
+    ) -> PdFuture<()> {
+        unimplemented!();
+    }
+
     fn get_buckets(&self, _region_id: u64) -> Option<BucketStat> {
         unimplemented!();
     }
@@ -834,4 +877,25 @@ const SPLIT_REGIONS_REQUEST_TIMEOUT_PER_KEY: Duration = Duration::from_millis(50
 fn request_timeout_for_split_regions(keys_count: usize) -> Duration {
     (SPLIT_REGIONS_REQUEST_TIMEOUT_PER_KEY * keys_count as u32)
         .max(Duration::from_secs(REQUEST_TIMEOUT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bucket_meta_convert() {
+        let keys: Vec<Vec<u8>> = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+        let mut bm1 = BucketMeta::default();
+        bm1.version = 1;
+        bm1.keys = keys.clone();
+
+        let meta = metapb::BucketMeta::from(&bm1);
+        assert_eq!(meta.get_version(), 1);
+        assert_eq!(meta.get_keys(), &keys);
+
+        let bm2 = BucketMeta::from(&meta);
+        assert_eq!(bm1.version, bm2.version);
+        assert_eq!(bm1.keys, bm2.keys);
+    }
 }
