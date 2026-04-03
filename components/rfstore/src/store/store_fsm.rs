@@ -1144,7 +1144,7 @@ impl StartupBatchState {
     #[inline]
     pub(crate) fn current_batch_has_all_peers_connected(&self) -> bool {
         let batch_size = self.current_batch_size();
-        batch_size > 0 && self.current_batch_connected_count() >= batch_size
+        self.current_batch.is_some() && self.current_batch_connected_count() >= batch_size
     }
 
     #[inline]
@@ -1255,8 +1255,15 @@ impl StartupBatchState {
         Self::batch_id_for(region_id, self.batch_count)
     }
 
+    #[inline]
+    fn current_batch_contains_peer(&self, region_id: u64) -> bool {
+        self.current_batch
+            .and_then(|batch_id| self.batches.get(batch_id))
+            .is_some_and(|batch| batch.contains(&region_id))
+    }
+
     pub(crate) fn mark_peer_connected(&mut self, region_id: u64) -> bool {
-        if !self.is_current_batch_peer(region_id) {
+        if !self.current_batch_contains_peer(region_id) {
             return false;
         }
         self.current_batch_connected_peers.insert(region_id)
