@@ -32,9 +32,7 @@ use txn_types::Key;
 
 use crate::{
     coprocessor::{
-        Error, ReqContext, RequestHandler, Result,
-        dag::TikvStorage,
-        scan_limiter::ScanLimiterRef,
+        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
     },
     storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
@@ -1941,9 +1939,7 @@ where
             }
             self.apply_exec_stats(&out);
 
-            if self.req.has_selection()
-                && !row_matches_selection(self.req.get_selection(), &row)?
-            {
+            if self.req.has_selection() && !row_matches_selection(self.req.get_selection(), &row)? {
                 apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
