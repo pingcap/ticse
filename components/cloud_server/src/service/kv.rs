@@ -890,11 +890,11 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     "stream_id" => stream_id,
                     "missing_request_secs" => missing_request_secs,
                     "request_count" => request_ids.len(),
-                    "inflight_requests" => request_stream_inflight_requests.load(Ordering::SeqCst)
+                    "inflight_requests" => request_stream_inflight_requests.load(Ordering::Relaxed)
                 );
             }
             let request_count = request_ids.len() as i64;
-            request_stream_inflight_requests.fetch_add(request_count, Ordering::SeqCst);
+            request_stream_inflight_requests.fetch_add(request_count, Ordering::Relaxed);
             GRPC_BATCH_COMMANDS_INFLIGHT_GAUGE.add(request_count);
             let requests: Vec<_> = req.take_requests().into();
             let queue = storage.get_readpool_queue_per_worker();
@@ -957,7 +957,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                             .post_send
                             .observe(response_ready_instant.saturating_elapsed().as_secs_f64());
                     }
-                    send_stream_inflight_requests.fetch_sub(request_count, Ordering::SeqCst);
+                    send_stream_inflight_requests.fetch_sub(request_count, Ordering::Relaxed);
                     GRPC_BATCH_COMMANDS_INFLIGHT_GAUGE.sub(request_count);
                 }
                 sink.close().await
@@ -965,7 +965,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             .await;
 
             let remaining_inflight_requests =
-                send_stream_inflight_requests.swap(0, Ordering::SeqCst);
+                send_stream_inflight_requests.swap(0, Ordering::Relaxed);
             if remaining_inflight_requests > 0 {
                 GRPC_BATCH_COMMANDS_INFLIGHT_GAUGE.sub(remaining_inflight_requests);
             }
@@ -1344,7 +1344,7 @@ fn response_batch_commands_request<F, T>(
         // will never reach the send loop, so inflight must be cleaned up here.
         let cleanup_inflight = || {
             if stream_inflight_requests
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     if count > 0 { Some(count - 1) } else { None }
                 })
                 .is_ok()
