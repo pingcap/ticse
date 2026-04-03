@@ -118,6 +118,7 @@ pub use self::{
     },
 };
 use self::{kv::SnapContext, test_util::latest_feature_gate};
+use self::metrics::{tls_maybe_take_read_stats, tls_merge_read_stats};
 use crate::{
     read_pool::{ReadPool, ReadPoolHandle},
     server::lock_manager::waiter_manager,
