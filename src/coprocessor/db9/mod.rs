@@ -2867,6 +2867,18 @@ fn extended_string_functions_match_server_semantics() {
         .unwrap(),
         StoredValue::Text("ab".to_owned())
     );
+    let substring_err = eval_substring_function(
+        "substring",
+        vec![
+            StoredValue::Text("abc".to_owned()),
+            StoredValue::Int32(2),
+            StoredValue::Int32(-1),
+        ],
+    )
+    .unwrap_err();
+    assert!(substring_err
+        .to_string()
+        .contains("negative substring length not allowed"));
     assert_eq!(
         eval_split_part_function(
             "split_part",
@@ -2962,6 +2974,18 @@ fn extended_string_functions_match_server_semantics() {
         .unwrap(),
         StoredValue::Text("aZabcdef".to_owned())
     );
+    let overlay_err = eval_overlay_function(
+        "overlay",
+        vec![
+            StoredValue::Text("abcdef".to_owned()),
+            StoredValue::Text("Z".to_owned()),
+            StoredValue::Int32(0),
+        ],
+    )
+    .unwrap_err();
+    assert!(overlay_err
+        .to_string()
+        .contains("negative substring length not allowed"));
     assert_eq!(
         eval_quote_ident_function(
             "quote_ident",
@@ -4507,6 +4531,13 @@ fn eval_substring_function(function_name: &str, args: Vec<StoredValue>) -> Resul
         Some(_) => None,
         None => None,
     };
+    if let Some(len) = len {
+        if len < 0 {
+            return Err(Error::Other(
+                "negative substring length not allowed".to_owned(),
+            ));
+        }
+    }
 
     let out = substring_text_positional(&text, start, len);
     Ok(StoredValue::Text(out))
@@ -7392,6 +7423,11 @@ fn eval_overlay_function(function_name: &str, args: Vec<StoredValue>) -> Result<
         Some(_) => return Ok(StoredValue::Null),
         None => None,
     };
+    if start <= 0 {
+        return Err(Error::Other(
+            "negative substring length not allowed".to_owned(),
+        ));
+    }
 
     let result = if start > 0 {
         let replacement_len = i64::try_from(placing.chars().count()).unwrap_or(i64::MAX);
