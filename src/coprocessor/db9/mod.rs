@@ -25,23 +25,23 @@ use serde::Deserialize;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{
-        scanner::{RangesScanner, RangesScannerOptions},
         FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
+        scanner::{RangesScanner, RangesScannerOptions},
     },
     util::convert_to_prefix_next,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
-    metrics::{ThrottleType, NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC},
+    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
     quota_limiter::QuotaLimiter,
 };
 use txn_types::Key;
 
 use crate::{
     coprocessor::{
-        dag::TikvStorage, scan_limiter::ScanLimiterRef, Error, ReqContext, RequestHandler, Result,
+        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
     },
-    storage::{txn::CloudStore, Snapshot, Statistics, Store},
+    storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
@@ -1196,9 +1196,10 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
 #[test]
 fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("unsupported DB9 codec_version 0, expected 1"));
+    assert!(
+        err.to_string()
+            .contains("unsupported DB9 codec_version 0, expected 1")
+    );
     validate_codec_version(1).unwrap();
 }
 
@@ -4231,11 +4232,53 @@ fn partial_aggregate_group_row_prepends_group_keys() {
 
 #[cfg(test)]
 #[test]
+fn partial_aggregate_group_row_prepends_composite_null_group_keys() {
+    let count_star_spec = test_db9_aggregate_spec("count", None, &[Db9TypeKind::Db9TypeKindInt64]);
+    let request = test_db9_grouped_aggregate_request(
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+        ],
+        vec![count_star_spec.clone()],
+    );
+    let mut states = vec![PartialAggregateState::new(&count_star_spec).unwrap()];
+    let row = StoredRow {
+        values: vec![StoredValue::Null, StoredValue::Int32(7)],
+    };
+    states[0].update(&count_star_spec, &row).unwrap();
+
+    let encoded = encode_partial_aggregate_group_row(
+        &request,
+        &[StoredValue::Null, StoredValue::Int32(7)],
+        states,
+    )
+    .unwrap();
+
+    assert_eq!(encoded.get_values().len(), 3);
+    assert!(encoded.get_values()[0].has_null_value());
+    assert_eq!(encoded.get_values()[1].get_int32_value(), 7);
+    assert_eq!(encoded.get_values()[2].get_int64_value(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn stored_group_key_encoding_distinguishes_composite_null_positions() {
+    let left = encode_stored_group_key(&[StoredValue::Null, StoredValue::Int32(7)]).unwrap();
+    let right = encode_stored_group_key(&[StoredValue::Int32(7), StoredValue::Null]).unwrap();
+    let other = encode_stored_group_key(&[StoredValue::Null, StoredValue::Int32(8)]).unwrap();
+
+    assert_ne!(left, right);
+    assert_ne!(left, other);
+}
+
+#[cfg(test)]
+#[test]
 fn stored_group_key_encoding_rejects_unsupported_types() {
     let err = encode_stored_group_key(&[StoredValue::Text("x".to_owned())]).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("GROUP BY key does not support TEXT"));
+    assert!(
+        err.to_string()
+            .contains("GROUP BY key does not support TEXT")
+    );
 }
 
 fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
