@@ -71,6 +71,8 @@ const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
 static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, regex::Regex>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
 
+const PG_VALID_REGEX_FLAGS: &str = "bcegimnpqstwx";
+
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
         return Err(Error::Other(format!(
@@ -1944,6 +1946,34 @@ fn regex_functions_support_basic_cases() {
             StoredValue::Text("b".to_owned()),
             StoredValue::Text("c".to_owned()),
         ])
+    );
+    assert_eq!(
+        eval_regex_predicate_function(
+            "__db9_regex_match",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text("[".to_owned()),
+            ],
+            false,
+            false,
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid regular expression: unclosed character class"
+    );
+    assert_eq!(
+        eval_regexp_replace_function(
+            "regexp_replace",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Text("x".to_owned()),
+                StoredValue::Text("z".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid regular expression option: \"z\""
     );
 }
 
@@ -5117,11 +5147,41 @@ fn get_or_compile_db9_regex(pattern: &str) -> Result<regex::Regex> {
     }
 
     let re = regex::Regex::new(pattern)
-        .map_err(|err| Error::Other(format!("Invalid regex pattern: {err}")))?;
+        .map_err(|err| Error::Other(invalid_regular_expression_message(&err)))?;
     if DB9_REGEX_CACHE.len() < MAX_DB9_REGEX_CACHE_SIZE {
         DB9_REGEX_CACHE.insert(pattern.to_owned(), re.clone());
     }
     Ok(re)
+}
+
+fn summarize_regex_error(err: &regex::Error) -> String {
+    let text = err.to_string();
+    let last_line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(text.as_str())
+        .trim();
+    last_line
+        .strip_prefix("error: ")
+        .unwrap_or(last_line)
+        .to_owned()
+}
+
+fn invalid_regular_expression_message(err: &regex::Error) -> String {
+    format!("invalid regular expression: {}", summarize_regex_error(err))
+}
+
+fn validate_pg_regex_flags(flags: &str) -> Result<()> {
+    for flag in flags.chars() {
+        if !PG_VALID_REGEX_FLAGS.contains(flag) {
+            return Err(Error::Other(format!(
+                "invalid regular expression option: \"{}\"",
+                flag.escape_default()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn regex_arg_text(value: StoredValue) -> Result<Option<String>> {
@@ -5553,6 +5613,7 @@ fn eval_bitwise_not_function(function_name: &str, args: Vec<StoredValue>) -> Res
 }
 
 fn build_db9_regex(pattern: String, flags: &str) -> Result<regex::Regex> {
+    validate_pg_regex_flags(flags)?;
     let pattern = if flags.contains('i') {
         format!("(?i){pattern}")
     } else {
