@@ -25,23 +25,23 @@ use serde::Deserialize;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{
-        scanner::{RangesScanner, RangesScannerOptions},
         FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
+        scanner::{RangesScanner, RangesScannerOptions},
     },
     util::convert_to_prefix_next,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
-    metrics::{ThrottleType, NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC},
+    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
     quota_limiter::QuotaLimiter,
 };
 use txn_types::Key;
 
 use crate::{
     coprocessor::{
-        dag::TikvStorage, scan_limiter::ScanLimiterRef, Error, ReqContext, RequestHandler, Result,
+        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
     },
-    storage::{txn::CloudStore, Snapshot, Statistics, Store},
+    storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
@@ -1196,9 +1196,10 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
 #[test]
 fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("unsupported DB9 codec_version 0, expected 1"));
+    assert!(
+        err.to_string()
+            .contains("unsupported DB9 codec_version 0, expected 1")
+    );
     validate_codec_version(1).unwrap();
 }
 
@@ -1800,6 +1801,83 @@ fn decode_function_supports_base64_hex_and_escape() {
         )
         .unwrap(),
         StoredValue::Bytes(vec![b'a', b'\\', 0xff])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn encoding_and_hashing_functions_preserve_pg_error_surface() {
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("zz".to_owned()),
+                StoredValue::Text("hex".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid hexadecimal digit: \"z\""
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("f".to_owned()),
+                StoredValue::Text("hex".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid hexadecimal data: odd number of digits"
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("***".to_owned()),
+                StoredValue::Text("base64".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid symbol \"*\" found while decoding base64 sequence"
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("QQ=".to_owned()),
+                StoredValue::Text("base64".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid base64 end sequence"
+    );
+    assert_eq!(
+        eval_encode_function(
+            "encode",
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Text("bogus".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "unrecognized encoding: \"bogus\""
+    );
+    assert_eq!(
+        eval_digest_function(
+            "digest",
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Text("bogus".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "Cannot use \"bogus\": No such hash algorithm"
     );
 }
 
@@ -2838,7 +2916,10 @@ fn extended_string_functions_match_server_semantics() {
     assert_eq!(
         eval_left_function(
             "left",
-            vec![StoredValue::Text("hello".to_owned()), StoredValue::Int32(-2)],
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Int32(-2)
+            ],
         )
         .unwrap(),
         StoredValue::Text("hel".to_owned())
@@ -2846,7 +2927,10 @@ fn extended_string_functions_match_server_semantics() {
     assert_eq!(
         eval_right_function(
             "right",
-            vec![StoredValue::Text("hello".to_owned()), StoredValue::Int64(-2)],
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Int64(-2)
+            ],
         )
         .unwrap(),
         StoredValue::Text("llo".to_owned())
@@ -2854,7 +2938,10 @@ fn extended_string_functions_match_server_semantics() {
     assert_eq!(
         eval_left_function(
             "left",
-            vec![StoredValue::Text("hello".to_owned()), StoredValue::Int32(-99)],
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Int32(-99)
+            ],
         )
         .unwrap(),
         StoredValue::Text(String::new())
@@ -2862,7 +2949,10 @@ fn extended_string_functions_match_server_semantics() {
     assert_eq!(
         eval_right_function(
             "right",
-            vec![StoredValue::Text("hello".to_owned()), StoredValue::Int32(-99)],
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Int32(-99)
+            ],
         )
         .unwrap(),
         StoredValue::Text(String::new())
@@ -2900,9 +2990,11 @@ fn extended_string_functions_match_server_semantics() {
         ],
     )
     .unwrap_err();
-    assert!(substring_err
-        .to_string()
-        .contains("negative substring length not allowed"));
+    assert!(
+        substring_err
+            .to_string()
+            .contains("negative substring length not allowed")
+    );
     assert_eq!(
         eval_split_part_function(
             "split_part",
@@ -3083,9 +3175,11 @@ fn extended_string_functions_match_server_semantics() {
         ],
     )
     .unwrap_err();
-    assert!(overlay_err
-        .to_string()
-        .contains("negative substring length not allowed"));
+    assert!(
+        overlay_err
+            .to_string()
+            .contains("negative substring length not allowed")
+    );
     assert_eq!(
         eval_quote_ident_function(
             "quote_ident",
@@ -4067,9 +4161,10 @@ fn partial_aggregate_group_row_prepends_group_keys() {
 #[test]
 fn stored_group_key_encoding_rejects_unsupported_types() {
     let err = encode_stored_group_key(&[StoredValue::Text("x".to_owned())]).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("GROUP BY key does not support TEXT"));
+    assert!(
+        err.to_string()
+            .contains("GROUP BY key does not support TEXT")
+    );
 }
 
 fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
@@ -4821,10 +4916,14 @@ fn chr_from_code(code: i64) -> Result<StoredValue> {
     }
 
     let codepoint = u32::try_from(code).map_err(|_| {
-        Error::Other(format!("requested character too large for encoding: {code}"))
+        Error::Other(format!(
+            "requested character too large for encoding: {code}"
+        ))
     })?;
     let ch = char::from_u32(codepoint).ok_or_else(|| {
-        Error::Other(format!("requested character too large for encoding: {code}"))
+        Error::Other(format!(
+            "requested character too large for encoding: {code}"
+        ))
     })?;
     Ok(StoredValue::Text(ch.to_string()))
 }
@@ -5992,6 +6091,57 @@ fn eval_sha256_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
     })
 }
 
+fn pg_quoted_symbol(ch: char) -> String {
+    format!("\"{}\"", ch.escape_default())
+}
+
+fn pg_quoted_symbol_str(value: &str) -> String {
+    format!("\"{}\"", value.escape_default())
+}
+
+fn pg_unknown_encoding_error(fmt: &str) -> Error {
+    Error::Other(format!(
+        "unrecognized encoding: {}",
+        pg_quoted_symbol_str(fmt)
+    ))
+}
+
+fn pg_unknown_digest_algorithm_error(algorithm: &str) -> Error {
+    Error::Other(format!(
+        "Cannot use {}: No such hash algorithm",
+        pg_quoted_symbol_str(algorithm)
+    ))
+}
+
+fn pg_decode_base64_error(err: base64::DecodeError) -> Error {
+    match err {
+        base64::DecodeError::InvalidByte(_, byte) => Error::Other(format!(
+            "invalid symbol {} found while decoding base64 sequence",
+            pg_quoted_symbol(char::from(byte))
+        )),
+        base64::DecodeError::InvalidLength
+        | base64::DecodeError::InvalidLastSymbol(_, _)
+        | base64::DecodeError::InvalidPadding => {
+            Error::Other("invalid base64 end sequence".to_owned())
+        }
+    }
+}
+
+fn pg_decode_hex_error(err: hex::FromHexError) -> Error {
+    match err {
+        hex::FromHexError::InvalidHexCharacter { c, .. } => Error::Other(format!(
+            "invalid hexadecimal digit: {}",
+            pg_quoted_symbol(c)
+        )),
+        hex::FromHexError::OddLength => {
+            Error::Other("invalid hexadecimal data: odd number of digits".to_owned())
+        }
+        hex::FromHexError::InvalidStringLength => {
+            Error::Other("invalid hexadecimal data: invalid string length".to_owned())
+        }
+    }
+}
+
 fn eval_encode_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     if args.len() != 2 {
         return Err(Error::Other(format!(
@@ -6021,10 +6171,7 @@ fn eval_encode_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
     } else if fmt.eq_ignore_ascii_case("escape") {
         bytea_encode_escape(&data)
     } else {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' received unrecognized encoding '{}'",
-            function_name, fmt
-        )));
+        return Err(pg_unknown_encoding_error(&fmt));
     };
     Ok(StoredValue::Text(out))
 }
@@ -6051,28 +6198,15 @@ fn eval_decode_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
     };
 
     let out = if fmt.eq_ignore_ascii_case("base64") {
-        base64::decode(data.as_bytes()).map_err(|err| {
-            Error::Other(format!(
-                "DB9 function '{}' received invalid base64 data: {err}",
-                function_name
-            ))
-        })?
+        base64::decode(data.as_bytes()).map_err(pg_decode_base64_error)?
     } else if fmt.eq_ignore_ascii_case("hex") {
         let trimmed = data.trim();
         let trimmed = trimmed.strip_prefix("\\x").unwrap_or(trimmed);
-        hex::decode(trimmed).map_err(|err| {
-            Error::Other(format!(
-                "DB9 function '{}' received invalid hex data: {err}",
-                function_name
-            ))
-        })?
+        hex::decode(trimmed).map_err(pg_decode_hex_error)?
     } else if fmt.eq_ignore_ascii_case("escape") {
         bytea_decode_escape(&data)?
     } else {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' received unrecognized encoding '{}'",
-            function_name, fmt
-        )));
+        return Err(pg_unknown_encoding_error(&fmt));
     };
     Ok(StoredValue::Bytes(out))
 }
@@ -6104,11 +6238,12 @@ fn eval_digest_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
     };
     let algorithm = match iter.next().unwrap() {
         StoredValue::Null => return Ok(StoredValue::Null),
-        StoredValue::Text(value) => value.trim().to_ascii_lowercase(),
-        other => stored_value_to_string(&other)?.trim().to_ascii_lowercase(),
+        StoredValue::Text(value) => value.trim().to_owned(),
+        other => stored_value_to_string(&other)?.trim().to_owned(),
     };
+    let algorithm_lower = algorithm.to_ascii_lowercase();
 
-    let digest = match algorithm.as_str() {
+    let digest = match algorithm_lower.as_str() {
         "md5" => md5::compute(&data).0.to_vec(),
         "sha1" => {
             use sha1::{Digest as Sha1Digest, Sha1};
@@ -6130,12 +6265,7 @@ fn eval_digest_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
             use sha2::{Digest, Sha512};
             Sha512::digest(&data).to_vec()
         }
-        other => {
-            return Err(Error::Other(format!(
-                "DB9 function '{}' received unsupported digest algorithm '{}'",
-                function_name, other
-            )));
-        }
+        _ => return Err(pg_unknown_digest_algorithm_error(&algorithm)),
     };
 
     Ok(StoredValue::Bytes(digest))
