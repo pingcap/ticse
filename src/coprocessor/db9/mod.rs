@@ -2047,6 +2047,40 @@ fn json_functions_support_basic_cases() {
         StoredValue::Text("30".to_owned())
     );
     assert_eq!(
+        eval_json_build_object_function(
+            "json_build_object",
+            vec![
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Int32(1),
+                StoredValue::Text("b".to_owned()),
+            ],
+            false,
+        )
+        .unwrap_err()
+        .to_string(),
+        "argument list must have even number of elements"
+    );
+    assert_eq!(
+        eval_json_build_object_function(
+            "json_build_object",
+            vec![StoredValue::Null, StoredValue::Int32(1)],
+            false,
+        )
+        .unwrap_err()
+        .to_string(),
+        "null value not allowed for object key"
+    );
+    assert_eq!(
+        eval_json_build_object_function(
+            "jsonb_build_object",
+            vec![StoredValue::Null, StoredValue::Int32(1)],
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "argument 1: key must not be null"
+    );
+    assert_eq!(
         eval_json_exists_any_function(
             "jsonb_exists_any",
             vec![
@@ -6645,26 +6679,26 @@ fn eval_json_typeof_function(function_name: &str, args: Vec<StoredValue>) -> Res
 }
 
 fn eval_json_build_object_function(
-    function_name: &str,
+    _function_name: &str,
     args: Vec<StoredValue>,
     jsonb_output: bool,
 ) -> Result<StoredValue> {
     if !args.len().is_multiple_of(2) {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' argument list must have even number of elements",
-            function_name
-        )));
+        return Err(Error::Other(
+            "argument list must have even number of elements".to_owned(),
+        ));
     }
 
     let mut object = serde_json::Map::new();
     let mut json_pairs = Vec::with_capacity(args.len() / 2);
     for (index, chunk) in args.chunks(2).enumerate() {
         if matches!(chunk[0], StoredValue::Null) {
-            return Err(Error::Other(format!(
-                "DB9 function '{}' argument {}: key must not be null",
-                function_name,
-                index * 2 + 1
-            )));
+            let message = if jsonb_output {
+                format!("argument {}: key must not be null", index * 2 + 1)
+            } else {
+                "null value not allowed for object key".to_owned()
+            };
+            return Err(Error::Other(message));
         }
 
         let key = match &chunk[0] {
