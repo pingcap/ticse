@@ -2107,6 +2107,45 @@ fn json_functions_support_basic_cases() {
         StoredValue::Jsonb("[1,2,42]".to_owned())
     );
     assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Text("{NULL}".to_owned()),
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "path element at position 1 is null"
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Array(vec![]),
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot set path in scalar"
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb("[1,2]".to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("x".to_owned())]),
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid input syntax for type integer: \"x\""
+    );
+    assert_eq!(
         eval_row_to_json_function(
             "row_to_json",
             vec![StoredValue::Array(vec![
