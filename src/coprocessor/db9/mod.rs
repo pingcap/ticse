@@ -1870,6 +1870,42 @@ fn encoding_and_hashing_functions_preserve_pg_error_surface() {
         "unrecognized encoding: \"bogus\""
     );
     assert_eq!(
+        eval_encode_function(
+            "encode",
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Text(" hex ".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "unrecognized encoding: \" hex \""
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("616263".to_owned()),
+                StoredValue::Text(" hex ".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "unrecognized encoding: \" hex \""
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("***".to_owned()),
+                StoredValue::Text(" BASE64 ".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "unrecognized encoding: \" BASE64 \""
+    );
+    assert_eq!(
         eval_digest_function(
             "digest",
             vec![
@@ -1880,6 +1916,18 @@ fn encoding_and_hashing_functions_preserve_pg_error_surface() {
         .unwrap_err()
         .to_string(),
         "Cannot use \"bogus\": No such hash algorithm"
+    );
+    assert_eq!(
+        eval_digest_function(
+            "digest",
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Text(" sha256 ".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "Cannot use \" sha256 \": No such hash algorithm"
     );
 }
 
@@ -6335,8 +6383,8 @@ fn eval_digest_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
     };
     let algorithm = match iter.next().unwrap() {
         StoredValue::Null => return Ok(StoredValue::Null),
-        StoredValue::Text(value) => value.trim().to_owned(),
-        other => stored_value_to_string(&other)?.trim().to_owned(),
+        StoredValue::Text(value) => value,
+        other => stored_value_to_string(&other)?,
     };
     let algorithm_lower = algorithm.to_ascii_lowercase();
 
