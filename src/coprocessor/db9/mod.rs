@@ -2443,6 +2443,22 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Array(vec![StoredValue::Int32(1)])
     );
     assert_eq!(
+        eval_array_to_string_function(
+            "array_to_string",
+            &[],
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Null,
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
         eval_string_to_array_function(
             "string_to_array",
             vec![
@@ -5823,6 +5839,7 @@ fn eval_array_to_string_function(
     };
     let delimiter = match iter.next().unwrap() {
         StoredValue::Text(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
         other => stored_value_to_string(&other)?,
     };
     let null_text = iter
