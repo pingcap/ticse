@@ -2844,6 +2844,30 @@ fn extended_string_functions_match_server_semantics() {
         StoredValue::Text(String::new())
     );
     assert_eq!(
+        eval_substring_function(
+            "substring",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Int32(0),
+                StoredValue::Int32(3),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("ab".to_owned())
+    );
+    assert_eq!(
+        eval_substring_function(
+            "substring",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Int32(-1),
+                StoredValue::Int32(4),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("ab".to_owned())
+    );
+    assert_eq!(
         eval_split_part_function(
             "split_part",
             vec![
@@ -2924,6 +2948,19 @@ fn extended_string_functions_match_server_semantics() {
         )
         .unwrap(),
         StoredValue::Text("2r1vo".to_owned())
+    );
+    assert_eq!(
+        eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Text("abcdef".to_owned()),
+                StoredValue::Text("Z".to_owned()),
+                StoredValue::Int32(2),
+                StoredValue::Int32(-1),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("aZabcdef".to_owned())
     );
     assert_eq!(
         eval_quote_ident_function(
@@ -4465,19 +4502,13 @@ fn eval_substring_function(function_name: &str, args: Vec<StoredValue>) -> Resul
     };
     let len = match for_value {
         Some(StoredValue::Null) => return Ok(StoredValue::Null),
-        Some(StoredValue::Int32(value)) => Some(value.max(0) as u64),
-        Some(StoredValue::Int64(value)) => Some(value.max(0) as u64),
+        Some(StoredValue::Int32(value)) => Some(i64::from(value)),
+        Some(StoredValue::Int64(value)) => Some(value),
         Some(_) => None,
         None => None,
     };
 
-    let start = start.saturating_sub(1) as usize;
-    let chars: Vec<char> = text.chars().collect();
-    let out = if let Some(len) = len {
-        chars.iter().skip(start).take(len as usize).collect()
-    } else {
-        chars.iter().skip(start).collect()
-    };
+    let out = substring_text_positional(&text, start, len);
     Ok(StoredValue::Text(out))
 }
 
@@ -4504,15 +4535,45 @@ fn eval_repeat_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
     Ok(StoredValue::Text(text.repeat(count)))
 }
 
-fn substring_position_arg(value: &StoredValue) -> Result<Option<u64>> {
+fn substring_position_arg(value: &StoredValue) -> Result<Option<i64>> {
     match value {
         StoredValue::Null => Ok(None),
-        StoredValue::Int32(value) => Ok(Some((*value).max(0) as u64)),
-        StoredValue::Int64(value) => Ok(Some((*value).max(0) as u64)),
+        StoredValue::Int32(value) => Ok(Some(i64::from(*value))),
+        StoredValue::Int64(value) => Ok(Some(*value)),
         StoredValue::Text(_) => Err(Error::Other(
             "DB9 substring regex mode is not supported yet".to_owned(),
         )),
         _ => Ok(Some(0)),
+    }
+}
+
+fn substring_text_positional(text: &str, start: i64, len: Option<i64>) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let start_idx = if start <= 1 {
+        0
+    } else {
+        usize::try_from(start.saturating_sub(1)).unwrap_or(usize::MAX)
+    };
+
+    match len {
+        Some(len) if len <= 0 => String::new(),
+        Some(len) if start <= 0 => {
+            let adjusted = len.saturating_add(start).saturating_sub(1);
+            if adjusted <= 0 {
+                String::new()
+            } else {
+                chars
+                    .iter()
+                    .take(usize::try_from(adjusted).unwrap_or(usize::MAX))
+                    .collect()
+            }
+        }
+        Some(len) => chars
+            .iter()
+            .skip(start_idx)
+            .take(usize::try_from(len).unwrap_or(usize::MAX))
+            .collect(),
+        None => chars.iter().skip(start_idx).collect(),
     }
 }
 
@@ -7325,24 +7386,37 @@ fn eval_overlay_function(function_name: &str, args: Vec<StoredValue>) -> Result<
         _ => return Ok(StoredValue::Null),
     };
     let count = match iter.next() {
-        Some(StoredValue::Int32(value)) => Some(i64::from(value.max(0))),
-        Some(StoredValue::Int64(value)) => Some(value.max(0)),
+        Some(StoredValue::Int32(value)) => Some(i64::from(value)),
+        Some(StoredValue::Int64(value)) => Some(value),
         Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(_) => return Ok(StoredValue::Null),
         None => None,
     };
 
-    let start = (start - 1).max(0) as usize;
-    let replacement_len = placing.chars().count();
-    let count = count
-        .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
-        .unwrap_or(replacement_len);
+    let result = if start > 0 {
+        let replacement_len = i64::try_from(placing.chars().count()).unwrap_or(i64::MAX);
+        let count = count.unwrap_or(replacement_len);
+        let prefix = substring_text_positional(&base, 1, Some(start.saturating_sub(1)));
+        let suffix = substring_text_positional(&base, start.saturating_add(count), None);
+        let mut result = String::with_capacity(prefix.len() + placing.len() + suffix.len());
+        result.push_str(&prefix);
+        result.push_str(&placing);
+        result.push_str(&suffix);
+        result
+    } else {
+        let start = usize::try_from(start.saturating_sub(1).max(0)).unwrap_or(usize::MAX);
+        let replacement_len = placing.chars().count();
+        let count = count
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(replacement_len);
 
-    let chars: Vec<char> = base.chars().collect();
-    let mut result = String::new();
-    result.extend(chars.iter().take(start));
-    result.push_str(&placing);
-    result.extend(chars.iter().skip(start.saturating_add(count)));
+        let chars: Vec<char> = base.chars().collect();
+        let mut result = String::new();
+        result.extend(chars.iter().take(start));
+        result.push_str(&placing);
+        result.extend(chars.iter().skip(start.saturating_add(count)));
+        result
+    };
     check_output_byte_size(result.len())?;
     Ok(StoredValue::Text(result))
 }
