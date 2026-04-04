@@ -1329,6 +1329,13 @@ fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
 }
 
 #[cfg(test)]
+fn test_db9_expr_with_type(return_type: Db9Type) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(return_type);
+    expr
+}
+
+#[cfg(test)]
 fn test_db9_text_const_expr(value: &str) -> Db9Expr {
     let mut expr = Db9Expr::default();
     expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
@@ -2366,6 +2373,16 @@ fn json_internal_operators_match_pg_text_outputs() {
 #[cfg(test)]
 #[test]
 fn array_functions_match_pg_edge_cases() {
+    let mut text_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    text_array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let text_array_expr = test_db9_expr_with_type(text_array_type);
+
+    let mut int_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    let mut nested_int_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    nested_int_array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
+    int_array_type.set_elem_type(nested_int_array_type);
+    let int_matrix_array_expr = test_db9_expr_with_type(int_array_type);
+
     assert_eq!(
         eval_array_position_function(
             "array_position",
@@ -2398,18 +2415,27 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)])
     );
     assert_eq!(
-        eval_array_length_function("array_length", vec![StoredValue::Array(vec![]), StoredValue::Int32(1)])
-            .unwrap(),
+        eval_array_length_function(
+            "array_length",
+            vec![StoredValue::Array(vec![]), StoredValue::Int32(1)]
+        )
+        .unwrap(),
         StoredValue::Null
     );
     assert_eq!(
-        eval_array_upper_function("array_upper", vec![StoredValue::Array(vec![]), StoredValue::Int32(1)])
-            .unwrap(),
+        eval_array_upper_function(
+            "array_upper",
+            vec![StoredValue::Array(vec![]), StoredValue::Int32(1)]
+        )
+        .unwrap(),
         StoredValue::Null
     );
     assert_eq!(
-        eval_array_lower_function("array_lower", vec![StoredValue::Array(vec![]), StoredValue::Int32(1)])
-            .unwrap(),
+        eval_array_lower_function(
+            "array_lower",
+            vec![StoredValue::Array(vec![]), StoredValue::Int32(1)]
+        )
+        .unwrap(),
         StoredValue::Null
     );
     let matrix = StoredValue::Array(vec![
@@ -2448,7 +2474,10 @@ fn array_functions_match_pg_edge_cases() {
     assert_eq!(
         eval_array_cat_function(
             "array_cat",
-            vec![StoredValue::Null, StoredValue::Array(vec![StoredValue::Int32(1)])],
+            vec![
+                StoredValue::Null,
+                StoredValue::Array(vec![StoredValue::Int32(1)])
+            ],
         )
         .unwrap(),
         StoredValue::Array(vec![StoredValue::Int32(1)])
@@ -2456,7 +2485,7 @@ fn array_functions_match_pg_edge_cases() {
     assert_eq!(
         eval_array_to_string_function(
             "array_to_string",
-            &[],
+            &[text_array_expr.clone()],
             vec![
                 StoredValue::Array(vec![
                     StoredValue::Text("a".to_owned()),
@@ -2468,6 +2497,37 @@ fn array_functions_match_pg_edge_cases() {
         )
         .unwrap(),
         StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_to_string_function(
+            "array_to_string",
+            &[int_matrix_array_expr.clone()],
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Text(",".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("1,2,3,4".to_owned())
+    );
+    assert_eq!(
+        eval_array_to_string_function(
+            "array_to_string",
+            &[int_matrix_array_expr],
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+                    StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(3)]),
+                ]),
+                StoredValue::Text(",".to_owned()),
+                StoredValue::Text("*".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("1,*,2,3".to_owned())
     );
     assert_eq!(
         eval_string_to_array_function(
@@ -5482,6 +5542,28 @@ fn array_cardinality(values: &[StoredValue]) -> i32 {
         .sum()
 }
 
+fn collect_array_to_string_parts(
+    values: &[StoredValue],
+    elem_type: &Db9Type,
+    null_text: &Option<String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    for value in values {
+        match value {
+            StoredValue::Array(inner) => {
+                collect_array_to_string_parts(inner, elem_type.get_elem_type(), null_text, parts)?
+            }
+            StoredValue::Null => {
+                if let Some(text) = null_text {
+                    parts.push(text.clone());
+                }
+            }
+            other => parts.push(stored_scalar_text(other, elem_type)?),
+        }
+    }
+    Ok(())
+}
+
 fn eval_make_array_function(args: Vec<StoredValue>) -> Result<StoredValue> {
     Ok(StoredValue::Array(args))
 }
@@ -5875,18 +5957,8 @@ fn eval_array_to_string_function(
         .transpose()?
         .flatten();
 
-    let parts = array
-        .into_iter()
-        .map(|value| match value {
-            StoredValue::Null => Ok(null_text.clone()),
-            other => stored_scalar_text(&other, elem_type).map(Some),
-        })
-        .filter_map(|value| match value {
-            Ok(Some(value)) => Some(Ok(value)),
-            Ok(None) => None,
-            Err(err) => Some(Err(err)),
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut parts = Vec::new();
+    collect_array_to_string_parts(&array, elem_type, &null_text, &mut parts)?;
     Ok(StoredValue::Text(parts.join(&delimiter)))
 }
 
