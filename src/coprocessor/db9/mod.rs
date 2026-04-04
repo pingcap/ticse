@@ -6264,8 +6264,8 @@ fn pg_decode_base64_error(err: base64::DecodeError) -> Error {
             "invalid symbol {} found while decoding base64 sequence",
             pg_quoted_symbol(char::from(byte))
         )),
-        base64::DecodeError::InvalidLength
-        | base64::DecodeError::InvalidLastSymbol(_, _)
+        base64::DecodeError::InvalidLength(_)
+        | base64::DecodeError::InvalidLastSymbol(..)
         | base64::DecodeError::InvalidPadding => {
             Error::Other("invalid base64 end sequence".to_owned())
         }
