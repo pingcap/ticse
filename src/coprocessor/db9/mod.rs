@@ -25,23 +25,23 @@ use serde::Deserialize;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{
-        FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
         scanner::{RangesScanner, RangesScannerOptions},
+        FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
     },
     util::convert_to_prefix_next,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
+    metrics::{ThrottleType, NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC},
     quota_limiter::QuotaLimiter,
 };
 use txn_types::Key;
 
 use crate::{
     coprocessor::{
-        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
+        dag::TikvStorage, scan_limiter::ScanLimiterRef, Error, ReqContext, RequestHandler, Result,
     },
-    storage::{Snapshot, Statistics, Store, txn::CloudStore},
+    storage::{txn::CloudStore, Snapshot, Statistics, Store},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
@@ -1196,10 +1196,9 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
 #[test]
 fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("unsupported DB9 codec_version 0, expected 1")
-    );
+    assert!(err
+        .to_string()
+        .contains("unsupported DB9 codec_version 0, expected 1"));
     validate_codec_version(1).unwrap();
 }
 
@@ -2191,7 +2190,26 @@ fn array_functions_match_pg_edge_cases() {
             ],
         )
         .unwrap(),
-        StoredValue::Array(vec![StoredValue::Text(String::new())])
+        StoredValue::Array(vec![])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![
+                StoredValue::Text(String::new()),
+                StoredValue::Text(String::new()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![StoredValue::Text(String::new()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![])
     );
 }
 
@@ -3818,10 +3836,9 @@ fn partial_aggregate_group_row_prepends_group_keys() {
 #[test]
 fn stored_group_key_encoding_rejects_unsupported_types() {
     let err = encode_stored_group_key(&[StoredValue::Text("x".to_owned())]).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("GROUP BY key does not support TEXT")
-    );
+    assert!(err
+        .to_string()
+        .contains("GROUP BY key does not support TEXT"));
 }
 
 fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
@@ -5555,6 +5572,9 @@ fn eval_string_to_array_function(
         StoredValue::Null => return Ok(StoredValue::Null),
         other => stored_value_to_string(&other)?,
     };
+    if text.is_empty() {
+        return Ok(StoredValue::Array(Vec::new()));
+    }
     let delimiter = match iter.next().unwrap() {
         StoredValue::Text(value) => Some(value),
         StoredValue::Null => None,
