@@ -2583,6 +2583,52 @@ fn array_functions_match_pg_edge_cases() {
         "cannot concatenate incompatible arrays\nDETAIL:  Arrays with differing element dimensions are not compatible for concatenation."
     );
     assert_eq!(
+        eval_array_append_function(
+            "array_append",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Int32(5),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "argument must be empty or one-dimensional array"
+    );
+    assert_eq!(
+        eval_array_prepend_function(
+            "array_prepend",
+            vec![
+                StoredValue::Int32(0),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "argument must be empty or one-dimensional array"
+    );
+    assert_eq!(
+        eval_array_append_function(
+            "array_append",
+            vec![StoredValue::Null, StoredValue::Int32(1)],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Int32(1)])
+    );
+    assert_eq!(
+        eval_array_prepend_function(
+            "array_prepend",
+            vec![StoredValue::Int32(1), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Int32(1)])
+    );
+    assert_eq!(
         eval_array_to_string_function(
             "array_to_string",
             &[text_array_expr.clone()],
@@ -5704,6 +5750,10 @@ fn array_cat_element_mismatch_error() -> Error {
     )
 }
 
+fn array_append_prepend_dimension_error() -> Error {
+    Error::Other("argument must be empty or one-dimensional array".to_owned())
+}
+
 fn collect_array_to_string_parts(
     values: &[StoredValue],
     elem_type: &Db9Type,
@@ -6074,6 +6124,9 @@ fn eval_array_append_function(function_name: &str, args: Vec<StoredValue>) -> Re
         StoredValue::Null => Vec::new(),
         _ => return Ok(StoredValue::Null),
     };
+    if array_is_multidimensional(&array) {
+        return Err(array_append_prepend_dimension_error());
+    }
     array.push(iter.next().unwrap());
     Ok(StoredValue::Array(array))
 }
@@ -6094,6 +6147,9 @@ fn eval_array_prepend_function(function_name: &str, args: Vec<StoredValue>) -> R
         StoredValue::Null => Vec::new(),
         _ => return Ok(StoredValue::Null),
     };
+    if array_is_multidimensional(&array) {
+        return Err(array_append_prepend_dimension_error());
+    }
     array.insert(0, value);
     Ok(StoredValue::Array(array))
 }
