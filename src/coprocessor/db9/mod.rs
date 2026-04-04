@@ -2412,6 +2412,24 @@ fn array_functions_match_pg_edge_cases() {
             .unwrap(),
         StoredValue::Null
     );
+    let matrix = StoredValue::Array(vec![
+        StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+        StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+    ]);
+    assert_eq!(
+        eval_array_length_function("array_length", vec![matrix.clone(), StoredValue::Int32(2)])
+            .unwrap(),
+        StoredValue::Int32(2)
+    );
+    assert_eq!(
+        eval_array_upper_function("array_upper", vec![matrix.clone(), StoredValue::Int32(2)])
+            .unwrap(),
+        StoredValue::Int32(2)
+    );
+    assert_eq!(
+        eval_array_lower_function("array_lower", vec![matrix, StoredValue::Int32(2)]).unwrap(),
+        StoredValue::Int32(1)
+    );
     assert_eq!(
         eval_array_cat_function("array_cat", vec![StoredValue::Null, StoredValue::Null]).unwrap(),
         StoredValue::Null
@@ -5412,6 +5430,21 @@ fn array_dimension_arg(value: Option<StoredValue>) -> Option<i32> {
     }
 }
 
+fn array_dimension_len(values: &[StoredValue], dim: i32) -> Option<i32> {
+    if dim < 1 || values.is_empty() {
+        return None;
+    }
+    if dim == 1 {
+        return i32::try_from(values.len()).ok();
+    }
+    let nested = values.iter().find_map(|value| match value {
+        StoredValue::Array(inner) => Some(inner.as_slice()),
+        StoredValue::Null => None,
+        _ => None,
+    })?;
+    array_dimension_len(nested, dim - 1)
+}
+
 fn eval_make_array_function(args: Vec<StoredValue>) -> Result<StoredValue> {
     Ok(StoredValue::Array(args))
 }
@@ -5585,11 +5618,7 @@ fn eval_array_length_function(function_name: &str, args: Vec<StoredValue>) -> Re
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    if dim == 1 && !array.is_empty() {
-        Ok(StoredValue::Int32(array.len() as i32))
-    } else {
-        Ok(StoredValue::Null)
-    }
+    Ok(array_dimension_len(&array, dim).map_or(StoredValue::Null, StoredValue::Int32))
 }
 
 fn eval_array_upper_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -5610,11 +5639,7 @@ fn eval_array_upper_function(function_name: &str, args: Vec<StoredValue>) -> Res
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    if dim == 1 && !array.is_empty() {
-        Ok(StoredValue::Int32(array.len() as i32))
-    } else {
-        Ok(StoredValue::Null)
-    }
+    Ok(array_dimension_len(&array, dim).map_or(StoredValue::Null, StoredValue::Int32))
 }
 
 fn eval_array_lower_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -5635,7 +5660,7 @@ fn eval_array_lower_function(function_name: &str, args: Vec<StoredValue>) -> Res
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    if dim == 1 && !array.is_empty() {
+    if array_dimension_len(&array, dim).is_some() {
         Ok(StoredValue::Int32(1))
     } else {
         Ok(StoredValue::Null)
