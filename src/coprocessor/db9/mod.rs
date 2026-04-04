@@ -3010,6 +3010,28 @@ fn extended_string_functions_match_server_semantics() {
         StoredValue::Null
     );
     assert_eq!(
+        eval_chr_function("chr", vec![StoredValue::Int32(65)]).unwrap(),
+        StoredValue::Text("A".to_owned())
+    );
+    assert_eq!(
+        eval_chr_function("chr", vec![StoredValue::Int32(0)])
+            .unwrap_err()
+            .to_string(),
+        "null character not permitted"
+    );
+    assert_eq!(
+        eval_chr_function("chr", vec![StoredValue::Int32(-1)])
+            .unwrap_err()
+            .to_string(),
+        "character number must be positive"
+    );
+    assert_eq!(
+        eval_chr_function("chr", vec![StoredValue::Int64(1_114_112)])
+            .unwrap_err()
+            .to_string(),
+        "requested character too large for encoding: 1114112"
+    );
+    assert_eq!(
         eval_strpos_function(
             "strpos",
             vec![StoredValue::Text("banana".to_owned()), StoredValue::Null],
@@ -4784,14 +4806,27 @@ fn eval_ascii_function(function_name: &str, args: Vec<StoredValue>) -> Result<St
 
 fn eval_chr_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     eval_unary_function(function_name, args, |value| match value {
-        StoredValue::Int32(code) => char::from_u32(code as u32)
-            .map(|ch| StoredValue::Text(ch.to_string()))
-            .ok_or_else(|| Error::Other(format!("Invalid character code: {code}"))),
-        StoredValue::Int64(code) => char::from_u32(code as u32)
-            .map(|ch| StoredValue::Text(ch.to_string()))
-            .ok_or_else(|| Error::Other(format!("Invalid character code: {code}"))),
+        StoredValue::Int32(code) => chr_from_code(i64::from(code)),
+        StoredValue::Int64(code) => chr_from_code(code),
         _ => Ok(StoredValue::Null),
     })
+}
+
+fn chr_from_code(code: i64) -> Result<StoredValue> {
+    if code < 0 {
+        return Err(Error::Other("character number must be positive".to_owned()));
+    }
+    if code == 0 {
+        return Err(Error::Other("null character not permitted".to_owned()));
+    }
+
+    let codepoint = u32::try_from(code).map_err(|_| {
+        Error::Other(format!("requested character too large for encoding: {code}"))
+    })?;
+    let ch = char::from_u32(codepoint).ok_or_else(|| {
+        Error::Other(format!("requested character too large for encoding: {code}"))
+    })?;
+    Ok(StoredValue::Text(ch.to_string()))
 }
 
 fn eval_split_part_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
