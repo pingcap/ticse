@@ -2047,6 +2047,32 @@ fn json_functions_support_basic_cases() {
         StoredValue::Text("30".to_owned())
     );
     assert_eq!(
+        eval_json_array_length_function(
+            "jsonb_array_length",
+            vec![StoredValue::Jsonb("[1,2,3]".to_owned())],
+        )
+        .unwrap(),
+        StoredValue::Int32(3)
+    );
+    assert_eq!(
+        eval_json_array_length_function(
+            "jsonb_array_length",
+            vec![StoredValue::Jsonb(r#"{"a":1}"#.to_owned())],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot get array length of a non-array"
+    );
+    assert_eq!(
+        eval_json_array_length_function(
+            "jsonb_array_length",
+            vec![StoredValue::Jsonb("1".to_owned())],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot get array length of a scalar"
+    );
+    assert_eq!(
         eval_json_build_object_function(
             "json_build_object",
             vec![
@@ -6756,10 +6782,12 @@ fn eval_json_array_length_function(
     })?;
     match json_value {
         serde_json::Value::Array(values) => Ok(StoredValue::Int32(values.len() as i32)),
-        _ => Err(Error::Other(format!(
-            "DB9 function '{}' cannot get array length of a non-array",
-            function_name
-        ))),
+        serde_json::Value::Object(_) => Err(Error::Other(
+            "cannot get array length of a non-array".to_owned(),
+        )),
+        _ => Err(Error::Other(
+            "cannot get array length of a scalar".to_owned(),
+        )),
     }
 }
 
