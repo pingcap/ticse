@@ -2403,6 +2403,53 @@ fn array_functions_match_pg_edge_cases() {
             "array_position",
             vec![
                 StoredValue::Array(vec![
+                    StoredValue::Int32(1),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(1),
+                    StoredValue::Int32(2),
+                ]),
+                StoredValue::Int32(2),
+                StoredValue::Int32(3),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Int32(4)
+    );
+    assert_eq!(
+        eval_array_position_function(
+            "array_position",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Int32(1),
+                    StoredValue::Int32(2),
+                    StoredValue::Null,
+                    StoredValue::Int32(2),
+                ]),
+                StoredValue::Null,
+                StoredValue::Int32(3),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Int32(3)
+    );
+    assert_eq!(
+        eval_array_position_function(
+            "array_position",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                StoredValue::Int32(2),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "initial position must not be null"
+    );
+    assert_eq!(
+        eval_array_position_function(
+            "array_position",
+            vec![
+                StoredValue::Array(vec![
                     StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
                     StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
                 ]),
@@ -6009,7 +6056,7 @@ fn eval_array_position_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
-    if args.len() != 2 {
+    if !(2..=3).contains(&args.len()) {
         return Err(Error::Other(format!(
             "DB9 function '{}' expects 2 args, got {}",
             function_name,
@@ -6029,7 +6076,15 @@ fn eval_array_position_function(
         ));
     }
     let needle = iter.next().unwrap();
-    for (index, value) in array.iter().enumerate() {
+    let start = match iter.next() {
+        Some(StoredValue::Null) => {
+            return Err(Error::Other("initial position must not be null".to_owned()));
+        }
+        Some(StoredValue::Int32(start)) => start.max(1) as usize,
+        Some(StoredValue::Int64(start)) => start.max(1) as usize,
+        _ => 1,
+    };
+    for (index, value) in array.iter().enumerate().skip(start.saturating_sub(1)) {
         if array_element_matches(value, &needle)? {
             return Ok(StoredValue::Int32((index + 1) as i32));
         }
