@@ -2513,6 +2513,76 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Array(vec![StoredValue::Int32(1)])
     );
     assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                    StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
+                ]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+            StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
+        ])
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+            StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
+        ])
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Int32(1),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(3),
+                ]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(4), StoredValue::Int32(5)]),
+                    StoredValue::Array(vec![StoredValue::Int32(6), StoredValue::Int32(7)]),
+                ]),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot concatenate incompatible arrays\nDETAIL:  Arrays with differing dimensions are not compatible for concatenation."
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![StoredValue::Array(vec![
+                    StoredValue::Int32(1),
+                    StoredValue::Int32(2),
+                ])]),
+                StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Int32(3)])]),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot concatenate incompatible arrays\nDETAIL:  Arrays with differing element dimensions are not compatible for concatenation."
+    );
+    assert_eq!(
         eval_array_to_string_function(
             "array_to_string",
             &[text_array_expr.clone()],
@@ -5572,10 +5642,66 @@ fn array_cardinality(values: &[StoredValue]) -> i32 {
         .sum()
 }
 
+fn array_shape(values: &[StoredValue]) -> Result<Vec<usize>> {
+    let mut child_shape: Option<Vec<usize>> = None;
+    let mut saw_array = false;
+    let mut saw_scalar = false;
+    for value in values {
+        match value {
+            StoredValue::Array(inner) => {
+                saw_array = true;
+                let shape = array_shape(inner)?;
+                if let Some(existing) = &child_shape {
+                    if existing != &shape {
+                        return Err(array_cat_element_mismatch_error());
+                    }
+                } else {
+                    child_shape = Some(shape);
+                }
+            }
+            _ => saw_scalar = true,
+        }
+    }
+
+    if saw_array && saw_scalar {
+        return Err(array_cat_element_mismatch_error());
+    }
+
+    let mut shape = vec![values.len()];
+    if let Some(child_shape) = child_shape {
+        shape.extend(child_shape);
+    }
+    Ok(shape)
+}
+
 fn array_is_multidimensional(values: &[StoredValue]) -> bool {
     values
         .iter()
         .any(|value| matches!(value, StoredValue::Array(_)))
+}
+
+fn array_cat_error(detail: String) -> Error {
+    Error::Other(format!(
+        "cannot concatenate incompatible arrays\nDETAIL:  {detail}"
+    ))
+}
+
+fn array_cat_rank_mismatch_error(left_rank: usize, right_rank: usize) -> Error {
+    array_cat_error(format!(
+        "Arrays of {left_rank} and {right_rank} dimensions are not compatible for concatenation."
+    ))
+}
+
+fn array_cat_dimension_mismatch_error() -> Error {
+    array_cat_error(
+        "Arrays with differing dimensions are not compatible for concatenation.".to_owned(),
+    )
+}
+
+fn array_cat_element_mismatch_error() -> Error {
+    array_cat_error(
+        "Arrays with differing element dimensions are not compatible for concatenation.".to_owned(),
+    )
 }
 
 fn collect_array_to_string_parts(
@@ -5870,22 +5996,67 @@ fn eval_array_cat_function(function_name: &str, args: Vec<StoredValue>) -> Resul
         )));
     }
 
-    let mut saw_non_null_array = false;
-    let mut result = Vec::new();
-    for arg in args {
-        match arg {
-            StoredValue::Array(values) => {
-                saw_non_null_array = true;
-                result.extend(values)
-            }
-            StoredValue::Null => {}
-            _ => return Ok(StoredValue::Null),
+    let mut iter = args.into_iter();
+    let left = match iter.next().unwrap() {
+        StoredValue::Array(values) => Some(values),
+        StoredValue::Null => None,
+        _ => return Ok(StoredValue::Null),
+    };
+    let right = match iter.next().unwrap() {
+        StoredValue::Array(values) => Some(values),
+        StoredValue::Null => None,
+        _ => return Ok(StoredValue::Null),
+    };
+
+    match (left, right) {
+        (None, None) => Ok(StoredValue::Null),
+        (None, Some(values)) | (Some(values), None) => Ok(StoredValue::Array(values)),
+        (Some(left), Some(right)) => array_cat_arrays(left, right).map(StoredValue::Array),
+    }
+}
+
+fn array_cat_arrays(left: Vec<StoredValue>, right: Vec<StoredValue>) -> Result<Vec<StoredValue>> {
+    if array_cardinality(&left) == 0 {
+        return Ok(right);
+    }
+    if array_cardinality(&right) == 0 {
+        return Ok(left);
+    }
+
+    let left_shape = array_shape(&left)?;
+    let right_shape = array_shape(&right)?;
+    let left_rank = left_shape.len();
+    let right_rank = right_shape.len();
+
+    if left_rank == right_rank {
+        if left_shape[1..] != right_shape[1..] {
+            return Err(array_cat_element_mismatch_error());
         }
+        let mut result = left;
+        result.extend(right);
+        return Ok(result);
     }
-    if !saw_non_null_array && result.is_empty() {
-        return Ok(StoredValue::Null);
+
+    if left_rank + 1 == right_rank {
+        if left_shape != right_shape[1..] {
+            return Err(array_cat_dimension_mismatch_error());
+        }
+        let mut result = Vec::with_capacity(right.len() + 1);
+        result.push(StoredValue::Array(left));
+        result.extend(right);
+        return Ok(result);
     }
-    Ok(StoredValue::Array(result))
+
+    if right_rank + 1 == left_rank {
+        if right_shape != left_shape[1..] {
+            return Err(array_cat_dimension_mismatch_error());
+        }
+        let mut result = left;
+        result.push(StoredValue::Array(right));
+        return Ok(result);
+    }
+
+    Err(array_cat_rank_mismatch_error(left_rank, right_rank))
 }
 
 fn eval_array_append_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
