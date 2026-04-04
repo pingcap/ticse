@@ -2905,6 +2905,9 @@ fn extended_math_functions_match_server_semantics() {
         eval_mod_function("mod", vec![StoredValue::Int64(27), StoredValue::Int64(4)]).unwrap(),
         StoredValue::Int64(3)
     );
+    let err =
+        eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();
+    assert!(err.to_string().contains("division by zero"));
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
         StoredValue::Float64(-1.0)
@@ -7452,6 +7455,11 @@ fn eval_mod_function(function_name: &str, args: Vec<StoredValue>) -> Result<Stor
     let right = iter.next().unwrap();
 
     match (left, right) {
+        (StoredValue::Int32(_), StoredValue::Int32(0))
+        | (StoredValue::Int64(_), StoredValue::Int64(0))
+        | (StoredValue::Float64(_), StoredValue::Float64(0.0)) => {
+            Err(Error::Other("division by zero".to_owned()))
+        }
         (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => {
             Ok(StoredValue::Int32(left % right))
         }
