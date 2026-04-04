@@ -2812,6 +2812,38 @@ fn extended_string_functions_match_server_semantics() {
         StoredValue::Text("Hello-World".to_owned())
     );
     assert_eq!(
+        eval_left_function(
+            "left",
+            vec![StoredValue::Text("hello".to_owned()), StoredValue::Int32(-2)],
+        )
+        .unwrap(),
+        StoredValue::Text("hel".to_owned())
+    );
+    assert_eq!(
+        eval_right_function(
+            "right",
+            vec![StoredValue::Text("hello".to_owned()), StoredValue::Int64(-2)],
+        )
+        .unwrap(),
+        StoredValue::Text("llo".to_owned())
+    );
+    assert_eq!(
+        eval_left_function(
+            "left",
+            vec![StoredValue::Text("hello".to_owned()), StoredValue::Int32(-99)],
+        )
+        .unwrap(),
+        StoredValue::Text(String::new())
+    );
+    assert_eq!(
+        eval_right_function(
+            "right",
+            vec![StoredValue::Text("hello".to_owned()), StoredValue::Int32(-99)],
+        )
+        .unwrap(),
+        StoredValue::Text(String::new())
+    );
+    assert_eq!(
         eval_split_part_function(
             "split_part",
             vec![
@@ -4254,12 +4286,21 @@ fn eval_left_function(function_name: &str, args: Vec<StoredValue>) -> Result<Sto
         return Ok(StoredValue::Null);
     };
     let len = match iter.next().unwrap() {
-        StoredValue::Int32(value) => value.max(0) as usize,
-        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        StoredValue::Int32(value) => i64::from(value),
+        StoredValue::Int64(value) => value,
         _ => return Ok(StoredValue::Null),
     };
+    let chars: Vec<char> = text.chars().collect();
+    let result = if len >= 0 {
+        let keep = usize::try_from(len).unwrap_or(usize::MAX).min(chars.len());
+        chars[..keep].iter().collect()
+    } else {
+        let trim = usize::try_from(len.unsigned_abs()).unwrap_or(usize::MAX);
+        let keep = chars.len().saturating_sub(trim);
+        chars[..keep].iter().collect()
+    };
 
-    Ok(StoredValue::Text(text.chars().take(len).collect()))
+    Ok(StoredValue::Text(result))
 }
 
 fn eval_right_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -4276,13 +4317,20 @@ fn eval_right_function(function_name: &str, args: Vec<StoredValue>) -> Result<St
         return Ok(StoredValue::Null);
     };
     let len = match iter.next().unwrap() {
-        StoredValue::Int32(value) => value.max(0) as usize,
-        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        StoredValue::Int32(value) => i64::from(value),
+        StoredValue::Int64(value) => value,
         _ => return Ok(StoredValue::Null),
     };
 
     let chars: Vec<char> = text.chars().collect();
-    let start = chars.len().saturating_sub(len);
+    let start = if len >= 0 {
+        let keep = usize::try_from(len).unwrap_or(usize::MAX);
+        chars.len().saturating_sub(keep)
+    } else {
+        usize::try_from(len.unsigned_abs())
+            .unwrap_or(usize::MAX)
+            .min(chars.len())
+    };
     Ok(StoredValue::Text(chars[start..].iter().collect()))
 }
 
