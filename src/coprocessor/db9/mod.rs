@@ -2897,6 +2897,42 @@ fn extended_string_functions_match_server_semantics() {
         StoredValue::Null
     );
     assert_eq!(
+        eval_trim_function(
+            "trim",
+            vec![StoredValue::Text("\tBravo\t".to_owned())],
+            TrimSide::Both,
+        )
+        .unwrap(),
+        StoredValue::Text("\tBravo\t".to_owned())
+    );
+    assert_eq!(
+        eval_trim_function(
+            "ltrim",
+            vec![StoredValue::Text("\tBravo".to_owned())],
+            TrimSide::Leading,
+        )
+        .unwrap(),
+        StoredValue::Text("\tBravo".to_owned())
+    );
+    assert_eq!(
+        eval_trim_function(
+            "rtrim",
+            vec![StoredValue::Text("Bravo\t".to_owned())],
+            TrimSide::Trailing,
+        )
+        .unwrap(),
+        StoredValue::Text("Bravo\t".to_owned())
+    );
+    assert_eq!(
+        eval_trim_function(
+            "trim",
+            vec![StoredValue::Text(" Bravo ".to_owned())],
+            TrimSide::Both,
+        )
+        .unwrap(),
+        StoredValue::Text("Bravo".to_owned())
+    );
+    assert_eq!(
         eval_replace_function(
             "replace",
             vec![
@@ -4628,9 +4664,9 @@ fn eval_trim_function(
         (TrimSide::Trailing, Some(char_set)) => {
             text.trim_end_matches(|c| char_set.contains(&c)).to_owned()
         }
-        (TrimSide::Both, None) => text.trim().to_owned(),
-        (TrimSide::Leading, None) => text.trim_start().to_owned(),
-        (TrimSide::Trailing, None) => text.trim_end().to_owned(),
+        (TrimSide::Both, None) => text.trim_matches(' ').to_owned(),
+        (TrimSide::Leading, None) => text.trim_start_matches(' ').to_owned(),
+        (TrimSide::Trailing, None) => text.trim_end_matches(' ').to_owned(),
     };
 
     Ok(StoredValue::Text(trimmed))
