@@ -2807,6 +2807,30 @@ fn extended_string_functions_match_server_semantics() {
         StoredValue::Text("Br_o".to_owned())
     );
     assert_eq!(
+        eval_replace_function(
+            "replace",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Null,
+                StoredValue::Text("_".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_replace_function(
+            "replace",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Text("av".to_owned()),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
         eval_initcap_function("initcap", vec![StoredValue::Text("hello-world".to_owned())],)
             .unwrap(),
         StoredValue::Text("Hello-World".to_owned())
@@ -2960,6 +2984,60 @@ fn extended_string_functions_match_server_semantics() {
         )
         .unwrap(),
         StoredValue::Text("2r1vo".to_owned())
+    );
+    assert_eq!(
+        eval_translate_function(
+            "translate",
+            vec![
+                StoredValue::Text("bravo".to_owned()),
+                StoredValue::Null,
+                StoredValue::Text("12".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_translate_function(
+            "translate",
+            vec![
+                StoredValue::Text("bravo".to_owned()),
+                StoredValue::Text("ab".to_owned()),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_strpos_function(
+            "strpos",
+            vec![StoredValue::Text("banana".to_owned()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_trim_function(
+            "btrim",
+            vec![StoredValue::Text("xyBravo".to_owned()), StoredValue::Null],
+            TrimSide::Both,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_pad_function(
+            "lpad",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Int32(8),
+                StoredValue::Null,
+            ],
+            PadSide::Left,
+        )
+        .unwrap(),
+        StoredValue::Null
     );
     assert_eq!(
         eval_overlay_function(
@@ -4464,6 +4542,7 @@ fn eval_pad_function(
         _ => return Ok(StoredValue::Null),
     };
     let fill = match iter.next() {
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(StoredValue::Text(value)) => value,
         _ => " ".to_owned(),
     };
@@ -4650,10 +4729,12 @@ fn eval_replace_function(function_name: &str, args: Vec<StoredValue>) -> Result<
         return Ok(StoredValue::Null);
     };
     let from = match iter.next().unwrap() {
+        StoredValue::Null => return Ok(StoredValue::Null),
         StoredValue::Text(value) => value,
         _ => return Ok(StoredValue::Text(text)),
     };
     let to = match iter.next().unwrap() {
+        StoredValue::Null => return Ok(StoredValue::Null),
         StoredValue::Text(value) => value,
         _ => String::new(),
     };
@@ -4778,10 +4859,12 @@ fn eval_translate_function(function_name: &str, args: Vec<StoredValue>) -> Resul
         return Ok(StoredValue::Null);
     };
     let from = match iter.next().unwrap() {
+        StoredValue::Null => return Ok(StoredValue::Null),
         StoredValue::Text(value) => value,
         _ => return Ok(StoredValue::Text(text)),
     };
     let to = match iter.next().unwrap() {
+        StoredValue::Null => return Ok(StoredValue::Null),
         StoredValue::Text(value) => value,
         _ => String::new(),
     };
