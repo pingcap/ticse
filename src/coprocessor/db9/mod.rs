@@ -2431,6 +2431,17 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Int32(1)
     );
     assert_eq!(
+        eval_cardinality_function(
+            "cardinality",
+            vec![StoredValue::Array(vec![
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+            ])],
+        )
+        .unwrap(),
+        StoredValue::Int32(4)
+    );
+    assert_eq!(
         eval_array_cat_function("array_cat", vec![StoredValue::Null, StoredValue::Null]).unwrap(),
         StoredValue::Null
     );
@@ -5461,6 +5472,16 @@ fn array_dimension_len(values: &[StoredValue], dim: i32) -> Option<i32> {
     array_dimension_len(nested, dim - 1)
 }
 
+fn array_cardinality(values: &[StoredValue]) -> i32 {
+    values
+        .iter()
+        .map(|value| match value {
+            StoredValue::Array(inner) => array_cardinality(inner),
+            _ => 1,
+        })
+        .sum()
+}
+
 fn eval_make_array_function(args: Vec<StoredValue>) -> Result<StoredValue> {
     Ok(StoredValue::Array(args))
 }
@@ -5685,7 +5706,7 @@ fn eval_array_lower_function(function_name: &str, args: Vec<StoredValue>) -> Res
 
 fn eval_cardinality_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
     eval_unary_function(function_name, args, |value| match value {
-        StoredValue::Array(values) => Ok(StoredValue::Int32(values.len() as i32)),
+        StoredValue::Array(values) => Ok(StoredValue::Int32(array_cardinality(&values))),
         _ => Ok(StoredValue::Null),
     })
 }
