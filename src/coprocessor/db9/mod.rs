@@ -25,23 +25,23 @@ use serde::Deserialize;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{
-        FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
         scanner::{RangesScanner, RangesScannerOptions},
+        FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
     },
     util::convert_to_prefix_next,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
+    metrics::{ThrottleType, NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC},
     quota_limiter::QuotaLimiter,
 };
 use txn_types::Key;
 
 use crate::{
     coprocessor::{
-        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
+        dag::TikvStorage, scan_limiter::ScanLimiterRef, Error, ReqContext, RequestHandler, Result,
     },
-    storage::{Snapshot, Statistics, Store, txn::CloudStore},
+    storage::{txn::CloudStore, Snapshot, Statistics, Store},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
@@ -70,8 +70,6 @@ const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
 
 static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, regex::Regex>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
-
-const PG_VALID_REGEX_FLAGS: &str = "bcegimnpqstwx";
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
@@ -1198,10 +1196,9 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
 #[test]
 fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("unsupported DB9 codec_version 0, expected 1")
-    );
+    assert!(err
+        .to_string()
+        .contains("unsupported DB9 codec_version 0, expected 1"));
     validate_codec_version(1).unwrap();
 }
 
@@ -2007,7 +2004,7 @@ fn regex_functions_support_basic_cases() {
         )
         .unwrap_err()
         .to_string(),
-        "invalid regular expression: unclosed character class"
+        "invalid regular expression: brackets [] not balanced"
     );
     assert_eq!(
         eval_regexp_replace_function(
@@ -2022,6 +2019,79 @@ fn regex_functions_support_basic_cases() {
         .unwrap_err()
         .to_string(),
         "invalid regular expression option: \"z\""
+    );
+    assert_eq!(
+        eval_regexp_replace_function(
+            "regexp_replace",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text("([".to_owned()),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_regexp_replace_function(
+            "regexp_replace",
+            vec![
+                StoredValue::Text("Ab".to_owned()),
+                StoredValue::Text("a b".to_owned()),
+                StoredValue::Text("X".to_owned()),
+                StoredValue::Text("ix".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("X".to_owned())
+    );
+    assert_eq!(
+        eval_regexp_split_to_array_function(
+            "regexp_split_to_array",
+            vec![StoredValue::Text("a,b".to_owned()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_regexp_split_to_array_function(
+            "regexp_split_to_array",
+            vec![
+                StoredValue::Text("a,b".to_owned()),
+                StoredValue::Text("([".to_owned()),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_regexp_split_to_array_function(
+            "regexp_split_to_array",
+            vec![
+                StoredValue::Text("Ab".to_owned()),
+                StoredValue::Text("a b".to_owned()),
+                StoredValue::Text("ix".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Text(String::new()),
+            StoredValue::Text(String::new()),
+        ])
+    );
+    assert_eq!(
+        eval_regexp_split_to_array_function(
+            "regexp_split_to_array",
+            vec![
+                StoredValue::Text("ab".to_owned()),
+                StoredValue::Text("a b".to_owned()),
+                StoredValue::Text("g".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "regexp_split_to_array() does not support the \"global\" option"
     );
 }
 
@@ -3104,11 +3174,9 @@ fn extended_string_functions_match_server_semantics() {
         ],
     )
     .unwrap_err();
-    assert!(
-        substring_err
-            .to_string()
-            .contains("negative substring length not allowed")
-    );
+    assert!(substring_err
+        .to_string()
+        .contains("negative substring length not allowed"));
     assert_eq!(
         eval_split_part_function(
             "split_part",
@@ -3289,11 +3357,9 @@ fn extended_string_functions_match_server_semantics() {
         ],
     )
     .unwrap_err();
-    assert!(
-        overlay_err
-            .to_string()
-            .contains("negative substring length not allowed")
-    );
+    assert!(overlay_err
+        .to_string()
+        .contains("negative substring length not allowed"));
     assert_eq!(
         eval_quote_ident_function(
             "quote_ident",
@@ -4275,10 +4341,9 @@ fn partial_aggregate_group_row_prepends_group_keys() {
 #[test]
 fn stored_group_key_encoding_rejects_unsupported_types() {
     let err = encode_stored_group_key(&[StoredValue::Text("x".to_owned())]).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("GROUP BY key does not support TEXT")
-    );
+    assert!(err
+        .to_string()
+        .contains("GROUP BY key does not support TEXT"));
 }
 
 fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
@@ -5210,26 +5275,54 @@ fn summarize_regex_error(err: &regex::Error) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or(text.as_str())
         .trim();
-    last_line
-        .strip_prefix("error: ")
-        .unwrap_or(last_line)
-        .to_owned()
+    match last_line.strip_prefix("error: ").unwrap_or(last_line) {
+        "unclosed group" => "parentheses () not balanced".to_owned(),
+        "unclosed character class" => "brackets [] not balanced".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 fn invalid_regular_expression_message(err: &regex::Error) -> String {
     format!("invalid regular expression: {}", summarize_regex_error(err))
 }
 
-fn validate_pg_regex_flags(flags: &str) -> Result<()> {
+fn invalid_regex_option_error(flag: char) -> Error {
+    Error::Other(format!(
+        "invalid regular expression option: \"{}\"",
+        flag.escape_default()
+    ))
+}
+
+fn unsupported_global_regex_option_error(function_name: &str) -> Error {
+    Error::Other(format!(
+        "{function_name}() does not support the \"global\" option"
+    ))
+}
+
+fn normalize_pg_regex_inline_flags(
+    flags: &str,
+    allow_global: bool,
+    function_name: &str,
+) -> Result<String> {
+    let mut case_insensitive = false;
+    let mut ignore_whitespace = false;
     for flag in flags.chars() {
-        if !PG_VALID_REGEX_FLAGS.contains(flag) {
-            return Err(Error::Other(format!(
-                "invalid regular expression option: \"{}\"",
-                flag.escape_default()
-            )));
+        match flag {
+            'i' => case_insensitive = true,
+            'x' => ignore_whitespace = true,
+            'g' if allow_global => {}
+            'g' => return Err(unsupported_global_regex_option_error(function_name)),
+            _ => return Err(invalid_regex_option_error(flag)),
         }
     }
-    Ok(())
+    let mut inline_flags = String::new();
+    if case_insensitive {
+        inline_flags.push('i');
+    }
+    if ignore_whitespace {
+        inline_flags.push('x');
+    }
+    Ok(inline_flags)
 }
 
 fn regex_arg_text(value: StoredValue) -> Result<Option<String>> {
@@ -5660,14 +5753,31 @@ fn eval_bitwise_not_function(function_name: &str, args: Vec<StoredValue>) -> Res
     }
 }
 
-fn build_db9_regex(pattern: String, flags: &str) -> Result<regex::Regex> {
-    validate_pg_regex_flags(flags)?;
-    let pattern = if flags.contains('i') {
-        format!("(?i){pattern}")
-    } else {
+fn build_db9_regex_with_options(
+    pattern: String,
+    flags: &str,
+    allow_global: bool,
+    function_name: &str,
+) -> Result<regex::Regex> {
+    let inline_flags = normalize_pg_regex_inline_flags(flags, allow_global, function_name)?;
+    let pattern = if inline_flags.is_empty() {
         pattern
+    } else {
+        format!("(?{inline_flags}){pattern}")
     };
     get_or_compile_db9_regex(&pattern)
+}
+
+fn build_db9_regex(pattern: String, flags: &str) -> Result<regex::Regex> {
+    build_db9_regex_with_options(pattern, flags, true, "regexp_matches")
+}
+
+fn build_db9_split_regex(
+    pattern: String,
+    flags: &str,
+    function_name: &str,
+) -> Result<regex::Regex> {
+    build_db9_regex_with_options(pattern, flags, false, function_name)
 }
 
 fn array_element_matches(left: &StoredValue, right: &StoredValue) -> Result<bool> {
@@ -5741,13 +5851,15 @@ fn eval_regexp_replace_function(
         return Ok(StoredValue::Null);
     };
     let replacement = match iter.next().unwrap() {
-        StoredValue::Null => String::new(),
+        StoredValue::Null => return Ok(StoredValue::Null),
         StoredValue::Text(value) => value,
         other => stored_value_to_string(&other)?,
     };
     let flags = match iter.next() {
         Some(StoredValue::Text(value)) => value,
-        Some(_) | None => String::new(),
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(other) => stored_value_to_string(&other)?,
+        None => String::new(),
     };
     let regex = build_db9_regex(pattern, &flags)?;
     let result = if flags.contains('g') {
@@ -5781,7 +5893,9 @@ fn eval_regexp_matches_function(
     };
     let flags = match iter.next() {
         Some(StoredValue::Text(value)) => value,
-        Some(_) | None => String::new(),
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(other) => stored_value_to_string(&other)?,
+        None => String::new(),
     };
     let regex = build_db9_regex(pattern, &flags)?;
     let Some(captures) = regex.captures(&source) else {
@@ -5826,13 +5940,15 @@ fn eval_regexp_split_to_array_function(
         return Ok(StoredValue::Null);
     };
     let Some(pattern) = regex_arg_text(iter.next().unwrap())? else {
-        return Ok(StoredValue::Array(vec![StoredValue::Text(source)]));
+        return Ok(StoredValue::Null);
     };
     let flags = match iter.next() {
         Some(StoredValue::Text(value)) => value,
-        Some(_) | None => String::new(),
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(other) => stored_value_to_string(&other)?,
+        None => String::new(),
     };
-    let regex = build_db9_regex(pattern, &flags)?;
+    let regex = build_db9_split_regex(pattern, &flags, "regexp_split_to_array")?;
     Ok(StoredValue::Array(
         regex
             .split(&source)
@@ -6264,9 +6380,7 @@ fn pg_decode_base64_error(err: base64::DecodeError) -> Error {
             "invalid symbol {} found while decoding base64 sequence",
             pg_quoted_symbol(char::from(byte))
         )),
-        base64::DecodeError::InvalidLength(_)
-        | base64::DecodeError::InvalidLastSymbol(..)
-        | base64::DecodeError::InvalidPadding => {
+        base64::DecodeError::InvalidLength | base64::DecodeError::InvalidLastSymbol(..) => {
             Error::Other("invalid base64 end sequence".to_owned())
         }
     }
