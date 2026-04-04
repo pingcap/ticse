@@ -2413,6 +2413,18 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Null
     );
     assert_eq!(
+        eval_array_cat_function("array_cat", vec![StoredValue::Null, StoredValue::Null]).unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![StoredValue::Null, StoredValue::Array(vec![StoredValue::Int32(1)])],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Int32(1)])
+    );
+    assert_eq!(
         eval_string_to_array_function(
             "string_to_array",
             vec![
@@ -5673,13 +5685,20 @@ fn eval_array_cat_function(function_name: &str, args: Vec<StoredValue>) -> Resul
         )));
     }
 
+    let mut saw_non_null_array = false;
     let mut result = Vec::new();
     for arg in args {
         match arg {
-            StoredValue::Array(values) => result.extend(values),
+            StoredValue::Array(values) => {
+                saw_non_null_array = true;
+                result.extend(values)
+            }
             StoredValue::Null => {}
             _ => return Ok(StoredValue::Null),
         }
+    }
+    if !saw_non_null_array && result.is_empty() {
+        return Ok(StoredValue::Null);
     }
     Ok(StoredValue::Array(result))
 }
