@@ -2021,6 +2021,32 @@ fn json_functions_support_basic_cases() {
         StoredValue::Text(r#"{"x": 1, "y": 2}"#.to_owned())
     );
     assert_eq!(
+        eval_json_extract_path_function(
+            "json_extract_path",
+            vec![
+                StoredValue::Json(r#"{"a":[10,20,30]}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Text("1".to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Json("20".to_owned())
+    );
+    assert_eq!(
+        eval_json_extract_path_text_function(
+            "jsonb_extract_path_text",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[10,20,30]}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Text("-1".to_owned()),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Text("30".to_owned())
+    );
+    assert_eq!(
         eval_json_exists_any_function(
             "jsonb_exists_any",
             vec![
@@ -6702,23 +6728,23 @@ fn eval_json_extract_path_function(
         }
     };
 
-    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
         Error::Other(format!(
             "DB9 function '{}' received invalid JSON input: {err}",
             function_name
         ))
     })?;
 
-    for path_part in iter {
-        let key = match path_part {
-            StoredValue::Text(value) => value,
-            other => stored_value_to_string(&other)?,
-        };
-        json_value = match json_value.get(&key) {
-            Some(value) => value.clone(),
-            None => return Ok(StoredValue::Null),
-        };
-    }
+    let path: Vec<String> = iter
+        .map(|path_part| match path_part {
+            StoredValue::Text(value) => Ok(value),
+            other => stored_value_to_string(&other),
+        })
+        .collect::<Result<_>>()?;
+
+    let Some(json_value) = json_get_path(&json_value, &path) else {
+        return Ok(StoredValue::Null);
+    };
 
     Ok(if jsonb_output {
         StoredValue::Jsonb(json_value.to_string())
@@ -6747,25 +6773,25 @@ fn eval_json_extract_path_text_function(
         }
     };
 
-    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
         Error::Other(format!(
             "DB9 function '{}' received invalid JSON input: {err}",
             function_name
         ))
     })?;
 
-    for path_part in iter {
-        let key = match path_part {
-            StoredValue::Text(value) => value,
-            other => stored_value_to_string(&other)?,
-        };
-        json_value = match json_value.get(&key) {
-            Some(value) => value.clone(),
-            None => return Ok(StoredValue::Null),
-        };
-    }
+    let path: Vec<String> = iter
+        .map(|path_part| match path_part {
+            StoredValue::Text(value) => Ok(value),
+            other => stored_value_to_string(&other),
+        })
+        .collect::<Result<_>>()?;
 
-    Ok(json_text_output(&json_value, jsonb_text))
+    let Some(json_value) = json_get_path(&json_value, &path) else {
+        return Ok(StoredValue::Null);
+    };
+
+    Ok(json_text_output(json_value, jsonb_text))
 }
 
 fn eval_json_pretty_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
