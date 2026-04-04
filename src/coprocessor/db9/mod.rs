@@ -1783,6 +1783,17 @@ fn decode_function_supports_base64_hex_and_escape() {
         eval_decode_function(
             "decode",
             vec![
+                StoredValue::Text("QQ=Q".to_owned()),
+                StoredValue::Text("base64".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Bytes(vec![b'A'])
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
                 StoredValue::Text("deadbeef".to_owned()),
                 StoredValue::Text("hex".to_owned()),
             ],
@@ -6398,41 +6409,70 @@ fn pg_unknown_digest_algorithm_error(algorithm: &str) -> Error {
     ))
 }
 
-fn pg_decode_base64_error(err: base64::DecodeError) -> Error {
-    match err {
-        base64::DecodeError::InvalidByte(_, byte) => {
-            if byte == b'=' {
-                Error::Other("unexpected \"=\" while decoding base64 sequence".to_owned())
-            } else {
-                Error::Other(format!(
-                    "invalid symbol {} found while decoding base64 sequence",
-                    pg_quoted_symbol(char::from(byte))
-                ))
+fn pg_base64_value(ch: char) -> Option<u8> {
+    match ch {
+        'A'..='Z' => Some(ch as u8 - b'A'),
+        'a'..='z' => Some(ch as u8 - b'a' + 26),
+        '0'..='9' => Some(ch as u8 - b'0' + 52),
+        '+' => Some(62),
+        '/' => Some(63),
+        _ => None,
+    }
+}
+
+fn pg_decode_base64(data: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() * 3 / 4);
+    let mut buf = 0_u32;
+    let mut pos = 0;
+    let mut end = 0;
+
+    for ch in data.chars() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => continue,
+            '=' => {
+                if end == 0 {
+                    if pos == 2 {
+                        end = 1;
+                    } else if pos == 3 {
+                        end = 2;
+                    } else {
+                        return Err(Error::Other(
+                            "unexpected \"=\" while decoding base64 sequence".to_owned(),
+                        ));
+                    }
+                }
+                buf <<= 6;
+            }
+            _ => {
+                let value = pg_base64_value(ch).ok_or_else(|| {
+                    Error::Other(format!(
+                        "invalid symbol {} found while decoding base64 sequence",
+                        pg_quoted_symbol(ch)
+                    ))
+                })?;
+                buf = (buf << 6) + u32::from(value);
             }
         }
-        base64::DecodeError::InvalidLength | base64::DecodeError::InvalidLastSymbol(..) => {
-            Error::Other("invalid base64 end sequence".to_owned())
+
+        pos += 1;
+        if pos == 4 {
+            out.push(((buf >> 16) & 255) as u8);
+            if end == 0 || end > 1 {
+                out.push(((buf >> 8) & 255) as u8);
+            }
+            if end == 0 || end > 2 {
+                out.push((buf & 255) as u8);
+            }
+            buf = 0;
+            pos = 0;
         }
     }
-}
 
-fn is_pg_base64_symbol(byte: u8) -> bool {
-    byte.is_ascii_uppercase()
-        || byte.is_ascii_lowercase()
-        || byte.is_ascii_digit()
-        || matches!(byte, b'+' | b'/')
-}
-
-fn validate_pg_base64_input(data: &str) -> Result<()> {
-    let bytes = data.as_bytes();
-    if bytes.len() % 4 != 0
-        && bytes
-            .iter()
-            .all(|byte| is_pg_base64_symbol(*byte) || *byte == b'=')
-    {
+    if pos != 0 {
         return Err(Error::Other("invalid base64 end sequence".to_owned()));
     }
-    Ok(())
+
+    Ok(out)
 }
 
 fn pg_decode_hex_error(err: hex::FromHexError) -> Error {
@@ -6506,8 +6546,7 @@ fn eval_decode_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
     };
 
     let out = if fmt.eq_ignore_ascii_case("base64") {
-        validate_pg_base64_input(&data)?;
-        base64::decode(data.as_bytes()).map_err(pg_decode_base64_error)?
+        pg_decode_base64(&data)?
     } else if fmt.eq_ignore_ascii_case("hex") {
         let trimmed = data.trim();
         hex::decode(trimmed).map_err(pg_decode_hex_error)?
