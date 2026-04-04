@@ -2325,6 +2325,42 @@ fn json_internal_operators_match_pg_text_outputs() {
         .unwrap(),
         StoredValue::Boolean(true)
     );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+                StoredValue::Jsonb("1".to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contained_by",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb(r#"[{"a":1,"b":2}]"#.to_owned()),
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
 }
 
 #[cfg(test)]
@@ -6337,6 +6373,15 @@ fn jsonb_contains(container: &serde_json::Value, containee: &serde_json::Value) 
                     .any(|container_elem| jsonb_contains(container_elem, containee_elem))
             })
         }
+        (
+            serde_json::Value::Array(container_arr),
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_),
+        ) => container_arr
+            .iter()
+            .any(|container_elem| jsonb_scalar_eq(container_elem, containee)),
         _ => jsonb_scalar_eq(container, containee),
     }
 }
