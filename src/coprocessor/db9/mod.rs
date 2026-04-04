@@ -2399,6 +2399,21 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Int32(2)
     );
     assert_eq!(
+        eval_array_position_function(
+            "array_position",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "searching for elements in multidimensional arrays is not supported"
+    );
+    assert_eq!(
         eval_array_remove_function(
             "array_remove",
             vec![
@@ -2413,6 +2428,21 @@ fn array_functions_match_pg_edge_cases() {
         )
         .unwrap(),
         StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)])
+    );
+    assert_eq!(
+        eval_array_remove_function(
+            "array_remove",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "removing elements from multidimensional arrays is not supported"
     );
     assert_eq!(
         eval_array_length_function(
@@ -5542,6 +5572,12 @@ fn array_cardinality(values: &[StoredValue]) -> i32 {
         .sum()
 }
 
+fn array_is_multidimensional(values: &[StoredValue]) -> bool {
+    values
+        .iter()
+        .any(|value| matches!(value, StoredValue::Array(_)))
+}
+
 fn collect_array_to_string_parts(
     values: &[StoredValue],
     elem_type: &Db9Type,
@@ -5811,6 +5847,11 @@ fn eval_array_position_function(
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
+    if array_is_multidimensional(&array) {
+        return Err(Error::Other(
+            "searching for elements in multidimensional arrays is not supported".to_owned(),
+        ));
+    }
     let needle = iter.next().unwrap();
     for (index, value) in array.iter().enumerate() {
         if array_element_matches(value, &needle)? {
@@ -5901,6 +5942,11 @@ fn eval_array_remove_function(function_name: &str, args: Vec<StoredValue>) -> Re
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
+    if array_is_multidimensional(&array) {
+        return Err(Error::Other(
+            "removing elements from multidimensional arrays is not supported".to_owned(),
+        ));
+    }
     let needle = iter.next().unwrap();
     let mut result = Vec::with_capacity(array.len());
     for value in array {
