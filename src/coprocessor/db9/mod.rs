@@ -2226,6 +2226,68 @@ fn json_internal_operators_match_pg_text_outputs() {
         StoredValue::Jsonb("[1,3]".to_owned())
     );
     assert_eq!(
+        eval_json_access_function(
+            "__db9_json_arrow",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[10,20,30]}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+            ],
+            InternalJsonAccessOp::Arrow,
+        )
+        .and_then(|value| {
+            eval_json_access_function(
+                "__db9_json_arrow",
+                vec![value, StoredValue::Int32(-1)],
+                InternalJsonAccessOp::Arrow,
+            )
+        })
+        .unwrap(),
+        StoredValue::Jsonb("30".to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_arrow_text",
+            vec![
+                StoredValue::Json(r#"{"a":[10,20,30]}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+            ],
+            InternalJsonAccessOp::Arrow,
+        )
+        .and_then(|value| {
+            eval_json_access_function(
+                "__db9_json_long_arrow",
+                vec![value, StoredValue::Int32(-1)],
+                InternalJsonAccessOp::LongArrow,
+            )
+        })
+        .unwrap(),
+        StoredValue::Text("30".to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_arrow_arr",
+            vec![
+                StoredValue::Json(r#"{"a":[10,20,30]}"#.to_owned()),
+                StoredValue::Text("{a,1}".to_owned()),
+            ],
+            InternalJsonAccessOp::HashArrow,
+        )
+        .unwrap(),
+        StoredValue::Json("20".to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_minus_neg",
+            vec![
+                StoredValue::Jsonb("[10,20,30]".to_owned()),
+                StoredValue::Text("{-1}".to_owned()),
+            ],
+            InternalJsonAccessOp::HashMinus,
+        )
+        .unwrap(),
+        StoredValue::Jsonb("[10,20]".to_owned())
+    );
+    assert_eq!(
         eval_json_contains_function(
             "__db9_json_contains",
             vec![
