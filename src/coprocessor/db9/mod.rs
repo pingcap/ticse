@@ -2398,6 +2398,21 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)])
     );
     assert_eq!(
+        eval_array_length_function("array_length", vec![StoredValue::Array(vec![]), StoredValue::Int32(1)])
+            .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_upper_function("array_upper", vec![StoredValue::Array(vec![]), StoredValue::Int32(1)])
+            .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_lower_function("array_lower", vec![StoredValue::Array(vec![]), StoredValue::Int32(1)])
+            .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
         eval_string_to_array_function(
             "string_to_array",
             vec![
@@ -5558,7 +5573,7 @@ fn eval_array_length_function(function_name: &str, args: Vec<StoredValue>) -> Re
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    if dim == 1 {
+    if dim == 1 && !array.is_empty() {
         Ok(StoredValue::Int32(array.len() as i32))
     } else {
         Ok(StoredValue::Null)
