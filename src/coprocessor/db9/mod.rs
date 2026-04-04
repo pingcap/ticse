@@ -1834,6 +1834,18 @@ fn encoding_and_hashing_functions_preserve_pg_error_surface() {
         eval_decode_function(
             "decode",
             vec![
+                StoredValue::Text("\\x61".to_owned()),
+                StoredValue::Text("hex".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid hexadecimal digit: \"\\\\\""
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
                 StoredValue::Text("***".to_owned()),
                 StoredValue::Text("base64".to_owned()),
             ],
@@ -6460,7 +6472,6 @@ fn eval_decode_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
         base64::decode(data.as_bytes()).map_err(pg_decode_base64_error)?
     } else if fmt.eq_ignore_ascii_case("hex") {
         let trimmed = data.trim();
-        let trimmed = trimmed.strip_prefix("\\x").unwrap_or(trimmed);
         hex::decode(trimmed).map_err(pg_decode_hex_error)?
     } else if fmt.eq_ignore_ascii_case("escape") {
         bytea_decode_escape(&data)?
