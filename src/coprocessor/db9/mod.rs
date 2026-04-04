@@ -2143,7 +2143,23 @@ fn json_functions_support_basic_cases() {
         )
         .unwrap_err()
         .to_string(),
-        "invalid input syntax for type integer: \"x\""
+        "path element at position 1 is not an integer: \"x\""
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("x".to_owned()),
+                ]),
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "path element at position 2 is not an integer: \"x\""
     );
     assert_eq!(
         eval_row_to_json_function(
@@ -7064,6 +7080,7 @@ fn eval_jsonb_set_function(function_name: &str, args: Vec<StoredValue>) -> Resul
         path: &[StoredValue],
         new_value: serde_json::Value,
         create_missing: bool,
+        path_offset: usize,
     ) -> Result<bool> {
         if path.is_empty() {
             return Ok(false);
@@ -7080,12 +7097,22 @@ fn eval_jsonb_set_function(function_name: &str, args: Vec<StoredValue>) -> Resul
                         return Ok(true);
                     }
                 } else if let Some(child) = values.get_mut(&key) {
-                    return set_at_path(child, &path[1..], new_value, create_missing);
+                    return set_at_path(
+                        child,
+                        &path[1..],
+                        new_value,
+                        create_missing,
+                        path_offset + 1,
+                    );
                 }
             }
             serde_json::Value::Array(values) => {
                 let raw_index = key.parse::<isize>().map_err(|_| {
-                    Error::Other(format!("invalid input syntax for type integer: \"{key}\""))
+                    Error::Other(format!(
+                        "path element at position {} is not an integer: \"{}\"",
+                        path_offset + 1,
+                        key
+                    ))
                 })?;
                 let index = if raw_index >= 0 {
                     Some(raw_index as usize)
@@ -7119,6 +7146,7 @@ fn eval_jsonb_set_function(function_name: &str, args: Vec<StoredValue>) -> Resul
                             &path[1..],
                             new_value,
                             create_missing,
+                            path_offset + 1,
                         );
                     }
                 }
@@ -7151,7 +7179,7 @@ fn eval_jsonb_set_function(function_name: &str, args: Vec<StoredValue>) -> Resul
     }
 
     let original_json = json_value.clone();
-    if set_at_path(&mut json_value, &path, new_value, create_missing)? {
+    if set_at_path(&mut json_value, &path, new_value, create_missing, 0)? {
         Ok(StoredValue::Jsonb(json_value.to_string()))
     } else {
         Ok(StoredValue::Jsonb(original_json.to_string()))
