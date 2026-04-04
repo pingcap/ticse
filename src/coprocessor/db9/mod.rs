@@ -2127,6 +2127,11 @@ fn json_internal_operators_match_pg_text_outputs() {
 #[cfg(test)]
 #[test]
 fn array_functions_match_pg_edge_cases() {
+    let mut text_array_arg = Db9Expr::default();
+    let mut text_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    text_array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    text_array_arg.set_return_type(text_array_type);
+
     assert_eq!(
         eval_array_position_function(
             "array_position",
@@ -2210,6 +2215,39 @@ fn array_functions_match_pg_edge_cases() {
         )
         .unwrap(),
         StoredValue::Array(vec![])
+    );
+    assert_eq!(
+        eval_array_to_string_function(
+            "array_to_string",
+            &[text_array_arg.clone()],
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Null,
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_to_string_function(
+            "array_to_string",
+            &[text_array_arg],
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Null,
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Text(",".to_owned()),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("a,b".to_owned())
     );
 }
 
@@ -5525,6 +5563,7 @@ fn eval_array_to_string_function(
     };
     let delimiter = match iter.next().unwrap() {
         StoredValue::Text(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
         other => stored_value_to_string(&other)?,
     };
     let null_text = iter
