@@ -2937,6 +2937,20 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
     );
     assert_eq!(
         eval_function_call(
+            &test_db9_func_call(
+                "starts_with",
+                vec![
+                    test_db9_text_const_expr("alphabet"),
+                    test_db9_text_const_expr("alpha"),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_function_call(
             &test_db9_func_call("ceiling", vec![test_db9_float64_const_expr(-20.6)]),
             &row,
         )
