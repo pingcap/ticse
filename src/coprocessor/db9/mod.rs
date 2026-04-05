@@ -3376,6 +3376,25 @@ fn extended_string_functions_match_server_semantics() {
         StoredValue::Null
     );
     assert_eq!(
+        eval_starts_with_function(
+            "starts_with",
+            vec![
+                StoredValue::Text("alphabet".to_owned()),
+                StoredValue::Text("alpha".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_starts_with_function(
+            "starts_with",
+            vec![StoredValue::Text("alphabet".to_owned()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
         eval_trim_function(
             "btrim",
             vec![StoredValue::Text("xyBravo".to_owned()), StoredValue::Null],
@@ -4547,6 +4566,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "ascii" => eval_ascii_function(&function_name, args),
         "chr" => eval_chr_function(&function_name, args),
         "strpos" | "position" => eval_strpos_function(&function_name, args),
+        "starts_with" => eval_starts_with_function(&function_name, args),
         "split_part" => eval_split_part_function(&function_name, args),
         "translate" => eval_translate_function(&function_name, args),
         "quote_ident" => eval_quote_ident_function(&function_name, args),
@@ -5075,6 +5095,25 @@ fn eval_strpos_function(function_name: &str, args: Vec<StoredValue>) -> Result<S
         )),
         None => Ok(StoredValue::Int32(0)),
     }
+}
+
+fn eval_starts_with_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(haystack) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let StoredValue::Text(prefix) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    Ok(StoredValue::Boolean(haystack.starts_with(&prefix)))
 }
 
 fn eval_replace_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
