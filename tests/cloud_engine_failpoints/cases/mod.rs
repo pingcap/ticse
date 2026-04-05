@@ -4,6 +4,7 @@ use api_version::ApiV2;
 use rand::Rng;
 use security::SecurityConfig;
 
+mod gc;
 mod test_async_fetch;
 mod test_busy_apply_peers;
 mod test_cdc;
