@@ -61,11 +61,9 @@ fn test_on_check_busy_on_apply_peers() {
     let peer_2 = new_peer(store_2, pd_client.alloc_id().unwrap());
     let peer_3 = new_peer(store_3, 1003);
     // The mock PD only keeps one operator per region, so add peers sequentially.
-    // Under coverage, applying the conf change can take longer than
-    // `must_add_peer`'s fixed 5-second wait.
-    pd_client.add_peer(region_id, peer_2);
+    pd_client.must_add_peer(region_id, peer_2);
     cluster.wait_region_replicated(&[], 2);
-    pd_client.add_peer(region_id, peer_3.clone());
+    pd_client.must_add_peer(region_id, peer_3.clone());
     cluster.wait_region_replicated(&[], nodes.len());
 
     client.put_kv(0..100, i_to_key, i_to_val);

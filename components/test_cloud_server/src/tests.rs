@@ -2,18 +2,14 @@
 
 //! Test for test_cloud_server & test_pd_client themselves.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use futures::executor::block_on;
 use kvengine::dfs;
-use kvproto::metapb;
+use kvproto::{metapb, pdpb};
 use pd_client::{
     PdClient,
     pd_control::{CreateKeyspaceParams, CreateSchedulerParam, SchedulerStatus},
@@ -29,6 +25,7 @@ use tikv_util::{
     store::{new_learner_peer, new_peer},
 };
 use tokio::runtime::Runtime;
+use txn_types::Key;
 
 use crate::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec,
@@ -36,8 +33,6 @@ use crate::{
     oss::prepare_dfs,
     try_wait, try_wait_result_async,
 };
-
-static BUILTIN_DFS_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 #[test]
 fn it_works() {
@@ -740,9 +735,6 @@ fn test_tikv_worker() {
 
 #[test]
 fn test_builtin_dfs() {
-    let _guard = BUILTIN_DFS_TEST_MUTEX
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(6);
     let cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
@@ -762,21 +754,19 @@ fn test_builtin_dfs() {
 
     // move region to store [1, 2, 3]
     let mut region = pd_client.get_region(b"").unwrap();
-    let mut stores: Vec<u64> = pd_client
+    let stores: Vec<u64> = pd_client
         .get_stores()
         .unwrap()
         .into_iter()
         .map(|s| s.get_id())
         .collect();
-    // The PD test client stores its metadata in a HashMap, so sort before
-    // slicing stores for deterministic peer placement.
-    stores.sort_unstable();
-    region = region_update_pd_peer_stores(&pd_client, &region, stores[..3].to_vec());
+    region_must_peer_stores(&pd_client, &region, stores[..3].to_vec());
+    region = pd_client.get_region(b"").unwrap();
 
     let rt = fs.get_runtime().handle().clone();
-    rt.block_on(async {
+    rt.block_on(async move {
         // Create file
-        let opts = dfs::Options::default()
+        let mut opts = dfs::Options::default()
             .with_shard(region.id, region.get_region_epoch().version)
             .with_type(dfs::FileType::Sst);
         fs.create(42, write_data.clone(), opts).await.unwrap();
@@ -790,112 +780,32 @@ fn test_builtin_dfs() {
             .await
             .unwrap();
         assert_eq!(partial_read_data, write_data.slice(start_off..));
-    });
 
-    // The file can still be read correctly even if the Region has been completely
-    // moved.
-    region = region_update_pd_peer_stores(&pd_client, &region, stores[3..].to_vec());
-    region = bump_region_version_in_pd(&pd_client, &region);
-
-    rt.block_on(async {
-        let opts = dfs::Options::default()
+        // The file can still be read correctly even if the Region has been completely
+        // moved.
+        region_must_peer_stores(&pd_client, &region, stores[3..].to_vec());
+        pd_client.must_split_region(
+            pd_client.get_region(b"").unwrap(),
+            pdpb::CheckPolicy::Usekey,
+            vec![Key::from_raw(b"test").into_encoded()],
+        ); // Increase the epoch version to invalidate region_cache in builtin_dfs.
+        region = pd_client.get_region(b"").unwrap();
+        opts = dfs::Options::default()
             .with_shard(region.id, region.get_region_epoch().version)
             .with_type(dfs::FileType::Sst);
         let read_data = fs.read_file(42, opts).await.unwrap();
         assert_eq!(read_data, write_data);
-
         // The file can still be read correctly even if the Region does not exist.
-        let opts = dfs::Options::default()
+        opts = dfs::Options::default()
             .with_shard(region.id + 1234, region.get_region_epoch().version + 5678)
             .with_type(dfs::FileType::Sst);
         let read_data = fs.read_file(42, opts).await.unwrap();
         assert_eq!(read_data, write_data);
-    });
-}
-
-fn region_update_pd_peer_stores(
-    pd_client: &TestPdClient,
-    region: &metapb::Region,
-    store_ids: Vec<u64>,
-) -> metapb::Region {
-    let current_region = block_on(pd_client.get_region_by_id(region.id))
-        .unwrap()
-        .expect("region must exist");
-    if current_region.peers.len() == store_ids.len()
-        && current_region
-            .peers
-            .iter()
-            .all(|peer| store_ids.contains(&peer.store_id))
-    {
-        return current_region;
-    }
-
-    let mut updated_region = current_region.clone();
-    let target_peers: Vec<_> = store_ids
-        .into_iter()
-        .map(|store_id| {
-            current_region
-                .peers
-                .iter()
-                .find(|peer| peer.store_id == store_id)
-                .cloned()
-                .unwrap_or_else(|| new_peer(store_id, pd_client.alloc_id().unwrap()))
-        })
-        .collect();
-    updated_region.set_peers(target_peers.into());
-    let epoch = updated_region.mut_region_epoch();
-    epoch.set_conf_ver(epoch.get_conf_ver() + 1);
-    let leader = updated_region
-        .peers
-        .first()
-        .cloned()
-        .expect("updated region must have leader");
-    block_on(pd_client.region_heartbeat(
-        0,
-        updated_region,
-        leader,
-        pd_client::RegionStat::default(),
-        None,
-        None,
-    ))
-    .unwrap();
-
-    block_on(pd_client.get_region_by_id(region.id))
-        .unwrap()
-        .expect("region must exist after pd update")
-}
-
-fn bump_region_version_in_pd(pd_client: &TestPdClient, region: &metapb::Region) -> metapb::Region {
-    let mut updated_region = block_on(pd_client.get_region_by_id(region.id))
-        .unwrap()
-        .expect("region must exist");
-    let epoch = updated_region.mut_region_epoch();
-    epoch.set_version(epoch.get_version() + 1);
-    let leader = updated_region
-        .peers
-        .first()
-        .cloned()
-        .expect("updated region must have leader");
-    block_on(pd_client.region_heartbeat(
-        0,
-        updated_region,
-        leader,
-        pd_client::RegionStat::default(),
-        None,
-        None,
-    ))
-    .unwrap();
-
-    block_on(pd_client.get_region_by_id(region.id))
-        .unwrap()
-        .expect("region must exist after pd update")
+    })
 }
 
 #[test]
 fn test_builtin_dfs_create_excludes_learner() {
-    let _guard = BUILTIN_DFS_TEST_MUTEX
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(6);
     let mut cluster = ServerCluster::new(node_ids, |_, conf| {
@@ -907,14 +817,13 @@ fn test_builtin_dfs_create_excludes_learner() {
     let fs = cluster.get_dfs().unwrap();
 
     let mut region = pd_client.get_region(b"").unwrap();
-    let mut stores: Vec<u64> = pd_client
+    let stores: Vec<u64> = pd_client
         .get_stores()
         .unwrap()
         .into_iter()
         .map(|s| s.get_id())
         .collect();
-    stores.sort_unstable();
-    region_must_peer_stores(&cluster, &pd_client, &region, stores[..3].to_vec());
+    region_must_peer_stores(&pd_client, &region, stores[..3].to_vec());
 
     let learner_store_id = stores[3];
     let learner_peer = new_learner_peer(learner_store_id, pd_client.alloc_id().unwrap());
@@ -995,59 +904,21 @@ fn test_builtin_dfs_create_excludes_learner() {
     cluster.stop();
 }
 
-fn region_must_peer_stores(
-    cluster: &ServerCluster,
-    pd_client: &TestPdClient,
-    region: &metapb::Region,
-    store_ids: Vec<u64>,
-) {
-    let target_leader_store_id = *store_ids.first().expect("store_ids must not be empty");
-
-    for &store_id in &store_ids {
-        if region.peers.iter().any(|p| p.store_id == store_id) {
+fn region_must_peer_stores(pd_client: &TestPdClient, region: &metapb::Region, store_ids: Vec<u64>) {
+    for (i, &store_id) in store_ids.iter().enumerate() {
+        let Some(peer) = region.peers.iter().find(|p| p.store_id == store_id) else {
+            let peer = new_peer(store_id, 10000 + store_id);
+            pd_client.must_add_peer(region.id, peer.clone());
+            if i == 0 {
+                pd_client.must_transfer_leader(region.id, peer);
+            }
             continue;
+        };
+        if i == 0 {
+            pd_client.must_transfer_leader(region.id, peer.clone());
         }
-
-        let peer = new_peer(store_id, 10000 + store_id);
-        pd_client.must_add_peer(region.id, peer.clone());
-        pd_client.must_none_pending_peer(peer);
     }
-
-    let mut current_region = block_on(pd_client.get_region_by_id(region.id))
-        .unwrap()
-        .expect("region must exist");
-    let ok = try_wait(
-        || {
-            current_region.get_peers().iter().all(|peer| {
-                cluster
-                    .get_server_node_id(peer.store_id)
-                    .map(|node_id| {
-                        cluster
-                            .get_kvengine(node_id)
-                            .get_shard_with_ver(
-                                current_region.id,
-                                current_region.get_region_epoch().version,
-                            )
-                            .is_ok()
-                    })
-                    .unwrap_or(true)
-            })
-        },
-        20,
-    );
-    assert!(ok, "region {:?} is not fully replicated", current_region);
-    let target_leader = current_region
-        .peers
-        .iter()
-        .find(|p| p.store_id == target_leader_store_id)
-        .cloned()
-        .expect("target leader peer must exist");
-    pd_client.must_transfer_leader(region.id, target_leader);
-
-    current_region = block_on(pd_client.get_region_by_id(region.id))
-        .unwrap()
-        .expect("region must exist");
-    for peer in current_region.peers.iter() {
+    for peer in region.peers.iter() {
         if !store_ids.contains(&peer.store_id) {
             pd_client.must_remove_peer(region.id, peer.clone());
         }
