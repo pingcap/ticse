@@ -25,23 +25,23 @@ use serde::Deserialize;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{
-        scanner::{RangesScanner, RangesScannerOptions},
         FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
+        scanner::{RangesScanner, RangesScannerOptions},
     },
     util::convert_to_prefix_next,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
-    metrics::{ThrottleType, NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC},
+    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
     quota_limiter::QuotaLimiter,
 };
 use txn_types::Key;
 
 use crate::{
     coprocessor::{
-        dag::TikvStorage, scan_limiter::ScanLimiterRef, Error, ReqContext, RequestHandler, Result,
+        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
     },
-    storage::{txn::CloudStore, Snapshot, Statistics, Store},
+    storage::{Snapshot, Statistics, Store, txn::CloudStore},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
@@ -1196,9 +1196,10 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
 #[test]
 fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("unsupported DB9 codec_version 0, expected 1"));
+    assert!(
+        err.to_string()
+            .contains("unsupported DB9 codec_version 0, expected 1")
+    );
     validate_codec_version(1).unwrap();
 }
 
@@ -2013,6 +2014,17 @@ fn regex_functions_support_basic_cases() {
         StoredValue::Array(vec![StoredValue::Text("123".to_owned())])
     );
     assert_eq!(
+        eval_regexp_match_function(
+            "regexp_match",
+            vec![
+                StoredValue::Text("abc123xyz".to_owned()),
+                StoredValue::Text("(\\d+)".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Text("123".to_owned())])
+    );
+    assert_eq!(
         eval_regexp_split_to_array_function(
             "regexp_split_to_array",
             vec![
@@ -2054,6 +2066,19 @@ fn regex_functions_support_basic_cases() {
         .unwrap_err()
         .to_string(),
         "invalid regular expression option: \"z\""
+    );
+    assert_eq!(
+        eval_regexp_match_function(
+            "regexp_match",
+            vec![
+                StoredValue::Text("ab".to_owned()),
+                StoredValue::Text("a b".to_owned()),
+                StoredValue::Text("g".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "regexp_match() does not support the \"global\" option"
     );
     assert_eq!(
         eval_regexp_replace_function(
@@ -3209,9 +3234,11 @@ fn extended_string_functions_match_server_semantics() {
         ],
     )
     .unwrap_err();
-    assert!(substring_err
-        .to_string()
-        .contains("negative substring length not allowed"));
+    assert!(
+        substring_err
+            .to_string()
+            .contains("negative substring length not allowed")
+    );
     assert_eq!(
         eval_split_part_function(
             "split_part",
@@ -3392,9 +3419,11 @@ fn extended_string_functions_match_server_semantics() {
         ],
     )
     .unwrap_err();
-    assert!(overlay_err
-        .to_string()
-        .contains("negative substring length not allowed"));
+    assert!(
+        overlay_err
+            .to_string()
+            .contains("negative substring length not allowed")
+    );
     assert_eq!(
         eval_quote_ident_function(
             "quote_ident",
@@ -4376,9 +4405,10 @@ fn partial_aggregate_group_row_prepends_group_keys() {
 #[test]
 fn stored_group_key_encoding_rejects_unsupported_types() {
     let err = encode_stored_group_key(&[StoredValue::Text("x".to_owned())]).unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("GROUP BY key does not support TEXT"));
+    assert!(
+        err.to_string()
+            .contains("GROUP BY key does not support TEXT")
+    );
 }
 
 fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
@@ -4561,6 +4591,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "__db9_regex_imatch" => eval_regex_predicate_function(&function_name, args, true, false),
         "__db9_regex_not_match" => eval_regex_predicate_function(&function_name, args, false, true),
         "__db9_regex_not_imatch" => eval_regex_predicate_function(&function_name, args, true, true),
+        "regexp_match" => eval_regexp_match_function(&function_name, args),
         "md5" => eval_md5_function(&function_name, args),
         "sha256" => eval_sha256_function(&function_name, args),
         "digest" => eval_digest_function(&function_name, args),
@@ -5933,6 +5964,54 @@ fn eval_regexp_matches_function(
         None => String::new(),
     };
     let regex = build_db9_regex(pattern, &flags)?;
+    let Some(captures) = regex.captures(&source) else {
+        return Ok(StoredValue::Null);
+    };
+
+    let matches = captures
+        .iter()
+        .skip(if captures.len() > 1 { 1 } else { 0 })
+        .map(|matched| match matched {
+            Some(matched) => StoredValue::Text(matched.as_str().to_owned()),
+            None => StoredValue::Null,
+        })
+        .collect::<Vec<_>>();
+    if matches.is_empty() {
+        if let Some(matched) = captures.get(0) {
+            Ok(StoredValue::Array(vec![StoredValue::Text(
+                matched.as_str().to_owned(),
+            )]))
+        } else {
+            Ok(StoredValue::Null)
+        }
+    } else {
+        Ok(StoredValue::Array(matches))
+    }
+}
+
+fn eval_regexp_match_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let Some(source) = regex_arg_text(iter.next().unwrap())? else {
+        return Ok(StoredValue::Null);
+    };
+    let Some(pattern) = regex_arg_text(iter.next().unwrap())? else {
+        return Ok(StoredValue::Null);
+    };
+    let flags = match iter.next() {
+        Some(StoredValue::Text(value)) => value,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(other) => stored_value_to_string(&other)?,
+        None => String::new(),
+    };
+    let regex = build_db9_split_regex(pattern, &flags, "regexp_match")?;
     let Some(captures) = regex.captures(&source) else {
         return Ok(StoredValue::Null);
     };
