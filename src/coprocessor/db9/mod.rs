@@ -1359,6 +1359,18 @@ fn test_db9_int32_const_expr(value: i32) -> Db9Expr {
 }
 
 #[cfg(test)]
+fn test_db9_int64_const_expr(value: i64) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_int64_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
 fn test_db9_float64_const_expr(value: f64) -> Db9Expr {
     let mut expr = Db9Expr::default();
     expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindFloat64));
