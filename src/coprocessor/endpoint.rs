@@ -1220,21 +1220,19 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
     let api_version = req.get_context().get_api_version();
-    TrackedFuture::new(async move {
-        dispatch_api_version!(api_version, {
-            parse_request_and_handle_remote_cop_impl::<S, API>(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                quota_limiter,
-                snap,
-            )
-            .await
-        })
+    dispatch_api_version!(api_version, {
+        parse_request_and_handle_remote_cop_impl::<S, API>(
+            req,
+            peer,
+            max_handle_duration,
+            max_resp_size,
+            quota_limiter,
+            snap,
+        )
+        .await
     })
-    .await
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
@@ -1403,9 +1401,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
     let deadline = Deadline::from_now(max_handle_duration);
-    // Remote coprocessor request stats are recorded on the caller-installed
-    // request tracker so prefetch and actual execution share the same account.
-    debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
     let mut resp = check_deadline(handler.handle_request(), deadline).await??;
 
     let mut exec_summary = ExecSummary::default();
