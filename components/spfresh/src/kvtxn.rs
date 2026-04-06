@@ -473,6 +473,65 @@ impl Txn for KvTxn<'_> {
         })
     }
 
+    async fn get_partition_centroids(
+        &mut self,
+        partition_keys: &[PartitionKey],
+        for_update: bool,
+    ) -> Result<HashMap<PartitionKey, Vector>, Error> {
+        if partition_keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut deduped_partition_keys = partition_keys.to_vec();
+        deduped_partition_keys.sort_unstable();
+        deduped_partition_keys.dedup();
+
+        let mut centroid_keys = Vec::with_capacity(deduped_partition_keys.len());
+        for partition_key in deduped_partition_keys.iter().copied() {
+            centroid_keys.push(
+                encode_partition_meta_item_key(
+                    self.prefix,
+                    partition_key,
+                    PartitionMetaItem::Centroid,
+                )
+                .into(),
+            );
+        }
+
+        let found = if for_update {
+            self.txn.batch_get_for_update(centroid_keys).await?
+        } else {
+            self.txn.batch_get(centroid_keys).await?
+        };
+
+        let prefix_len = self.prefix.len();
+        let partition_key_offset = prefix_len;
+        let partition_key_end = partition_key_offset + PARTITION_KEY_LEN;
+        let mut centroids = HashMap::with_capacity(found.len());
+        for tikv_client::KvPair(key, value) in found {
+            let key_bytes: &[u8] = (&key).into();
+            if key_bytes.len() < partition_key_end {
+                return Err(Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid centroid key length: {}", key_bytes.len()),
+                ))));
+            }
+            let partition_key_bytes: [u8; PARTITION_KEY_LEN] = key_bytes
+                [partition_key_offset..partition_key_end]
+                .try_into()
+                .expect("slice length checked above");
+            let partition_key = u64::from_be_bytes(partition_key_bytes);
+            let centroid = decode_partition_centroid_value(&value).map_err(|e| {
+                Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to decode partition centroid: {}", e),
+                )))
+            })?;
+            centroids.insert(partition_key, centroid);
+        }
+        Ok(centroids)
+    }
+
     async fn add_to_partition(
         &mut self,
         partition_key: PartitionKey,
@@ -693,9 +752,14 @@ impl Txn for KvTxn<'_> {
                 .entry(partition_key)
                 .and_modify(|v| *v = v.saturating_add(delta))
                 .or_insert(delta);
-            for (child_key, value) in records {
+            for record in records {
+                let crate::txn::PartitionBatchRecord {
+                    child_key,
+                    encoded_vector_value,
+                    transformed_vector: _,
+                } = record;
                 let vector_key = encode_vector_key(self.prefix, partition_key, &child_key, level);
-                mutations.push(Mutation::Put(vector_key.into(), value));
+                mutations.push(Mutation::Put(vector_key.into(), encoded_vector_value));
             }
         }
 
@@ -2012,24 +2076,25 @@ mod tests {
         let partitions = vec![(
             p_key,
             vec![
-                (
-                    ChildKey::VectorKey(Bytes::from(vec![2])),
-                    crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&[
-                        4.0, 5.0, 6.0,
-                    ])),
-                ),
-                (
-                    ChildKey::VectorKey(Bytes::from(vec![3])),
-                    crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&[
-                        7.0, 8.0, 9.0,
-                    ])),
-                ),
+                crate::txn::PartitionBatchRecord {
+                    child_key: ChildKey::VectorKey(Bytes::from(vec![2])),
+                    encoded_vector_value: crate::quantize::rabitq::encode_leaf_value_rabitq(
+                        VectorRef::from_f32(&[4.0, 5.0, 6.0]),
+                    ),
+                    transformed_vector: Vector::copy_from_f32(&[4.0, 5.0, 6.0]),
+                },
+                crate::txn::PartitionBatchRecord {
+                    child_key: ChildKey::VectorKey(Bytes::from(vec![3])),
+                    encoded_vector_value: crate::quantize::rabitq::encode_leaf_value_rabitq(
+                        VectorRef::from_f32(&[7.0, 8.0, 9.0]),
+                    ),
+                    transformed_vector: Vector::copy_from_f32(&[7.0, 8.0, 9.0]),
+                },
             ],
         )];
 
         let outcome = store
             .run_transaction_typed(move |txn| {
-                let partitions = partitions.clone();
                 Box::pin(async move { txn.add_to_partitions_batch(level, partitions).await })
             })
             .await
@@ -2078,26 +2143,27 @@ mod tests {
         let partitions = vec![
             (
                 existing_partition_key,
-                vec![(
-                    retry_key_existing.clone(),
-                    crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&[
-                        4.0, 5.0, 6.0,
-                    ])),
-                )],
+                vec![crate::txn::PartitionBatchRecord {
+                    child_key: retry_key_existing.clone(),
+                    encoded_vector_value: crate::quantize::rabitq::encode_leaf_value_rabitq(
+                        VectorRef::from_f32(&[4.0, 5.0, 6.0]),
+                    ),
+                    transformed_vector: Vector::copy_from_f32(&[4.0, 5.0, 6.0]),
+                }],
             ),
             (
                 missing_partition_key,
-                vec![(
-                    retry_key_missing.clone(),
-                    crate::quantize::rabitq::encode_leaf_value_rabitq(VectorRef::from_f32(&[
-                        7.0, 8.0, 9.0,
-                    ])),
-                )],
+                vec![crate::txn::PartitionBatchRecord {
+                    child_key: retry_key_missing.clone(),
+                    encoded_vector_value: crate::quantize::rabitq::encode_leaf_value_rabitq(
+                        VectorRef::from_f32(&[7.0, 8.0, 9.0]),
+                    ),
+                    transformed_vector: Vector::copy_from_f32(&[7.0, 8.0, 9.0]),
+                }],
             ),
         ];
         let outcome = store
             .run_transaction_typed(move |txn| {
-                let partitions = partitions.clone();
                 Box::pin(async move { txn.add_to_partitions_batch(level, partitions).await })
             })
             .await

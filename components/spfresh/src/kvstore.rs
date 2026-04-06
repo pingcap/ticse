@@ -1838,26 +1838,26 @@ impl crate::store::Store for KvStore {
     }
 }
 
-#[cfg(test)]
 impl KvStore {
-    pub async fn run_transaction_typed<T, F>(&self, f: F) -> Result<T>
+    pub(crate) async fn run_transaction_typed<T, F>(&self, f: F) -> Result<T>
     where
         F: for<'a> FnOnce(&'a mut dyn Txn) -> crate::store::BoxFuture<'a, Result<T>>
             + Send
             + 'static,
         T: Send + 'static,
     {
-        use crate::store::Store;
-
         let (tx, rx) = tokio::sync::oneshot::channel::<T>();
 
-        self.run_transaction(Box::new(move |txn| {
-            Box::pin(async move {
-                let result = f(txn).await?;
-                let _ = tx.send(result);
-                Ok(())
-            })
-        }))
+        crate::store::Store::run_transaction(
+            self,
+            Box::new(move |txn| {
+                Box::pin(async move {
+                    let result = f(txn).await?;
+                    let _ = tx.send(result);
+                    Ok(())
+                })
+            }),
+        )
         .await?;
 
         rx.await.map_err(|_| {

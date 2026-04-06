@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use rand::Rng;
 use slog_global::{debug, info, warn};
-use tokio::{sync::oneshot, time::sleep};
+use tokio::time::sleep;
 
 use crate::{
     DistanceMetric, Vector,
@@ -19,7 +19,7 @@ use crate::{
     search_set::SearchSet,
     store::{MoveSourceBatch, PartitionMetadataToGet},
     store_error,
-    vector::{measure_distance, normalize_in_place},
+    vector::normalize_in_place,
 };
 
 fn expected_metadata_for_cas(metadata: &PartitionMetadata) -> PartitionMetadata {
@@ -31,6 +31,45 @@ fn expected_metadata_for_cas(metadata: &PartitionMetadata) -> PartitionMetadata 
         centroid: Vector::from(Vec::new()),
         state_details: metadata.state_details,
     }
+}
+
+fn refreshed_copy_target_metadata(
+    source_partition_key: PartitionKey,
+    target_partition_key: PartitionKey,
+    expected: &PartitionMetadata,
+    err: &store_error::Error,
+) -> Option<PartitionMetadata> {
+    let store_error::Error::ConditionFailed(
+        store_error::ConditionFailedReason::InvalidStateTransition {
+            operation,
+            partition_key,
+            current_level,
+            current_state_details,
+            ..
+        },
+    ) = err
+    else {
+        return None;
+    };
+
+    if *operation != "try_copy_vectors_by_child_keys" || *partition_key != target_partition_key {
+        return None;
+    }
+    if *current_level != expected.level || !current_state_details.state.allow_add() {
+        return None;
+    }
+    if current_state_details.state == PartitionState::Updating
+        && current_state_details.source != source_partition_key
+    {
+        return None;
+    }
+    if *current_state_details == expected.state_details {
+        return None;
+    }
+
+    let mut refreshed = expected_metadata_for_cas(expected);
+    refreshed.state_details = *current_state_details;
+    Some(refreshed)
 }
 
 impl FixupWorker {
@@ -260,386 +299,401 @@ impl FixupWorker {
             return Ok(());
         }
 
-        let start_vector_count = partition.count();
-        crate::metrics::SPFRESH_SPLIT_FIXUP_START_VECTORS
-            .with_label_values(&[
-                if metadata.level == LEAF_LEVEL {
-                    "true"
-                } else {
-                    "false"
-                },
-                crate::metrics::partition_state_label(metadata.state_details.state),
-            ])
-            .observe(start_vector_count as f64);
-
-        info!(
-            "starting split fixup for partition {} (parent={}, level={}, state={}, vectors={})",
-            partition_key,
-            parent_partition_key,
-            metadata.level,
-            metadata.state_details,
-            start_vector_count,
-        );
-
-        // State: Ready -> Splitting
-        if metadata.state_details.state == PartitionState::Ready {
-            let expected = expected_metadata_for_cas(&metadata);
-            let target1 = index
-                .store
-                .make_partition_key()
-                .await
-                .map_err(map_store_error)?;
-            let target2 = index
-                .store
-                .make_partition_key()
-                .await
-                .map_err(map_store_error)?;
-            metadata.state_details.make_splitting(target1, target2);
-
-            self.update_metadata(partition_key, &metadata, &expected)
-                .await?;
-            partition.metadata_mut().state_details = metadata.state_details;
+        let started_at = std::time::Instant::now();
+        let res = async {
+            let start_vector_count = partition.count();
+            crate::metrics::SPFRESH_SPLIT_FIXUP_START_VECTORS
+                .with_label_values(&[
+                    if metadata.level == LEAF_LEVEL {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                    crate::metrics::partition_state_label(metadata.state_details.state),
+                ])
+                .observe(start_vector_count as f64);
 
             info!(
-                "splitting partition {} with {} vectors (parent={}, state={})",
+                "starting split fixup for partition {} (parent={}, level={}, state={}, vectors={})",
                 partition_key,
-                partition.count(),
                 parent_partition_key,
+                metadata.level,
                 metadata.state_details,
+                start_vector_count,
             );
-        }
 
-        let left_partition_key = metadata.state_details.target1;
-        let right_partition_key = metadata.state_details.target2;
-
-        let mut materialized_leaf_vectors: Option<(Vec<ChildKey>, Vec<Vector>)> = None;
-
-        // State: Splitting -> DrainingForSplit
-        let (mut left_metadata, mut right_metadata) =
-            if metadata.state_details.state == PartitionState::Splitting {
-                let stored_vectors = partition.vectors();
-                if partition.level() == LEAF_LEVEL {
-                    let child_keys = partition.child_keys().to_vec();
-                    let vectors = self.get_original_vectors(child_keys.as_slice()).await?;
-                    materialized_leaf_vectors = Some((child_keys, vectors));
-                }
-                let vectors = materialized_leaf_vectors
-                    .as_ref()
-                    .map(|(_keys, vectors)| vectors.as_slice())
-                    .unwrap_or(stored_vectors);
-                let dims = if vectors.is_empty() {
-                    partition.centroid().as_ref().len()
-                } else {
-                    vectors[0].as_ref().len()
-                };
-
-                let mut left_centroid = Vector::zeros(dims);
-                let mut right_centroid = Vector::zeros(dims);
-
-                self.compute_split_centroids(
-                    distance_metric,
-                    &partition,
-                    vectors,
-                    &mut left_centroid,
-                    &mut right_centroid,
-                    false,
-                );
-
-                let new_left_metadata = self
-                    .create_split_sub_partition(
-                        parent_partition_key,
-                        partition_key,
-                        &metadata,
-                        left_partition_key,
-                        left_centroid.clone(),
-                    )
-                    .await?;
-
-                // If another worker has already written a possibly different left centroid,
-                // uses that instead of the one that was just computed.
-                // NOTE: If underlying slice arrays are the same, then no recomputation is
-                // needed because the centroids were not updated by createSplitSubPartition.
-                if new_left_metadata.centroid.as_ref().data() != left_centroid.as_ref().data() {
-                    let mut pinned_left_centroid = new_left_metadata.centroid.clone();
-                    self.compute_split_centroids(
-                        distance_metric,
-                        &partition,
-                        vectors,
-                        &mut pinned_left_centroid,
-                        &mut right_centroid,
-                        true,
-                    );
-                }
-
-                let new_right_metadata = self
-                    .create_split_sub_partition(
-                        parent_partition_key,
-                        partition_key,
-                        &metadata,
-                        right_partition_key,
-                        right_centroid.clone(),
-                    )
-                    .await?;
-
+            // State: Ready -> Splitting
+            if metadata.state_details.state == PartitionState::Ready {
                 let expected = expected_metadata_for_cas(&metadata);
-                metadata
-                    .state_details
-                    .make_draining_for_split(left_partition_key, right_partition_key);
+                let target1 = index
+                    .store
+                    .make_partition_key()
+                    .await
+                    .map_err(map_store_error)?;
+                let target2 = index
+                    .store
+                    .make_partition_key()
+                    .await
+                    .map_err(map_store_error)?;
+                metadata.state_details.make_splitting(target1, target2);
+
                 self.update_metadata(partition_key, &metadata, &expected)
                     .await?;
                 partition.metadata_mut().state_details = metadata.state_details;
 
-                // Reloads the partition, in case new vectors have been added to it while
-                // creating the target partitions. Now that the partition is in the
-                // DrainingForSplit state, no new vectors can be added to it going forward.
-                match self.get_partition(partition_key).await? {
-                    Some(p) => partition = p,
-                    None => {
-                        return Ok(());
-                    }
-                };
-
-                if !metadata.has_same_timestamp(partition.metadata()) {
-                    return Err(FixupError::Aborted(
-                        "reloading partition, metadata timestamp changed".to_string(),
-                    ));
-                }
-
-                (new_left_metadata, new_right_metadata)
-            } else if metadata.state_details.state != PartitionState::Missing {
-                // If the partition is already in the DrainingForSplit state, then the left and
-                // right metadata must be fetched for subsequent steps.
-                let mut to_get = [
-                    PartitionMetadataToGet::new(left_partition_key),
-                    PartitionMetadataToGet::new(right_partition_key),
-                ];
-                index
-                    .store
-                    .try_get_partition_metadata(&mut to_get)
-                    .await
-                    .map_err(map_store_error)?;
-                let left_metadata = to_get[0].take_metadata();
-                let right_metadata = to_get[1].take_metadata();
-                (left_metadata, right_metadata)
-            } else {
-                return Ok(());
-            };
-
-        if metadata.state_details.state == PartitionState::DrainingForSplit {
-            // Fail-safe: do not clear the source partition unless both split targets are
-            // still in the expected "in-progress" state.
-            //
-            // If a target is missing (or otherwise not `Updating`), copying into it is not
-            // possible and clearing the source would permanently drop vectors.
-            if left_partition_key == INVALID_KEY
-                || right_partition_key == INVALID_KEY
-                || left_metadata.state_details.state != PartitionState::Updating
-                || right_metadata.state_details.state != PartitionState::Updating
-                || left_metadata.state_details.source != partition_key
-                || right_metadata.state_details.source != partition_key
-                || left_metadata.level != metadata.level
-                || right_metadata.level != metadata.level
-            {
-                return Err(FixupError::Aborted(format!(
-                    "DrainingForSplit targets are not safe to clear source partition {} \
-                     (left={} {:?}, right={} {:?})",
+                info!(
+                    "splitting partition {} with {} vectors (parent={}, state={})",
                     partition_key,
-                    left_partition_key,
-                    left_metadata.state_details,
-                    right_partition_key,
-                    right_metadata.state_details,
-                )));
+                    partition.count(),
+                    parent_partition_key,
+                    metadata.state_details,
+                );
             }
 
-            if metadata.level == LEAF_LEVEL {
-                let vectors_to_reuse =
-                    materialized_leaf_vectors
-                        .take()
-                        .and_then(|(keys, vectors)| {
-                            (keys.as_slice() == partition.child_keys()).then_some(vectors)
-                        });
-                let (left_child_keys, right_child_keys) = self
-                    .plan_leaf_split_copy(
-                        parent_partition_key,
-                        partition_key,
+            let left_partition_key = metadata.state_details.target1;
+            let right_partition_key = metadata.state_details.target2;
+
+            let mut materialized_leaf_vectors: Option<(Vec<ChildKey>, Vec<Vector>)> = None;
+
+            // State: Splitting -> DrainingForSplit
+            let (mut left_metadata, mut right_metadata) =
+                if metadata.state_details.state == PartitionState::Splitting {
+                    let stored_vectors = partition.vectors();
+                    if partition.level() == LEAF_LEVEL {
+                        let child_keys = partition.child_keys().to_vec();
+                        let vectors = self.get_original_vectors(child_keys.as_slice()).await?;
+                        materialized_leaf_vectors = Some((child_keys, vectors));
+                    }
+                    let vectors = materialized_leaf_vectors
+                        .as_ref()
+                        .map(|(_keys, vectors)| vectors.as_slice())
+                        .unwrap_or(stored_vectors);
+                    let dims = if vectors.is_empty() {
+                        partition.centroid().as_ref().len()
+                    } else {
+                        vectors[0].as_ref().len()
+                    };
+
+                    let mut left_centroid = Vector::zeros(dims);
+                    let mut right_centroid = Vector::zeros(dims);
+
+                    self.compute_split_centroids(
+                        distance_metric,
                         &partition,
-                        vectors_to_reuse,
-                        &left_metadata,
-                        &right_metadata,
-                    )
-                    .await?;
+                        vectors,
+                        &mut left_centroid,
+                        &mut right_centroid,
+                        false,
+                    );
 
-                self.reassign_from_same_level(
-                    partition_key,
-                    left_partition_key,
-                    right_partition_key,
-                    &left_metadata,
-                    &right_metadata,
-                )
-                .await?;
+                    let new_left_metadata = self
+                        .create_split_sub_partition(
+                            parent_partition_key,
+                            partition_key,
+                            &metadata,
+                            left_partition_key,
+                            left_centroid.clone(),
+                        )
+                        .await?;
 
-                let left_copied = self
-                    .copy_to_partition(
+                    // If another worker has already written a possibly different left centroid,
+                    // uses that instead of the one that was just computed.
+                    // NOTE: If underlying slice arrays are the same, then no recomputation is
+                    // needed because the centroids were not updated by createSplitSubPartition.
+                    if new_left_metadata.centroid.as_ref().data() != left_centroid.as_ref().data() {
+                        let mut pinned_left_centroid = new_left_metadata.centroid.clone();
+                        self.compute_split_centroids(
+                            distance_metric,
+                            &partition,
+                            vectors,
+                            &mut pinned_left_centroid,
+                            &mut right_centroid,
+                            true,
+                        );
+                    }
+
+                    let new_right_metadata = self
+                        .create_split_sub_partition(
+                            parent_partition_key,
+                            partition_key,
+                            &metadata,
+                            right_partition_key,
+                            right_centroid.clone(),
+                        )
+                        .await?;
+
+                    let expected = expected_metadata_for_cas(&metadata);
+                    metadata
+                        .state_details
+                        .make_draining_for_split(left_partition_key, right_partition_key);
+                    self.update_metadata(partition_key, &metadata, &expected)
+                        .await?;
+                    partition.metadata_mut().state_details = metadata.state_details;
+
+                    // Reloads the partition, in case new vectors have been added to it while
+                    // creating the target partitions. Now that the partition is in the
+                    // DrainingForSplit state, no new vectors can be added to it going forward.
+                    match self.get_partition(partition_key).await? {
+                        Some(p) => partition = p,
+                        None => {
+                            return Ok(());
+                        }
+                    };
+
+                    if !metadata.has_same_timestamp(partition.metadata()) {
+                        return Err(FixupError::Aborted(
+                            "reloading partition, metadata timestamp changed".to_string(),
+                        ));
+                    }
+
+                    (new_left_metadata, new_right_metadata)
+                } else if metadata.state_details.state != PartitionState::Missing {
+                    // If the partition is already in the DrainingForSplit state, then the left and
+                    // right metadata must be fetched for subsequent steps.
+                    let mut to_get = [
+                        PartitionMetadataToGet::new(left_partition_key),
+                        PartitionMetadataToGet::new(right_partition_key),
+                    ];
+                    index
+                        .store
+                        .try_get_partition_metadata(&mut to_get)
+                        .await
+                        .map_err(map_store_error)?;
+                    let left_metadata = to_get[0].take_metadata();
+                    let right_metadata = to_get[1].take_metadata();
+                    (left_metadata, right_metadata)
+                } else {
+                    return Ok(());
+                };
+
+            if metadata.state_details.state == PartitionState::DrainingForSplit {
+                // Fail-safe: do not clear the source partition unless both split targets are
+                // still in the expected "in-progress" state.
+                //
+                // If a target is missing (or otherwise not `Updating`), copying into it is not
+                // possible and clearing the source would permanently drop vectors.
+                if left_partition_key == INVALID_KEY
+                    || right_partition_key == INVALID_KEY
+                    || left_metadata.state_details.state != PartitionState::Updating
+                    || right_metadata.state_details.state != PartitionState::Updating
+                    || left_metadata.state_details.source != partition_key
+                    || right_metadata.state_details.source != partition_key
+                    || left_metadata.level != metadata.level
+                    || right_metadata.level != metadata.level
+                {
+                    return Err(FixupError::Aborted(format!(
+                        "DrainingForSplit targets are not safe to clear source partition {} \
+                     (left={} {:?}, right={} {:?})",
                         partition_key,
                         left_partition_key,
-                        &left_child_keys,
-                        &left_metadata,
-                    )
-                    .await?;
-                if left_copied > 0 {
-                    info!(
-                        "assigned {} vectors from partition {} to left partition {}",
-                        left_copied, partition_key, left_partition_key
-                    );
+                        left_metadata.state_details,
+                        right_partition_key,
+                        right_metadata.state_details,
+                    )));
                 }
 
-                let right_copied = self
-                    .copy_to_partition(
+                if metadata.level == LEAF_LEVEL {
+                    let vectors_to_reuse =
+                        materialized_leaf_vectors
+                            .take()
+                            .and_then(|(keys, vectors)| {
+                                (keys.as_slice() == partition.child_keys()).then_some(vectors)
+                            });
+                    let (left_child_keys, right_child_keys) = self
+                        .plan_leaf_split_copy(
+                            parent_partition_key,
+                            partition_key,
+                            &partition,
+                            vectors_to_reuse,
+                            &left_metadata,
+                            &right_metadata,
+                        )
+                        .await?;
+
+                    self.reassign_from_same_level(
                         partition_key,
+                        left_partition_key,
                         right_partition_key,
-                        &right_child_keys,
+                        &left_metadata,
                         &right_metadata,
                     )
                     .await?;
-                if right_copied > 0 {
-                    info!(
-                        "assigned {} vectors from partition {} to right partition {}",
-                        right_copied, partition_key, right_partition_key
-                    );
-                }
-            } else {
-                let (source_vectors, source_child_keys) =
-                    partition.take_interior_vectors_and_child_keys();
 
-                let (source_vectors, source_child_keys) = self
-                    .reassign_to_siblings(
-                        parent_partition_key,
+                    let left_copied = self
+                        .copy_to_partition(
+                            partition_key,
+                            left_partition_key,
+                            &left_child_keys,
+                            &left_metadata,
+                        )
+                        .await?;
+                    if left_copied > 0 {
+                        info!(
+                            "assigned {} vectors from partition {} to left partition {}",
+                            left_copied, partition_key, left_partition_key
+                        );
+                    }
+
+                    let right_copied = self
+                        .copy_to_partition(
+                            partition_key,
+                            right_partition_key,
+                            &right_child_keys,
+                            &right_metadata,
+                        )
+                        .await?;
+                    if right_copied > 0 {
+                        info!(
+                            "assigned {} vectors from partition {} to right partition {}",
+                            right_copied, partition_key, right_partition_key
+                        );
+                    }
+                } else {
+                    let (source_vectors, source_child_keys) =
+                        partition.take_interior_vectors_and_child_keys();
+
+                    let (source_vectors, source_child_keys) = self
+                        .reassign_to_siblings(
+                            parent_partition_key,
+                            partition_key,
+                            source_vectors,
+                            source_child_keys,
+                            &left_metadata,
+                            &right_metadata,
+                        )
+                        .await?;
+
+                    self.reassign_from_same_level(
+                        partition_key,
+                        left_partition_key,
+                        right_partition_key,
+                        &left_metadata,
+                        &right_metadata,
+                    )
+                    .await?;
+
+                    self.copy_to_split_sub_partitions(
                         partition_key,
                         source_vectors,
                         source_child_keys,
+                        left_partition_key,
+                        right_partition_key,
                         &left_metadata,
                         &right_metadata,
                     )
                     .await?;
+                }
 
-                self.reassign_from_same_level(
-                    partition_key,
+                // The partition data is no longer needed.
+                drop(partition);
+                self.clear_partition(partition_key, &metadata).await?;
+
+                if parent_partition_key != INVALID_KEY {
+                    let expected = expected_metadata_for_cas(&metadata);
+                    metadata
+                        .state_details
+                        .make_deleting_for_split(left_partition_key, right_partition_key);
+                    self.update_metadata(partition_key, &metadata, &expected)
+                        .await?;
+                } else {
+                    let expected = expected_metadata_for_cas(&metadata);
+                    metadata.level += 1;
+                    metadata
+                        .state_details
+                        .make_adding_level(left_partition_key, right_partition_key);
+                    self.update_metadata(partition_key, &metadata, &expected)
+                        .await?;
+                }
+            }
+
+            if metadata.state_details.state == PartitionState::DeletingForSplit {
+                if left_metadata.state_details.state == PartitionState::Updating {
+                    let expected = expected_metadata_for_cas(&left_metadata);
+                    left_metadata.state_details.make_ready();
+                    self.update_metadata(left_partition_key, &left_metadata, &expected)
+                        .await?;
+                }
+                if right_metadata.state_details.state == PartitionState::Updating {
+                    let expected = expected_metadata_for_cas(&right_metadata);
+                    right_metadata.state_details.make_ready();
+                    self.update_metadata(right_partition_key, &right_metadata, &expected)
+                        .await?;
+                }
+
+                // Split targets can grow beyond `max_partition_size` while they are in
+                // `Updating` state (via vector reassignment and/or rerouted inserts).
+                // Since we intentionally avoid enqueueing size-based splits for
+                // non-`Ready` partitions on hot paths, explicitly enqueue follow-up
+                // split fixups once targets become `Ready`.
+                self.maybe_enqueue_split_fixup_for_ready_partition(
+                    parent_partition_key,
                     left_partition_key,
-                    right_partition_key,
                     &left_metadata,
+                )
+                .await?;
+                self.maybe_enqueue_split_fixup_for_ready_partition(
+                    parent_partition_key,
+                    right_partition_key,
                     &right_metadata,
                 )
                 .await?;
 
-                self.copy_to_split_sub_partitions(
+                // Removes the splitting partition from its parent. Note that the partition's
+                // metadata record is not deleted; instead, it is left behind as a tombstone.
+                // This prevents other racing workers from resurrecting the partition as a
+                // zombie, which could otherwise happen like this:
+                //
+                //  1. Partition A begins splitting into partition B and partition C.
+                //  2. Multiple workers are racing to create empty partitions B and C.
+                //  3. Partition B is marked as Ready and immediately gets split into partitions
+                //     D and E.
+                //  4. Partition B is deleted from the index.
+                //  5. Meanwhile, there's still a worker running step #2, and it re-creates
+                //     partition B.
+                //
+                // The reborn partition is empty and in a zombie Updating state that will
+                // never be set to Ready. Even worse, vectors can be inserted into the
+                // zombie partition, and then the partition can be re-deleted by another
+                // racing worker running step #4, which can cause its vectors to disappear
+                // forever.
+                self.remove_from_parent_partition(
+                    parent_partition_key,
                     partition_key,
-                    source_vectors,
-                    source_child_keys,
-                    left_partition_key,
-                    right_partition_key,
-                    &left_metadata,
-                    &right_metadata,
+                    metadata.level + 1,
                 )
                 .await?;
+
+                self.fp.record_successful_split_fixup();
             }
 
-            // The partition data is no longer needed.
-            drop(partition);
-            self.clear_partition(partition_key, &metadata).await?;
+            if metadata.state_details.state == PartitionState::AddingLevel {
+                self.add_target_partition_to_root(left_partition_key, &metadata, &left_metadata)
+                    .await?;
+                self.add_target_partition_to_root(right_partition_key, &metadata, &right_metadata)
+                    .await?;
 
-            if parent_partition_key != INVALID_KEY {
                 let expected = expected_metadata_for_cas(&metadata);
-                metadata
-                    .state_details
-                    .make_deleting_for_split(left_partition_key, right_partition_key);
+                metadata.state_details.make_ready();
                 self.update_metadata(partition_key, &metadata, &expected)
                     .await?;
-            } else {
-                let expected = expected_metadata_for_cas(&metadata);
-                metadata.level += 1;
-                metadata
-                    .state_details
-                    .make_adding_level(left_partition_key, right_partition_key);
-                self.update_metadata(partition_key, &metadata, &expected)
-                    .await?;
-            }
-        }
 
-        if metadata.state_details.state == PartitionState::DeletingForSplit {
-            if left_metadata.state_details.state == PartitionState::Updating {
-                let expected = expected_metadata_for_cas(&left_metadata);
-                left_metadata.state_details.make_ready();
-                self.update_metadata(left_partition_key, &left_metadata, &expected)
-                    .await?;
-            }
-            if right_metadata.state_details.state == PartitionState::Updating {
-                let expected = expected_metadata_for_cas(&right_metadata);
-                right_metadata.state_details.make_ready();
-                self.update_metadata(right_partition_key, &right_metadata, &expected)
-                    .await?;
+                self.fp.record_successful_split_fixup();
             }
 
-            // Split targets can grow beyond `max_partition_size` while they are in
-            // `Updating` state (via vector reassignment and/or rerouted inserts).
-            // Since we intentionally avoid enqueueing size-based splits for
-            // non-`Ready` partitions on hot paths, explicitly enqueue follow-up
-            // split fixups once targets become `Ready`.
-            self.maybe_enqueue_split_fixup_for_ready_partition(
-                parent_partition_key,
-                left_partition_key,
-                &left_metadata,
-            )
-            .await?;
-            self.maybe_enqueue_split_fixup_for_ready_partition(
-                parent_partition_key,
-                right_partition_key,
-                &right_metadata,
-            )
-            .await?;
-
-            // Removes the splitting partition from its parent. Note that the partition's
-            // metadata record is not deleted; instead, it is left behind as a tombstone.
-            // This prevents other racing workers from resurrecting the partition as a
-            // zombie, which could otherwise happen like this:
-            //
-            //  1. Partition A begins splitting into partition B and partition C.
-            //  2. Multiple workers are racing to create empty partitions B and C.
-            //  3. Partition B is marked as Ready and immediately gets split into partitions
-            //     D and E.
-            //  4. Partition B is deleted from the index.
-            //  5. Meanwhile, there's still a worker running step #2, and it re-creates
-            //     partition B.
-            //
-            // The reborn partition is empty and in a zombie Updating state that will
-            // never be set to Ready. Even worse, vectors can be inserted into the
-            // zombie partition, and then the partition can be re-deleted by another
-            // racing worker running step #4, which can cause its vectors to disappear
-            // forever.
-            self.remove_from_parent_partition(
-                parent_partition_key,
-                partition_key,
-                metadata.level + 1,
-            )
-            .await?;
-
-            self.fp.record_successful_split_fixup();
+            Ok(())
         }
+        .await;
 
-        if metadata.state_details.state == PartitionState::AddingLevel {
-            self.add_target_partition_to_root(left_partition_key, &metadata, &left_metadata)
-                .await?;
-            self.add_target_partition_to_root(right_partition_key, &metadata, &right_metadata)
-                .await?;
-
-            let expected = expected_metadata_for_cas(&metadata);
-            metadata.state_details.make_ready();
-            self.update_metadata(partition_key, &metadata, &expected)
-                .await?;
-
-            self.fp.record_successful_split_fixup();
-        }
-
-        Ok(())
+        let result = match &res {
+            Ok(()) => "success",
+            Err(FixupError::Aborted(_)) => "aborted",
+            Err(FixupError::RetryableAborted(_)) => "retryable_aborted",
+            Err(_) => "error",
+        };
+        crate::metrics::SPFRESH_SPLIT_FIXUP_DURATION_SECONDS
+            .with_label_values(&[result])
+            .observe(started_at.elapsed().as_secs_f64());
+        res
     }
 
     /// Checks if vectors in a splitting partition should be reassigned to
@@ -714,10 +768,70 @@ impl FixupWorker {
             return Ok((source_vectors, source_child_keys));
         }
 
-        let sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> = sibling_metadatas
-            .iter()
-            .map(|(key, metadata)| (*key, metadata))
-            .collect();
+        let metric = index.distance_metric();
+        let is_spherical = matches!(
+            metric,
+            DistanceMetric::Cosine | DistanceMetric::InnerProduct
+        );
+        let left_centroid = left_metadata.centroid.as_ref();
+        let right_centroid = right_metadata.centroid.as_ref();
+
+        let (inv_left_norm, inv_right_norm) = if is_spherical {
+            let left_norm = crate::vector::norm(left_centroid);
+            let right_norm = crate::vector::norm(right_centroid);
+            (
+                if left_norm != 0.0 {
+                    1.0 / left_norm
+                } else {
+                    0.0
+                },
+                if right_norm != 0.0 {
+                    1.0 / right_norm
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        struct SiblingCtx<'a> {
+            key: PartitionKey,
+            metadata: &'a PartitionMetadata,
+            inv_norm: f64,
+        }
+
+        let mut sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> =
+            HashMap::with_capacity(sibling_metadatas.len());
+        let mut sibling_ctxs = Vec::with_capacity(sibling_metadatas.len());
+        for (sibling_key, sibling_metadata) in sibling_metadatas.iter() {
+            if sibling_metadata.level != left_metadata.level
+                || !sibling_metadata.state_details.state.allow_add()
+            {
+                continue;
+            }
+
+            let inv_norm = if is_spherical {
+                let centroid_norm = crate::vector::norm(sibling_metadata.centroid.as_ref());
+                if centroid_norm != 0.0 {
+                    1.0 / centroid_norm
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            sibling_metadata_by_key.insert(*sibling_key, sibling_metadata);
+            sibling_ctxs.push(SiblingCtx {
+                key: *sibling_key,
+                metadata: sibling_metadata,
+                inv_norm,
+            });
+        }
+
+        if sibling_ctxs.is_empty() {
+            return Ok((source_vectors, source_child_keys));
+        }
 
         let mut moves_by_sibling: HashMap<PartitionKey, Vec<ChildKey>> = HashMap::new();
 
@@ -725,30 +839,44 @@ impl FixupWorker {
         let mut count = 0;
         while i < source_vectors.len() {
             let vec = source_vectors[i].as_ref();
-            let left_dist = measure_distance(
-                index.distance_metric(),
-                vec,
-                left_metadata.centroid.as_ref(),
-            );
-            let right_dist = measure_distance(
-                index.distance_metric(),
-                vec,
-                right_metadata.centroid.as_ref(),
-            );
+            let (mut left_dist, mut right_dist) = if is_spherical {
+                (
+                    -crate::vector::dot(vec, left_centroid) * inv_left_norm,
+                    -crate::vector::dot(vec, right_centroid) * inv_right_norm,
+                )
+            } else {
+                (
+                    crate::vector::l2_squared(vec, left_centroid),
+                    crate::vector::l2_squared(vec, right_centroid),
+                )
+            };
+            if !left_dist.is_finite() {
+                left_dist = f64::INFINITY;
+            }
+            if !right_dist.is_finite() {
+                right_dist = f64::INFINITY;
+            }
             let mut min_dist = left_dist.min(right_dist);
 
-            let mut best_sibling_idx: Option<usize> = None;
-            for (idx, (_, metadata)) in sibling_metadatas.iter().enumerate() {
-                let dist =
-                    measure_distance(index.distance_metric(), vec, metadata.centroid.as_ref());
-                if dist < min_dist && metadata.state_details.state.allow_add() {
+            let mut best_sibling_key: Option<PartitionKey> = None;
+            for sibling in sibling_ctxs.iter() {
+                let sibling_centroid = sibling.metadata.centroid.as_ref();
+                let mut dist = if is_spherical {
+                    -crate::vector::dot(vec, sibling_centroid) * sibling.inv_norm
+                } else {
+                    crate::vector::l2_squared(vec, sibling_centroid)
+                };
+                if !dist.is_finite() {
+                    dist = f64::INFINITY;
+                }
+
+                if dist < min_dist {
                     min_dist = dist;
-                    best_sibling_idx = Some(idx);
+                    best_sibling_key = Some(sibling.key);
                 }
             }
 
-            if let Some(sibling_idx) = best_sibling_idx {
-                let sibling_partition_key = sibling_metadatas[sibling_idx].0;
+            if let Some(sibling_partition_key) = best_sibling_key {
                 let child_key_to_move = source_child_keys.swap_remove(i);
                 let _vector_to_drop = source_vectors.swap_remove(i);
 
@@ -822,12 +950,9 @@ impl FixupWorker {
         let sibling_metadatas = self
             .load_sibling_metadatas(parent_partition_key, source_partition_key)
             .await?;
-        let sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> = sibling_metadatas
-            .iter()
-            .map(|(key, metadata)| (*key, metadata))
-            .collect();
 
         let metric = index.distance_metric();
+        let source_level = source_partition.level();
         let left_centroid = left_metadata.centroid.as_ref();
         let right_centroid = right_metadata.centroid.as_ref();
 
@@ -862,6 +987,12 @@ impl FixupWorker {
 
         let mut sibling_ctxs = Vec::with_capacity(sibling_metadatas.len());
         for (sibling_key, sibling_metadata) in sibling_metadatas.iter() {
+            if sibling_metadata.level != source_level
+                || !sibling_metadata.state_details.state.allow_add()
+            {
+                continue;
+            }
+
             let inv_norm = if is_spherical {
                 let centroid_norm = crate::vector::norm(sibling_metadata.centroid.as_ref());
                 if centroid_norm != 0.0 {
@@ -878,6 +1009,10 @@ impl FixupWorker {
                 inv_norm,
             });
         }
+        let sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> = sibling_ctxs
+            .iter()
+            .map(|sibling| (sibling.key, sibling.metadata))
+            .collect();
 
         // Leaf partitions do not keep full vectors resident in memory. For split
         // planning, route using original base-table vectors transformed to the
@@ -940,12 +1075,6 @@ impl FixupWorker {
             let mut best_sibling_key: Option<PartitionKey> = None;
             for sibling in sibling_ctxs.iter() {
                 let sibling_metadata = sibling.metadata;
-                if sibling_metadata.level != source_partition.level()
-                    || !sibling_metadata.state_details.state.allow_add()
-                {
-                    continue;
-                }
-
                 let mut dist = if is_spherical {
                     -crate::vector::dot(vector.as_ref(), sibling_metadata.centroid.as_ref())
                         * sibling.inv_norm
@@ -1118,15 +1247,10 @@ impl FixupWorker {
             right_partition_key,
         ];
 
-        let (results_tx, results_rx) = oneshot::channel();
-
-        index
-            .store
-            .run_transaction(Box::new({
+        let results = index
+            .kv_store
+            .run_transaction_typed({
                 let index = index.clone();
-                let target_centroid = target_centroid.clone();
-                let excluded = excluded.clone();
-                let results_tx = results_tx;
                 move |txn| {
                     Box::pin(async move {
                         let mut ctx = Context::new(txn, distance_metric, target_level);
@@ -1146,23 +1270,12 @@ impl FixupWorker {
                         index.search_helper(&mut ctx, &mut search_set).await?;
                         let mut results = search_set.pop_results();
                         results.retain(|result| result.query_distance < result.centroid_distance);
-                        // Use a one-shot handoff to avoid shared mutable state around
-                        // `run_transaction`, while keeping the store API unchanged.
-                        results_tx.send(results).map_err(|_| {
-                            store_error::Error::Other(Box::new(std::io::Error::other(
-                                "same-level reassignment result receiver dropped",
-                            )))
-                        })?;
-                        Ok(())
+                        Ok(results)
                     })
                 }
-            }))
+            })
             .await
             .map_err(map_store_error)?;
-
-        let results = results_rx
-            .await
-            .map_err(|_| FixupError::Aborted("same-level reassignment channel closed".into()))?;
         let mut moves_by_source: HashMap<PartitionKey, Vec<ChildKey>> = HashMap::new();
         for result in results {
             let crate::search_set::SearchResult {
@@ -1752,16 +1865,40 @@ impl FixupWorker {
                 target_partition_key, expected.state_details
             )));
         }
-        let copied = index
-            .store
-            .try_copy_vectors_by_child_keys(
-                source_partition_key,
-                target_partition_key,
-                child_keys,
-                expected,
-            )
-            .await
-            .map_err(map_store_error)?;
+        let mut expected = expected_metadata_for_cas(expected);
+        let mut refreshed = false;
+        let copied = loop {
+            let res = index
+                .store
+                .try_copy_vectors_by_child_keys(
+                    source_partition_key,
+                    target_partition_key,
+                    child_keys,
+                    &expected,
+                )
+                .await;
+            match res {
+                Ok(copied) => break copied,
+                Err(err) if !refreshed => {
+                    // Split copy is idempotent per child key, so if the target
+                    // stayed on the same level and still allows adds, we can
+                    // safely refresh the CAS state once instead of aborting on
+                    // harmless state drift like `Updating -> Ready`.
+                    if let Some(next_expected) = refreshed_copy_target_metadata(
+                        source_partition_key,
+                        target_partition_key,
+                        &expected,
+                        &err,
+                    ) {
+                        expected = next_expected;
+                        refreshed = true;
+                        continue;
+                    }
+                    return Err(map_store_error(err));
+                }
+                Err(err) => return Err(map_store_error(err)),
+            }
+        };
 
         if self.single_step && copied > 0 {
             info!(
@@ -1822,6 +1959,7 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use bytes::Bytes;
+    use prometheus::gather;
     use tokio::time::sleep;
     use tokio_util::sync::CancellationToken;
 
@@ -1919,6 +2057,24 @@ mod tests {
         }
 
         (p_key, metadata)
+    }
+
+    fn split_duration_sample_count(result: &str) -> u64 {
+        gather()
+            .into_iter()
+            .find(|family| family.get_name() == "tikv_spfresh_split_fixup_duration_seconds")
+            .and_then(|family| {
+                family
+                    .get_metric()
+                    .iter()
+                    .find(|metric| {
+                        metric.get_label().iter().any(|label| {
+                            label.get_name() == "result" && label.get_value() == result
+                        })
+                    })
+                    .map(|metric| metric.get_histogram().get_sample_count())
+            })
+            .unwrap_or(0)
     }
 
     async fn upgrade_root_to_second_level(store: &Arc<KvStore>) {
@@ -2539,6 +2695,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_reassign_to_siblings_inner_product_uses_spherical_routing() {
+        let shutdown = CancellationToken::new();
+        let mut options = IndexOptions::new_deterministic(true, 1);
+        options.max_partition_size = 10;
+        options.min_partition_size = 5;
+        options.stalled_op_timeout = Duration::from_millis(5);
+
+        let store = new_mock_store_arc(1).await;
+        let root_meta =
+            PartitionMetadata::new_ready(SECOND_LEVEL + 1, Vector::copy_from_f32(&[0.0, 0.0]));
+        store
+            .try_create_empty_partition(ROOT_KEY, &root_meta)
+            .await
+            .unwrap();
+
+        let index = Index::new(
+            store.clone(),
+            2,
+            DistanceMetric::InnerProduct,
+            0,
+            options,
+            1,
+        )
+        .await
+        .unwrap();
+        const SEED: u64 = 42;
+        let fp = Arc::new(FixupProcessor::new(
+            shutdown,
+            Arc::downgrade(&index),
+            SEED,
+            true,
+            index.options.max_fixups,
+        ));
+        let mut worker = FixupWorker::new(fp).expect("index should still be alive");
+
+        let source_partition_key = store.make_partition_key().await.unwrap();
+        let source_metadata =
+            PartitionMetadata::new_ready(SECOND_LEVEL, Vector::copy_from_f32(&[0.0, 0.0]));
+        store
+            .try_create_empty_partition(source_partition_key, &source_metadata)
+            .await
+            .unwrap();
+
+        let sibling_key = store.make_partition_key().await.unwrap();
+        let sibling_meta =
+            PartitionMetadata::new_ready(SECOND_LEVEL, Vector::copy_from_f32(&[100.0, 20.0]));
+        store
+            .try_create_empty_partition(sibling_key, &sibling_meta)
+            .await
+            .unwrap();
+
+        // Single child routing centroid (unit vector).
+        let child_partition_key = store.make_partition_key().await.unwrap();
+        let source_vec = Vector::copy_from_f32(&[1.0, 0.0]);
+        let source_child_key = ChildKey::PartitionKey(child_partition_key);
+        store
+            .try_add_to_partition(
+                source_partition_key,
+                std::slice::from_ref(&source_vec),
+                std::slice::from_ref(&source_child_key),
+                &source_metadata,
+            )
+            .await
+            .unwrap();
+
+        // Parent must reference the source partition so we can load siblings.
+        let root_partition = store.try_get_partition(ROOT_KEY).await.unwrap();
+        store
+            .try_add_to_partition(
+                ROOT_KEY,
+                &[
+                    Vector::copy_from_f32(&[1.0, 0.0]),
+                    Vector::copy_from_f32(&[1.0, 0.0]),
+                ],
+                &[
+                    ChildKey::PartitionKey(source_partition_key),
+                    ChildKey::PartitionKey(sibling_key),
+                ],
+                root_partition.metadata(),
+            )
+            .await
+            .unwrap();
+
+        // Under spherical routing, left/right are closer than the sibling even
+        // though the sibling centroid has a much larger magnitude.
+        let left_metadata =
+            PartitionMetadata::new_ready(SECOND_LEVEL, Vector::copy_from_f32(&[0.99, 0.1]));
+        let right_metadata =
+            PartitionMetadata::new_ready(SECOND_LEVEL, Vector::copy_from_f32(&[0.0, 1.0]));
+
+        let (out_vectors, out_child_keys) = worker
+            .reassign_to_siblings(
+                ROOT_KEY,
+                source_partition_key,
+                vec![source_vec.clone()],
+                vec![source_child_key.clone()],
+                &left_metadata,
+                &right_metadata,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out_vectors.len(), 1);
+        assert_eq!(out_child_keys.len(), 1);
+
+        let sibling_partition = store.try_get_partition(sibling_key).await.unwrap();
+        assert_eq!(sibling_partition.count(), 0);
+    }
+
+    #[tokio::test]
     async fn test_copy_to_split_sub_partitions_reuses_source_value_bytes() {
         let ctx = setup_test_context(false).await;
         let source_partition_key = ctx.store.make_partition_key().await.unwrap();
@@ -3149,6 +3415,112 @@ mod tests {
         worker2.single_step = false;
         let res = worker2.do_split_partition(ROOT_KEY, p_key).await;
         assert!(res.is_ok(), "resumed split should complete: {:?}", res);
+    }
+
+    #[tokio::test]
+    async fn test_copy_to_partition_refreshes_allow_add_target_metadata() {
+        let ctx = setup_test_context(false).await;
+        let (source_key, _source_meta) =
+            create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![0.0], 1).await;
+        let (target_key, target_meta) =
+            create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![1.0], 0).await;
+
+        let mut updating_target = target_meta.clone();
+        updating_target.state_details.make_updating(source_key);
+        ctx.store
+            .try_update_partition_metadata(target_key, &updating_target, &target_meta)
+            .await
+            .unwrap();
+
+        let stale_target = updating_target.clone();
+        updating_target.state_details.make_ready();
+        ctx.store
+            .try_update_partition_metadata(target_key, &updating_target, &stale_target)
+            .await
+            .unwrap();
+
+        let child_key = ChildKey::VectorKey(Bytes::from(vec![(source_key % 255) as u8, 0]));
+        let copied = ctx
+            .worker
+            .copy_to_partition(source_key, target_key, &[child_key.clone()], &stale_target)
+            .await
+            .expect("copy should tolerate allow-add target state drift");
+        assert_eq!(copied, 1);
+
+        let target = ctx.index.store.try_get_partition(target_key).await.unwrap();
+        assert!(
+            partition_contains_key(&target, child_key.key_bytes().unwrap()),
+            "target should contain the copied vector after metadata refresh",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_copy_to_partition_does_not_refresh_different_updating_source() {
+        let ctx = setup_test_context(false).await;
+        let (source_key, _source_meta) =
+            create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![0.0], 1).await;
+        let (other_source_key, _other_source_meta) =
+            create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![2.0], 0).await;
+        let (target_key, target_meta) =
+            create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![1.0], 0).await;
+
+        let mut updating_target = target_meta.clone();
+        updating_target.state_details.make_updating(source_key);
+        ctx.store
+            .try_update_partition_metadata(target_key, &updating_target, &target_meta)
+            .await
+            .unwrap();
+
+        let stale_target = updating_target.clone();
+        updating_target
+            .state_details
+            .make_updating(other_source_key);
+        ctx.store
+            .try_update_partition_metadata(target_key, &updating_target, &stale_target)
+            .await
+            .unwrap();
+
+        let child_key = ChildKey::VectorKey(Bytes::from(vec![(source_key % 255) as u8, 0]));
+        let res = ctx
+            .worker
+            .copy_to_partition(source_key, target_key, &[child_key], &stale_target)
+            .await;
+        assert!(
+            matches!(res, Err(FixupError::Aborted(_))),
+            "copy should still abort when target switches to a different source: {:?}",
+            res
+        );
+    }
+
+    #[tokio::test]
+    async fn test_successful_split_records_duration_metric() {
+        let mut ctx = setup_test_context(false).await;
+        upgrade_root_to_second_level(&ctx.store).await;
+
+        let (p_key, meta) = create_and_fill_partition(&ctx.store, LEAF_LEVEL, vec![0.0], 8).await;
+        let root = ctx.index.store.try_get_partition(ROOT_KEY).await.unwrap();
+        ctx.index
+            .store
+            .try_add_to_partition(
+                ROOT_KEY,
+                &[meta.centroid.clone()],
+                &[ChildKey::PartitionKey(p_key)],
+                root.metadata(),
+            )
+            .await
+            .unwrap();
+
+        let before = split_duration_sample_count("success");
+        ctx.worker
+            .do_split_partition(ROOT_KEY, p_key)
+            .await
+            .unwrap();
+        let after = split_duration_sample_count("success");
+
+        // Split duration metrics are global, and other tests may record split
+        // samples concurrently. Assert that this split records at least one
+        // additional sample rather than requiring an exact delta.
+        assert!(after > before);
     }
 
     #[tokio::test]

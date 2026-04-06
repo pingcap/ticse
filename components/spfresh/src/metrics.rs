@@ -76,6 +76,16 @@ lazy_static! {
     )
     .unwrap();
 
+    /// Duration of split fixup attempts that actually enter the split state
+    /// machine, by terminal result.
+    pub static ref SPFRESH_SPLIT_FIXUP_DURATION_SECONDS: HistogramVec = register_histogram_vec!(
+        "tikv_spfresh_split_fixup_duration_seconds",
+        "Duration of SPFresh split fixup attempts that enter the split state machine, by terminal result.",
+        &["result"],
+        exponential_buckets(0.005, 2.0, 15).unwrap() // 5ms ~ 81.92s
+    )
+    .unwrap();
+
     /// Total number of aborted fixups by type and abort kind.
     pub static ref SPFRESH_FIXUP_ABORTED_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_spfresh_fixup_aborted_total",
@@ -273,6 +283,15 @@ lazy_static! {
         "Total number of reroute rounds performed by spfresh Index::batch_insert."
     )
     .unwrap();
+
+    /// Total number of records rerouted by `Index::batch_insert`, by reroute
+    /// path.
+    pub static ref SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_spfresh_batch_insert_reroute_records_total",
+        "Total number of records rerouted by spfresh Index::batch_insert, by reroute path.",
+        &["path"],
+    )
+    .unwrap();
 }
 
 /// Ensures `spfresh` metrics are registered with the global Prometheus
@@ -310,6 +329,18 @@ pub(crate) fn register() {
         .get_sample_count();
     let _ = SPFRESH_SPLIT_FIXUP_START_VECTORS
         .with_label_values(&["false", "ready"])
+        .get_sample_count();
+    let _ = SPFRESH_SPLIT_FIXUP_DURATION_SECONDS
+        .with_label_values(&["success"])
+        .get_sample_count();
+    let _ = SPFRESH_SPLIT_FIXUP_DURATION_SECONDS
+        .with_label_values(&["aborted"])
+        .get_sample_count();
+    let _ = SPFRESH_SPLIT_FIXUP_DURATION_SECONDS
+        .with_label_values(&["retryable_aborted"])
+        .get_sample_count();
+    let _ = SPFRESH_SPLIT_FIXUP_DURATION_SECONDS
+        .with_label_values(&["error"])
         .get_sample_count();
 
     for (typ, class) in [
@@ -390,6 +421,12 @@ pub(crate) fn register() {
         .with_label_values(&["err"])
         .get();
     let _ = SPFRESH_BATCH_INSERT_RETRY_TOTAL.get();
+    let _ = SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+        .with_label_values(&["split_targets"])
+        .get();
+    let _ = SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+        .with_label_values(&["search"])
+        .get();
 }
 
 #[inline]

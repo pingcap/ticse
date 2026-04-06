@@ -299,105 +299,111 @@ impl FixupWorker {
         let index = self.upgrade_index()?;
         let metric = index.distance_metric();
 
+        struct EligibleSibling<'a> {
+            key: PartitionKey,
+            metadata: &'a PartitionMetadata,
+            // Precompute `1 / ||centroid||` once so we don't recompute centroid norms for every
+            // candidate vector (important for leaf partitions with many vectors).
+            inv_centroid_norm: f64,
+        }
+
+        let mut eligible_siblings = Vec::with_capacity(siblings.len());
+        for (sibling_key, metadata) in siblings {
+            if metadata.level != source_partition.level()
+                || !metadata.state_details.state.allow_add()
+            {
+                continue;
+            }
+
+            let inv_centroid_norm = match metric {
+                DistanceMetric::L2Squared => 0.0,
+                DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
+                    let centroid_norm = norm(metadata.centroid.as_ref());
+                    if centroid_norm != 0.0 {
+                        1.0 / centroid_norm
+                    } else {
+                        1.0
+                    }
+                }
+            };
+            eligible_siblings.push(EligibleSibling {
+                key: *sibling_key,
+                metadata,
+                inv_centroid_norm,
+            });
+        }
+
+        if eligible_siblings.is_empty() {
+            return Ok(0);
+        }
+
         let mut moves_by_target: HashMap<PartitionKey, Vec<ChildKey>> = HashMap::new();
-        if source_partition.level() == LEAF_LEVEL {
-            let vectors = self
+        let leaf_vectors;
+        let vectors = if source_partition.level() == LEAF_LEVEL {
+            leaf_vectors = self
                 .get_original_vectors(source_partition.child_keys())
                 .await?;
-            for (vector, child_key) in vectors.iter().zip(source_partition.child_keys().iter()) {
-                let mut best_target = None;
-                let mut best_distance = f64::INFINITY;
-                for (sibling_key, metadata) in siblings {
-                    if metadata.level != source_partition.level()
-                        || !metadata.state_details.state.allow_add()
-                    {
-                        continue;
-                    }
+            leaf_vectors.as_slice()
+        } else {
+            source_partition.vectors()
+        };
 
-                    let distance = match metric {
-                        DistanceMetric::L2Squared => {
-                            l2_squared(vector.as_ref(), metadata.centroid.as_ref())
-                        }
-                        DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
-                            let mut distance = -dot(vector.as_ref(), metadata.centroid.as_ref());
-                            let centroid_norm = norm(metadata.centroid.as_ref());
-                            if centroid_norm != 0.0 {
-                                distance /= centroid_norm;
-                            }
-                            if metric == DistanceMetric::Cosine {
-                                distance += 1.0;
-                            }
-                            distance
-                        }
-                    };
-                    if distance < best_distance {
-                        best_distance = distance;
-                        best_target = Some(*sibling_key);
-                    }
-                }
+        debug_assert_eq!(
+            vectors.len(),
+            source_partition.child_keys().len(),
+            "partition vector/key length mismatch for {}: vectors={}, keys={}",
+            source_partition_key,
+            vectors.len(),
+            source_partition.child_keys().len()
+        );
 
-                if let Some(target_partition_key) = best_target {
-                    moves_by_target
-                        .entry(target_partition_key)
-                        .or_default()
-                        .push(child_key.clone());
+        for (vector, child_key) in vectors.iter().zip(source_partition.child_keys().iter()) {
+            let mut best_target = None;
+            let mut best_distance = f64::INFINITY;
+            for sibling in &eligible_siblings {
+                let distance = match metric {
+                    DistanceMetric::L2Squared => {
+                        l2_squared(vector.as_ref(), sibling.metadata.centroid.as_ref())
+                    }
+                    DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
+                        // For spherical metrics (Cosine / InnerProduct), routing is based on
+                        // normalized negative dot against mean centroids. The +1 constant for
+                        // Cosine distance is omitted because it cancels in comparisons.
+                        -dot(vector.as_ref(), sibling.metadata.centroid.as_ref())
+                            * sibling.inv_centroid_norm
+                    }
+                };
+                if distance < best_distance {
+                    best_distance = distance;
+                    best_target = Some(sibling.key);
                 }
             }
-        } else {
-            let vectors = source_partition.vectors();
-            for (vector, child_key) in vectors.iter().zip(source_partition.child_keys().iter()) {
-                let mut best_target = None;
-                let mut best_distance = f64::INFINITY;
-                for (sibling_key, metadata) in siblings {
-                    if metadata.level != source_partition.level()
-                        || !metadata.state_details.state.allow_add()
-                    {
-                        continue;
-                    }
 
-                    let distance = match metric {
-                        DistanceMetric::L2Squared => {
-                            l2_squared(vector.as_ref(), metadata.centroid.as_ref())
-                        }
-                        DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
-                            let mut distance = -dot(vector.as_ref(), metadata.centroid.as_ref());
-                            let centroid_norm = norm(metadata.centroid.as_ref());
-                            if centroid_norm != 0.0 {
-                                distance /= centroid_norm;
-                            }
-                            if metric == DistanceMetric::Cosine {
-                                distance += 1.0;
-                            }
-                            distance
-                        }
-                    };
-                    if distance < best_distance {
-                        best_distance = distance;
-                        best_target = Some(*sibling_key);
-                    }
-                }
-
-                if let Some(target_partition_key) = best_target {
-                    moves_by_target
-                        .entry(target_partition_key)
-                        .or_default()
-                        .push(child_key.clone());
-                }
+            if let Some(target_partition_key) = best_target {
+                moves_by_target
+                    .entry(target_partition_key)
+                    .or_default()
+                    .push(child_key.clone());
             }
         }
 
         let mut moved_total = 0usize;
         let mut batches: Vec<_> = moves_by_target.into_iter().collect();
         batches.sort_by_key(|(partition_key, _)| *partition_key);
+        let sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> = eligible_siblings
+            .iter()
+            .map(|sibling| (sibling.key, sibling.metadata))
+            .collect();
         for (target_partition_key, child_keys) in batches {
-            let Some(target_metadata) = siblings.iter().find_map(|(sibling_key, metadata)| {
-                (*sibling_key == target_partition_key).then_some(metadata)
-            }) else {
-                return Err(FixupError::Aborted(format!(
-                    "missing metadata for merge target {}",
-                    target_partition_key
-                )));
-            };
+            let target_metadata = sibling_metadata_by_key
+                .get(&target_partition_key)
+                .copied()
+                .ok_or_else(|| {
+                    FixupError::Aborted(format!(
+                        "missing metadata for merge target {}",
+                        target_partition_key
+                    ))
+                })?;
 
             let moved = index
                 .store

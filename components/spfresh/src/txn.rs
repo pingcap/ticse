@@ -1,5 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 
 use crate::{
@@ -14,7 +16,8 @@ use crate::{
 /// Record batch for a single target partition in
 /// [`Txn::add_to_partitions_batch`].
 pub type PartitionBatch = (PartitionKey, PartitionBatchRecords);
-/// `(child_key, encoded_vector_value)` pairs for a single partition.
+
+/// Record for a single vector write in [`Txn::add_to_partitions_batch`].
 ///
 /// `encoded_vector_value` must match the on-disk value encoding for the target
 /// partition `level` and is always for a vector already in the storage (ROT)
@@ -23,7 +26,20 @@ pub type PartitionBatch = (PartitionKey, PartitionBatchRecords);
 ///   (absolute-vector RaBitQ payload).
 /// - Interior partitions: [`crate::encoding::encode_vector_value`] (raw `f32`
 ///   bytes).
-pub type PartitionBatchRecords = Vec<(ChildKey, Vec<u8>)>;
+///
+/// `transformed_vector` is carried through batch-insert retries so
+/// [`crate::index::Index::batch_insert`] can reroute records without
+/// recomputing ROT/normalization. Transactional implementations should ignore
+/// it when applying KV writes.
+#[derive(Debug)]
+pub struct PartitionBatchRecord {
+    pub child_key: ChildKey,
+    pub encoded_vector_value: Vec<u8>,
+    pub transformed_vector: Vector,
+}
+
+/// [`PartitionBatchRecord`] entries for a single partition.
+pub type PartitionBatchRecords = Vec<PartitionBatchRecord>;
 
 /// Outcome of [`Txn::add_to_partitions_batch`].
 #[derive(Debug)]
@@ -128,6 +144,30 @@ pub trait Txn: Send {
         for_update: bool,
     ) -> Result<Vector>;
 
+    /// Returns centroid vectors for the requested partitions.
+    ///
+    /// Missing partitions are omitted from the returned map so callers can
+    /// batch-fetch optional split targets without failing the whole operation.
+    ///
+    /// If `for_update` is true, the store may perform locking.
+    async fn get_partition_centroids(
+        &mut self,
+        partition_keys: &[PartitionKey],
+        for_update: bool,
+    ) -> Result<HashMap<PartitionKey, Vector>> {
+        let mut centroids = HashMap::with_capacity(partition_keys.len());
+        for partition_key in partition_keys.iter().copied() {
+            match self.get_partition_centroid(partition_key, for_update).await {
+                Ok(centroid) => {
+                    centroids.insert(partition_key, centroid);
+                }
+                Err(crate::store_error::Error::PartitionNotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(centroids)
+    }
+
     /// Adds a vector to the given partition, overwriting if the key exists.
     /// Returns `Error::ConditionFailed(..)`, `Error::PartitionNotFound(..)`, or
     async fn add_to_partition(
@@ -141,10 +181,11 @@ pub trait Txn: Send {
     /// Adds multiple record batches across partitions.
     ///
     /// `partitions` contains `(partition_key, records)` pairs, where `records`
-    /// contains `(child_key, encoded_vector_value)` pairs.
+    /// contains [`PartitionBatchRecord`] entries.
     ///
-    /// `encoded_vector_value` must match the on-disk value encoding for the
-    /// specified `level` and is always for a vector already in the storage
+    /// [`PartitionBatchRecord::encoded_vector_value`] must match the on-disk
+    /// value encoding for the specified `level` and is always for a vector
+    /// already in the storage
     /// (ROT) space:
     /// - Leaf partitions: [`crate::quantize::rabitq::encode_leaf_value_rabitq`]
     ///   (absolute-vector RaBitQ payload).

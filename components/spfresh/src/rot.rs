@@ -177,6 +177,8 @@ pub struct QueryVector {
     /// unrandomized for returning to callers. Exact distance computation must
     /// use the query vector in the same space as the candidate vectors.
     leaf_vectors_randomized: bool,
+    #[cfg(test)]
+    init_for_insert_calls: usize,
 }
 
 impl QueryVector {
@@ -227,6 +229,10 @@ impl QueryVector {
     ) {
         self.original = None;
         self.alloc_transformed(original.len());
+        #[cfg(test)]
+        {
+            self.init_for_insert_calls += 1;
+        }
 
         rot.randomize_vector(original.data(), &mut self.transformed);
 
@@ -263,6 +269,11 @@ impl QueryVector {
     /// Returns the transformed query vector.
     pub fn transformed(&self) -> VectorRef<'_> {
         VectorRef::from_f32(&self.transformed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn init_for_insert_call_count(&self) -> usize {
+        self.init_for_insert_calls
     }
 
     /// Computes exact distances to the given candidates, setting

@@ -164,6 +164,11 @@ Split is implemented as idempotent steps (see `fixup/split.rs`), roughly:
    - root path: root becomes `AddingLevel` and level increases.
 6. Target partitions transition to `Ready` and may trigger follow-up split scheduling.
 
+Copy steps are allowed to refresh a target's expected metadata once if the
+target stayed on the same level and still `allow_add()`s. This only tolerates
+same-partition-key CAS drift such as `Updating -> Ready`; it must not cross
+into a different `Updating(source)`.
+
 Key behavior:
 
 - steps are idempotent and race-safe,
@@ -243,6 +248,9 @@ inconsistent leaf scan (outside the current transaction) to decide whether the t
 
 Record batches contain encoded vector values that are already in storage (ROT) space.
 Split/fixup code often moves/copies raw encoded bytes to avoid decode/re-encode.
+The initial routing pass also caches each record's exact transformed vector;
+reroute paths must reuse that cache instead of decoding approximate RabitQ leaf
+bytes or re-running ROT/normalization on rejected records.
 
 If any partition is missing/disallows add:
 
@@ -397,7 +405,8 @@ Useful hooks:
 - `FixupProcessor::queue_state`
 
 Metrics are in `src/metrics.rs` (fixup queue, enqueue overflow, dropped reasons including `cooldown`,
-fixup duration histogram `tikv_spfresh_fixup_duration_seconds`, partition cache, index manager calls/latency).
+split duration histogram `tikv_spfresh_split_fixup_duration_seconds`, batch-insert reroute path counter
+`tikv_spfresh_batch_insert_reroute_records_total`, partition cache, index manager calls/latency).
 
 For data-driven tests:
 

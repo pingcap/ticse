@@ -31,63 +31,10 @@ use crate::{
     txn::{AddToPartitionsBatchOutcome, BatchRejectedPartition, Txn},
 };
 
-/// Calculates the routing distance between a query vector and a centroid.
-fn routing_distance_for_centroid(
-    distance_metric: DistanceMetric,
-    query_vector: VectorRef<'_>,
-    centroid1: VectorRef<'_>,
-    centroid2: VectorRef<'_>,
-    target1: PartitionKey,
-    target2: PartitionKey,
-) -> PartitionKey {
-    let d1 = match distance_metric {
-        DistanceMetric::L2Squared => crate::vector::l2_squared(query_vector, centroid1),
-        DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
-            let mut distance = crate::vector::measure_distance(
-                DistanceMetric::InnerProduct,
-                centroid1,
-                query_vector,
-            );
-            let norm = crate::vector::norm(centroid1);
-            if norm != 0.0 {
-                distance /= norm;
-            }
-            if distance_metric == DistanceMetric::Cosine {
-                // Cosine distance for normalized queries is:
-                //   1 - (q ⋅ c / ||c||)
-                // We computed negative dot and divided by ||c||, so add one.
-                distance += 1.0;
-            }
-            distance
-        }
-    };
-
-    let d2 = match distance_metric {
-        DistanceMetric::L2Squared => crate::vector::l2_squared(query_vector, centroid2),
-        DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
-            let mut distance = crate::vector::measure_distance(
-                DistanceMetric::InnerProduct,
-                centroid2,
-                query_vector,
-            );
-            let norm = crate::vector::norm(centroid2);
-            if norm != 0.0 {
-                distance /= norm;
-            }
-            if distance_metric == DistanceMetric::Cosine {
-                distance += 1.0;
-            }
-            distance
-        }
-    };
-
-    if d1 <= d2 { target1 } else { target2 }
-}
-
 /// Helper struct for batch insert routing
 struct RoutedPartitionBatch {
     parent_partition_key: PartitionKey,
-    records: Vec<(ChildKey, Vec<u8>)>,
+    records: Vec<crate::txn::PartitionBatchRecord>,
 }
 
 /// Options that control how the tree search proceeds.
@@ -841,12 +788,12 @@ impl Index {
             // We store already-encoded vector values so we can avoid re-running ROT
             // + normalization a second time during the write phase.
             let mut routed: BTreeMap<PartitionKey, RoutedPartitionBatch> = BTreeMap::new();
-            // Keep the original (pre-ROT) vectors around for reroute. When a
+            // Keep the exact transformed vectors around for reroute. When a
             // batch insert write attempt races with split/merge state
             // transitions, we must reroute records through fresh searches or
-            // split-target centroids. Reroute should use the original vectors
-            // instead of decoding approximate vectors from encoded leaf bytes.
-            let mut original_by_child_key: HashMap<ChildKey, crate::Vector> = HashMap::new();
+            // split-target centroids. Reusing the already transformed vectors
+            // avoids re-running ROT + normalization on rejected records while
+            // still preserving exact routing behavior.
             {
                 let _route_timer =
                     crate::metrics::SPFRESH_BATCH_INSERT_ROUTE_DURATION_SECONDS.start_timer();
@@ -876,7 +823,13 @@ impl Index {
                     let value =
                         crate::quantize::rabitq::encode_leaf_value_rabitq(ctx.query.transformed());
                     let child_key = ChildKey::VectorKey(key);
-                    original_by_child_key.insert(child_key.clone(), vec);
+                    let record = crate::txn::PartitionBatchRecord {
+                        child_key,
+                        encoded_vector_value: value,
+                        transformed_vector: crate::Vector::copy_from_f32(
+                            ctx.query.transformed().data(),
+                        ),
+                    };
                     let entry =
                         routed
                             .entry(partition_key)
@@ -884,7 +837,7 @@ impl Index {
                                 parent_partition_key: result.parent_partition_key,
                                 records: Vec::new(),
                             });
-                    entry.records.push((child_key, value));
+                    entry.records.push(record);
                 }
             }
 
@@ -961,27 +914,21 @@ impl Index {
 
                         // Restore drained record batches back into the routing map.
                         for (partition_key, records) in partitions {
-                            if let Some(batch) = routed.get_mut(&partition_key) {
-                                debug_assert!(
-                                    batch.records.is_empty(),
-                                    "expected drained record batch for partition {}",
-                                    partition_key
-                                );
-                                batch.records = records;
-                                continue;
-                            }
-
-                            // Unexpected: the transactional layer returned a partition key that was
-                            // not in our routing map. Keep going with a conservative parent key;
-                            // any necessary fixup scheduling will be
-                            // retried after successful write.
-                            routed.insert(
-                                partition_key,
-                                RoutedPartitionBatch {
-                                    parent_partition_key: ROOT_KEY,
-                                    records,
-                                },
+                            let batch = routed.get_mut(&partition_key).ok_or_else(|| {
+                                Error::Other(Box::new(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "batch insert retry returned unexpected partition key {}",
+                                        partition_key
+                                    ),
+                                )))
+                            })?;
+                            debug_assert!(
+                                batch.records.is_empty(),
+                                "expected drained record batch for partition {}",
+                                partition_key
                             );
+                            batch.records = records;
                         }
 
                         // Reroute rejected partitions
@@ -1009,7 +956,6 @@ impl Index {
                                     parent_partition_key,
                                     records,
                                     state_details.as_ref(),
-                                    &original_by_child_key,
                                 )
                                 .await?
                             {
@@ -1023,7 +969,6 @@ impl Index {
                                         &mut routed,
                                         &mut reroute_updater,
                                         records,
-                                        &original_by_child_key,
                                     )
                                     .await?;
                                 }
@@ -1058,10 +1003,9 @@ impl Index {
         ctx: &mut Context<'_>,
         routed: &mut std::collections::BTreeMap<PartitionKey, RoutedPartitionBatch>,
         parent_partition_key: PartitionKey,
-        records: Vec<(ChildKey, Vec<u8>)>,
+        records: Vec<crate::txn::PartitionBatchRecord>,
         state_details: Option<&PartitionStateDetails>,
-        original_by_child_key: &HashMap<ChildKey, crate::Vector>,
-    ) -> Result<Option<Vec<(ChildKey, Vec<u8>)>>> {
+    ) -> Result<Option<Vec<crate::txn::PartitionBatchRecord>>> {
         let Some(state_details) = state_details else {
             return Ok(Some(records));
         };
@@ -1076,49 +1020,88 @@ impl Index {
             return Ok(Some(records));
         }
 
-        let centroid1 = ctx.txn.get_partition_centroid(target1, false).await;
-        let centroid2 = ctx.txn.get_partition_centroid(target2, false).await;
+        let centroids = ctx
+            .txn
+            .get_partition_centroids(&[target1, target2], false)
+            .await?;
 
-        match (centroid1, centroid2) {
-            (Ok(c1), Ok(c2)) => {
-                for (child_key, value) in records {
-                    let original = original_by_child_key.get(&child_key).ok_or_else(|| {
-                        Error::Other(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "missing original vector for batch_insert reroute",
-                        )))
-                    })?;
-                    ctx.query
-                        .init_for_insert(ctx.distance_metric, original.as_ref(), &self.rot);
-                    let target = routing_distance_for_centroid(
-                        ctx.distance_metric,
-                        ctx.query.transformed(),
-                        c1.as_ref(),
-                        c2.as_ref(),
-                        target1,
-                        target2,
-                    );
+        match (centroids.get(&target1), centroids.get(&target2)) {
+            (Some(c1), Some(c2)) => {
+                let record_count = records.len() as u64;
+                let c1 = c1.as_ref();
+                let c2 = c2.as_ref();
 
-                    let entry = routed
-                        .entry(target)
-                        .or_insert_with(|| RoutedPartitionBatch {
-                            parent_partition_key,
-                            records: Vec::new(),
-                        });
-                    debug_assert_eq!(
-                        entry.parent_partition_key, parent_partition_key,
-                        "unexpected parent mismatch for partition {}",
-                        target
-                    );
-                    entry.records.push((child_key, value));
+                match ctx.distance_metric {
+                    DistanceMetric::L2Squared => {
+                        for record in records {
+                            let query = record.transformed_vector.as_ref();
+                            let d1 = crate::vector::l2_squared(query, c1);
+                            let d2 = crate::vector::l2_squared(query, c2);
+                            let target = if d1 <= d2 { target1 } else { target2 };
+
+                            let entry =
+                                routed
+                                    .entry(target)
+                                    .or_insert_with(|| RoutedPartitionBatch {
+                                        parent_partition_key,
+                                        records: Vec::new(),
+                                    });
+                            debug_assert_eq!(
+                                entry.parent_partition_key, parent_partition_key,
+                                "unexpected parent mismatch for partition {}",
+                                target
+                            );
+                            entry.records.push(record);
+                        }
+                    }
+                    DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
+                        let centroid_norm1 = crate::vector::norm(c1);
+                        let inv_centroid_norm1 = if centroid_norm1 != 0.0 {
+                            1.0 / centroid_norm1
+                        } else {
+                            1.0
+                        };
+                        let centroid_norm2 = crate::vector::norm(c2);
+                        let inv_centroid_norm2 = if centroid_norm2 != 0.0 {
+                            1.0 / centroid_norm2
+                        } else {
+                            1.0
+                        };
+
+                        for record in records {
+                            let query = record.transformed_vector.as_ref();
+                            // For spherical metrics (Cosine / InnerProduct), routing is based on
+                            // normalized negative dot against mean centroids. The +1 constant for
+                            // Cosine distance is omitted because it cancels in comparisons.
+                            let d1 = -crate::vector::dot(query, c1) * inv_centroid_norm1;
+                            let d2 = -crate::vector::dot(query, c2) * inv_centroid_norm2;
+                            let target = if d1 <= d2 { target1 } else { target2 };
+
+                            let entry =
+                                routed
+                                    .entry(target)
+                                    .or_insert_with(|| RoutedPartitionBatch {
+                                        parent_partition_key,
+                                        records: Vec::new(),
+                                    });
+                            debug_assert_eq!(
+                                entry.parent_partition_key, parent_partition_key,
+                                "unexpected parent mismatch for partition {}",
+                                target
+                            );
+                            entry.records.push(record);
+                        }
+                    }
                 }
+                crate::metrics::SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+                    .with_label_values(&["split_targets"])
+                    .inc_by(record_count);
                 Ok(None)
             }
-            (Err(Error::PartitionNotFound(_)), _) | (_, Err(Error::PartitionNotFound(_))) => {
+            _ => {
                 // Fall back to full reroute if the split targets cannot be resolved reliably.
                 Ok(Some(records))
             }
-            (Err(e), _) | (_, Err(e)) => Err(e),
         }
     }
 
@@ -1128,18 +1111,12 @@ impl Index {
         ctx: &mut Context<'_>,
         routed: &mut std::collections::BTreeMap<PartitionKey, RoutedPartitionBatch>,
         reroute_updater: &mut BatchInsertRouteUpdater,
-        records: Vec<(ChildKey, Vec<u8>)>,
-        original_by_child_key: &HashMap<ChildKey, crate::Vector>,
+        records: Vec<crate::txn::PartitionBatchRecord>,
     ) -> Result<()> {
-        for (child_key, value) in records {
-            let original = original_by_child_key.get(&child_key).ok_or_else(|| {
-                Error::Other(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "missing original vector for batch_insert reroute",
-                )))
-            })?;
+        let record_count = records.len() as u64;
+        for record in records {
             ctx.query
-                .init_for_insert(ctx.distance_metric, original.as_ref(), &self.rot);
+                .init_transformed(record.transformed_vector.as_ref());
 
             let result = self
                 .search_for_update_helper(
@@ -1168,8 +1145,11 @@ impl Index {
                 "unexpected parent mismatch for partition {}",
                 new_partition_key
             );
-            entry.records.push((child_key, value));
+            entry.records.push(record);
         }
+        crate::metrics::SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+            .with_label_values(&["search"])
+            .inc_by(record_count);
         Ok(())
     }
 
@@ -1643,91 +1623,93 @@ impl Index {
     where
         U: UpdateFn<'txn>,
     {
-        ctx.temp_search_set.clear();
-        // Update operations only need keys and distances. Avoid carrying vectors
-        // through the search pipeline (leaf vectors / interior centroids).
-        ctx.temp_search_set.include_vectors = false;
-        ctx.query.set_leaf_vectors_randomized(true);
-        if ctx.for_insert {
-            ctx.temp_search_set.max_results = 1;
-            ctx.temp_search_set.match_key = None;
-        } else {
-            ctx.temp_search_set.max_results = 1;
-            ctx.temp_search_set.match_key = delete_key.clone();
-        }
-
-        searcher.init();
-
-        while remaining_attempts > 0 {
-            let result = match ctx.temp_search_set.pop_best_result() {
-                Some(r) => r,
-                None => {
-                    remaining_attempts -= 1;
-                    let mut temp_search_set =
-                        std::mem::replace(&mut ctx.temp_search_set, SearchSet::new());
-                    let ok = searcher.next(self, ctx, &mut temp_search_set).await?;
-                    ctx.temp_search_set = temp_search_set;
-                    if !ok {
-                        if ctx.for_insert {
-                            searcher.init();
-                            continue;
-                        }
-                        break;
-                    }
-                    continue;
-                }
-            };
-
-            remaining_attempts -= 1;
-            let child_key = result.child_key.clone();
-            let parent_partition_key = result.parent_partition_key;
-            let update_res = update_fn.call(ctx, result).await;
-            match update_res {
-                Ok(result) => {
-                    return Ok(Some(result));
-                }
-                Err(e) => match e {
-                    Error::ConditionFailed(_reason) => {
-                        if ctx.for_insert {
-                            let source_partition_key = match child_key {
-                                ChildKey::PartitionKey(pk) => pk,
-                                ChildKey::VectorKey(_) => continue,
-                            };
-                            let parent_partition_key = if source_partition_key == ROOT_KEY {
-                                ROOT_KEY
-                            } else {
-                                parent_partition_key
-                            };
-                            let (_level, state_details) = ctx
-                                .txn
-                                .get_partition_state_details(source_partition_key, false)
-                                .await?;
-                            let mut temp_search_set =
-                                std::mem::replace(&mut ctx.temp_search_set, SearchSet::new());
-                            self.fallback_on_targets(
-                                ctx,
-                                &mut temp_search_set,
-                                parent_partition_key,
-                                source_partition_key,
-                                state_details,
-                            )
-                            .await?;
-                            ctx.temp_search_set = temp_search_set;
-                        }
-                    }
-                    Error::PartitionNotFound(_) => continue,
-                    other => return Err(other),
-                },
+        // `searcher.next` needs `&mut Context` and `&mut SearchSet` at the same
+        // time. Keep the search scratch out of `ctx` during this helper to avoid
+        // borrow checker gymnastics in the hot loop.
+        let mut temp_search_set = std::mem::take(&mut ctx.temp_search_set);
+        let res: Result<Option<SearchResult>> = async {
+            temp_search_set.clear();
+            // Update operations only need keys and distances. Avoid carrying vectors
+            // through the search pipeline (leaf vectors / interior centroids).
+            temp_search_set.include_vectors = false;
+            ctx.query.set_leaf_vectors_randomized(true);
+            if ctx.for_insert {
+                temp_search_set.max_results = 1;
+                temp_search_set.match_key = None;
+            } else {
+                temp_search_set.max_results = 1;
+                temp_search_set.match_key = delete_key.clone();
             }
-        }
 
-        if ctx.for_insert {
-            return Err(Error::Other(Box::new(
-                crate::store_error::InsertRoutingError { level: ctx.level },
-            )));
-        }
+            searcher.init();
 
-        Ok(None)
+            while remaining_attempts > 0 {
+                let result = match temp_search_set.pop_best_result() {
+                    Some(r) => r,
+                    None => {
+                        remaining_attempts -= 1;
+                        let ok = searcher.next(self, ctx, &mut temp_search_set).await?;
+                        if !ok {
+                            if ctx.for_insert {
+                                searcher.init();
+                                continue;
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                remaining_attempts -= 1;
+                let child_key = result.child_key.clone();
+                let parent_partition_key = result.parent_partition_key;
+                let update_res = update_fn.call(ctx, result).await;
+                match update_res {
+                    Ok(result) => return Ok(Some(result)),
+                    Err(e) => match e {
+                        Error::ConditionFailed(_reason) => {
+                            if ctx.for_insert {
+                                let source_partition_key = match child_key {
+                                    ChildKey::PartitionKey(pk) => pk,
+                                    ChildKey::VectorKey(_) => continue,
+                                };
+                                let parent_partition_key = if source_partition_key == ROOT_KEY {
+                                    ROOT_KEY
+                                } else {
+                                    parent_partition_key
+                                };
+                                let (_level, state_details) = ctx
+                                    .txn
+                                    .get_partition_state_details(source_partition_key, false)
+                                    .await?;
+                                self.fallback_on_targets(
+                                    ctx,
+                                    &mut temp_search_set,
+                                    parent_partition_key,
+                                    source_partition_key,
+                                    state_details,
+                                )
+                                .await?;
+                            }
+                        }
+                        Error::PartitionNotFound(_) => continue,
+                        other => return Err(other),
+                    },
+                }
+            }
+
+            if ctx.for_insert {
+                return Err(Error::Other(Box::new(
+                    crate::store_error::InsertRoutingError { level: ctx.level },
+                )));
+            }
+
+            Ok(None)
+        }
+        .await;
+
+        ctx.temp_search_set = temp_search_set;
+        res
     }
 
     /// fallback_on_targets is called when none of the partitions returned by a
@@ -1740,6 +1722,38 @@ impl Index {
     ///
     /// fallback_on_targets returns an ordered list of search results for the
     /// fallback targets.
+    fn add_fallback_targets(
+        &self,
+        ctx: &mut Context<'_>,
+        search_set: &mut SearchSet,
+        mut targets: Vec<SearchResult>,
+    ) -> Result<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        ctx.query
+            .compute_exact_distances(ctx.distance_metric, ctx.level, &mut targets)
+            .map_err(|e| {
+                Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    e.to_string(),
+                )))
+            })?;
+
+        if !search_set.include_vectors {
+            // The vectors in `targets` are only needed for distance computation.
+            // Drop them before adding to the set to avoid carrying centroids through
+            // the update search pipeline.
+            for target in &mut targets {
+                target.vector = None;
+            }
+        }
+
+        search_set.add_all(targets);
+        Ok(())
+    }
+
     async fn fallback_on_targets(
         &self,
         ctx: &mut Context<'_>,
@@ -1756,51 +1770,31 @@ impl Index {
                     return Ok(());
                 }
 
-                let mut targets = Vec::with_capacity(2);
-                for target in [target1, target2] {
+                let target_keys: Vec<_> = [target1, target2]
+                    .iter()
+                    .copied()
                     // A malformed split state could include the source partition itself as a
                     // target. If that happens, retrying the insert would loop forever on a
                     // partition that does not allow inserts.
-                    if target == source_partition_key {
-                        continue;
-                    }
-                    match ctx.txn.get_partition_centroid(target, false).await {
-                        Ok(centroid) => targets.push(SearchResult {
+                    .filter(|target| *target != source_partition_key)
+                    .collect();
+                let centroids = ctx.txn.get_partition_centroids(&target_keys, false).await?;
+
+                let mut targets = Vec::with_capacity(target_keys.len());
+                for target in target_keys {
+                    if let Some(centroid) = centroids.get(&target) {
+                        targets.push(SearchResult {
                             query_distance: 0.0,
                             error_bound: 0.0,
                             centroid_distance: 0.0,
                             parent_partition_key,
                             child_key: ChildKey::PartitionKey(target),
-                            vector: Some(centroid),
-                        }),
-                        Err(Error::PartitionNotFound(_)) => {}
-                        Err(e) => return Err(e),
+                            vector: Some(centroid.clone()),
+                        });
                     }
                 }
 
-                if targets.is_empty() {
-                    return Ok(());
-                }
-
-                ctx.query
-                    .compute_exact_distances(self.distance_metric, ctx.level, &mut targets)
-                    .map_err(|e| {
-                        Error::Other(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            e.to_string(),
-                        )))
-                    })?;
-
-                if !search_set.include_vectors {
-                    // The vectors in `targets` are only needed for distance computation.
-                    // Drop them before adding to the set to avoid carrying centroids through
-                    // the update search pipeline.
-                    for target in &mut targets {
-                        target.vector = None;
-                    }
-                }
-
-                search_set.add_all(targets);
+                self.add_fallback_targets(ctx, search_set, targets)?;
             }
             PartitionState::Merging => {
                 if source_partition_key == ROOT_KEY {
@@ -1845,26 +1839,7 @@ impl Index {
                     });
                 }
 
-                if targets.is_empty() {
-                    return Ok(());
-                }
-
-                ctx.query
-                    .compute_exact_distances(self.distance_metric, ctx.level, &mut targets)
-                    .map_err(|e| {
-                        Error::Other(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            e.to_string(),
-                        )))
-                    })?;
-
-                if !search_set.include_vectors {
-                    for target in &mut targets {
-                        target.vector = None;
-                    }
-                }
-
-                search_set.add_all(targets);
+                self.add_fallback_targets(ctx, search_set, targets)?;
             }
             _ => {
                 return Err(Error::Other(Box::new(std::io::Error::new(
@@ -2030,7 +2005,13 @@ impl Index {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -2050,6 +2031,102 @@ mod tests {
             drain_search_set, new_mock_store_arc, put_base_table_vector_row, search_set_with_limit,
         },
     };
+
+    struct CountCentroidGetTxn<'a> {
+        inner: &'a mut dyn Txn,
+        centroid_gets: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Txn for CountCentroidGetTxn<'_> {
+        fn enable_txn_partition_cache(&mut self) {
+            self.inner.enable_txn_partition_cache();
+        }
+
+        async fn get_partition_metadata(
+            &mut self,
+            partition_key: PartitionKey,
+            for_update: bool,
+        ) -> crate::store_error::Result<PartitionMetadata> {
+            self.inner
+                .get_partition_metadata(partition_key, for_update)
+                .await
+        }
+
+        async fn get_partition_state_details(
+            &mut self,
+            partition_key: PartitionKey,
+            for_update: bool,
+        ) -> crate::store_error::Result<(Level, PartitionStateDetails)> {
+            self.inner
+                .get_partition_state_details(partition_key, for_update)
+                .await
+        }
+
+        async fn get_partition_centroid(
+            &mut self,
+            partition_key: PartitionKey,
+            for_update: bool,
+        ) -> crate::store_error::Result<Vector> {
+            self.centroid_gets.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .get_partition_centroid(partition_key, for_update)
+                .await
+        }
+
+        async fn get_partition_centroids(
+            &mut self,
+            partition_keys: &[PartitionKey],
+            for_update: bool,
+        ) -> crate::store_error::Result<std::collections::HashMap<PartitionKey, Vector>> {
+            self.inner
+                .get_partition_centroids(partition_keys, for_update)
+                .await
+        }
+
+        async fn add_to_partition(
+            &mut self,
+            partition_key: PartitionKey,
+            level: Level,
+            vec: VectorRef<'_>,
+            child_key: ChildKey,
+        ) -> crate::store_error::Result<()> {
+            self.inner
+                .add_to_partition(partition_key, level, vec, child_key)
+                .await
+        }
+
+        async fn add_to_partitions_batch(
+            &mut self,
+            level: Level,
+            partitions: Vec<crate::txn::PartitionBatch>,
+        ) -> crate::store_error::Result<crate::txn::AddToPartitionsBatchOutcome> {
+            self.inner.add_to_partitions_batch(level, partitions).await
+        }
+
+        async fn remove_from_partition(
+            &mut self,
+            partition_key: PartitionKey,
+            level: Level,
+            child_key: ChildKey,
+        ) -> crate::store_error::Result<()> {
+            self.inner
+                .remove_from_partition(partition_key, level, child_key)
+                .await
+        }
+
+        async fn search_partitions(
+            &mut self,
+            to_search: &mut [PartitionToSearch],
+            query_vector: VectorRef<'_>,
+            search_set: &mut SearchSet,
+            distance_metric: DistanceMetric,
+        ) -> crate::store_error::Result<()> {
+            self.inner
+                .search_partitions(to_search, query_vector, search_set, distance_metric)
+                .await
+        }
+    }
 
     #[test]
     fn test_index_options_fill_zero_defaults_overrides_zero_only() {
@@ -2309,6 +2386,9 @@ mod tests {
 
         let k1 = Bytes::from(vec![10u8]);
         let k2 = Bytes::from(vec![11u8]);
+        let split_target_before = crate::metrics::SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+            .with_label_values(&["split_targets"])
+            .get();
         store
             .run_transaction_typed({
                 let index = index.clone();
@@ -2327,6 +2407,11 @@ mod tests {
                         };
                         let mut ctx = Context::new(&mut txn, DistanceMetric::L2Squared, LEAF_LEVEL);
                         index.batch_insert(&mut ctx, records).await?;
+                        assert_eq!(
+                            ctx.query.init_for_insert_call_count(),
+                            2,
+                            "direct split-target reroute should reuse cached transformed vectors",
+                        );
                         Ok(())
                     })
                 }
@@ -2356,6 +2441,281 @@ mod tests {
         assert!(
             !contains_key(&target2_part, &k1) && !contains_key(&target2_part, &k2),
             "expected keys to avoid the farther split target"
+        );
+        let split_target_after = crate::metrics::SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+            .with_label_values(&["split_targets"])
+            .get();
+        let delta = split_target_after - split_target_before;
+        // Metrics are global; other tests may record concurrently. Assert at
+        // least our expected contribution.
+        assert!(
+            delta >= 2,
+            "expected direct split-target reroute metric to count at least both rerouted records, delta={}",
+            delta
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reroute_to_split_targets_batches_centroid_fetches() {
+        let store = new_mock_store_arc(1).await;
+        let index = Index::new(
+            store.clone(),
+            1,
+            DistanceMetric::L2Squared,
+            0,
+            IndexOptions::new_deterministic(true, 1),
+            1,
+        )
+        .await
+        .unwrap();
+
+        let target1 = 2;
+        let target2 = 3;
+        store
+            .try_create_empty_partition(
+                target1,
+                &PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![0.0])),
+            )
+            .await
+            .unwrap();
+        store
+            .try_create_empty_partition(
+                target2,
+                &PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![10.0])),
+            )
+            .await
+            .unwrap();
+
+        store
+            .run_transaction_typed({
+                let index = index.clone();
+                move |txn| {
+                    Box::pin(async move {
+                        let centroid_gets = Arc::new(AtomicUsize::new(0));
+                        let mut txn = CountCentroidGetTxn {
+                            inner: txn,
+                            centroid_gets: centroid_gets.clone(),
+                        };
+                        let mut ctx = Context::new(&mut txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                        let record = crate::txn::PartitionBatchRecord {
+                            child_key: ChildKey::VectorKey(Bytes::from(vec![11u8])),
+                            encoded_vector_value: vec![1, 2, 3],
+                            transformed_vector: Vector::copy_from_f32(&[0.0]),
+                        };
+                        let mut routed = std::collections::BTreeMap::new();
+                        let mut state = PartitionStateDetails::default();
+                        state.make_draining_for_split(target1, target2);
+
+                        let res = index
+                            .reroute_to_split_targets(
+                                &mut ctx,
+                                &mut routed,
+                                ROOT_KEY,
+                                vec![record],
+                                Some(&state),
+                            )
+                            .await?;
+
+                        assert!(res.is_none(), "expected split-target reroute to succeed");
+                        assert_eq!(
+                            routed.get(&target1).map(|batch| batch.records.len()),
+                            Some(1),
+                            "expected record to land in the closer split target"
+                        );
+                        assert_eq!(
+                            centroid_gets.load(Ordering::Relaxed),
+                            0,
+                            "split-target reroute should not fetch target centroids one-by-one"
+                        );
+                        Ok(())
+                    })
+                }
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_batch_insert_reroute_via_search_counts_records() {
+        struct RejectOnceBatchWriteTxn<'a> {
+            inner: &'a mut dyn Txn,
+            rejected: bool,
+            reject_partition_key: PartitionKey,
+            reject_state_details: PartitionStateDetails,
+        }
+
+        #[async_trait]
+        impl Txn for RejectOnceBatchWriteTxn<'_> {
+            fn enable_txn_partition_cache(&mut self) {
+                self.inner.enable_txn_partition_cache();
+            }
+
+            async fn get_partition_metadata(
+                &mut self,
+                partition_key: PartitionKey,
+                for_update: bool,
+            ) -> crate::store_error::Result<PartitionMetadata> {
+                self.inner
+                    .get_partition_metadata(partition_key, for_update)
+                    .await
+            }
+
+            async fn get_partition_state_details(
+                &mut self,
+                partition_key: PartitionKey,
+                for_update: bool,
+            ) -> crate::store_error::Result<(Level, PartitionStateDetails)> {
+                self.inner
+                    .get_partition_state_details(partition_key, for_update)
+                    .await
+            }
+
+            async fn get_partition_centroid(
+                &mut self,
+                partition_key: PartitionKey,
+                for_update: bool,
+            ) -> crate::store_error::Result<Vector> {
+                self.inner
+                    .get_partition_centroid(partition_key, for_update)
+                    .await
+            }
+
+            async fn add_to_partition(
+                &mut self,
+                partition_key: PartitionKey,
+                level: Level,
+                vec: VectorRef<'_>,
+                child_key: ChildKey,
+            ) -> crate::store_error::Result<()> {
+                self.inner
+                    .add_to_partition(partition_key, level, vec, child_key)
+                    .await
+            }
+
+            async fn add_to_partitions_batch(
+                &mut self,
+                level: Level,
+                partitions: Vec<crate::txn::PartitionBatch>,
+            ) -> crate::store_error::Result<crate::txn::AddToPartitionsBatchOutcome> {
+                if !self.rejected
+                    && partitions
+                        .iter()
+                        .any(|(pk, _)| *pk == self.reject_partition_key)
+                {
+                    self.rejected = true;
+                    return Ok(crate::txn::AddToPartitionsBatchOutcome::Retry {
+                        partitions,
+                        rejected: vec![crate::txn::BatchRejectedPartition {
+                            partition_key: self.reject_partition_key,
+                            state_details: Some(self.reject_state_details),
+                        }],
+                    });
+                }
+
+                self.inner.add_to_partitions_batch(level, partitions).await
+            }
+
+            async fn remove_from_partition(
+                &mut self,
+                partition_key: PartitionKey,
+                level: Level,
+                child_key: ChildKey,
+            ) -> crate::store_error::Result<()> {
+                self.inner
+                    .remove_from_partition(partition_key, level, child_key)
+                    .await
+            }
+
+            async fn search_partitions(
+                &mut self,
+                to_search: &mut [PartitionToSearch],
+                query_vector: VectorRef<'_>,
+                search_set: &mut SearchSet,
+                distance_metric: DistanceMetric,
+            ) -> crate::store_error::Result<()> {
+                self.inner
+                    .search_partitions(to_search, query_vector, search_set, distance_metric)
+                    .await
+            }
+        }
+
+        let store = new_mock_store_arc(1).await;
+        let index = Index::new(
+            store.clone(),
+            1,
+            DistanceMetric::L2Squared,
+            0,
+            IndexOptions::new_deterministic(true, 1),
+            1,
+        )
+        .await
+        .unwrap();
+
+        let source_partition_key = 2;
+        let root_metadata = PartitionMetadata::new_ready(SECOND_LEVEL, Vector::from(vec![0.0]));
+        store
+            .try_create_empty_partition(ROOT_KEY, &root_metadata)
+            .await
+            .unwrap();
+
+        let source_metadata = PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![0.0]));
+        store
+            .try_create_empty_partition(source_partition_key, &source_metadata)
+            .await
+            .unwrap();
+
+        store
+            .try_add_to_partition(
+                ROOT_KEY,
+                &[source_metadata.centroid.clone()],
+                &[ChildKey::PartitionKey(source_partition_key)],
+                &root_metadata,
+            )
+            .await
+            .unwrap();
+
+        let search_before = crate::metrics::SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+            .with_label_values(&["search"])
+            .get();
+        store
+            .run_transaction_typed({
+                let index = index.clone();
+                let records = vec![
+                    (Vector::copy_from_f32(&[0.1]), Bytes::from(vec![12u8])),
+                    (Vector::copy_from_f32(&[0.2]), Bytes::from(vec![13u8])),
+                ];
+                move |txn| {
+                    let records = records.clone();
+                    Box::pin(async move {
+                        let mut txn = RejectOnceBatchWriteTxn {
+                            inner: txn,
+                            rejected: false,
+                            reject_partition_key: source_partition_key,
+                            reject_state_details: PartitionStateDetails::default(),
+                        };
+                        let mut ctx = Context::new(&mut txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                        index.batch_insert(&mut ctx, records).await?;
+                        assert_eq!(
+                            ctx.query.init_for_insert_call_count(),
+                            2,
+                            "fresh-search reroute should reuse cached transformed vectors",
+                        );
+                        Ok(())
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        let search_after = crate::metrics::SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+            .with_label_values(&["search"])
+            .get();
+        let delta = search_after - search_before;
+        // Metrics are global; other tests may record concurrently. Assert at
+        // least our expected contribution.
+        assert!(
+            delta >= 2,
+            "expected fresh-search reroute metric to count at least both rerouted records, delta={}",
+            delta
         );
     }
 
@@ -2583,6 +2943,88 @@ mod tests {
 
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.vector.is_none()));
+    }
+
+    #[tokio::test]
+    async fn test_fallback_on_targets_batches_split_target_centroid_fetches() {
+        let store = new_mock_store_arc(2).await;
+        let index = Index::new(
+            store.clone(),
+            2,
+            DistanceMetric::L2Squared,
+            0,
+            IndexOptions::new_deterministic(true, 1),
+            1,
+        )
+        .await
+        .unwrap();
+
+        let target1 = 2;
+        let target2 = 3;
+        store
+            .try_create_empty_partition(
+                target1,
+                &PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![0.0, 0.0])),
+            )
+            .await
+            .unwrap();
+        store
+            .try_create_empty_partition(
+                target2,
+                &PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![10.0, 0.0])),
+            )
+            .await
+            .unwrap();
+
+        let (results, rpc_stats) = store
+            .run_transaction_typed({
+                let index = index.clone();
+                move |txn| {
+                    Box::pin(async move {
+                        let centroid_gets = Arc::new(AtomicUsize::new(0));
+                        let mut txn = CountCentroidGetTxn {
+                            inner: txn,
+                            centroid_gets: centroid_gets.clone(),
+                        };
+                        let mut ctx =
+                            Context::new(&mut txn, DistanceMetric::L2Squared, SECOND_LEVEL);
+                        ctx.query.init_original(
+                            DistanceMetric::L2Squared,
+                            VectorRef::from_f32(&[0.0, 0.0]),
+                            &index.rot,
+                        );
+
+                        let mut search_set = search_set_with_limit(2);
+                        search_set.include_vectors = false;
+
+                        let mut state = PartitionStateDetails::default();
+                        state.make_draining_for_split(target1, target2);
+
+                        index
+                            .fallback_on_targets(
+                                &mut ctx,
+                                &mut search_set,
+                                ROOT_KEY,
+                                ROOT_KEY,
+                                state,
+                            )
+                            .await?;
+
+                        Ok::<_, crate::store_error::Error>((
+                            drain_search_set(&mut search_set),
+                            centroid_gets.load(Ordering::Relaxed),
+                        ))
+                    })
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            rpc_stats, 0,
+            "split fallback should not fetch target centroids one-by-one"
+        );
     }
 
     #[tokio::test]
