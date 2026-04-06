@@ -7,12 +7,14 @@ use std::{
 
 use bytes::Bytes;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
+use collections::HashMap;
 use futures::executor::block_on;
 use kvenginepb::fts::FullTextIndexDef;
 use rstest::rstest;
 use tidb_query_datatype::{FieldTypeTp, codec::table::encode_row_key};
-use tikv_util::config::ReadableSize;
+use tikv_util::{config::ReadableSize, time::Instant};
 use tipb::{Executor, KeyRange, TableScan};
+use txn_types::{ClusterGcStates, GcState};
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, FilePrepareType, IdVer, PrepareOpts,
@@ -493,7 +495,20 @@ fn test_fts_full_l2_compact_drops_tombstone_below_safe_ts() {
             opts.fts_build_options.l2_full_compact_dead_ratio = 0.1;
             opts.fts_build_options.l2_full_compact_dead_bytes = ReadableSize(1);
         });
-    engine.update_managed_safe_ts(safe_ts);
+    let now = Instant::now();
+    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
+    cluster_gc_states.keyspace_gc_states.insert(
+        KEYSPACE_ID,
+        GcState::new(
+            KEYSPACE_ID,
+            true,
+            safe_ts.into(),
+            safe_ts.into(),
+            vec![],
+            now,
+        ),
+    );
+    engine.update_cluster_gc_states_cache(cluster_gc_states);
 
     let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard = engine.get_shard(1).unwrap();
