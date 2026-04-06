@@ -25,23 +25,23 @@ use serde::Deserialize;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{
-        FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
         scanner::{RangesScanner, RangesScannerOptions},
+        FindRegionResult, Range, RegionStorageAccessor, StateRole, StubAccessor,
     },
     util::convert_to_prefix_next,
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
+    metrics::{ThrottleType, NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC},
     quota_limiter::QuotaLimiter,
 };
 use txn_types::Key;
 
 use crate::{
     coprocessor::{
-        Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
+        dag::TikvStorage, scan_limiter::ScanLimiterRef, Error, ReqContext, RequestHandler, Result,
     },
-    storage::{Snapshot, Statistics, Store, txn::CloudStore},
+    storage::{txn::CloudStore, Snapshot, Statistics, Store},
 };
 
 /// DB9 only has a unary response payload today, so streaming callers must be
@@ -67,6 +67,12 @@ const DB9_AGGREGATE_PROJECTION_UNSUPPORTED: &str =
     "DB9 aggregate requests do not support projection lists";
 const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
 const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
+const DB9_SQRT_NEGATIVE_MESSAGE: &str = "cannot take square root of a negative number";
+const DB9_LOG_NEGATIVE_MESSAGE: &str = "cannot take logarithm of a negative number";
+const DB9_LOG_ZERO_MESSAGE: &str = "cannot take logarithm of zero";
+const DB9_POWER_COMPLEX_MESSAGE: &str =
+    "a negative number raised to a non-integer power yields a complex result";
+const DB9_POWER_ZERO_NEGATIVE_MESSAGE: &str = "zero raised to a negative power is undefined";
 
 static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, regex::Regex>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
@@ -1196,10 +1202,9 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
 #[test]
 fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("unsupported DB9 codec_version 0, expected 1")
-    );
+    assert!(err
+        .to_string()
+        .contains("unsupported DB9 codec_version 0, expected 1"));
     validate_codec_version(1).unwrap();
 }
 
@@ -3248,11 +3253,9 @@ fn extended_string_functions_match_server_semantics() {
         ],
     )
     .unwrap_err();
-    assert!(
-        substring_err
-            .to_string()
-            .contains("negative substring length not allowed")
-    );
+    assert!(substring_err
+        .to_string()
+        .contains("negative substring length not allowed"));
     assert_eq!(
         eval_split_part_function(
             "split_part",
@@ -3452,11 +3455,9 @@ fn extended_string_functions_match_server_semantics() {
         ],
     )
     .unwrap_err();
-    assert!(
-        overlay_err
-            .to_string()
-            .contains("negative substring length not allowed")
-    );
+    assert!(overlay_err
+        .to_string()
+        .contains("negative substring length not allowed"));
     assert_eq!(
         eval_quote_ident_function(
             "quote_ident",
@@ -3528,6 +3529,27 @@ fn extended_math_functions_match_server_semantics() {
     let err =
         eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();
     assert!(err.to_string().contains("division by zero"));
+    assert_eq!(
+        eval_sqrt_function("sqrt", vec![StoredValue::Float64(-1.0)])
+            .unwrap_err()
+            .to_string(),
+        DB9_SQRT_NEGATIVE_MESSAGE
+    );
+    assert_eq!(
+        eval_logarithm_function("ln", vec![StoredValue::Int32(0)], |value| value.ln())
+            .unwrap_err()
+            .to_string(),
+        DB9_LOG_ZERO_MESSAGE
+    );
+    assert_eq!(
+        eval_power_function(
+            "power",
+            vec![StoredValue::Float64(-1.0), StoredValue::Float64(0.5)],
+        )
+        .unwrap_err()
+        .to_string(),
+        DB9_POWER_COMPLEX_MESSAGE
+    );
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
         StoredValue::Float64(-1.0)
@@ -4438,10 +4460,9 @@ fn partial_aggregate_group_row_prepends_group_keys() {
 #[test]
 fn stored_group_key_encoding_rejects_unsupported_types() {
     let err = encode_stored_group_key(&[StoredValue::Text("x".to_owned())]).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("GROUP BY key does not support TEXT")
-    );
+    assert!(err
+        .to_string()
+        .contains("GROUP BY key does not support TEXT"));
 }
 
 fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
@@ -4703,14 +4724,12 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
             _ => Ok(StoredValue::Null),
         }),
         "trunc" | "truncate" => eval_trunc_function(&function_name, args),
-        "sqrt" => eval_float64_unary_math_function(&function_name, args, |value| value.sqrt()),
+        "sqrt" => eval_sqrt_function(&function_name, args),
         "cbrt" => eval_float64_unary_math_function(&function_name, args, pg_like_cbrt),
         "power" | "pow" => eval_power_function(&function_name, args),
         "exp" => eval_float64_unary_math_function(&function_name, args, |value| value.exp()),
-        "ln" => eval_float64_unary_math_function(&function_name, args, |value| value.ln()),
-        "log" | "log10" => {
-            eval_float64_unary_math_function(&function_name, args, |value| value.log10())
-        }
+        "ln" => eval_logarithm_function(&function_name, args, |value| value.ln()),
+        "log" | "log10" => eval_logarithm_function(&function_name, args, |value| value.log10()),
         "mod" => eval_mod_function(&function_name, args),
         "sign" => eval_sign_function(&function_name, args),
         "degrees" => {
@@ -8359,6 +8378,54 @@ where
     })
 }
 
+fn logarithm_domain_error(value: f64) -> Error {
+    Error::Other(
+        if value == 0.0 {
+            DB9_LOG_ZERO_MESSAGE
+        } else {
+            DB9_LOG_NEGATIVE_MESSAGE
+        }
+        .to_owned(),
+    )
+}
+
+fn power_domain_error(base: f64, exponent: f64) -> Option<Error> {
+    if base == 0.0 && exponent < 0.0 {
+        return Some(Error::Other(DB9_POWER_ZERO_NEGATIVE_MESSAGE.to_owned()));
+    }
+    if base < 0.0 && exponent.fract() != 0.0 {
+        return Some(Error::Other(DB9_POWER_COMPLEX_MESSAGE.to_owned()));
+    }
+    None
+}
+
+fn eval_sqrt_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| {
+        match numeric_value_as_f64(value)? {
+            Some(value) if value < 0.0 => Err(Error::Other(DB9_SQRT_NEGATIVE_MESSAGE.to_owned())),
+            Some(value) => Ok(StoredValue::Float64(value.sqrt())),
+            None => Ok(StoredValue::Null),
+        }
+    })
+}
+
+fn eval_logarithm_function<F>(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    f: F,
+) -> Result<StoredValue>
+where
+    F: FnOnce(f64) -> f64,
+{
+    eval_unary_function(function_name, args, |value| {
+        match numeric_value_as_f64(value)? {
+            Some(value) if value <= 0.0 => Err(logarithm_domain_error(value)),
+            Some(value) => Ok(StoredValue::Float64(f(value))),
+            None => Ok(StoredValue::Null),
+        }
+    })
+}
+
 fn pg_like_cbrt(value: f64) -> f64 {
     if value == 0.0 {
         0.0
@@ -8380,7 +8447,12 @@ fn eval_power_function(function_name: &str, args: Vec<StoredValue>) -> Result<St
     let base = numeric_value_as_f64(iter.next().unwrap())?;
     let exponent = numeric_value_as_f64(iter.next().unwrap())?;
     match (base, exponent) {
-        (Some(base), Some(exponent)) => Ok(StoredValue::Float64(base.powf(exponent))),
+        (Some(base), Some(exponent)) => {
+            if let Some(err) = power_domain_error(base, exponent) {
+                return Err(err);
+            }
+            Ok(StoredValue::Float64(base.powf(exponent)))
+        }
         _ => Ok(StoredValue::Null),
     }
 }
