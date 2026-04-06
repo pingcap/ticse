@@ -139,6 +139,9 @@ pub struct FixupProcessor {
     /// Notifies the worker manager that new fixups are available or worker
     /// configuration has changed.
     worker_notify: Notify,
+
+    /// Publishes pending-fixup count changes to async waiters.
+    pending_count_tx: tokio::sync::watch::Sender<usize>,
 }
 
 struct FixupProcessorInner {
@@ -205,6 +208,7 @@ impl FixupProcessor {
         let pending_fixups_len = AtomicUsize::new(0);
         let split_fixup_success_total = AtomicU64::new(0);
         let pending_fixups_metric_last = AtomicI64::new(0);
+        let (pending_count_tx, _pending_count_rx) = tokio::sync::watch::channel(0usize);
 
         FixupProcessor {
             shutdown,
@@ -218,6 +222,7 @@ impl FixupProcessor {
             pending_fixups_metric_last,
             inner,
             worker_notify: Notify::new(),
+            pending_count_tx,
         }
     }
 
@@ -359,6 +364,26 @@ impl FixupProcessor {
         self.pending_fixups_len.load(Ordering::Relaxed)
     }
 
+    /// Waits until the pending fixup count drops to `threshold` or below.
+    pub async fn wait_pending_count_at_most(
+        &self,
+        threshold: usize,
+        mut close_rx: tokio::sync::watch::Receiver<()>,
+    ) {
+        let mut pending_count_rx = self.pending_count_tx.subscribe();
+        loop {
+            if *pending_count_rx.borrow() <= threshold {
+                return;
+            }
+
+            tokio::select! {
+                _ = pending_count_rx.changed() => {}
+                _ = self.shutdown.cancelled() => return,
+                _ = close_rx.changed() => return,
+            }
+        }
+    }
+
     pub(crate) fn split_fixup_success_count(&self) -> u64 {
         self.split_fixup_success_total.load(Ordering::Relaxed)
     }
@@ -483,6 +508,7 @@ impl FixupProcessor {
             inner.pending_fixups.len()
         };
         self.update_pending_fixups_metric(pending_len);
+        let _ = self.pending_count_tx.send(pending_len);
 
         self.worker_notify.notify_one();
     }
@@ -536,8 +562,10 @@ impl FixupProcessor {
                     }
                 }
                 inner.pending_fixups.remove(&key);
+                let pending_len = inner.pending_fixups.len();
                 self.pending_fixups_len
-                    .store(inner.pending_fixups.len(), Ordering::Relaxed);
+                    .store(pending_len, Ordering::Relaxed);
+                let _ = self.pending_count_tx.send(pending_len);
                 return;
             }
 
@@ -547,6 +575,7 @@ impl FixupProcessor {
         };
 
         self.update_pending_fixups_metric(pending_len);
+        let _ = self.pending_count_tx.send(pending_len);
 
         self.worker_notify.notify_one();
     }
@@ -654,6 +683,7 @@ impl FixupProcessor {
             inner.pending_fixups.len()
         };
         self.update_pending_fixups_metric(pending_len);
+        let _ = self.pending_count_tx.send(pending_len);
     }
 
     /// Removes a fixup from the pending set without completing it.
@@ -688,6 +718,7 @@ impl FixupProcessor {
             inner.pending_fixups.len()
         };
         self.update_pending_fixups_metric(pending_len);
+        let _ = self.pending_count_tx.send(pending_len);
     }
 
     /// Drains any queued fixups from the channel and removes them from
@@ -1058,6 +1089,51 @@ mod tests {
         let inner = fp.inner.lock().await;
         assert_eq!(inner.running_workers, 0);
         assert_eq!(inner.total_workers, 0);
+    }
+
+    #[tokio::test]
+    async fn test_wait_pending_count_at_most_unblocks_when_fixup_completes() {
+        let shutdown = CancellationToken::new();
+        let store = Arc::new(new_mock_store().await);
+        let index = Index::new(
+            store,
+            1,
+            DistanceMetric::L2Squared,
+            0,
+            IndexOptions::new_deterministic(false, 0),
+            1,
+        )
+        .await
+        .unwrap();
+        let fp = Arc::new(FixupProcessor::new(
+            shutdown.clone(),
+            Arc::downgrade(&index),
+            SEED,
+            index.options.is_deterministic,
+            index.options.max_fixups,
+        ));
+
+        let (_tx, rx) = tokio::sync::watch::channel(());
+        fp.add_split(1, 2, false).await;
+
+        let remover = tokio::spawn({
+            let fp = fp.clone();
+            async move {
+                let fixup = timeout(Duration::from_millis(50), fp.next_fixup())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                fp.remove_fixup(fixup).await;
+            }
+        });
+
+        timeout(
+            Duration::from_millis(50),
+            fp.wait_pending_count_at_most(0, rx),
+        )
+        .await
+        .unwrap();
+        remover.await.unwrap();
     }
 
     #[tokio::test]

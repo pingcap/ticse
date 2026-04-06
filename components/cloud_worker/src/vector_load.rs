@@ -97,6 +97,14 @@ pub struct VectorLoadConfig {
 
     /// Per-writer bounded queue capacity for queued chunks.
     pub writer_queue_capacity: usize,
+
+    /// Maximum number of ingest transactions in-flight per writer.
+    ///
+    /// Each chunk is split into record batches of size `max_partition_size` and
+    /// inserted via multiple TiKV transactions. This setting bounds how many of
+    /// those transactions can run concurrently for a single writer, increasing
+    /// worker-side throughput without requiring TiDB to increase writer count.
+    pub writer_ingest_txn_concurrency: usize,
 }
 
 impl Default for VectorLoadConfig {
@@ -109,6 +117,7 @@ impl Default for VectorLoadConfig {
             global_max_inflight_bytes: global,
             task_max_inflight_bytes: task,
             writer_queue_capacity: 8,
+            writer_ingest_txn_concurrency: 2,
         }
     }
 }
@@ -128,6 +137,9 @@ impl VectorLoadConfig {
         }
         if self.writer_queue_capacity == 0 {
             return Err("vector_load.writer_queue_capacity must be > 0".into());
+        }
+        if self.writer_ingest_txn_concurrency == 0 {
+            return Err("vector_load.writer_ingest_txn_concurrency must be > 0".into());
         }
         Ok(())
     }
@@ -411,6 +423,7 @@ struct VectorTask {
     state: Mutex<TaskRuntimeState>,
     writers: DashMap<u64, Arc<WriterState>>,
     ingest_senders: DashMap<u64, mpsc::Sender<IngestChunk>>,
+    total_inserted_records: AtomicU64,
     index_entry: Mutex<Option<Arc<ActiveIndex>>>,
     cancel: CancellationToken,
     inflight_bytes: Arc<AtomicU64>,
@@ -432,6 +445,7 @@ impl VectorTask {
             }),
             writers: DashMap::new(),
             ingest_senders: DashMap::new(),
+            total_inserted_records: AtomicU64::new(0),
             index_entry: Mutex::new(None),
             cancel: CancellationToken::new(),
             inflight_bytes: Arc::new(AtomicU64::new(0)),
@@ -601,6 +615,7 @@ pub(crate) struct VectorLoadManager {
     inflight_limiter: InflightBytesLimiter,
     worker_limiter: WorkerLimiter,
     writer_queue_capacity: usize,
+    writer_ingest_txn_concurrency: usize,
 }
 
 impl VectorLoadManager {
@@ -616,6 +631,7 @@ impl VectorLoadManager {
     ) -> Result<Self, String> {
         cfg.validate().map_err(|e| e.to_string())?;
         let writer_queue_capacity = cfg.writer_queue_capacity;
+        let writer_ingest_txn_concurrency = cfg.writer_ingest_txn_concurrency;
         let inflight_limiter = InflightBytesLimiter::new(
             cfg.global_max_inflight_bytes.0,
             cfg.task_max_inflight_bytes.0,
@@ -679,6 +695,7 @@ impl VectorLoadManager {
             inflight_limiter,
             worker_limiter,
             writer_queue_capacity,
+            writer_ingest_txn_concurrency,
         })
     }
 
@@ -984,6 +1001,7 @@ impl VectorLoadManager {
                     rx,
                     self.worker_limiter.clone(),
                     self.checkpoint_writer.clone(),
+                    self.writer_ingest_txn_concurrency,
                 ));
                 e.insert(tx.clone());
                 tx
@@ -1275,13 +1293,17 @@ fn load_tasks_from_checkpoints(tasks: &DashMap<String, Arc<VectorTask>>, storage
             state.error = checkpoint.error.clone();
             state.canceled_at_ms = checkpoint.canceled_at_ms;
         }
+        let mut total_inserted_records: u64 = 0;
         for w in checkpoint.writers {
             let writer = task.ensure_writer(w.writer_id);
             let mut progress = writer.progress.lock().unwrap();
             progress.ingested_chunk_id = w.ingested_chunk_id;
             progress.received_chunk_id = w.ingested_chunk_id;
             progress.inserted_records = w.inserted_records;
+            total_inserted_records = total_inserted_records.saturating_add(w.inserted_records);
         }
+        task.total_inserted_records
+            .store(total_inserted_records, Ordering::Release);
         task.updated_at_ms
             .store(checkpoint.updated_at_ms, Ordering::Release);
         tasks.insert(checkpoint.task_id, task);
@@ -1474,6 +1496,7 @@ async fn run_writer_ingest_loop(
     mut rx: mpsc::Receiver<IngestChunk>,
     worker_limiter: WorkerLimiter,
     checkpoint_writer: CheckpointWriter,
+    writer_ingest_txn_concurrency: usize,
 ) {
     while let Some(chunk) = rx.recv().await {
         debug_assert_eq!(chunk.writer_id, writer_id);
@@ -1481,7 +1504,9 @@ async fn run_writer_ingest_loop(
             continue;
         }
 
-        if let Err(err) = ingest_one_chunk(&chunk, &worker_limiter).await {
+        if let Err(err) =
+            ingest_one_chunk(&chunk, &worker_limiter, writer_ingest_txn_concurrency).await
+        {
             VECTOR_LOAD_ERRORS_TOTAL
                 .with_label_values(&["ingest_chunk"])
                 .inc();
@@ -1537,11 +1562,85 @@ async fn run_writer_ingest_loop(
 
 // Fixup wait configuration: pause ingestion when pending fixups exceed this
 // threshold, preventing partition over-expansion.
-const FIXUP_WAIT_THRESHOLD: usize = 32;
+const MIN_FIXUP_WAIT_THRESHOLD: usize = 32;
+
+fn fixup_wait_threshold(
+    total_inserted_records: u64,
+    max_partition_size: usize,
+    max_fixups: usize,
+) -> usize {
+    // Approximate index size by the number of inserted records.
+    //
+    // When the index is still small, keep the threshold conservative so split
+    // fixups can keep up and partitions do not grow too large. Once the index
+    // has accumulated many partitions, allow a larger backlog to avoid
+    // over-throttling ingestion.
+    let est_partitions = total_inserted_records / max_partition_size.max(1) as u64;
+
+    let mut threshold = if est_partitions < 512 {
+        MIN_FIXUP_WAIT_THRESHOLD
+    } else if est_partitions < 2048 {
+        64
+    } else {
+        128
+    };
+
+    // Never exceed the fixup queue bound to avoid enqueue drops. Keep one slot
+    // free so producers are less likely to hit the hard cap.
+    if max_fixups > 0 {
+        threshold = threshold.min(max_fixups.saturating_sub(1));
+    }
+    threshold
+}
+
+fn ingest_txn_batch_size(total_inserted_records: u64, max_partition_size: usize) -> usize {
+    let max_partition_size = max_partition_size.max(1);
+
+    // When the index is still small, keep the batch size conservative to
+    // reduce the chance of overfilling a single partition (which can result in
+    // repeated splits). Once the index has accumulated enough partitions,
+    // increase the batch size gradually to reduce txn count / commit overhead
+    // without pushing early waves too aggressively.
+    let est_partitions = total_inserted_records / max_partition_size as u64;
+    if est_partitions < 512 {
+        max_partition_size
+    } else if est_partitions < 2048 {
+        max_partition_size.saturating_add(max_partition_size / 4)
+    } else {
+        max_partition_size.saturating_add(max_partition_size / 2)
+    }
+}
+
+async fn maybe_pause_ingestion_for_fixups(
+    cancel: &CancellationToken,
+    index: &spfresh::index::Index,
+    threshold: usize,
+) {
+    let before_pending = index.pending_fixup_count();
+    if before_pending <= threshold {
+        return;
+    }
+
+    VECTOR_LOAD_FIXUP_PENDING_BEFORE.set(before_pending as i64);
+
+    // Wait until the fixup backlog drops below the threshold, but never block
+    // indefinitely (fixup workers continue running in the background).
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = tokio::time::timeout(
+            index.options.stalled_op_timeout,
+            index.wait_pending_fixups_at_most(threshold),
+        ) => {}
+    }
+
+    let after_pending = index.pending_fixup_count();
+    VECTOR_LOAD_FIXUP_PENDING_AFTER.set(after_pending as i64);
+}
 
 async fn ingest_one_chunk(
     chunk: &IngestChunk,
     worker_limiter: &WorkerLimiter,
+    writer_ingest_txn_concurrency: usize,
 ) -> Result<(), String> {
     // Keep the inflight reservation alive for the whole ingestion.
     let _inflight_guard = &chunk.inflight_guard;
@@ -1552,11 +1651,12 @@ async fn ingest_one_chunk(
     debug_assert!(dims > 0);
     let index = chunk.index.index.clone();
     let store = chunk.index.kv_store.clone();
+    let writer_ingest_txn_concurrency = writer_ingest_txn_concurrency.max(1);
 
     let vector_bytes_len = dims
         .checked_mul(4)
         .ok_or_else(|| "dims overflow".to_string())?;
-    let ingest_batch_size = chunk.index.index.options.max_partition_size.max(1);
+    let max_partition_size = chunk.index.index.options.max_partition_size.max(1);
     let mut committed_records: u64 = 0;
     debug_assert_eq!(
         chunk.received_records as usize,
@@ -1570,47 +1670,59 @@ async fn ingest_one_chunk(
             return Ok(());
         }
 
-        let end = offset
-            .saturating_add(ingest_batch_size)
-            .min(chunk.parsed_records.len());
-        let records = &chunk.parsed_records[offset..end];
-
-        // `parse_chunk_body` already validated handle/vector lengths.
-        for record in records {
-            debug_assert_eq!(record.vector_bytes.len(), vector_bytes_len);
-            debug_assert!(!record.handle.is_empty() && record.handle.len() <= MAX_HANDLE_LEN);
-        }
-
-        let batch = ingest_one_batch_with_retries(
-            chunk,
-            worker_limiter,
-            store.clone(),
-            index.clone(),
-            records,
-            &writer,
-        )
-        .await?;
-        if batch == 0 && chunk.task.cancel.is_cancelled() {
-            return Ok(());
-        }
-        committed_records = committed_records.saturating_add(batch);
-        offset = end;
-
         // Pause ingestion if fixups are falling behind to prevent partition
-        // over-expansion.
-        let pending = index.pending_fixup_count();
-        if pending > FIXUP_WAIT_THRESHOLD {
-            VECTOR_LOAD_FIXUP_PENDING_BEFORE.set(pending as i64);
+        // over-expansion. Gate at the wave boundary so we do not keep pushing
+        // the backlog higher while the current wave is still settling splits.
+        let total_inserted_records = chunk.task.total_inserted_records.load(Ordering::Relaxed);
+        let threshold = fixup_wait_threshold(
+            total_inserted_records,
+            max_partition_size,
+            index.options.max_fixups,
+        );
+        maybe_pause_ingestion_for_fixups(&chunk.task.cancel, index.as_ref(), threshold).await;
 
-            let _ = tokio::time::timeout(
-                spfresh::index::IndexOptions::DEFAULT_STALLED_OP_TIMEOUT,
-                index.process_fixups(),
-            )
-            .await;
+        let ingest_batch_size = ingest_txn_batch_size(total_inserted_records, max_partition_size);
 
-            let after_pending = index.pending_fixup_count();
-            VECTOR_LOAD_FIXUP_PENDING_AFTER.set(after_pending as i64);
+        // Ingest a wave of batches concurrently. Keeping a wave boundary avoids
+        // starting the next batch against a layout that has not yet absorbed the
+        // current wave's splits.
+        let mut wave_end = offset;
+        let mut futs = Vec::with_capacity(writer_ingest_txn_concurrency);
+        for _ in 0..writer_ingest_txn_concurrency {
+            if wave_end >= chunk.parsed_records.len() {
+                break;
+            }
+
+            let end = wave_end
+                .saturating_add(ingest_batch_size)
+                .min(chunk.parsed_records.len());
+            let records = &chunk.parsed_records[wave_end..end];
+
+            // `parse_chunk_body` already validated handle/vector lengths.
+            for record in records {
+                debug_assert_eq!(record.vector_bytes.len(), vector_bytes_len);
+                debug_assert!(!record.handle.is_empty() && record.handle.len() <= MAX_HANDLE_LEN);
+            }
+
+            futs.push(ingest_one_batch_with_retries(
+                chunk,
+                worker_limiter,
+                store.clone(),
+                index.clone(),
+                records,
+                &writer,
+            ));
+            wave_end = end;
         }
+
+        let batches = futures::future::try_join_all(futs).await?;
+        for batch in batches {
+            if batch == 0 && chunk.task.cancel.is_cancelled() {
+                return Ok(());
+            }
+            committed_records = committed_records.saturating_add(batch);
+        }
+        offset = wave_end;
 
         maybe_log_ingest_progress(
             chunk,
@@ -1796,6 +1908,10 @@ async fn ingest_one_batch_with_retries(
                 }
                 chunk
                     .task
+                    .total_inserted_records
+                    .fetch_add(records_count, Ordering::Relaxed);
+                chunk
+                    .task
                     .updated_at_ms
                     .store(now_millis(), Ordering::Release);
                 return Ok(records_count);
@@ -1822,9 +1938,15 @@ async fn ingest_one_batch_with_retries(
                         // The index is temporarily unable to accept inserts (e.g. all candidate
                         // partitions are draining/deleting during split storms). Pause briefly
                         // to let fixup workers make progress before retrying.
-                        let _ = tokio::time::timeout(
-                            spfresh::index::IndexOptions::DEFAULT_STALLED_OP_TIMEOUT,
-                            index.process_fixups(),
+                        let threshold = fixup_wait_threshold(
+                            chunk.task.total_inserted_records.load(Ordering::Relaxed),
+                            index.options.max_partition_size,
+                            index.options.max_fixups,
+                        );
+                        maybe_pause_ingestion_for_fixups(
+                            &chunk.task.cancel,
+                            index.as_ref(),
+                            threshold,
                         )
                         .await;
                     }
@@ -2321,7 +2443,10 @@ pub(crate) async fn handle_vector_load(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
     use tikv_util::sys::SysQuota;
+    use tokio::sync::{Notify, Semaphore};
 
     use super::*;
 
@@ -2396,6 +2521,33 @@ mod tests {
         assert!(!should_retry_ingest_txn_error(&err));
     }
 
+    #[test]
+    fn test_fixup_wait_threshold_bounds_by_max_fixups() {
+        // When max_fixups is small, the wait threshold must not exceed the
+        // queue bound (max_fixups - 1).
+        assert_eq!(fixup_wait_threshold(0, 128, 1), 0);
+        assert_eq!(fixup_wait_threshold(0, 128, 2), 1);
+        assert_eq!(fixup_wait_threshold(0, 128, 10), 9);
+
+        // When max_fixups is not set, keep the conservative default.
+        assert_eq!(fixup_wait_threshold(0, 128, 0), MIN_FIXUP_WAIT_THRESHOLD);
+
+        // With a large fixup queue, the threshold scales with index size.
+        assert_eq!(fixup_wait_threshold(0, 128, 200), MIN_FIXUP_WAIT_THRESHOLD);
+        assert_eq!(fixup_wait_threshold(1_000_000, 128, 200), 128);
+        assert_eq!(fixup_wait_threshold(1_000_000, 128, 64), 63);
+    }
+
+    #[test]
+    fn test_ingest_txn_batch_size_scales_with_index_size() {
+        assert_eq!(ingest_txn_batch_size(0, 128), 128);
+        assert_eq!(ingest_txn_batch_size(65_535, 128), 128); // 511 partitions.
+        assert_eq!(ingest_txn_batch_size(65_536, 128), 160); // 512 partitions.
+        assert_eq!(ingest_txn_batch_size(262_143, 128), 160); // 2047 partitions.
+        assert_eq!(ingest_txn_batch_size(262_144, 128), 192); // 2048 partitions.
+        assert_eq!(ingest_txn_batch_size(1_000_000, 128), 192);
+    }
+
     fn build_chunk_body(dims: usize, records: usize) -> Bytes {
         let mut data = Vec::new();
         for i in 0..records {
@@ -2437,6 +2589,90 @@ mod tests {
             max_insert_attempts: spfresh::index::IndexOptions::DEFAULT_MAX_INSERT_ATTEMPTS,
             max_delete_attempts: spfresh::index::IndexOptions::DEFAULT_MAX_DELETE_ATTEMPTS,
         }
+    }
+
+    struct WaveBoundaryControl {
+        track_calls: AtomicBool,
+        begin_txn_calls: AtomicUsize,
+        second_txn_started: Notify,
+        third_txn_started: Notify,
+        release_second_txn: Semaphore,
+    }
+
+    impl WaveBoundaryControl {
+        fn new() -> Self {
+            Self {
+                track_calls: AtomicBool::new(false),
+                begin_txn_calls: AtomicUsize::new(0),
+                second_txn_started: Notify::new(),
+                third_txn_started: Notify::new(),
+                release_second_txn: Semaphore::new(0),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct WaveBoundaryKvTxnClient {
+        inner: spfresh::kv_client_mock::MockKvTxnClient,
+        control: Arc<WaveBoundaryControl>,
+    }
+
+    #[async_trait::async_trait]
+    impl spfresh::kv_txn_client::KvTxnClientTrait for WaveBoundaryKvTxnClient {
+        async fn current_timestamp(&self) -> spfresh::store_error::Result<tikv_client::Timestamp> {
+            self.inner.current_timestamp().await
+        }
+
+        async fn begin_txn(
+            &self,
+        ) -> spfresh::store_error::Result<Box<dyn spfresh::kv_txn_client::KvClientTxnTrait + Send>>
+        {
+            if !self.control.track_calls.load(Ordering::SeqCst) {
+                return self.inner.begin_txn().await;
+            }
+
+            let call = self.control.begin_txn_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            match call {
+                2 => {
+                    self.control.second_txn_started.notify_one();
+                    let _permit = self.control.release_second_txn.acquire().await.unwrap();
+                }
+                3 => {
+                    self.control.third_txn_started.notify_one();
+                }
+                _ => {}
+            }
+            self.inner.begin_txn().await
+        }
+
+        async fn begin_snapshot(
+            &self,
+            timestamp: tikv_client::Timestamp,
+        ) -> spfresh::store_error::Result<Box<dyn spfresh::kv_txn_client::KvClientTxnTrait + Send>>
+        {
+            self.inner.begin_snapshot(timestamp).await
+        }
+
+        async fn unsafe_destroy_range(
+            &self,
+            start_key: tikv_client::Key,
+            end_key: tikv_client::Key,
+        ) -> spfresh::store_error::Result<()> {
+            self.inner.unsafe_destroy_range(start_key, end_key).await
+        }
+    }
+
+    async fn wait_for_total_inserted_records(task: &Arc<VectorTask>, expected: u64) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if task.total_inserted_records.load(Ordering::Relaxed) >= expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -2686,7 +2922,7 @@ mod tests {
             i64::MAX as u64,
             crate::worker_limiter::WorkerType::Coprocessor,
         );
-        ingest_one_chunk(&chunk, &worker_limiter).await.unwrap();
+        ingest_one_chunk(&chunk, &worker_limiter, 4).await.unwrap();
 
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
@@ -2695,6 +2931,352 @@ mod tests {
         let progress = writer.progress.lock().unwrap().clone();
         assert_eq!(progress.ingested_chunk_id, 1);
         assert_eq!(progress.inserted_records, received_records);
+        assert_eq!(
+            task.total_inserted_records.load(Ordering::Relaxed),
+            received_records
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingest_one_chunk_parallel_batches_advances_writer_progress() {
+        test_util::init_log_for_test();
+
+        let dims = 2;
+        let client = spfresh::kv_client_mock::MockKvTxnClient::new();
+        let kv_store = Arc::new(
+            spfresh::kvstore::KvStore::new(Box::new(client), 1, 1, 1, dims)
+                .await
+                .unwrap(),
+        );
+
+        // Keep max_workers=0: this test focuses on chunk ingestion and does not
+        // require draining split fixups.
+        let options = new_test_index_options(0);
+        let index = spfresh::index::Index::new(
+            kv_store.clone(),
+            dims,
+            spfresh::DistanceMetric::L2Squared,
+            42,
+            options,
+            1,
+        )
+        .await
+        .unwrap();
+        let index_entry = Arc::new(ActiveIndex { kv_store, index });
+
+        let task = Arc::new(VectorTask::new(
+            "t1".to_string(),
+            IndexId {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
+            new_task_config(dims),
+        ));
+        let writer_id = 7;
+        let writer = task.ensure_writer(writer_id);
+        let notified = writer.notify.notified();
+
+        // 129 records => 2 batches when `max_partition_size=128`.
+        let body = build_chunk_body(dims, 129);
+        let row_prefix = encode_table_row_key_prefix(1, 1);
+        let parsed_records = parse_chunk_body(&body, dims, row_prefix.as_slice()).unwrap();
+        let received_records = parsed_records.len() as u64;
+        let inflight_guard = VectorLoadInflightBytesGuard {
+            guard: InflightBytesLimiter::new(1, 1)
+                .try_reserve(task.inflight_bytes.clone(), 0)
+                .unwrap(),
+        };
+        let chunk = IngestChunk {
+            task: task.clone(),
+            index: index_entry,
+            writer_id,
+            chunk_id: 1,
+            parsed_records,
+            received_records,
+            inflight_guard,
+        };
+        let worker_limiter = WorkerLimiter::new(
+            1.0,
+            1.0,
+            1.0,
+            Duration::from_secs(u64::MAX),
+            i64::MAX as u64,
+            crate::worker_limiter::WorkerType::Coprocessor,
+        );
+
+        ingest_one_chunk(&chunk, &worker_limiter, 4).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .unwrap();
+
+        let progress = writer.progress.lock().unwrap().clone();
+        assert_eq!(progress.ingested_chunk_id, 1);
+        assert_eq!(progress.inserted_records, received_records);
+        assert_eq!(
+            task.total_inserted_records.load(Ordering::Relaxed),
+            received_records
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingest_one_chunk_multiple_waves_advances_writer_progress() {
+        test_util::init_log_for_test();
+
+        let dims = 2;
+        let client = spfresh::kv_client_mock::MockKvTxnClient::new();
+        let kv_store = Arc::new(
+            spfresh::kvstore::KvStore::new(Box::new(client), 1, 1, 1, dims)
+                .await
+                .unwrap(),
+        );
+
+        // Keep max_workers=0: this test focuses on chunk ingestion and does not
+        // require draining split fixups.
+        let options = new_test_index_options(0);
+        let index = spfresh::index::Index::new(
+            kv_store.clone(),
+            dims,
+            spfresh::DistanceMetric::L2Squared,
+            42,
+            options,
+            1,
+        )
+        .await
+        .unwrap();
+        let index_entry = Arc::new(ActiveIndex { kv_store, index });
+
+        let task = Arc::new(VectorTask::new(
+            "t1".to_string(),
+            IndexId {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
+            new_task_config(dims),
+        ));
+        let writer_id = 7;
+        let writer = task.ensure_writer(writer_id);
+        let notified = writer.notify.notified();
+
+        // 300 records => 3 batches when `max_partition_size=128`, so ingestion
+        // spans multiple waves.
+        let body = build_chunk_body(dims, 300);
+        let row_prefix = encode_table_row_key_prefix(1, 1);
+        let parsed_records = parse_chunk_body(&body, dims, row_prefix.as_slice()).unwrap();
+        let received_records = parsed_records.len() as u64;
+        let inflight_guard = VectorLoadInflightBytesGuard {
+            guard: InflightBytesLimiter::new(1, 1)
+                .try_reserve(task.inflight_bytes.clone(), 0)
+                .unwrap(),
+        };
+        let chunk = IngestChunk {
+            task: task.clone(),
+            index: index_entry,
+            writer_id,
+            chunk_id: 1,
+            parsed_records,
+            received_records,
+            inflight_guard,
+        };
+        let worker_limiter = WorkerLimiter::new(
+            1.0,
+            1.0,
+            1.0,
+            Duration::from_secs(u64::MAX),
+            i64::MAX as u64,
+            crate::worker_limiter::WorkerType::Coprocessor,
+        );
+
+        ingest_one_chunk(&chunk, &worker_limiter, 2).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .unwrap();
+
+        let progress = writer.progress.lock().unwrap().clone();
+        assert_eq!(progress.ingested_chunk_id, 1);
+        assert_eq!(progress.inserted_records, received_records);
+        assert_eq!(
+            task.total_inserted_records.load(Ordering::Relaxed),
+            received_records
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingest_one_chunk_waits_for_wave_to_finish_before_next_batch() {
+        test_util::init_log_for_test();
+
+        let dims = 2;
+        let control = Arc::new(WaveBoundaryControl::new());
+        let client = WaveBoundaryKvTxnClient {
+            inner: spfresh::kv_client_mock::MockKvTxnClient::new(),
+            control: control.clone(),
+        };
+        let kv_store = Arc::new(
+            spfresh::kvstore::KvStore::new(Box::new(client), 1, 1, 1, dims)
+                .await
+                .unwrap(),
+        );
+
+        let options = new_test_index_options(0);
+        let index = spfresh::index::Index::new(
+            kv_store.clone(),
+            dims,
+            spfresh::DistanceMetric::L2Squared,
+            42,
+            options,
+            1,
+        )
+        .await
+        .unwrap();
+        control.track_calls.store(true, Ordering::SeqCst);
+        let index_entry = Arc::new(ActiveIndex { kv_store, index });
+
+        let task = Arc::new(VectorTask::new(
+            "t1".to_string(),
+            IndexId {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
+            new_task_config(dims),
+        ));
+        let writer_id = 7;
+
+        // 300 records => 3 batches when `max_partition_size=128`, so the third
+        // batch should stay in the next wave until the slow second batch drains.
+        let body = build_chunk_body(dims, 300);
+        let row_prefix = encode_table_row_key_prefix(1, 1);
+        let parsed_records = parse_chunk_body(&body, dims, row_prefix.as_slice()).unwrap();
+        let received_records = parsed_records.len() as u64;
+        let inflight_guard = VectorLoadInflightBytesGuard {
+            guard: InflightBytesLimiter::new(1, 1)
+                .try_reserve(task.inflight_bytes.clone(), 0)
+                .unwrap(),
+        };
+        let chunk = IngestChunk {
+            task: task.clone(),
+            index: index_entry,
+            writer_id,
+            chunk_id: 1,
+            parsed_records,
+            received_records,
+            inflight_guard,
+        };
+        let worker_limiter = WorkerLimiter::new(
+            1.0,
+            1.0,
+            1.0,
+            Duration::from_secs(u64::MAX),
+            i64::MAX as u64,
+            crate::worker_limiter::WorkerType::Coprocessor,
+        );
+
+        let ingest_task =
+            tokio::spawn(async move { ingest_one_chunk(&chunk, &worker_limiter, 2).await });
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            control.second_txn_started.notified(),
+        )
+        .await
+        .unwrap();
+        wait_for_total_inserted_records(&task, 128).await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                control.third_txn_started.notified()
+            )
+            .await
+            .is_err(),
+            "third batch started before the first wave finished"
+        );
+
+        control.release_second_txn.add_permits(1);
+        ingest_task.await.unwrap().unwrap();
+        assert_eq!(
+            task.total_inserted_records.load(Ordering::Relaxed),
+            received_records
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingest_one_chunk_returns_ok_on_cancel_without_advancing_progress() {
+        test_util::init_log_for_test();
+
+        let dims = 2;
+        let client = spfresh::kv_client_mock::MockKvTxnClient::new();
+        let kv_store = Arc::new(
+            spfresh::kvstore::KvStore::new(Box::new(client), 1, 1, 1, dims)
+                .await
+                .unwrap(),
+        );
+
+        // Keep max_workers=0: this test validates cancel behavior and does not
+        // require draining split fixups.
+        let options = new_test_index_options(0);
+        let index = spfresh::index::Index::new(
+            kv_store.clone(),
+            dims,
+            spfresh::DistanceMetric::L2Squared,
+            42,
+            options,
+            1,
+        )
+        .await
+        .unwrap();
+        let index_entry = Arc::new(ActiveIndex { kv_store, index });
+
+        let task = Arc::new(VectorTask::new(
+            "t1".to_string(),
+            IndexId {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
+            new_task_config(dims),
+        ));
+        task.set_canceled("test cancel".to_string());
+
+        let writer_id = 7;
+        let writer = task.ensure_writer(writer_id);
+
+        let body = build_chunk_body(dims, 129);
+        let row_prefix = encode_table_row_key_prefix(1, 1);
+        let parsed_records = parse_chunk_body(&body, dims, row_prefix.as_slice()).unwrap();
+        let received_records = parsed_records.len() as u64;
+        let inflight_guard = VectorLoadInflightBytesGuard {
+            guard: InflightBytesLimiter::new(1, 1)
+                .try_reserve(task.inflight_bytes.clone(), 0)
+                .unwrap(),
+        };
+        let chunk = IngestChunk {
+            task: task.clone(),
+            index: index_entry,
+            writer_id,
+            chunk_id: 1,
+            parsed_records,
+            received_records,
+            inflight_guard,
+        };
+
+        let worker_limiter = WorkerLimiter::new(
+            1.0,
+            1.0,
+            1.0,
+            Duration::from_secs(u64::MAX),
+            i64::MAX as u64,
+            crate::worker_limiter::WorkerType::Coprocessor,
+        );
+
+        ingest_one_chunk(&chunk, &worker_limiter, 4).await.unwrap();
+
+        let progress = writer.progress.lock().unwrap().clone();
+        assert_eq!(progress.ingested_chunk_id, 0);
+        assert_eq!(progress.inserted_records, 0);
+        assert_eq!(task.total_inserted_records.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -2777,8 +3359,8 @@ mod tests {
         );
 
         let (r1, r2) = tokio::join!(
-            ingest_one_chunk(&chunk1, &worker_limiter),
-            ingest_one_chunk(&chunk2, &worker_limiter),
+            ingest_one_chunk(&chunk1, &worker_limiter, 4),
+            ingest_one_chunk(&chunk2, &worker_limiter, 4),
         );
         r1.unwrap();
         r2.unwrap();

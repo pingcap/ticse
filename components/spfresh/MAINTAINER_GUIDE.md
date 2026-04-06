@@ -215,6 +215,9 @@ Queue behavior (`fixup/processor.rs`):
 - deduplicates by `(FixupType, partition_key)`,
 - bounded by `max_fixups`,
 - overflow is dropped intentionally and tracked by metrics.
+- publishes pending-count changes to async waiters; bulk-ingest callers can use
+  `FixupProcessor::wait_pending_count_at_most` to wait for backlog relief
+  without polling.
 - unexpected fixup failures apply a per-key cooldown with exponential backoff (to avoid rapid re-enqueue loops under
   persistent bugs/misconfiguration); suppressed enqueues are tracked as dropped reason `cooldown`.
 

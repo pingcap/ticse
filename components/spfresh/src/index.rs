@@ -1395,6 +1395,13 @@ impl Index {
         self.fixups.pending_count()
     }
 
+    /// Waits until the pending fixup count drops to `threshold` or below.
+    pub async fn wait_pending_fixups_at_most(&self, threshold: usize) {
+        self.fixups
+            .wait_pending_count_at_most(threshold, self.fixup_close_rx.clone())
+            .await;
+    }
+
     /// split_fixup_success_count returns the number of successful split fixups
     /// completed by this index instance.
     ///
