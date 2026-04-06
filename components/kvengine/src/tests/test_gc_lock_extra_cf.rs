@@ -1,9 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{collections::HashMap, sync::Arc, thread, time::Duration};
 
 use bytes::Bytes;
-use txn_types::{Lock, TimeStamp};
+use tikv_util::time::Instant;
+use txn_types::{ClusterGcStates, GcState, Lock, TimeStamp};
 
 use crate::{
     EXTRA_CF, LOCK_CF, WriteBatch, dfs,
@@ -63,17 +64,34 @@ fn test_gc_lock_extra_cf() {
     shard.refresh_estimated_size_and_entries();
 
     // before update gc safe point, the lock and extra should be kept.
-    let safe_ts = engine.get_keyspace_gc_safepoint_v2(0);
-    assert!(!shard.check_need_gc_tombstones(safe_ts, true));
+    let gc_safe_point = engine
+        .get_gc_safe_point(shard.range.keyspace_id)
+        .into_inner();
+    assert!(!shard.check_need_gc_tombstones(gc_safe_point, true));
 
     // update gc safe point, the lock file should be in pending gc state, the extra
     // cf should be removed.
-    engine.update_managed_safe_ts(gc_safepoint.into_inner());
-    let safe_ts = engine.get_managed_safe_ts(0);
+    let now = Instant::now();
+    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
+    cluster_gc_states.keyspace_gc_states.insert(
+        shard.range.keyspace_id,
+        GcState::new(
+            shard.range.keyspace_id,
+            true,
+            gc_safepoint,
+            gc_safepoint,
+            vec![],
+            now,
+        ),
+    );
+    engine.update_cluster_gc_states_cache(cluster_gc_states);
+    let gc_safe_point = engine
+        .get_gc_safe_point(shard.range.keyspace_id)
+        .into_inner();
     let stats = shard.get_stats();
     assert_eq!(stats.cfs[EXTRA_CF].levels[0].entries, 100);
     assert_eq!(stats.cfs[LOCK_CF].levels[1].entries, 100);
-    assert!(shard.check_need_gc_tombstones(safe_ts, true));
+    assert!(shard.check_need_gc_tombstones(gc_safe_point, true));
     engine.trigger_compact(shard.id_ver());
     thread::sleep(Duration::from_secs(1));
     let stats = shard.get_stats();
@@ -83,7 +101,7 @@ fn test_gc_lock_extra_cf() {
     assert_eq!(stats.cfs[LOCK_CF].levels[1].entries, 100);
 
     // check again, lock cf doesn't trigger gc.
-    assert!(shard.check_need_gc_tombstones(safe_ts, true));
+    assert!(shard.check_need_gc_tombstones(gc_safe_point, true));
     engine.trigger_compact(shard.id_ver());
     thread::sleep(Duration::from_secs(1));
     let stats = shard.get_stats();
@@ -95,7 +113,7 @@ fn test_gc_lock_extra_cf() {
     builder.set_persisted_version(SnapVersion::new(100, 103));
     shard.set_data(builder.build());
     shard.refresh_estimated_size_and_entries();
-    assert!(shard.check_need_gc_tombstones(safe_ts, true));
+    assert!(shard.check_need_gc_tombstones(gc_safe_point, true));
     engine.trigger_compact(shard.id_ver());
     thread::sleep(Duration::from_secs(1));
     let stats = shard.get_stats();
