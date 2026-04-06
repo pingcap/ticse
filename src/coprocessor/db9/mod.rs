@@ -2122,6 +2122,403 @@ fn json_internal_operators_match_pg_text_outputs() {
         .unwrap(),
         StoredValue::Boolean(true)
     );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+                StoredValue::Jsonb("1".to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contained_by",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb(r#"[{"a":1,"b":2}]"#.to_owned()),
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn array_internal_operators_match_pg_edge_cases() {
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contains",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(3)]),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contained_by",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(3)]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contains",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+                StoredValue::Array(vec![StoredValue::Null]),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+    assert_eq!(
+        eval_array_overlap_function(
+            "__db9_array_overlap",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(9)]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_array_overlap_function(
+            "__db9_array_overlap",
+            vec![
+                StoredValue::Array(vec![StoredValue::Null]),
+                StoredValue::Array(vec![StoredValue::Null]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contains",
+            vec![StoredValue::Null, StoredValue::Array(vec![StoredValue::Int32(1)])],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contained_by",
+            vec![StoredValue::Array(vec![StoredValue::Int32(1)]), StoredValue::Null],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_overlap_function(
+            "__db9_array_overlap",
+            vec![StoredValue::Null, StoredValue::Array(vec![StoredValue::Int32(1)])],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn json_object_matches_pg_edge_cases() {
+    assert_eq!(
+        eval_json_object_function(
+            "jsonb_object",
+            vec![StoredValue::Array(vec![
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Text("1".to_owned()),
+                StoredValue::Text("b".to_owned()),
+                StoredValue::Text("2".to_owned()),
+            ])],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":"1","b":"2"}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_object_function(
+            "json_object",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Array(vec![StoredValue::Text("1".to_owned()), StoredValue::Null,]),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Json(r#"{"a" : "1", "b" : null}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_object_function(
+            "jsonb_object",
+            vec![StoredValue::Array(vec![
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Text("1".to_owned()),
+                StoredValue::Text("b".to_owned()),
+            ])],
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "array must have even number of elements"
+    );
+    assert_eq!(
+        eval_json_object_function(
+            "jsonb_object",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Array(vec![StoredValue::Text("1".to_owned())]),
+            ],
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "mismatched array dimensions"
+    );
+    assert_eq!(
+        eval_json_object_function(
+            "jsonb_object",
+            vec![
+                StoredValue::Array(vec![StoredValue::Text("a".to_owned()), StoredValue::Null,]),
+                StoredValue::Array(vec![
+                    StoredValue::Text("1".to_owned()),
+                    StoredValue::Text("2".to_owned()),
+                ]),
+            ],
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "null value not allowed for object key"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn jsonb_strip_nulls_matches_pg_edge_cases() {
+    assert_eq!(
+        eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![StoredValue::Jsonb(
+                r#"{"a":1,"b":null,"c":{"d":null,"e":2},"f":[1,null,{"g":null,"h":3}]}"#.to_owned(),
+            )],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":1,"c":{"e":2},"f":[1,null,{"h":3}]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![
+                StoredValue::Jsonb(r#"[1,null,{"a":null,"b":2}]"#.to_owned()),
+                StoredValue::Boolean(true),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"[1,{"b":2}]"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![
+                StoredValue::Jsonb(r#"[1,null,{"a":null,"b":2}]"#.to_owned()),
+                StoredValue::Boolean(false),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"[1,null,{"b":2}]"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![StoredValue::Jsonb("[1]".to_owned()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn jsonb_insert_matches_pg_edge_cases() {
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("1".to_owned()),
+                ]),
+                StoredValue::Jsonb("9".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":[1,9,2]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("1".to_owned()),
+                ]),
+                StoredValue::Jsonb("9".to_owned()),
+                StoredValue::Boolean(true),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":[1,2,9]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("-99".to_owned()),
+                ]),
+                StoredValue::Jsonb("9".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":[9,1,2]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":{}}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("b".to_owned()),
+                    StoredValue::Text("c".to_owned()),
+                ]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":{}}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":{"b":1}}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot replace existing key\nHINT:  Try using the function jsonb_set to replace key value."
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("0".to_owned())]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot set path in scalar"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn jsonb_set_matches_pg_sql_null_strictness() {
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Null,
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("a".to_owned())]),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("b".to_owned())]),
+                StoredValue::Jsonb("42".to_owned()),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
 }
 
 #[cfg(test)]
@@ -4041,6 +4438,9 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "__db9_json_hash_minus" => {
             eval_json_access_function(&function_name, args, InternalJsonAccessOp::HashMinus)
         }
+        "__db9_array_contains" => eval_array_contains_function(&function_name, args, false),
+        "__db9_array_contained_by" => eval_array_contains_function(&function_name, args, true),
+        "__db9_array_overlap" => eval_array_overlap_function(&function_name, args),
         "__db9_json_contains" => eval_json_contains_function(&function_name, args, false),
         "__db9_json_contained_by" => eval_json_contains_function(&function_name, args, true),
         "json_array_length" => eval_json_array_length_function(&function_name, args),
@@ -5135,6 +5535,51 @@ fn array_element_matches(left: &StoredValue, right: &StoredValue) -> Result<bool
         return Ok(true);
     }
     Ok(matches!(values_equal(left, right)?, Some(true)))
+}
+
+fn array_contains_element_like_pg(container: &[StoredValue], candidate: &StoredValue) -> Result<bool> {
+    match candidate {
+        StoredValue::Array(values) => {
+            for value in values {
+                if !array_contains_element_like_pg(container, value)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        StoredValue::Null => Ok(false),
+        _ => {
+            for value in container {
+                match value {
+                    StoredValue::Array(values) => {
+                        if array_contains_element_like_pg(values, candidate)? {
+                            return Ok(true);
+                        }
+                    }
+                    StoredValue::Null => continue,
+                    _ if array_element_matches(value, candidate)? => return Ok(true),
+                    _ => {}
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn arrays_overlap_like_pg(left: &[StoredValue], right: &[StoredValue]) -> Result<bool> {
+    for right_value in right {
+        match right_value {
+            StoredValue::Array(values) => {
+                if arrays_overlap_like_pg(left, values)? {
+                    return Ok(true);
+                }
+            }
+            StoredValue::Null => continue,
+            _ if array_contains_element_like_pg(left, right_value)? => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 fn array_dimension_arg(value: Option<StoredValue>) -> Option<i32> {
@@ -6551,6 +6996,100 @@ fn eval_json_contains_function(
         jsonb_contains(&left_json, &right_json)
     };
     Ok(StoredValue::Boolean(result))
+}
+
+fn eval_array_contains_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    contained_by: bool,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let left_values = match &left {
+        StoredValue::Array(values) => values.as_slice(),
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array input, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let right_values = match &right {
+        StoredValue::Array(values) => values.as_slice(),
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array input on right, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    let result = if contained_by {
+        array_contains_element_like_pg(right_values, &left)?
+    } else {
+        array_contains_element_like_pg(left_values, &right)?
+    };
+    Ok(StoredValue::Boolean(result))
+}
+
+fn eval_array_overlap_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let left_values = match left {
+        StoredValue::Array(values) => values,
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array operands, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let right_values = match right {
+        StoredValue::Array(values) => values,
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array operands, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    Ok(StoredValue::Boolean(arrays_overlap_like_pg(
+        &left_values,
+        &right_values,
+    )?))
 }
 
 fn eval_json_array_length_function(
