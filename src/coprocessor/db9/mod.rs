@@ -2956,6 +2956,14 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
     );
     assert_eq!(
         eval_function_call(
+            &test_db9_func_call("to_hex", vec![test_db9_int64_const_expr(-1)]),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Text("ffffffffffffffff".to_owned())
+    );
+    assert_eq!(
+        eval_function_call(
             &test_db9_func_call("ceiling", vec![test_db9_float64_const_expr(-20.6)]),
             &row,
         )
@@ -3098,6 +3106,26 @@ fn extended_string_functions_match_server_semantics() {
         )
         .unwrap(),
         StoredValue::Text("abab".to_owned())
+    );
+    assert_eq!(
+        eval_to_hex_function("to_hex", vec![StoredValue::Int32(42)]).unwrap(),
+        StoredValue::Text("2a".to_owned())
+    );
+    assert_eq!(
+        eval_to_hex_function("to_hex", vec![StoredValue::Int32(-1)]).unwrap(),
+        StoredValue::Text("ffffffff".to_owned())
+    );
+    assert_eq!(
+        eval_to_hex_function("to_hex", vec![StoredValue::Int64(2_147_483_648)]).unwrap(),
+        StoredValue::Text("80000000".to_owned())
+    );
+    assert_eq!(
+        eval_to_hex_function("to_hex", vec![StoredValue::Int64(-1)]).unwrap(),
+        StoredValue::Text("ffffffffffffffff".to_owned())
+    );
+    assert_eq!(
+        eval_to_hex_function("to_hex", vec![StoredValue::Null]).unwrap(),
+        StoredValue::Null
     );
     assert_eq!(
         eval_replace_function(
@@ -4652,6 +4680,7 @@ fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<St
         "digest" => eval_digest_function(&function_name, args),
         "encode" => eval_encode_function(&function_name, args),
         "decode" => eval_decode_function(&function_name, args),
+        "to_hex" => eval_to_hex_function(&function_name, args),
         "__db9_json_arrow" => {
             eval_json_access_function(&function_name, args, InternalJsonAccessOp::Arrow)
         }
@@ -5222,6 +5251,24 @@ fn eval_chr_function(function_name: &str, args: Vec<StoredValue>) -> Result<Stor
         StoredValue::Int64(code) => chr_from_code(code),
         _ => Ok(StoredValue::Null),
     })
+}
+
+fn eval_to_hex_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+    match args.as_slice() {
+        [StoredValue::Int32(value)] => Ok(StoredValue::Text(format!("{:x}", *value as u32))),
+        [StoredValue::Int64(value)] => Ok(StoredValue::Text(format!("{:x}", *value as u64))),
+        [StoredValue::Null] | [] => Ok(StoredValue::Null),
+        [other] => Err(Error::Other(format!(
+            "function {}({}) does not exist",
+            function_name,
+            stored_value_pg_display_name(other)
+        ))),
+        _ => Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        ))),
+    }
 }
 
 fn chr_from_code(code: i64) -> Result<StoredValue> {
