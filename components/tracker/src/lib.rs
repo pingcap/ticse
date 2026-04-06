@@ -158,9 +158,16 @@ pub struct RequestMetrics {
     pub block_read_nanos: u64,
     pub internal_key_skipped_count: u64,
     pub deleted_key_skipped_count: u64,
+    /// Number of IA segments fetched from remote storage for this request.
     pub ia_remote_read_segment_count: u64,
+    /// Total bytes fetched by those IA remote segment reads.
     pub ia_remote_read_segment_bytes: u64,
+    /// Total time spent on those IA remote segment reads.
     pub ia_remote_read_segment_nanos: u64,
+    /// Number of request-visible reads that were served from the IA cache.
+    ///
+    /// This includes executor reads that hit a segment populated by an earlier
+    /// prefetch in the same request.
     pub ia_cache_hit_count: u64,
     pub pessimistic_lock_wait_nanos: u64,
     pub latch_wait_nanos: u64,

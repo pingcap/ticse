@@ -336,7 +336,7 @@ fn test_ia_mmap_range_remote_read_stats_follow_cache_state() {
 }
 
 #[test]
-fn test_ia_prefetch_and_read_track_only_remote_read_stats_once() {
+fn test_ia_prefetch_and_read_record_remote_miss_once_and_executor_hit() {
     init_log_for_test();
 
     let file_id = 1;

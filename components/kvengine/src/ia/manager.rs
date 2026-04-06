@@ -148,6 +148,9 @@ impl Drop for ReadSegmentStatsCollector {
         let remote_read_segment_nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
         with_tls_tracker(|tracker| {
             if cache_hit {
+                // Count request-visible cache accesses even when the segment was
+                // populated by an earlier prefetch in the same request. The
+                // remote-read counters below track only actual remote fetches.
                 tracker.metrics.ia_cache_hit_count =
                     tracker.metrics.ia_cache_hit_count.saturating_add(1);
             } else {
