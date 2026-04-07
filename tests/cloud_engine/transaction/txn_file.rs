@@ -783,6 +783,236 @@ fn test_txn_file_split_active_resolve_old_lock() {
     oss.shutdown();
 }
 
+#[test]
+fn test_txn_file_pd_split_active_resolve_old_lock() {
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.raft_store.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(0);
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.wait_region_replicated(&[], 3);
+    let dfs = cluster.get_dfs().unwrap();
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    let primary_lock = gen_key(0);
+    cluster.wait_region_replicated(&primary_lock, 3);
+
+    let prepare_ctx = |client: &mut ClusterClient, key: &[u8]| -> (kvrpcpb::Context, TikvClient) {
+        let region_id = client.get_region_id(key);
+        let ctx = client.new_rpc_ctx(region_id, key).unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+        (ctx, kv_client)
+    };
+    let (mut ctx, mut kv_client) = prepare_ctx(&mut client, &primary_lock);
+    let start_ts = client.get_ts().into_inner();
+    let chunk_ids = build_txn_files_with_key_fn(&dfs, start_ts, 0, 100, |i| gen_key(i));
+
+    let mut req = PrewriteRequest::new();
+    req.set_context(ctx.clone());
+    req.set_txn_file_chunks(chunk_ids);
+    req.set_primary_lock(primary_lock);
+    req.set_lock_ttl(200);
+    req.set_start_version(start_ts);
+    req.set_min_commit_ts(start_ts + 1);
+    let ok = try_wait(
+        || {
+            let resp = kv_client.kv_prewrite(&req).unwrap();
+            assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
+            if resp.has_region_error() {
+                warn!("prewrite got region error {:?}", resp.get_region_error());
+                let (new_ctx, new_kv_client) = prepare_ctx(&mut client, &gen_key(0));
+                ctx = new_ctx;
+                kv_client = new_kv_client;
+                req.set_context(ctx.clone());
+                false
+            } else {
+                true
+            }
+        },
+        10,
+    );
+    assert!(ok);
+    thread::sleep(Duration::from_millis(500));
+
+    let initial_region_count = client.pd_client().get_regions_number();
+    client.try_split_by_pd(&gen_key(20), 1).unwrap_err();
+    assert_eq!(
+        client.pd_client().get_regions_number(),
+        initial_region_count,
+        "pd region count changed while active resolve disabled"
+    );
+
+    let split_succeeded_while_disabled =
+        try_wait(|| client.try_split_by_pd(&gen_key(20), 1).is_ok(), 2);
+    assert!(
+        !split_succeeded_while_disabled,
+        "pd-driven split succeeded while active resolve disabled"
+    );
+    assert_eq!(
+        client.pd_client().get_regions_number(),
+        initial_region_count,
+        "pd region count changed before stale lock cleanup"
+    );
+
+    update_active_resolve_threshold(&cluster, &cluster.get_nodes(), "100ms");
+    let ok = try_wait(|| client.try_split_by_pd(&gen_key(20), 5).is_ok(), 10);
+    assert!(ok, "pd-driven split failed after active resolve");
+    cluster.wait_pd_region_count(initial_region_count + 1);
+    assert_eq!(
+        client.pd_client().get_regions_number(),
+        initial_region_count + 1
+    );
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_txn_file_split_active_resolve_live_lock_stays_blocked() {
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.raft_store.txn_file_lock_active_resolve_threshold = ReadableDuration::millis(100);
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.wait_region_replicated(&[], 3);
+    let dfs = cluster.get_dfs().unwrap();
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    let primary_lock = gen_key(0);
+    cluster.wait_region_replicated(&primary_lock, 3);
+
+    let prepare_ctx = |client: &mut ClusterClient, key: &[u8]| -> (kvrpcpb::Context, TikvClient) {
+        let region_id = client.get_region_id(key);
+        let ctx = client.new_rpc_ctx(region_id, key).unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+        (ctx, kv_client)
+    };
+    let (mut ctx, mut kv_client) = prepare_ctx(&mut client, &primary_lock);
+    let start_ts = client.get_ts().into_inner();
+    let chunk_ids = build_txn_files_with_key_fn(&dfs, start_ts, 0, 100, |i| gen_key(i));
+
+    let mut req = PrewriteRequest::new();
+    req.set_context(ctx.clone());
+    req.set_txn_file_chunks(chunk_ids);
+    req.set_primary_lock(primary_lock.clone());
+    req.set_lock_ttl(5_000);
+    req.set_start_version(start_ts);
+    req.set_min_commit_ts(start_ts + 1);
+    let ok = try_wait(
+        || {
+            let resp = kv_client.kv_prewrite(&req).unwrap();
+            assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
+            if resp.has_region_error() {
+                warn!("prewrite got region error {:?}", resp.get_region_error());
+                let (new_ctx, new_kv_client) = prepare_ctx(&mut client, &primary_lock);
+                ctx = new_ctx;
+                kv_client = new_kv_client;
+                req.set_context(ctx.clone());
+                false
+            } else {
+                true
+            }
+        },
+        10,
+    );
+    assert!(ok);
+
+    let mut heartbeat_req = TxnHeartBeatRequest::new();
+    heartbeat_req.set_context(ctx.clone());
+    heartbeat_req.set_start_version(start_ts);
+    heartbeat_req.set_primary_lock(primary_lock.clone());
+    heartbeat_req.set_advise_lock_ttl(20_000);
+    heartbeat_req.set_is_txn_file(true);
+    let heartbeat_resp = kv_client.kv_txn_heart_beat(&heartbeat_req).unwrap();
+    assert!(
+        !heartbeat_resp.has_error() && !heartbeat_resp.has_region_error(),
+        "resp {:?}",
+        heartbeat_resp
+    );
+    assert_eq!(heartbeat_resp.lock_ttl, 20_000);
+
+    thread::sleep(Duration::from_millis(500));
+
+    let err = client.try_split(&gen_key(20), 1).unwrap_err();
+    match err {
+        ClientError::KeyErrors(key_errs) => {
+            assert_eq!(key_errs.len(), 1);
+            let lock = key_errs[0].get_locked();
+            assert_eq!(lock.key, gen_key(20));
+            assert!(lock.is_txn_file);
+        }
+        _ => panic!("unexpected error: {:?}", err),
+    }
+
+    let split_succeeded_while_live = try_wait(
+        || match client.try_split(&gen_key(20), 1) {
+            Ok(_) => true,
+            Err(ClientError::KeyErrors(key_errs)) => {
+                assert_eq!(key_errs.len(), 1);
+                let lock = key_errs[0].get_locked();
+                assert_eq!(lock.key, gen_key(20));
+                assert!(lock.is_txn_file);
+                false
+            }
+            Err(err) => panic!("split failed: {:?}", err),
+        },
+        2,
+    );
+    assert!(
+        !split_succeeded_while_live,
+        "split succeeded while txn-file lock was still live"
+    );
+
+    let (ctx, kv_client) = prepare_ctx(&mut client, &primary_lock);
+    let mut commit_req = CommitRequest::new();
+    commit_req.set_context(ctx);
+    commit_req.set_start_version(start_ts);
+    commit_req.set_is_txn_file(true);
+    let commit_ts = client.get_ts().into_inner();
+    commit_req.set_commit_version(commit_ts);
+    let commit_resp = kv_client.kv_commit(&commit_req).unwrap();
+    assert!(
+        !commit_resp.has_error() && !commit_resp.has_region_error(),
+        "resp {:?}",
+        commit_resp
+    );
+
+    let ok = try_wait(
+        || match client.try_split(&gen_key(20), 5) {
+            Ok(_) => true,
+            Err(ClientError::KeyErrors(_)) => false,
+            Err(err) => panic!("split failed: {:?}", err),
+        },
+        10,
+    );
+    assert!(ok, "split key 20 failed after committing live lock");
+
+    cluster.stop();
+    oss.shutdown();
+}
+
 // Tests for abnormal processes.
 #[test]
 fn test_txn_file_abnormal() {
