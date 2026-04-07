@@ -6,7 +6,7 @@ use std::{
     mem,
     sync::{
         Arc,
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc,
         mpsc::{Sender, SyncSender},
     },
@@ -40,7 +40,7 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::DfsStatItem,
+    pdpb::{DfsStatItem, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -69,15 +69,15 @@ use tikv_util::{
     warn,
     worker::{Runnable, Scheduler},
 };
-use txn_types::Key;
+use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        raw_end_key, raw_start_key,
+        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        encode_split_flag_encryption_keys, raw_end_key, raw_start_key,
     },
 };
 
@@ -134,6 +134,7 @@ pub enum PdTask {
         // If true, right Region derives origin region_id.
         right_derive: bool,
         callback: Callback,
+        reason: SplitReason,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -163,7 +164,7 @@ pub enum PdTask {
         initial_status: u64,
         txn_ext: Arc<TxnExt>,
     },
-    UpdateSafeTs,
+    UpdateGcSafePoint,
     RoleChanged {
         region_id: u64,
         keyspace_id: Option<u32>,
@@ -414,7 +415,7 @@ impl Display for PdTask {
                 "update the max timestamp for region {} in the concurrency manager",
                 region_id
             ),
-            PdTask::UpdateSafeTs => write!(f, "update safe ts"),
+            PdTask::UpdateGcSafePoint => write!(f, "update GC safe point"),
             PdTask::RoleChanged {
                 region_id,
                 keyspace_id,
@@ -808,10 +809,17 @@ pub struct PdRunner {
     raft_cpu_collector: CpuUtilCollector,
     transfer_leader_limiter: TransferLeaderLimiter,
     skip_storage_size_metrics_threshold: u64,
+    #[allow(dead_code)]
+    enable_safe_point_v2: bool,
+    fallback_to_legacy_gc_api: Arc<AtomicBool>,
+    fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
+    legacy_gc_api_watch_started: Arc<AtomicBool>,
 
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
     _health_controller: HealthController,
+
+    split_validator: SplitValidator,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -857,6 +865,7 @@ impl PdRunner {
         raft_cpu_collector: CpuUtilCollector,
         transfer_leader_limiter: TransferLeaderLimiter,
         skip_storage_size_metrics_threshold: u64,
+        enable_safe_point_v2: bool,
         health_controller: HealthController,
     ) -> PdRunner {
         // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
@@ -904,10 +913,16 @@ impl PdRunner {
             raft_cpu_collector,
             transfer_leader_limiter,
             skip_storage_size_metrics_threshold,
+            enable_safe_point_v2,
+            fallback_to_legacy_gc_api: Arc::new(AtomicBool::new(false)),
+            fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
 
             stats_monitor,
             health_reporter,
             _health_controller: health_controller,
+
+            split_validator: SplitValidator::new(),
         }
     }
 
@@ -923,18 +938,23 @@ impl PdRunner {
         router: RaftRouter,
         _scheduler: Scheduler<PdTask>,
         pd_client: Arc<dyn PdClient>,
+        split_validator: SplitValidator,
         mut region: metapb::Region,
         split_keys: Vec<Vec<u8>>,
         peer: metapb::Peer,
         right_derive: bool,
         callback: Callback,
         task: String,
+        reason: SplitReason,
         remote: Remote<yatp::task::future::TaskCell>,
         master_key: MasterKey,
     ) {
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
+            return;
+        }
+        if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
             return;
         }
         let mut encryption_keys = vec![];
@@ -993,7 +1013,7 @@ impl PdRunner {
                 }
             }
         }
-        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
+        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
                 Ok(mut resp) => {
@@ -1528,13 +1548,22 @@ impl PdRunner {
         let router = self.router.clone();
         let store_id = self.store_id;
         let transfer_leader_limiter = self.transfer_leader_limiter.clone();
+        let split_validator = self.split_validator.clone();
 
         let fut = self.pd_client
-            .handle_region_heartbeat_response(store_id, Box::new(move |mut resp: pdpb::RegionHeartbeatResponse| {
+            .handle_region_heartbeat_response(store_id, Box::new(move |mut resp| {
                 let region_id = resp.get_region_id();
                 let epoch = resp.take_region_epoch();
                 let peer = resp.take_target_peer();
                 let tag = PeerTag::new(store_id, RegionIdVer::new(region_id, epoch.version));
+
+                if resp.has_change_split() {
+                    if resp.get_change_split().get_auto_split_enabled() {
+                        split_validator.enable(region_id);
+                    } else {
+                        split_validator.disable(region_id);
+                    }
+                }
 
                 if resp.has_change_peer() {
                     PD_HEARTBEAT_COUNTER_VEC
@@ -1782,6 +1811,8 @@ impl PdRunner {
         }
     }
 
+    #[allow(deprecated)]
+    #[deprecated(note = "Legacy code kept for fallback.")]
     fn handle_update_safe_ts(&mut self) {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
@@ -1798,6 +1829,104 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
+    }
+
+    fn handle_update_gc_safe_point_with_cluster_gc_states(&mut self) {
+        let pd_client = self.pd_client.clone();
+        let kv = self.kv.clone();
+        let fallback_to_legacy_gc_api = self.fallback_to_legacy_gc_api.clone();
+        let fallback_to_legacy_gc_api_start_time =
+            self.fallback_to_legacy_gc_api_start_time.clone();
+        let legacy_gc_api_watch_started = self.legacy_gc_api_watch_started.clone();
+        let remote = self.remote.clone();
+        let enable_safe_point_v2 = self.enable_safe_point_v2;
+        let f = async move {
+            match pd_client.get_all_keyspaces_gc_states().await {
+                Ok(cluster_gc_states) => {
+                    if let Some(gc_safe_point) = cluster_gc_states
+                        .keyspace_gc_states
+                        .get(&NULL_KEYSPACE_ID)
+                        .map(|s| s.gc_safe_point)
+                    {
+                        raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
+                            .set(gc_safe_point.into_inner() as i64);
+                    }
+                    debug!(
+                        "updating gc_safe_point (keyspace, gc_safe_point)";
+                        "keyspace_gc_safe_points" => ?cluster_gc_states
+                            .keyspace_gc_states
+                            .iter()
+                            // Do not print null keyspace as it's actually never used in next gen.
+                            .filter(|(id, _)| **id != NULL_KEYSPACE_ID)
+                            .map(|(k, v)| (*k, v.gc_safe_point))
+                            .collect::<Vec<_>>(),
+                    );
+                    kv.update_cluster_gc_states_cache(cluster_gc_states);
+                }
+                Err(err)
+                    if matches!(err, pd_client::Error::Incompatible)
+                        || pd_client::grpc_error_is_unimplemented(&err) =>
+                {
+                    kv.set_fallback_to_legacy_gc_api(true);
+                    fallback_to_legacy_gc_api_start_time
+                        .store(UnixSecs::now().into_inner(), Ordering::Release);
+                    let first_fallback = !fallback_to_legacy_gc_api.swap(true, Ordering::AcqRel);
+                    if enable_safe_point_v2 {
+                        let watch_started =
+                            legacy_gc_api_watch_started.swap(true, Ordering::AcqRel);
+                        if !watch_started {
+                            // Start the watching loop if not started yet. For simplicity, never
+                            // stop it until restarting the node.
+                            let pd_client = pd_client.clone();
+                            remote.spawn(async move {
+                                pd_client.watch_gc_safepoint_v2().await;
+                            });
+                        }
+                    }
+                    warn!(
+                        "GetAllKeyspacesGCStates not supported by the current PD server, fallback to legacy GC API path";
+                        "err" => ?err,
+                        "first_fallback" => first_fallback,
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "failed to update gc_safe_point (null_keyspace)";
+                        "err" => ?err
+                    );
+                }
+            }
+        };
+        self.remote.spawn(f);
+    }
+
+    fn handle_update_gc_safe_point(&mut self) {
+        if self.fallback_to_legacy_gc_api.load(Ordering::Acquire) {
+            let fallback_start_time = self
+                .fallback_to_legacy_gc_api_start_time
+                .load(Ordering::Acquire);
+            let fallback_expired = if fallback_start_time == 0 {
+                false
+            } else {
+                let fallback_started_at =
+                    std::time::UNIX_EPOCH + Duration::from_secs(fallback_start_time);
+                std::time::SystemTime::now()
+                    .duration_since(fallback_started_at)
+                    .is_ok_and(|elapsed| elapsed >= Duration::from_secs(600))
+            };
+            if fallback_expired {
+                self.kv.set_fallback_to_legacy_gc_api(false);
+                self.fallback_to_legacy_gc_api
+                    .store(false, Ordering::Release);
+                info!("retry accessing GC states API of PD");
+                self.handle_update_gc_safe_point_with_cluster_gc_states();
+                return;
+            }
+            #[allow(deprecated)]
+            self.handle_update_safe_ts();
+        } else {
+            self.handle_update_gc_safe_point_with_cluster_gc_states();
+        }
     }
 
     fn handle_report_region_buckets(&mut self, mut region_buckets: BucketStat) {
@@ -1961,17 +2090,20 @@ impl Runnable for PdRunner {
                 peer,
                 right_derive,
                 callback,
+                reason,
             } => Self::handle_ask_batch_split(
                 self.peer_tag(&region),
                 self.router.clone(),
                 self.scheduler.clone(),
                 self.pd_client.clone(),
+                self.split_validator.clone(),
                 region,
                 split_keys,
                 peer,
                 right_derive,
                 callback,
                 String::from("batch_split"),
+                reason,
                 self.remote.clone(),
                 self.kv.get_master_key(),
             ),
@@ -2098,7 +2230,7 @@ impl Runnable for PdRunner {
                 initial_status,
                 txn_ext,
             } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
-            PdTask::UpdateSafeTs => self.handle_update_safe_ts(),
+            PdTask::UpdateGcSafePoint => self.handle_update_gc_safe_point(),
             PdTask::RoleChanged {
                 region_id,
                 keyspace_id,

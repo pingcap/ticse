@@ -21,6 +21,8 @@ use quick_cache::sync::Cache;
 use rand::Rng;
 use schema::schema::StorageClassSpec;
 use slog_global::*;
+#[cfg(any(test, feature = "testexport"))]
+use tikv_util::HandyRwLock;
 use tikv_util::{box_err, box_try, time::Instant};
 use txn_types::TimeStamp;
 
@@ -178,6 +180,9 @@ pub struct Shard {
     /// 2. Performance impact is minimal as the map is usually empty in normal
     ///    cases
     pub(crate) unapplied_pending_files: Mutex<BTreeMap<u64, PendingFileInfo>>,
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) max_used_gc_safe_point: RwLock<TimeStamp>,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -306,6 +311,8 @@ impl Shard {
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
             unapplied_pending_files: Mutex::new(BTreeMap::new()),
+            #[cfg(any(test, feature = "testexport"))]
+            max_used_gc_safe_point: RwLock::new(0.into()),
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -1130,19 +1137,9 @@ impl Shard {
         }
 
         let pending_ops = self.pending_ops.read().unwrap();
-        if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
-            return;
-        } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
-            return;
-        } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
-            return;
-        } else if Self::ready_to_manual_major_compaction(pending_ops.manual_major_compaction, &data)
-        {
-            // Set major compaction priority to 2.0 to make it less likely to be picked up
-            // when there are other shards waiting to be compacted.
+        // Set manual major compact the higher priority than inplace compactions for
+        // shard.
+        if Self::ready_to_manual_major_compaction(pending_ops.manual_major_compaction, &data) {
             let is_columnar =
                 pending_ops.manual_major_compaction == MajorCompactionType::EnableColumnar;
             if is_columnar {
@@ -1171,6 +1168,15 @@ impl Shard {
                     schema_version: data.schema_file.as_ref().unwrap().get_version(),
                 })
             };
+            return;
+        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
+            return;
+        } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
+            return;
+        } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
         }
         if !data.blob_tbl_map.is_empty() {
@@ -1958,7 +1964,7 @@ impl Shard {
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
-    pub fn check_need_gc_tombstones(&self, safe_ts: u64, gc_lock_extra: bool) -> bool {
+    pub fn check_need_gc_tombstones(&self, gc_safe_point: u64, gc_lock_extra: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -1966,14 +1972,14 @@ impl Shard {
         {
             return false;
         }
-        if gc_lock_extra && self.check_need_gc_extra_file(safe_ts) {
+        if gc_lock_extra && self.check_need_gc_extra_file(gc_safe_point) {
             return true;
         }
-        if gc_lock_extra && self.check_need_gc_lock_file(safe_ts) {
+        if gc_lock_extra && self.check_need_gc_lock_file(gc_safe_point) {
             return true;
         }
         let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
-        if lv2plus_max_ts > safe_ts {
+        if lv2plus_max_ts > gc_safe_point {
             return false;
         }
 
@@ -1998,7 +2004,7 @@ impl Shard {
 
             info!("{} trigger major compaction for tombstones", self.tag();
                 "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
-                "max_ts" => lv2plus_max_ts, "safe_ts" => safe_ts);
+                "max_ts" => lv2plus_max_ts, "gc_safe_point" => gc_safe_point);
             *priority = Some(CompactionPriority::Major {
                 score: tombs_ratio,
                 is_manual: false,
@@ -2354,6 +2360,18 @@ impl Shard {
             }
         }
         transited_to_ia
+    }
+
+    #[inline]
+    #[allow(unused_variables)]
+    pub(crate) fn record_max_used_gc_safe_point(&self, gc_safe_point: TimeStamp) {
+        #[cfg(any(test, feature = "testexport"))]
+        {
+            let mut current = self.max_used_gc_safe_point.wl();
+            if *current < gc_safe_point {
+                *current = gc_safe_point;
+            }
+        }
     }
 }
 
@@ -3121,7 +3139,7 @@ impl ShardDataCore {
             tag,
             mem_table_size,
             l0_table_size,
-            tikv_util::sys::memory_usage_reaches_throttling_level,
+            tikv_util::sys::memory_usage_over_throttling_level,
         );
     }
 

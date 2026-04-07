@@ -120,7 +120,7 @@ impl Ticker {
             config.pd_store_heartbeat_tick_interval.as_millis() / base_interval,
         );
         self.update_store_ticker_interval(
-            STORE_TICK_UPDATE_SAFE_TS,
+            STORE_TICK_UPDATE_GC_SAFE_POINT,
             config.update_gc_safe_point_interval.as_millis() / base_interval,
         );
         self.update_store_ticker_interval(
@@ -215,7 +215,7 @@ pub struct StoreTick {
 }
 
 pub(crate) const STORE_TICK_PD_HEARTBEAT: StoreTick = StoreTick { idx: 0 };
-pub(crate) const STORE_TICK_UPDATE_SAFE_TS: StoreTick = StoreTick { idx: 1 };
+pub(crate) const STORE_TICK_UPDATE_GC_SAFE_POINT: StoreTick = StoreTick { idx: 1 };
 pub(crate) const STORE_TICK_LOCAL_FILE_GC: StoreTick = StoreTick { idx: 2 };
 
 #[cfg(test)]
@@ -271,7 +271,7 @@ mod tests {
         let mut ticker = Ticker::new_store(&cfg);
         for tick in [
             STORE_TICK_PD_HEARTBEAT,
-            STORE_TICK_UPDATE_SAFE_TS,
+            STORE_TICK_UPDATE_GC_SAFE_POINT,
             STORE_TICK_LOCAL_FILE_GC,
         ] {
             ticker.schedule_store(tick);
@@ -281,7 +281,7 @@ mod tests {
 
         for tick in [
             STORE_TICK_PD_HEARTBEAT,
-            STORE_TICK_UPDATE_SAFE_TS,
+            STORE_TICK_UPDATE_GC_SAFE_POINT,
             STORE_TICK_LOCAL_FILE_GC,
         ] {
             assert!(ticker.is_on_store_tick(tick));
@@ -294,9 +294,9 @@ mod tests {
         cfg.update_gc_safe_point_interval = ReadableDuration::ZERO;
 
         let mut ticker = Ticker::new_store(&cfg);
-        ticker.schedule_store(STORE_TICK_UPDATE_SAFE_TS);
+        ticker.schedule_store(STORE_TICK_UPDATE_GC_SAFE_POINT);
         ticker.tick_clock();
 
-        assert!(!ticker.is_on_store_tick(STORE_TICK_UPDATE_SAFE_TS));
+        assert!(!ticker.is_on_store_tick(STORE_TICK_UPDATE_GC_SAFE_POINT));
     }
 }

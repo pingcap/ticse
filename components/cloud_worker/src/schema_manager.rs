@@ -37,9 +37,12 @@ use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use pd_client::PdClient;
 use rfstore::store::PdIdAllocator;
-use schema::schema::{
-    ColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
-    convert_column_infos_to_tipb,
+use schema::{
+    SchemaSyncResult,
+    schema::{
+        ColumnInfo, IndexInfo, StorageClassSpec, TableInfo, VectorIndexInfo,
+        convert_column_infos_to_tipb,
+    },
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
@@ -75,6 +78,14 @@ const TIKV_STORE_LABEL_TIER_KEY: &str = "serverless.tidbcloud.com/tier";
 const DEFAULT_SCHEMA_FILE_HISTORY_VERSIONS: usize = 3;
 // GC interval for schema files (once per day)
 const SCHEMA_FILE_GC_INTERVAL: ReadableDuration = ReadableDuration::hours(24);
+
+struct SyncedSchemaChanges {
+    schema_version: i64,
+    table_infos: Vec<TableInfo>,
+    removed_table_ids: Vec<i64>,
+    is_full_sync: bool,
+    handle_next_keyspace: bool,
+}
 
 #[derive(Clone)]
 struct MetaFile {
@@ -716,7 +727,7 @@ impl SchemaManager {
         local_schema_file: &Option<SchemaFile>,
         cur_schema_version: Option<i64>,
         update_write_sequence: Option<u64>,
-    ) -> Result<(i64, Vec<TableInfo>, bool)> {
+    ) -> Result<SyncedSchemaChanges> {
         // Check the latest schema version compare with cache, if any
         // update, fetch all the new schemas and update to S3.
         let checked_version = self.meta_file.get_checked_version(keyspace_id);
@@ -747,7 +758,13 @@ impl SchemaManager {
                         keyspace_id
                     );
                     self.remove_keyspace_local_file(keyspace_id)?;
-                    return Ok((0, vec![], true));
+                    return Ok(SyncedSchemaChanges {
+                        schema_version: 0,
+                        table_infos: vec![],
+                        removed_table_ids: vec![],
+                        is_full_sync: false,
+                        handle_next_keyspace: true,
+                    });
                 }
                 Ok(schema_version) => schema_version,
                 Err(err) => {
@@ -776,10 +793,21 @@ impl SchemaManager {
                     self.remove_keyspace_local_file(keyspace_id)?;
                 }
             }
-            return Ok((schema_version, vec![], true));
+            return Ok(SyncedSchemaChanges {
+                schema_version,
+                table_infos: vec![],
+                removed_table_ids: vec![],
+                is_full_sync: false,
+                handle_next_keyspace: true,
+            });
         }
 
-        let (schema_version, table_infos) = match schema::sync_schema(
+        let SchemaSyncResult {
+            schema_version,
+            table_infos,
+            removed_table_ids,
+            is_full_sync,
+        } = match schema::sync_schema(
             kv_getter,
             kv_scanner,
             keyspace_id,
@@ -800,19 +828,33 @@ impl SchemaManager {
                 keyspace_id
             );
             self.remove_keyspace_local_file(keyspace_id)?;
-            return Ok((0, vec![], true));
+            return Ok(SyncedSchemaChanges {
+                schema_version: 0,
+                table_infos: vec![],
+                removed_table_ids: vec![],
+                is_full_sync,
+                handle_next_keyspace: true,
+            });
         }
 
         info!(
-            "{}: sync schema: schema_version: {}, checked_version: {:?}, table_infos: {}",
+            "{}: sync schema: schema_version: {}, checked_version: {:?}, table_infos: {}, removed_table_ids: {}, full_sync: {}",
             keyspace_id,
             schema_version,
             checked_version,
-            table_infos.len()
+            table_infos.len(),
+            removed_table_ids.len(),
+            is_full_sync
         );
         debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
 
-        Ok((schema_version, table_infos, false))
+        Ok(SyncedSchemaChanges {
+            schema_version,
+            table_infos,
+            removed_table_ids,
+            is_full_sync,
+            handle_next_keyspace: false,
+        })
     }
 
     /// Checks if schema needs update and prepares schemas for building
@@ -822,6 +864,8 @@ impl SchemaManager {
         keyspace_id: u32,
         local_schema_file: &Option<SchemaFile>,
         table_infos: Vec<TableInfo>,
+        removed_table_ids: Vec<i64>,
+        is_full_sync: bool,
         schema_version: i64,
         checked_version: Option<i64>,
         update_write_sequence: Option<u64>,
@@ -829,6 +873,14 @@ impl SchemaManager {
         let old_storage_class_tables = local_schema_file
             .as_ref()
             .map(|schema_file| schema_file.tables_with_storage_class());
+        let mut removed_table_ids = removed_table_ids.into_iter().collect::<HashSet<_>>();
+        if is_full_sync {
+            let live_table_ids = table_infos.iter().map(|ti| ti.id).collect::<HashSet<_>>();
+            if let Some(schema_file) = local_schema_file.as_ref() {
+                removed_table_ids
+                    .extend(stale_schema_ids_for_full_sync(schema_file, &live_table_ids));
+            }
+        }
         // If the old specified storage class becomes unspecified, the storage class is
         // removed from the schema file.
         let sc_need_update_schema = table_infos.iter().any(|ti| {
@@ -847,7 +899,11 @@ impl SchemaManager {
             ti.with_columnar() || local_schema.map(|s| s.with_columnar()).unwrap_or_default()
         });
 
-        if local_schema_file.is_some() && !sc_need_update_schema && !columnar_need_update_schema {
+        if local_schema_file.is_some()
+            && !sc_need_update_schema
+            && !columnar_need_update_schema
+            && removed_table_ids.is_empty()
+        {
             debug!("{}: schema has no required changes, skip", keyspace_id;
                 "schema_version" => schema_version, "tables" => ?table_infos, "old_sc_tables" => ?old_storage_class_tables);
             self.meta_file
@@ -862,19 +918,23 @@ impl SchemaManager {
         info!("{}: sync schema: rebuild schema", keyspace_id;
             "cur_schema_ver" => ?checked_version,
             "schema_ver" => schema_version,
-            "table_infos" => table_infos.len());
+            "table_infos" => table_infos.len(),
+            "removed_table_ids" => removed_table_ids.len());
+
+        let removed_table_ids = removed_table_ids.into_iter().collect::<Vec<_>>();
 
         // Build the schema file and upload to S3.
-        let schemas = match self.build_new_schema(local_schema_file.as_ref(), table_infos) {
-            Ok(schema) => schema,
-            Err(err) => {
-                error!("{}: build new schema failed", keyspace_id; "err" => ?err);
-                SCHEMA_MANAGER_SYNC_LOOP_ERROR_COUNT
-                    .with_label_values(&["build_new_schema"])
-                    .inc();
-                return Err(err);
-            }
-        };
+        let schemas =
+            match build_new_schema(local_schema_file.as_ref(), table_infos, removed_table_ids) {
+                Ok(schema) => schema,
+                Err(err) => {
+                    error!("{}: build new schema failed", keyspace_id; "err" => ?err);
+                    SCHEMA_MANAGER_SYNC_LOOP_ERROR_COUNT
+                        .with_label_values(&["build_new_schema"])
+                        .inc();
+                    return Err(err);
+                }
+            };
         debug!("{}: build new schema", keyspace_id; "schemas" => ?schemas, "cur_schema_ver" => ?checked_version, "schema_ver" => schema_version);
 
         if schemas.is_none() {
@@ -1134,7 +1194,7 @@ impl SchemaManager {
             }
 
             // 3. Sync schema and check for updates
-            let (schema_version, table_infos, handle_next_keyspace) = match self
+            let synced_changes = match self
                 .sync_schema_and_check_updates(
                     keyspace_id,
                     &local_schema_file,
@@ -1143,7 +1203,7 @@ impl SchemaManager {
                 )
                 .await
             {
-                Ok((ver, tables, cont)) => (ver, tables, cont),
+                Ok(changes) => changes,
                 Err(err) => {
                     error!("{}: sync schema and check updates failed", keyspace_id; "err" => ?err);
                     SCHEMA_MANAGER_SYNC_LOOP_ERROR_COUNT
@@ -1152,7 +1212,7 @@ impl SchemaManager {
                     continue;
                 }
             };
-            if handle_next_keyspace {
+            if synced_changes.handle_next_keyspace {
                 continue;
             }
 
@@ -1161,10 +1221,13 @@ impl SchemaManager {
                 .meta_file
                 .get_checked_version(keyspace_id)
                 .or(cur_schema_version);
+            let schema_version = synced_changes.schema_version;
             let (schemas, handle_next_keyspace) = match self.check_schema_update_requirements(
                 keyspace_id,
                 &local_schema_file,
-                table_infos,
+                synced_changes.table_infos,
+                synced_changes.removed_table_ids,
+                synced_changes.is_full_sync,
                 schema_version,
                 checked_version,
                 update_write_sequence,
@@ -1306,44 +1369,6 @@ impl SchemaManager {
             return true;
         }
         false
-    }
-
-    fn build_new_schema(
-        &self,
-        local_schema_file: Option<&SchemaFile>,
-        table_infos: Vec<TableInfo>,
-    ) -> Result<Option<Vec<Schema>>> {
-        // 3. Build the schema file and upload to S3.
-        let mut schemas = if let Some(schema_file) = local_schema_file {
-            Vec::with_capacity(table_infos.len() + schema_file.schema_count())
-        } else {
-            Vec::with_capacity(table_infos.len())
-        };
-        let mut to_be_removed = vec![];
-        for ti in table_infos {
-            if !ti.with_required_changes() {
-                to_be_removed.push(ti.id);
-                continue;
-            }
-            schemas.push(table_info_to_schema(&ti).map_err(|err| {
-                error!("convert table info to schema failed"; "err" => ?err, "table" => ?ti);
-                SchemaError(format!("{err:?}"))
-            })?);
-        }
-
-        if let Some(schema_file) = &local_schema_file {
-            // Check if the schemas contains in schema file to avoid useless update.
-            if schema_file.contains(&schemas) && !schema_file.has_overlap_ids(&to_be_removed) {
-                // The schema has no change or not relevant, skip.
-                return Ok(None);
-            }
-
-            // Merge schemas in file to build the new one.
-            let base = schema_file.export_schemas();
-            schemas = merge_schema_diffs(base, schemas, &to_be_removed);
-        }
-
-        Ok(Some(schemas))
     }
 
     fn remove_keyspace_local_file(&self, keyspace_id: u32) -> Result<bool> {
@@ -1854,6 +1879,57 @@ fn merge_schema_diffs(
     base.values().cloned().collect::<Vec<_>>()
 }
 
+fn stale_schema_ids_for_full_sync(
+    schema_file: &SchemaFile,
+    live_table_ids: &HashSet<i64>,
+) -> Vec<i64> {
+    schema_file
+        .export_schemas()
+        .into_keys()
+        .filter(|table_id| !live_table_ids.contains(table_id))
+        .collect()
+}
+
+fn build_new_schema(
+    local_schema_file: Option<&SchemaFile>,
+    table_infos: Vec<TableInfo>,
+    removed_table_ids: Vec<i64>,
+) -> Result<Option<Vec<Schema>>> {
+    let mut schemas = if let Some(schema_file) = local_schema_file {
+        Vec::with_capacity(table_infos.len() + schema_file.schema_count())
+    } else {
+        Vec::with_capacity(table_infos.len())
+    };
+    let mut to_be_removed: HashSet<i64> = removed_table_ids.into_iter().collect();
+    for ti in table_infos {
+        if !ti.with_required_changes() {
+            to_be_removed.insert(ti.id);
+            continue;
+        }
+        schemas.push(table_info_to_schema(&ti).map_err(|err| {
+            error!("convert table info to schema failed"; "err" => ?err, "table" => ?ti);
+            SchemaError(format!("{err:?}"))
+        })?);
+    }
+
+    if let Some(schema_file) = &local_schema_file {
+        let mut to_be_removed = to_be_removed.into_iter().collect::<Vec<_>>();
+        to_be_removed.sort_unstable();
+
+        // Check if the schemas contains in schema file to avoid useless update.
+        if schema_file.contains(&schemas) && !schema_file.has_overlap_ids(&to_be_removed) {
+            // The schema has no change or not relevant, skip.
+            return Ok(None);
+        }
+
+        // Merge schemas in file to build the new one.
+        let base = schema_file.export_schemas();
+        schemas = merge_schema_diffs(base, schemas, &to_be_removed);
+    }
+
+    Ok(Some(schemas))
+}
+
 fn read_schema_file_from_local<P: AsRef<Path>>(
     base_dir: P,
     meta_file: &MetaFile,
@@ -2010,21 +2086,80 @@ fn stores_status_addr(stores: &[Store]) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, fs};
+    use std::{
+        collections::{HashMap, HashSet},
+        fs,
+        sync::Arc,
+    };
 
     use bytes::Bytes;
     use kvengine::{
         ShardStatsLite,
         table::{
             columnar::{new_int_handle_column_info, new_version_column_info},
-            file::LocalFile,
-            schema_file::{SchemaBuf, build_schema_file},
+            file::{InMemFile, LocalFile},
+            schema_file::{SchemaBuf, SchemaFile, build_schema_file},
         },
     };
-    use schema::schema::StorageClassSpec;
+    use schema::schema::{
+        ColumnInfo, FieldType, STATE_PUBLIC, StorageClassSpec, TableInfo, TiFlashReplica,
+    };
     use tikv_util::info;
 
     use super::*;
+
+    fn open_schema_file(keyspace_id: u32, schema_version: i64, table_ids: &[i64]) -> SchemaFile {
+        let schemas = table_ids
+            .iter()
+            .map(|table_id| {
+                SchemaBuf::new(
+                    *table_id,
+                    new_int_handle_column_info(),
+                    new_version_column_info(),
+                    vec![new_int_handle_column_info()],
+                    vec![],
+                    0,
+                    vec![],
+                    vec![],
+                    StorageClassSpec::default(),
+                    None,
+                )
+                .into()
+            })
+            .collect::<Vec<_>>();
+        let file = Arc::new(InMemFile::new(
+            100,
+            Bytes::from(build_schema_file(keyspace_id, schema_version, schemas, 0)),
+        ));
+        SchemaFile::open(file).unwrap()
+    }
+
+    fn columnar_table_info(id: i64) -> TableInfo {
+        TableInfo {
+            id,
+            charset: "utf8mb4".to_string(),
+            collate: "utf8mb4_bin".to_string(),
+            cols: Some(vec![ColumnInfo {
+                id: 1,
+                offset: 0,
+                state: STATE_PUBLIC,
+                field_type: FieldType {
+                    tp: 3,
+                    charset: "binary".to_string(),
+                    collate: "binary".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }]),
+            tiflash_replica: Some(TiFlashReplica {
+                count: 1,
+                location_labels: None,
+                available: false,
+                available_partition_ids: None,
+            }),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn test_find_latest_schema_file() {
@@ -2265,5 +2400,47 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0], (4000, 40));
         assert_eq!(remaining[1], (5000, 50));
+    }
+
+    #[test]
+    fn test_build_new_schema_removes_incremental_deleted_tables() {
+        let local_schema_file = open_schema_file(100, 10, &[487]);
+
+        let schemas = build_new_schema(
+            Some(&local_schema_file),
+            vec![columnar_table_info(492)],
+            vec![487],
+        )
+        .unwrap()
+        .unwrap();
+
+        let ids = schemas
+            .iter()
+            .map(|schema| schema.table_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![492]);
+    }
+
+    #[test]
+    fn test_full_sync_stale_schema_ids_are_removed() {
+        let local_schema_file = open_schema_file(100, 10, &[487]);
+        let live_table_ids = HashSet::from([492]);
+
+        let stale_ids = stale_schema_ids_for_full_sync(&local_schema_file, &live_table_ids);
+        assert_eq!(stale_ids, vec![487]);
+
+        let schemas = build_new_schema(
+            Some(&local_schema_file),
+            vec![columnar_table_info(492)],
+            stale_ids,
+        )
+        .unwrap()
+        .unwrap();
+
+        let ids = schemas
+            .iter()
+            .map(|schema| schema.table_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![492]);
     }
 }
