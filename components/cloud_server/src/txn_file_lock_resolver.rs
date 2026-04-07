@@ -108,7 +108,7 @@ impl Runnable for TxnFileLockResolverRunner {
 
     fn run(&mut self, task: Self::Task) {
         let start = Instant::now_coarse();
-        let tag = format!("[region {}]", task.region_id);
+        let tag = task.tag;
         let source = task.source;
         let total_locks = task.locks.len();
         let physical_now = TimeStamp::physical_now();
