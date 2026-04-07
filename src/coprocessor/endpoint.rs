@@ -9,7 +9,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize},
     },
     time::Duration,
 };
@@ -92,30 +92,6 @@ const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
-
-// Minimum interval between warning logs about additional CPU token checks.
-const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
-// Last warning log timestamp used to rate-limit warning log emission.
-static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
-    let mut last = LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.load(Ordering::Relaxed);
-    loop {
-        if now_secs.saturating_sub(last) < ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS {
-            return false;
-        }
-        match LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.compare_exchange_weak(
-            last,
-            now_secs,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(current) => last = current,
-        }
-    }
-}
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
