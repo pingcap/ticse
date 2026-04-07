@@ -103,6 +103,7 @@ impl Runnable for TxnFileLockResolverRunner {
     type Task = ResolveTxnFileLocksTask;
 
     fn run(&mut self, task: Self::Task) {
+        let _guard = self.scheduler.finish_guard(task.region_id);
         if task.locks.is_empty() {
             return;
         }
@@ -123,8 +124,6 @@ impl Runnable for TxnFileLockResolverRunner {
                 (min_age_ms.min(age_ms), max_age_ms.max(age_ms))
             },
         );
-        let guard = self.scheduler.finish_guard(task.region_id);
-
         match self.resolve_task(task) {
             Ok(live_locks) => {
                 let resolved_locks = total_locks.saturating_sub(live_locks);
@@ -170,7 +169,6 @@ impl Runnable for TxnFileLockResolverRunner {
 
         TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM
             .observe(start.saturating_elapsed().as_secs_f64());
-        drop(guard);
     }
 }
 

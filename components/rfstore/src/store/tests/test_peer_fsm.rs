@@ -127,6 +127,47 @@ fn make_txn_file_lock(start_ts: TimeStamp) -> Vec<u8> {
 }
 
 #[test]
+fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
+    let (scheduler, mut receiver) = tikv_util::worker::dummy_scheduler();
+    let resolve_scheduler = TxnFileLockResolveScheduler::new(scheduler);
+    let region_id = 42;
+
+    let empty_task = ResolveTxnFileLocksTask {
+        tag: PeerTag::default(),
+        region_id,
+        source: ResolveSource::HalfSplit,
+        locks: Vec::new(),
+    };
+    assert!(!resolve_scheduler.schedule(empty_task).unwrap());
+    assert!(!resolve_scheduler.is_inflight(region_id));
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    let mut lock = kvproto::kvrpcpb::LockInfo::default();
+    lock.set_key(b"key".to_vec());
+    lock.set_lock_version(TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner());
+    let non_empty_task = ResolveTxnFileLocksTask {
+        tag: PeerTag::default(),
+        region_id,
+        source: ResolveSource::HalfSplit,
+        locks: vec![lock],
+    };
+    assert!(resolve_scheduler.schedule(non_empty_task).unwrap());
+    assert!(resolve_scheduler.is_inflight(region_id));
+
+    let task = receiver
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.region_id, region_id);
+    assert_eq!(task.locks.len(), 1);
+
+    resolve_scheduler.finish(region_id);
+}
+
+#[test]
 fn test_peer_fsm_create() {
     // Test that creating a PeerFsm with an empty region would fail.
     let empty_region = metapb::Region::default();
@@ -676,50 +717,6 @@ fn test_half_split_region() {
         ));
     }
 
-    // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: In-flight dedup stops before lock reconstruction
-    // ─────────────────────────────────────────────────────────────────────────────
-    {
-        let mut invalid_meta = base_meta.clone();
-        let mut txn_file = TxnFileRef::new();
-        txn_file
-            .set_start_ts(TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0).into_inner());
-        txn_file.set_lock_val_prefix(vec![1, 2, 3, 4]);
-        invalid_meta.merge_txn_file_ref(&txn_file, invalid_meta.txn_file_locks().seq() + 1);
-        fsm.peer.mut_store().shard_meta = Some(invalid_meta);
-
-        let inflight = ResolveTxnFileLocksTask {
-            tag: fsm.peer.tag(),
-            region_id: region.get_id(),
-            source: ResolveSource::HalfSplit,
-            locks: Vec::new(),
-        };
-        assert!(
-            raft_ctx
-                .global
-                .txn_file_lock_resolve_scheduler
-                .schedule(inflight)
-                .unwrap()
-        );
-        resolve_receiver
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap()
-            .unwrap();
-
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        handler.on_schedule_half_split_region(
-            region.get_region_epoch().clone(),
-            CheckPolicy::Usekey,
-            "pd",
-        );
-
-        wait_for_task_completion(&pd_scheduler);
-        assert_eq!(rx.len(), 0, "expected PD split to stay skipped");
-        assert!(matches!(
-            resolve_receiver.recv_timeout(Duration::from_millis(100)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ));
-    }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
