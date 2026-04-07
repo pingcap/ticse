@@ -87,7 +87,6 @@ pub struct Config {
     pub low_space_threshold: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
-    #[online_config(skip)]
     pub max_txn_file_locks_per_region: usize,
     #[online_config(skip)]
     pub check_backup_ts: bool,

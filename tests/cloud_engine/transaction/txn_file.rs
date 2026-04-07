@@ -12,6 +12,7 @@ use anyhow::{self, bail};
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::{executor::block_on, future::join_all};
+use hyper::Method;
 use kvengine::{
     dfs::{self, Dfs, FileType},
     table::{
@@ -28,7 +29,8 @@ use kvproto::{
     tikvpb::TikvClient,
 };
 use pd_client::PdClient;
-use security::SecurityConfig;
+use rstest::rstest;
+use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, client,
     client::{
@@ -1157,7 +1159,7 @@ fn test_txn_file_lock_limit_rejects_new_prewrite() {
     );
 
     let start_ts1 = client.get_ts().into_inner();
-    let chunk_ids1 = build_txn_files(&dfs, start_ts1, 100, 200);
+    let chunk_ids1 = build_txn_files_with_first_chunk_id(&dfs, start_ts1 + 1, 100, 200);
     let (_, ctx1, kv_client1) = prepare_region_ctx(&mut client, &primary_lock1);
     let resp1 = kv_client1
         .kv_prewrite(&build_txn_file_prewrite_req(
@@ -1210,6 +1212,130 @@ fn test_txn_file_lock_limit_rejects_new_prewrite() {
     rollback_req.set_is_txn_file(true);
     rollback_req.set_start_version(start_ts1);
     let rollback_resp = kv_client1.kv_batch_rollback(&rollback_req).unwrap();
+    assert!(
+        !rollback_resp.has_error() && !rollback_resp.has_region_error(),
+        "resp {:?}",
+        rollback_resp
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_txn_file_lock_limit_online_config() {
+    test_util::init_log_for_test();
+
+    let node_ids = alloc_node_id_vec(1);
+    let node_id = node_ids[0];
+    let mut cluster = ServerCluster::new(node_ids, |_, conf| {
+        conf.storage.max_txn_file_locks_per_region = 1;
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    cluster.wait_region_replicated(&[], 1);
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let primary_lock0 = gen_key(0);
+    let primary_lock1 = gen_key(100);
+    let primary_lock2 = gen_key(400);
+
+    let start_ts0 = client.get_ts().into_inner();
+    let chunk_ids0 = build_txn_files(&dfs, start_ts0, 0, 100);
+    let (_, ctx0, kv_client0) = prepare_region_ctx(&mut client, &primary_lock0);
+    let resp0 = kv_client0
+        .kv_prewrite(&build_txn_file_prewrite_req(
+            ctx0.clone(),
+            primary_lock0.clone(),
+            start_ts0,
+            chunk_ids0,
+        ))
+        .unwrap();
+    assert!(
+        resp0.get_errors().is_empty() && !resp0.has_region_error(),
+        "resp {:?}",
+        resp0
+    );
+
+    update_txn_file_lock_limit(cluster.status_addr(node_id), 2);
+
+    let start_ts1 = client.get_ts().into_inner();
+    let chunk_ids1 = build_txn_files(&dfs, start_ts1, 100, 200);
+    let (_, ctx1, kv_client1) = prepare_region_ctx(&mut client, &primary_lock1);
+    let resp1 = kv_client1
+        .kv_prewrite(&build_txn_file_prewrite_req(
+            ctx1.clone(),
+            primary_lock1.clone(),
+            start_ts1,
+            chunk_ids1,
+        ))
+        .unwrap();
+    assert!(
+        resp1.get_errors().is_empty() && !resp1.has_region_error(),
+        "resp {:?}",
+        resp1
+    );
+
+    update_txn_file_lock_limit(cluster.status_addr(node_id), 1);
+
+    let start_ts2 = client.get_ts().into_inner();
+    let chunk_ids2 = build_txn_files(&dfs, start_ts2, 400, 500);
+    let (_, ctx2, kv_client2) = prepare_region_ctx(&mut client, &primary_lock2);
+    let resp2 = kv_client2
+        .kv_prewrite(&build_txn_file_prewrite_req(
+            ctx2,
+            primary_lock2,
+            start_ts2,
+            chunk_ids2,
+        ))
+        .unwrap();
+    assert!(resp2.get_errors().is_empty(), "resp {:?}", resp2);
+    assert!(resp2.has_region_error(), "resp {:?}", resp2);
+    assert!(
+        resp2.get_region_error().has_server_is_busy(),
+        "resp {:?}",
+        resp2
+    );
+    assert_eq!(
+        resp2.get_region_error().get_server_is_busy().reason,
+        "txn file lock limit reached"
+    );
+
+    let merge_chunk_ids = build_txn_files_with_first_chunk_id(&dfs, start_ts1 + 1001, 200, 400);
+    let merge_resp = kv_client1
+        .kv_prewrite(&build_txn_file_prewrite_req(
+            ctx1.clone(),
+            primary_lock1.clone(),
+            start_ts1,
+            merge_chunk_ids,
+        ))
+        .unwrap();
+    assert!(
+        merge_resp.get_errors().is_empty() && !merge_resp.has_region_error(),
+        "resp {:?}",
+        merge_resp
+    );
+
+    let mut commit_req = CommitRequest::new();
+    commit_req.set_context(ctx1.clone());
+    commit_req.set_start_version(start_ts1);
+    commit_req.set_is_txn_file(true);
+    let commit_ts1 = client.get_ts().into_inner();
+    commit_req.set_commit_version(commit_ts1);
+    let commit_resp = kv_client1.kv_commit(&commit_req).unwrap();
+    assert!(
+        !commit_resp.has_error() && !commit_resp.has_region_error(),
+        "resp {:?}",
+        commit_resp
+    );
+    verify_range(&mut client, 100, 400, commit_ts1);
+
+    let mut rollback_req = BatchRollbackRequest::new();
+    rollback_req.set_context(ctx0);
+    rollback_req.set_is_txn_file(true);
+    rollback_req.set_start_version(start_ts0);
+    let rollback_resp = kv_client0.kv_batch_rollback(&rollback_req).unwrap();
     assert!(
         !rollback_resp.has_error() && !rollback_resp.has_region_error(),
         "resp {:?}",
@@ -1577,9 +1703,37 @@ fn build_txn_file_prewrite_req(
     req
 }
 
+fn update_txn_file_lock_limit(status_addr: String, limit: usize) {
+    let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let change = std::collections::HashMap::from([(
+        "storage.max-txn-file-locks-per-region".to_owned(),
+        limit.to_string(),
+    )]);
+    rt.block_on(async move {
+        RestfulClient::new("txn-file-config", vec![status_addr], security_mgr)
+            .unwrap()
+            .request(
+                "config",
+                Method::POST,
+                Some(Bytes::from(serde_json::to_vec(&change).unwrap())),
+            )
+            .await
+            .unwrap();
+    });
+}
+
 fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {
+    build_txn_files_with_first_chunk_id(dfs, start_ts + 1, start, end)
+}
+
+fn build_txn_files_with_first_chunk_id(
+    dfs: &Arc<dyn Dfs>,
+    mut chunk_id: u64,
+    start: usize,
+    end: usize,
+) -> Vec<u64> {
     let mut chunk_ids = vec![];
-    let mut chunk_id = start_ts + 1;
     let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
     for i in start..end {
         let key = i_to_tidb_key(i);
