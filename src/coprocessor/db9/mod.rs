@@ -1002,8 +1002,10 @@ fn response_size_tracker_matches_protobuf_compute_size() {
     response.mut_stats().set_scanned_rows(2);
     response.mut_stats().set_decoded_rows(2);
     response.mut_stats().set_returned_rows(2);
+    response.mut_warnings().push("warn-1".to_owned());
+    response.mut_warnings().push("warn-2".to_owned());
 
-    let mut tracker = Db9ResponseSizeTracker::default();
+    let mut tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
 
     let mut first_value = Db9Value::default();
     first_value.set_text_value("alpha".to_owned());
@@ -1022,6 +1024,19 @@ fn response_size_tracker_matches_protobuf_compute_size() {
     let total_size = tracker.total_size(&response);
     assert_eq!(total_size, response.compute_size() as u64);
     assert!(response.compute_size() as u64 > total_size - 1);
+}
+
+#[cfg(test)]
+#[test]
+fn response_size_tracker_incrementally_accounts_for_warnings() {
+    let response = Db9SelectResponse::default();
+    let mut tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
+    tracker.add_warning("warn-1");
+    tracker.add_warning("warn-2");
+
+    let expected = db9_length_delimited_field_size("warn-1".len() as u32)
+        .saturating_add(db9_length_delimited_field_size("warn-2".len() as u32));
+    assert_eq!(tracker.warnings_size, expected);
 }
 
 #[cfg(test)]
@@ -1785,19 +1800,37 @@ fn db9_length_delimited_field_size(payload_size: u32) -> u64 {
 #[derive(Default)]
 struct Db9ResponseSizeTracker {
     rows_size: u64,
+    warnings_size: u64,
 }
 
 impl Db9ResponseSizeTracker {
+    fn with_response_metadata(response: &Db9SelectResponse) -> Self {
+        let mut tracker = Self {
+            rows_size: 0,
+            warnings_size: 0,
+        };
+        for warning in response.get_warnings() {
+            tracker.add_warning(warning);
+        }
+        tracker
+    }
+
     fn add_row(&mut self, row: &Db9Row) {
         self.rows_size = self
             .rows_size
             .saturating_add(db9_length_delimited_field_size(row.compute_size()));
     }
 
+    fn add_warning(&mut self, warning: &str) {
+        self.warnings_size = self
+            .warnings_size
+            .saturating_add(db9_length_delimited_field_size(warning.len() as u32));
+    }
+
     fn total_size(&self, response: &Db9SelectResponse) -> u64 {
         self.rows_size
             .saturating_add(db9_stats_field_size(response.get_stats()))
-            .saturating_add(db9_warning_fields_size(response))
+            .saturating_add(self.warnings_size)
     }
 }
 
@@ -1808,14 +1841,6 @@ fn db9_stats_field_size(stats: &kvproto::db9_coprocessor::Db9ExecStats) -> u64 {
     } else {
         db9_length_delimited_field_size(stats_size)
     }
-}
-
-fn db9_warning_fields_size(response: &Db9SelectResponse) -> u64 {
-    response
-        .get_warnings()
-        .iter()
-        .map(|warning| db9_length_delimited_field_size(warning.len() as u32))
-        .sum()
 }
 
 #[async_trait]
@@ -1882,7 +1907,7 @@ where
 
         let limit = self.limit()?;
         let mut out = Db9SelectResponse::default();
-        let mut response_size_tracker = Db9ResponseSizeTracker::default();
+        let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
         let uses_index_row_fetch = self.uses_index_row_fetch();
 
         if matches!(limit, Some(0)) {
@@ -1903,8 +1928,9 @@ where
             let Some(kv) = next? else {
                 break;
             };
-            let mut batch_bytes = kv.key().len().saturating_add(kv.value().len());
-            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(batch_bytes);
+            let kv_bytes = kv.key().len().saturating_add(kv.value().len());
+            let mut batch_bytes = kv_bytes;
+            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(kv_bytes);
 
             if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
                 apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
@@ -1922,15 +1948,14 @@ where
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 batch_bytes = batch_bytes.saturating_add(row_bytes.len());
+                self.exec_stats.read_bytes =
+                    self.exec_stats.read_bytes.saturating_add(row_bytes.len());
                 row_bytes
             } else {
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 kv.value().to_vec()
             };
-            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(
-                batch_bytes.saturating_sub(kv.key().len().saturating_add(kv.value().len())),
-            );
 
             let row = decode_stored_row(&row_bytes)?;
             {
