@@ -584,11 +584,34 @@ fn test_half_split_region() {
         assert_eq!(task.source, ResolveSource::HalfSplit);
         assert_eq!(task.locks.len(), 1);
         assert_eq!(task.locks[0].get_key(), b"k2");
-        assert!(task.locks[0].get_duration_to_last_update_ms() >= 5_000);
+        assert_eq!(task.locks[0].get_lock_version(), old_start_ts.into_inner());
         raft_ctx
             .global
             .txn_file_lock_resolve_scheduler
             .finish(region.get_id());
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Threshold 0 disables active resolve even for old txn file locks
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        raft_ctx.cfg.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(0);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
+            region.get_region_epoch().clone(),
+            CheckPolicy::Usekey,
+            "pd",
+        );
+
+        wait_for_task_completion(&pd_scheduler);
+        assert_eq!(rx.len(), 0, "expected PD split to stay skipped");
+        assert!(matches!(
+            resolve_receiver.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        raft_ctx.cfg.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(1);
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
@@ -744,6 +767,20 @@ fn test_validate_split_region() {
             make_txn_file_lock(old_start_ts),
         );
 
+        raft_ctx.cfg.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(0);
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
+        assert!(
+            matches!(res, Err(Error::KeyErrors(_))),
+            "unexpected result: {:?}",
+            res
+        );
+        assert!(matches!(
+            resolve_receiver.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        raft_ctx.cfg.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(1);
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
         assert!(
@@ -759,11 +796,26 @@ fn test_validate_split_region() {
         assert_eq!(task.source, ResolveSource::ValidateSplit);
         assert_eq!(task.locks.len(), 1);
         assert_eq!(task.locks[0].get_key(), b"valid_key");
-        assert!(task.locks[0].get_duration_to_last_update_ms() >= 5_000);
+        assert_eq!(task.locks[0].get_lock_version(), old_start_ts.into_inner());
         raft_ctx
             .global
             .txn_file_lock_resolve_scheduler
             .finish(fsm.peer.region().get_id());
+
+        raft_ctx.cfg.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(0);
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
+        assert!(
+            matches!(res, Err(Error::KeyErrors(_))),
+            "unexpected result: {:?}",
+            res
+        );
+        assert!(matches!(
+            resolve_receiver.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        raft_ctx.cfg.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(1);
     }
 
     // ─────────────────────────────────────────────────────────────────────────────

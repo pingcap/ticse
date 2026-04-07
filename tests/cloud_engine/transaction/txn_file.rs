@@ -1,6 +1,9 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, ops::Range, sync::Arc, thread, time::Duration};
+use std::{
+    assert_matches::assert_matches, collections::HashMap, ops::Range, sync::Arc, thread,
+    time::Duration,
+};
 
 use anyhow::{self, bail};
 use bytes::Bytes;
@@ -43,6 +46,49 @@ use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val, i
 
 const NODES_COUNT: usize = 3;
 const KEYSPACE_ID: u32 = 10;
+
+fn update_active_resolve_threshold(cluster: &ServerCluster, node_ids: &[u16], threshold: &str) {
+    let mut change = HashMap::new();
+    change.insert(
+        "raftstore.txn-file-lock-active-resolve-threshold".to_owned(),
+        threshold.to_owned(),
+    );
+    let body = serde_json::to_vec(&change).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for &node_id in node_ids {
+        let (status, body) = rt.block_on(async {
+            let client = hyper::Client::new();
+            let req = hyper::Request::builder()
+                .method(hyper::Method::POST)
+                .uri(format!("http://{}/config", cluster.status_addr(node_id)))
+                .body(hyper::Body::from(body.clone()))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            let status = resp.status();
+            let body = String::from_utf8(
+                hyper::body::to_bytes(resp.into_body())
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap_or_default();
+            (status, body)
+        });
+        assert!(
+            status.is_success(),
+            "update config on node {} failed: status {:?}, body {}",
+            node_id,
+            status,
+            body
+        );
+    }
+
+    thread::sleep(Duration::from_millis(200));
+}
 
 #[test]
 fn test_txn_file_commands() {
@@ -619,7 +665,7 @@ fn test_txn_file_split_active_resolve_old_lock() {
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.raft_store.txn_file_lock_active_resolve_threshold = ReadableDuration::millis(100);
+        conf.raft_store.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(0);
     })
     .pd(pd_wrapper)
     .build();
@@ -683,6 +729,20 @@ fn test_txn_file_split_active_resolve_old_lock() {
         _ => panic!("unexpected error: {:?}", err),
     }
 
+    let split_succeeded_while_disabled = try_wait(
+        || match client.try_split(&gen_key(20), 1) {
+            Ok(_) => true,
+            Err(client::Error::KeyErrors(_)) => false,
+            Err(err) => panic!("split failed: {:?}", err),
+        },
+        2,
+    );
+    assert!(
+        !split_succeeded_while_disabled,
+        "split succeeded while active resolve disabled"
+    );
+
+    update_active_resolve_threshold(&cluster, &cluster.get_nodes(), "100ms");
     let ok = try_wait(
         || match client.try_split(&gen_key(20), 5) {
             Ok(_) => true,

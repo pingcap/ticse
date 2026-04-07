@@ -18,5 +18,8 @@ pub use self::{
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
     split_validator::SplitValidator,
-    txn_file_lock_resolve::{ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveScheduler},
+    txn_file_lock_resolve::{
+        ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveGuard,
+        TxnFileLockResolveScheduler,
+    },
 };
