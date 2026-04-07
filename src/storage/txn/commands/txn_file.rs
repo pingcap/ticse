@@ -87,6 +87,22 @@ pub(crate) fn rejected_new_txn_file_prewrite_lock_count(
     Some(visible_lock_count)
 }
 
+pub(crate) fn rejected_new_txn_file_prewrite_fast_path(
+    cmd: &Command,
+    lock_txn_files: &[TxnFile],
+    threshold: usize,
+) -> Option<(u64 /* start_ts */, usize /* visible_lock_count */)> {
+    let Command::Prewrite(req) = cmd else {
+        return None;
+    };
+    if !req.mutations.is_empty() {
+        return None;
+    }
+    let start_ts = req.start_ts.into_inner();
+    rejected_new_txn_file_prewrite_lock_count(lock_txn_files, threshold, start_ts)
+        .map(|visible_lock_count| (start_ts, visible_lock_count))
+}
+
 pub(crate) fn txn_file_lock_limit_error(
     stage: TxnFileLockLimitRejectStage,
     region_id: u64,
@@ -1182,5 +1198,97 @@ pub(crate) fn command_chunks_to_load(cmd: &Command) -> &[u64] {
         &req.txn_file_chunks
     } else {
         &[]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use kvengine::table::{
+        InnerKey,
+        txn_file::{TxnCtx, TxnFile, TxnFileId},
+    };
+    use kvproto::kvrpcpb::{AssertionLevel, Context};
+    use txn_types::{Key, Mutation, TimeStamp};
+
+    use super::*;
+
+    fn new_test_lock_txn_file(start_ts: u64) -> TxnFile {
+        let txn_ctx = TxnCtx::new(
+            Bytes::new(),
+            Bytes::new(),
+            0,
+            InnerKey::from_inner_buf(b"a"),
+            InnerKey::from_inner_buf(b"z"),
+        );
+        TxnFile::new(TxnFileId::new(1, 1, start_ts), vec![], txn_ctx).unwrap()
+    }
+
+    fn new_txn_file_prewrite_cmd(start_ts: u64, mutations: Vec<Mutation>) -> Command {
+        Prewrite::new(
+            mutations,
+            b"pk".to_vec(),
+            start_ts.into(),
+            0,
+            false,
+            0,
+            TimeStamp::default(),
+            TimeStamp::default(),
+            None,
+            false,
+            AssertionLevel::Off,
+            vec![1],
+            Context::default(),
+        )
+        .cmd
+    }
+
+    #[test]
+    fn test_txn_file_lock_limit_fast_path_helper() {
+        let existing_locks = vec![new_test_lock_txn_file(10)];
+
+        assert_eq!(
+            rejected_new_txn_file_prewrite_fast_path(
+                &new_txn_file_prewrite_cmd(20, vec![]),
+                &existing_locks,
+                1,
+            ),
+            Some((20, 1))
+        );
+        assert_eq!(
+            rejected_new_txn_file_prewrite_fast_path(
+                &new_txn_file_prewrite_cmd(10, vec![]),
+                &existing_locks,
+                1,
+            ),
+            None
+        );
+        assert_eq!(
+            rejected_new_txn_file_prewrite_fast_path(
+                &new_txn_file_prewrite_cmd(20, vec![]),
+                &existing_locks,
+                2,
+            ),
+            None
+        );
+        assert_eq!(
+            rejected_new_txn_file_prewrite_fast_path(
+                &new_txn_file_prewrite_cmd(
+                    20,
+                    vec![Mutation::make_put(Key::from_raw(b"k"), b"v".to_vec())],
+                ),
+                &existing_locks,
+                1,
+            ),
+            None
+        );
+        assert_eq!(
+            rejected_new_txn_file_prewrite_fast_path(
+                &new_txn_file_prewrite_cmd(20, vec![]),
+                &[],
+                0,
+            ),
+            Some((20, 0))
+        );
     }
 }
