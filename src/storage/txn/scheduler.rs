@@ -127,26 +127,6 @@ fn per_keyspace_pending_write_threshold(global_threshold: usize) -> usize {
     std::cmp::max(1, threshold)
 }
 
-fn rejected_new_txn_file_prewrite_fast_path(
-    cmd: &Command,
-    lock_txn_files: &[kvengine::table::txn_file::TxnFile],
-    max_txn_file_locks_per_region: usize,
-) -> Option<(u64 /* start_ts */, usize /* visible_lock_count */)> {
-    let Command::Prewrite(req) = cmd else {
-        return None;
-    };
-    if !req.mutations.is_empty() {
-        return None;
-    }
-    let start_ts = req.start_ts.into_inner();
-    txn_file::rejected_new_txn_file_prewrite_lock_count(
-        lock_txn_files,
-        max_txn_file_locks_per_region,
-        start_ts,
-    )
-    .map(|visible_lock_count| (start_ts, visible_lock_count))
-}
-
 const IN_MEMORY_PESSIMISTIC_LOCK: Feature = Feature::require(6, 0, 0);
 pub const LAST_CHANGE_TS: Feature = Feature::require(6, 5, 0);
 
@@ -2210,7 +2190,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         let cmd_start_ts = cmd.ts();
                         let snap = snapshot.get_kvengine_snap().unwrap();
                         if let Some((start_ts, visible_lock_count)) =
-                            rejected_new_txn_file_prewrite_fast_path(
+                            txn_file::rejected_new_txn_file_prewrite_fast_path(
                                 &cmd,
                                 snap.get_lock_txn_files(),
                                 sched.inner.max_txn_file_locks_per_region,
@@ -2338,13 +2318,8 @@ mod tests {
     use std::thread;
 
     use api_version::ApiV2;
-    use bytes::Bytes;
     use futures_executor::block_on;
-    use kvengine::table::{
-        InnerKey,
-        txn_file::{TxnCtx, TxnFile, TxnFileId},
-    };
-    use kvproto::kvrpcpb::{AssertionLevel, BatchRollbackRequest, CheckTxnStatusRequest, Context};
+    use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
     use txn_types::{Key, Mutation, TimeStamp};
@@ -2454,36 +2429,6 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
-    }
-
-    fn new_test_lock_txn_file(start_ts: u64) -> TxnFile {
-        let txn_ctx = TxnCtx::new(
-            Bytes::new(),
-            Bytes::new(),
-            0,
-            InnerKey::from_inner_buf(b"a"),
-            InnerKey::from_inner_buf(b"z"),
-        );
-        TxnFile::new(TxnFileId::new(1, 1, start_ts), vec![], txn_ctx).unwrap()
-    }
-
-    fn new_txn_file_prewrite_cmd(start_ts: u64, mutations: Vec<Mutation>) -> Command {
-        commands::Prewrite::new(
-            mutations,
-            b"pk".to_vec(),
-            start_ts.into(),
-            0,
-            false,
-            0,
-            TimeStamp::default(),
-            TimeStamp::default(),
-            None,
-            false,
-            AssertionLevel::Off,
-            vec![1],
-            Context::default(),
-        )
-        .cmd
     }
 
     #[test]
@@ -3058,55 +3003,6 @@ mod tests {
         );
         block_on(f_mismatch).unwrap().unwrap();
         block_on(f_busy).unwrap().unwrap();
-    }
-
-    #[test]
-    fn test_txn_file_lock_limit_fast_path_helper() {
-        let existing_locks = vec![new_test_lock_txn_file(10)];
-
-        assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(20, vec![]),
-                &existing_locks,
-                1,
-            ),
-            Some((20, 1))
-        );
-        assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(10, vec![]),
-                &existing_locks,
-                1,
-            ),
-            None
-        );
-        assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(20, vec![]),
-                &existing_locks,
-                2,
-            ),
-            None
-        );
-        assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(
-                    20,
-                    vec![Mutation::make_put(Key::from_raw(b"k"), b"v".to_vec())],
-                ),
-                &existing_locks,
-                1,
-            ),
-            None
-        );
-        assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(20, vec![]),
-                &[],
-                0,
-            ),
-            Some((20, 0))
-        );
     }
 
     #[test]
