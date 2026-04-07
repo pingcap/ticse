@@ -5,7 +5,7 @@ use std::{assert_matches::assert_matches, ops::Range, sync::Arc, thread, time::D
 use anyhow::{self, bail};
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
-use futures::{executor::block_on, future::join_all};
+use futures::executor::block_on;
 use kvengine::{
     dfs::{self, Dfs, FileType},
     table::{
@@ -22,6 +22,7 @@ use kvproto::{
     tikvpb::TikvClient,
 };
 use pd_client::PdClient;
+use rstest::rstest;
 use security::SecurityConfig;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, client,
@@ -271,39 +272,17 @@ fn test_txn_file_commands() {
     cluster.stop();
 }
 
-#[test]
-fn test_txn_file_basic() {
-    test_util::init_log_for_test();
-
-    let cases = vec![
-        // size_factor, write_method, enable_encryption
-        (10, TxnWriteMethod::FileBased, false),
-        (10, TxnWriteMethod::FileBased, true),
-        // Regression tests:
-        (1, TxnWriteMethod::FileBased, false),
-        (1, TxnWriteMethod::Normal, false),
-    ];
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .thread_name("test-txn-file-basic")
-        .worker_threads(cases.len())
-        .enable_all()
-        .build()
-        .unwrap();
-    let mut handles = Vec::with_capacity(cases.len());
-    for (size_factor, txn_write_method, enable_encryption) in cases {
-        handles.push(rt.spawn_blocking(move || {
-            test_txn_file_basic_impl(size_factor, txn_write_method, enable_encryption)
-        }));
-    }
-    rt.block_on(join_all(handles));
-}
-
-fn test_txn_file_basic_impl(
-    size_factor: usize,
-    write_method: TxnWriteMethod,
-    enable_encryption: bool,
+#[rstest]
+#[case::file_based_large(10, TxnWriteMethod::FileBased, false)]
+#[case::file_based_large_encrypted(10, TxnWriteMethod::FileBased, true)]
+#[case::file_based_small(1, TxnWriteMethod::FileBased, false)]
+#[case::normal_small(1, TxnWriteMethod::Normal, false)]
+fn test_txn_file_basic(
+    #[case] size_factor: usize,
+    #[case] write_method: TxnWriteMethod,
+    #[case] enable_encryption: bool,
 ) {
+    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
@@ -632,33 +611,12 @@ fn test_txn_file_split_merge() {
 }
 
 // Tests for abnormal processes.
-#[test]
-fn test_txn_file_abnormal() {
+#[rstest]
+#[case::txn_file_small(10, true)]
+#[case::txn_file_large(100, true)]
+#[case::normal_large(100, false)]
+fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool) {
     test_util::init_log_for_test();
-
-    let cases = vec![
-        (10, true), // data_count, use_txn_file
-        (100, true),
-        // To verify that the behavior is the same as normal txn.
-        (100, false),
-    ];
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .thread_name("test-txn-file-abnormal")
-        .worker_threads(cases.len())
-        .enable_all()
-        .build()
-        .unwrap();
-    let handles = cases
-        .into_iter()
-        .map(|(data_count, use_txn_file)| {
-            rt.spawn_blocking(move || test_txn_file_abnormal_impl(data_count, use_txn_file))
-        })
-        .collect::<Vec<_>>();
-    rt.block_on(join_all(handles));
-}
-
-fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
     let write_method = if use_txn_file {
         TxnWriteMethod::FileBased
     } else {
