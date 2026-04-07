@@ -90,12 +90,12 @@ use tikv_util::{
     codec::bytes::decode_bytes,
     config::ReadableSize,
     future::paired_future_callback,
-    time::InstantExt,
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
     shutdown_runtimes, spawn_anonymous_thread_with,
     sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+    time::InstantExt,
     timer::GLOBAL_TIMER_HANDLE,
     GLOBAL_SERVER_READINESS,
 };
