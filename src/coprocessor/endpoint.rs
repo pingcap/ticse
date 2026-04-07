@@ -7,12 +7,10 @@ use std::{
     iter::FromIterator,
     marker::PhantomData,
     ops::Deref,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
@@ -37,7 +35,6 @@ use kvproto::{
 };
 use online_config::ConfigManager;
 use overload_protector::{CopTaskStats, OverloadProtector};
-use pin_project::pin_project;
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
@@ -96,33 +93,10 @@ const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
 
-struct StreamTrackerGuard {
-    token: TrackerToken,
-}
-
-impl Drop for StreamTrackerGuard {
-    fn drop(&mut self) {
-        if ::tracker::get_tls_tracker_token() == self.token {
-            clear_tls_tracker_token();
-        }
-        GLOBAL_TRACKERS.remove(self.token);
-    }
-}
-
-#[pin_project]
-struct CleanupOnDropStream<S> {
-    #[pin]
-    inner: S,
-    _guard: StreamTrackerGuard,
-}
-
-impl<S: futures::stream::Stream> futures::stream::Stream for CleanupOnDropStream<S> {
-    type Item = S::Item;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.project().inner.poll_next(cx)
-    }
-}
+// Minimum interval between warning logs about additional CPU token checks.
+const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
+// Last warning log timestamp used to rate-limit warning log emission.
+static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
@@ -1046,9 +1020,6 @@ impl<E: Engine> Endpoint<E> {
                 None
             };
 
-            with_tls_tracker(|tracker| {
-                record_network_in_bytes(tracker.metrics.grpc_req_size);
-            });
             // When this function is being executed, it may be queued for a long time, so that
             // deadline may exceed.
             tracker.on_scheduled();
@@ -1167,25 +1138,14 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
-        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
-            req.get_context(),
-            RequestType::Unknown,
-            req.start_ts,
-        )));
-        set_tls_tracker_token(tracker);
-        with_tls_tracker(|tracker| {
-            tracker.metrics.grpc_req_size = req.compute_size() as u64;
-        });
         let result_of_stream = self
             .parse_request_and_check_memory_locks(req, peer, true, u64::MAX)
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
-        CleanupOnDropStream {
-            inner: futures::stream::once(futures::future::ready(result_of_stream))
-                .try_flatten()
-                .or_else(|e| futures::future::ok(make_error_response(e)))
-                .map(|item: std::result::Result<_, ()>| item.unwrap()),
-            _guard: StreamTrackerGuard { token: tracker },
-        }
+
+        futures::stream::once(futures::future::ready(result_of_stream))
+            .try_flatten()
+            .or_else(|e| futures::future::ok(make_error_response(e)))
+            .map(|item: std::result::Result<_, ()>| item.unwrap())
     }
 
     pub fn handle_delegate_request(
@@ -3080,74 +3040,6 @@ mod tests {
 
         assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
         assert_eq!(ru_v2.get_kv_engine_cache_miss(), 7);
-    }
-
-    #[test]
-    fn test_stream_request_tracker_cleanup_on_drop() {
-        clear_tls_tracker_token();
-
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let read_pool = ReadPool::from(build_read_pool_for_test(
-            &CoprReadPoolConfig::default_for_test(),
-            engine,
-        ));
-        let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
-            &Config::default(),
-            read_pool.handle(),
-            cm,
-            ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
-            Arc::new(SecurityManager::default()),
-        );
-
-        let mut req = coppb::Request::default();
-        req.set_tp(9999);
-
-        let stream = copr.parse_and_handle_stream_request(req, None);
-        let tracker = get_tls_tracker_token();
-        assert_ne!(tracker, ::tracker::INVALID_TRACKER_TOKEN);
-
-        drop(stream);
-
-        assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
-        assert!(GLOBAL_TRACKERS.with_tracker(tracker, |_| ()).is_none());
-    }
-
-    #[test]
-    fn test_stream_request_tracker_cleanup_after_completion() {
-        clear_tls_tracker_token();
-
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let read_pool = ReadPool::from(build_read_pool_for_test(
-            &CoprReadPoolConfig::default_for_test(),
-            engine,
-        ));
-        let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<RocksEngine>::new(
-            &Config::default(),
-            read_pool.handle(),
-            cm,
-            ResourceTagFactory::new_for_test(),
-            Arc::new(QuotaLimiter::default()),
-            None,
-            Arc::new(SecurityManager::default()),
-        );
-
-        let mut req = coppb::Request::default();
-        req.set_tp(9999);
-
-        let stream = copr.parse_and_handle_stream_request(req, None);
-        let tracker = get_tls_tracker_token();
-        assert_ne!(tracker, ::tracker::INVALID_TRACKER_TOKEN);
-
-        let responses: Vec<_> = block_on_stream(stream).collect();
-        assert_eq!(responses.len(), 1);
-        assert!(!responses[0].get_other_error().is_empty());
-
-        assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
-        assert!(GLOBAL_TRACKERS.with_tracker(tracker, |_| ()).is_none());
     }
 
     // A default ReqContext that support to access another snapshot in a
