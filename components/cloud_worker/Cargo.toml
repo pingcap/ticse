@@ -66,6 +66,7 @@ tikv_util = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }
+tracker = { workspace = true }
 url = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 

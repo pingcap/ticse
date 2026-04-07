@@ -18,7 +18,11 @@ use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
     parse_request_and_handle_remote_cop,
 };
-use tikv_util::{info, thd_name, time::Instant, warn};
+use tikv_util::{defer, info, thd_name, time::Instant, warn};
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
+    set_tls_tracker_token,
+};
 
 use crate::{
     metrics::REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC,
@@ -161,15 +165,28 @@ impl Tikv for CopService {
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access, None, None);
 
+            let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
+                req.get_context(),
+                RequestType::Unknown,
+                req.start_ts,
+            )));
+            set_tls_tracker_token(tracker);
+            defer! {{
+                clear_tls_tracker_token();
+                GLOBAL_TRACKERS.remove(tracker);
+            }};
             let process_start = Instant::now_coarse();
-            let result = parse_request_and_handle_remote_cop(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                quota_limiter.clone(),
-                snapshot,
-            )
+            let result = TrackedFuture::new(async move {
+                parse_request_and_handle_remote_cop(
+                    req,
+                    peer,
+                    max_handle_duration,
+                    max_resp_size,
+                    quota_limiter.clone(),
+                    snapshot,
+                )
+                .await
+            })
             .await;
             drop(mem_limiter_guard);
 

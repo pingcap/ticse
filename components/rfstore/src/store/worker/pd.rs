@@ -119,6 +119,7 @@ pub struct HeartbeatTask {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_ia_kv_size: Option<u64>,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub replication_status: Option<RegionReplicationStatus>,
@@ -307,6 +308,7 @@ pub struct PeerStat {
     pub approximate_keys: u64,
     pub approximate_size: u64,
     pub approximate_kv_size: u64,
+    pub approximate_ia_kv_size: Option<u64>,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub role: StateRole,
@@ -1129,15 +1131,19 @@ impl PdRunner {
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         let shard = self.kv.get_shard(region.get_id());
         if !skip_storage_size_metric {
+            // `approximate_ia_kv_size = Some(_)` corresponds to
+            // `ia_kv_size_discount == 0.0`; otherwise peer_fsm already discounted the
+            // total kv size and cleared the IA split to keep legacy reporting.
             PdRunner::set_storage_size_metric(
                 region.id,
                 keyspace_id,
                 Some(region_stat.approximate_kv_size),
+                region_stat.approximate_ia_kv_size,
                 columnar_kv_size,
                 shard,
             );
         } else {
-            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, shard);
+            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, None, shard);
         }
 
         let changed = self
@@ -1189,6 +1195,7 @@ impl PdRunner {
         region_id: u64,
         keyspace_id: Option<u32>,
         kv_size: Option<u64>,
+        ia_kv_size: Option<u64>,
         columnar_kv_size: Option<u64>,
         shard: Option<Arc<Shard>>,
     ) {
@@ -1224,6 +1231,7 @@ impl PdRunner {
                     "region_id_str" => region_id_str,
                     "keyspace_id_str" => keyspace_id_str,
                     "kv_size"=> size,
+                    "ia_kv_size" => ia_kv_size,
                     "columnar_kv_size" => columnar_kv_size,
                 );
                 let storage_class = shard
@@ -1233,21 +1241,46 @@ impl PdRunner {
                         _ => "standard",
                     })
                     .unwrap_or("standard");
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["used", region_id_str, keyspace_id_str, storage_class])
-                    .set(size as i64);
-
                 let other_storage_class = if storage_class == "ia" {
                     "standard"
                 } else {
                     "ia"
                 };
-                let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                    "used",
-                    region_id_str,
-                    keyspace_id_str,
-                    other_storage_class,
-                ]);
+
+                match ia_kv_size {
+                    Some(ia_kv_size) => {
+                        // `Some(ia_kv_size)` means `ia_kv_size_discount == 0.0` split-reporting
+                        // mode, so report both standard and IA sizes.
+                        let standard_kv_size = size.saturating_sub(ia_kv_size);
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&[
+                                "used",
+                                region_id_str,
+                                keyspace_id_str,
+                                "standard",
+                            ])
+                            .set(standard_kv_size as i64);
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&["used", region_id_str, keyspace_id_str, "ia"])
+                            .set(ia_kv_size as i64);
+                    }
+                    None => {
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&[
+                                "used",
+                                region_id_str,
+                                keyspace_id_str,
+                                storage_class,
+                            ])
+                            .set(size as i64);
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            "used",
+                            region_id_str,
+                            keyspace_id_str,
+                            other_storage_class,
+                        ]);
+                    }
+                }
 
                 match columnar_kv_size {
                     Some(size) => {
@@ -1728,7 +1761,7 @@ impl PdRunner {
                 info!("remove peer statistic record in pd"; "region" => tag)
             }
         }
-        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None);
+        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None, None);
     }
 
     fn handle_store_infos(
@@ -1996,7 +2029,7 @@ impl PdRunner {
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None)
+            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None, None)
         }
     }
 
@@ -2132,6 +2165,7 @@ impl Runnable for PdRunner {
                     peer_stat.approximate_size = hb_task.approximate_size;
                     peer_stat.approximate_keys = hb_task.approximate_keys;
                     peer_stat.approximate_kv_size = hb_task.approximate_kv_size;
+                    peer_stat.approximate_ia_kv_size = hb_task.approximate_ia_kv_size;
                     peer_stat.approximate_columnar_size = hb_task.approximate_columnar_size;
                     peer_stat.approximate_columnar_kv_size = hb_task.approximate_columnar_kv_size;
 
@@ -2199,6 +2233,7 @@ impl Runnable for PdRunner {
                         approximate_size: hb_task.approximate_size,
                         approximate_keys: hb_task.approximate_keys,
                         approximate_kv_size: hb_task.approximate_kv_size,
+                        approximate_ia_kv_size: hb_task.approximate_ia_kv_size,
                         approximate_columnar_size: hb_task.approximate_columnar_size,
                         approximate_columnar_kv_size: hb_task.approximate_columnar_kv_size,
                         last_report_ts,
