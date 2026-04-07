@@ -487,15 +487,10 @@ fn decode_stored_row(data: &[u8]) -> Result<StoredRow> {
 }
 
 fn encode_response_row(table: &Db9TableInfo, row: StoredRow) -> Result<Db9Row> {
-    if row.values.len() > table.get_columns().len() {
-        return Err(Error::Other(format!(
-            "DB9 full-row projection width {} exceeds table schema width {}",
-            row.values.len(),
-            table.get_columns().len()
-        )));
-    }
-
     let mut out = Db9Row::default();
+    // Old rows can still carry trailing values for columns that no longer
+    // exist in the current schema; full-row projection should return the
+    // current schema prefix instead of erroring.
     for (value, column) in row.values.into_iter().zip(table.get_columns().iter()) {
         out.mut_values()
             .push(encode_response_value(value, column.get_data_type())?);
@@ -1072,6 +1067,27 @@ fn encode_response_row_allows_short_physical_rows() {
 
     assert_eq!(encoded.get_values().len(), 1);
     assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
+}
+
+#[cfg(test)]
+#[test]
+fn encode_response_row_ignores_stale_trailing_values_from_old_wide_rows() {
+    let row = StoredRow {
+        values: vec![
+            StoredValue::Int64(7),
+            StoredValue::Text("alpha".to_owned()),
+            StoredValue::Boolean(true),
+        ],
+    };
+    let encoded = encode_response_row(
+        &test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindText]),
+        row,
+    )
+    .unwrap();
+
+    assert_eq!(encoded.get_values().len(), 2);
+    assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
+    assert_eq!(encoded.get_values()[1].get_text_value(), "alpha");
 }
 
 #[cfg(test)]
