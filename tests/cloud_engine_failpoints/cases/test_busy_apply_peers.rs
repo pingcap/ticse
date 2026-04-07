@@ -58,8 +58,12 @@ fn test_on_check_busy_on_apply_peers() {
     let region_id = client.get_region_id(&i_to_key(0));
     let store_2 = cluster.get_store_id(node_2);
     let store_3 = cluster.get_store_id(node_3);
-    pd_client.must_add_peer(region_id, new_peer(store_2, pd_client.alloc_id().unwrap()));
-    pd_client.must_add_peer(region_id, new_peer(store_3, 1003));
+    let peer_2 = new_peer(store_2, pd_client.alloc_id().unwrap());
+    let peer_3 = new_peer(store_3, 1003);
+    // The mock PD only keeps one operator per region, so add peers sequentially.
+    pd_client.must_add_peer(region_id, peer_2);
+    cluster.wait_region_replicated(&[], 2);
+    pd_client.must_add_peer(region_id, peer_3.clone());
     cluster.wait_region_replicated(&[], nodes.len());
 
     client.put_kv(0..100, i_to_key, i_to_val);
@@ -74,12 +78,12 @@ fn test_on_check_busy_on_apply_peers() {
     let (region, _) = block_on(pd_client.get_region_leader_by_id(region_id))
         .unwrap()
         .unwrap();
-    let peer_3 = region
+    let actual_peer_3 = region
         .get_peers()
         .iter()
         .find(|p| p.get_store_id() == store_3)
         .unwrap();
-    assert_eq!(peer_3.get_id(), 1003);
+    assert_eq!(actual_peer_3, &peer_3);
 
     // Pause peer 1003 on applying logs to make it pending.
     let before_apply_index = cluster

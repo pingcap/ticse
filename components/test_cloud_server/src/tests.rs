@@ -2,7 +2,12 @@
 
 //! Test for test_cloud_server & test_pd_client themselves.
 
-use std::{collections::HashMap, net::TcpListener, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    net::TcpListener,
+    sync::Arc,
+    time::Duration,
+};
 
 use api_version::ApiV2;
 use bstr::ByteSlice;
@@ -14,6 +19,7 @@ use pd_client::{
     PdClient,
     pd_control::{CreateKeyspaceParams, CreateSchedulerParam, SchedulerStatus},
 };
+use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
@@ -31,7 +37,7 @@ use crate::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec,
     client::{CommitAction, MutateOptions},
     oss::prepare_dfs,
-    try_wait, try_wait_result_async,
+    try_wait, try_wait_result, try_wait_result_async,
 };
 
 #[test]
@@ -756,8 +762,8 @@ fn test_builtin_dfs() {
         conf.dfs.s3_endpoint = "local".to_string();
     });
     let pd_client = cluster.get_pd_client();
-    cluster.wait_region_replicated(&[], 3);
     pd_client.disable_default_operator();
+    wait_all_nodes_healthy(&cluster);
     let fs = cluster.get_dfs().unwrap();
 
     let mut rng = thread_rng();
@@ -768,22 +774,26 @@ fn test_builtin_dfs() {
     let start_off = rng.gen_range(0..write_data.len());
 
     // move region to store [1, 2, 3]
+    let stores = builtin_dfs_store_ids(&pd_client);
+    let initial_voter_store_ids = stores[..3].to_vec();
+    let target_voter_store_ids = stores[3..].to_vec();
+    assert_builtin_dfs_store_groups(&stores, &initial_voter_store_ids, &target_voter_store_ids);
+
     let mut region = pd_client.get_region(b"").unwrap();
-    let stores: Vec<u64> = pd_client
-        .get_stores()
-        .unwrap()
-        .into_iter()
-        .map(|s| s.get_id())
-        .collect();
-    region_must_peer_stores(&pd_client, &region, stores[..3].to_vec());
-    region = pd_client.get_region(b"").unwrap();
+    region = move_region_to_voter_stores(
+        &cluster,
+        &pd_client,
+        region.id,
+        &initial_voter_store_ids,
+        initial_voter_store_ids[0],
+    );
 
     let rt = fs.get_runtime().handle().clone();
-    rt.block_on(async move {
+    let opts = dfs::Options::default()
+        .with_shard(region.id, region.get_region_epoch().version)
+        .with_type(dfs::FileType::Sst);
+    rt.block_on(async {
         // Create file
-        let mut opts = dfs::Options::default()
-            .with_shard(region.id, region.get_region_epoch().version)
-            .with_type(dfs::FileType::Sst);
         fs.create(42, write_data.clone(), opts).await.unwrap();
 
         // The file can be read correctly
@@ -795,28 +805,37 @@ fn test_builtin_dfs() {
             .await
             .unwrap();
         assert_eq!(partial_read_data, write_data.slice(start_off..));
+    });
 
-        // The file can still be read correctly even if the Region has been completely
-        // moved.
-        region_must_peer_stores(&pd_client, &region, stores[3..].to_vec());
-        pd_client.must_split_region(
-            pd_client.get_region(b"").unwrap(),
-            pdpb::CheckPolicy::Usekey,
-            vec![Key::from_raw(b"test").into_encoded()],
-        ); // Increase the epoch version to invalidate region_cache in builtin_dfs.
-        region = pd_client.get_region(b"").unwrap();
-        opts = dfs::Options::default()
-            .with_shard(region.id, region.get_region_epoch().version)
-            .with_type(dfs::FileType::Sst);
-        let read_data = fs.read_file(42, opts).await.unwrap();
+    // The file can still be read correctly even if the Region has been completely
+    // moved.
+    region = move_region_to_voter_stores(
+        &cluster,
+        &pd_client,
+        region.id,
+        &target_voter_store_ids,
+        target_voter_store_ids[0],
+    );
+    pd_client.must_split_region(
+        region.clone(),
+        pdpb::CheckPolicy::Usekey,
+        vec![Key::from_raw(b"test").into_encoded()],
+    ); // Increase the epoch version to invalidate region_cache in builtin_dfs.
+    region = pd_client.get_region(b"").unwrap();
+
+    let moved_opts = dfs::Options::default()
+        .with_shard(region.id, region.get_region_epoch().version)
+        .with_type(dfs::FileType::Sst);
+    let missing_region_opts = dfs::Options::default()
+        .with_shard(region.id + 1234, region.get_region_epoch().version + 5678)
+        .with_type(dfs::FileType::Sst);
+    rt.block_on(async {
+        let read_data = fs.read_file(42, moved_opts).await.unwrap();
         assert_eq!(read_data, write_data);
         // The file can still be read correctly even if the Region does not exist.
-        opts = dfs::Options::default()
-            .with_shard(region.id + 1234, region.get_region_epoch().version + 5678)
-            .with_type(dfs::FileType::Sst);
-        let read_data = fs.read_file(42, opts).await.unwrap();
+        let read_data = fs.read_file(42, missing_region_opts).await.unwrap();
         assert_eq!(read_data, write_data);
-    })
+    });
 }
 
 #[test]
@@ -827,32 +846,60 @@ fn test_builtin_dfs_create_excludes_learner() {
         conf.dfs.s3_endpoint = "local".to_string();
     });
     let pd_client = cluster.get_pd_client();
-    cluster.wait_region_replicated(&[], 3);
     pd_client.disable_default_operator();
+    wait_all_nodes_healthy(&cluster);
     let fs = cluster.get_dfs().unwrap();
 
-    let mut region = pd_client.get_region(b"").unwrap();
-    let stores: Vec<u64> = pd_client
-        .get_stores()
-        .unwrap()
-        .into_iter()
-        .map(|s| s.get_id())
-        .collect();
-    region_must_peer_stores(&pd_client, &region, stores[..3].to_vec());
-
+    let stores = builtin_dfs_store_ids(&pd_client);
+    assert_eq!(stores.len(), 6, "expected 6 stores, got {:?}", stores);
+    let voter_store_ids = stores[..3].to_vec();
     let learner_store_id = stores[3];
-    let learner_peer = new_learner_peer(learner_store_id, pd_client.alloc_id().unwrap());
-    pd_client.must_add_peer(region.id, learner_peer);
-    cluster.wait_region_replicated_ext(b"", 4, true);
+    let voter_store_set: BTreeSet<_> = voter_store_ids.iter().copied().collect();
+    assert_eq!(
+        voter_store_set.len(),
+        3,
+        "duplicate voter stores: {:?}",
+        stores
+    );
+    assert!(
+        !voter_store_set.contains(&learner_store_id),
+        "learner store {} overlaps voter set {:?}",
+        learner_store_id,
+        voter_store_ids
+    );
 
-    region = pd_client.get_region(b"").unwrap();
-    let voter_store_ids: Vec<u64> = region
+    let mut region = pd_client.get_region(b"").unwrap();
+    region = move_region_to_voter_stores(
+        &cluster,
+        &pd_client,
+        region.id,
+        &voter_store_ids,
+        voter_store_ids[0],
+    );
+
+    let learner_peer = new_learner_peer(learner_store_id, pd_client.alloc_id().unwrap());
+    pd_client.add_peer(region.id, learner_peer.clone());
+    region = wait_region_state(
+        &cluster,
+        &pd_client,
+        region.id,
+        &voter_store_ids,
+        &[learner_store_id],
+        Some(voter_store_ids[0]),
+        &[],
+    );
+    let learner_peer = region
         .peers
         .iter()
-        .filter(|peer| peer.get_role() != metapb::PeerRole::Learner)
-        .map(|peer| peer.get_store_id())
-        .collect();
-    assert_eq!(voter_store_ids.len(), 3, "{:?}", region);
+        .find(|peer| peer.get_store_id() == learner_store_id)
+        .unwrap_or_else(|| {
+            panic!(
+                "learner store {} missing from region {:?}",
+                learner_store_id, region
+            )
+        })
+        .clone();
+    pd_client.must_none_pending_peer(learner_peer);
     assert!(region.peers.iter().any(|peer| {
         peer.get_store_id() == learner_store_id && peer.get_role() == metapb::PeerRole::Learner
     }));
@@ -919,25 +966,368 @@ fn test_builtin_dfs_create_excludes_learner() {
     cluster.stop();
 }
 
-fn region_must_peer_stores(pd_client: &TestPdClient, region: &metapb::Region, store_ids: Vec<u64>) {
-    for (i, &store_id) in store_ids.iter().enumerate() {
-        let Some(peer) = region.peers.iter().find(|p| p.store_id == store_id) else {
-            let peer = new_peer(store_id, 10000 + store_id);
-            pd_client.must_add_peer(region.id, peer.clone());
-            if i == 0 {
-                pd_client.must_transfer_leader(region.id, peer);
+fn builtin_dfs_store_ids(pd_client: &TestPdClient) -> Vec<u64> {
+    let mut stores: Vec<u64> = pd_client
+        .get_stores()
+        .unwrap()
+        .into_iter()
+        .map(|store| store.get_id())
+        .collect();
+    stores.sort_unstable();
+    stores
+}
+
+fn wait_all_nodes_healthy(cluster: &ServerCluster) {
+    let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+    let rt = Runtime::new().unwrap();
+    for node_id in cluster.get_nodes() {
+        let endpoint = cluster.status_addr(node_id);
+        let err = rt.block_on(async {
+            try_wait_result_async(
+                || {
+                    let endpoint = endpoint.clone();
+                    let security_mgr = security_mgr.clone();
+                    Box::pin(async move {
+                        let client =
+                            RestfulClient::new("builtin-dfs-status", vec![endpoint], security_mgr)
+                                .unwrap();
+                        client
+                            .request("status", hyper::Method::GET, None)
+                            .await
+                            .map(|_| ())
+                            .map_err(|err| format!("status check failed: {err:?}"))
+                    })
+                },
+                30,
+            )
+            .await
+        });
+        err.unwrap_or_else(|err| {
+            panic!(
+                "timed out waiting for node {} status endpoint to become healthy: {}",
+                node_id, err
+            )
+        });
+    }
+}
+
+fn assert_builtin_dfs_store_groups(
+    stores: &[u64],
+    initial_voter_store_ids: &[u64],
+    target_voter_store_ids: &[u64],
+) {
+    assert_eq!(stores.len(), 6, "expected 6 stores, got {:?}", stores);
+    assert_eq!(
+        initial_voter_store_ids.len(),
+        3,
+        "expected 3 initial voters, got {:?}",
+        initial_voter_store_ids
+    );
+    assert_eq!(
+        target_voter_store_ids.len(),
+        3,
+        "expected 3 target voters, got {:?}",
+        target_voter_store_ids
+    );
+
+    let initial_voters: BTreeSet<_> = initial_voter_store_ids.iter().copied().collect();
+    let target_voters: BTreeSet<_> = target_voter_store_ids.iter().copied().collect();
+    assert_eq!(
+        initial_voters.len(),
+        3,
+        "duplicate initial voters: {:?}",
+        initial_voter_store_ids
+    );
+    assert_eq!(
+        target_voters.len(),
+        3,
+        "duplicate target voters: {:?}",
+        target_voter_store_ids
+    );
+    assert!(
+        initial_voters.is_disjoint(&target_voters),
+        "builtin dfs store groups overlap: initial={:?}, target={:?}",
+        initial_voter_store_ids,
+        target_voter_store_ids
+    );
+}
+
+fn move_region_to_voter_stores(
+    cluster: &ServerCluster,
+    pd_client: &TestPdClient,
+    region_id: u64,
+    target_voter_store_ids: &[u64],
+    leader_store_id: u64,
+) -> metapb::Region {
+    let target_voters: BTreeSet<_> = target_voter_store_ids.iter().copied().collect();
+    assert_eq!(
+        target_voters.len(),
+        target_voter_store_ids.len(),
+        "duplicate target voters: {:?}",
+        target_voter_store_ids
+    );
+    assert!(
+        target_voters.contains(&leader_store_id),
+        "leader store {} is not in target voters {:?}",
+        leader_store_id,
+        target_voter_store_ids
+    );
+
+    let mut region = block_on(pd_client.get_region_by_id(region_id))
+        .unwrap()
+        .unwrap_or_else(|| panic!("region {} not found", region_id));
+    let mut expected_voters: BTreeSet<u64> = region
+        .peers
+        .iter()
+        .filter(|peer| peer.get_role() != metapb::PeerRole::Learner)
+        .map(|peer| peer.get_store_id())
+        .collect();
+
+    for &store_id in &target_voters {
+        match region
+            .peers
+            .iter()
+            .find(|peer| peer.get_store_id() == store_id)
+        {
+            Some(peer) => assert_eq!(
+                peer.get_role(),
+                metapb::PeerRole::Voter,
+                "store {} is not a voter in region {:?}",
+                store_id,
+                region
+            ),
+            None => {
+                let peer = new_peer(store_id, pd_client.alloc_id().unwrap());
+                pd_client.add_peer(region_id, peer);
+                expected_voters.insert(store_id);
             }
-            continue;
-        };
-        if i == 0 {
-            pd_client.must_transfer_leader(region.id, peer.clone());
         }
+        let expected_voters = expected_voters.iter().copied().collect::<Vec<_>>();
+        region = wait_region_state(
+            cluster,
+            pd_client,
+            region_id,
+            &expected_voters,
+            &[],
+            None,
+            &[],
+        );
+        let peer = region
+            .peers
+            .iter()
+            .find(|peer| peer.get_store_id() == store_id)
+            .unwrap_or_else(|| panic!("target voter {} missing from region {:?}", store_id, region))
+            .clone();
+        pd_client.must_none_pending_peer(peer);
     }
-    for peer in region.peers.iter() {
-        if !store_ids.contains(&peer.store_id) {
-            pd_client.must_remove_peer(region.id, peer.clone());
-        }
+
+    let expected_voters = expected_voters.into_iter().collect::<Vec<_>>();
+
+    let leader_peer = region
+        .peers
+        .iter()
+        .find(|peer| peer.get_store_id() == leader_store_id)
+        .unwrap_or_else(|| {
+            panic!(
+                "leader store {} missing from region {:?}",
+                leader_store_id, region
+            )
+        })
+        .clone();
+    pd_client.must_transfer_leader(region_id, leader_peer);
+    let mut absent_store_ids = Vec::new();
+    let mut current_voters: BTreeSet<_> = expected_voters.iter().copied().collect();
+    region = wait_region_state(
+        cluster,
+        pd_client,
+        region_id,
+        &expected_voters,
+        &[],
+        Some(leader_store_id),
+        &absent_store_ids,
+    );
+
+    let old_voter_store_ids = current_voters
+        .difference(&target_voters)
+        .copied()
+        .collect::<Vec<_>>();
+    for old_store_id in old_voter_store_ids {
+        let peer = region
+            .peers
+            .iter()
+            .find(|peer| peer.get_store_id() == old_store_id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "old voter {} missing from region {:?}",
+                    old_store_id, region
+                )
+            })
+            .clone();
+        pd_client.remove_peer(region_id, peer);
+        current_voters.remove(&old_store_id);
+        absent_store_ids.push(old_store_id);
+        let current_voters = current_voters.iter().copied().collect::<Vec<_>>();
+        region = wait_region_state(
+            cluster,
+            pd_client,
+            region_id,
+            &current_voters,
+            &[],
+            Some(leader_store_id),
+            &absent_store_ids,
+        );
     }
+
+    region
+}
+
+fn wait_region_state(
+    cluster: &ServerCluster,
+    pd_client: &TestPdClient,
+    region_id: u64,
+    expected_voter_store_ids: &[u64],
+    expected_learner_store_ids: &[u64],
+    expected_leader_store_id: Option<u64>,
+    absent_store_ids: &[u64],
+) -> metapb::Region {
+    let expected_voters: BTreeSet<_> = expected_voter_store_ids.iter().copied().collect();
+    let expected_learners: BTreeSet<_> = expected_learner_store_ids.iter().copied().collect();
+    assert!(
+        expected_voters.is_disjoint(&expected_learners),
+        "expected voters and learners overlap: voters={:?}, learners={:?}",
+        expected_voter_store_ids,
+        expected_learner_store_ids
+    );
+
+    let mut expected_peer_roles = BTreeMap::new();
+    for &store_id in &expected_voters {
+        expected_peer_roles.insert(store_id, metapb::PeerRole::Voter);
+    }
+    for &store_id in &expected_learners {
+        expected_peer_roles.insert(store_id, metapb::PeerRole::Learner);
+    }
+    let expected_present_store_ids = expected_peer_roles.keys().copied().collect::<Vec<_>>();
+
+    let fail_msg = || {
+        format!(
+            "region {} did not reach expected state: voters={:?}, learners={:?}, leader={:?}, absent={:?}",
+            region_id,
+            expected_voter_store_ids,
+            expected_learner_store_ids,
+            expected_leader_store_id,
+            absent_store_ids
+        )
+    };
+    try_wait_result(
+        || {
+            let (region, leader) = block_on(pd_client.get_region_leader_by_id(region_id))
+                .map_err(|err| format!("get_region_leader_by_id({region_id}) failed: {err:?}"))?
+                .ok_or_else(|| format!("region {} not found", region_id))?;
+            let actual_peer_roles = region_peer_roles(&region);
+            if actual_peer_roles != expected_peer_roles {
+                return Err(format!(
+                    "region {} peer set mismatch: expected {:?}, got {:?}",
+                    region_id, expected_peer_roles, actual_peer_roles
+                ));
+            }
+            if let Some(store_id) = expected_leader_store_id {
+                if leader.get_store_id() != store_id {
+                    return Err(format!(
+                        "region {} leader mismatch: expected {}, got {:?}",
+                        region_id, store_id, leader
+                    ));
+                }
+            }
+
+            let region_ver = region.get_region_epoch().get_version();
+            let region_conf_ver = region.get_region_epoch().get_conf_ver();
+            for &store_id in &expected_present_store_ids {
+                let Some(node_id) = cluster.get_server_node_id(store_id) else {
+                    return Err(format!(
+                        "store {} is not backed by a running server",
+                        store_id
+                    ));
+                };
+                let kv = cluster.get_kvengine(node_id);
+                if kv.get_shard_with_ver(region_id, region_ver).is_err() {
+                    return Err(format!(
+                        "store {} has not applied region {} version {} yet",
+                        store_id, region_id, region_ver
+                    ));
+                }
+                let accessor = cluster.get_region_info_accessor(node_id);
+                let Some(local_region_info) = accessor.find_region_by_id(region_id) else {
+                    return Err(format!(
+                        "store {} has not published region {} to RegionInfoAccessor yet",
+                        store_id, region_id
+                    ));
+                };
+                let local_peer_roles = region_peer_roles(&local_region_info.region);
+                if local_region_info.region.get_region_epoch().get_conf_ver() != region_conf_ver {
+                    return Err(format!(
+                        "store {} sees conf_ver {} for region {}, expected {}",
+                        store_id,
+                        local_region_info.region.get_region_epoch().get_conf_ver(),
+                        region_id,
+                        region_conf_ver
+                    ));
+                }
+                if local_peer_roles != expected_peer_roles {
+                    return Err(format!(
+                        "store {} sees peer set {:?} for region {}, expected {:?}",
+                        store_id, local_peer_roles, region_id, expected_peer_roles
+                    ));
+                }
+                if expected_leader_store_id == Some(store_id)
+                    && (!local_region_info.is_leader()
+                        || local_region_info
+                            .leader_peer()
+                            .is_none_or(|leader| leader.get_store_id() != store_id))
+                {
+                    return Err(format!(
+                        "store {} does not see itself as leader for region {}",
+                        store_id, region_id
+                    ));
+                }
+            }
+            for &store_id in absent_store_ids {
+                let Some(node_id) = cluster.get_server_node_id(store_id) else {
+                    return Err(format!(
+                        "store {} is not backed by a running server",
+                        store_id
+                    ));
+                };
+                let kv = cluster.get_kvengine(node_id);
+                if kv.get_shard(region_id).is_some() {
+                    return Err(format!(
+                        "store {} still has region {} locally",
+                        store_id, region_id
+                    ));
+                }
+                if cluster
+                    .get_region_info_accessor(node_id)
+                    .find_region_by_id(region_id)
+                    .is_some()
+                {
+                    return Err(format!(
+                        "store {} still reports region {} in RegionInfoAccessor",
+                        store_id, region_id
+                    ));
+                }
+            }
+            Ok(region)
+        },
+        45,
+    )
+    .unwrap_or_else(|last_err| panic!("{}: {}", fail_msg(), last_err))
+}
+
+fn region_peer_roles(region: &metapb::Region) -> BTreeMap<u64, metapb::PeerRole> {
+    region
+        .peers
+        .iter()
+        .map(|peer| (peer.get_store_id(), peer.get_role()))
+        .collect()
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
