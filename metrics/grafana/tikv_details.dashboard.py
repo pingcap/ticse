@@ -6640,7 +6640,7 @@ def CloudWorkerService() -> RowPanel:
             graph_panel(
                 title="Memory Limiter Usage",
                 description="Number of bytes are currently being used by requests limited by memory limiter",
-                yaxes=yaxes(left_format=UNITS.SHORT),
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
                         expr=expr_sum(
