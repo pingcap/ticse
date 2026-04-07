@@ -112,6 +112,7 @@ make_auto_flush_static_metric! {
 
     pub label_enum BatchCommandsDurationKind {
         post_send,
+        receive_delay,
     }
 
     pub struct GcCommandCounterVec: LocalIntCounter {
@@ -261,14 +262,21 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
-    pub static ref GRPC_BATCH_COMMANDS_INFLIGHT_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_grpc_batch_commands_inflight_requests",
-        "Current number of logical batch commands requests received but not fully sent"
+    pub static ref GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_grpc_batch_commands_incoming_request_total",
+        "Total number of incoming inner requests in batch commands.",
+        &["source", "conn"]
     )
     .unwrap();
-    pub static ref GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_grpc_batch_commands_post_send_duration_seconds",
-        "Bucketed histogram of grpc server batch commands response-ready to send-complete duration",
+    pub static ref GRPC_BATCH_COMMANDS_OUTGOING_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_grpc_batch_commands_outgoing_request_total",
+        "Total number of outgoing inner requests in batch commands.",
+        &["source", "conn"]
+    )
+    .unwrap();
+    pub static ref GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_grpc_batch_commands_duration_seconds",
+        "Bucketed histogram of grpc server batch commands durations, partitioned by timing type",
         &["type"],
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
@@ -341,8 +349,8 @@ lazy_static! {
         REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC,
         ReplicaReadLockCheckHistogramVec
     );
-    pub static ref GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM_STATIC: BatchCommandsDurationVec = auto_flush_from!(
-        GRPC_BATCH_COMMANDS_POST_SEND_HISTOGRAM_VEC,
+    pub static ref GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC: BatchCommandsDurationVec = auto_flush_from!(
+        GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_VEC,
         BatchCommandsDurationVec
     );
     pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER_STATIC: SnapLimitTransportBytesVec = auto_flush_from!(

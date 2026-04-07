@@ -1276,56 +1276,53 @@ def gRPC() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title=r"gRPC batch commands wait duration",
-                description=r"The 99.99% wait time of gRPC batch commands",
-                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.9999,
-                            "tikv_grpc_batch_commands_wait_duration_seconds",
-                            is_optional_quantile=False,
-                        ),
-                        legend_format="P9999",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title=r"gRPC batch commands post-send duration"
+                title=r"gRPC batch commands duration"
                 + OPTIONAL_QUANTILE_INPUT,
                 description=r"The "
                 + OPTIONAL_QUANTILE_INPUT
-                + r" of the time from batch commands response-ready to send-complete",
+                + r" of the receive-delay / post-send timing of batch commands",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 targets=[
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
-                            "tikv_grpc_batch_commands_post_send_duration_seconds",
+                            "tikv_grpc_batch_commands_duration_seconds",
+                            by_labels=["type"],
                             is_optional_quantile=True,
                         ),
-                        legend_format=OPTIONAL_QUANTILE_INPUT,
+                        legend_format="{{type}}-" + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_avg(
-                            "tikv_grpc_batch_commands_post_send_duration_seconds",
-                            by_labels=[],
+                            "tikv_grpc_batch_commands_duration_seconds",
+                            by_labels=["type"],
                         ),
-                        legend_format="avg",
+                        legend_format="{{type}}-avg",
                         additional_groupby=True,
                     ),
                 ],
             ),
             graph_panel(
-                title="gRPC batch commands inflight requests",
-                description="The number of logical batch commands requests that have been received but whose responses have not yet been sent to the gRPC stream",
-                yaxes=yaxes(left_format=UNITS.SHORT),
+                title="gRPC batch commands request count",
+                description="The incoming/outgoing logical request rate of gRPC batch commands",
+                yaxes=yaxes(left_format=UNITS.REQUESTS_PER_SEC),
                 targets=[
                     target(
-                        expr=expr_simple("tikv_grpc_batch_commands_inflight_requests"),
-                        legend_format="{{instance}}",
+                        expr=expr_sum_rate(
+                            "tikv_grpc_batch_commands_incoming_request_total",
+                            by_labels=[],
+                        ),
+                        legend_format="incoming",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_grpc_batch_commands_outgoing_request_total",
+                            by_labels=[],
+                        ),
+                        legend_format="outgoing",
+                        additional_groupby=True,
                     ),
                 ],
             ),
