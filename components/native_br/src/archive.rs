@@ -568,6 +568,7 @@ fn get_sorted_deleted_files(
                 TableFile {
                     id: file_id,
                     ftype,
+                    shard_id: 0,
                     size,
                 },
             )
@@ -1867,6 +1868,7 @@ mod tests {
             files.push(TableFile {
                 id: file_id,
                 ftype: get_file_type(file_id),
+                shard_id: 0,
                 size: 0,
             });
         }
@@ -2002,6 +2004,7 @@ mod tests {
                 files.push(TableFile {
                     id: file_id,
                     ftype: get_file_type(get_file_id(j, i)),
+                    shard_id: 0,
                     size: 0,
                 });
             }

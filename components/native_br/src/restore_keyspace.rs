@@ -1760,6 +1760,7 @@ impl BackupCluster {
                 TableFile {
                     id,
                     ftype: fm.file_type,
+                    shard_id: shard.region_id,
                     size,
                 }
             }));
@@ -1771,6 +1772,7 @@ impl BackupCluster {
                     .map(|id| TableFile {
                         id,
                         ftype: FileType::TxnChunk,
+                        shard_id: shard.region_id,
                         size: 0,
                     }),
             );
@@ -1778,6 +1780,7 @@ impl BackupCluster {
                 files.push(TableFile {
                     id: shard.meta.schema.file_id(),
                     ftype: FileType::Schema,
+                    shard_id: shard.region_id,
                     size: 0,
                 });
             }
@@ -1786,6 +1789,7 @@ impl BackupCluster {
                     files.push(TableFile {
                         id: idx_file.get_id(),
                         ftype: FileType::VectorIndex,
+                        shard_id: shard.region_id,
                         size: 0,
                     });
                 }
@@ -1800,6 +1804,7 @@ impl BackupCluster {
                 .map(|&id| TableFile {
                     id,
                     ftype: FileType::TxnChunk,
+                    shard_id: 0,
                     size: 0,
                 }),
         );
@@ -1817,23 +1822,13 @@ impl BackupCluster {
         let files = self.get_all_shard_files(None, None);
         let mut shards_need_reset_columnar = HashSet::default();
         if let Some(archive_reader) = &self.archive_reader {
-            // Build file_id -> shard_id mapping for columnar reset detection.
-            let file_shard_map: HashMap<u64, u64> = self
-                .shards
-                .values()
-                .flat_map(|s| s.meta.all_files().keys().map(move |&id| (id, s.region_id)))
-                .collect();
             let mut not_found_files = get_not_found_files(self.dfs.clone(), files)?;
             shards_need_reset_columnar = not_found_files
                 .iter()
                 .filter(|f| !Self::is_file_type_need_archive(f.ftype))
-                .filter_map(|f| file_shard_map.get(&f.id).copied())
+                .map(|f| f.shard_id)
                 .collect::<HashSet<_>>();
-            not_found_files.retain(|f| {
-                file_shard_map
-                    .get(&f.id)
-                    .is_none_or(|sid| !shards_need_reset_columnar.contains(sid))
-            });
+            not_found_files.retain(|f| !shards_need_reset_columnar.contains(&f.shard_id));
             archive_reader.restore_files(not_found_files)?;
         }
         step!(
