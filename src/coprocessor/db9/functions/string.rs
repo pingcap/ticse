@@ -1,0 +1,898 @@
+use super::super::*;
+
+pub(super) fn eval_concat_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+    let mut result = String::new();
+    for value in args {
+        match value {
+            StoredValue::Null => {}
+            StoredValue::Text(text) => result.push_str(&text),
+            other => result.push_str(&stored_value_to_string(&other)?),
+        }
+        check_output_byte_size(result.len())?;
+    }
+    Ok(StoredValue::Text(result))
+}
+
+pub(super) fn eval_concat_ws_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+    let mut iter = args.into_iter();
+    let separator = match iter.next() {
+        Some(StoredValue::Text(value)) => value,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(_) | None => String::new(),
+    };
+
+    let mut result = String::new();
+    let mut first = true;
+    for value in iter {
+        let rendered = match value {
+            StoredValue::Null => continue,
+            StoredValue::Text(text) => text,
+            other => stored_value_to_string(&other)?,
+        };
+        if !first {
+            result.push_str(&separator);
+        }
+        result.push_str(&rendered);
+        check_output_byte_size(result.len())?;
+        first = false;
+    }
+
+    Ok(StoredValue::Text(result))
+}
+
+pub(super) fn eval_left_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let len = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value.max(0) as usize,
+        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        _ => return Ok(StoredValue::Null),
+    };
+
+    Ok(StoredValue::Text(text.chars().take(len).collect()))
+}
+
+pub(super) fn eval_right_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let len = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value.max(0) as usize,
+        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        _ => return Ok(StoredValue::Null),
+    };
+
+    let chars: Vec<char> = text.chars().collect();
+    let start = chars.len().saturating_sub(len);
+    Ok(StoredValue::Text(chars[start..].iter().collect()))
+}
+
+pub(super) fn eval_trim_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    side: TrimSide,
+) -> Result<StoredValue> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 or 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let chars_to_trim = iter.next();
+
+    let StoredValue::Text(text) = value else {
+        return Ok(StoredValue::Null);
+    };
+
+    let char_set = match chars_to_trim {
+        None => None,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Text(chars)) => {
+            Some(chars.chars().collect::<std::collections::HashSet<_>>())
+        }
+        Some(_) => return Ok(StoredValue::Null),
+    };
+
+    let trimmed = match (side, char_set) {
+        (TrimSide::Both, Some(char_set)) => text.trim_matches(|c| char_set.contains(&c)).to_owned(),
+        (TrimSide::Leading, Some(char_set)) => text
+            .trim_start_matches(|c| char_set.contains(&c))
+            .to_owned(),
+        (TrimSide::Trailing, Some(char_set)) => {
+            text.trim_end_matches(|c| char_set.contains(&c)).to_owned()
+        }
+        (TrimSide::Both, None) => text.trim().to_owned(),
+        (TrimSide::Leading, None) => text.trim_start().to_owned(),
+        (TrimSide::Trailing, None) => text.trim_end().to_owned(),
+    };
+
+    Ok(StoredValue::Text(trimmed))
+}
+
+pub(super) fn eval_pad_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    side: PadSide,
+) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let len = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value.max(0) as usize,
+        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        _ => return Ok(StoredValue::Null),
+    };
+    let fill = match iter.next() {
+        Some(StoredValue::Text(value)) => value,
+        _ => " ".to_owned(),
+    };
+
+    let char_count = text.chars().count();
+    if char_count >= len {
+        let byte_len: usize = text.chars().take(len).map(|ch| ch.len_utf8()).sum();
+        check_output_byte_size(byte_len)?;
+        return Ok(StoredValue::Text(text.chars().take(len).collect()));
+    }
+
+    let fill_chars: Vec<char> = fill.chars().collect();
+    if fill_chars.is_empty() {
+        return Ok(StoredValue::Text(text));
+    }
+
+    let needed = len - char_count;
+    check_pad_output_size(text.len(), needed, &fill, &fill_chars)?;
+
+    let mut padding = String::new();
+    for idx in 0..needed {
+        padding.push(fill_chars[idx % fill_chars.len()]);
+    }
+
+    let result = match side {
+        PadSide::Left => format!("{padding}{text}"),
+        PadSide::Right => format!("{text}{padding}"),
+    };
+    Ok(StoredValue::Text(result))
+}
+
+pub(super) fn eval_substring_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let from_value = iter.next().unwrap();
+    let for_value = iter.next();
+
+    let StoredValue::Text(text) = value else {
+        return Ok(StoredValue::Null);
+    };
+
+    if matches!(from_value, StoredValue::Text(_)) && for_value.is_none() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' regex mode is not supported yet",
+            function_name
+        )));
+    }
+
+    let start = match substring_position_arg(&from_value)? {
+        Some(value) => value,
+        None => return Ok(StoredValue::Null),
+    };
+    let len = match for_value {
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Int32(value)) => Some(value.max(0) as u64),
+        Some(StoredValue::Int64(value)) => Some(value.max(0) as u64),
+        Some(_) => None,
+        None => None,
+    };
+
+    let start = start.saturating_sub(1) as usize;
+    let chars: Vec<char> = text.chars().collect();
+    let out = if let Some(len) = len {
+        chars.iter().skip(start).take(len as usize).collect()
+    } else {
+        chars.iter().skip(start).collect()
+    };
+    Ok(StoredValue::Text(out))
+}
+
+pub(super) fn eval_repeat_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let count = match iter.next().unwrap() {
+        StoredValue::Int32(value) => value.max(0) as usize,
+        StoredValue::Int64(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+        _ => return Ok(StoredValue::Null),
+    };
+    let output_len = text.len().saturating_mul(count);
+    check_output_byte_size(output_len)?;
+    Ok(StoredValue::Text(text.repeat(count)))
+}
+
+pub(super) fn substring_position_arg(value: &StoredValue) -> Result<Option<u64>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some((*value).max(0) as u64)),
+        StoredValue::Int64(value) => Ok(Some((*value).max(0) as u64)),
+        StoredValue::Text(_) => Err(Error::Other(
+            "DB9 substring regex mode is not supported yet".to_owned(),
+        )),
+        _ => Ok(Some(0)),
+    }
+}
+
+pub(super) fn eval_strpos_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let haystack = iter.next().unwrap();
+    let needle = iter.next().unwrap();
+
+    let StoredValue::Text(haystack) = haystack else {
+        return Ok(StoredValue::Null);
+    };
+    let StoredValue::Text(needle) = needle else {
+        return Ok(StoredValue::Null);
+    };
+
+    match haystack.find(&needle) {
+        Some(pos) => Ok(StoredValue::Int32(
+            (haystack[..pos].chars().count() + 1) as i32,
+        )),
+        None => Ok(StoredValue::Int32(0)),
+    }
+}
+
+pub(super) fn eval_replace_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let from = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        _ => return Ok(StoredValue::Text(text)),
+    };
+    let to = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        _ => String::new(),
+    };
+
+    Ok(StoredValue::Text(text.replace(&from, &to)))
+}
+
+pub(super) fn eval_reverse_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Text(text) => Ok(StoredValue::Text(text.chars().rev().collect())),
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+pub(super) fn eval_initcap_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Text(text) => {
+            let mut result = String::with_capacity(text.len());
+            let mut capitalize_next = true;
+            for ch in text.chars() {
+                if ch.is_whitespace() || !ch.is_alphanumeric() {
+                    capitalize_next = true;
+                    result.push(ch);
+                } else if capitalize_next {
+                    result.extend(ch.to_uppercase());
+                    capitalize_next = false;
+                } else {
+                    result.extend(ch.to_lowercase());
+                }
+            }
+            Ok(StoredValue::Text(result))
+        }
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+pub(super) fn eval_ascii_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Text(text) => Ok(text
+            .chars()
+            .next()
+            .map(|ch| StoredValue::Int32(ch as i32))
+            .unwrap_or(StoredValue::Int32(0))),
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+pub(super) fn eval_chr_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Int32(code) => char::from_u32(code as u32)
+            .map(|ch| StoredValue::Text(ch.to_string()))
+            .ok_or_else(|| Error::Other(format!("Invalid character code: {code}"))),
+        StoredValue::Int64(code) => char::from_u32(code as u32)
+            .map(|ch| StoredValue::Text(ch.to_string()))
+            .ok_or_else(|| Error::Other(format!("Invalid character code: {code}"))),
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+pub(super) fn eval_split_part_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let StoredValue::Text(delimiter) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let field_num = match iter.next().unwrap() {
+        StoredValue::Int32(value) => i64::from(value),
+        StoredValue::Int64(value) => value,
+        _ => return Ok(StoredValue::Null),
+    };
+    Ok(StoredValue::Text(split_part_impl(
+        &text, &delimiter, field_num,
+    )?))
+}
+
+pub(super) fn split_part_impl(text: &str, delimiter: &str, field_num: i64) -> Result<String> {
+    if field_num == 0 {
+        return Err(Error::Other("field position must not be zero".to_owned()));
+    }
+    if delimiter.is_empty() {
+        return Ok(if field_num == 1 || field_num == -1 {
+            text.to_owned()
+        } else {
+            String::new()
+        });
+    }
+
+    let parts: Vec<&str> = text.split(delimiter).collect();
+    let index = if field_num > 0 {
+        field_num - 1
+    } else {
+        (parts.len() as i64).saturating_add(field_num)
+    };
+    Ok(if index < 0 {
+        String::new()
+    } else {
+        parts.get(index as usize).copied().unwrap_or("").to_owned()
+    })
+}
+
+pub(super) fn eval_translate_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let StoredValue::Text(text) = iter.next().unwrap() else {
+        return Ok(StoredValue::Null);
+    };
+    let from = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        _ => return Ok(StoredValue::Text(text)),
+    };
+    let to = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        _ => String::new(),
+    };
+
+    let from_chars: Vec<char> = from.chars().collect();
+    let to_chars: Vec<char> = to.chars().collect();
+    let result: String = text
+        .chars()
+        .filter_map(|ch| {
+            if let Some(position) = from_chars.iter().position(|candidate| *candidate == ch) {
+                to_chars.get(position).copied()
+            } else {
+                Some(ch)
+            }
+        })
+        .collect();
+    Ok(StoredValue::Text(result))
+}
+
+pub(super) fn eval_quote_ident_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let value = match args.as_slice() {
+        [StoredValue::Text(text)] => text.as_str(),
+        [StoredValue::Null] => return Ok(StoredValue::Null),
+        [other] => {
+            return Err(Error::Other(format!(
+                "function {}({}) does not exist",
+                function_name,
+                stored_value_pg_display_name(other)
+            )));
+        }
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' expects 1 arg, got {}",
+                function_name,
+                args.len()
+            )));
+        }
+    };
+    Ok(StoredValue::Text(quote_ident_string(value)))
+}
+
+pub(super) fn eval_quote_literal_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let value = match args.as_slice() {
+        [StoredValue::Null] => return Ok(StoredValue::Null),
+        [StoredValue::Text(text)] => quote_literal_string(text),
+        [other] => quote_literal_string(&stored_value_to_string(other)?),
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' expects 1 arg, got {}",
+                function_name,
+                args.len()
+            )));
+        }
+    };
+    Ok(StoredValue::Text(value))
+}
+
+pub(super) fn eval_quote_nullable_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let value = match args.as_slice() {
+        [] | [StoredValue::Null] => "NULL".to_owned(),
+        [StoredValue::Text(text)] => quote_literal_string(text),
+        [other] => quote_literal_string(&stored_value_to_string(other)?),
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' expects 1 arg, got {}",
+                function_name,
+                args.len()
+            )));
+        }
+    };
+    Ok(StoredValue::Text(value))
+}
+
+pub(super) fn db9_like_match(
+    source: &str,
+    pattern: &str,
+    escape_char: Option<char>,
+    case_insensitive: bool,
+) -> bool {
+    if case_insensitive {
+        return db9_like_match_impl(&source.to_lowercase(), &pattern.to_lowercase(), escape_char);
+    }
+    db9_like_match_impl(source, pattern, escape_char)
+}
+
+pub(super) fn db9_like_match_impl(source: &str, pattern: &str, escape_char: Option<char>) -> bool {
+    #[inline]
+    fn next_char_at(value: &str, idx: usize) -> Option<(char, usize)> {
+        let ch = value[idx..].chars().next()?;
+        Some((ch, idx + ch.len_utf8()))
+    }
+
+    let mut source_idx = 0usize;
+    let mut pattern_idx = 0usize;
+    let mut backtrack_pattern: Option<usize> = None;
+    let mut backtrack_source = 0usize;
+
+    while source_idx < source.len() {
+        if pattern_idx < pattern.len() {
+            let (pattern_ch, pattern_next) =
+                next_char_at(pattern, pattern_idx).expect("pattern_idx < len");
+
+            if escape_char.is_some_and(|escape| pattern_ch == escape) {
+                if let Some((literal, pattern_after)) = next_char_at(pattern, pattern_next) {
+                    if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
+                        if source_ch == literal {
+                            source_idx = source_next;
+                            pattern_idx = pattern_after;
+                            continue;
+                        }
+                    }
+                } else if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
+                    let escape = escape_char.expect("checked is_some");
+                    if source_ch == escape {
+                        source_idx = source_next;
+                        pattern_idx = pattern_next;
+                        continue;
+                    }
+                }
+            } else if pattern_ch == '%' {
+                let mut pattern_after = pattern_next;
+                while pattern_after < pattern.len() {
+                    let (next_pattern_ch, next_next) =
+                        next_char_at(pattern, pattern_after).expect("pattern_after < len");
+                    if next_pattern_ch != '%' {
+                        break;
+                    }
+                    pattern_after = next_next;
+                }
+                backtrack_pattern = Some(pattern_after);
+                backtrack_source = source_idx;
+                pattern_idx = pattern_after;
+                continue;
+            } else if pattern_ch == '_' {
+                if let Some((_source_ch, source_next)) = next_char_at(source, source_idx) {
+                    source_idx = source_next;
+                    pattern_idx = pattern_next;
+                    continue;
+                }
+            } else if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
+                if source_ch == pattern_ch {
+                    source_idx = source_next;
+                    pattern_idx = pattern_next;
+                    continue;
+                }
+            }
+        }
+
+        if let Some(pattern_after_percent) = backtrack_pattern {
+            if backtrack_source < source.len() {
+                let (_source_ch, source_next) =
+                    next_char_at(source, backtrack_source).expect("backtrack_source < len");
+                backtrack_source = source_next;
+                source_idx = backtrack_source;
+                pattern_idx = pattern_after_percent;
+                continue;
+            }
+        }
+
+        return false;
+    }
+
+    while pattern_idx < pattern.len() {
+        let (pattern_ch, pattern_next) = next_char_at(pattern, pattern_idx).expect("pattern_idx");
+        if pattern_ch == '%' {
+            pattern_idx = pattern_next;
+            continue;
+        }
+        if escape_char.is_some_and(|escape| pattern_ch == escape) && pattern_next == pattern.len() {
+            return true;
+        }
+        return false;
+    }
+
+    true
+}
+
+pub(super) fn eval_like_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    case_insensitive: bool,
+    negate: bool,
+) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let Some(source) = super::regex::regex_arg_text(iter.next().unwrap())? else {
+        return Ok(StoredValue::Null);
+    };
+    let Some(pattern) = super::regex::regex_arg_text(iter.next().unwrap())? else {
+        return Ok(StoredValue::Null);
+    };
+    let escape_char = match iter.next() {
+        None => None,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Text(value)) => {
+            if value.chars().count() > 1 {
+                return Err(Error::Other(format!(
+                    "DB9 function '{}' ESCAPE must be empty or one character",
+                    function_name
+                )));
+            }
+            value.chars().next()
+        }
+        Some(other) => {
+            let value = stored_value_to_string(&other)?;
+            if value.chars().count() > 1 {
+                return Err(Error::Other(format!(
+                    "DB9 function '{}' ESCAPE must be empty or one character",
+                    function_name
+                )));
+            }
+            value.chars().next()
+        }
+    };
+    let matched = db9_like_match(&source, &pattern, escape_char, case_insensitive);
+    Ok(StoredValue::Boolean(if negate {
+        !matched
+    } else {
+        matched
+    }))
+}
+
+pub(super) fn eval_overlay_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if !(3..=4).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 or 4 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let base = match iter.next().unwrap() {
+        StoredValue::Null => return Ok(StoredValue::Null),
+        StoredValue::Text(value) => value,
+        _ => return Ok(StoredValue::Null),
+    };
+    let placing = match iter.next().unwrap() {
+        StoredValue::Null => return Ok(StoredValue::Null),
+        StoredValue::Text(value) => value,
+        _ => return Ok(StoredValue::Null),
+    };
+    let start = match iter.next().unwrap() {
+        StoredValue::Int32(value) => i64::from(value),
+        StoredValue::Int64(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let count = match iter.next() {
+        Some(StoredValue::Int32(value)) => Some(i64::from(value.max(0))),
+        Some(StoredValue::Int64(value)) => Some(value.max(0)),
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(_) => return Ok(StoredValue::Null),
+        None => None,
+    };
+
+    let start = (start - 1).max(0) as usize;
+    let replacement_len = placing.chars().count();
+    let count = count
+        .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+        .unwrap_or(replacement_len);
+
+    let chars: Vec<char> = base.chars().collect();
+    let mut result = String::new();
+    result.extend(chars.iter().take(start));
+    result.push_str(&placing);
+    result.extend(chars.iter().skip(start.saturating_add(count)));
+    check_output_byte_size(result.len())?;
+    Ok(StoredValue::Text(result))
+}
+
+pub(super) fn eval_format_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+    if args.is_empty() {
+        return Ok(StoredValue::Null);
+    }
+
+    let format_string = match &args[0] {
+        StoredValue::Text(value) => value.clone(),
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => stored_value_to_string(other)?,
+    };
+    let format_args = &args[1..];
+    let mut next_arg_index = 0usize;
+    let mut out = String::with_capacity(format_string.len() + format_args.len() * 8);
+    let chars: Vec<char> = format_string.chars().collect();
+    let mut idx = 0usize;
+
+    while idx < chars.len() {
+        if chars[idx] != '%' {
+            out.push(chars[idx]);
+            idx += 1;
+            continue;
+        }
+
+        idx += 1;
+        if idx >= chars.len() {
+            return Err(Error::Other(
+                "unterminated format() type specifier".to_owned(),
+            ));
+        }
+        if chars[idx] == '%' {
+            out.push('%');
+            idx += 1;
+            continue;
+        }
+
+        let mut positional = None;
+        let positional_start = idx;
+        while idx < chars.len() && chars[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx < chars.len() && chars[idx] == '$' && idx > positional_start {
+            let argument_index: usize = chars[positional_start..idx]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .map_err(|_| Error::Other("invalid format() argument index".to_owned()))?;
+            if argument_index == 0 {
+                return Err(Error::Other(
+                    "format() argument index starts at 1".to_owned(),
+                ));
+            }
+            positional = Some(argument_index - 1);
+            idx += 1;
+        } else {
+            idx = positional_start;
+        }
+
+        let mut left_align = false;
+        if idx < chars.len() && chars[idx] == '-' {
+            left_align = true;
+            idx += 1;
+        }
+
+        let width_start = idx;
+        while idx < chars.len() && chars[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let width = if idx > width_start {
+            Some(
+                chars[width_start..idx]
+                    .iter()
+                    .collect::<String>()
+                    .parse::<usize>()
+                    .map_err(|_| Error::Other("invalid format() width".to_owned()))?,
+            )
+        } else {
+            None
+        };
+
+        if idx < chars.len() && chars[idx] == '.' {
+            return Err(format_specifier_error('.'));
+        }
+        if idx >= chars.len() {
+            return Err(Error::Other(
+                "unterminated format() type specifier".to_owned(),
+            ));
+        }
+
+        let specifier = chars[idx];
+        idx += 1;
+        if !matches!(specifier, 's' | 'I' | 'L') {
+            return Err(format_specifier_error(specifier));
+        }
+
+        let argument_index = match positional {
+            Some(value) => {
+                next_arg_index = value.saturating_add(1);
+                value
+            }
+            None => {
+                let value = next_arg_index;
+                next_arg_index += 1;
+                value
+            }
+        };
+        let argument = format_args
+            .get(argument_index)
+            .ok_or_else(|| Error::Other("too few arguments for format()".to_owned()))?;
+        let mut rendered = format_argument(argument, specifier)?;
+
+        if let Some(width) = width {
+            let rendered_len = rendered.chars().count();
+            if rendered_len < width {
+                let padding = " ".repeat(width - rendered_len);
+                if left_align {
+                    rendered.push_str(&padding);
+                } else {
+                    rendered = format!("{padding}{rendered}");
+                }
+            }
+        }
+
+        out.push_str(&rendered);
+        check_output_byte_size(out.len())?;
+    }
+
+    Ok(StoredValue::Text(out))
+}
