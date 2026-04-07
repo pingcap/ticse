@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use kvproto::{
     coprocessor::{KeyRange, Response},
     db9_coprocessor::{
-        Db9BinaryOp, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo,
-        Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type,
-        Db9TypeKind, Db9UnaryOp, Db9Value,
+        Db9BinaryOp, Db9ColumnRefExpr, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr,
+        Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo,
+        Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
     },
     kvrpcpb,
 };
@@ -1045,6 +1045,18 @@ fn test_db9_table(columns: &[Db9TypeKind]) -> Db9TableInfo {
 }
 
 #[cfg(test)]
+fn test_db9_named_table(columns: &[(&str, Db9TypeKind)]) -> Db9TableInfo {
+    let mut table = Db9TableInfo::default();
+    for (name, kind) in columns.iter() {
+        let mut column = kvproto::db9_coprocessor::Db9ColumnInfo::default();
+        column.set_name((*name).to_owned());
+        column.set_data_type(test_db9_type(*kind));
+        table.mut_columns().push(column);
+    }
+    table
+}
+
+#[cfg(test)]
 #[test]
 fn encode_response_row_allows_short_physical_rows() {
     let row = StoredRow {
@@ -1124,6 +1136,10 @@ fn timestamp_values_support_equality_and_ordering() {
 #[cfg(test)]
 #[test]
 fn schema_evolved_column_refs_evaluate_to_null() {
+    let table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("name", Db9TypeKind::Db9TypeKindText),
+    ]);
     let row = StoredRow {
         values: vec![StoredValue::Int64(7)],
     };
@@ -1134,12 +1150,16 @@ fn schema_evolved_column_refs_evaluate_to_null() {
     column_ref.set_column_name("name".to_owned());
     expr.set_column_ref(column_ref);
 
-    assert_eq!(eval_expr(&expr, &row).unwrap(), StoredValue::Null);
+    assert_eq!(eval_expr(&expr, &table, &row).unwrap(), StoredValue::Null);
 }
 
 #[cfg(test)]
 #[test]
 fn schema_evolved_missing_columns_work_in_filters() {
+    let table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("name", Db9TypeKind::Db9TypeKindText),
+    ]);
     let row = StoredRow {
         values: vec![StoredValue::Int64(7)],
     };
@@ -1156,7 +1176,30 @@ fn schema_evolved_missing_columns_work_in_filters() {
     is_null.set_expr(column_expr);
     filter.set_is_null(is_null);
 
-    assert!(row_matches_selection(&filter, &row).unwrap());
+    assert!(row_matches_selection(&filter, &table, &row).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn column_refs_follow_logical_table_mapping_before_wire_ordinal() {
+    let table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("name", Db9TypeKind::Db9TypeKindText),
+    ]);
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(7), StoredValue::Text("alice".to_owned())],
+    };
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut column_ref = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
+    column_ref.set_column_index(0);
+    column_ref.set_column_name("name".to_owned());
+    expr.set_column_ref(column_ref);
+
+    assert_eq!(
+        eval_expr(&expr, &table, &row).unwrap(),
+        StoredValue::Text("alice".to_owned())
+    );
 }
 
 #[cfg(test)]
@@ -1175,7 +1218,7 @@ fn abs_saturates_min_signed_values() {
     call.mut_args().push(arg);
 
     assert_eq!(
-        eval_function_call(&call, &row).unwrap(),
+        eval_function_call(&call, &test_db9_table(&[]), &row).unwrap(),
         StoredValue::Int64(i64::MAX)
     );
 }
@@ -1226,6 +1269,13 @@ fn find_column_type<'a>(table: &'a Db9TableInfo, column_name: &str) -> Result<&'
                 column_name
             ))
         })
+}
+
+fn find_column_index(table: &Db9TableInfo, column_name: &str) -> Option<usize> {
+    table
+        .get_columns()
+        .iter()
+        .position(|column| column.get_name() == column_name)
 }
 
 fn encoded_db9_value_len(encoded: &[u8], data_type: &Db9Type) -> Result<usize> {
@@ -1390,8 +1440,12 @@ fn build_table_row_key_from_index_entry(
     ))
 }
 
-fn row_matches_selection(selection: &Db9Expr, row: &StoredRow) -> Result<bool> {
-    match eval_expr(selection, row)?.as_sql_bool()? {
+fn row_matches_selection(
+    selection: &Db9Expr,
+    table: &Db9TableInfo,
+    row: &StoredRow,
+) -> Result<bool> {
+    match eval_expr(selection, table, row)?.as_sql_bool()? {
         Some(value) => Ok(value),
         None => Ok(false),
     }
@@ -1405,26 +1459,41 @@ fn project_row(request: &Db9DagRequest, row: &StoredRow) -> Result<Db9Row> {
     let values = request
         .get_projections()
         .iter()
-        .map(|projection| eval_expr(projection.get_expr(), row))
+        .map(|projection| eval_expr(projection.get_expr(), request.get_table(), row))
         .collect::<Result<Vec<_>>>()?;
     encode_projected_row(request.get_projections(), values)
 }
 
-fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
+fn resolve_column_ref(
+    table: &Db9TableInfo,
+    row: &StoredRow,
+    column_ref: &Db9ColumnRefExpr,
+) -> StoredValue {
+    let logical_index = find_column_index(table, column_ref.get_column_name())
+        .unwrap_or(column_ref.get_column_index() as usize);
+    row.values
+        .get(logical_index)
+        .cloned()
+        .unwrap_or(StoredValue::Null)
+}
+
+fn eval_expr(expr: &Db9Expr, table: &Db9TableInfo, row: &StoredRow) -> Result<StoredValue> {
     match expr.expr.as_ref() {
         Some(Db9Expr_oneof_expr::Constant(constant)) => {
             decode_wire_value(constant.get_value(), expr.get_return_type())
         }
-        Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => Ok(row
-            .values
-            .get(column_ref.get_column_index() as usize)
-            .cloned()
-            .unwrap_or(StoredValue::Null)),
-        Some(Db9Expr_oneof_expr::Binary(binary)) => {
-            eval_binary(binary.get_left(), binary.get_op(), binary.get_right(), row)
+        Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => {
+            Ok(resolve_column_ref(table, row, column_ref))
         }
+        Some(Db9Expr_oneof_expr::Binary(binary)) => eval_binary(
+            binary.get_left(),
+            binary.get_op(),
+            binary.get_right(),
+            table,
+            row,
+        ),
         Some(Db9Expr_oneof_expr::Unary(unary)) => {
-            let value = eval_expr(unary.get_operand(), row)?;
+            let value = eval_expr(unary.get_operand(), table, row)?;
             match unary.get_op() {
                 Db9UnaryOp::Db9UnaryOpNot => Ok(sql_bool(value.as_sql_bool()?.map(|value| !value))),
                 Db9UnaryOp::Db9UnaryOpNeg => match value {
@@ -1444,7 +1513,7 @@ fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
             }
         }
         Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
-            let value = eval_expr(is_null.get_expr(), row)?;
+            let value = eval_expr(is_null.get_expr(), table, row)?;
             let is_null_value = value.is_null();
             Ok(StoredValue::Boolean(if is_null.get_negated() {
                 !is_null_value
@@ -1455,16 +1524,20 @@ fn eval_expr(expr: &Db9Expr, row: &StoredRow) -> Result<StoredValue> {
         Some(Db9Expr_oneof_expr::Cast(_)) => Err(Error::Other(
             "DB9 cast pushdown is not implemented yet".to_owned(),
         )),
-        Some(Db9Expr_oneof_expr::FuncCall(func_call)) => eval_function_call(func_call, row),
+        Some(Db9Expr_oneof_expr::FuncCall(func_call)) => eval_function_call(func_call, table, row),
         None => Err(Error::Other("DB9 expression is missing payload".to_owned())),
     }
 }
 
-fn eval_function_call(func_call: &Db9FuncCallExpr, row: &StoredRow) -> Result<StoredValue> {
+fn eval_function_call(
+    func_call: &Db9FuncCallExpr,
+    table: &Db9TableInfo,
+    row: &StoredRow,
+) -> Result<StoredValue> {
     let args = func_call
         .get_args()
         .iter()
-        .map(|arg| eval_expr(arg, row))
+        .map(|arg| eval_expr(arg, table, row))
         .collect::<Result<Vec<_>>>()?;
     let function_name = func_call.get_function_name().to_ascii_lowercase();
 
@@ -1538,10 +1611,11 @@ fn eval_binary(
     left: &Db9Expr,
     op: Db9BinaryOp,
     right: &Db9Expr,
+    table: &Db9TableInfo,
     row: &StoredRow,
 ) -> Result<StoredValue> {
-    let left = eval_expr(left, row)?;
-    let right = eval_expr(right, row)?;
+    let left = eval_expr(left, table, row)?;
+    let right = eval_expr(right, table, row)?;
 
     let result = match op {
         Db9BinaryOp::Db9BinaryOpEq => sql_bool(values_equal(&left, &right)?),
@@ -1950,7 +2024,9 @@ where
             }
             self.apply_exec_stats(&out);
 
-            if self.req.has_selection() && !row_matches_selection(self.req.get_selection(), &row)? {
+            if self.req.has_selection()
+                && !row_matches_selection(self.req.get_selection(), self.req.get_table(), &row)?
+            {
                 apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
