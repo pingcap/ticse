@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    net::TcpListener,
     sync::Arc,
     time::Duration,
 };
@@ -107,6 +108,21 @@ fn it_works() {
     client.verify_data_with_ref_store();
 
     cluster.stop();
+}
+
+#[test]
+fn test_node_id_allocator_rejects_busy_tikv_worker_port() {
+    test_util::init_log_for_test();
+    let (node_id, _worker_listener) = (0u16..4000)
+        .find_map(|node_id| {
+            let worker_listener = TcpListener::bind(("127.0.0.1", 17000 + node_id)).ok()?;
+            let _server_listener = TcpListener::bind(("127.0.0.1", 21000 + node_id)).ok()?;
+            let _status_listener = TcpListener::bind(("127.0.0.1", 25000 + node_id)).ok()?;
+            Some((node_id, worker_listener))
+        })
+        .expect("should find a node id with free test ports");
+
+    assert!(!super::are_ports_available_for_node_id(node_id));
 }
 
 #[rstest::rstest]
