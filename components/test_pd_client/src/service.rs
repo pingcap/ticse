@@ -197,6 +197,7 @@ impl PdMocker for Service {
             query_stats: req.get_query_stats().clone(),
             approximate_size: req.get_approximate_size(),
             approximate_keys: req.get_approximate_keys(),
+            approximate_kv_size: req.get_approximate_kv_size(),
             last_report_ts: UnixSecs::from(req.get_interval().get_start_timestamp()),
             cpu_usage: req.get_cpu_usage(),
             ..Default::default()
