@@ -3695,7 +3695,7 @@ mod tests {
     }
 
     #[test]
-    fn test_db9_index_scan_missing_source_region_row_fails_closed() {
+    fn test_db9_index_scan_missing_row_fails_closed() {
         let db_id = 35;
         let table_id = 45;
         let index_id = 9;
@@ -3746,13 +3746,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error()
-                .contains("DB9 index scan source-region row fetch returned no row"),
-            "unexpected other_error: {}",
-            resp.get_other_error()
-        );
-        assert!(
-            resp.get_other_error()
-                .contains("cross-region row fetch is unsupported"),
+                .contains("DB9 index scan row fetch returned no row"),
             "unexpected other_error: {}",
             resp.get_other_error()
         );

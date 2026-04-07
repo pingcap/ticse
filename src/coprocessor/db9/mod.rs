@@ -50,9 +50,8 @@ const INDEX_ENTRY_PK_SENTINEL: &[u8] = &[0x01];
 const INDEX_SCAN_ROW_FETCH_REQUIRED: &str = "DB9 index scan requires row fetch for the engine MVP";
 const INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY: &str =
     "DB9 index scan row fetch only supports plain local SI requests";
-const INDEX_SCAN_CROSS_REGION_UNSUPPORTED: &str =
-    "DB9 index scan does not support cross-region row fetch";
-const INDEX_SCAN_SOURCE_REGION_ROW_FETCH_FAILED: &str = "DB9 index scan source-region row fetch returned no row; cross-region row fetch is unsupported and inconsistent index entries are not distinguished";
+const INDEX_SCAN_ROW_FETCH_FAILED: &str =
+    "DB9 index scan row fetch returned no row; inconsistent index entries are not distinguished";
 const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MVP";
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
@@ -368,7 +367,7 @@ where
             let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
                 .unwrap_or_default();
             Error::Other(format!(
-                "{INDEX_SCAN_SOURCE_REGION_ROW_FETCH_FAILED}; db_id={} table_id={} index_id={} index_key={} index_value={} pk_bytes={} row_key={} snapshot_row_key={}",
+                "{INDEX_SCAN_ROW_FETCH_FAILED}; db_id={} table_id={} index_id={} index_key={} index_value={} pk_bytes={} row_key={} snapshot_row_key={}",
                 self.req.get_db_id(),
                 self.req.get_table().get_table_id(),
                 self.req.get_scan().get_index_id(),
@@ -434,19 +433,7 @@ where
         FindRegionResult::Found {
             region,
             role: StateRole::Leader,
-        } => {
-            if let Some(original_region_id) = accessor.get_original_region_id() {
-                if region.get_id() != original_region_id {
-                    return Err(Error::Other(format!(
-                        "{INDEX_SCAN_CROSS_REGION_UNSUPPORTED}: original_region_id={} target_region_id={} row_key={}",
-                        original_region_id,
-                        region.get_id(),
-                        hex::encode(table_row_key),
-                    )));
-                }
-            }
-            region
-        }
+        } => region,
         FindRegionResult::Found { region, role } => {
             return Err(Error::Other(format!(
                 "DB9 row fetch requires local leader region access for row_key={}, found role {:?} in region {}",
@@ -972,8 +959,10 @@ fn row_fetch_prefers_local_store_before_region_storage() {
 
 #[cfg(test)]
 #[test]
-fn row_fetch_rejects_cross_region_storage_accessor() {
+fn row_fetch_allows_cross_region_storage_accessor() {
     let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let mut data = std::collections::BTreeMap::new();
+    data.insert(Key::from_raw(&raw_key), b"row".to_vec());
     let accessor = FixtureRegionStorageAccessor {
         raw_key: raw_key.clone(),
         region: kvproto::metapb::Region {
@@ -981,17 +970,14 @@ fn row_fetch_rejects_cross_region_storage_accessor() {
             ..Default::default()
         },
         original_region_id: Some(7),
-        data: Default::default(),
+        data,
     };
 
-    let err = futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key))
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("DB9 index scan does not support cross-region row fetch"),
-        "unexpected err: {}",
-        err
-    );
+    let (snapshot_row_key, row_bytes) =
+        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key)).unwrap();
+
+    assert_eq!(snapshot_row_key, raw_key);
+    assert_eq!(row_bytes, Some(b"row".to_vec()));
 }
 
 #[cfg(test)]
