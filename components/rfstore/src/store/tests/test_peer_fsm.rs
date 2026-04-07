@@ -568,6 +568,7 @@ fn test_half_split_region() {
             "pd",
         );
 
+        // A split key is found,
         wait_for_task_completion(&pd_scheduler);
         rx.recv_timeout(Duration::from_secs(1))
             .expect("expected split task scheduled");
@@ -688,6 +689,7 @@ fn test_half_split_region() {
         fsm.peer.mut_store().shard_meta = Some(invalid_meta);
 
         let inflight = ResolveTxnFileLocksTask {
+            tag: fsm.peer.tag(),
             region_id: region.get_id(),
             source: ResolveSource::HalfSplit,
             locks: Vec::new(),
