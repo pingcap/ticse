@@ -14,21 +14,11 @@ use tikv_client::{
 };
 use tikv_util::{box_try, error, info, time::Instant, warn, worker::Runnable};
 use tokio::runtime::{Builder, Runtime};
+use txn_types::TimeStamp;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
-
-struct FinishInFlightRegion {
-    scheduler: TxnFileLockResolveScheduler,
-    region_id: u64,
-}
-
-impl Drop for FinishInFlightRegion {
-    fn drop(&mut self) {
-        self.scheduler.finish(self.region_id);
-    }
-}
 
 /// Background runner that reuses the normal online resolve-lock path.
 pub(crate) struct TxnFileLockResolverRunner {
@@ -129,22 +119,24 @@ impl Runnable for TxnFileLockResolverRunner {
         let tag = format!("[region {}]", task.region_id);
         let source = task.source;
         let total_locks = task.locks.len();
+        let physical_now = TimeStamp::physical_now();
         let min_age_ms = task
             .locks
             .iter()
-            .map(|lock| lock.get_duration_to_last_update_ms())
+            .map(|lock| {
+                physical_now.saturating_sub(TimeStamp::new(lock.get_lock_version()).physical())
+            })
             .min()
             .unwrap_or(0);
         let max_age_ms = task
             .locks
             .iter()
-            .map(|lock| lock.get_duration_to_last_update_ms())
+            .map(|lock| {
+                physical_now.saturating_sub(TimeStamp::new(lock.get_lock_version()).physical())
+            })
             .max()
             .unwrap_or(0);
-        let guard = FinishInFlightRegion {
-            scheduler: self.scheduler.clone(),
-            region_id: task.region_id,
-        };
+        let guard = self.scheduler.finish_guard(task.region_id);
 
         match self.resolve_task(task) {
             Ok(live_locks) => {

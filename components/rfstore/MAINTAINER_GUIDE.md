@@ -593,6 +593,10 @@ Interaction with split and merge.
   old txn file locks before asking PD for split ids.
 - Active resolve reconstructs `LockInfo` from `TxnFileLocks` by using the first
   split key only for region routing; it does not need the original txn-file key.
+- A threshold value of `0` disables active resolve entirely; non-zero means
+  active resolve is enabled online without restarting the worker.
+- Lock age is always derived from `LockInfo.lock_version`, not from
+  `duration_to_last_update_ms`.
 - Scheduling is deduplicated per region so repeated split checks do not flood
   the resolver worker.
 - Merge preparation is rejected when txn file locks exist.
@@ -944,7 +948,8 @@ Split and merge behavior.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
 - `txn_file_lock_active_resolve_threshold` gates when split-time txn-file locks
-  are old enough for best-effort active resolve.
+  are old enough for best-effort active resolve; `0` disables it and the
+  default is `30s`.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.

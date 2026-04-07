@@ -16,5 +16,8 @@ pub use self::{
     pd::{FlowStatsReporter, HeartbeatTask, PdRunner, PdTask},
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
-    txn_file_lock_resolve::{ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveScheduler},
+    txn_file_lock_resolve::{
+        ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveGuard,
+        TxnFileLockResolveScheduler,
+    },
 };
