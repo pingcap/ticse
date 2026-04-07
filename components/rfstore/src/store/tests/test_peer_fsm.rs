@@ -545,6 +545,40 @@ fn test_half_split_region() {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Buckets with length > 2 => split task scheduled
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        let mut bucket_stats = pd_client::BucketStat::default();
+        let mut meta = pd_client::BucketMeta::default();
+        meta.keys = vec![
+            tikv_util::codec::bytes::encode_bytes(b"k0"),
+            tikv_util::codec::bytes::encode_bytes(b"k1"),
+            tikv_util::codec::bytes::encode_bytes(b"k2"),
+            tikv_util::codec::bytes::encode_bytes(b"k3"),
+        ];
+        bucket_stats.meta = Arc::new(meta);
+
+        fsm.peer.buckets = Some(bucket_stats);
+        fsm.peer.mut_store().shard_meta = Some(base_meta.clone());
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
+            region.get_region_epoch().clone(),
+            CheckPolicy::Usekey,
+            "pd",
+        );
+
+        wait_for_task_completion(&pd_scheduler);
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("expected split task scheduled");
+        assert_eq!(rx.len(), 0, "expected only one PD split task");
+        assert!(matches!(
+            resolve_receiver.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
     // SCENARIO: Old txn file lock => PD split skipped and resolve task scheduled
     // ─────────────────────────────────────────────────────────────────────────────
     {
