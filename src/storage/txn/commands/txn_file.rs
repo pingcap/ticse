@@ -44,86 +44,32 @@ use crate::storage::{
 
 const TXN_FILE_LOCK_LIMIT_REACHED_REASON: &str = "txn file lock limit reached";
 
-pub(crate) enum TxnFileLockLimitRejectStage {
-    BuildFastPath,
-    ProcessPrewrite,
-}
-
-impl TxnFileLockLimitRejectStage {
-    fn metric(&self) -> crate::storage::metrics::TxnFilePrewriteRejectStage {
-        match self {
-            Self::BuildFastPath => {
-                crate::storage::metrics::TxnFilePrewriteRejectStage::build_fast_path
-            }
-            Self::ProcessPrewrite => {
-                crate::storage::metrics::TxnFilePrewriteRejectStage::process_prewrite
-            }
-        }
-    }
-
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::BuildFastPath => "build_fast_path",
-            Self::ProcessPrewrite => "process_prewrite",
-        }
-    }
-}
-
-pub(crate) fn rejected_new_txn_file_prewrite_lock_count(
-    lock_txn_files: &[TxnFile],
-    threshold: usize,
+pub(crate) fn reject_new_txn_file_prewrite_by_lock_limit(
     start_ts: u64,
-) -> Option<usize> {
-    let visible_lock_count = lock_txn_files.len();
-    if visible_lock_count < threshold {
-        return None;
-    }
-    if lock_txn_files
-        .iter()
-        .any(|txn_file| txn_file.start_ts() == start_ts)
+    region_id: u64,
+    visible_lock_txn_files: &[TxnFile],
+    threshold: usize,
+) -> Option<kv::Error> {
+    let visible_lock_count = visible_lock_txn_files.len();
+    if visible_lock_count < threshold
+        || visible_lock_txn_files
+            .iter()
+            .any(|txn_file| txn_file.start_ts() == start_ts)
     {
         return None;
     }
-    Some(visible_lock_count)
-}
 
-pub(crate) fn rejected_new_txn_file_prewrite_fast_path(
-    cmd: &Command,
-    lock_txn_files: &[TxnFile],
-    threshold: usize,
-) -> Option<(u64 /* start_ts */, usize /* visible_lock_count */)> {
-    let Command::Prewrite(req) = cmd else {
-        return None;
-    };
-    if !req.mutations.is_empty() {
-        return None;
-    }
-    let start_ts = req.start_ts.into_inner();
-    rejected_new_txn_file_prewrite_lock_count(lock_txn_files, threshold, start_ts)
-        .map(|visible_lock_count| (start_ts, visible_lock_count))
-}
-
-pub(crate) fn txn_file_lock_limit_error(
-    stage: TxnFileLockLimitRejectStage,
-    region_id: u64,
-    start_ts: u64,
-    visible_lock_count: usize,
-    threshold: usize,
-) -> kv::Error {
-    crate::storage::metrics::TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER_VEC
-        .get(stage.metric())
-        .inc();
+    crate::storage::metrics::TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER.inc();
     debug!("reject txn-file prewrite by lock limit";
         "region_id" => region_id,
         "start_ts" => start_ts,
         "visible_lock_count" => visible_lock_count,
         "threshold" => threshold,
-        "check_stage" => stage.as_str(),
     );
     let mut err = errorpb::Error::default();
     err.mut_server_is_busy()
         .set_reason(TXN_FILE_LOCK_LIMIT_REACHED_REASON.to_owned());
-    kv::ErrorInner::Request(err).into()
+    Some(kv::ErrorInner::Request(err).into())
 }
 
 enum TxnFileLockMergeResult {
@@ -134,13 +80,14 @@ enum TxnFileLockMergeResult {
 
 pub struct TxnFileCommand {
     pub txn_file_ref: TxnFileRef,
-    max_txn_file_locks_per_region: usize,
     modified: bool,
     pub lock_prefix: Option<txn_types::Lock>,
     // `txn_file` represents the request data from command. Get existed locks from
     // `SnapAccess::get_lock_txn_file()`.
     pub txn_file: TxnFile,
     pub inner_cmd: Option<Box<Command>>,
+
+    max_txn_file_locks_per_region: usize,
 }
 
 impl TxnFileCommand {
@@ -163,11 +110,11 @@ impl TxnFileCommand {
         );
         Command::TxnFile(TxnFileCommand {
             inner_cmd: Some(Box::new(inner_cmd)),
-            max_txn_file_locks_per_region,
             modified: false,
             txn_file_ref,
             lock_prefix,
             txn_file,
+            max_txn_file_locks_per_region,
         })
     }
 
@@ -492,19 +439,13 @@ impl TxnFileCommand {
             info!("process_prewrite: ignore duplicated prewrite"; "start_ts" => self.ts());
         } else {
             if matches!(merge_result, TxnFileLockMergeResult::NotFound) {
-                if let Some(visible_lock_count) = rejected_new_txn_file_prewrite_lock_count(
+                if let Some(err) = reject_new_txn_file_prewrite_by_lock_limit(
+                    self.txn_file.start_ts(),
+                    self.txn_file.id().shard_id,
                     snap_access.get_lock_txn_files(),
                     self.max_txn_file_locks_per_region,
-                    self.txn_file.start_ts(),
                 ) {
-                    return Err(txn_file_lock_limit_error(
-                        TxnFileLockLimitRejectStage::ProcessPrewrite,
-                        self.txn_file.id().shard_id,
-                        self.txn_file.start_ts(),
-                        visible_lock_count,
-                        self.max_txn_file_locks_per_region,
-                    )
-                    .into());
+                    return Err(err.into());
                 }
             }
             if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
@@ -1217,15 +1158,24 @@ pub(crate) fn command_chunks_to_load(cmd: &Command) -> &[u64] {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use bytes::Bytes;
-    use kvengine::table::{
-        InnerKey,
-        txn_file::{TxnCtx, TxnFile, TxnFileId},
+    use kvengine::{
+        GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch, dfs,
+        dfs::FileType,
+        table::{
+            InnerKey, TxnChunkBuilder,
+            txn_file::{OP_PUT, TxnCtx, TxnFile, TxnFileId},
+        },
+        test_engine::{ApplyTask, TestEngine, new_test_engine},
     };
-    use kvproto::kvrpcpb::{AssertionLevel, Context};
-    use txn_types::{Key, Mutation, TimeStamp};
+    use kvenginepb::TxnFileRefs;
+    use tikv_util::mpsc;
 
     use super::*;
+
+    static NEXT_TEST_TXN_CHUNK_ID: AtomicU64 = AtomicU64::new(1_000_000);
 
     fn new_test_lock_txn_file(start_ts: u64) -> TxnFile {
         let txn_ctx = TxnCtx::new(
@@ -1238,71 +1188,234 @@ mod tests {
         TxnFile::new(TxnFileId::new(1, 1, start_ts), vec![], txn_ctx).unwrap()
     }
 
-    fn new_txn_file_prewrite_cmd(start_ts: u64, mutations: Vec<Mutation>) -> Command {
-        Prewrite::new(
-            mutations,
-            b"pk".to_vec(),
+    fn make_test_lock_prefix(primary: Vec<u8>, start_ts: u64, min_commit_ts: u64) -> Vec<u8> {
+        let mut lock = txn_types::Lock::new(
+            LockType::Put,
+            primary,
             start_ts.into(),
-            0,
-            false,
-            0,
-            TimeStamp::default(),
-            TimeStamp::default(),
+            3000,
             None,
-            false,
-            AssertionLevel::Off,
-            vec![1],
-            Context::default(),
-        )
-        .cmd
+            TimeStamp::zero(),
+            100,
+            min_commit_ts.into(),
+        );
+        lock.is_txn_file = true;
+        lock.to_bytes()
+    }
+
+    fn write_test_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) {
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        applier_tx.send(ApplyTask::new_wb(wb, result_tx)).unwrap();
+        result_rx.recv().unwrap().unwrap();
+    }
+
+    fn build_test_txn_chunk(engine: &TestEngine, start: usize, end: usize) -> u64 {
+        let chunk_id = NEXT_TEST_TXN_CHUNK_ID.fetch_add(1, Ordering::Relaxed);
+        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        for i in start..end {
+            let key = engine.key_builder().i_to_key(i);
+            chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, &key);
+        }
+
+        let mut buf = vec![];
+        chunk_builder.finish(&mut buf);
+        let runtime = engine.fs.get_runtime();
+        let fs = engine.fs.clone();
+        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+        runtime
+            .block_on(fs.create(chunk_id, buf.into(), opts))
+            .unwrap();
+        engine
+            .get_txn_chunk_manager()
+            .prepare(chunk_id, None)
+            .unwrap();
+        chunk_id
+    }
+
+    fn build_test_txn_file(
+        engine: &TestEngine,
+        start_ts: u64,
+        chunk_ranges: &[(usize, usize)],
+        lock_val_prefix: Vec<u8>,
+        lower_bound: InnerKey<'_>,
+        upper_bound: InnerKey<'_>,
+    ) -> TxnFile {
+        let txn_chunk_manager = engine.get_txn_chunk_manager();
+        let chunks = chunk_ranges
+            .iter()
+            .map(|&(start, end)| {
+                let chunk_id = build_test_txn_chunk(engine, start, end);
+                txn_chunk_manager.get(chunk_id).unwrap()
+            })
+            .collect();
+        let txn_ctx = TxnCtx::new(
+            Bytes::new(),
+            lock_val_prefix.into(),
+            0,
+            lower_bound,
+            upper_bound,
+        );
+        TxnFile::new(TxnFileId::new(1, 1, start_ts), chunks, txn_ctx).unwrap()
+    }
+
+    fn apply_lock_txn_file(txn_file: &TxnFile, applier_tx: &mpsc::Sender<ApplyTask>) {
+        let mut txn_file_refs = TxnFileRefs::new();
+        txn_file_refs
+            .mut_txn_file_refs()
+            .push(txn_file.to_txn_file_ref(None).unwrap());
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
+        write_test_data(wb, applier_tx);
+    }
+
+    fn new_test_txn_file_command(txn_file: TxnFile) -> TxnFileCommand {
+        TxnFileCommand {
+            txn_file_ref: txn_file.to_txn_file_ref(None).unwrap(),
+            modified: false,
+            lock_prefix: None,
+            txn_file,
+            inner_cmd: None,
+            max_txn_file_locks_per_region: usize::MAX,
+        }
     }
 
     #[test]
-    fn test_txn_file_lock_limit_fast_path_helper() {
+    fn test_reject_new_txn_file_prewrite_by_lock_limit() {
         let existing_locks = vec![new_test_lock_txn_file(10)];
 
+        assert!(reject_new_txn_file_prewrite_by_lock_limit(20, 1, &existing_locks, 1).is_some());
+        assert!(reject_new_txn_file_prewrite_by_lock_limit(10, 1, &existing_locks, 1).is_none());
+        assert!(reject_new_txn_file_prewrite_by_lock_limit(20, 1, &existing_locks, 2).is_none());
+        assert!(reject_new_txn_file_prewrite_by_lock_limit(20, 1, &[], 0).is_some());
+    }
+
+    #[test]
+    fn test_try_merge_txn_file_locks_not_found() {
+        let (engine, _tx) = new_test_engine();
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let txn_file = build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            make_test_lock_prefix(primary, 42, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut cmd = new_test_txn_file_command(txn_file);
+        let snap = engine.get_snap_access(1).unwrap();
+
+        assert!(matches!(
+            cmd.try_merge_txn_file_locks(&snap).unwrap(),
+            TxnFileLockMergeResult::NotFound
+        ));
+    }
+
+    #[test]
+    fn test_try_merge_txn_file_locks_found_equal() {
+        let (engine, tx) = new_test_engine();
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let txn_file = build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            make_test_lock_prefix(primary, 42, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        apply_lock_txn_file(&txn_file, &tx);
+
+        let mut cmd = new_test_txn_file_command(txn_file.clone());
+        let snap = engine.get_snap_access(1).unwrap();
+
+        assert!(matches!(
+            cmd.try_merge_txn_file_locks(&snap).unwrap(),
+            TxnFileLockMergeResult::FoundEqual
+        ));
+        assert_eq!(cmd.txn_file.chunk_ids(), txn_file.chunk_ids());
+    }
+
+    #[test]
+    fn test_try_merge_txn_file_locks_found_updated() {
+        let (engine, tx) = new_test_engine();
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let request_lock_prefix = make_test_lock_prefix(primary.clone(), 42, 43);
+        let existing_lock_prefix = make_test_lock_prefix(primary, 42, 88);
+        let existing_txn_file = build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            existing_lock_prefix.clone(),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        apply_lock_txn_file(&existing_txn_file, &tx);
+
+        let request_txn_file = build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20), (20, 30)],
+            request_lock_prefix,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let expected_chunk_ids = request_txn_file.chunk_ids();
+        let mut cmd = new_test_txn_file_command(request_txn_file);
+        let snap = engine.get_snap_access(1).unwrap();
+
+        assert!(matches!(
+            cmd.try_merge_txn_file_locks(&snap).unwrap(),
+            TxnFileLockMergeResult::FoundUpdated
+        ));
+        assert_eq!(cmd.txn_file.chunk_ids(), expected_chunk_ids);
         assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(20, vec![]),
-                &existing_locks,
-                1,
-            ),
-            Some((20, 1))
+            cmd.txn_file_ref.get_chunk_ids(),
+            expected_chunk_ids.as_slice()
         );
         assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(10, vec![]),
-                &existing_locks,
-                1,
-            ),
-            None
+            cmd.txn_file.get_lock_val_prefix(),
+            existing_lock_prefix.as_slice()
         );
         assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(20, vec![]),
-                &existing_locks,
-                2,
-            ),
-            None
+            cmd.txn_file_ref.get_lock_val_prefix(),
+            existing_lock_prefix.as_slice()
         );
-        assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(
-                    20,
-                    vec![Mutation::make_put(Key::from_raw(b"k"), b"v".to_vec())],
-                ),
-                &existing_locks,
-                1,
-            ),
-            None
+    }
+
+    #[test]
+    fn test_try_merge_txn_file_locks_rejects_unexpected_mismatch() {
+        let (engine, tx) = new_test_engine();
+        let primary = engine.key_builder().i_to_outer_key(10);
+        let existing_txn_file = build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            make_test_lock_prefix(primary.clone(), 42, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
         );
-        assert_eq!(
-            rejected_new_txn_file_prewrite_fast_path(
-                &new_txn_file_prewrite_cmd(20, vec![]),
-                &[],
-                0,
-            ),
-            Some((20, 0))
+        apply_lock_txn_file(&existing_txn_file, &tx);
+
+        let mismatched_lower_bound_key = engine.key_builder().i_to_key(15);
+        let mismatched_lower_bound = InnerKey::from_outer_key(&mismatched_lower_bound_key);
+        let request_txn_file = build_test_txn_file(
+            &engine,
+            42,
+            &[(10, 20)],
+            make_test_lock_prefix(primary, 42, 43),
+            mismatched_lower_bound,
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut cmd = new_test_txn_file_command(request_txn_file);
+        let snap = engine.get_snap_access(1).unwrap();
+        let err = match cmd.try_merge_txn_file_locks(&snap) {
+            Ok(_) => panic!("expected mismatch error"),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string()
+                .contains("unexpected txn file locks of same transaction")
         );
     }
 }
