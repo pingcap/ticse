@@ -94,13 +94,16 @@ impl TxnFileLockResolveScheduler {
         self.inflight_regions.contains(&region_id)
     }
 
-    /// Returns `Ok(true)` if the task was scheduled, `Ok(false)` if the region
-    /// already has an in-flight task, and an error when the worker is full or
-    /// stopped.
+    /// Returns `Ok(true)` if the task was scheduled, `Ok(false)` if the task is
+    /// empty or the region already has an in-flight task, and an error when
+    /// the worker is full or stopped.
     pub fn schedule(
         &self,
         task: ResolveTxnFileLocksTask,
     ) -> Result<bool, ScheduleError<ResolveTxnFileLocksTask>> {
+        if task.locks.is_empty() {
+            return Ok(false);
+        }
         if !self.inflight_regions.insert(task.region_id) {
             return Ok(false);
         }
