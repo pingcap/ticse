@@ -77,10 +77,6 @@ impl TxnFileLockResolverRunner {
     }
 
     fn resolve_task(&mut self, task: ResolveTxnFileLocksTask) -> Result<usize> {
-        let total_locks = task.locks.len();
-        if total_locks == 0 {
-            return Ok(0);
-        }
         self.ensure_txn_client()?;
 
         let client_locks = task
@@ -107,27 +103,26 @@ impl Runnable for TxnFileLockResolverRunner {
     type Task = ResolveTxnFileLocksTask;
 
     fn run(&mut self, task: Self::Task) {
+        if task.locks.is_empty() {
+            return;
+        }
+
         let start = Instant::now_coarse();
         let tag = task.tag;
         let source = task.source;
         let total_locks = task.locks.len();
         let physical_now = TimeStamp::physical_now();
-        let min_age_ms = task
-            .locks
-            .iter()
-            .map(|lock| {
-                physical_now.saturating_sub(TimeStamp::new(lock.get_lock_version()).physical())
-            })
-            .min()
-            .unwrap_or(0);
-        let max_age_ms = task
-            .locks
-            .iter()
-            .map(|lock| {
-                physical_now.saturating_sub(TimeStamp::new(lock.get_lock_version()).physical())
-            })
-            .max()
-            .unwrap_or(0);
+        let (first_lock, other_locks) = task.locks.split_first().unwrap();
+        let first_age_ms =
+            physical_now.saturating_sub(TimeStamp::new(first_lock.get_lock_version()).physical());
+        let (min_age_ms, max_age_ms) = other_locks.iter().fold(
+            (first_age_ms, first_age_ms),
+            |(min_age_ms, max_age_ms), lock| {
+                let age_ms =
+                    physical_now.saturating_sub(TimeStamp::new(lock.get_lock_version()).physical());
+                (min_age_ms.min(age_ms), max_age_ms.max(age_ms))
+            },
+        );
         let guard = self.scheduler.finish_guard(task.region_id);
 
         match self.resolve_task(task) {
@@ -136,10 +131,10 @@ impl Runnable for TxnFileLockResolverRunner {
                 TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
                     .with_label_values(&["resolved"])
                     .inc_by(resolved_locks as u64);
-                TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-                    .with_label_values(&["live"])
-                    .inc_by(live_locks as u64);
                 if live_locks > 0 {
+                    TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+                        .with_label_values(&["live"])
+                        .inc_by(live_locks as u64);
                     warn!("{} active resolve txn file locks completed with live locks", tag;
                         "source" => source.as_str(),
                         "total_locks" => total_locks,

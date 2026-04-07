@@ -3245,7 +3245,6 @@ impl<'a> PeerMsgHandler<'a> {
                 Self::record_txn_file_active_resolve_schedule(source, "scheduled");
                 info!("{} active resolve txn file locks scheduled", tag;
                     "source" => source.as_str(),
-                    "region_id" => region_id,
                     "eligible_locks" => lock_count,
                     "min_age_ms" => min_age_ms,
                     "max_age_ms" => max_age_ms,
@@ -3255,23 +3254,20 @@ impl<'a> PeerMsgHandler<'a> {
                 Self::record_txn_file_active_resolve_schedule(source, "deduped");
                 debug!("{} active resolve txn file locks deduped", tag;
                     "source" => source.as_str(),
-                    "region_id" => region_id,
                     "eligible_locks" => lock_count,
                 );
             }
-            Err(ScheduleError::Full(task)) => {
+            Err(ScheduleError::Full(_task)) => {
                 Self::record_txn_file_active_resolve_schedule(source, "full");
                 warn!("{} active resolve txn file locks worker is full", tag;
                     "source" => source.as_str(),
-                    "region_id" => task.region_id,
                     "eligible_locks" => lock_count,
                 );
             }
-            Err(ScheduleError::Stopped(task)) => {
+            Err(ScheduleError::Stopped(_task)) => {
                 Self::record_txn_file_active_resolve_schedule(source, "stopped");
                 warn!("{} active resolve txn file locks worker is stopped", tag;
                     "source" => source.as_str(),
-                    "region_id" => task.region_id,
                     "eligible_locks" => lock_count,
                 );
             }
