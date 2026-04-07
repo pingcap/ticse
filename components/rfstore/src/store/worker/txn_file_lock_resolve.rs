@@ -6,6 +6,8 @@ use dashmap::DashSet;
 use kvproto::kvrpcpb;
 use tikv_util::worker::{ScheduleError, Scheduler};
 
+use crate::store::PeerTag;
+
 /// The leader-local split entry point that triggered active txn-file lock
 /// resolution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +37,7 @@ impl fmt::Display for ResolveSource {
 /// split path.
 #[derive(Debug)]
 pub struct ResolveTxnFileLocksTask {
+    pub tag: PeerTag,
     pub region_id: u64,
     pub source: ResolveSource,
     pub locks: Vec<kvrpcpb::LockInfo>,
@@ -44,7 +47,8 @@ impl fmt::Display for ResolveTxnFileLocksTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "resolve txn file locks [region={}, source={}, locks={}]",
+            "resolve txn file locks [tag={}, region={}, source={}, locks={}]",
+            self.tag,
             self.region_id,
             self.source,
             self.locks.len()

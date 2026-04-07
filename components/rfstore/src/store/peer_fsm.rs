@@ -3230,6 +3230,7 @@ impl<'a> PeerMsgHandler<'a> {
             max_age_ms = max_age_ms.max(age_ms);
         }
         let task = ResolveTxnFileLocksTask {
+            tag,
             region_id,
             source,
             locks,
