@@ -59,6 +59,18 @@ pub struct TxnFileLockResolveScheduler {
     inflight_regions: Arc<DashSet<u64>>,
 }
 
+#[must_use]
+pub struct TxnFileLockResolveGuard {
+    scheduler: TxnFileLockResolveScheduler,
+    region_id: u64,
+}
+
+impl Drop for TxnFileLockResolveGuard {
+    fn drop(&mut self) {
+        self.scheduler.finish(self.region_id);
+    }
+}
+
 impl TxnFileLockResolveScheduler {
     pub fn new(scheduler: Scheduler<ResolveTxnFileLocksTask>) -> Self {
         Self {
@@ -105,5 +117,12 @@ impl TxnFileLockResolveScheduler {
 
     pub fn finish(&self, region_id: u64) {
         self.inflight_regions.remove(&region_id);
+    }
+
+    pub fn finish_guard(&self, region_id: u64) -> TxnFileLockResolveGuard {
+        TxnFileLockResolveGuard {
+            scheduler: self.clone(),
+            region_id,
+        }
     }
 }

@@ -140,13 +140,15 @@ If txn file locks exist:
 
 Active resolve is best-effort cleanup for the next retry. It must not turn the current split attempt into a synchronous resolve-lock RPC path.
 
-#### 3. Use lock age derived from `start_ts`
+#### 3. Use lock age derived from `LockInfo.lock_version`
 
-`TxnFileLocks` does not store a real "last update" timestamp. The only timestamp it reliably carries is `start_ts`.
+`TxnFileLocks` does not store a real "last update" timestamp. The only stable
+timestamp it carries is `start_ts`, which becomes `LockInfo.lock_version` after
+reconstruction.
 
 Eligibility should therefore be:
 
-- `lock_age_ms = TimeStamp::physical_now().saturating_sub(TimeStamp::new(start_ts).physical())`
+- `lock_age_ms = TimeStamp::physical_now().saturating_sub(TimeStamp::new(lock_version).physical())`
 - resolve when `lock_age_ms >= threshold`
 
 This age is heuristic, but that is acceptable because it only decides whether to enqueue background work. Correctness still comes from the normal resolve-lock protocol:
@@ -221,12 +223,12 @@ The scheduler wrapper still performs schedule-time dedup for correctness, but th
 Add one rfstore config field in `components/rfstore/src/store/config.rs`:
 
 - `txn_file_lock_active_resolve_threshold: ReadableDuration`
-- default: `15s`
+- default: `30s`
 
 Behavior:
 
-- `0s` means "eligible immediately"
-- no separate enable/disable knob is needed in the first version
+- `0s` disables active resolve
+- non-zero keeps live-toggle behavior without restarting the worker
 
 This field belongs in rfstore config because the decision is made in leader-local split code. It should be read through the existing `VersionTrack<Config>` path, so online config updates naturally affect future split attempts without restarting the worker.
 
@@ -295,8 +297,7 @@ Suggested behavior:
 4. Scan `TxnFileLocks::get_locks().keys()` to identify the `start_ts` values whose age exceeds the threshold.
 5. If none are old enough, stop.
 6. Reconstruct `LockInfo` only for those eligible `start_ts` values.
-7. Set `duration_to_last_update_ms` to the computed age for observability.
-8. Enqueue the resulting `LockInfo` list to the background worker.
+7. Enqueue the resulting `LockInfo` list to the background worker.
 
 This helper is best-effort:
 
@@ -495,15 +496,15 @@ If this later becomes a problem, task chunking can be added without changing the
 
 Add lightweight rfstore metrics, for example:
 
-- `rfstore_txn_file_active_resolve_schedule_total{source,result}`
+- `tikv_rfstore_txn_file_active_resolve_schedule_total{source,result}`
   - `scheduled`
   - `deduped`
   - `no_eligible_lock`
   - `full`
   - `stopped`
   - `parse_error`
-- `rfstore_txn_file_active_resolve_task_duration_seconds`
-- `rfstore_txn_file_active_resolve_locks_total{result}`
+- `tikv_rfstore_txn_file_active_resolve_task_duration_seconds`
+- `tikv_rfstore_txn_file_active_resolve_locks_total{result}`
   - `resolved`
   - `live`
   - `error`
@@ -520,7 +521,7 @@ Logging should include:
 
 - `components/rfstore/src/store/config.rs`
   - add `txn_file_lock_active_resolve_threshold`
-  - set default to `15s`
+  - set default to `30s`
 
 - `components/kvengine/src/util.rs`
   - add `TxnFileLocks::get_lock_infos(raw_key)`
