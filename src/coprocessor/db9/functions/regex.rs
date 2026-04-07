@@ -1,11 +1,11 @@
 use super::super::*;
 
-pub(super) fn get_or_compile_db9_regex(pattern: &str) -> Result<regex::Regex> {
+pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<::regex::Regex> {
     if let Some(re) = DB9_REGEX_CACHE.get(pattern) {
         return Ok(re.clone());
     }
 
-    let re = regex::Regex::new(pattern)
+    let re = ::regex::Regex::new(pattern)
         .map_err(|err| Error::Other(format!("Invalid regex pattern: {err}")))?;
     if DB9_REGEX_CACHE.len() < MAX_DB9_REGEX_CACHE_SIZE {
         DB9_REGEX_CACHE.insert(pattern.to_owned(), re.clone());
@@ -13,7 +13,7 @@ pub(super) fn get_or_compile_db9_regex(pattern: &str) -> Result<regex::Regex> {
     Ok(re)
 }
 
-pub(super) fn regex_arg_text(value: StoredValue) -> Result<Option<String>> {
+pub(in super::super) fn regex_arg_text(value: StoredValue) -> Result<Option<String>> {
     match value {
         StoredValue::Null => Ok(None),
         StoredValue::Text(value) => Ok(Some(value)),
@@ -21,7 +21,7 @@ pub(super) fn regex_arg_text(value: StoredValue) -> Result<Option<String>> {
     }
 }
 
-pub(super) fn build_db9_regex(pattern: String, flags: &str) -> Result<regex::Regex> {
+pub(in super::super) fn build_db9_regex(pattern: String, flags: &str) -> Result<::regex::Regex> {
     let pattern = if flags.contains('i') {
         format!("(?i){pattern}")
     } else {
@@ -30,7 +30,7 @@ pub(super) fn build_db9_regex(pattern: String, flags: &str) -> Result<regex::Reg
     get_or_compile_db9_regex(&pattern)
 }
 
-pub(super) fn eval_regex_predicate_function(
+pub(in super::super) fn eval_regex_predicate_function(
     function_name: &str,
     args: Vec<StoredValue>,
     case_insensitive: bool,
@@ -61,7 +61,7 @@ pub(super) fn eval_regex_predicate_function(
     }))
 }
 
-pub(super) fn eval_regexp_replace_function(
+pub(in super::super) fn eval_regexp_replace_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -100,7 +100,7 @@ pub(super) fn eval_regexp_replace_function(
     Ok(StoredValue::Text(result))
 }
 
-pub(super) fn eval_regexp_matches_function(
+pub(in super::super) fn eval_regexp_matches_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -149,7 +149,7 @@ pub(super) fn eval_regexp_matches_function(
     }
 }
 
-pub(super) fn eval_regexp_split_to_array_function(
+pub(in super::super) fn eval_regexp_split_to_array_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {

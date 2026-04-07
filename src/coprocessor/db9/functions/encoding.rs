@@ -1,6 +1,6 @@
 use super::super::*;
 
-pub(super) fn bytea_encode_escape(bytes: &[u8]) -> String {
+pub(in super::super) fn bytea_encode_escape(bytes: &[u8]) -> String {
     if bytes.iter().all(|&b| b != 0x00 && b != b'\\' && b < 0x80) {
         return unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
     }
@@ -21,7 +21,7 @@ pub(super) fn bytea_encode_escape(bytes: &[u8]) -> String {
     unsafe { String::from_utf8_unchecked(out) }
 }
 
-pub(super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
+pub(in super::super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0usize;
@@ -56,7 +56,7 @@ pub(super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn eval_md5_function(
+pub(in super::super) fn eval_md5_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -70,7 +70,7 @@ pub(super) fn eval_md5_function(
     })
 }
 
-pub(super) fn eval_sha256_function(
+pub(in super::super) fn eval_sha256_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -86,7 +86,7 @@ pub(super) fn eval_sha256_function(
     })
 }
 
-pub(super) fn eval_encode_function(
+pub(in super::super) fn eval_encode_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -126,7 +126,7 @@ pub(super) fn eval_encode_function(
     Ok(StoredValue::Text(out))
 }
 
-pub(super) fn eval_decode_function(
+pub(in super::super) fn eval_decode_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -177,7 +177,7 @@ pub(super) fn eval_decode_function(
     Ok(StoredValue::Bytes(out))
 }
 
-pub(super) fn eval_digest_function(
+pub(in super::super) fn eval_digest_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {

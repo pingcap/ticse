@@ -1,6 +1,6 @@
 use super::super::*;
 
-pub(super) fn stored_value_to_json(value: &StoredValue) -> serde_json::Value {
+pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json::Value {
     match value {
         StoredValue::Null => serde_json::Value::Null,
         StoredValue::Boolean(value) => serde_json::Value::Bool(*value),
@@ -56,7 +56,7 @@ pub(super) fn stored_value_to_json(value: &StoredValue) -> serde_json::Value {
     }
 }
 
-pub(super) fn render_json_text_pg_from_stored_value(value: &StoredValue) -> String {
+pub(in super::super) fn render_json_text_pg_from_stored_value(value: &StoredValue) -> String {
     match value {
         StoredValue::Json(value) => value.clone(),
         StoredValue::Jsonb(value) => format_jsonb_pg_str(value),
@@ -65,7 +65,7 @@ pub(super) fn render_json_text_pg_from_stored_value(value: &StoredValue) -> Stri
     }
 }
 
-pub(super) fn render_json_text_pg_array(values: &[StoredValue]) -> String {
+pub(in super::super) fn render_json_text_pg_array(values: &[StoredValue]) -> String {
     let rendered: Vec<String> = values
         .iter()
         .map(render_json_text_pg_from_stored_value)
@@ -134,20 +134,20 @@ fn stored_date_to_string(days: i32) -> String {
         .unwrap_or_else(|| days.to_string())
 }
 
-pub(super) fn format_jsonb_pg(value: &serde_json::Value) -> String {
+pub(in super::super) fn format_jsonb_pg(value: &serde_json::Value) -> String {
     let mut out = String::new();
     write_jsonb_pg(&mut out, value);
     out
 }
 
-pub(super) fn format_jsonb_pg_str(raw: &str) -> String {
+pub(in super::super) fn format_jsonb_pg_str(raw: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(value) => format_jsonb_pg(&value),
         Err(_) => raw.to_owned(),
     }
 }
 
-pub(super) fn sorted_jsonb_object_items(
+pub(in super::super) fn sorted_jsonb_object_items(
     values: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<(&String, &serde_json::Value)> {
     use std::cmp::Ordering;
@@ -162,7 +162,7 @@ pub(super) fn sorted_jsonb_object_items(
     items
 }
 
-pub(super) fn write_jsonb_pg(out: &mut String, value: &serde_json::Value) {
+pub(in super::super) fn write_jsonb_pg(out: &mut String, value: &serde_json::Value) {
     match value {
         serde_json::Value::Null => out.push_str("null"),
         serde_json::Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
@@ -213,19 +213,23 @@ pub(super) fn write_jsonb_pg(out: &mut String, value: &serde_json::Value) {
     }
 }
 
-pub(super) fn format_jsonb_pretty_pg(value: &serde_json::Value) -> String {
+pub(in super::super) fn format_jsonb_pretty_pg(value: &serde_json::Value) -> String {
     let mut out = String::new();
     write_jsonb_pretty_pg(&mut out, value, 0);
     out
 }
 
-pub(super) fn write_jsonb_pretty_indent(out: &mut String, depth: usize) {
+pub(in super::super) fn write_jsonb_pretty_indent(out: &mut String, depth: usize) {
     for _ in 0..depth {
         out.push_str("    ");
     }
 }
 
-pub(super) fn write_jsonb_pretty_pg(out: &mut String, value: &serde_json::Value, depth: usize) {
+pub(in super::super) fn write_jsonb_pretty_pg(
+    out: &mut String,
+    value: &serde_json::Value,
+    depth: usize,
+) {
     match value {
         serde_json::Value::Array(values) => {
             if values.is_empty() {
@@ -274,7 +278,10 @@ pub(super) fn write_jsonb_pretty_pg(out: &mut String, value: &serde_json::Value,
     }
 }
 
-pub(super) fn jsonb_contains(container: &serde_json::Value, containee: &serde_json::Value) -> bool {
+pub(in super::super) fn jsonb_contains(
+    container: &serde_json::Value,
+    containee: &serde_json::Value,
+) -> bool {
     match (container, containee) {
         (serde_json::Value::Object(container_obj), serde_json::Value::Object(containee_obj)) => {
             containee_obj.iter().all(|(key, containee_value)| {
@@ -294,7 +301,7 @@ pub(super) fn jsonb_contains(container: &serde_json::Value, containee: &serde_js
     }
 }
 
-pub(super) fn jsonb_exists(json: &serde_json::Value, key: &str) -> bool {
+pub(in super::super) fn jsonb_exists(json: &serde_json::Value, key: &str) -> bool {
     match json {
         serde_json::Value::Object(values) => values.contains_key(key),
         serde_json::Value::Array(values) => values
@@ -304,7 +311,7 @@ pub(super) fn jsonb_exists(json: &serde_json::Value, key: &str) -> bool {
     }
 }
 
-pub(super) fn jsonb_exists_any<'a, I>(json: &serde_json::Value, keys: I) -> bool
+pub(in super::super) fn jsonb_exists_any<'a, I>(json: &serde_json::Value, keys: I) -> bool
 where
     I: IntoIterator<Item = &'a str>,
 {
@@ -319,7 +326,7 @@ where
     }
 }
 
-pub(super) fn jsonb_exists_all<'a, I>(json: &serde_json::Value, keys: I) -> bool
+pub(in super::super) fn jsonb_exists_all<'a, I>(json: &serde_json::Value, keys: I) -> bool
 where
     I: IntoIterator<Item = &'a str>,
 {
@@ -334,7 +341,10 @@ where
     }
 }
 
-pub(super) fn jsonb_scalar_eq(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+pub(in super::super) fn jsonb_scalar_eq(
+    left: &serde_json::Value,
+    right: &serde_json::Value,
+) -> bool {
     match (left, right) {
         (serde_json::Value::Number(left), serde_json::Value::Number(right)) => {
             json_number_eq(left, right)
@@ -343,7 +353,10 @@ pub(super) fn jsonb_scalar_eq(left: &serde_json::Value, right: &serde_json::Valu
     }
 }
 
-pub(super) fn json_number_eq(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+pub(in super::super) fn json_number_eq(
+    left: &serde_json::Number,
+    right: &serde_json::Number,
+) -> bool {
     if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
         return left == right;
     }
@@ -377,7 +390,7 @@ pub(super) fn json_number_eq(left: &serde_json::Number, right: &serde_json::Numb
     left_f64 == right_f64
 }
 
-pub(super) fn json_float_equals_i64(value: f64, int_value: i64) -> bool {
+pub(in super::super) fn json_float_equals_i64(value: f64, int_value: i64) -> bool {
     if !value.is_finite() || value.fract() != 0.0 {
         return false;
     }
@@ -387,7 +400,7 @@ pub(super) fn json_float_equals_i64(value: f64, int_value: i64) -> bool {
     (value as i64) == int_value
 }
 
-pub(super) fn json_float_equals_u64(value: f64, int_value: u64) -> bool {
+pub(in super::super) fn json_float_equals_u64(value: f64, int_value: u64) -> bool {
     if !value.is_finite() || value.fract() != 0.0 {
         return false;
     }
@@ -397,7 +410,7 @@ pub(super) fn json_float_equals_u64(value: f64, int_value: u64) -> bool {
     (value as u64) == int_value
 }
 
-pub(super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<String>> {
+pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<String>> {
     let trimmed = value.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() >= 2 {
         let inner = &trimmed[1..trimmed.len() - 1];
@@ -412,7 +425,7 @@ pub(super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<String>> {
     Ok(vec![trimmed.to_owned()])
 }
 
-pub(super) fn json_path_from_stored_value(path: &StoredValue) -> Result<Vec<String>> {
+pub(in super::super) fn json_path_from_stored_value(path: &StoredValue) -> Result<Vec<String>> {
     match path {
         StoredValue::Array(values) => values
             .iter()
@@ -430,7 +443,7 @@ pub(super) fn json_path_from_stored_value(path: &StoredValue) -> Result<Vec<Stri
     }
 }
 
-pub(super) fn json_get_path<'a>(
+pub(in super::super) fn json_get_path<'a>(
     mut current: &'a serde_json::Value,
     path: &[String],
 ) -> Option<&'a serde_json::Value> {
@@ -452,7 +465,7 @@ pub(super) fn json_get_path<'a>(
     Some(current)
 }
 
-pub(super) fn json_delete_path(current: &mut serde_json::Value, path: &[String]) -> bool {
+pub(in super::super) fn json_delete_path(current: &mut serde_json::Value, path: &[String]) -> bool {
     if path.is_empty() {
         return false;
     }
@@ -502,7 +515,10 @@ pub(super) fn json_delete_path(current: &mut serde_json::Value, path: &[String])
     }
 }
 
-pub(super) fn json_text_output(value: &serde_json::Value, jsonb_text: bool) -> StoredValue {
+pub(in super::super) fn json_text_output(
+    value: &serde_json::Value,
+    jsonb_text: bool,
+) -> StoredValue {
     match value {
         serde_json::Value::Null => StoredValue::Null,
         serde_json::Value::String(value) => StoredValue::Text(value.clone()),
@@ -514,7 +530,7 @@ pub(super) fn json_text_output(value: &serde_json::Value, jsonb_text: bool) -> S
     }
 }
 
-pub(super) fn eval_json_access_function(
+pub(in super::super) fn eval_json_access_function(
     function_name: &str,
     args: Vec<StoredValue>,
     operator: InternalJsonAccessOp,
@@ -636,7 +652,7 @@ pub(super) fn eval_json_access_function(
     }
 }
 
-pub(super) fn eval_json_contains_function(
+pub(in super::super) fn eval_json_contains_function(
     function_name: &str,
     args: Vec<StoredValue>,
     contained_by: bool,
@@ -709,7 +725,7 @@ pub(super) fn eval_json_contains_function(
     Ok(StoredValue::Boolean(result))
 }
 
-pub(super) fn eval_json_array_length_function(
+pub(in super::super) fn eval_json_array_length_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -742,7 +758,7 @@ pub(super) fn eval_json_array_length_function(
     }
 }
 
-pub(super) fn eval_json_typeof_function(
+pub(in super::super) fn eval_json_typeof_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -777,7 +793,7 @@ pub(super) fn eval_json_typeof_function(
     Ok(StoredValue::Text(type_name.to_owned()))
 }
 
-pub(super) fn eval_json_build_object_function(
+pub(in super::super) fn eval_json_build_object_function(
     function_name: &str,
     args: Vec<StoredValue>,
     jsonb_output: bool,
@@ -825,7 +841,7 @@ pub(super) fn eval_json_build_object_function(
     }
 }
 
-pub(super) fn eval_json_build_array_function(
+pub(in super::super) fn eval_json_build_array_function(
     _function_name: &str,
     args: Vec<StoredValue>,
     jsonb_output: bool,
@@ -841,7 +857,7 @@ pub(super) fn eval_json_build_array_function(
     })
 }
 
-pub(super) fn eval_json_extract_path_function(
+pub(in super::super) fn eval_json_extract_path_function(
     function_name: &str,
     args: Vec<StoredValue>,
     jsonb_output: bool,
@@ -886,7 +902,7 @@ pub(super) fn eval_json_extract_path_function(
     })
 }
 
-pub(super) fn eval_json_extract_path_text_function(
+pub(in super::super) fn eval_json_extract_path_text_function(
     function_name: &str,
     args: Vec<StoredValue>,
     jsonb_text: bool,
@@ -927,7 +943,7 @@ pub(super) fn eval_json_extract_path_text_function(
     Ok(json_text_output(&json_value, jsonb_text))
 }
 
-pub(super) fn eval_json_pretty_function(
+pub(in super::super) fn eval_json_pretty_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -953,7 +969,7 @@ pub(super) fn eval_json_pretty_function(
     Ok(StoredValue::Text(format_jsonb_pretty_pg(&json_value)))
 }
 
-pub(super) fn eval_to_json_function(
+pub(in super::super) fn eval_to_json_function(
     function_name: &str,
     args: Vec<StoredValue>,
     jsonb_output: bool,
@@ -974,7 +990,7 @@ pub(super) fn eval_to_json_function(
     })
 }
 
-pub(super) fn eval_row_to_json_function(
+pub(in super::super) fn eval_row_to_json_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -1001,7 +1017,7 @@ pub(super) fn eval_row_to_json_function(
     }
 }
 
-pub(super) fn parse_jsonb_set_text_path(path: &str) -> Result<Vec<StoredValue>> {
+pub(in super::super) fn parse_jsonb_set_text_path(path: &str) -> Result<Vec<StoredValue>> {
     let mut path = path.trim();
     if path.len() >= 2 && path.starts_with('\'') && path.ends_with('\'') {
         path = &path[1..path.len() - 1];
@@ -1063,7 +1079,7 @@ pub(super) fn parse_jsonb_set_text_path(path: &str) -> Result<Vec<StoredValue>> 
     Ok(path_elems)
 }
 
-pub(super) fn eval_jsonb_set_function(
+pub(in super::super) fn eval_jsonb_set_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -1227,7 +1243,7 @@ pub(super) fn eval_jsonb_set_function(
     }
 }
 
-pub(super) fn eval_json_exists_function(
+pub(in super::super) fn eval_json_exists_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -1260,7 +1276,7 @@ pub(super) fn eval_json_exists_function(
     Ok(StoredValue::Boolean(jsonb_exists(&json_value, &key)))
 }
 
-pub(super) fn eval_json_exists_any_function(
+pub(in super::super) fn eval_json_exists_any_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -1321,7 +1337,7 @@ pub(super) fn eval_json_exists_any_function(
     Ok(StoredValue::Boolean(exists_any))
 }
 
-pub(super) fn eval_json_exists_all_function(
+pub(in super::super) fn eval_json_exists_all_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {

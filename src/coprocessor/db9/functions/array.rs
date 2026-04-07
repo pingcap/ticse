@@ -1,6 +1,9 @@
 use super::super::*;
 
-pub(super) fn array_element_matches(left: &StoredValue, right: &StoredValue) -> Result<bool> {
+pub(in super::super) fn array_element_matches(
+    left: &StoredValue,
+    right: &StoredValue,
+) -> Result<bool> {
     if left.is_null() && right.is_null() {
         return Ok(true);
     }
@@ -39,7 +42,10 @@ fn array_contains_element_like_pg(
     }
 }
 
-pub(super) fn arrays_overlap_like_pg(left: &[StoredValue], right: &[StoredValue]) -> Result<bool> {
+pub(in super::super) fn arrays_overlap_like_pg(
+    left: &[StoredValue],
+    right: &[StoredValue],
+) -> Result<bool> {
     for right_value in right {
         match right_value {
             StoredValue::Array(values) => {
@@ -55,7 +61,7 @@ pub(super) fn arrays_overlap_like_pg(left: &[StoredValue], right: &[StoredValue]
     Ok(false)
 }
 
-pub(super) fn array_dimension_arg(value: Option<StoredValue>) -> Option<i32> {
+pub(in super::super) fn array_dimension_arg(value: Option<StoredValue>) -> Option<i32> {
     match value {
         Some(StoredValue::Int32(value)) => Some(value),
         Some(StoredValue::Int64(value)) => i32::try_from(value).ok(),
@@ -64,11 +70,11 @@ pub(super) fn array_dimension_arg(value: Option<StoredValue>) -> Option<i32> {
     }
 }
 
-pub(super) fn eval_make_array_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+pub(in super::super) fn eval_make_array_function(args: Vec<StoredValue>) -> Result<StoredValue> {
     Ok(StoredValue::Array(args))
 }
 
-pub(super) fn eval_array_length_function(
+pub(in super::super) fn eval_array_length_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -96,7 +102,7 @@ pub(super) fn eval_array_length_function(
     }
 }
 
-pub(super) fn eval_array_upper_function(
+pub(in super::super) fn eval_array_upper_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -124,7 +130,7 @@ pub(super) fn eval_array_upper_function(
     }
 }
 
-pub(super) fn eval_array_lower_function(
+pub(in super::super) fn eval_array_lower_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -152,7 +158,7 @@ pub(super) fn eval_array_lower_function(
     }
 }
 
-pub(super) fn eval_cardinality_function(
+pub(in super::super) fn eval_cardinality_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -162,7 +168,7 @@ pub(super) fn eval_cardinality_function(
     })
 }
 
-pub(super) fn eval_array_position_function(
+pub(in super::super) fn eval_array_position_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -189,7 +195,7 @@ pub(super) fn eval_array_position_function(
     Ok(StoredValue::Null)
 }
 
-pub(super) fn eval_array_cat_function(
+pub(in super::super) fn eval_array_cat_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -212,7 +218,7 @@ pub(super) fn eval_array_cat_function(
     Ok(StoredValue::Array(result))
 }
 
-pub(super) fn eval_array_append_function(
+pub(in super::super) fn eval_array_append_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -234,7 +240,7 @@ pub(super) fn eval_array_append_function(
     Ok(StoredValue::Array(array))
 }
 
-pub(super) fn eval_array_prepend_function(
+pub(in super::super) fn eval_array_prepend_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -257,7 +263,7 @@ pub(super) fn eval_array_prepend_function(
     Ok(StoredValue::Array(array))
 }
 
-pub(super) fn eval_array_remove_function(
+pub(in super::super) fn eval_array_remove_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -285,7 +291,7 @@ pub(super) fn eval_array_remove_function(
     Ok(StoredValue::Array(result))
 }
 
-pub(super) fn eval_array_to_string_function(
+pub(in super::super) fn eval_array_to_string_function(
     function_name: &str,
     arg_exprs: &[Db9Expr],
     args: Vec<StoredValue>,
@@ -345,7 +351,7 @@ pub(super) fn eval_array_to_string_function(
     Ok(StoredValue::Text(parts.join(&delimiter)))
 }
 
-pub(super) fn eval_string_to_array_function(
+pub(in super::super) fn eval_string_to_array_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -406,7 +412,7 @@ pub(super) fn eval_string_to_array_function(
     Ok(StoredValue::Array(parts))
 }
 
-pub(super) fn eval_array_contains_function(
+pub(in super::super) fn eval_array_contains_function(
     function_name: &str,
     args: Vec<StoredValue>,
     contained_by: bool,
@@ -456,7 +462,7 @@ pub(super) fn eval_array_contains_function(
     Ok(StoredValue::Boolean(result))
 }
 
-pub(super) fn eval_array_overlap_function(
+pub(in super::super) fn eval_array_overlap_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {

@@ -1,6 +1,6 @@
 use super::super::*;
 
-pub(super) fn eval_concat_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+pub(in super::super) fn eval_concat_function(args: Vec<StoredValue>) -> Result<StoredValue> {
     let mut result = String::new();
     for value in args {
         match value {
@@ -13,7 +13,7 @@ pub(super) fn eval_concat_function(args: Vec<StoredValue>) -> Result<StoredValue
     Ok(StoredValue::Text(result))
 }
 
-pub(super) fn eval_concat_ws_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+pub(in super::super) fn eval_concat_ws_function(args: Vec<StoredValue>) -> Result<StoredValue> {
     let mut iter = args.into_iter();
     let separator = match iter.next() {
         Some(StoredValue::Text(value)) => value,
@@ -40,7 +40,7 @@ pub(super) fn eval_concat_ws_function(args: Vec<StoredValue>) -> Result<StoredVa
     Ok(StoredValue::Text(result))
 }
 
-pub(super) fn eval_left_function(
+pub(in super::super) fn eval_left_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -65,7 +65,7 @@ pub(super) fn eval_left_function(
     Ok(StoredValue::Text(text.chars().take(len).collect()))
 }
 
-pub(super) fn eval_right_function(
+pub(in super::super) fn eval_right_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -92,7 +92,7 @@ pub(super) fn eval_right_function(
     Ok(StoredValue::Text(chars[start..].iter().collect()))
 }
 
-pub(super) fn eval_trim_function(
+pub(in super::super) fn eval_trim_function(
     function_name: &str,
     args: Vec<StoredValue>,
     side: TrimSide,
@@ -138,7 +138,7 @@ pub(super) fn eval_trim_function(
     Ok(StoredValue::Text(trimmed))
 }
 
-pub(super) fn eval_pad_function(
+pub(in super::super) fn eval_pad_function(
     function_name: &str,
     args: Vec<StoredValue>,
     side: PadSide,
@@ -192,7 +192,7 @@ pub(super) fn eval_pad_function(
     Ok(StoredValue::Text(result))
 }
 
-pub(super) fn eval_substring_function(
+pub(in super::super) fn eval_substring_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -242,7 +242,7 @@ pub(super) fn eval_substring_function(
     Ok(StoredValue::Text(out))
 }
 
-pub(super) fn eval_repeat_function(
+pub(in super::super) fn eval_repeat_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -268,7 +268,7 @@ pub(super) fn eval_repeat_function(
     Ok(StoredValue::Text(text.repeat(count)))
 }
 
-pub(super) fn substring_position_arg(value: &StoredValue) -> Result<Option<u64>> {
+pub(in super::super) fn substring_position_arg(value: &StoredValue) -> Result<Option<u64>> {
     match value {
         StoredValue::Null => Ok(None),
         StoredValue::Int32(value) => Ok(Some((*value).max(0) as u64)),
@@ -280,7 +280,7 @@ pub(super) fn substring_position_arg(value: &StoredValue) -> Result<Option<u64>>
     }
 }
 
-pub(super) fn eval_strpos_function(
+pub(in super::super) fn eval_strpos_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -311,7 +311,7 @@ pub(super) fn eval_strpos_function(
     }
 }
 
-pub(super) fn eval_replace_function(
+pub(in super::super) fn eval_replace_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -339,7 +339,7 @@ pub(super) fn eval_replace_function(
     Ok(StoredValue::Text(text.replace(&from, &to)))
 }
 
-pub(super) fn eval_reverse_function(
+pub(in super::super) fn eval_reverse_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -349,7 +349,7 @@ pub(super) fn eval_reverse_function(
     })
 }
 
-pub(super) fn eval_initcap_function(
+pub(in super::super) fn eval_initcap_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -374,7 +374,7 @@ pub(super) fn eval_initcap_function(
     })
 }
 
-pub(super) fn eval_ascii_function(
+pub(in super::super) fn eval_ascii_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -388,7 +388,7 @@ pub(super) fn eval_ascii_function(
     })
 }
 
-pub(super) fn eval_chr_function(
+pub(in super::super) fn eval_chr_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -403,7 +403,7 @@ pub(super) fn eval_chr_function(
     })
 }
 
-pub(super) fn eval_split_part_function(
+pub(in super::super) fn eval_split_part_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -432,7 +432,11 @@ pub(super) fn eval_split_part_function(
     )?))
 }
 
-pub(super) fn split_part_impl(text: &str, delimiter: &str, field_num: i64) -> Result<String> {
+pub(in super::super) fn split_part_impl(
+    text: &str,
+    delimiter: &str,
+    field_num: i64,
+) -> Result<String> {
     if field_num == 0 {
         return Err(Error::Other("field position must not be zero".to_owned()));
     }
@@ -457,7 +461,7 @@ pub(super) fn split_part_impl(text: &str, delimiter: &str, field_num: i64) -> Re
     })
 }
 
-pub(super) fn eval_translate_function(
+pub(in super::super) fn eval_translate_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -497,7 +501,7 @@ pub(super) fn eval_translate_function(
     Ok(StoredValue::Text(result))
 }
 
-pub(super) fn eval_quote_ident_function(
+pub(in super::super) fn eval_quote_ident_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -522,7 +526,7 @@ pub(super) fn eval_quote_ident_function(
     Ok(StoredValue::Text(quote_ident_string(value)))
 }
 
-pub(super) fn eval_quote_literal_function(
+pub(in super::super) fn eval_quote_literal_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -541,7 +545,7 @@ pub(super) fn eval_quote_literal_function(
     Ok(StoredValue::Text(value))
 }
 
-pub(super) fn eval_quote_nullable_function(
+pub(in super::super) fn eval_quote_nullable_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -560,7 +564,7 @@ pub(super) fn eval_quote_nullable_function(
     Ok(StoredValue::Text(value))
 }
 
-pub(super) fn db9_like_match(
+pub(in super::super) fn db9_like_match(
     source: &str,
     pattern: &str,
     escape_char: Option<char>,
@@ -572,7 +576,11 @@ pub(super) fn db9_like_match(
     db9_like_match_impl(source, pattern, escape_char)
 }
 
-pub(super) fn db9_like_match_impl(source: &str, pattern: &str, escape_char: Option<char>) -> bool {
+pub(in super::super) fn db9_like_match_impl(
+    source: &str,
+    pattern: &str,
+    escape_char: Option<char>,
+) -> bool {
     #[inline]
     fn next_char_at(value: &str, idx: usize) -> Option<(char, usize)> {
         let ch = value[idx..].chars().next()?;
@@ -664,7 +672,7 @@ pub(super) fn db9_like_match_impl(source: &str, pattern: &str, escape_char: Opti
     true
 }
 
-pub(super) fn eval_like_function(
+pub(in super::super) fn eval_like_function(
     function_name: &str,
     args: Vec<StoredValue>,
     case_insensitive: bool,
@@ -716,7 +724,7 @@ pub(super) fn eval_like_function(
     }))
 }
 
-pub(super) fn eval_overlay_function(
+pub(in super::super) fn eval_overlay_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -768,7 +776,7 @@ pub(super) fn eval_overlay_function(
     Ok(StoredValue::Text(result))
 }
 
-pub(super) fn eval_format_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<StoredValue> {
     if args.is_empty() {
         return Ok(StoredValue::Null);
     }

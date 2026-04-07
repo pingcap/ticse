@@ -39,9 +39,7 @@ use txn_types::Key;
 
 mod functions;
 
-use self::functions::{
-    array::*, datetime::*, encoding::*, json::*, math::*, misc::*, regex::*, string::*,
-};
+use self::functions::*;
 use crate::{
     coprocessor::{
         Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,

@@ -1,6 +1,6 @@
 use super::super::*;
 
-pub(super) fn eval_date_part_function(
+pub(in super::super) fn eval_date_part_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -55,7 +55,7 @@ pub(super) fn eval_date_part_function(
     Ok(StoredValue::Float64(out))
 }
 
-pub(super) fn eval_date_function(
+pub(in super::super) fn eval_date_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -74,7 +74,7 @@ pub(super) fn eval_date_function(
     })
 }
 
-pub(super) fn eval_make_date_function(
+pub(in super::super) fn eval_make_date_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -104,7 +104,7 @@ pub(super) fn eval_make_date_function(
     naive_date_to_days(date).map(StoredValue::Date)
 }
 
-pub(super) fn eval_make_time_function(
+pub(in super::super) fn eval_make_time_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -143,7 +143,7 @@ pub(super) fn eval_make_time_function(
     ))
 }
 
-pub(super) fn eval_make_timestamp_function(
+pub(in super::super) fn eval_make_timestamp_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -184,7 +184,7 @@ pub(super) fn eval_make_timestamp_function(
     ))
 }
 
-pub(super) fn eval_to_timestamp_function(
+pub(in super::super) fn eval_to_timestamp_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -221,7 +221,7 @@ pub(super) fn eval_to_timestamp_function(
     Ok(StoredValue::Timestamp(dt.timestamp_millis()))
 }
 
-pub(super) fn eval_make_interval_function(
+pub(in super::super) fn eval_make_interval_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -305,7 +305,7 @@ pub(super) fn eval_make_interval_function(
     }))
 }
 
-pub(super) fn eval_age_function(
+pub(in super::super) fn eval_age_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -331,7 +331,7 @@ pub(super) fn eval_age_function(
     )?))
 }
 
-pub(super) fn eval_to_char_function(
+pub(in super::super) fn eval_to_char_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -372,7 +372,7 @@ pub(super) fn eval_to_char_function(
     Ok(StoredValue::Text(dt.format(&chrono_pattern).to_string()))
 }
 
-pub(super) fn eval_date_trunc_function(
+pub(in super::super) fn eval_date_trunc_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {

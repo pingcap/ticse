@@ -1,6 +1,6 @@
 use super::super::*;
 
-pub(super) fn stored_value_to_i64(value: &StoredValue) -> Option<i64> {
+pub(in super::super) fn stored_value_to_i64(value: &StoredValue) -> Option<i64> {
     match value {
         StoredValue::Int32(value) => Some(i64::from(*value)),
         StoredValue::Int64(value) => Some(*value),
@@ -8,7 +8,7 @@ pub(super) fn stored_value_to_i64(value: &StoredValue) -> Option<i64> {
     }
 }
 
-pub(super) fn eval_bitwise_binary_function(
+pub(in super::super) fn eval_bitwise_binary_function(
     function_name: &str,
     args: Vec<StoredValue>,
     op_name: &str,
@@ -57,7 +57,7 @@ pub(super) fn eval_bitwise_binary_function(
     }
 }
 
-pub(super) fn eval_shift_function(
+pub(in super::super) fn eval_shift_function(
     function_name: &str,
     args: Vec<StoredValue>,
     op_name: &str,
@@ -126,7 +126,7 @@ pub(super) fn eval_shift_function(
     }
 }
 
-pub(super) fn eval_bitwise_not_function(
+pub(in super::super) fn eval_bitwise_not_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -150,7 +150,7 @@ pub(super) fn eval_bitwise_not_function(
     }
 }
 
-pub(super) fn eval_trunc_function(
+pub(in super::super) fn eval_trunc_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -183,7 +183,7 @@ pub(super) fn eval_trunc_function(
     }
 }
 
-pub(super) fn eval_float64_unary_math_function<F>(
+pub(in super::super) fn eval_float64_unary_math_function<F>(
     function_name: &str,
     args: Vec<StoredValue>,
     f: F,
@@ -199,7 +199,7 @@ where
     })
 }
 
-pub(super) fn pg_like_cbrt(value: f64) -> f64 {
+pub(in super::super) fn pg_like_cbrt(value: f64) -> f64 {
     if value == 0.0 {
         0.0
     } else {
@@ -207,7 +207,7 @@ pub(super) fn pg_like_cbrt(value: f64) -> f64 {
     }
 }
 
-pub(super) fn eval_power_function(
+pub(in super::super) fn eval_power_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -228,7 +228,7 @@ pub(super) fn eval_power_function(
     }
 }
 
-pub(super) fn eval_mod_function(
+pub(in super::super) fn eval_mod_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -263,7 +263,7 @@ pub(super) fn eval_mod_function(
     }
 }
 
-pub(super) fn eval_sign_function(
+pub(in super::super) fn eval_sign_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -307,7 +307,7 @@ pub(super) fn eval_sign_function(
     }
 }
 
-pub(super) fn eval_atan2_function(
+pub(in super::super) fn eval_atan2_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -328,7 +328,7 @@ pub(super) fn eval_atan2_function(
     }
 }
 
-pub(super) fn eval_hashtext_function(
+pub(in super::super) fn eval_hashtext_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -342,7 +342,7 @@ pub(super) fn eval_hashtext_function(
     })
 }
 
-pub(super) fn pg_hash_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+pub(in super::super) fn pg_hash_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
     *a = a.wrapping_sub(*c);
     *a ^= c.rotate_left(4);
     *c = c.wrapping_add(*b);
@@ -363,7 +363,7 @@ pub(super) fn pg_hash_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
     *b = b.wrapping_add(*a);
 }
 
-pub(super) fn pg_hash_final(a: &mut u32, b: &mut u32, c: &mut u32) {
+pub(in super::super) fn pg_hash_final(a: &mut u32, b: &mut u32, c: &mut u32) {
     *c ^= *b;
     *c = c.wrapping_sub(b.rotate_left(14));
     *a ^= *c;
@@ -380,7 +380,7 @@ pub(super) fn pg_hash_final(a: &mut u32, b: &mut u32, c: &mut u32) {
     *c = c.wrapping_sub(b.rotate_left(24));
 }
 
-pub(super) fn pg_hash_bytes(bytes: &[u8]) -> u32 {
+pub(in super::super) fn pg_hash_bytes(bytes: &[u8]) -> u32 {
     let len = bytes.len() as u32;
     let mut a = 0x9e37_79b9_u32.wrapping_add(len).wrapping_add(3_923_095);
     let mut b = a;
@@ -442,7 +442,7 @@ pub(super) fn pg_hash_bytes(bytes: &[u8]) -> u32 {
     c
 }
 
-pub(super) fn eval_width_bucket_function(
+pub(in super::super) fn eval_width_bucket_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
@@ -502,7 +502,10 @@ pub(super) fn eval_width_bucket_function(
     Ok(StoredValue::Int32(bucket))
 }
 
-pub(super) fn eval_pi_function(function_name: &str, args: Vec<StoredValue>) -> Result<StoredValue> {
+pub(in super::super) fn eval_pi_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
     if !args.is_empty() {
         return Err(Error::Other(format!(
             "DB9 function '{}' expects 0 args, got {}",
@@ -513,7 +516,7 @@ pub(super) fn eval_pi_function(function_name: &str, args: Vec<StoredValue>) -> R
     Ok(StoredValue::Float64(std::f64::consts::PI))
 }
 
-pub(super) fn eval_round_function(
+pub(in super::super) fn eval_round_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {

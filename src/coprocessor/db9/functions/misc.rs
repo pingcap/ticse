@@ -1,6 +1,6 @@
 use super::super::*;
 
-pub(super) fn eval_between_function(
+pub(in super::super) fn eval_between_function(
     function_name: &str,
     args: Vec<StoredValue>,
     negated: bool,
@@ -34,7 +34,7 @@ pub(super) fn eval_between_function(
     Ok(StoredValue::Boolean(if negated { !result } else { result }))
 }
 
-pub(super) fn eval_in_list_function(
+pub(in super::super) fn eval_in_list_function(
     function_name: &str,
     args: Vec<StoredValue>,
     negated: bool,
@@ -75,7 +75,7 @@ pub(super) fn eval_in_list_function(
     }
 }
 
-pub(super) fn eval_is_test_function(
+pub(in super::super) fn eval_is_test_function(
     function_name: &str,
     args: Vec<StoredValue>,
     test: InternalIsTestKind,
@@ -100,7 +100,7 @@ pub(super) fn eval_is_test_function(
     Ok(StoredValue::Boolean(if negated { !result } else { result }))
 }
 
-pub(super) fn eval_is_distinct_from_function(
+pub(in super::super) fn eval_is_distinct_from_function(
     function_name: &str,
     args: Vec<StoredValue>,
     negated: bool,
