@@ -136,6 +136,7 @@ impl ServerCluster {
         update_conf: F,
         pd_wrapper: PdWrapper,
         memory_capacity_ratio: f64,
+        skip_wait_pd: bool,
         before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
     ) -> ServerCluster
     where
@@ -147,6 +148,8 @@ impl ServerCluster {
             .prefix("cluster_")
             .tempdir()
             .unwrap();
+        let keyspace_manager = KeyspaceManager::default();
+        pd_wrapper.set_keyspace_info_provider_for_mock_pd(Some(Arc::new(keyspace_manager.clone())));
         let pd_client = pd_wrapper.client();
         let nodes_count = nodes.len();
         let mut cluster = Self {
@@ -161,7 +164,7 @@ impl ServerCluster {
             ref_store: Arc::new(Mutex::new(RefStore::default())),
             schedule_lock: Arc::new(DashMap::new()),
             confs: Default::default(),
-            keyspace_manager: Default::default(),
+            keyspace_manager,
             nodes_count,
             tikv_worker_configs: Default::default(),
             tikv_workers: Default::default(),
@@ -173,7 +176,7 @@ impl ServerCluster {
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
         }
-        if nodes_count > 0 {
+        if nodes_count > 0 && !skip_wait_pd {
             // When there is no node, PD will not bootstrap.
             cluster.wait_pd_region_min_count(1);
         }
@@ -810,11 +813,13 @@ impl ServerCluster {
         ClusterTxnClient::new(client, self.get_pure_pd_client(), self.new_client())
     }
 
-    pub fn set_gc_safe_point(&self, ts: u64) {
-        let _ = self.get_pd_client().set_gc_safe_point(ts).unwrap();
+    pub async fn update_gc_states_immediately(&self) -> std::result::Result<(), Error> {
+        let cluster_gc_states = self.get_pd_client().get_all_keyspaces_gc_states().await?;
         for node_id in self.get_nodes() {
-            self.get_kvengine(node_id).update_managed_safe_ts(ts);
+            self.get_kvengine(node_id)
+                .update_cluster_gc_states_cache(cluster_gc_states.clone());
         }
+        Ok(())
     }
 
     pub fn flush_memtable(&self, region_id: u64) -> std::result::Result<(), Error> {
@@ -1372,6 +1377,7 @@ pub struct ServerClusterBuilder<F> {
     memory_capacity_ratio: f64,
     pd_server_cnt: usize,
     tikv_worker_cnt: usize,
+    skip_wait_pd: bool,
     before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
 }
 
@@ -1384,12 +1390,18 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             memory_capacity_ratio: 1.0,
             pd_server_cnt: 0,
             tikv_worker_cnt: 0,
+            skip_wait_pd: false,
             before_run_server: None,
         }
     }
 
     pub fn pd(mut self, pd: PdWrapper) -> Self {
         self.pd = Some(pd);
+        self
+    }
+
+    pub fn skip_wait_pd(mut self, wait: bool) -> Self {
+        self.skip_wait_pd = wait;
         self
     }
 
@@ -1421,7 +1433,8 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             self.update_conf,
             pd,
             self.memory_capacity_ratio,
-            None,
+            self.skip_wait_pd,
+            self.before_run_server,
         )
     }
 
@@ -1437,6 +1450,7 @@ impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
             update_conf,
             pd,
             self.memory_capacity_ratio,
+            self.skip_wait_pd,
             self.before_run_server.take(),
         );
         if self.tikv_worker_cnt > 0 {

@@ -303,6 +303,7 @@ impl RaftBatchSystem {
             raft_cpu_util_collector,
             resource_controller.get_transfer_leader_limiter().unwrap(),
             ctx.cfg.value().skip_storage_size_metrics_threshold.0,
+            ctx.engines.kv.opts.enable_safe_point_v2,
             health_controller,
         );
         assert!(workers.pd_worker.start(pd_runner));
@@ -1337,8 +1338,10 @@ impl<'a> StoreMsgHandler<'a> {
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
-                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency { inspector })
-                    {
+                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
+                        start_ts: Instant::now(),
+                        inspector,
+                    }) {
                         warn!(
                             "failed to schedule disk check task";
                             "error" => ?e,
@@ -1385,9 +1388,9 @@ impl<'a> StoreMsgHandler<'a> {
         if self
             .store
             .ticker
-            .is_on_store_tick(STORE_TICK_UPDATE_SAFE_TS)
+            .is_on_store_tick(STORE_TICK_UPDATE_GC_SAFE_POINT)
         {
-            self.on_update_safe_ts();
+            self.on_update_gc_safe_point();
         }
         if self.store.ticker.is_on_store_tick(STORE_TICK_LOCAL_FILE_GC) {
             self.on_local_file_gc();
@@ -1537,14 +1540,21 @@ impl<'a> StoreMsgHandler<'a> {
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
     }
 
-    fn on_update_safe_ts(&mut self) {
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule(PdTask::UpdateSafeTs) {
-            error!("update safe ts failed";
+    fn on_update_gc_safe_point(&mut self) {
+        if let Err(e) = self
+            .ctx
+            .global
+            .pd_scheduler
+            .schedule(PdTask::UpdateGcSafePoint)
+        {
+            error!("update GC safe point failed";
                 "store_id" => self.store.id,
                 "err" => ?e
             );
         }
-        self.store.ticker.schedule_store(STORE_TICK_UPDATE_SAFE_TS);
+        self.store
+            .ticker
+            .schedule_store(STORE_TICK_UPDATE_GC_SAFE_POINT);
     }
 
     fn on_local_file_gc(&mut self) {
@@ -1565,7 +1575,9 @@ impl<'a> StoreMsgHandler<'a> {
         self.store.start_time = Some(time::get_time());
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
-        self.store.ticker.schedule_store(STORE_TICK_UPDATE_SAFE_TS);
+        self.store
+            .ticker
+            .schedule_store(STORE_TICK_UPDATE_GC_SAFE_POINT);
         self.store.ticker.schedule_store(STORE_TICK_LOCAL_FILE_GC);
     }
 
@@ -1967,7 +1979,7 @@ impl<'a> StoreMsgHandler<'a> {
             .set_shard_active(region_id, is_leader);
         let tag = peer_fsm.peer.tag();
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             // Notify pd immediately to let it update the region meta.
             info!(
                 "notify pd with split";
@@ -2076,7 +2088,7 @@ impl<'a> StoreMsgHandler<'a> {
             if is_leader {
                 // The new peer is likely to become leader, send a heartbeat immediately to
                 // reduce client query miss.
-                new_peer.peer.heartbeat_pd(self.ctx);
+                new_peer.peer.heartbeat_pd(self.ctx, true);
             }
             self.ctx.global.coprocessor_host.on_region_changed(
                 &new_region,
@@ -2216,7 +2228,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "region" => ?peer_fsm.peer.region(),
             );
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
 
             // Remove or demote leader will cause this raft group unavailable
             // until new leader elected, but we can't revert this operation
@@ -2559,7 +2571,7 @@ impl<'a> StoreMsgHandler<'a> {
             RegionChangeReason::PrepareMerge,
         );
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             info!(
                 "notify pd with prepare merge";
                 "tag" => peer_fsm.peer.tag(),
@@ -2635,7 +2647,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let tag = peer_fsm.peer.tag();
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             // Notify pd immediately to let it update the region meta.
             info!(
                 "notify pd with commit merge";
@@ -2680,7 +2692,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "commit_index" => commit,
             );
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
         }
     }
 
@@ -2723,7 +2735,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         if is_leader {
             let tag = peer_fsm.peer.tag();
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             info!(
                 "{} store_fsm::on_restore_shard_result: notify pd, peer_id: {}",
                 tag,

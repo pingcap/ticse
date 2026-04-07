@@ -7,6 +7,7 @@ mod metrics;
 mod pd;
 mod read;
 pub mod schema;
+mod split_validator;
 mod txn_file_lock_resolve;
 
 pub use self::{
@@ -16,5 +17,6 @@ pub use self::{
     pd::{FlowStatsReporter, HeartbeatTask, PdRunner, PdTask},
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
+    split_validator::SplitValidator,
     txn_file_lock_resolve::{ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveScheduler},
 };

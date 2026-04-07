@@ -41,6 +41,7 @@ num-traits = { workspace = true }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
+parking_lot = { workspace = true }
 pin-project = { workspace = true }
 prometheus = { workspace = true }
 prometheus-static-metric = { workspace = true }

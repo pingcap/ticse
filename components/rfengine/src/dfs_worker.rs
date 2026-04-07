@@ -13,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -23,13 +23,14 @@ use protobuf::Message;
 use rfenginepb::StoreBackupMeta;
 use slog_global::*;
 use tikv_util::{
+    config::ReadableDuration,
     errors::{Context as _, IoError},
     mpsc::{Receiver, Sender},
 };
 use tokio::task::JoinHandle;
 
 use crate::{
-    Error, MAX_EPOCH_BACKWARD, Result, WalChunkMeta,
+    Error, MAX_EPOCH_BACKWARD, NotifyOnDrop, Result, WalChunkMeta,
     compact_worker::CompactTask,
     compress_lz4, decompress_lz4, decompress_lz4_to_buffer,
     engine::get_delayed_to_epoch_id,
@@ -132,6 +133,8 @@ pub(crate) struct LightweightBackupConfig {
     pub(crate) rlog_cache_capacity: usize,
     pub(crate) rlog_cache_size_threshold: usize,
     pub(crate) memory_limit: usize,
+
+    pub(crate) flush_chunk_interval: Option<ReadableDuration>,
 }
 
 impl LightweightBackupConfig {
@@ -143,6 +146,7 @@ impl LightweightBackupConfig {
         rlog_cache_capacity: usize,
         rlog_cache_size_threshold: usize,
         memory_limit: usize,
+        flush_chunk_interval: Option<ReadableDuration>,
     ) -> Self {
         Self {
             dir,
@@ -152,6 +156,7 @@ impl LightweightBackupConfig {
             rlog_cache_capacity,
             rlog_cache_size_threshold,
             memory_limit,
+            flush_chunk_interval,
         }
     }
 }
@@ -250,6 +255,7 @@ pub(crate) struct ObjectStorageWorker {
     upload_results: VecDeque<(WalChunkMeta, bool)>,
     snapshot_state: SnapshotState,
     persisted_snap_delayed_to_epoch: u32,
+    last_chunk_upload_time: Instant,
 
     // When dfs worker failed to persist chunk, the healthy would be set to false and it will
     // not be recovered until next success snapshot, so we skip the epoch before the next
@@ -303,6 +309,7 @@ impl ObjectStorageWorker {
             persisted_snap_delayed_to_epoch: 0,
             skip_sync_before_epoch: 0,
             statistic,
+            last_chunk_upload_time: Instant::now(),
         }
     }
 
@@ -469,7 +476,7 @@ impl ObjectStorageWorker {
                     }
                     self.handle_rotate(epoch_id);
                 }
-                ObjectStorageTask::Flush => {
+                ObjectStorageTask::Flush(notify) => {
                     // Send flush task before close in normal case. If close without flush, we can
                     // construct the case for wal chunk recovery in random test.
                     if !self.buf.is_empty() {
@@ -477,6 +484,7 @@ impl ObjectStorageWorker {
                     }
                     self.wait_uploads();
                     self.wait_snap_and_recover_healthy();
+                    drop(notify);
                 }
                 ObjectStorageTask::Snapshot(res) => match res {
                     Ok(prepared_snap) => {
@@ -884,6 +892,12 @@ impl ObjectStorageWorker {
         {
             return true;
         }
+        if let Some(max_dur) = self.config.flush_chunk_interval
+            && !self.buf.is_empty()
+            && self.last_chunk_upload_time.elapsed() > max_dur.0
+        {
+            return true;
+        }
         false
     }
 
@@ -942,6 +956,7 @@ impl ObjectStorageWorker {
     }
 
     fn next_chunk(&mut self, rotate: bool) {
+        self.last_chunk_upload_time = Instant::now();
         let store_id = self.get_engine_id();
         let wal_chunk = self.new_wal_chunk(rotate);
         let file_key = wal_chunk.key.clone();
@@ -1137,7 +1152,7 @@ pub(crate) enum ObjectStorageTask {
     Sync { epoch_id: u32, file_off: u64 }, // Sync the `epoch_id` wal file to `file_off`.
     Rotate { epoch_id: u32, file_off: u64 }, // Rotate to next epoch.
     Snapshot(Result<PreparedSnapshot>),
-    Flush, // Trigger flush the last chunk, mainly for test.
+    Flush(NotifyOnDrop), // Trigger flush the last chunk, mainly for test.
     Close,
 }
 
@@ -1283,6 +1298,7 @@ mod tests {
                 1024 * 1024,
                 4096,
                 1 << 20,
+                None,
             ),
             dfs,
             1,
@@ -1333,6 +1349,7 @@ mod tests {
                 1024 * 1024,
                 4096,
                 1 << 20,
+                None,
             ),
             dfs,
             1,
@@ -1372,6 +1389,91 @@ mod tests {
         }
 
         random_bytes
+    }
+
+    use std::time::Duration;
+
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::no_interval(
+        None,
+        100,
+        100,
+        1024 * 1024,
+        Some(100),
+        false,
+        "Should not chunk without flush_chunk_interval set"
+    )]
+    #[case::with_interval_before_elapsed(
+        Some(Duration::from_millis(50)),
+        100,
+        100,
+        1024 * 1024,
+        None,
+        false,
+        "Should not chunk immediately after buffer set"
+    )]
+    #[case::with_interval_after_elapsed(
+        Some(Duration::from_millis(50)),
+        100,
+        100,
+        1024 * 1024,
+        Some(60),
+        true,
+        "Should chunk after flush_chunk_interval elapsed"
+    )]
+    fn test_flush_chunk_interval(
+        #[case] flush_interval: Option<Duration>,
+        #[case] buffer_size: usize,
+        #[case] to_read: usize,
+        #[case] target_file_size: usize,
+        #[case] sleep_ms: Option<u64>,
+        #[case] expected_should_chunk: bool,
+        #[case] assertion_msg: &str,
+    ) {
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, _) = tikv_util::mpsc::unbounded();
+        let dfs = new_dfs_from_config(DFSConfig::default());
+        let service_worker_epoch = Arc::new(AtomicU32::new(0));
+
+        let mut worker = ObjectStorageWorker::new(
+            LightweightBackupConfig::new(
+                std::env::temp_dir(),
+                target_file_size,
+                CompressionType::Lz4Compression,
+                CompressionType::Lz4Compression,
+                1024 * 1024,
+                4096,
+                1 << 20,
+                flush_interval.map(ReadableDuration),
+            ),
+            dfs,
+            1,
+            4,
+            Arc::new(AtomicU64::new(1)),
+            Healthy::default(),
+            rx,
+            tx,
+            service_worker_epoch,
+            Arc::new(DfsMeter::default()),
+        );
+
+        // Set buffer
+        worker.set_buf(vec![0u8; buffer_size]);
+
+        // Sleep if specified
+        if let Some(ms) = sleep_ms {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+
+        // Assert the result
+        assert_eq!(
+            worker.should_chunk(to_read),
+            expected_should_chunk,
+            "{}",
+            assertion_msg
+        );
     }
 
     fn make_wal_chunk(buf: &[u8], compression_type: CompressionType) -> Bytes {

@@ -576,7 +576,7 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(32),
+            raft_entry_max_size: ReadableSize::mb(16),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
@@ -752,9 +752,9 @@ impl Config {
             ));
         }
 
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::gb(3).0 {
+        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
             return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 3GiB"
+                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
             ));
         }
 
@@ -827,13 +827,17 @@ impl Config {
                 > limit
         {
             return Err(box_err!(
-                "apply-pool-size should be greater than 0 and less than or equal to: {}",
-                limit
+                "total apply pool size (apply-pool-size + apply-low-priority-pool-size) \
+                should be greater than 0 and less than or equal to: {}, \
+                current values: apply-pool-size={}, apply-low-priority-pool-size={}",
+                limit,
+                self.apply_batch_system.pool_size,
+                self.apply_batch_system.low_priority_pool_size
             ));
         }
         if self.apply_batch_system.low_priority_pool_size > 0 {
             warn!(
-                "apply_batch_system.low_priority_pool_size is larger than 0, enlarge apply pool size to also include its value"
+                "apply-low-priority-pool-size is larger than 0, enlarge apply pool size to also include its value"
             );
             self.apply_batch_system.pool_size += self.apply_batch_system.low_priority_pool_size;
             self.apply_batch_system.low_priority_pool_size = 0;
@@ -1047,10 +1051,10 @@ impl Config {
     pub fn write_into_metrics(&self) {}
 }
 
-// the maximum thread count of apply pool size is MAX(2, CPU_CORES/2).
+// the maximum thread count of apply pool size is MAX(2, ceil(CPU_CORES/2)).
 pub(crate) fn get_max_apply_pool_size() -> usize {
     let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
-    std::cmp::max(cpu_quota / 2, 2)
+    std::cmp::max(cpu_quota.div_ceil(2), 2)
 }
 
 #[cfg(test)]
@@ -1084,6 +1088,26 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+    }
+
+    #[test]
+    fn test_validate_apply_pool_size() {
+        let content = r#"
+        apply-pool-size = 1
+        apply-low-priority-pool-size = 1
+        apply-max-batch-size = 2048
+        "#;
+        let mut cfg: Config = toml::from_str(content).unwrap();
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        assert_eq!(cfg.apply_batch_system.pool_size, 2);
+        assert_eq!(cfg.apply_batch_system.low_priority_pool_size, 0);
+        assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
     #[test]

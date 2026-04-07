@@ -22,6 +22,7 @@ collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crc32c = { workspace = true }
 crossbeam = { workspace = true }
+crossbeam-skiplist = { workspace = true }
 dashmap = { workspace = true }
 derivative = { workspace = true }
 dyn-clone = { workspace = true }
@@ -51,7 +52,7 @@ prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }
 raft = { workspace = true }
 raft-proto = { workspace = true }
-raftstore = { workspace = true }
+raftstore = { workspace = true, features = ["engine_rocks"] }
 rand = { workspace = true }
 resource_control = { workspace = true }
 resource_metering = { workspace = true }
