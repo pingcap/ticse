@@ -323,15 +323,6 @@ make_auto_flush_static_metric! {
         "result" => InMemoryPessimisticLockingResult,
     }
 
-    pub label_enum TxnFilePrewriteRejectStage {
-        build_fast_path,
-        process_prewrite,
-    }
-
-    pub struct TxnFilePrewriteRejectByLockLimitCounterVec: LocalIntCounter {
-        "stage" => TxnFilePrewriteRejectStage,
-    }
-
     pub label_enum TxnFileStage {
         prepare,
     }
@@ -650,18 +641,10 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER: IntCounterVec = register_int_counter_vec!(
+    pub static ref TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER: IntCounter = register_int_counter!(
         "tikv_scheduler_txn_file_prewrite_reject_by_lock_limit_total",
         "Total count of txn-file prewrites rejected because a region already has too many txn-file locks",
-        &["stage"]
-    )
-    .unwrap();
-    pub static ref TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER_VEC:
-        TxnFilePrewriteRejectByLockLimitCounterVec =
-        auto_flush_from!(
-            TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER,
-            TxnFilePrewriteRejectByLockLimitCounterVec
-        );
+    ).unwrap();
 
     pub static ref SCHED_TXN_FILE_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_scheduler_txn_file_duration_seconds",

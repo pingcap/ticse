@@ -2162,20 +2162,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
                         let cmd_start_ts = cmd.ts();
                         let snap = snapshot.get_kvengine_snap().unwrap();
-                        if let Some((start_ts, visible_lock_count)) =
-                            txn_file::rejected_new_txn_file_prewrite_fast_path(
-                                &cmd,
+                        if let Command::Prewrite(req) = &cmd
+                            && req.mutations.is_empty()
+                            && let Some(err) = txn_file::reject_new_txn_file_prewrite_by_lock_limit(
+                                req.start_ts.into_inner(),
+                                region_id,
                                 snap.get_lock_txn_files(),
                                 sched.inner.max_txn_file_locks_per_region,
                             )
                         {
-                            let err = txn_file::txn_file_lock_limit_error(
-                                txn_file::TxnFileLockLimitRejectStage::BuildFastPath,
-                                region_id,
-                                start_ts,
-                                visible_lock_count,
-                                sched.inner.max_txn_file_locks_per_region,
-                            );
                             Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
                             return;
                         }
