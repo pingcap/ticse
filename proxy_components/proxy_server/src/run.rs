@@ -231,6 +231,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         tikv.register_services();
         tikv.init_metrics_flusher(fetcher, engines_info);
         tikv.init_storage_stats_task(engines);
+        tikv.init_ia_meta_gc_task(proxy.cloud_helper.clone());
         tikv.run_server(server_config);
         tikv.run_status_server();
     } else {
@@ -1743,6 +1744,32 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 }
                 disk::set_disk_status(cur_disk_status);
             })
+    }
+
+    fn init_ia_meta_gc_task(&self, cloud_helper: proxy_ffi::CloudHelper) {
+        let gc_meta_interval = self.proxy_config.ia_meta.gc_meta_interval;
+        if gc_meta_interval.is_zero() {
+            info!("ia meta gc task disabled: gc-meta-interval is zero");
+            return;
+        }
+
+        let meta_cap = self.proxy_config.ia_meta.meta_cap;
+        let store_path = self.store_path.clone();
+        self.background_worker
+            .spawn_interval_task(gc_meta_interval.0, move || {
+                let meta_cap_bytes = match meta_cap.as_disk_size(&store_path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        error!(
+                            "resolve ia meta cap failed";
+                            "path" => store_path.to_str(),
+                            "err" => ?err,
+                        );
+                        return;
+                    }
+                };
+                cloud_helper.gc_ia_meta_files(meta_cap_bytes);
+            });
     }
 
     fn init_sst_recovery_sender(&mut self) -> Option<Scheduler<String>> {

@@ -220,6 +220,23 @@ impl Default for UnifiedReadPoolConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct IaMetaConfig {
+    pub gc_meta_interval: ReadableDuration,
+    pub meta_cap: AbsoluteOrPercentSize,
+}
+
+impl Default for IaMetaConfig {
+    fn default() -> Self {
+        Self {
+            gc_meta_interval: ReadableDuration::hours(1),
+            meta_cap: AbsoluteOrPercentSize::Percent(10.0),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -296,6 +313,9 @@ pub struct ProxyConfig {
     pub ia: IaConfig,
 
     #[online_config(skip)]
+    pub ia_meta: IaMetaConfig,
+
+    #[online_config(skip)]
     pub init_only: bool,
 }
 
@@ -344,6 +364,7 @@ impl Default for ProxyConfig {
             block_cache_size: AbsoluteOrPercentSize::Abs(ReadableSize(0)),
             blacklist_file: "".to_owned(),
             ia,
+            ia_meta: IaMetaConfig::default(),
             init_only: false,
         }
     }
