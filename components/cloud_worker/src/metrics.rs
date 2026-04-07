@@ -11,25 +11,12 @@ make_static_metric! {
         black_list,
     }
 
-    pub label_enum RemoteCopDagType {
-        dag,
-        db9_dag,
-    }
-
     pub struct RemoteCompactFailedRequestsCounterVec: IntCounter {
         "type" => ServiceFailureType,
     }
 
     pub struct RemoteCopFailedRequestsCounterVec: IntCounter {
         "type" => ServiceFailureType,
-    }
-
-    pub struct RemoteCopDagRequestsCounterVec: IntCounter {
-        "type" => RemoteCopDagType,
-    }
-
-    pub struct RemoteCopDagResponseSizeCounterVec: IntCounter {
-        "type" => RemoteCopDagType,
     }
 }
 
@@ -62,19 +49,15 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref REMOTE_COPR_DAG_REQ_COUNTER: RemoteCopDagRequestsCounterVec = register_static_int_counter_vec!(
-        RemoteCopDagRequestsCounterVec,
+    pub static ref REMOTE_COPR_DAG_REQ_COUNTER: IntCounter = register_int_counter!(
         "tikv_worker_remote_cop_dag_request_counter",
-        "Total count of remote copr requests, by request type",
-        &["type"]
+        "Total count of remote copr requests",
     )
     .unwrap();
 
-    pub static ref REMOTE_COPR_DAG_RESP_SIZE: RemoteCopDagResponseSizeCounterVec = register_static_int_counter_vec!(
-        RemoteCopDagResponseSizeCounterVec,
+    pub static ref REMOTE_COPR_DAG_RESP_SIZE: IntCounter = register_int_counter!(
         "tikv_worker_remote_cop_dag_response_size",
-        "Total size of remote copr responses, by request type",
-        &["type"]
+        "Total size of remote copr responses",
     )
     .unwrap();
 
