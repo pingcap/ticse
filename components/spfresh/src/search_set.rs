@@ -53,6 +53,32 @@ pub struct SearchResult {
     pub vector: Option<Vector>,
 }
 
+/// Orders candidates by:
+/// 1) `query_distance` (ascending),
+/// 2) `error_bound` (ascending),
+/// 3) `child_key` (ascending).
+#[inline]
+pub(crate) fn compare_by_distance_error_then_key(
+    query_distance: f64,
+    error_bound: f64,
+    child_key: &ChildKey,
+    other_query_distance: f64,
+    other_error_bound: f64,
+    other_child_key: &ChildKey,
+) -> Ordering {
+    match query_distance.total_cmp(&other_query_distance) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+
+    match error_bound.total_cmp(&other_error_bound) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+
+    child_key.compare(other_child_key)
+}
+
 impl SearchResult {
     /// maybe_closer returns true if this result's data vector may be closer (or
     /// the same distance) to the query vector than the given result's data
@@ -66,20 +92,14 @@ impl SearchResult {
     /// error bound breaks ties. If error bounds are equal, then the child key
     /// breaks ties.
     pub fn compare(&self, other: &SearchResult) -> Ordering {
-        // Compare distances.
-        match self.query_distance.total_cmp(&other.query_distance) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-
-        // Compare error bounds.
-        match self.error_bound.total_cmp(&other.error_bound) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-
-        // Compare child keys.
-        self.child_key.compare(&other.child_key)
+        compare_by_distance_error_then_key(
+            self.query_distance,
+            self.error_bound,
+            &self.child_key,
+            other.query_distance,
+            other.error_bound,
+            &other.child_key,
+        )
     }
 }
 

@@ -660,7 +660,7 @@ vec5: [2, -4]
 search beam-size=16
 [2, -4]
 ----
-vec5: 0.001
+vec5: 0.0008
 7 leaf vectors, 17 vectors, 11 partitions
 
 format-tree

@@ -16,7 +16,7 @@ use crate::{
         estimate_distance_and_bound, estimate_distance_and_bound_with_dot_sum,
         extend_leaf_signed_mags,
     },
-    search_set::{SearchResult, SearchSet},
+    search_set::{SearchResult, SearchSet, compare_by_distance_error_then_key},
     vector::{measure_distance, norm},
 };
 
@@ -51,17 +51,14 @@ struct LeafSearchCandidate {
 
 impl LeafSearchCandidate {
     fn compare(&self, other: &Self, child_keys: &[ChildKey]) -> std::cmp::Ordering {
-        match self.query_distance.total_cmp(&other.query_distance) {
-            std::cmp::Ordering::Equal => {}
-            ord => return ord,
-        }
-
-        match self.error_bound.total_cmp(&other.error_bound) {
-            std::cmp::Ordering::Equal => {}
-            ord => return ord,
-        }
-
-        child_keys[self.child_idx].compare(&child_keys[other.child_idx])
+        compare_by_distance_error_then_key(
+            self.query_distance,
+            self.error_bound,
+            &child_keys[self.child_idx],
+            other.query_distance,
+            other.error_bound,
+            &child_keys[other.child_idx],
+        )
     }
 }
 
@@ -76,17 +73,30 @@ struct LeafSearchCandidateNoCentroid {
 
 impl LeafSearchCandidateNoCentroid {
     fn compare(&self, other: &Self, child_keys: &[ChildKey]) -> std::cmp::Ordering {
-        match self.query_distance.total_cmp(&other.query_distance) {
-            std::cmp::Ordering::Equal => {}
-            ord => return ord,
-        }
+        compare_by_distance_error_then_key(
+            self.query_distance,
+            self.error_bound,
+            &child_keys[self.child_idx],
+            other.query_distance,
+            other.error_bound,
+            &child_keys[other.child_idx],
+        )
+    }
+}
 
-        match self.error_bound.total_cmp(&other.error_bound) {
-            std::cmp::Ordering::Equal => {}
-            ord => return ord,
-        }
+fn prune_leaf_search_candidates_by<T>(
+    candidates: &mut Vec<T>,
+    max_results: usize,
+    mut compare: impl FnMut(&T, &T) -> std::cmp::Ordering,
+) {
+    if max_results == 0 {
+        candidates.clear();
+        return;
+    }
 
-        child_keys[self.child_idx].compare(&child_keys[other.child_idx])
+    if candidates.len() > max_results {
+        candidates.select_nth_unstable_by(max_results, |a, b| compare(a, b));
+        candidates.truncate(max_results);
     }
 }
 
@@ -95,15 +105,7 @@ fn prune_leaf_search_candidates(
     child_keys: &[ChildKey],
     max_results: usize,
 ) {
-    if max_results == 0 {
-        candidates.clear();
-        return;
-    }
-
-    if candidates.len() > max_results {
-        candidates.select_nth_unstable_by(max_results, |a, b| a.compare(b, child_keys));
-        candidates.truncate(max_results);
-    }
+    prune_leaf_search_candidates_by(candidates, max_results, |a, b| a.compare(b, child_keys));
     // The retained set is all the caller needs here. `SearchSet` re-sorts after
     // merging candidates across partitions, so per-partition output order does
     // not affect correctness.
@@ -114,15 +116,7 @@ fn prune_leaf_search_candidates_without_centroid(
     child_keys: &[ChildKey],
     max_results: usize,
 ) {
-    if max_results == 0 {
-        candidates.clear();
-        return;
-    }
-
-    if candidates.len() > max_results {
-        candidates.select_nth_unstable_by(max_results, |a, b| a.compare(b, child_keys));
-        candidates.truncate(max_results);
-    }
+    prune_leaf_search_candidates_by(candidates, max_results, |a, b| a.compare(b, child_keys));
 }
 
 #[inline]
@@ -500,14 +494,13 @@ impl Partition {
                 let mut scanned = 0usize;
 
                 if !include_centroid_distances {
-                    if match_key.is_some() {
+                    if let Some(match_key) = match_key.as_ref() {
                         for (idx, child_key) in self.child_keys.iter().enumerate() {
-                            if let Some(ref match_key) = match_key {
-                                match child_key {
-                                    ChildKey::VectorKey(bytes)
-                                        if bytes.as_ref() == match_key.as_ref() => {}
-                                    _ => continue,
-                                }
+                            let ChildKey::VectorKey(bytes) = child_key else {
+                                continue;
+                            };
+                            if bytes.as_ref() != match_key.as_ref() {
+                                continue;
                             }
 
                             let leaf_value = leaf.value(idx);
@@ -654,14 +647,13 @@ impl Partition {
                             }
                         };
 
-                    if match_key.is_some() {
+                    if let Some(match_key) = match_key.as_ref() {
                         for (idx, child_key) in self.child_keys.iter().enumerate() {
-                            if let Some(ref match_key) = match_key {
-                                match child_key {
-                                    ChildKey::VectorKey(bytes)
-                                        if bytes.as_ref() == match_key.as_ref() => {}
-                                    _ => continue,
-                                }
+                            let ChildKey::VectorKey(bytes) = child_key else {
+                                continue;
+                            };
+                            if bytes.as_ref() != match_key.as_ref() {
+                                continue;
                             }
 
                             let leaf_value = leaf.value(idx);

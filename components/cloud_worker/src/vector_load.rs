@@ -1563,6 +1563,13 @@ async fn run_writer_ingest_loop(
 // Fixup wait configuration: pause ingestion when pending fixups exceed this
 // threshold, preventing partition over-expansion.
 const MIN_FIXUP_WAIT_THRESHOLD: usize = 32;
+const INGEST_RAMP_PHASE1_PARTITIONS: u64 = 512;
+const INGEST_RAMP_PHASE2_PARTITIONS: u64 = 2048;
+
+#[inline]
+fn estimate_index_partitions(total_inserted_records: u64, max_partition_size: usize) -> u64 {
+    total_inserted_records / max_partition_size.max(1) as u64
+}
 
 fn fixup_wait_threshold(
     total_inserted_records: u64,
@@ -1575,11 +1582,11 @@ fn fixup_wait_threshold(
     // fixups can keep up and partitions do not grow too large. Once the index
     // has accumulated many partitions, allow a larger backlog to avoid
     // over-throttling ingestion.
-    let est_partitions = total_inserted_records / max_partition_size.max(1) as u64;
+    let est_partitions = estimate_index_partitions(total_inserted_records, max_partition_size);
 
-    let mut threshold = if est_partitions < 512 {
+    let mut threshold = if est_partitions < INGEST_RAMP_PHASE1_PARTITIONS {
         MIN_FIXUP_WAIT_THRESHOLD
-    } else if est_partitions < 2048 {
+    } else if est_partitions < INGEST_RAMP_PHASE2_PARTITIONS {
         64
     } else {
         128
@@ -1601,10 +1608,10 @@ fn ingest_txn_batch_size(total_inserted_records: u64, max_partition_size: usize)
     // repeated splits). Once the index has accumulated enough partitions,
     // increase the batch size gradually to reduce txn count / commit overhead
     // without pushing early waves too aggressively.
-    let est_partitions = total_inserted_records / max_partition_size as u64;
-    if est_partitions < 512 {
+    let est_partitions = estimate_index_partitions(total_inserted_records, max_partition_size);
+    if est_partitions < INGEST_RAMP_PHASE1_PARTITIONS {
         max_partition_size
-    } else if est_partitions < 2048 {
+    } else if est_partitions < INGEST_RAMP_PHASE2_PARTITIONS {
         max_partition_size.saturating_add(max_partition_size / 4)
     } else {
         max_partition_size.saturating_add(max_partition_size / 2)

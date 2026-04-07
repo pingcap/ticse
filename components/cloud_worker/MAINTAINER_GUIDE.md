@@ -218,15 +218,12 @@ Key design points:
 - **Parse once, ingest async**: the chunk body is parsed/validated once before
   enqueueing, then writers ingest chunks on the worker runtime.
 - **Chunk -> batch -> txn**: each chunk is split into record batches for txn
-  ingestion. The txn batch size starts at `max_partition_size`, then ramps to
-  `1.25x` once the index has accumulated about `512` partitions and only reaches
-  `1.5x` after about `2048` partitions. This keeps the early tree-shaping phase
-  conservative while still reducing txn count / commit overhead later, without
-  pushing a single ingest wave all the way to `2x max_partition_size`. Each
-  batch is inserted via a TiKV transaction that calls
+  ingestion. The txn batch size starts conservative during early tree shaping,
+  then ramps up in phases as the index grows (see `ingest_txn_batch_size`).
+  Each batch is inserted via a TiKV transaction that calls
   `spfresh::Index::batch_insert`.
-- **Per-writer txn concurrency** (`vector_load.writer_ingest_txn_concurrency`,
-  default `2`): within a chunk, batches are inserted in waves of up to
+- **Per-writer txn concurrency** (`vector_load.writer_ingest_txn_concurrency`):
+  within a chunk, batches are inserted in waves of up to
   `writer_ingest_txn_concurrency` TiKV txns. The next wave is scheduled only
   after the current wave fully commits, so newly inserted batches do not race
   ahead of split propagation from the previous wave.
@@ -235,31 +232,22 @@ Key design points:
   `max_fixups`), the writer waits until the backlog drops below the threshold
   or a timeout (`index.options.stalled_op_timeout`) elapses. The wait is
   event-driven via `spfresh::FixupProcessor::wait_pending_count_at_most`, so
-  writers do not spin in a fixed 10ms poll loop while fixups are draining. This
-  keeps wave boundaries aligned with split convergence and prevents partitions
-  from over-expanding without requiring full convergence to
-  `pending_fixups == 0`.
-  - The chosen threshold ramp is still `32 -> 64 -> 128`. Two more conservative
-    variants were benchmarked on fresh 1M imports and rejected: delaying the
-    ramp to `1024/4096` partitions improved scan stats (`vectors_scanned =
-    63687`) but pushed `optimize_duration` back to `345.196s`, and capping
-    the large-index threshold at `96` kept optimize around `345.201s` while
-    dropping recall to `0.9468`.
+  writers avoid fixed-interval polling while fixups are draining. This keeps
+  wave boundaries aligned with split convergence and prevents partitions from
+  over-expanding without requiring full convergence to `pending_fixups == 0`.
+  - The threshold increases stepwise as the index grows (see
+    `fixup_wait_threshold`). If you change it, validate end-to-end import time,
+    scan stats (`vectors_scanned`), and recall.
 
 Operational note:
-- Increasing `writer_ingest_txn_concurrency` can reduce import time but may
-  affect index quality (e.g. `vectors_scanned` in perf checks). Validate with
-  VectorDBBench scan stats when tuning.
-- Fresh 1M perf probes on 2026-04-07 rejected every simple move toward
-  concurrency `3`: fixed `3` reached `optimize_duration=321.540s` but inflated
-  `vectors_scanned` to `72914`; a late `2 -> 3` ramp at `2048` partitions still
-  landed at `69260`, and even delaying the ramp to `4096` partitions only got
-  down to `67624` while QPS regressed further. Keep the default fixed `2`
-  unless a future design changes more than just the wave width.
-- A previous pipelined scheduler (`934a606fa`) improved import time slightly
-  but inflated `vectors_scanned`; do not remove the wave barrier unless fresh
-  perf checks show both scan stats and QPS stay healthy.
-- Rejected on 2026-04-07: using completed split count (`split_fixup_success_count`) as the `/vector_load` ramp signal. A dual batch+gate ramp stalled a fresh import at DDL `ROW_COUNT=984158`, and even a batch-only version failed earlier at `691329`, both with checkpoint error `InsertRoutingError { level: 2 }`. Keep ramp decisions tied to `total_inserted_records` unless a future design proves completed-split lag cannot strand retries.
+- Tuning `writer_ingest_txn_concurrency` and the batch-size ramp can shift the
+  tradeoff between import time and index quality. Validate with VectorDBBench
+  (or an equivalent end-to-end harness) using import time, scan stats
+  (`vectors_scanned`), and recall.
+- Keep the wave barrier between txn waves unless you have end-to-end evidence
+  that pipelining does not regress scan stats.
+- Keep ramp decisions tied to inserted record count (`total_inserted_records`)
+  unless you can prove an alternative signal cannot strand routing retries.
 
 ### `/vector_search` exact rerank invariants
 

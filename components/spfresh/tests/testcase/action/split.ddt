@@ -85,17 +85,17 @@ vec14: [3, 6]
 search max-results=3 beam-size=1
 [4, 7]
 ----
-vec14: 1.907
-vec10: 4.9685
-vec1: 34.0955
+vec14: 1.9646
+vec10: 5.005
+vec1: 34.014
 3 leaf vectors, 8 vectors, 2 partitions
 
 # Search for closest vectors with beam-size=3.
 search max-results=3 beam-size=3
 [4, 7]
 ----
-vec14: 1.907
-vec10: 4.9685
+vec14: 1.9646
+vec10: 5.005
 vec12: 9
 9 leaf vectors, 16 vectors, 6 partitions
 

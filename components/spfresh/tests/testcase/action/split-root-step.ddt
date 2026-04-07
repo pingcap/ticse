@@ -231,10 +231,10 @@ force-split partition-key=1 steps=1
 search max-results=4 discard-fixups
 [-1, 2]
 ----
-vec1: 3.9368
+vec1: 3.9491
 vec8: 5
 vec7: 5
-vec3: 25.9685
+vec9: 26
 9 leaf vectors, 13 vectors, 5 partitions
 
 metrics
@@ -283,10 +283,10 @@ format-tree root=6
 search max-results=4 discard-fixups
 [-1, 2]
 ----
-vec1: 3.9368
+vec1: 3.9491
 vec8: 5
 vec7: 5
-vec3: 25.9685
+vec9: 26
 9 leaf vectors, 15 vectors, 7 partitions
 
 # Move to the point where partition #1 children have been cleared.
@@ -298,10 +298,10 @@ force-split partition-key=1 steps=2
 search max-results=4 discard-fixups
 [-1, 2]
 ----
-vec1: 3.9368
+vec1: 3.9491
 vec8: 5
 vec7: 5
-vec3: 25.9685
+vec9: 26
 9 leaf vectors, 13 vectors, 7 partitions
 
 # Move to the AddingLevel state, where root partition's level has increased.
@@ -313,10 +313,10 @@ force-split partition-key=1 steps=1
 search max-results=4 discard-fixups
 [-1, 2]
 ----
-vec1: 3.9368
+vec1: 3.9491
 vec8: 5
 vec7: 5
-vec3: 25.9685
+vec9: 26
 9 leaf vectors, 13 vectors, 7 partitions
 
 # Move to point where sub-partitions #6 and #7 have been added to the root.
@@ -350,10 +350,10 @@ force-split partition-key=1 steps=4
 search max-results=4 discard-fixups
 [-1, 2]
 ----
-vec1: 3.9368
+vec1: 3.9491
 vec8: 5
 vec7: 5
-vec3: 25.9685
+vec9: 26
 9 leaf vectors, 15 vectors, 7 partitions
 
 # Finish the split.
@@ -387,10 +387,10 @@ force-split partition-key=1 steps=1
 search max-results=4 discard-fixups
 [-1, 2]
 ----
-vec1: 3.9368
+vec1: 3.9491
 vec8: 5
 vec7: 5
-vec3: 25.9685
+vec9: 26
 9 leaf vectors, 15 vectors, 7 partitions
 
 # ----------------------------------------------------------------------

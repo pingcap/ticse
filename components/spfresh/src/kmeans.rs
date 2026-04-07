@@ -238,19 +238,9 @@ impl BalancedKmeans {
 
         // Precompute inverse norms for spherical metrics
         let (inv_left_norm, inv_right_norm) = if is_spherical {
-            let left_norm = crate::vector::norm(left_centroid);
-            let right_norm = crate::vector::norm(right_centroid);
             (
-                if left_norm != 0.0 {
-                    1.0 / left_norm
-                } else {
-                    0.0
-                },
-                if right_norm != 0.0 {
-                    1.0 / right_norm
-                } else {
-                    0.0
-                },
+                crate::vector::inv_norm_or_one(left_centroid),
+                crate::vector::inv_norm_or_one(right_centroid),
             )
         } else {
             (0.0, 0.0)
@@ -262,8 +252,16 @@ impl BalancedKmeans {
             let (left_dist, right_dist) = if is_spherical {
                 // Normalized negative dot product for spherical metrics
                 (
-                    -crate::vector::dot(vec.as_ref(), left_centroid) * inv_left_norm,
-                    -crate::vector::dot(vec.as_ref(), right_centroid) * inv_right_norm,
+                    crate::vector::normalized_negative_dot(
+                        vec.as_ref(),
+                        left_centroid,
+                        inv_left_norm,
+                    ),
+                    crate::vector::normalized_negative_dot(
+                        vec.as_ref(),
+                        right_centroid,
+                        inv_right_norm,
+                    ),
                 )
             } else {
                 // Squared Euclidean distance

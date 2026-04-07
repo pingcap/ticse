@@ -433,6 +433,20 @@ impl FixupProcessor {
         }
     }
 
+    /// Publishes the new pending-fixup count after updating
+    /// `inner.pending_fixups`.
+    ///
+    /// Must be called while holding the `inner` mutex so updates remain ordered
+    /// with state transitions and async waiters never observe out-of-date
+    /// counts.
+    #[inline]
+    fn publish_pending_count_locked(&self, pending_len: usize) {
+        self.pending_fixups_len
+            .store(pending_len, Ordering::Relaxed);
+        self.update_pending_fixups_metric(pending_len);
+        let _ = self.pending_count_tx.send(pending_len);
+    }
+
     /// `add_split` enqueues a split fixup.
     pub async fn add_split(
         &self,
@@ -497,7 +511,7 @@ impl FixupProcessor {
 
     /// `discard` pops all unprocessed fixups from the queue.
     pub async fn discard(&self) {
-        let pending_len = {
+        {
             let mut inner = self.inner.lock().await;
             self.discard_fixups_locked(&mut inner);
             if inner.pending_fixups.is_empty() {
@@ -505,10 +519,8 @@ impl FixupProcessor {
                     done.notify_waiters();
                 }
             }
-            inner.pending_fixups.len()
-        };
-        self.update_pending_fixups_metric(pending_len);
-        let _ = self.pending_count_tx.send(pending_len);
+            self.publish_pending_count_locked(inner.pending_fixups.len());
+        }
 
         self.worker_notify.notify_one();
     }
@@ -521,7 +533,7 @@ impl FixupProcessor {
             return;
         }
 
-        let pending_len = {
+        {
             let mut inner = self.inner.lock().await;
 
             // Check whether fixup limit has been reached.
@@ -537,8 +549,6 @@ impl FixupProcessor {
             }
             fixup.cached_key = Some(key.clone());
             inner.pending_fixups.insert(key.clone());
-            self.pending_fixups_len
-                .store(inner.pending_fixups.len(), Ordering::Relaxed);
 
             if let Err(err) = self.fixups_tx.try_send(fixup) {
                 match err {
@@ -562,20 +572,12 @@ impl FixupProcessor {
                     }
                 }
                 inner.pending_fixups.remove(&key);
-                let pending_len = inner.pending_fixups.len();
-                self.pending_fixups_len
-                    .store(pending_len, Ordering::Relaxed);
-                let _ = self.pending_count_tx.send(pending_len);
                 return;
             }
 
             crate::metrics::SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS.inc();
-
-            inner.pending_fixups.len()
-        };
-
-        self.update_pending_fixups_metric(pending_len);
-        let _ = self.pending_count_tx.send(pending_len);
+            self.publish_pending_count_locked(inner.pending_fixups.len());
+        }
 
         self.worker_notify.notify_one();
     }
@@ -656,13 +658,11 @@ impl FixupProcessor {
 
     /// Marks `to_remove` as completed and updates internal accounting.
     pub async fn remove_fixup(&self, to_remove: Fixup) {
-        let pending_len = {
+        {
             let mut inner = self.inner.lock().await;
             if let Some(key) = &to_remove.cached_key {
                 inner.pending_fixups.remove(key);
             }
-            self.pending_fixups_len
-                .store(inner.pending_fixups.len(), Ordering::Relaxed);
 
             if inner.running_workers == 0 {
                 error!(
@@ -680,10 +680,8 @@ impl FixupProcessor {
                 }
             }
 
-            inner.pending_fixups.len()
-        };
-        self.update_pending_fixups_metric(pending_len);
-        let _ = self.pending_count_tx.send(pending_len);
+            self.publish_pending_count_locked(inner.pending_fixups.len());
+        }
     }
 
     /// Removes a fixup from the pending set without completing it.
@@ -693,11 +691,9 @@ impl FixupProcessor {
     /// accounting must be updated to avoid permanently blocking `process()` and
     /// deduplicating future fixups for the same key.
     pub(crate) async fn abandon_fixup(&self, key: FixupKey) {
-        let pending_len = {
+        {
             let mut inner = self.inner.lock().await;
             inner.pending_fixups.remove(&key);
-            self.pending_fixups_len
-                .store(inner.pending_fixups.len(), Ordering::Relaxed);
 
             if inner.running_workers == 0 {
                 error!(
@@ -715,10 +711,8 @@ impl FixupProcessor {
                 }
             }
 
-            inner.pending_fixups.len()
-        };
-        self.update_pending_fixups_metric(pending_len);
-        let _ = self.pending_count_tx.send(pending_len);
+            self.publish_pending_count_locked(inner.pending_fixups.len());
+        }
     }
 
     /// Drains any queued fixups from the channel and removes them from
@@ -731,8 +725,6 @@ impl FixupProcessor {
                 inner.pending_fixups.remove(&key);
             }
         }
-        self.pending_fixups_len
-            .store(inner.pending_fixups.len(), Ordering::Relaxed);
         if drained > 0 {
             crate::metrics::SPFRESH_FIXUP_QUEUE_QUEUED_FIXUPS
                 .sub(drained.min(i64::MAX as usize) as i64);

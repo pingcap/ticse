@@ -29,11 +29,12 @@ use crate::{
         INVALID_LEVEL, LEAF_LEVEL, LEVEL_LEN, Level, PARTITION_KEY_LEN, PartitionKey,
         PartitionMetadata, PartitionStateDetails, SECOND_LEVEL,
     },
-    quantize::rabitq::{binary_code_len, decode_leaf_value_rabitq, ex_code_len},
+    quantize::rabitq::{decode_leaf_value_rabitq, encoded_leaf_value_len},
     search_set::SearchSet,
     store::PartitionToSearch,
     store_error::{Error, is_key_already_exists_error},
     txn::{AddToPartitionsBatchOutcome, BatchRejectedPartition, PartitionBatch, Txn},
+    vector_key_decode::{decode_interior_child_key, decode_leaf_child_key},
 };
 
 fn invalid_partition_metadata_error(message: impl Into<String>) -> Error {
@@ -1384,9 +1385,7 @@ impl KvTxn<'_> {
         }
 
         let dims = self.empty_vec.as_ref().len();
-        let leaf_bin_len = binary_code_len(dims);
-        let leaf_ex_len = ex_code_len(dims);
-        let leaf_value_len = 12usize + leaf_bin_len + leaf_ex_len;
+        let leaf_value_len = encoded_leaf_value_len(dims);
 
         let base_len = self.prefix.len() + PARTITION_KEY_LEN + LEVEL_LEN;
         if metadata.level != LEAF_LEVEL {
@@ -1394,29 +1393,8 @@ impl KvTxn<'_> {
             let mut child_keys = Vec::with_capacity(scan_result.len());
             for tikv_client::KvPair(key, value) in scan_result {
                 // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
-                let key_bytes: Vec<u8> = key.into();
-                let key_bytes = Bytes::from(key_bytes);
-                if key_bytes.len() < base_len {
-                    return Err(Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("invalid vector key length: {}", key_bytes.len()),
-                    ))));
-                }
-
-                let key_suffix = key_bytes.slice(base_len..);
-                if key_suffix.len() != PARTITION_KEY_LEN {
-                    return Err(Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("invalid partition child key length: {}", key_suffix.len()),
-                    ))));
-                }
-                let child_partition_key = PartitionKey::from_be_bytes(
-                    key_suffix
-                        .as_ref()
-                        .try_into()
-                        .expect("key_suffix length checked above"),
-                );
-                let child_key = ChildKey::PartitionKey(child_partition_key);
+                let key_bytes: &[u8] = (&key).into();
+                let child_key = decode_interior_child_key(key_bytes, base_len)?;
 
                 let value_len = value.len();
                 estimated_bytes = estimated_bytes.saturating_add(value_len);
@@ -1442,21 +1420,13 @@ impl KvTxn<'_> {
         let mut child_keys = Vec::with_capacity(scan_len);
         for tikv_client::KvPair(key, value) in scan_result {
             // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
-            let key_bytes: Vec<u8> = key.into();
-            let key_bytes = Bytes::from(key_bytes);
-            if key_bytes.len() < base_len {
-                return Err(Error::Other(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("invalid vector key length: {}", key_bytes.len()),
-                ))));
-            }
-
-            let key_suffix = key_bytes.slice(base_len..);
             // `ChildKey::VectorKey` retains the underlying `Bytes` buffer (which
             // includes the full encoded key prefix), so account for the full
             // key bytes in the cache weight estimate.
-            estimated_bytes = estimated_bytes.saturating_add(key_bytes.len());
-            let child_key = ChildKey::VectorKey(key_suffix);
+            let key_bytes: Vec<u8> = key.into();
+            let key_bytes = Bytes::from(key_bytes);
+            let (child_key, key_len) = decode_leaf_child_key(key_bytes, base_len)?;
+            estimated_bytes = estimated_bytes.saturating_add(key_len);
 
             let value_len = value.len();
             estimated_bytes = estimated_bytes.saturating_add(value_len);

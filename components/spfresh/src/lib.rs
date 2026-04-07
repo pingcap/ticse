@@ -66,6 +66,7 @@ pub mod tikv_row_vector;
 pub mod txn;
 /// Vector types and distance metric helpers.
 pub mod vector;
+mod vector_key_decode;
 
 pub use encoding::encode_index_key_prefix;
 pub use partition_cache::PartitionCacheConfig;

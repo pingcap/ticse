@@ -72,6 +72,132 @@ fn refreshed_copy_target_metadata(
     Some(refreshed)
 }
 
+struct SplitSiblingCtx<'a> {
+    key: PartitionKey,
+    metadata: &'a PartitionMetadata,
+    inv_norm: f64,
+}
+
+struct SplitSiblingRoutingDecision {
+    left_distance: f64,
+    right_distance: f64,
+    sibling_partition_key: Option<PartitionKey>,
+}
+
+struct SplitSiblingRoutingCtx<'a> {
+    is_spherical: bool,
+    left_centroid: crate::VectorRef<'a>,
+    right_centroid: crate::VectorRef<'a>,
+    inv_left_norm: f64,
+    inv_right_norm: f64,
+    sibling_ctxs: Vec<SplitSiblingCtx<'a>>,
+    sibling_metadata_by_key: HashMap<PartitionKey, &'a PartitionMetadata>,
+}
+
+impl<'a> SplitSiblingRoutingCtx<'a> {
+    fn new(
+        metric: DistanceMetric,
+        source_level: Level,
+        left_metadata: &'a PartitionMetadata,
+        right_metadata: &'a PartitionMetadata,
+        sibling_metadatas: &'a [(PartitionKey, PartitionMetadata)],
+    ) -> Self {
+        let is_spherical = matches!(
+            metric,
+            DistanceMetric::Cosine | DistanceMetric::InnerProduct
+        );
+        let left_centroid = left_metadata.centroid.as_ref();
+        let right_centroid = right_metadata.centroid.as_ref();
+        let (inv_left_norm, inv_right_norm) = if is_spherical {
+            (
+                crate::vector::inv_norm_or_one(left_centroid),
+                crate::vector::inv_norm_or_one(right_centroid),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let mut sibling_metadata_by_key = HashMap::with_capacity(sibling_metadatas.len());
+        let mut sibling_ctxs = Vec::with_capacity(sibling_metadatas.len());
+        for (sibling_key, sibling_metadata) in sibling_metadatas {
+            if sibling_metadata.level != source_level
+                || !sibling_metadata.state_details.state.allow_add()
+            {
+                continue;
+            }
+
+            let inv_norm = if is_spherical {
+                crate::vector::inv_norm_or_one(sibling_metadata.centroid.as_ref())
+            } else {
+                0.0
+            };
+            sibling_metadata_by_key.insert(*sibling_key, sibling_metadata);
+            sibling_ctxs.push(SplitSiblingCtx {
+                key: *sibling_key,
+                metadata: sibling_metadata,
+                inv_norm,
+            });
+        }
+
+        Self {
+            is_spherical,
+            left_centroid,
+            right_centroid,
+            inv_left_norm,
+            inv_right_norm,
+            sibling_ctxs,
+            sibling_metadata_by_key,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sibling_ctxs.is_empty()
+    }
+
+    fn sibling_metadata(&self, key: PartitionKey) -> Option<&'a PartitionMetadata> {
+        self.sibling_metadata_by_key.get(&key).copied()
+    }
+
+    fn decide(&self, vector: crate::VectorRef<'_>) -> SplitSiblingRoutingDecision {
+        let left_distance = self.distance(vector, self.left_centroid, self.inv_left_norm);
+        let right_distance = self.distance(vector, self.right_centroid, self.inv_right_norm);
+        let mut min_distance = left_distance.min(right_distance);
+        let mut sibling_partition_key = None;
+        for sibling in &self.sibling_ctxs {
+            let distance =
+                self.distance(vector, sibling.metadata.centroid.as_ref(), sibling.inv_norm);
+            if distance < min_distance {
+                min_distance = distance;
+                sibling_partition_key = Some(sibling.key);
+            }
+        }
+
+        SplitSiblingRoutingDecision {
+            left_distance,
+            right_distance,
+            sibling_partition_key,
+        }
+    }
+
+    fn distance(
+        &self,
+        vector: crate::VectorRef<'_>,
+        centroid: crate::VectorRef<'_>,
+        inv_norm: f64,
+    ) -> f64 {
+        let distance = if self.is_spherical {
+            crate::vector::normalized_negative_dot(vector, centroid, inv_norm)
+        } else {
+            crate::vector::l2_squared(vector, centroid)
+        };
+        if distance.is_finite() {
+            distance
+        } else {
+            f64::INFINITY
+        }
+    }
+}
+
 impl FixupWorker {
     async fn maybe_enqueue_split_fixup_for_ready_partition(
         &self,
@@ -714,28 +840,34 @@ impl FixupWorker {
         }
 
         let index = self.upgrade_index()?;
-        let mut parent_partition = match self.get_partition(parent_partition_key).await? {
-            Some(p) => p,
-            None => {
+        // We only need sibling keys, not centroid vectors. Prefer the
+        // storage-level key scan helper to avoid decoding parent values.
+        let mut sibling_keys = match index
+            .store
+            .try_get_partition_child_partition_keys(parent_partition_key)
+            .await
+        {
+            Ok(keys) => keys,
+            Err(store_error::Error::PartitionNotFound(_)) => {
                 return Err(FixupError::Aborted(
                     "parent partition not found".to_string(),
                 ));
             }
+            Err(e) => return Err(map_store_error(e)),
         };
-        if !parent_partition.swap_remove_by_key(&ChildKey::PartitionKey(source_partition_key)) {
+
+        if !sibling_keys.contains(&source_partition_key) {
             return Err(FixupError::Aborted(format!(
                 "partition {} is no longer a child of parent partition {}",
                 source_partition_key, parent_partition_key
             )));
         }
+        sibling_keys.retain(|partition_key| *partition_key != source_partition_key);
 
-        let mut to_get: Vec<_> = parent_partition
-            .child_keys()
+        let mut to_get: Vec<_> = sibling_keys
             .iter()
-            .filter_map(|k| match k {
-                ChildKey::PartitionKey(pk) => Some(PartitionMetadataToGet::new(*pk)),
-                ChildKey::VectorKey(_) => None,
-            })
+            .copied()
+            .map(PartitionMetadataToGet::new)
             .collect();
         if !to_get.is_empty() {
             index
@@ -768,68 +900,14 @@ impl FixupWorker {
             return Ok((source_vectors, source_child_keys));
         }
 
-        let metric = index.distance_metric();
-        let is_spherical = matches!(
-            metric,
-            DistanceMetric::Cosine | DistanceMetric::InnerProduct
+        let sibling_routing = SplitSiblingRoutingCtx::new(
+            index.distance_metric(),
+            left_metadata.level,
+            left_metadata,
+            right_metadata,
+            &sibling_metadatas,
         );
-        let left_centroid = left_metadata.centroid.as_ref();
-        let right_centroid = right_metadata.centroid.as_ref();
-
-        let (inv_left_norm, inv_right_norm) = if is_spherical {
-            let left_norm = crate::vector::norm(left_centroid);
-            let right_norm = crate::vector::norm(right_centroid);
-            (
-                if left_norm != 0.0 {
-                    1.0 / left_norm
-                } else {
-                    0.0
-                },
-                if right_norm != 0.0 {
-                    1.0 / right_norm
-                } else {
-                    0.0
-                },
-            )
-        } else {
-            (0.0, 0.0)
-        };
-
-        struct SiblingCtx<'a> {
-            key: PartitionKey,
-            metadata: &'a PartitionMetadata,
-            inv_norm: f64,
-        }
-
-        let mut sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> =
-            HashMap::with_capacity(sibling_metadatas.len());
-        let mut sibling_ctxs = Vec::with_capacity(sibling_metadatas.len());
-        for (sibling_key, sibling_metadata) in sibling_metadatas.iter() {
-            if sibling_metadata.level != left_metadata.level
-                || !sibling_metadata.state_details.state.allow_add()
-            {
-                continue;
-            }
-
-            let inv_norm = if is_spherical {
-                let centroid_norm = crate::vector::norm(sibling_metadata.centroid.as_ref());
-                if centroid_norm != 0.0 {
-                    1.0 / centroid_norm
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            sibling_metadata_by_key.insert(*sibling_key, sibling_metadata);
-            sibling_ctxs.push(SiblingCtx {
-                key: *sibling_key,
-                metadata: sibling_metadata,
-                inv_norm,
-            });
-        }
-
-        if sibling_ctxs.is_empty() {
+        if sibling_routing.is_empty() {
             return Ok((source_vectors, source_child_keys));
         }
 
@@ -838,45 +916,8 @@ impl FixupWorker {
         let mut i = 0;
         let mut count = 0;
         while i < source_vectors.len() {
-            let vec = source_vectors[i].as_ref();
-            let (mut left_dist, mut right_dist) = if is_spherical {
-                (
-                    -crate::vector::dot(vec, left_centroid) * inv_left_norm,
-                    -crate::vector::dot(vec, right_centroid) * inv_right_norm,
-                )
-            } else {
-                (
-                    crate::vector::l2_squared(vec, left_centroid),
-                    crate::vector::l2_squared(vec, right_centroid),
-                )
-            };
-            if !left_dist.is_finite() {
-                left_dist = f64::INFINITY;
-            }
-            if !right_dist.is_finite() {
-                right_dist = f64::INFINITY;
-            }
-            let mut min_dist = left_dist.min(right_dist);
-
-            let mut best_sibling_key: Option<PartitionKey> = None;
-            for sibling in sibling_ctxs.iter() {
-                let sibling_centroid = sibling.metadata.centroid.as_ref();
-                let mut dist = if is_spherical {
-                    -crate::vector::dot(vec, sibling_centroid) * sibling.inv_norm
-                } else {
-                    crate::vector::l2_squared(vec, sibling_centroid)
-                };
-                if !dist.is_finite() {
-                    dist = f64::INFINITY;
-                }
-
-                if dist < min_dist {
-                    min_dist = dist;
-                    best_sibling_key = Some(sibling.key);
-                }
-            }
-
-            if let Some(sibling_partition_key) = best_sibling_key {
+            let decision = sibling_routing.decide(source_vectors[i].as_ref());
+            if let Some(sibling_partition_key) = decision.sibling_partition_key {
                 let child_key_to_move = source_child_keys.swap_remove(i);
                 let _vector_to_drop = source_vectors.swap_remove(i);
 
@@ -890,29 +931,8 @@ impl FixupWorker {
             }
         }
 
-        let mut batched_moves: Vec<_> = moves_by_sibling.into_iter().collect();
-        batched_moves.sort_by_key(|(partition_key, _)| *partition_key);
-        for (sibling_partition_key, child_keys_to_move) in batched_moves {
-            if child_keys_to_move.is_empty() {
-                continue;
-            }
-            let Some(sibling_partition_metadata) =
-                sibling_metadata_by_key.get(&sibling_partition_key).copied()
-            else {
-                return Err(FixupError::Aborted(format!(
-                    "sibling metadata missing for partition {}",
-                    sibling_partition_key
-                )));
-            };
-            let _ = self
-                .copy_to_partition(
-                    source_partition_key,
-                    sibling_partition_key,
-                    &child_keys_to_move,
-                    sibling_partition_metadata,
-                )
-                .await?;
-        }
+        self.copy_moves_to_siblings(source_partition_key, moves_by_sibling, &sibling_routing)
+            .await?;
 
         info!(
             "reassigning {} vectors from splitting partition {} (parent {}) to sibling partitions",
@@ -951,68 +971,14 @@ impl FixupWorker {
             .load_sibling_metadatas(parent_partition_key, source_partition_key)
             .await?;
 
-        let metric = index.distance_metric();
         let source_level = source_partition.level();
-        let left_centroid = left_metadata.centroid.as_ref();
-        let right_centroid = right_metadata.centroid.as_ref();
-
-        let is_spherical = matches!(
-            metric,
-            DistanceMetric::Cosine | DistanceMetric::InnerProduct
+        let sibling_routing = SplitSiblingRoutingCtx::new(
+            index.distance_metric(),
+            source_level,
+            left_metadata,
+            right_metadata,
+            &sibling_metadatas,
         );
-        let (inv_left_norm, inv_right_norm) = if is_spherical {
-            let left_norm = crate::vector::norm(left_centroid);
-            let right_norm = crate::vector::norm(right_centroid);
-            (
-                if left_norm != 0.0 {
-                    1.0 / left_norm
-                } else {
-                    0.0
-                },
-                if right_norm != 0.0 {
-                    1.0 / right_norm
-                } else {
-                    0.0
-                },
-            )
-        } else {
-            (0.0, 0.0)
-        };
-
-        struct SiblingCtx<'a> {
-            key: PartitionKey,
-            metadata: &'a PartitionMetadata,
-            inv_norm: f64,
-        }
-
-        let mut sibling_ctxs = Vec::with_capacity(sibling_metadatas.len());
-        for (sibling_key, sibling_metadata) in sibling_metadatas.iter() {
-            if sibling_metadata.level != source_level
-                || !sibling_metadata.state_details.state.allow_add()
-            {
-                continue;
-            }
-
-            let inv_norm = if is_spherical {
-                let centroid_norm = crate::vector::norm(sibling_metadata.centroid.as_ref());
-                if centroid_norm != 0.0 {
-                    1.0 / centroid_norm
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            sibling_ctxs.push(SiblingCtx {
-                key: *sibling_key,
-                metadata: sibling_metadata,
-                inv_norm,
-            });
-        }
-        let sibling_metadata_by_key: HashMap<PartitionKey, &PartitionMetadata> = sibling_ctxs
-            .iter()
-            .map(|sibling| (sibling.key, sibling.metadata))
-            .collect();
 
         // Leaf partitions do not keep full vectors resident in memory. For split
         // planning, route using original base-table vectors transformed to the
@@ -1053,44 +1019,10 @@ impl FixupWorker {
                 ));
             }
 
-            let (mut left_dist, mut right_dist) = if is_spherical {
-                (
-                    -crate::vector::dot(vector.as_ref(), left_centroid) * inv_left_norm,
-                    -crate::vector::dot(vector.as_ref(), right_centroid) * inv_right_norm,
-                )
-            } else {
-                (
-                    crate::vector::l2_squared(vector.as_ref(), left_centroid),
-                    crate::vector::l2_squared(vector.as_ref(), right_centroid),
-                )
-            };
-            if !left_dist.is_finite() {
-                left_dist = f64::INFINITY;
-            }
-            if !right_dist.is_finite() {
-                right_dist = f64::INFINITY;
-            }
-            let mut min_dist = left_dist.min(right_dist);
-
-            let mut best_sibling_key: Option<PartitionKey> = None;
-            for sibling in sibling_ctxs.iter() {
-                let sibling_metadata = sibling.metadata;
-                let mut dist = if is_spherical {
-                    -crate::vector::dot(vector.as_ref(), sibling_metadata.centroid.as_ref())
-                        * sibling.inv_norm
-                } else {
-                    crate::vector::l2_squared(vector.as_ref(), sibling_metadata.centroid.as_ref())
-                };
-                if !dist.is_finite() {
-                    dist = f64::INFINITY;
-                }
-                if dist < min_dist {
-                    min_dist = dist;
-                    best_sibling_key = Some(sibling.key);
-                }
-            }
-
-            if let Some(sibling_partition_key) = best_sibling_key {
+            let decision = sibling_routing.decide(vector.as_ref());
+            let left_dist = decision.left_distance;
+            let right_dist = decision.right_distance;
+            if let Some(sibling_partition_key) = decision.sibling_partition_key {
                 moves_by_sibling
                     .entry(sibling_partition_key)
                     .or_default()
@@ -1123,29 +1055,8 @@ impl FixupWorker {
         }
 
         if !moves_by_sibling.is_empty() {
-            let mut batched_moves: Vec<_> = moves_by_sibling.into_iter().collect();
-            batched_moves.sort_by_key(|(partition_key, _)| *partition_key);
-            for (sibling_partition_key, child_keys_to_move) in batched_moves {
-                if child_keys_to_move.is_empty() {
-                    continue;
-                }
-                let Some(sibling_partition_metadata) =
-                    sibling_metadata_by_key.get(&sibling_partition_key).copied()
-                else {
-                    return Err(FixupError::Aborted(format!(
-                        "sibling metadata missing for partition {}",
-                        sibling_partition_key
-                    )));
-                };
-                let _ = self
-                    .copy_to_partition(
-                        source_partition_key,
-                        sibling_partition_key,
-                        &child_keys_to_move,
-                        sibling_partition_metadata,
-                    )
-                    .await?;
-            }
+            self.copy_moves_to_siblings(source_partition_key, moves_by_sibling, &sibling_routing)
+                .await?;
         }
 
         if moved_to_siblings > 0 {
@@ -1174,6 +1085,38 @@ impl FixupWorker {
         let left_child_keys = left_candidates.into_iter().map(|(k, _)| k).collect();
         let right_child_keys = right_candidates.into_iter().map(|(k, _)| k).collect();
         Ok((left_child_keys, right_child_keys))
+    }
+
+    async fn copy_moves_to_siblings(
+        &mut self,
+        source_partition_key: PartitionKey,
+        moves_by_sibling: HashMap<PartitionKey, Vec<ChildKey>>,
+        sibling_routing: &SplitSiblingRoutingCtx<'_>,
+    ) -> FixupResult<()> {
+        let mut batched_moves: Vec<_> = moves_by_sibling.into_iter().collect();
+        batched_moves.sort_by_key(|(partition_key, _)| *partition_key);
+        for (sibling_partition_key, child_keys_to_move) in batched_moves {
+            if child_keys_to_move.is_empty() {
+                continue;
+            }
+            let Some(sibling_partition_metadata) =
+                sibling_routing.sibling_metadata(sibling_partition_key)
+            else {
+                return Err(FixupError::Aborted(format!(
+                    "sibling metadata missing for partition {}",
+                    sibling_partition_key
+                )));
+            };
+            let _ = self
+                .copy_to_partition(
+                    source_partition_key,
+                    sibling_partition_key,
+                    &child_keys_to_move,
+                    sibling_partition_metadata,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Searches same-level partitions for vectors that should move to the split
@@ -2799,6 +2742,123 @@ mod tests {
 
         assert_eq!(out_vectors.len(), 1);
         assert_eq!(out_child_keys.len(), 1);
+
+        let sibling_partition = store.try_get_partition(sibling_key).await.unwrap();
+        assert_eq!(sibling_partition.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_plan_leaf_split_copy_inner_product_uses_spherical_routing() {
+        let shutdown = CancellationToken::new();
+        let mut options = IndexOptions::new_deterministic(true, 1);
+        options.max_partition_size = 10;
+        options.min_partition_size = 5;
+        options.stalled_op_timeout = Duration::from_millis(5);
+
+        let store = new_mock_store_arc(2).await;
+        let root_meta =
+            PartitionMetadata::new_ready(SECOND_LEVEL, Vector::copy_from_f32(&[0.0, 0.0]));
+        store
+            .try_create_empty_partition(ROOT_KEY, &root_meta)
+            .await
+            .unwrap();
+
+        let index = Index::new(
+            store.clone(),
+            2,
+            DistanceMetric::InnerProduct,
+            0,
+            options,
+            1,
+        )
+        .await
+        .unwrap();
+        const SEED: u64 = 42;
+        let fp = Arc::new(FixupProcessor::new(
+            shutdown,
+            Arc::downgrade(&index),
+            SEED,
+            true,
+            index.options.max_fixups,
+        ));
+        let mut worker = FixupWorker::new(fp).expect("index should still be alive");
+
+        let source_partition_key = store.make_partition_key().await.unwrap();
+        let source_metadata =
+            PartitionMetadata::new_ready(LEAF_LEVEL, Vector::copy_from_f32(&[0.0, 0.0]));
+        store
+            .try_create_empty_partition(source_partition_key, &source_metadata)
+            .await
+            .unwrap();
+
+        let sibling_key = store.make_partition_key().await.unwrap();
+        let sibling_meta =
+            PartitionMetadata::new_ready(LEAF_LEVEL, Vector::copy_from_f32(&[100.0, 20.0]));
+        store
+            .try_create_empty_partition(sibling_key, &sibling_meta)
+            .await
+            .unwrap();
+
+        let source_vec = Vector::copy_from_f32(&[1.0, 0.0]);
+        let source_child_key = ChildKey::VectorKey(Bytes::from_static(b"source"));
+        let ChildKey::VectorKey(source_handle) = &source_child_key else {
+            unreachable!("test uses a vector child key");
+        };
+        put_base_table_vector_row(
+            store.as_ref(),
+            1,
+            source_handle.as_ref(),
+            source_vec.as_ref().data(),
+        )
+        .await
+        .unwrap();
+        store
+            .try_add_to_partition(
+                source_partition_key,
+                std::slice::from_ref(&source_vec),
+                std::slice::from_ref(&source_child_key),
+                &source_metadata,
+            )
+            .await
+            .unwrap();
+
+        let root_partition = store.try_get_partition(ROOT_KEY).await.unwrap();
+        store
+            .try_add_to_partition(
+                ROOT_KEY,
+                &[
+                    Vector::copy_from_f32(&[1.0, 0.0]),
+                    Vector::copy_from_f32(&[1.0, 0.0]),
+                ],
+                &[
+                    ChildKey::PartitionKey(source_partition_key),
+                    ChildKey::PartitionKey(sibling_key),
+                ],
+                root_partition.metadata(),
+            )
+            .await
+            .unwrap();
+
+        let source_partition = store.try_get_partition(source_partition_key).await.unwrap();
+        let left_metadata =
+            PartitionMetadata::new_ready(LEAF_LEVEL, Vector::copy_from_f32(&[0.99, 0.1]));
+        let right_metadata =
+            PartitionMetadata::new_ready(LEAF_LEVEL, Vector::copy_from_f32(&[0.0, 1.0]));
+
+        let (left_child_keys, right_child_keys) = worker
+            .plan_leaf_split_copy(
+                ROOT_KEY,
+                source_partition_key,
+                &source_partition,
+                None,
+                &left_metadata,
+                &right_metadata,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(left_child_keys, vec![source_child_key.clone()]);
+        assert!(right_child_keys.is_empty());
 
         let sibling_partition = store.try_get_partition(sibling_key).await.unwrap();
         assert_eq!(sibling_partition.count(), 0);

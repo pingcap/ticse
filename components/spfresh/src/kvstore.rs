@@ -32,10 +32,11 @@ use crate::{
         INVALID_LEVEL, LEAF_LEVEL, LEVEL_LEN, Level, PARTITION_KEY_LEN, PartitionKey,
         PartitionMetadata, PartitionStateDetails,
     },
-    quantize::rabitq::{binary_code_len, decode_leaf_value_rabitq, ex_code_len},
+    quantize::rabitq::{decode_leaf_value_rabitq, encoded_leaf_value_len},
     store::{MoveSourceBatch, PartitionMetadataToGet},
     store_error::{Error, Result, is_key_already_exists_error, map_other_error},
     txn::Txn,
+    vector_key_decode::{decode_interior_child_key, decode_leaf_child_key},
 };
 
 const PARTITION_ID_ALLOC_BATCH_SIZE: PartitionKey = 1024;
@@ -825,9 +826,7 @@ impl crate::store::Store for KvStore {
                 .await?;
 
             let dims = self.empty_vec.as_ref().len();
-            let leaf_bin_len = binary_code_len(dims);
-            let leaf_ex_len = ex_code_len(dims);
-            let leaf_value_len = 12usize + leaf_bin_len + leaf_ex_len;
+            let leaf_value_len = encoded_leaf_value_len(dims);
 
             let base_len = self.prefix.len() + PARTITION_KEY_LEN + LEVEL_LEN;
             if metadata.level != LEAF_LEVEL {
@@ -835,30 +834,8 @@ impl crate::store::Store for KvStore {
                 let mut child_keys = Vec::with_capacity(scan_result.len());
                 for tikv_client::KvPair(key, value) in scan_result {
                     // Key layout: [prefix][partition_key:u64][level:u32][child_key...].
-                    let key_bytes: Vec<u8> = key.into();
-                    let key_bytes = Bytes::from(key_bytes);
-                    if key_bytes.len() < base_len {
-                        return Err(Error::Other(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("invalid vector key length: {}", key_bytes.len()),
-                        ))));
-                    }
-
-                    let key_suffix = key_bytes.slice(base_len..);
-                    // Partition key. Interior-partition child keys are always fixed-width.
-                    if key_suffix.len() != PARTITION_KEY_LEN {
-                        return Err(Error::Other(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("invalid partition child key length: {}", key_suffix.len()),
-                        ))));
-                    }
-                    let pk = PartitionKey::from_be_bytes(
-                        key_suffix
-                            .as_ref()
-                            .try_into()
-                            .expect("key_suffix length checked above"),
-                    );
-                    let child_key = ChildKey::PartitionKey(pk);
+                    let key_bytes: &[u8] = (&key).into();
+                    let child_key = decode_interior_child_key(key_bytes, base_len)?;
 
                     let vector = decode_vector_value_owned(value).map_err(|e| {
                         Error::Other(Box::new(std::io::Error::new(
@@ -881,15 +858,7 @@ impl crate::store::Store for KvStore {
                 // Leaf partitions use raw primary key bytes.
                 let key_bytes: Vec<u8> = key.into();
                 let key_bytes = Bytes::from(key_bytes);
-                if key_bytes.len() < base_len {
-                    return Err(Error::Other(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("invalid vector key length: {}", key_bytes.len()),
-                    ))));
-                }
-
-                let key_suffix = key_bytes.slice(base_len..);
-                let child_key = ChildKey::VectorKey(key_suffix);
+                let (child_key, _key_len) = decode_leaf_child_key(key_bytes, base_len)?;
 
                 let leaf_value = decode_leaf_value_rabitq(value.as_ref(), dims).map_err(|e| {
                     Error::Other(Box::new(std::io::Error::new(

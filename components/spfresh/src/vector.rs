@@ -252,6 +252,29 @@ pub fn norm(a: VectorRef<'_>) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// Returns `1 / ||v||` with a safe fallback for the zero vector.
+#[inline]
+pub(crate) fn inv_norm_or_one(v: VectorRef<'_>) -> f64 {
+    let n = norm(v);
+    if n != 0.0 { 1.0 / n } else { 1.0 }
+}
+
+/// Computes the normalized negative dot product used for spherical routing.
+///
+/// This evaluates `-(vector · mean_centroid_unit)`, i.e.
+/// `-(vector · mean_centroid) / ||mean_centroid||`.
+///
+/// For `DistanceMetric::Cosine`, this differs from Cosine distance by a `+1`
+/// constant and is safe to use for ordering and comparisons.
+#[inline]
+pub(crate) fn normalized_negative_dot(
+    vector: VectorRef<'_>,
+    mean_centroid: VectorRef<'_>,
+    inv_mean_centroid_norm: f64,
+) -> f64 {
+    -dot(vector, mean_centroid) * inv_mean_centroid_norm
+}
+
 #[inline]
 /// Computes the squared Euclidean distance `||a - b||^2`.
 pub fn l2_squared(a: VectorRef<'_>, b: VectorRef<'_>) -> f64 {

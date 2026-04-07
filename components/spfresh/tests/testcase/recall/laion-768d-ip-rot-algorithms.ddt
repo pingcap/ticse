@@ -9,11 +9,11 @@ Created index with 950 vectors with 768 dimensions.
 
 recall topk=10 beam-size=4 samples=20
 ----
-21.00% recall@10
+19.00% recall@10
 
 recall topk=10 beam-size=16 samples=20
 ----
-46.50% recall@10
+54.00% recall@10
 
 new-index dataset=laion-768d-1k.gob train-count=950 distance-metric=InnerProduct min-partition-size=4 max-partition-size=16 beam-size=4 rot-algorithm=givens
 ----
@@ -21,8 +21,8 @@ Created index with 950 vectors with 768 dimensions.
 
 recall topk=10 beam-size=4 samples=20
 ----
-25.00% recall@10
+33.00% recall@10
 
 recall topk=10 beam-size=16 samples=20
 ----
-53.00% recall@10
+51.50% recall@10

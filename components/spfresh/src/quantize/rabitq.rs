@@ -8,6 +8,7 @@ use crate::{DistanceMetric, VectorRef, vector::norm};
 
 const EX_BITS: usize = 6;
 const EX_CODE_MAX: u8 = (1u8 << EX_BITS) - 1;
+const LEAF_VALUE_HEADER_LEN: usize = 12; // `vl|rough_bias|rough_error` in little-endian f32.
 
 #[inline]
 pub(crate) fn binary_code_len(dims: usize) -> usize {
@@ -19,10 +20,29 @@ pub(crate) fn ex_code_len(dims: usize) -> usize {
     (dims * EX_BITS).div_ceil(8)
 }
 
+#[inline]
+fn encoded_leaf_value_len_checked(dims: usize) -> Option<usize> {
+    LEAF_VALUE_HEADER_LEN
+        .checked_add(binary_code_len(dims))
+        .and_then(|v| v.checked_add(ex_code_len(dims)))
+}
+
+/// Returns the on-disk leaf payload length in bytes for a `dims`-dimensional
+/// vector.
+#[inline]
+pub(crate) fn encoded_leaf_value_len(dims: usize) -> usize {
+    encoded_leaf_value_len_checked(dims).expect("leaf payload length overflow")
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LeafValueRabitqRef<'a> {
+    /// Least-squares scale for the already-chosen sign/magnitude codes.
     pub(crate) vl: f32,
+    /// Squared L2 norm of the reconstructed vector `x_hat` represented by this
+    /// payload (`||x_hat||^2`).
     pub(crate) rough_bias: f32,
+    /// L2 norm of the reconstruction error `e` (`||e||`), where `x_hat = x +
+    /// e`.
     pub(crate) rough_error: f32,
     pub(crate) binary_code: &'a [u8],
     pub(crate) ex_code: &'a [u8],
@@ -35,8 +55,13 @@ pub(crate) struct LeafValueRabitqRef<'a> {
 /// into per-dimension signed magnitudes once when the partition is loaded.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LeafValueRabitqDecodedRef<'a> {
+    /// Least-squares scale for the already-chosen sign/magnitude codes.
     pub(crate) vl: f32,
+    /// Squared L2 norm of the reconstructed vector `x_hat` represented by this
+    /// payload (`||x_hat||^2`).
     pub(crate) rough_bias: f32,
+    /// L2 norm of the reconstruction error `e` (`||e||`), where `x_hat = x +
+    /// e`.
     pub(crate) rough_error: f32,
     pub(crate) signed_mags: &'a [i8],
 }
@@ -50,7 +75,6 @@ pub(crate) fn encode_leaf_value_rabitq(vec: VectorRef<'_>) -> Vec<u8> {
     // encoded bytes can be moved/copied across partitions during split/merge.
     let dims = vec.len();
     let bin_len = binary_code_len(dims);
-    let ex_len = ex_code_len(dims);
 
     // Use a per-vector symmetric scale so each element is quantized into
     // [-63..63] steps (sign + 6-bit magnitude).
@@ -75,12 +99,9 @@ pub(crate) fn encode_leaf_value_rabitq(vec: VectorRef<'_>) -> Vec<u8> {
     // Encode into a single buffer to keep the write path allocation-light.
     // Layout (little-endian f32 header):
     // `vl|rough_bias|rough_error|binary_code|ex_code`.
-    let total_len = 12usize
-        .checked_add(bin_len)
-        .and_then(|v| v.checked_add(ex_len))
-        .expect("leaf payload length overflow");
+    let total_len = encoded_leaf_value_len(dims);
     let mut out = vec![0u8; total_len];
-    let (header, codes) = out.split_at_mut(12);
+    let (header, codes) = out.split_at_mut(LEAF_VALUE_HEADER_LEN);
     let (binary_code, ex_code) = codes.split_at_mut(bin_len);
 
     for (idx, &v) in vec.data().iter().enumerate() {
@@ -140,10 +161,7 @@ pub(crate) fn decode_leaf_value_rabitq(
     dims: usize,
 ) -> anyhow::Result<LeafValueRabitqRef<'_>> {
     let bin_len = binary_code_len(dims);
-    let ex_len = ex_code_len(dims);
-    let expected_len = 12usize
-        .checked_add(bin_len)
-        .and_then(|v| v.checked_add(ex_len))
+    let expected_len = encoded_leaf_value_len_checked(dims)
         .ok_or_else(|| anyhow::anyhow!("leaf value length overflow"))?;
 
     if data.len() != expected_len {
@@ -158,7 +176,7 @@ pub(crate) fn decode_leaf_value_rabitq(
     let rough_bias = f32::from_le_bytes(data[4..8].try_into().expect("slice length checked"));
     let rough_error = f32::from_le_bytes(data[8..12].try_into().expect("slice length checked"));
 
-    let binary_start = 12;
+    let binary_start = LEAF_VALUE_HEADER_LEN;
     let ex_start = binary_start + bin_len;
     let binary_code = &data[binary_start..ex_start];
     let ex_code = &data[ex_start..];

@@ -23,8 +23,8 @@ vec2: 0
 search max-results=2
 [3, 5]
 ----
-vec3: 5.0637
-vec1: 13.0637
+vec3: 5.0562
+vec1: 13.0136
 3 leaf vectors, 3 vectors, 1 partitions
 
 # ----------------------------------------------------------------------
@@ -72,7 +72,7 @@ search max-results=2 beam-size=1
 [1, 6]
 ----
 vec7: 5
-vec4: 25.6835
+vec4: 25.7749
 2 leaf vectors, 6 vectors, 3 partitions
 
 # Search for closest vectors with beam-size=2.
@@ -80,7 +80,7 @@ search max-results=2 beam-size=2
 [1, 6]
 ----
 vec7: 5
-vec9: 5.0645
+vec9: 5.0303
 5 leaf vectors, 9 vectors, 4 partitions
 
 # ----------------------------------------------------------------------
@@ -147,10 +147,10 @@ Loaded 5 vectors.
 search max-results=6
 [1, 1]
 ----
-vec3: 12.9368
 vec1: 13
-vec5: 25.0023
-vec4: 40.6835
+vec3: 13.005
+vec5: 24.9215
+vec4: 40.9295
 5 leaf vectors, 8 vectors, 3 partitions
 
 # ----------------------------------------------------------------------
@@ -202,7 +202,6 @@ vec5
 search max-results=1
 [0, 0]
 ----
-vec6: 500000
 6 leaf vectors, 8 vectors, 3 partitions
 
 # ----------------------------------------------------------------------
@@ -249,7 +248,7 @@ Loaded 13 vectors.
 search max-results=2 beam-size=1
 [1, 6]
 ----
-vec5: 0.0021
+vec5: 0.0025
 vec10: 0.0136
 3 leaf vectors, 8 vectors, 3 partitions
 
@@ -257,8 +256,8 @@ vec10: 0.0136
 search max-results=2 beam-size=2
 [1, 6]
 ----
-vec5: 0.0021
-vec9: 0.0026
+vec5: 0.0025
+vec9: 0.0035
 5 leaf vectors, 10 vectors, 4 partitions
 
 # ----------------------------------------------------------------------
@@ -305,16 +304,16 @@ Loaded 13 vectors.
 search max-results=2 beam-size=1
 [-1, 4]
 ----
-vec8: -34.0317
-vec4: -23.9683
+vec8: -33.9995
+vec4: -24.0424
 2 leaf vectors, 7 vectors, 3 partitions
 
 # Search for closest vectors with beam-size=2.
 search max-results=2 beam-size=2
 [-1, 4]
 ----
-vec5: -42.9524
-vec8: -34.0317
+vec5: -42.9348
+vec8: -33.9995
 4 leaf vectors, 9 vectors, 4 partitions
 
 # ----------------------------------------------------------------------

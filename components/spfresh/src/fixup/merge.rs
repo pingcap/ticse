@@ -14,7 +14,7 @@ use crate::{
     partition_meta::{LEAF_LEVEL, PartitionKey, PartitionMetadata, PartitionState},
     store::{MoveSourceBatch, PartitionMetadataToGet},
     store_error,
-    vector::{dot, l2_squared, norm},
+    vector::l2_squared,
 };
 
 struct MergeSiblings {
@@ -237,25 +237,17 @@ impl FixupWorker {
         parent_partition_key: PartitionKey,
         source_partition_key: PartitionKey,
     ) -> FixupResult<MergeSiblings> {
-        let Some(parent_partition) = self.get_partition(parent_partition_key).await? else {
-            return Err(FixupError::Aborted(format!(
-                "parent partition {} not found",
-                parent_partition_key
-            )));
-        };
+        let index = self.upgrade_index()?;
+        // We only need sibling keys, not centroid vectors. Prefer the
+        // storage-level key scan helper to avoid decoding values.
+        let mut sibling_keys = index
+            .store
+            .try_get_partition_child_partition_keys(parent_partition_key)
+            .await
+            .map_err(map_store_error)?;
 
-        let mut sibling_keys = Vec::new();
-        let mut source_is_child = false;
-        for child_key in parent_partition.child_keys() {
-            match child_key {
-                ChildKey::PartitionKey(partition_key) if *partition_key == source_partition_key => {
-                    source_is_child = true;
-                }
-                ChildKey::PartitionKey(partition_key) => sibling_keys.push(*partition_key),
-                ChildKey::VectorKey(_) => {}
-            }
-        }
-
+        let source_is_child = sibling_keys.contains(&source_partition_key);
+        sibling_keys.retain(|partition_key| *partition_key != source_partition_key);
         if sibling_keys.is_empty() {
             return Ok(MergeSiblings {
                 source_is_child,
@@ -263,7 +255,6 @@ impl FixupWorker {
             });
         }
 
-        let index = self.upgrade_index()?;
         let mut to_get: Vec<_> = sibling_keys
             .iter()
             .copied()
@@ -318,12 +309,7 @@ impl FixupWorker {
             let inv_centroid_norm = match metric {
                 DistanceMetric::L2Squared => 0.0,
                 DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
-                    let centroid_norm = norm(metadata.centroid.as_ref());
-                    if centroid_norm != 0.0 {
-                        1.0 / centroid_norm
-                    } else {
-                        1.0
-                    }
+                    crate::vector::inv_norm_or_one(metadata.centroid.as_ref())
                 }
             };
             eligible_siblings.push(EligibleSibling {
@@ -366,11 +352,11 @@ impl FixupWorker {
                         l2_squared(vector.as_ref(), sibling.metadata.centroid.as_ref())
                     }
                     DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
-                        // For spherical metrics (Cosine / InnerProduct), routing is based on
-                        // normalized negative dot against mean centroids. The +1 constant for
-                        // Cosine distance is omitted because it cancels in comparisons.
-                        -dot(vector.as_ref(), sibling.metadata.centroid.as_ref())
-                            * sibling.inv_centroid_norm
+                        crate::vector::normalized_negative_dot(
+                            vector.as_ref(),
+                            sibling.metadata.centroid.as_ref(),
+                            sibling.inv_centroid_norm,
+                        )
                     }
                 };
                 if distance < best_distance {
