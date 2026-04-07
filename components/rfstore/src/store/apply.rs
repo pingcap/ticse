@@ -703,7 +703,7 @@ impl Applier {
         RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR.observe(dur.as_secs_f64());
         info!("apply txn_file final phase, collect pessimistic locks"; "tag" => self.tag(), "count" => count, "dur" => ?dur);
         for lock in checker.locks {
-            wb.delete(LOCK_CF, &lock, 0);
+            wb.delete_with_inner_key(LOCK_CF, InnerKey::from_inner_buf(&lock), 0);
         }
     }
 
