@@ -703,6 +703,10 @@ Split flow (high level).
   enqueue active resolve for locks older than the configured threshold.
 - `validate_split_region` keeps returning `KeyErrors` for txn file locks, but it
   can also enqueue active resolve for old locks to shorten retry time.
+- Split-denied metrics are phase labeled:
+  `schedule_ask_split` and `validate_split_region` are leader-local checks,
+  while `preprocess_pending_splits` is replay/apply-side and can run on
+  replicas.
 - A split proposal carries a change set to update shard metadata.
 - Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
