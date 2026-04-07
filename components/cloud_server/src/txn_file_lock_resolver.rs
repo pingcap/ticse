@@ -34,7 +34,7 @@ impl TxnFileLockResolverRunner {
         pd_endpoints: Vec<String>,
         security_config: SecurityConfig,
         scheduler: TxnFileLockResolveScheduler,
-    ) -> Result<Self> {
+    ) -> Self {
         let mut client_config = TxnClientConfig::default()
             .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
         if !security_config.ca_path.is_empty()
@@ -50,13 +50,13 @@ impl TxnFileLockResolverRunner {
             client_config = client_config.with_security(ca_path, cert_path, key_path);
         }
 
-        Ok(Self {
+        Self {
             runtime: None,
             scheduler,
             pd_endpoints,
             client_config,
             txn_client: None,
-        })
+        }
     }
 
     fn ensure_txn_client(&mut self) -> Result<()> {
@@ -99,15 +99,7 @@ impl TxnFileLockResolverRunner {
             OPTIMISTIC_BACKOFF,
         )));
 
-        let live_locks = live_locks.len();
-        let resolved_locks = total_locks.saturating_sub(live_locks);
-        TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-            .with_label_values(&["resolved"])
-            .inc_by(resolved_locks as u64);
-        TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-            .with_label_values(&["live"])
-            .inc_by(live_locks as u64);
-        Ok(live_locks)
+        Ok(live_locks.len())
     }
 }
 
@@ -141,6 +133,12 @@ impl Runnable for TxnFileLockResolverRunner {
         match self.resolve_task(task) {
             Ok(live_locks) => {
                 let resolved_locks = total_locks.saturating_sub(live_locks);
+                TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+                    .with_label_values(&["resolved"])
+                    .inc_by(resolved_locks as u64);
+                TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+                    .with_label_values(&["live"])
+                    .inc_by(live_locks as u64);
                 if live_locks > 0 {
                     warn!("{} active resolve txn file locks completed with live locks", tag;
                         "source" => source.as_str(),

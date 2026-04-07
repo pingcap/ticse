@@ -133,7 +133,9 @@ const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
 const PD_WORKER_PENDING_CAPACITY: usize = 40960;
-const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 40960;
+// This worker is single-threaded and best-effort. Keep queue small so fresh
+// region tasks win over buffering stale ones and delayed resolve attempts.
+const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
@@ -759,8 +761,7 @@ impl TikvServer {
             self.config.pd.endpoints.clone(),
             self.config.security.clone(),
             txn_file_lock_resolve_scheduler.clone(),
-        )
-        .unwrap_or_else(|e| fatal!("failed to create txn file lock resolver runner: {}", e));
+        );
         assert!(txn_file_lock_resolve_worker.start(txn_file_lock_resolver_runner));
         self.to_stop.push(txn_file_lock_resolve_worker);
 

@@ -201,4 +201,30 @@ lazy_static! {
             &["result"]
         )
         .unwrap();
+
+    pub static ref TXN_FILE_SPLIT_DENIED_REGIONS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_split_denied_regions_total",
+            "Total number of regions where split was denied by txn-file locks",
+            &["phase"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_split_denied_locks_total",
+            "Total number of txn-file locks observed when split was denied",
+            &["phase"]
+        )
+        .unwrap();
+}
+
+#[inline]
+pub(crate) fn record_txn_file_split_denied(phase: &'static str, lock_count: usize) {
+    TXN_FILE_SPLIT_DENIED_REGIONS_TOTAL
+        .with_label_values(&[phase])
+        .inc();
+    TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL
+        .with_label_values(&[phase])
+        .inc_by(lock_count as u64);
 }

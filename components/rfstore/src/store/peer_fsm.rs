@@ -65,7 +65,7 @@ use crate::{
         metrics::{
             INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
             INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
-            TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL,
+            TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
         msg::Callback,
         notify_req_region_removed,
@@ -1566,6 +1566,10 @@ impl<'a> PeerMsgHandler<'a> {
     ) {
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
+                record_txn_file_split_denied(
+                    "schedule_ask_split",
+                    shard_meta.txn_file_locks().len(),
+                );
                 info!("{} skip ask split because txn file locks exist", self.peer.tag();
                     "source" => source.as_str(),
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
@@ -1712,17 +1716,14 @@ impl<'a> PeerMsgHandler<'a> {
                 );
                 return Err(box_err!("{} split key should not be empty", tag));
             }
-            match decode_bytes(&mut key.as_slice(), false) {
-                Ok(_) => {}
-                Err(err) => {
-                    error!(
-                        "split key decode error";
-                        "tag" => tag,
-                        "peer_id" => self.fsm.peer_id(),
-                        "err" => ?err,
-                    );
-                    return Err(box_err!("{} split key decode failed", tag));
-                }
+            if let Err(err) = decode_bytes(&mut key.as_slice(), false) {
+                error!(
+                    "split key decode error";
+                    "tag" => tag,
+                    "peer_id" => self.fsm.peer_id(),
+                    "err" => ?err,
+                );
+                return Err(box_err!("{} split key decode failed", tag));
             }
         }
         if !self.fsm.peer.is_leader() {
@@ -1766,25 +1767,15 @@ impl<'a> PeerMsgHandler<'a> {
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
+                record_txn_file_split_denied(
+                    "validate_split_region",
+                    shard_meta.txn_file_locks().len(),
+                );
                 info!("{} prepare split: txn file locks exist, retry later", tag;
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
-                let mut first_split_key =
-                    split_keys
-                        .first()
-                        .map(|key| key.as_slice())
-                        .ok_or_else(|| {
-                            Error::Other(box_err!("missing split key for active resolve"))
-                        })?;
-                let raw_key = decode_bytes(&mut first_split_key, false).map_err(|err| {
-                    error!(
-                        "split key decode error";
-                        "tag" => tag,
-                        "peer_id" => self.fsm.peer_id(),
-                        "err" => ?err,
-                    );
-                    Error::Other(box_err!("{} split key decode failed", tag))
-                })?;
+                let raw_key =
+                    decode_bytes(&mut split_keys.first().unwrap().as_slice(), false).unwrap();
                 let lock_infos = shard_meta
                     .txn_file_locks()
                     .get_lock_infos(&raw_key)
@@ -1794,8 +1785,8 @@ impl<'a> PeerMsgHandler<'a> {
                             "parse_error",
                         );
                         error!("{} validate_split_region: get txn file key errors failed", tag;
-                        "txn_file_locks" => ?shard_meta.txn_file_locks(),
-                        "err" => ?err);
+                            "txn_file_locks" => ?shard_meta.txn_file_locks(),
+                            "err" => ?err);
                         Error::Other(box_err!("get txn file key errors failed"))
                     })?;
                 self.schedule_txn_file_lock_active_resolve_from_lock_infos(
