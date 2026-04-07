@@ -66,6 +66,7 @@ pub struct PrepareOpts<'a> {
 impl EngineCore {
     #[cfg(test)]
     #[allow(unused)]
+    #[allow(deprecated)]
     pub(crate) fn new_for_test(
         fs: Arc<dyn dfs::Dfs>,
         dfs_load_limiter: DfsLoadLimiter,
@@ -75,7 +76,8 @@ impl EngineCore {
 
         use collections::HashSet;
         use dashmap::DashMap;
-        use tikv_util::mpsc;
+        use tikv_util::{mpsc, rolling_retriever::RollingRetriever};
+        use txn_types::ClusterGcStates;
 
         // Simplest possible IdAllocator for testing
         struct TestIdAllocator;
@@ -154,10 +156,17 @@ impl EngineCore {
             rate_limiter: Arc::new(file_system::IoRateLimiter::new_for_test()),
             store_limiter: Arc::new(limiter::StoreLimiter::dummy()),
             free_tx,
-            loaded: AtomicBool::new(false),
+            loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,
-            shutting_down: AtomicBool::new(false),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            fallback_to_legacy_gc_api: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
+            cluster_gc_states: RollingRetriever::new_with(|| {
+                Arc::new(ClusterGcStates::new(
+                    HashMap::default(),
+                    Instant::now_coarse(),
+                ))
+            }),
             master_key: test_master_key,
             txn_chunk_mgr: txn_chunk_manager::TxnChunkManager::new(
                 local_dirs_clone.iter().map(|dir| dir.join("txn")).collect(),
