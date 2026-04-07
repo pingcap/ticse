@@ -595,7 +595,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let read_pool = self.read_pool.clone();
         let task_id = thread_rng().next_u64();
         async move {
-            let resource_metering_guard = resource_tag.attach();
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
             });
@@ -718,9 +717,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 ))
             };
             if is_sync {
-                task(None).await
+                task(None).in_resource_metering_tag(resource_tag).await
             } else {
-                drop(resource_metering_guard);
                 let stage_scheduled_ts = Instant::now();
                 read_pool
                     .spawn_handle(
