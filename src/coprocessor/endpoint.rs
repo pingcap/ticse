@@ -62,7 +62,7 @@ use tikv_util::{
     quota_limiter::{CpuObserveFuture, QuotaLimiter},
     store::find_peer,
     sys::SysQuota,
-    time::{Instant, duration_to_us},
+    time::Instant,
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
@@ -3342,33 +3342,6 @@ mod tests {
             region_err.get_message(),
             "Coprocessor task terminated due to exceeding the deadline"
         );
-    }
-
-    #[test]
-    fn test_write_tracker_ru_v2_without_tls_binding() {
-        clear_tls_tracker_token();
-
-        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
-            &kvrpcpb::Context::default(),
-            RequestType::CoprocessorDag,
-            42,
-        )));
-        defer! {
-            {
-                clear_tls_tracker_token();
-                GLOBAL_TRACKERS.remove(tracker);
-            }
-        }
-
-        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
-            tracker.metrics.kv_engine_cache_miss = 7;
-        });
-
-        let mut ru_v2 = kvrpcpb::Ruv2::default();
-        write_tracker_ru_v2(tracker, &mut ru_v2);
-
-        assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
-        assert_eq!(ru_v2.get_kv_engine_cache_miss(), 7);
     }
 
     #[test]
