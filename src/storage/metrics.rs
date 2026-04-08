@@ -75,7 +75,7 @@ pub fn tls_maybe_take_read_stats() -> Option<ReadStats> {
     })
 }
 
-pub fn tls_merge_read_stats(read_stats: ReadStats) {
+pub(crate) fn tls_merge_read_stats(read_stats: ReadStats) {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         // We only merge region stats because the bucket stats is less useful and
