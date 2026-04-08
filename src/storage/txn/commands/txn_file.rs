@@ -542,21 +542,33 @@ impl TxnFileCommand {
             ));
         }
 
-        let lock_is_existed_and_equal = self.try_merge_txn_file_locks(snap_access)?;
-        if lock_is_existed_and_equal {
+        let merge_result = self.try_merge_txn_file_locks(snap_access)?;
+        if matches!(merge_result, TxnFileLockMergeResult::FoundEqual) {
             info!("process_prewrite: ignore duplicated prewrite"; "start_ts" => self.ts());
-        } else if let Some(commit_ts) = self.check_txn_commit_record(snap_access).await? {
-            // already committed
-            let lock = self.lock_prefix.as_ref().unwrap();
-            let start_ts = lock.ts;
-            let key = lock.primary.clone();
-            return Err(ErrorInner::Committed {
-                start_ts,
-                commit_ts,
-                key,
-            }
-            .into());
         } else {
+            if matches!(merge_result, TxnFileLockMergeResult::NotFound) {
+                if let Some(err) = reject_new_txn_file_prewrite_by_lock_limit(
+                    self.txn_file.start_ts(),
+                    self.txn_file.id().shard_id,
+                    snap_access.get_lock_txn_files(),
+                    self.max_txn_file_locks_per_region,
+                ) {
+                    return Err(err.into());
+                }
+            }
+            if let Some(commit_ts) = self.check_txn_commit_record(snap_access).await? {
+                // already committed
+                let lock = self.lock_prefix.as_ref().unwrap();
+                let start_ts = lock.ts;
+                let key = lock.primary.clone();
+                return Err(ErrorInner::Committed {
+                    start_ts,
+                    commit_ts,
+                    key,
+                }
+                .into());
+            }
+
             let start_ts = self.ts();
             let for_update_ts = self.lock_prefix.as_ref().unwrap().for_update_ts;
             let reader = CloudReader::new(snap_access.clone(), true);
@@ -1584,13 +1596,9 @@ mod tests {
 
     use bytes::Bytes;
     use kvengine::{
-        GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch, dfs,
-        dfs::FileType,
-        table::{
-            InnerKey, TxnChunkBuilder,
-            txn_file::{OP_PUT, TxnCtx, TxnFile, TxnFileId},
-        },
-        test_engine::{ApplyTask, TestEngine, new_test_engine},
+        dfs::{self, FileType}, table::{
+            txn_file::{TxnCtx, TxnFile, TxnFileId, OP_PUT}, InnerKey, TxnChunkBuilder, TXN_FILE_FORMAT_V2
+        }, test_engine::{new_test_engine, ApplyTask, TestEngine}, WriteBatch, GLOBAL_SHARD_END_KEY, TXN_FILE_REF
     };
     use kvenginepb::TxnFileRefs;
     use tikv_util::mpsc;
@@ -1633,10 +1641,10 @@ mod tests {
 
     fn build_test_txn_chunk(engine: &TestEngine, start: usize, end: usize) -> u64 {
         let chunk_id = NEXT_TEST_TXN_CHUNK_ID.fetch_add(1, Ordering::Relaxed);
-        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in start..end {
             let key = engine.key_builder().i_to_key(i);
-            chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, &key);
+            chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, PessimisticAction::SkipCheck, &key);
         }
 
         let mut buf = vec![];

@@ -1091,31 +1091,13 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
     oss.shutdown();
 }
 
-#[test]
-fn test_txn_file_abnormal_pessimistic() {
+// Tests for abnormal processes.
+#[rstest]
+#[case::txn_file_normal(10, TxnWriteMethod::Normal)]
+#[case::txn_file_pessimistic(10, TxnWriteMethod::FileBased)]
+fn test_txn_file_abnormal_pessimistic(#[case] data_count: usize, #[case] write_method: TxnWriteMethod) {
     test_util::init_log_for_test();
 
-    let cases = vec![
-        (10, TxnWriteMethod::Normal),
-        (10, TxnWriteMethod::FileBased),
-    ];
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .thread_name("test-txn-file-abnormal-pessimistic")
-        .worker_threads(cases.len())
-        .enable_all()
-        .build()
-        .unwrap();
-    let handles = cases
-        .into_iter()
-        .map(|(data_count, method)| {
-            rt.spawn_blocking(move || test_txn_file_abnormal_pessimistic_impl(data_count, method))
-        })
-        .collect::<Vec<_>>();
-    rt.block_on(join_all(handles));
-}
-
-fn test_txn_file_abnormal_pessimistic_impl(data_count: usize, write_method: TxnWriteMethod) {
     let is_txn_file = write_method == TxnWriteMethod::FileBased;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -2312,32 +2294,29 @@ fn update_txn_file_lock_limit(status_addr: String, limit: usize) {
 }
 
 fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {
-    build_txn_file_with_pessimistic_action(dfs, start_ts, start, end, |_| {
-        PessimisticAction::SkipCheck
-    })
-}
-
-fn build_txn_file_with_pessimistic_action(
-    dfs: &Arc<dyn Dfs>,
-    start_ts: u64,
-    start: usize,
-    end: usize,
-    mut pessimistic_actions_fn: impl FnMut(usize) -> PessimisticAction,
-) -> Vec<u64> {
-    let mut chunk_ids = vec![];
-    let mut chunk_id = start_ts + 1;
-    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
     build_txn_files_with_first_chunk_id(dfs, start_ts + 1, start, end)
 }
 
 fn build_txn_files_with_first_chunk_id(
     dfs: &Arc<dyn Dfs>,
-    mut chunk_id: u64,
+    chunk_id: u64,
     start: usize,
     end: usize,
 ) -> Vec<u64> {
+    build_txn_files_with_pessimistic_action(dfs, chunk_id, start, end, |_| {
+        PessimisticAction::SkipCheck
+    })
+}
+
+fn build_txn_files_with_pessimistic_action(
+    dfs: &Arc<dyn Dfs>,
+    mut chunk_id: u64,
+    start: usize,
+    end: usize,
+    mut pessimistic_actions_fn: impl FnMut(usize) -> PessimisticAction,
+) -> Vec<u64> {
     let mut chunk_ids = vec![];
-    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
     for i in start..end {
         let key = i_to_tidb_key(i);
         let val = i_to_val(i);
