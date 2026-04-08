@@ -71,11 +71,10 @@ const DEFAULT_VECTOR_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_TOP_K: u32 = 1024;
 const MAX_QUERY_DIMS: usize = 4096;
 const MAX_REQUIRED_COLUMNS: usize = 256;
-const MAX_OVERSAMPLE_FACTOR: u32 = 16;
+const MAX_OVERSAMPLE_FACTOR: f64 = 16.0;
 // Best-effort default tuned for `make search-1m-local` (1M / 768D / top_k=100 /
 // beam=512) to preserve recall>=0.95 while reducing rerank key count.
-const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR: u32 = 3;
-const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR_DENOM: u32 = 2;
+const DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR: f64 = 1.5;
 const DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE: u32 = 512;
 const DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES: usize = 4096;
 // Default to a larger batch size to avoid issuing multiple sequential
@@ -107,17 +106,7 @@ fn observe_tikv_client_rpc(op: &'static str, duration: Duration, result: &'stati
 pub struct VectorSearchConfig {
     /// Default oversample factor used when
     /// `VectorSearchRequest.oversample_factor` is 0.
-    pub default_oversample_factor: u32,
-
-    /// Default oversample denominator used when
-    /// `VectorSearchRequest.oversample_factor` is 0.
-    ///
-    /// Effective worker default is:
-    ///
-    /// `default_oversample_factor / default_oversample_factor_denom`.
-    ///
-    /// Defaults to 1.
-    pub default_oversample_factor_denom: u32,
+    pub default_oversample_factor: f64,
 
     /// Caps the number of rough candidates that will be reranked via table
     /// lookup per request.
@@ -137,7 +126,6 @@ impl Default for VectorSearchConfig {
     fn default() -> Self {
         Self {
             default_oversample_factor: DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR,
-            default_oversample_factor_denom: DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR_DENOM,
             max_rerank_candidates: DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES,
             default_base_beam_size: DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE,
             slow_search_log_threshold: DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD,
@@ -148,25 +136,20 @@ impl Default for VectorSearchConfig {
 
 impl VectorSearchConfig {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.default_oversample_factor_denom == 0 {
-            return Err("vector_search.default_oversample_factor_denom must be > 0".into());
+        if !self.default_oversample_factor.is_finite() {
+            return Err("vector_search.default_oversample_factor must be finite".into());
         }
-        if self.default_oversample_factor == 0 {
+        if self.default_oversample_factor == 0.0 {
             return Err("vector_search.default_oversample_factor must be > 0".into());
         }
-        let max_default_numerator = (MAX_OVERSAMPLE_FACTOR as u64)
-            .saturating_mul(self.default_oversample_factor_denom as u64);
-        if (self.default_oversample_factor as u64) > max_default_numerator {
+        if self.default_oversample_factor < 1.0 {
+            return Err("vector_search.default_oversample_factor must be >= 1".into());
+        }
+        if self.default_oversample_factor > MAX_OVERSAMPLE_FACTOR {
             return Err(format!(
-                "vector_search.default_oversample_factor/default_oversample_factor_denom must be <= {MAX_OVERSAMPLE_FACTOR}"
+                "vector_search.default_oversample_factor must be <= {MAX_OVERSAMPLE_FACTOR}"
             )
             .into());
-        }
-        if self.default_oversample_factor < self.default_oversample_factor_denom {
-            return Err(
-                "vector_search.default_oversample_factor/default_oversample_factor_denom must be >= 1"
-                    .into(),
-            );
         }
         if self.max_rerank_candidates == 0 {
             return Err("vector_search.max_rerank_candidates must be > 0".into());
@@ -191,41 +174,25 @@ fn effective_base_beam_size(requested_base_beam_size: u32, default_base_beam_siz
     non_zero_or(requested_base_beam_size, default_base_beam_size)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct OversampleRatio {
-    numerator: u32,
-    denominator: u32,
+#[inline]
+fn effective_oversample_factor(
+    requested_oversample_factor: f64,
+    default_oversample_factor: f64,
+) -> f64 {
+    if requested_oversample_factor != 0.0 {
+        return requested_oversample_factor;
+    }
+
+    default_oversample_factor
 }
 
 #[inline]
-fn effective_oversample_ratio(
-    requested_oversample_factor: u32,
-    default_oversample_factor: u32,
-    default_oversample_factor_denom: u32,
-) -> OversampleRatio {
-    if requested_oversample_factor != 0 {
-        return OversampleRatio {
-            numerator: requested_oversample_factor,
-            denominator: 1,
-        };
-    }
-
-    OversampleRatio {
-        numerator: default_oversample_factor,
-        denominator: default_oversample_factor_denom,
-    }
-}
-
-#[inline]
-fn compute_rough_candidates(top_k: u32, oversample: OversampleRatio) -> Option<usize> {
-    if oversample.denominator == 0 {
+fn compute_rough_candidates(top_k: u32, oversample: f64) -> Option<usize> {
+    if !oversample.is_finite() || oversample < 0.0 {
         return None;
     }
-    let numerator = oversample.numerator as u128;
-    let denominator = oversample.denominator as u128;
-    let scaled = (top_k as u128).checked_mul(numerator)?;
-    let rough = scaled.div_ceil(denominator);
-    if rough > (usize::MAX as u128) {
+    let rough = ((top_k as f64) * oversample).ceil();
+    if !rough.is_finite() || rough > (usize::MAX as f64) {
         return None;
     }
     Some(rough as usize)
@@ -241,8 +208,7 @@ pub(crate) struct VectorSearchManager {
     txn_client: tikv_client::TransactionClient,
     index_manager: IndexManager,
     worker_limiter: WorkerLimiter,
-    default_oversample_factor: u32,
-    default_oversample_factor_denom: u32,
+    default_oversample_factor: f64,
     max_rerank_candidates: usize,
     default_base_beam_size: u32,
     slow_search_log_threshold: Duration,
@@ -262,8 +228,7 @@ impl VectorSearchManager {
         txn_client: tikv_client::TransactionClient,
         index_manager: IndexManager,
         worker_limiter: WorkerLimiter,
-        default_oversample_factor: u32,
-        default_oversample_factor_denom: u32,
+        default_oversample_factor: f64,
         max_rerank_candidates: usize,
         default_base_beam_size: u32,
         slow_search_log_threshold: Duration,
@@ -275,7 +240,6 @@ impl VectorSearchManager {
             index_manager,
             worker_limiter,
             default_oversample_factor,
-            default_oversample_factor_denom,
             max_rerank_candidates,
             default_base_beam_size,
             slow_search_log_threshold,
@@ -335,6 +299,24 @@ impl VectorSearchManager {
         }
 
         let requested_oversample_factor = req.get_oversample_factor();
+        if !requested_oversample_factor.is_finite() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "oversample_factor must be finite".to_string(),
+            ));
+        }
+        if requested_oversample_factor < 0.0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "oversample_factor must be >= 0".to_string(),
+            ));
+        }
+        if requested_oversample_factor != 0.0 && requested_oversample_factor < 1.0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "oversample_factor must be >= 1 when set".to_string(),
+            ));
+        }
         if requested_oversample_factor > MAX_OVERSAMPLE_FACTOR {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -343,10 +325,9 @@ impl VectorSearchManager {
                 ),
             ));
         }
-        let oversample = effective_oversample_ratio(
+        let oversample = effective_oversample_factor(
             requested_oversample_factor,
             self.default_oversample_factor,
-            self.default_oversample_factor_denom,
         );
 
         let effective_beam =
@@ -1563,21 +1544,9 @@ mod tests {
     }
 
     #[test]
-    fn test_effective_oversample_ratio_uses_worker_default_when_request_is_unset() {
-        assert_eq!(
-            effective_oversample_ratio(0, 3, 2),
-            OversampleRatio {
-                numerator: 3,
-                denominator: 2
-            }
-        );
-        assert_eq!(
-            effective_oversample_ratio(2, 3, 2),
-            OversampleRatio {
-                numerator: 2,
-                denominator: 1
-            }
-        );
+    fn test_effective_oversample_factor_uses_worker_default_when_request_is_unset() {
+        assert_eq!(effective_oversample_factor(0.0, 1.5), 1.5);
+        assert_eq!(effective_oversample_factor(2.0, 1.5), 2.0);
     }
 
     #[test]
@@ -1587,33 +1556,15 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_rough_candidates_applies_ceil_ratio() {
-        assert_eq!(
-            compute_rough_candidates(
-                100,
-                OversampleRatio {
-                    numerator: 3,
-                    denominator: 2
-                }
-            ),
-            Some(150)
-        );
-        assert_eq!(
-            compute_rough_candidates(
-                101,
-                OversampleRatio {
-                    numerator: 3,
-                    denominator: 2
-                }
-            ),
-            Some(152)
-        );
+    fn test_compute_rough_candidates_applies_ceil_factor() {
+        assert_eq!(compute_rough_candidates(100, 1.5), Some(150));
+        assert_eq!(compute_rough_candidates(101, 1.5), Some(152));
     }
 
     #[test]
     fn test_vector_search_config_validate_rejects_zero_default_oversample_factor() {
         let cfg = VectorSearchConfig {
-            default_oversample_factor: 0,
+            default_oversample_factor: 0.0,
             ..VectorSearchConfig::default()
         };
         assert_eq!(
@@ -1623,42 +1574,38 @@ mod tests {
     }
 
     #[test]
-    fn test_vector_search_config_validate_rejects_zero_default_oversample_factor_denom() {
+    fn test_vector_search_config_validate_rejects_default_oversample_factor_below_1() {
         let cfg = VectorSearchConfig {
-            default_oversample_factor_denom: 0,
+            default_oversample_factor: 0.5,
             ..VectorSearchConfig::default()
         };
         assert_eq!(
             cfg.validate().unwrap_err().to_string(),
-            "vector_search.default_oversample_factor_denom must be > 0"
+            "vector_search.default_oversample_factor must be >= 1"
         );
     }
 
     #[test]
-    fn test_vector_search_config_validate_rejects_default_oversample_ratio_below_1() {
+    fn test_vector_search_config_validate_rejects_non_finite_default_oversample_factor() {
         let cfg = VectorSearchConfig {
-            default_oversample_factor: 1,
-            default_oversample_factor_denom: 2,
+            default_oversample_factor: f64::NAN,
             ..VectorSearchConfig::default()
         };
         assert_eq!(
             cfg.validate().unwrap_err().to_string(),
-            "vector_search.default_oversample_factor/default_oversample_factor_denom must be >= 1"
+            "vector_search.default_oversample_factor must be finite"
         );
     }
 
     #[test]
-    fn test_vector_search_config_validate_rejects_too_large_default_oversample_ratio() {
+    fn test_vector_search_config_validate_rejects_too_large_default_oversample_factor() {
         let cfg = VectorSearchConfig {
-            default_oversample_factor: (MAX_OVERSAMPLE_FACTOR * 2) + 1,
-            default_oversample_factor_denom: 2,
+            default_oversample_factor: MAX_OVERSAMPLE_FACTOR + 0.1,
             ..VectorSearchConfig::default()
         };
         assert_eq!(
             cfg.validate().unwrap_err().to_string(),
-            format!(
-                "vector_search.default_oversample_factor/default_oversample_factor_denom must be <= {MAX_OVERSAMPLE_FACTOR}"
-            )
+            format!("vector_search.default_oversample_factor must be <= {MAX_OVERSAMPLE_FACTOR}")
         );
     }
 
@@ -1715,10 +1662,6 @@ mod tests {
         assert_eq!(
             VectorSearchConfig::default().default_oversample_factor,
             DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR
-        );
-        assert_eq!(
-            VectorSearchConfig::default().default_oversample_factor_denom,
-            DEFAULT_VECTOR_SEARCH_OVERSAMPLE_FACTOR_DENOM
         );
         assert_eq!(
             VectorSearchConfig::default().max_rerank_candidates,

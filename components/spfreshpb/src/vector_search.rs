@@ -561,7 +561,7 @@ pub struct VectorSearchRequest {
     pub top_k: u32,
     pub query_vector_f32_le: ::std::vec::Vec<u8>,
     pub required_columns: ::protobuf::RepeatedField<ColumnInfo>,
-    pub oversample_factor: u32,
+    pub oversample_factor: f64,
     pub base_beam_size: u32,
     pub read_only: bool,
     // special fields
@@ -706,18 +706,18 @@ impl VectorSearchRequest {
         ::std::mem::replace(&mut self.required_columns, ::protobuf::RepeatedField::new())
     }
 
-    // uint32 oversample_factor = 8;
+    // double oversample_factor = 8;
 
 
-    pub fn get_oversample_factor(&self) -> u32 {
+    pub fn get_oversample_factor(&self) -> f64 {
         self.oversample_factor
     }
     pub fn clear_oversample_factor(&mut self) {
-        self.oversample_factor = 0;
+        self.oversample_factor = 0.;
     }
 
     // Param is passed by value, moved
-    pub fn set_oversample_factor(&mut self, v: u32) {
+    pub fn set_oversample_factor(&mut self, v: f64) {
         self.oversample_factor = v;
     }
 
@@ -808,10 +808,10 @@ impl ::protobuf::Message for VectorSearchRequest {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.required_columns)?;
                 },
                 8 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                    if wire_type != ::protobuf::wire_format::WireTypeFixed64 {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
-                    let tmp = is.read_uint32()?;
+                    let tmp = is.read_double()?;
                     self.oversample_factor = tmp;
                 },
                 9 => {
@@ -862,8 +862,8 @@ impl ::protobuf::Message for VectorSearchRequest {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
-        if self.oversample_factor != 0 {
-            my_size += ::protobuf::rt::value_size(8, self.oversample_factor, ::protobuf::wire_format::WireTypeVarint);
+        if self.oversample_factor != 0. {
+            my_size += 9;
         }
         if self.base_beam_size != 0 {
             my_size += ::protobuf::rt::value_size(9, self.base_beam_size, ::protobuf::wire_format::WireTypeVarint);
@@ -900,8 +900,8 @@ impl ::protobuf::Message for VectorSearchRequest {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
-        if self.oversample_factor != 0 {
-            os.write_uint32(8, self.oversample_factor)?;
+        if self.oversample_factor != 0. {
+            os.write_double(8, self.oversample_factor)?;
         }
         if self.base_beam_size != 0 {
             os.write_uint32(9, self.base_beam_size)?;
@@ -986,7 +986,7 @@ impl ::protobuf::Message for VectorSearchRequest {
                     |m: &VectorSearchRequest| { &m.required_columns },
                     |m: &mut VectorSearchRequest| { &mut m.required_columns },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeDouble>(
                     "oversample_factor",
                     |m: &VectorSearchRequest| { &m.oversample_factor },
                     |m: &mut VectorSearchRequest| { &mut m.oversample_factor },
@@ -1030,7 +1030,7 @@ impl ::protobuf::Clear for VectorSearchRequest {
         self.top_k = 0;
         self.query_vector_f32_le.clear();
         self.required_columns.clear();
-        self.oversample_factor = 0;
+        self.oversample_factor = 0.;
         self.base_beam_size = 0;
         self.read_only = false;
         self.unknown_fields.clear();
@@ -2157,9 +2157,9 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x04B\0\x12\x0f\n\x05top_k\x18\x05\x20\x01(\rB\0\x12\x1d\n\x13query_vect\
     or_f32_le\x18\x06\x20\x01(\x0cB\0\x12'\n\x10required_columns\x18\x07\x20\
     \x03(\x0b2\x0b.ColumnInfoB\0\x12\x1b\n\x11oversample_factor\x18\x08\x20\
-    \x01(\rB\0\x12\x18\n\x0ebase_beam_size\x18\t\x20\x01(\rB\0\x12\x13\n\tre\
-    ad_only\x18\n\x20\x01(\x08B\0:\0\"_\n\x14VectorSearchResponse\x12\x20\n\
-    \x04rows\x18\x01\x20\x03(\x0b2\x10.VectorSearchRowB\0\x12#\n\x05stats\
+    \x01(\x01B\0\x12\x18\n\x0ebase_beam_size\x18\t\x20\x01(\rB\0\x12\x13\n\t\
+    read_only\x18\n\x20\x01(\x08B\0:\0\"_\n\x14VectorSearchResponse\x12\x20\
+    \n\x04rows\x18\x01\x20\x03(\x0b2\x10.VectorSearchRowB\0\x12#\n\x05stats\
     \x18\x02\x20\x01(\x0b2\x12.VectorSearchStatsB\0:\0\"X\n\x0fVectorSearchR\
     ow\x12\x16\n\x0chandle_bytes\x18\x01\x20\x01(\x0cB\0\x12\x12\n\x08distan\
     ce\x18\x02\x20\x01(\x02B\0\x12\x17\n\rcolumn_values\x18\x03\x20\x03(\x0c\

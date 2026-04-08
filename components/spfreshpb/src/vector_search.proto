@@ -38,7 +38,8 @@ message VectorSearchRequest {
   repeated ColumnInfo required_columns = 7;
 
   // Optional tuning parameters.
-  uint32 oversample_factor = 8;
+  // If zero, the server uses its default oversample factor.
+  double oversample_factor = 8;
   // If zero, the server uses its default base beam size.
   uint32 base_beam_size = 9;
 
