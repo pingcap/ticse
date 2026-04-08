@@ -2160,7 +2160,7 @@ impl Default for CdcConfig {
     #[allow(deprecated)]
     fn default() -> Self {
         Self {
-            enable: false,
+            enable: true,
             min_ts_interval: ReadableDuration::secs(1),
             // TODO: currently, we use resolve_by_raft by default,
             // we may switch to check_leader if it's performance is better.
