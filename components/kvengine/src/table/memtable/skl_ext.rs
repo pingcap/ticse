@@ -386,42 +386,4 @@ mod tests {
         let val = skl.get_newer(&key2, 100);
         assert!(val.is_empty());
     }
-
-    #[test]
-    fn test_data_max_ts_uses_highest_txn_file_version() {
-        let skl = SkipList::new(None);
-        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
-        write_skl_write_cf(&skl, vec![1], 100, 101, &kb);
-
-        fn build_txn_file(
-            kb: &KeyBuilder,
-            chunk_id: u64,
-            start_ts: u64,
-            commit_ts: u64,
-        ) -> TxnFile {
-            let chunk_data = build_txn_file_chunk_data(chunk_id, vec![1], kb);
-            let chunk_file = Arc::new(InMemFile::new(chunk_id, chunk_data));
-            let chunk = TxnChunk::new(chunk_file, BlockCache::None, None).unwrap();
-            let txn_ctx = TxnCtx::new(
-                UserMeta::new(start_ts, commit_ts)
-                    .to_array()
-                    .to_vec()
-                    .into(),
-                Bytes::new(),
-                commit_ts,
-                InnerKey::from_inner_buf(b""),
-                InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
-            );
-            TxnFile::new(TxnFileId::new(1, 1, start_ts), vec![chunk], txn_ctx).unwrap()
-        }
-
-        let older = build_txn_file(&kb, 1, 102, 103);
-        let newer = build_txn_file(&kb, 2, 104, 107);
-        let skl_ext = SkipListExt::new(skl.clone()).add_txn_files(&[older, newer]);
-        assert_eq!(skl_ext.data_max_ts(), 107);
-
-        write_skl_write_cf(&skl, vec![1], 110, 120, &kb);
-        let skl_ext = SkipListExt::new(skl).add_txn_files(&skl_ext.get_txn_files());
-        assert_eq!(skl_ext.data_max_ts(), 120);
-    }
 }

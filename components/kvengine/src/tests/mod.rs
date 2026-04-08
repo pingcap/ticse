@@ -1544,134 +1544,182 @@ fn test_build_pruned_extra_cf_iters_keeps_stable_source_when_max_ts_equals_thres
 }
 
 #[test]
-fn test_build_pruned_extra_cf_iters_keeps_only_l0_survivor_above_threshold() {
+fn test_build_pruned_extra_cf_iters_keeps_single_survivor_above_threshold() {
     ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine();
-    let shard = engine.get_shard(1).unwrap();
-    let raw_key = b"extra-prune-key";
+    struct ExpectedStats {
+        candidate_memtables: usize,
+        pruned_memtables: usize,
+        surviving_memtables: usize,
+        candidate_l0s: usize,
+        pruned_l0s: usize,
+        surviving_l0s: usize,
+        candidate_stables: usize,
+        pruned_stables: usize,
+        surviving_stables: usize,
+    }
 
-    let writable = CfTable::new();
-    let frozen = CfTable::new();
-    put_extra_cf_memtable_record(&frozen, raw_key, 250, 250);
+    struct SurvivorCase<'a> {
+        name: &'a str,
+        writable: Option<(u64, u64)>,
+        frozen: Option<(u64, u64)>,
+        l0: &'a [(u64, u64)],
+        stable: &'a [(u64, u64)],
+        expected_stats: ExpectedStats,
+    }
 
-    let l0_tbl = new_extra_cf_l0_table(&engine, 7201, raw_key, &[(251, 251)]);
-    let stable_tbl = new_extra_cf_table(&engine, 7202, raw_key, &[(249, 249)]);
+    let cases = [
+        SurvivorCase {
+            name: "l0",
+            writable: None,
+            frozen: Some((250, 250)),
+            l0: &[(251, 251)],
+            stable: &[(249, 249)],
+            expected_stats: ExpectedStats {
+                candidate_memtables: 1,
+                pruned_memtables: 1,
+                surviving_memtables: 0,
+                candidate_l0s: 1,
+                pruned_l0s: 0,
+                surviving_l0s: 1,
+                candidate_stables: 1,
+                pruned_stables: 1,
+                surviving_stables: 0,
+            },
+        },
+        SurvivorCase {
+            name: "memtable",
+            writable: Some((251, 251)),
+            frozen: None,
+            l0: &[(250, 250)],
+            stable: &[(249, 249)],
+            expected_stats: ExpectedStats {
+                candidate_memtables: 1,
+                pruned_memtables: 0,
+                surviving_memtables: 1,
+                candidate_l0s: 1,
+                pruned_l0s: 1,
+                surviving_l0s: 0,
+                candidate_stables: 1,
+                pruned_stables: 1,
+                surviving_stables: 0,
+            },
+        },
+        SurvivorCase {
+            name: "stable",
+            writable: None,
+            frozen: Some((250, 250)),
+            l0: &[(250, 250)],
+            stable: &[(251, 251)],
+            expected_stats: ExpectedStats {
+                candidate_memtables: 1,
+                pruned_memtables: 1,
+                surviving_memtables: 0,
+                candidate_l0s: 1,
+                pruned_l0s: 1,
+                surviving_l0s: 0,
+                candidate_stables: 1,
+                pruned_stables: 0,
+                surviving_stables: 1,
+            },
+        },
+    ];
 
-    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
-    extra_cf_builder.add_table(stable_tbl, 1);
+    for (idx, case) in cases.iter().enumerate() {
+        let (engine, _) = new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let raw_key = format!("extra-prune-key-{}", idx).into_bytes();
 
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_mem_tbls(vec![writable, frozen]);
-    builder.set_l0_tbls(vec![l0_tbl]);
-    builder.set_cfs([
-        ShardCf::new(WRITE_CF),
-        ShardCf::new(LOCK_CF),
-        extra_cf_builder.build(),
-    ]);
-    shard.set_data(builder.build());
+        let writable = CfTable::new();
+        if let Some((start_ts, commit_ts)) = case.writable {
+            put_extra_cf_memtable_record(&writable, &raw_key, start_ts, commit_ts);
+        }
 
-    let snap = shard.new_snap_access();
-    let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 250);
+        let mem_tbls = if let Some((start_ts, commit_ts)) = case.frozen {
+            let frozen = CfTable::new();
+            put_extra_cf_memtable_record(&frozen, &raw_key, start_ts, commit_ts);
+            vec![writable, frozen]
+        } else {
+            vec![writable]
+        };
 
-    assert_eq!(stats.candidate_memtables, 1);
-    assert_eq!(stats.pruned_memtables_by_max_ts, 1);
-    assert_eq!(stats.surviving_memtables, 0);
-    assert_eq!(stats.candidate_l0s, 1);
-    assert_eq!(stats.pruned_l0s_by_max_ts, 0);
-    assert_eq!(stats.surviving_l0s, 1);
-    assert_eq!(stats.candidate_stables, 1);
-    assert_eq!(stats.pruned_stables_by_max_ts, 1);
-    assert_eq!(stats.surviving_stables, 0);
-    assert_eq!(metas.len(), 1);
-    assert_eq!(metas[0].start_ts, 251);
-    assert_eq!(metas[0].commit_ts, 251);
-}
+        let mut l0_tbls = Vec::new();
+        if !case.l0.is_empty() {
+            l0_tbls.push(new_extra_cf_l0_table(
+                &engine,
+                7201 + idx as u64,
+                &raw_key,
+                case.l0,
+            ));
+        }
 
-#[test]
-fn test_build_pruned_extra_cf_iters_keeps_only_memtable_survivor_at_threshold_plus_one() {
-    ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine();
-    let shard = engine.get_shard(1).unwrap();
-    let raw_key = b"extra-prune-key";
+        let extra_cf = if case.stable.is_empty() {
+            ShardCf::new(EXTRA_CF)
+        } else {
+            let stable_tbl = new_extra_cf_table(&engine, 7301 + idx as u64, &raw_key, case.stable);
+            let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+            extra_cf_builder.add_table(stable_tbl, 1);
+            extra_cf_builder.build()
+        };
 
-    let writable = CfTable::new();
-    put_extra_cf_memtable_record(&writable, raw_key, 251, 251);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        builder.set_l0_tbls(l0_tbls);
+        builder.set_cfs([ShardCf::new(WRITE_CF), ShardCf::new(LOCK_CF), extra_cf]);
+        shard.set_data(builder.build());
 
-    let l0_tbl = new_extra_cf_l0_table(&engine, 7251, raw_key, &[(250, 250)]);
-    let stable_tbl = new_extra_cf_table(&engine, 7252, raw_key, &[(249, 249)]);
+        let snap = shard.new_snap_access();
+        let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, &raw_key, 250);
+        let expected = &case.expected_stats;
 
-    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
-    extra_cf_builder.add_table(stable_tbl, 1);
-
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_mem_tbls(vec![writable]);
-    builder.set_l0_tbls(vec![l0_tbl]);
-    builder.set_cfs([
-        ShardCf::new(WRITE_CF),
-        ShardCf::new(LOCK_CF),
-        extra_cf_builder.build(),
-    ]);
-    shard.set_data(builder.build());
-
-    let snap = shard.new_snap_access();
-    let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 250);
-
-    assert_eq!(stats.candidate_memtables, 1);
-    assert_eq!(stats.pruned_memtables_by_max_ts, 0);
-    assert_eq!(stats.surviving_memtables, 1);
-    assert_eq!(stats.candidate_l0s, 1);
-    assert_eq!(stats.pruned_l0s_by_max_ts, 1);
-    assert_eq!(stats.surviving_l0s, 0);
-    assert_eq!(stats.candidate_stables, 1);
-    assert_eq!(stats.pruned_stables_by_max_ts, 1);
-    assert_eq!(stats.surviving_stables, 0);
-    assert_eq!(metas.len(), 1);
-    assert_eq!(metas[0].start_ts, 251);
-    assert_eq!(metas[0].commit_ts, 251);
-}
-
-#[test]
-fn test_build_pruned_extra_cf_iters_keeps_only_stable_survivor_above_threshold() {
-    ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine();
-    let shard = engine.get_shard(1).unwrap();
-    let raw_key = b"extra-prune-key";
-
-    let writable = CfTable::new();
-    let frozen = CfTable::new();
-    put_extra_cf_memtable_record(&frozen, raw_key, 250, 250);
-
-    let l0_tbl = new_extra_cf_l0_table(&engine, 7301, raw_key, &[(250, 250)]);
-    let stable_tbl = new_extra_cf_table(&engine, 7302, raw_key, &[(251, 251)]);
-
-    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
-    extra_cf_builder.add_table(stable_tbl, 1);
-
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_mem_tbls(vec![writable, frozen]);
-    builder.set_l0_tbls(vec![l0_tbl]);
-    builder.set_cfs([
-        ShardCf::new(WRITE_CF),
-        ShardCf::new(LOCK_CF),
-        extra_cf_builder.build(),
-    ]);
-    shard.set_data(builder.build());
-
-    let snap = shard.new_snap_access();
-    let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 250);
-
-    assert_eq!(stats.candidate_memtables, 1);
-    assert_eq!(stats.pruned_memtables_by_max_ts, 1);
-    assert_eq!(stats.surviving_memtables, 0);
-    assert_eq!(stats.candidate_l0s, 1);
-    assert_eq!(stats.pruned_l0s_by_max_ts, 1);
-    assert_eq!(stats.surviving_l0s, 0);
-    assert_eq!(stats.candidate_stables, 1);
-    assert_eq!(stats.pruned_stables_by_max_ts, 0);
-    assert_eq!(stats.surviving_stables, 1);
-    assert_eq!(metas.len(), 1);
-    assert_eq!(metas[0].start_ts, 251);
-    assert_eq!(metas[0].commit_ts, 251);
+        assert_eq!(
+            stats.candidate_memtables, expected.candidate_memtables,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            stats.pruned_memtables_by_max_ts, expected.pruned_memtables,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            stats.surviving_memtables, expected.surviving_memtables,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            stats.candidate_l0s, expected.candidate_l0s,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            stats.pruned_l0s_by_max_ts, expected.pruned_l0s,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            stats.surviving_l0s, expected.surviving_l0s,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            stats.candidate_stables, expected.candidate_stables,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            stats.pruned_stables_by_max_ts, expected.pruned_stables,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            stats.surviving_stables, expected.surviving_stables,
+            "case={}",
+            case.name
+        );
+        assert_eq!(metas.len(), 1, "case={}", case.name);
+        assert_eq!(metas[0].start_ts, 251, "case={}", case.name);
+        assert_eq!(metas[0].commit_ts, 251, "case={}", case.name);
+    }
 }
 
 #[test]
@@ -1718,38 +1766,71 @@ fn test_build_pruned_extra_cf_iters_skips_non_overlapping_l0_from_candidates() {
 }
 
 #[test]
-fn test_build_pruned_extra_cf_iters_keeps_l0_source_with_mixed_timestamps() {
+fn test_build_pruned_extra_cf_iters_keeps_surviving_source_with_mixed_timestamps() {
     ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine();
-    let shard = engine.get_shard(1).unwrap();
-    let raw_key = b"extra-prune-key";
+    struct MixedSourceCase<'a> {
+        name: &'a str,
+        l0: &'a [(u64, u64)],
+        stable: &'a [(u64, u64)],
+    }
 
-    let l0_tbl = new_extra_cf_l0_table(
-        &engine,
-        7371,
-        raw_key,
-        &[(400, 400), (200, 200), (150, 150)],
-    );
+    let cases = [
+        MixedSourceCase {
+            name: "l0",
+            l0: &[(400, 400), (200, 200), (150, 150)],
+            stable: &[],
+        },
+        MixedSourceCase {
+            name: "stable",
+            l0: &[],
+            stable: &[(400, 400), (200, 200), (150, 150)],
+        },
+    ];
 
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_l0_tbls(vec![l0_tbl]);
-    builder.set_cfs([
-        ShardCf::new(WRITE_CF),
-        ShardCf::new(LOCK_CF),
-        ShardCf::new(EXTRA_CF),
-    ]);
-    shard.set_data(builder.build());
+    for (idx, case) in cases.iter().enumerate() {
+        let (engine, _) = new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let raw_key = format!("extra-prune-key-mixed-{}", idx).into_bytes();
 
-    let snap = shard.new_snap_access();
-    let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 250);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        if !case.l0.is_empty() {
+            builder.set_l0_tbls(vec![new_extra_cf_l0_table(
+                &engine,
+                7371 + idx as u64,
+                &raw_key,
+                case.l0,
+            )]);
+        }
 
-    assert_eq!(stats.candidate_l0s, 1);
-    assert_eq!(stats.pruned_l0s_by_max_ts, 0);
-    assert_eq!(stats.surviving_l0s, 1);
-    let starts: Vec<u64> = metas.iter().map(|um| um.start_ts).collect();
-    let commits: Vec<u64> = metas.iter().map(|um| um.commit_ts).collect();
-    assert_eq!(starts, vec![400, 200, 150]);
-    assert_eq!(commits, vec![400, 200, 150]);
+        let extra_cf = if case.stable.is_empty() {
+            ShardCf::new(EXTRA_CF)
+        } else {
+            let stable_tbl = new_extra_cf_table(&engine, 7471 + idx as u64, &raw_key, case.stable);
+            let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+            extra_cf_builder.add_table(stable_tbl, 1);
+            extra_cf_builder.build()
+        };
+        builder.set_cfs([ShardCf::new(WRITE_CF), ShardCf::new(LOCK_CF), extra_cf]);
+        shard.set_data(builder.build());
+
+        let snap = shard.new_snap_access();
+        let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, &raw_key, 250);
+
+        if case.stable.is_empty() {
+            assert_eq!(stats.candidate_l0s, 1, "case={}", case.name);
+            assert_eq!(stats.pruned_l0s_by_max_ts, 0, "case={}", case.name);
+            assert_eq!(stats.surviving_l0s, 1, "case={}", case.name);
+        } else {
+            assert_eq!(stats.candidate_stables, 1, "case={}", case.name);
+            assert_eq!(stats.pruned_stables_by_max_ts, 0, "case={}", case.name);
+            assert_eq!(stats.surviving_stables, 1, "case={}", case.name);
+        }
+
+        let starts: Vec<u64> = metas.iter().map(|um| um.start_ts).collect();
+        let commits: Vec<u64> = metas.iter().map(|um| um.commit_ts).collect();
+        assert_eq!(starts, vec![400, 200, 150], "case={}", case.name);
+        assert_eq!(commits, vec![400, 200, 150], "case={}", case.name);
+    }
 }
 
 #[test]
@@ -1782,43 +1863,6 @@ fn test_build_pruned_extra_cf_iters_keeps_rollback_only_source_with_inflated_max
     assert_eq!(metas[0].start_ts, 500);
     assert_eq!(metas[0].commit_ts, 0);
     assert!(metas[0].is_rollback());
-}
-
-#[test]
-fn test_build_pruned_extra_cf_iters_keeps_stable_source_with_mixed_timestamps() {
-    ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine();
-    let shard = engine.get_shard(1).unwrap();
-    let raw_key = b"extra-prune-key";
-
-    let stable_tbl = new_extra_cf_table(
-        &engine,
-        7471,
-        raw_key,
-        &[(400, 400), (200, 200), (150, 150)],
-    );
-
-    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
-    extra_cf_builder.add_table(stable_tbl, 1);
-
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_cfs([
-        ShardCf::new(WRITE_CF),
-        ShardCf::new(LOCK_CF),
-        extra_cf_builder.build(),
-    ]);
-    shard.set_data(builder.build());
-
-    let snap = shard.new_snap_access();
-    let (stats, metas) = collect_pruned_extra_cf_user_metas(&snap, raw_key, 250);
-
-    assert_eq!(stats.candidate_stables, 1);
-    assert_eq!(stats.pruned_stables_by_max_ts, 0);
-    assert_eq!(stats.surviving_stables, 1);
-    let starts: Vec<u64> = metas.iter().map(|um| um.start_ts).collect();
-    let commits: Vec<u64> = metas.iter().map(|um| um.commit_ts).collect();
-    assert_eq!(starts, vec![400, 200, 150]);
-    assert_eq!(commits, vec![400, 200, 150]);
 }
 
 #[test]
@@ -1875,8 +1919,7 @@ fn test_build_pruned_extra_cf_iters_matches_full_scan_randomized() {
     let root_seed = rand::thread_rng().next_u64();
     println!(
         "extra cf kvengine differential fuzz start: root_seed={root_seed:#x} duration_override={duration_override:?} default_rounds={} cases_per_round={}",
-        EXTRA_CF_KVENGINE_DEFAULT_ROUNDS,
-        EXTRA_CF_KVENGINE_CASES_PER_ROUND,
+        EXTRA_CF_KVENGINE_DEFAULT_ROUNDS, EXTRA_CF_KVENGINE_CASES_PER_ROUND,
     );
 
     let start = Instant::now();
@@ -2039,9 +2082,11 @@ fn should_continue_extra_cf_fuzz(
 
 fn extra_cf_fuzz_duration_from_env(env_var: &str) -> Option<Duration> {
     match std::env::var(env_var) {
-        Ok(value) => Some(Duration::from(value.parse::<ReadableDuration>().unwrap_or_else(
-            |err| panic!("invalid {}={value:?}: {}", env_var, err),
-        ))),
+        Ok(value) => Some(Duration::from(
+            value
+                .parse::<ReadableDuration>()
+                .unwrap_or_else(|err| panic!("invalid {}={value:?}: {}", env_var, err)),
+        )),
         Err(std::env::VarError::NotPresent) => None,
         Err(err) => panic!("failed to read {}: {}", env_var, err),
     }
