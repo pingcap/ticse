@@ -656,8 +656,10 @@ fn test_txn_file_split_merge() {
     oss.shutdown();
 }
 
-#[test]
-fn test_txn_file_split_active_resolve_old_lock() {
+#[rstest]
+#[case::tikv_rpc_split(ActiveResolveSplitMethod::TikvRpc)]
+#[case::pd_split(ActiveResolveSplitMethod::Pd)]
+fn test_txn_file_split_active_resolve_old_lock(#[case] split_method: ActiveResolveSplitMethod) {
     test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -718,134 +720,22 @@ fn test_txn_file_split_active_resolve_old_lock() {
     assert!(ok);
     thread::sleep(Duration::from_millis(500));
 
-    let err = client.try_split(&gen_key(20), 1).unwrap_err();
-    match err {
-        client::Error::KeyErrors(key_errs) => {
-            assert_eq!(key_errs.len(), 1);
-            let lock = key_errs[0].get_locked();
-            assert_eq!(lock.key, gen_key(20));
-            assert!(lock.is_txn_file);
-        }
-        _ => panic!("unexpected error: {:?}", err),
-    }
-
-    let split_succeeded_while_disabled = try_wait(
-        || match client.try_split(&gen_key(20), 1) {
-            Ok(_) => true,
-            Err(client::Error::KeyErrors(_)) => false,
-            Err(err) => panic!("split failed: {:?}", err),
-        },
-        2,
-    );
-    assert!(
-        !split_succeeded_while_disabled,
-        "split succeeded while active resolve disabled"
+    let split_key = gen_key(20);
+    let initial_region_count = assert_txn_file_lock_blocks_split(
+        split_method,
+        &mut client,
+        &split_key,
+        "active resolve disabled",
     );
 
     update_active_resolve_threshold(&cluster, &cluster.get_nodes(), "100ms");
-    let ok = try_wait(
-        || match client.try_split(&gen_key(20), 5) {
-            Ok(_) => true,
-            Err(client::Error::KeyErrors(_)) => false,
-            Err(err) => panic!("split failed: {:?}", err),
-        },
-        10,
-    );
-    assert!(ok, "split key 20 failed after active resolve");
-
-    cluster.stop();
-    oss.shutdown();
-}
-
-#[test]
-fn test_txn_file_pd_split_active_resolve_old_lock() {
-    test_util::init_log_for_test();
-    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-
-    let node_ids = alloc_node_id_vec(NODES_COUNT);
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
-    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
-        conf.dfs = dfs_config.clone();
-        conf.raft_store.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(0);
-    })
-    .pd(pd_wrapper)
-    .build();
-    cluster.wait_region_replicated(&[], 3);
-    let dfs = cluster.get_dfs().unwrap();
-
-    let gen_key = generate_keyspace_key(KEYSPACE_ID);
-    let mut client = cluster.new_client_opt(ClusterClientOptions {
-        txn_file_max_chunk_size: Some(1024),
-        ..Default::default()
-    });
-    client.split_keyspace(KEYSPACE_ID);
-    let primary_lock = gen_key(0);
-    cluster.wait_region_replicated(&primary_lock, 3);
-
-    let prepare_ctx = |client: &mut ClusterClient, key: &[u8]| -> (kvrpcpb::Context, TikvClient) {
-        let region_id = client.get_region_id(key);
-        let ctx = client.new_rpc_ctx(region_id, key).unwrap();
-        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
-        (ctx, kv_client)
-    };
-    let (mut ctx, mut kv_client) = prepare_ctx(&mut client, &primary_lock);
-    let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files_with_key_fn(&dfs, start_ts, 0, 100, |i| gen_key(i));
-
-    let mut req = PrewriteRequest::new();
-    req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids);
-    req.set_primary_lock(primary_lock);
-    req.set_lock_ttl(200);
-    req.set_start_version(start_ts);
-    req.set_min_commit_ts(start_ts + 1);
-    let ok = try_wait(
-        || {
-            let resp = kv_client.kv_prewrite(&req).unwrap();
-            assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
-            if resp.has_region_error() {
-                warn!("prewrite got region error {:?}", resp.get_region_error());
-                let (new_ctx, new_kv_client) = prepare_ctx(&mut client, &gen_key(0));
-                ctx = new_ctx;
-                kv_client = new_kv_client;
-                req.set_context(ctx.clone());
-                false
-            } else {
-                true
-            }
-        },
-        10,
-    );
-    assert!(ok);
-    thread::sleep(Duration::from_millis(500));
-
-    let initial_region_count = client.pd_client().get_regions_number();
-    client.try_split_by_pd(&gen_key(20), 1).unwrap_err();
-    assert_eq!(
-        client.pd_client().get_regions_number(),
+    assert_txn_file_lock_allows_split(
+        split_method,
+        &cluster,
+        &mut client,
+        &split_key,
         initial_region_count,
-        "pd region count changed while active resolve disabled"
-    );
-
-    let split_succeeded_while_disabled =
-        try_wait(|| client.try_split_by_pd(&gen_key(20), 1).is_ok(), 2);
-    assert!(
-        !split_succeeded_while_disabled,
-        "pd-driven split succeeded while active resolve disabled"
-    );
-    assert_eq!(
-        client.pd_client().get_regions_number(),
-        initial_region_count,
-        "pd region count changed before stale lock cleanup"
-    );
-
-    update_active_resolve_threshold(&cluster, &cluster.get_nodes(), "100ms");
-    let ok = try_wait(|| client.try_split_by_pd(&gen_key(20), 5).is_ok(), 10);
-    assert!(ok, "pd-driven split failed after active resolve");
-    cluster.wait_pd_region_count(initial_region_count + 1);
-    assert_eq!(
-        client.pd_client().get_regions_number(),
-        initial_region_count + 1
+        "active resolve",
     );
 
     cluster.stop();
@@ -929,34 +819,12 @@ fn test_txn_file_split_active_resolve_live_lock_stays_blocked() {
 
     thread::sleep(Duration::from_millis(500));
 
-    let err = client.try_split(&gen_key(20), 1).unwrap_err();
-    match err {
-        ClientError::KeyErrors(key_errs) => {
-            assert_eq!(key_errs.len(), 1);
-            let lock = key_errs[0].get_locked();
-            assert_eq!(lock.key, gen_key(20));
-            assert!(lock.is_txn_file);
-        }
-        _ => panic!("unexpected error: {:?}", err),
-    }
-
-    let split_succeeded_while_live = try_wait(
-        || match client.try_split(&gen_key(20), 1) {
-            Ok(_) => true,
-            Err(ClientError::KeyErrors(key_errs)) => {
-                assert_eq!(key_errs.len(), 1);
-                let lock = key_errs[0].get_locked();
-                assert_eq!(lock.key, gen_key(20));
-                assert!(lock.is_txn_file);
-                false
-            }
-            Err(err) => panic!("split failed: {:?}", err),
-        },
-        2,
-    );
-    assert!(
-        !split_succeeded_while_live,
-        "split succeeded while txn-file lock was still live"
+    let split_key = gen_key(20);
+    let initial_region_count = assert_txn_file_lock_blocks_split(
+        ActiveResolveSplitMethod::TikvRpc,
+        &mut client,
+        &split_key,
+        "txn-file lock was still live",
     );
 
     let (ctx, kv_client) = prepare_ctx(&mut client, &primary_lock);
@@ -973,15 +841,14 @@ fn test_txn_file_split_active_resolve_live_lock_stays_blocked() {
         commit_resp
     );
 
-    let ok = try_wait(
-        || match client.try_split(&gen_key(20), 5) {
-            Ok(_) => true,
-            Err(ClientError::KeyErrors(_)) => false,
-            Err(err) => panic!("split failed: {:?}", err),
-        },
-        10,
+    assert_txn_file_lock_allows_split(
+        ActiveResolveSplitMethod::TikvRpc,
+        &cluster,
+        &mut client,
+        &split_key,
+        initial_region_count,
+        "committing live lock",
     );
-    assert!(ok, "split key 20 failed after committing live lock");
 
     cluster.stop();
     oss.shutdown();
@@ -1693,4 +1560,103 @@ fn expect_err_msg(err: &client::Error, msg: &str) {
         err_str,
         msg
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ActiveResolveSplitMethod {
+    TikvRpc,
+    Pd,
+}
+
+fn assert_txn_file_lock_blocks_split(
+    split_method: ActiveResolveSplitMethod,
+    client: &mut ClusterClient,
+    split_key: &[u8],
+    blocked_reason: &str,
+) -> usize {
+    let initial_region_count = client.pd_client().get_regions_number();
+    match split_method {
+        ActiveResolveSplitMethod::TikvRpc => {
+            let err = client.try_split(split_key, 1).unwrap_err();
+            match err {
+                client::Error::KeyErrors(key_errs) => {
+                    assert_eq!(key_errs.len(), 1);
+                    let lock = key_errs[0].get_locked();
+                    assert_eq!(lock.key, split_key);
+                    assert!(lock.is_txn_file);
+                }
+                _ => panic!("unexpected error: {:?}", err),
+            }
+
+            let split_succeeded_while_disabled = try_wait(
+                || match client.try_split(split_key, 1) {
+                    Ok(_) => true,
+                    Err(client::Error::KeyErrors(_)) => false,
+                    Err(err) => panic!("split failed: {:?}", err),
+                },
+                2,
+            );
+            assert!(
+                !split_succeeded_while_disabled,
+                "split succeeded while {}",
+                blocked_reason
+            );
+        }
+        ActiveResolveSplitMethod::Pd => {
+            client.try_split_by_pd(split_key, 1).unwrap_err();
+            assert_eq!(
+                client.pd_client().get_regions_number(),
+                initial_region_count,
+                "pd region count changed while {}",
+                blocked_reason
+            );
+
+            let split_succeeded_while_disabled =
+                try_wait(|| client.try_split_by_pd(split_key, 1).is_ok(), 2);
+            assert!(
+                !split_succeeded_while_disabled,
+                "pd-driven split succeeded while {}",
+                blocked_reason
+            );
+            assert_eq!(
+                client.pd_client().get_regions_number(),
+                initial_region_count,
+                "pd region count changed while {}",
+                blocked_reason
+            );
+        }
+    }
+    initial_region_count
+}
+
+fn assert_txn_file_lock_allows_split(
+    split_method: ActiveResolveSplitMethod,
+    cluster: &ServerCluster,
+    client: &mut ClusterClient,
+    split_key: &[u8],
+    initial_region_count: usize,
+    unlocked_reason: &str,
+) {
+    match split_method {
+        ActiveResolveSplitMethod::TikvRpc => {
+            let ok = try_wait(
+                || match client.try_split(split_key, 5) {
+                    Ok(_) => true,
+                    Err(client::Error::KeyErrors(_)) => false,
+                    Err(err) => panic!("split failed: {:?}", err),
+                },
+                10,
+            );
+            assert!(ok, "split key failed after {}", unlocked_reason);
+        }
+        ActiveResolveSplitMethod::Pd => {
+            let ok = try_wait(|| client.try_split_by_pd(split_key, 5).is_ok(), 10);
+            assert!(ok, "pd-driven split failed after {}", unlocked_reason);
+            cluster.wait_pd_region_count(initial_region_count + 1);
+            assert_eq!(
+                client.pd_client().get_regions_number(),
+                initial_region_count + 1
+            );
+        }
+    }
 }

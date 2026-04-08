@@ -224,15 +224,18 @@ impl ServerCluster {
         let mut config = if let Some(config) = self.confs.remove(&node_id) {
             config
         } else {
-            new_test_config(
+            let mut config = new_test_config(
                 self.tmp_dir.path(),
                 node_id,
                 self.nodes_count,
                 self.memory_capacity_ratio,
-            )
+            );
+            if let Some(pd_endpoints) = self.pd.endpoints() {
+                config.pd.endpoints = pd_endpoints.to_vec();
+            }
+            config
         };
         update_conf(node_id, &mut config);
-        config.pd.endpoints = self.pd_endpoints().to_vec();
         info!("run node using config"; "id" => node_id, "cfg" => ?&config);
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
         config.server.cluster_id = pd_client.get_cluster_id().unwrap();

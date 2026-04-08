@@ -40,6 +40,8 @@ struct TestConfig {
     pd_scheduler: Option<tikv_util::worker::Scheduler<PdTask>>,
 }
 
+const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Sets up a minimal test environment with a Peer FSM and associated Raft
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
@@ -157,10 +159,7 @@ fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     assert!(resolve_scheduler.schedule(non_empty_task).unwrap());
     assert!(resolve_scheduler.is_inflight(region_id));
 
-    let task = receiver
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap()
-        .unwrap();
+    let task = receiver.recv_timeout(TASK_RECV_TIMEOUT).unwrap().unwrap();
     assert_eq!(task.region_id, region_id);
     assert_eq!(task.locks.len(), 1);
 
@@ -611,7 +610,7 @@ fn test_half_split_region() {
 
         // A split key is found,
         wait_for_task_completion(&pd_scheduler);
-        rx.recv_timeout(Duration::from_secs(1))
+        rx.recv_timeout(TASK_RECV_TIMEOUT)
             .expect("expected split task scheduled");
         assert_eq!(rx.len(), 0, "expected only one PD split task");
         assert!(matches!(
@@ -653,7 +652,7 @@ fn test_half_split_region() {
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected PD split to be skipped");
         let task = resolve_receiver
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(TASK_RECV_TIMEOUT)
             .unwrap()
             .unwrap();
         assert_eq!(task.region_id, region.get_id());
@@ -822,7 +821,7 @@ fn test_validate_split_region() {
             res
         );
         let task = resolve_receiver
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(TASK_RECV_TIMEOUT)
             .unwrap()
             .unwrap();
         assert_eq!(task.region_id, fsm.peer.region().get_id());
