@@ -8,26 +8,41 @@ use concurrency_manager::ConcurrencyManager;
 use file_system::{IoPriority, IoRateLimiter, IoType};
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
 use strum::IntoEnumIterator;
+use tikv_kv::Engine;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-pub struct StorageConfigManger {
+use crate::storage::{TxnScheduler, lock_manager::LockManager};
+
+pub struct StorageConfigManger<E: Engine, L: LockManager> {
     concurrency_manager: ConcurrencyManager,
     io_rate_limiter: Arc<IoRateLimiter>,
+    scheduler: TxnScheduler<E, L>,
+    // Whether the scheduler worker pool is independent from the unified read pool.
+    use_separated_scheduler_pool: bool,
 }
 
-impl StorageConfigManger {
+impl<E: Engine, L: LockManager> StorageConfigManger<E, L> {
     pub fn new(
         concurrency_manager: ConcurrencyManager,
         io_rate_limiter: Arc<IoRateLimiter>,
+        scheduler: TxnScheduler<E, L>,
+        use_separated_scheduler_pool: bool,
     ) -> Self {
         StorageConfigManger {
             concurrency_manager,
             io_rate_limiter,
+            scheduler,
+            use_separated_scheduler_pool,
         }
     }
 }
 
-impl ConfigManager for StorageConfigManger {
+// Safety: We only access the `SchedulerPool` in `TxnScheduler`, which is safe
+// here.
+unsafe impl<E: Engine, L: LockManager> Send for StorageConfigManger<E, L> {}
+unsafe impl<E: Engine, L: LockManager> Sync for StorageConfigManger<E, L> {}
+
+impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
         if let Some(ConfigValue::Module(mut _block_cache)) = change.remove("block_cache") {
             // TODO: do not support change block-cache.capacity currently.
@@ -47,6 +62,20 @@ impl ConfigManager for StorageConfigManger {
                     self.io_rate_limiter.set_io_priority(t, priority);
                 }
             }
+        }
+        if let Some(v) = change.get("scheduler_worker_pool_size") {
+            if self.use_separated_scheduler_pool {
+                let pool_size: usize = v.into();
+                self.scheduler.scale_pool_size(pool_size);
+            } else {
+                warn!(
+                    "cannot scale scheduler worker pool when config 'use_separated_scheduler_pool' is false."
+                );
+            }
+        }
+        if let Some(v) = change.remove("max_txn_file_locks_per_region") {
+            let limit: usize = v.into();
+            self.scheduler.set_max_txn_file_locks_per_region(limit);
         }
         if let Some(ConfigValue::Module(mut max_ts)) = change.remove("max_ts") {
             if let Some(v) = max_ts.remove("action_on_invalid_update") {

@@ -878,6 +878,8 @@ impl TikvServer {
             Box::new(StorageConfigManger::new(
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
+                storage.get_scheduler(),
+                self.config.storage.use_separated_scheduler_pool,
             )),
         );
 
