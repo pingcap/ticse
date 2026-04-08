@@ -27,7 +27,7 @@ use crate::{
 fn test_cdc_basic() {
     let mut suite = TestSuite::new(1, ApiVersion::V2);
 
-    let region_id = suite.cluster.pd_client().get_region(b"xkey0").unwrap().id;
+    let region_id = suite.cluster.get_region(b"xkey0").id;
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
@@ -119,8 +119,11 @@ fn test_cdc_basic() {
         .unwrap();
 
     // request again.
-    let region_id2 = suite.cluster.pd_client().get_region(b"xkey0").unwrap().id;
-    let req = suite.new_changedata_request(region_id);
+    // Cloud-engine keeps the original region id on the right half after split.
+    // Re-subscribe with the region that currently owns `xkey0`, otherwise the
+    // request carries the wrong region id / epoch and CDC will correctly reject it.
+    let region_id2 = suite.cluster.get_region(b"xkey0").id;
+    let req = suite.new_changedata_request(region_id2);
     let (mut req_tx, resp_rx) = suite
         .get_region_cdc_client(region_id2)
         .event_feed()
@@ -131,9 +134,21 @@ fn test_cdc_basic() {
     assert_eq!(events.len(), 1);
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            // The re-subscribed downstream now follows the left split region,
+            // which already contains the committed `xkey1` write. Cloud-engine
+            // replays that scanned history before sending `Initialized`.
+            assert_eq!(es.entries.len(), 2, "{:?}", es);
+            let committed = &es.entries[0];
+            assert_eq!(committed.get_type(), EventLogType::Committed, "{:?}", es);
+            assert_eq!(committed.key, b"xkey1", "{:?}", es);
+
+            let initialized = &es.entries[1];
+            assert_eq!(
+                initialized.get_type(),
+                EventLogType::Initialized,
+                "{:?}",
+                es
+            );
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -141,7 +156,7 @@ fn test_cdc_basic() {
     sleep_ms(200);
     scheduler
         .schedule(Task::Validate(Validate::Region(
-            region_id,
+            region_id2,
             Box::new(|delegate| {
                 let d = delegate.unwrap();
                 assert_eq!(d.downstreams().len(), 1);
@@ -163,9 +178,12 @@ fn test_cdc_basic() {
         .unwrap();
 
     // Stale region epoch.
-    let mut req = suite.new_changedata_request(region_id);
+    let mut req = suite.new_changedata_request(region_id2);
     req.set_region_epoch(Default::default()); // Zero region epoch.
-    let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
+    let (mut req_tx, resp_rx) = suite
+        .get_region_cdc_client(region_id2)
+        .event_feed()
+        .unwrap();
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     event_feed_wrap.replace(Some(resp_rx));
     let mut events = receive_event(false).events.to_vec();
@@ -257,7 +275,7 @@ fn test_cdc_not_leader() {
 fn test_cdc_not_leader_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
 
-    let region_id = suite.cluster.pd_client().get_region(b"").unwrap().id;
+    let region_id = suite.cluster.get_region(b"").id;
     let leader = suite.cluster.leader_of_region(region_id).unwrap();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -315,8 +333,15 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     assert_eq!(events.len(), 1);
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
-            assert!(err.has_not_leader(), "{:?}", err);
-            assert_eq!(*err.get_not_leader().get_leader(), peer, "{:?}", err);
+            // When the old leader loses leadership during CDC initialization,
+            // rfstore can return `stale command` before a `NotLeader` header is
+            // built. CDC intentionally maps such request errors to
+            // `region_not_found`, so accept both representations here.
+            if err.has_not_leader() {
+                assert_eq!(*err.get_not_leader().get_leader(), peer, "{:?}", err);
+            } else {
+                assert!(err.has_region_not_found(), "{:?}", err);
+            }
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -325,7 +350,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
             .obs
             .get(&leader.get_store_id())
             .unwrap()
-            .is_subscribed(1)
+            .is_subscribed(region_id)
             .is_none()
     );
 
@@ -344,7 +369,8 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
 
     // Reconnect through the current leader instead of reusing the stale stream on
     // the old leader. The old leader path above already verified that it reports
-    // `NotLeader` and cleans up its delegate after leadership changes.
+    // a leadership-change error and cleans up its delegate after leadership
+    // changes.
     let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
     event_feed_wrap.replace(Some(resp_rx));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
@@ -496,7 +522,10 @@ fn test_cdc_scan() {
 
 fn test_cdc_scan_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
-    let region_id = suite.cluster.pd_client().get_region(b"xkey1").unwrap().id;
+    // `presplit_magic_keyspace()` updates PD first and stores apply the split
+    // asynchronously. Query the cluster view instead of taking a one-shot PD
+    // lookup so the test starts from the region that has already become usable.
+    let region_id = suite.cluster.get_region(b"xkey1").id;
 
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
