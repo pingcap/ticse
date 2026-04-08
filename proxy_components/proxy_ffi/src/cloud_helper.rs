@@ -297,7 +297,12 @@ impl CloudHelper {
             return;
         }
 
-        entries.sort_by_key(|entry| (entry.modified, entry.file_id, entry.path.clone()));
+        entries.sort_by(|a, b| {
+            a.modified
+                .cmp(&b.modified)
+                .then_with(|| a.file_id.cmp(&b.file_id))
+                .then_with(|| a.path.cmp(&b.path))
+        });
         let mut current_size = total_size;
         let mut removed_files = 0;
         let mut removed_bytes = 0;
@@ -585,7 +590,7 @@ impl CloudHelper {
 fn collect_ia_meta_files(meta_paths: &[PathBuf]) -> std::io::Result<Vec<IaMetaFileEntry>> {
     let mut entries = Vec::new();
     for meta_path in meta_paths {
-        if !meta_path.exists() {
+        if !meta_path.is_dir() {
             continue;
         }
         for entry in fs::read_dir(meta_path)? {

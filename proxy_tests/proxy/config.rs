@@ -128,7 +128,7 @@ fn test_default_no_config_item() {
         proxy_server::config::ProxyConfig::default()
             .ia_meta
             .gc_meta_interval,
-        ReadableDuration::days(1)
+        ReadableDuration::hours(1)
     );
     assert_eq!(
         proxy_server::config::ProxyConfig::default()
