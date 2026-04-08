@@ -1095,7 +1095,10 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
 #[rstest]
 #[case::txn_file_normal(10, TxnWriteMethod::Normal)]
 #[case::txn_file_pessimistic(10, TxnWriteMethod::FileBased)]
-fn test_txn_file_abnormal_pessimistic(#[case] data_count: usize, #[case] write_method: TxnWriteMethod) {
+fn test_txn_file_abnormal_pessimistic(
+    #[case] data_count: usize,
+    #[case] write_method: TxnWriteMethod,
+) {
     test_util::init_log_for_test();
 
     let is_txn_file = write_method == TxnWriteMethod::FileBased;

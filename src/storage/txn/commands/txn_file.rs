@@ -1596,9 +1596,13 @@ mod tests {
 
     use bytes::Bytes;
     use kvengine::{
-        dfs::{self, FileType}, table::{
-            txn_file::{TxnCtx, TxnFile, TxnFileId, OP_PUT}, InnerKey, TxnChunkBuilder, TXN_FILE_FORMAT_V2
-        }, test_engine::{new_test_engine, ApplyTask, TestEngine}, WriteBatch, GLOBAL_SHARD_END_KEY, TXN_FILE_REF
+        GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
+        dfs::{self, FileType},
+        table::{
+            InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
+            txn_file::{OP_PUT, TxnCtx, TxnFile, TxnFileId},
+        },
+        test_engine::{ApplyTask, TestEngine, new_test_engine},
     };
     use kvenginepb::TxnFileRefs;
     use tikv_util::mpsc;
@@ -1644,7 +1648,12 @@ mod tests {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in start..end {
             let key = engine.key_builder().i_to_key(i);
-            chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, PessimisticAction::SkipCheck, &key);
+            chunk_builder.add_entry(
+                InnerKey::from_outer_key(&key),
+                OP_PUT,
+                PessimisticAction::SkipCheck,
+                &key,
+            );
         }
 
         let mut buf = vec![];
