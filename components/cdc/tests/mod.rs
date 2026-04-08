@@ -298,7 +298,6 @@ impl CloudTestSuiteBuilder {
         }
 
         let pd_client = svc_ext.get_pd_client();
-        test_util::init_log_for_test();
 
         let mut cse_store_id_to_node_id = HashMap::default();
         for node_id in svc_ext.get_nodes() {

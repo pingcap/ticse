@@ -21,7 +21,7 @@ use std::{
 };
 
 use rand::Rng;
-use tikv_util::sys::thread::StdThreadBuildWrapper;
+use tikv_util::{logger, sys::thread::StdThreadBuildWrapper};
 
 pub use crate::{
     encryption::*,
@@ -52,9 +52,7 @@ pub fn setup_for_ci() {
             }
         }
 
-        if env::var("LOG_FILE").is_ok() {
-            logging::init_log_for_test();
-        }
+        logging::init_log_for_test();
     }
 
     if env::var("PANIC_ABORT").is_ok() {
