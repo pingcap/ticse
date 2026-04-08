@@ -494,6 +494,10 @@ pub struct Config {
 
     pub peer_idle_duration: ReadableDuration,
 
+    /// Discount factor for IA kv size when folding it into approximate kv size.
+    /// `0.0` disables discounting and preserves separate IA reporting; any
+    /// non-zero value keeps the legacy discounted single-bucket accounting.
+    // TODO: Deprecate this when metering no longer relies on it.
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,
@@ -858,13 +862,17 @@ impl Config {
                 > limit
         {
             return Err(box_err!(
-                "apply-pool-size should be greater than 0 and less than or equal to: {}",
-                limit
+                "total apply pool size (apply-pool-size + apply-low-priority-pool-size) \
+                should be greater than 0 and less than or equal to: {}, \
+                current values: apply-pool-size={}, apply-low-priority-pool-size={}",
+                limit,
+                self.apply_batch_system.pool_size,
+                self.apply_batch_system.low_priority_pool_size
             ));
         }
         if self.apply_batch_system.low_priority_pool_size > 0 {
             warn!(
-                "apply_batch_system.low_priority_pool_size is larger than 0, enlarge apply pool size to also include its value"
+                "apply-low-priority-pool-size is larger than 0, enlarge apply pool size to also include its value"
             );
             self.apply_batch_system.pool_size += self.apply_batch_system.low_priority_pool_size;
             self.apply_batch_system.low_priority_pool_size = 0;
@@ -1088,10 +1096,10 @@ impl Config {
     pub fn write_into_metrics(&self) {}
 }
 
-// the maximum thread count of apply pool size is MAX(2, CPU_CORES/2).
+// the maximum thread count of apply pool size is MAX(2, ceil(CPU_CORES/2)).
 pub(crate) fn get_max_apply_pool_size() -> usize {
     let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
-    std::cmp::max(cpu_quota / 2, 2)
+    std::cmp::max(cpu_quota.div_ceil(2), 2)
 }
 
 #[cfg(test)]
@@ -1131,6 +1139,26 @@ mod tests {
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
+    }
+
+    #[test]
+    fn test_validate_apply_pool_size() {
+        let content = r#"
+        apply-pool-size = 1
+        apply-low-priority-pool-size = 1
+        apply-max-batch-size = 2048
+        "#;
+        let mut cfg: Config = toml::from_str(content).unwrap();
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        assert_eq!(cfg.apply_batch_system.pool_size, 2);
+        assert_eq!(cfg.apply_batch_system.low_priority_pool_size, 0);
+        assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
     #[test]

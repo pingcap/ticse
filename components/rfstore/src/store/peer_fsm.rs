@@ -1426,12 +1426,14 @@ impl<'a> PeerMsgHandler<'a> {
             let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
+            let estimated_ia_kv_size = shard.get_estimated_ia_kv_size();
             let estimated_columnar_size = shard.get_estimated_columnar_size();
             let estimated_columnar_kv_size = shard.get_estimated_columnar_kv_size();
             // use 1 for empty size as 0 is for unknown size in PD.
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
+            self.peer.peer_stat.approximate_ia_kv_size = Some(estimated_ia_kv_size);
             self.peer.peer_stat.approximate_columnar_size = estimated_columnar_size;
             self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
@@ -1532,11 +1534,19 @@ impl<'a> PeerMsgHandler<'a> {
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
 
-            peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
-                peer_stat.approximate_kv_size,
-                shard.get_estimated_ia_kv_size(),
-                ia_kv_size_discount,
-            );
+            // `ia_kv_size_discount == 0.0` means "do not discount IA", so we keep the
+            // IA split for downstream standard/IA reporting. Any non-zero discount
+            // keeps the legacy discounted kv size behavior and drops the IA split so
+            // downstream reporting stays on the old single-bucket accounting path.
+            if ia_kv_size_discount != 0.0 {
+                let approximate_ia_kv_size = peer_stat.approximate_ia_kv_size.unwrap_or_default();
+                peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
+                    peer_stat.approximate_kv_size,
+                    approximate_ia_kv_size,
+                    ia_kv_size_discount,
+                );
+                peer_stat.approximate_ia_kv_size = None;
+            }
         }
     }
 
@@ -3099,8 +3109,8 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let kv = &self.ctx.global.engines.kv;
         if let Some(shard) = kv.get_shard(self.region_id()) {
-            let safe_ts = kv.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
-            if shard.check_need_gc_tombstones(safe_ts, kv.opts.gc_lock_extra_cf) {
+            let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
+            if shard.check_need_gc_tombstones(gc_safe_point, kv.opts.gc_lock_extra_cf) {
                 kv.trigger_compact(shard.id_ver());
             }
         }
