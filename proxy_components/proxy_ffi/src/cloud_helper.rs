@@ -606,7 +606,13 @@ fn collect_ia_meta_files(meta_paths: &[PathBuf]) -> std::io::Result<Vec<IaMetaFi
             let Some((file_id, _)) = parse_table_meta_filename(filename) else {
                 continue;
             };
-            let metadata = entry.metadata()?;
+            let metadata = match entry.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    error!("ia meta gc get metadata failed"; "path" => ?path, "err" => ?err);
+                    continue;
+                }
+            };
             entries.push(IaMetaFileEntry {
                 file_id,
                 path,
