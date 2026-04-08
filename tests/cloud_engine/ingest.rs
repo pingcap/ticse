@@ -12,11 +12,11 @@ use serde_json::{Value as JsonValue, json};
 use tempfile::TempDir;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec,
-    oss::ObjectStorageService,
+    oss::ObjectStorageService, util::request_major_compact_on_store,
 };
 use tikv::config::TikvConfig;
 
-use crate::{alloc_node_id, i_to_tidb_key, i_to_val, request_major_compact_on_store};
+use crate::{alloc_node_id, i_to_tidb_key, i_to_val};
 
 const NODES_SIZE: usize = 3;
 

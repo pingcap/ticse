@@ -24,12 +24,13 @@ use test_cloud_server::{
     client::RequestOptions,
     load_data::{build, cleanup, init_task, put_chunks},
     oss::ObjectStorageService,
+    util::request_major_compact_on_store,
 };
 use tidb_query_datatype::codec::table;
 use tikv::config::TikvConfig;
 use tikv_util::{codec::bytes::encode_bytes, info};
 
-use crate::{TestEncryptionMode, alloc_node_id_vec, request_major_compact_on_store};
+use crate::{TestEncryptionMode, alloc_node_id_vec};
 
 const KEYSPACE_ID: u32 = 123;
 const DATA_COUNT: usize = 2000;

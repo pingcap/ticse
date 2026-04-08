@@ -95,7 +95,7 @@ pub(crate) fn new_test_engine_with_master_key(
     master_key: MasterKey,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
-    build_test_engine_from_tester(tester, false, "", master_key)
+    build_test_engine_from_tester(tester, false, "", None, master_key)
 }
 
 pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
@@ -112,6 +112,7 @@ pub(crate) fn new_test_engine_opt(
         tester,
         enable_inner_key_off,
         key_prefix,
+        None,
         MasterKey::new(&[1u8; 32]),
     )
 }
@@ -128,6 +129,25 @@ pub(crate) fn new_test_engine_opt_with_custom_options(
         tester,
         enable_inner_key_off,
         key_prefix,
+        None,
+        MasterKey::new(&[1u8; 32]),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn new_test_engine_opt_with_legacy_gc_safe_point_cache(
+    enable_inner_key_off: bool,
+    block_size: usize,
+    key_prefix: &str,
+    legacy_gc_safe_point_cache: Arc<dashmap::DashMap<u32, u64>>,
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        key_prefix,
+        Some(legacy_gc_safe_point_cache),
         MasterKey::new(&[1u8; 32]),
     )
 }
@@ -136,6 +156,7 @@ fn build_test_engine_from_tester(
     tester: EngineTester,
     enable_inner_key_off: bool,
     key_prefix: &str,
+    legacy_gc_safe_point_cache: Option<Arc<dashmap::DashMap<u32, u64>>>,
     master_key: MasterKey,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     // Shared test constructor for the different EngineTester/master-key entry
@@ -157,7 +178,7 @@ fn build_test_engine_from_tester(
         meta_change_listener,
         rate_limiter,
         store_limiter,
-        None,
+        legacy_gc_safe_point_cache,
         master_key,
         Arc::new(SecurityManager::default()),
         true,
