@@ -585,15 +585,21 @@ This flow is easy to break if ordering is not respected.
 Preprocess phase.
 - `preprocess_txn_file_ref` validates shard version against `ShardMeta`.
 - The txn file ref is merged into shard metadata at the log index.
-- If txn chunks already exist locally, no apply blocking is needed.
-- If chunks are missing, `ApplyMsg::PrepareTxnFile` is scheduled.
+- In the online raftstore scene, `ApplyMsg::PrepareTxnFile` is always scheduled.
+- Restore and merged-engine scenes still skip online preparation and rely on
+  kvengine fallback during replay.
 
 Apply phase.
 - The applier pauses the apply queue at the entry index for txn file refs.
-- `handle_prepare_txn_file` prepares txn chunks via `txn_chunk_manager`.
-- `PeerMsg::PrepareTxnFileResult` resumes apply with `ApplyMsg::ResumeTxnFile`.
+- `handle_prepare_txn_file` prepares txn chunks and materializes a full
+  `TxnFile` on the txn-chunk worker pool.
+- `PeerMsg::PrepareTxnFileResult` carries that `TxnFile`, and
+  `ApplyMsg::ResumeTxnFile` forwards it back to the applier.
+- The applier keeps prepared txn files ordered by raft log index and prunes
+  stale entries on snapshot jumps, re-registration, and destroy.
 - `exec_txn_file_ref` writes metadata for primary keys into `EXTRA_CF`.
-- It also sets `TXN_FILE_REF` property in the write batch for kvengine.
+- It only attaches the prepared `TxnFile` when the entry reaches the real
+  write path, then sets `TXN_FILE_REF` for kvengine.
 
 Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.

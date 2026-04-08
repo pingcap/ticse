@@ -218,6 +218,23 @@ impl TxnFile {
         }
     }
 
+    /// Clones this txn file with a rebuilt transaction context derived from the
+    /// given reference while reusing the already-loaded chunk handles.
+    pub fn clone_with_ref(&self, txn_file_ref: &kvenginepb::TxnFileRef) -> Result<Self> {
+        if txn_file_ref.start_ts != self.start_ts() {
+            return Err(Error::Other(format!(
+                "txn file start_ts changed: {} -> {}",
+                self.start_ts(),
+                txn_file_ref.start_ts
+            )));
+        }
+        Self::new(
+            self.id,
+            self.chunks.clone(),
+            TxnCtx::from_txn_file_ref(txn_file_ref),
+        )
+    }
+
     pub fn get_lock_val_prefix(&self) -> &[u8] {
         self.txn_ctx.lock_val_prefix.chunk()
     }

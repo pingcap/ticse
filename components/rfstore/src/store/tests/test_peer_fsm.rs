@@ -3,8 +3,10 @@
 use std::{collections::HashSet, thread, time::Duration};
 
 use kvengine::table::{
+    InnerKey,
     file::InMemFile,
     schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
+    txn_file::{TxnCtx, TxnFile, TxnFileId},
 };
 use kvenginepb::TxnFileRef;
 use kvproto::{
@@ -1161,11 +1163,35 @@ fn test_on_prepared_txn_file(#[case] mismatch: bool) {
     if mismatch {
         peer_id += 1;
     }
+    let txn_file = TxnFile::new(
+        TxnFileId::new(1, 1, 123),
+        vec![],
+        TxnCtx::new(
+            vec![].into(),
+            vec![].into(),
+            123,
+            InnerKey::from_inner_buf(b"a"),
+            InnerKey::from_inner_buf(b"z"),
+        ),
+    )
+    .unwrap();
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_prepared_txn_file(123, peer_id);
-    let pushed = !raft_ctx.apply_msgs.msgs.is_empty();
-    assert_eq!(pushed, !mismatch);
+    handler.on_prepared_txn_file(123, peer_id, txn_file.clone());
+    if mismatch {
+        assert!(raft_ctx.apply_msgs.msgs.is_empty());
+    } else {
+        match raft_ctx.apply_msgs.msgs.pop() {
+            Some(ApplyMsg::ResumeTxnFile {
+                commit_index,
+                txn_file: resumed_txn_file,
+            }) => {
+                assert_eq!(commit_index, 123);
+                assert_eq!(resumed_txn_file.start_ts(), txn_file.start_ts());
+            }
+            other => panic!("unexpected apply msg: {:?}", other),
+        }
+    }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();

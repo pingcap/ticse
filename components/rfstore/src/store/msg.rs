@@ -4,7 +4,10 @@ use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::
 
 use cloud_encryption::EncryptionKey;
 use health_controller::{InspectFactor, LatencyInspector};
-use kvengine::{FilePrepareType, table::schema_file::SchemaFile};
+use kvengine::{
+    FilePrepareType,
+    table::{TxnFile, schema_file::SchemaFile},
+};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -54,6 +57,7 @@ pub enum PeerMsg {
     PrepareTxnFileResult {
         entry_index: u64,
         peer_id: u64,
+        txn_file: TxnFile,
     },
     Persisted(PersistReady),
     RaftlogFetched(crate::store::worker::FetchedLogs),
@@ -175,7 +179,10 @@ pub(crate) enum ApplyMsg {
         commit_index: u64,
         encryption_key: Option<EncryptionKey>,
     },
-    ResumeTxnFile(u64 /* commit index */),
+    ResumeTxnFile {
+        commit_index: u64,
+        txn_file: TxnFile,
+    },
     TriggerRefreshShardStates,
     Change {
         cmd: ChangeObserver,

@@ -280,7 +280,11 @@ Side effects of switching:
 ### 6.4 TxnFileRef Handling During Write
 
 - Txn file refs are stored in the `TXN_FILE_REF` property.
-- Write path loads txn files via TxnChunkManager.
+- Live rfstore apply can attach a prepared `TxnFile` directly to the
+  `WriteBatch`; `Engine::write()` rebases it to the final `SnapVersion` and
+  consumes it without another `TxnChunkManager` lookup.
+- Recovery, native BR, merged-engine replay, and direct callers can still fall
+  back to loading txn files via `TxnChunkManager`.
 - Locks are merged into shard state; commit entries go into memtables.
 
 Why:

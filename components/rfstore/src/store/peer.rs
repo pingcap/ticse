@@ -2992,22 +2992,10 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        let Some(kv) = ctx.kv() else {
+        let Some(_) = ctx.kv() else {
             // kv is none, we don't need to load txn file.
             return Ok(());
         };
-        let chunk_manager = kv.get_txn_chunk_manager();
-        #[allow(unused_mut)] // Make clippy happy when failpoint disabled
-        let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
-        (|| {
-            fail_point!("skip_check_txn_file_exists_when_preprocess", |_| {
-                all_chunks_exist = false;
-            })
-        })();
-        if all_chunks_exist {
-            return Ok(());
-        }
-
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,
@@ -4925,10 +4913,14 @@ impl<'a> PreprocessContext<'a> {
                     commit_index,
                 })
             }
-            PeerMsg::PrepareTxnFileResult { entry_index, .. } => self
-                .apply_msgs
-                .msgs
-                .push(ApplyMsg::ResumeTxnFile(entry_index)),
+            PeerMsg::PrepareTxnFileResult {
+                entry_index,
+                txn_file,
+                ..
+            } => self.apply_msgs.msgs.push(ApplyMsg::ResumeTxnFile {
+                commit_index: entry_index,
+                txn_file,
+            }),
             _ => {}
         }
     }
