@@ -260,6 +260,12 @@ pub(crate) fn try_remote_dag_handler(
     paging_size: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
+    let start_ts = req_ctx.txn_start_ts.into_inner();
+    let snap = snap.cloned()?;
+    let worker_addr = remote_ctx
+        .cop_worker_provider
+        .get(snap.get_keyspace_id(), start_ts)?;
+    let keyspace_id = snap.get_keyspace_id();
     if let Some(paging_size) = paging_size {
         if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
             // Do not offload index full scan with small paging size because the upper layer
@@ -283,86 +289,6 @@ pub(crate) fn try_remote_dag_handler(
         }
         ""
     };
-    try_remote_cop_handler(
-        snap,
-        REQ_TYPE_DAG,
-        dag.write_to_bytes().unwrap(),
-        req_ctx,
-        Some(remote_ctx),
-        lazy_remote_pattern,
-        // Preserve the existing remote DAG behavior by using an oversized paging size.
-        Some(u32::MAX as u64),
-    )
-}
-
-pub(crate) fn try_remote_db9_handler(
-    snap: Option<&kvengine::SnapAccess>,
-    db9: &Db9DagRequest,
-    req_ctx: &ReqContext,
-    remote_ctx: Option<RemoteContext>,
-) -> Option<Box<dyn RequestHandler>> {
-    if db9.has_limit() {
-        return None;
-    }
-    // Index scans require base-table row fetches. The remote snapshot only covers
-    // the index key ranges, and the worker uses StubAccessor::none(), so any
-    // cross-region row fetch silently returns a miss. Reject index scans here to
-    // avoid unpredictable results in production.
-    if matches!(
-        db9.get_scan().get_kind(),
-        Db9ScanKind::Db9ScanKindIndex
-            | Db9ScanKind::Db9ScanKindIndexRange
-            | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList
-    ) {
-        return None;
-    }
-    try_remote_cop_handler(
-        snap,
-        REQ_TYPE_DB9_DAG,
-        db9.write_to_bytes().unwrap(),
-        req_ctx,
-        remote_ctx,
-        "",
-        // DB9 returns a unary response and does not participate in DAG paging.
-        None,
-    )
-}
-
-fn build_remote_cop_request(
-    req_type: i64,
-    req_data: Vec<u8>,
-    req_ctx: &ReqContext,
-    remote_paging_size: Option<u64>,
-) -> kvproto::coprocessor::Request {
-    let mut cop_req = kvproto::coprocessor::Request::default();
-    cop_req.set_context(req_ctx.context.clone());
-    cop_req.tp = req_type;
-    cop_req.start_ts = req_ctx.txn_start_ts.into_inner();
-    cop_req.data = req_data;
-    cop_req.ranges = req_ctx.ranges.clone().into();
-    if let Some(remote_paging_size) = remote_paging_size {
-        cop_req.paging_size = remote_paging_size;
-    }
-    cop_req
-}
-
-fn try_remote_cop_handler(
-    snap: Option<&kvengine::SnapAccess>,
-    req_type: i64,
-    req_data: Vec<u8>,
-    req_ctx: &ReqContext,
-    remote_ctx: Option<RemoteContext>,
-    lazy_remote_pattern: &str,
-    remote_paging_size: Option<u64>,
-) -> Option<Box<dyn RequestHandler>> {
-    let remote_ctx = remote_ctx?;
-    let start_ts = req_ctx.txn_start_ts.into_inner();
-    let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
-        .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
-    let keyspace_id = snap.get_keyspace_id();
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -395,9 +321,9 @@ fn try_remote_cop_handler(
         blocks_size,
         ranges.len(),
     );
-    let cop_req = build_remote_cop_request(req_type, req_data, req_ctx, remote_paging_size);
+    let cop_req = build_remote_dag_request(dag, req_ctx);
     Some(
-        RemoteCopDispatcher::new(
+        RemoteDagDispatcher::new(
             cop_req,
             snap,
             ranges,
@@ -411,12 +337,118 @@ fn try_remote_cop_handler(
     )
 }
 
+pub(crate) fn try_remote_db9_handler(
+    snap: Option<&kvengine::SnapAccess>,
+    db9: &Db9DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<RemoteContext>,
+) -> Option<Box<dyn RequestHandler>> {
+    let remote_ctx = remote_ctx?;
+    let start_ts = req_ctx.txn_start_ts.into_inner();
+    let snap = snap.cloned()?;
+    let worker_addr = remote_ctx
+        .cop_worker_provider
+        .get(snap.get_keyspace_id(), start_ts)?;
+    let keyspace_id = snap.get_keyspace_id();
+    if db9.has_limit() {
+        return None;
+    }
+    // Index scans require base-table row fetches. The remote snapshot only covers
+    // the index key ranges, and the worker uses StubAccessor::none(), so any
+    // cross-region row fetch silently returns a miss. Reject index scans here to
+    // avoid unpredictable results in production.
+    if matches!(
+        db9.get_scan().get_kind(),
+        Db9ScanKind::Db9ScanKindIndex
+            | Db9ScanKind::Db9ScanKindIndexRange
+            | Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | Db9ScanKind::Db9ScanKindInList
+    ) {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
+    for ran in &req_ctx.ranges {
+        let start = Bytes::copy_from_slice(&ran.start);
+        let end = Bytes::copy_from_slice(&ran.end);
+        ranges.push((start, end))
+    }
+    let blocks_size = if ranges.len() < remote_ctx.cop_num_ranges {
+        snap.estimated_range_blocks_size(&ranges)
+    } else {
+        // skip calculate blocks size if the number of ranges is too large.
+        remote_ctx.cop_min_blocks_size
+    };
+    let min_blocks_size =
+        calc_min_blocks_size(req_ctx.txn_start_ts, remote_ctx.cop_min_blocks_size);
+    if blocks_size < min_blocks_size {
+        return None;
+    }
+    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
+    let tag = format!(
+        "ks{}:{}:{}:{}",
+        keyspace_id,
+        snap.get_id(),
+        snap.get_version(),
+        req_ctx.txn_start_ts.into_inner()
+    );
+    info!(
+        "{} send remote db9 coprocessor blocks_size:{} ranges:{}",
+        tag,
+        blocks_size,
+        ranges.len(),
+    );
+    let cop_req = build_remote_db9_request(db9, req_ctx);
+    Some(
+        RemoteDagDispatcher::new(
+            cop_req,
+            snap,
+            ranges,
+            req_ctx.bypass_locks.clone(),
+            remote_ctx,
+            worker_addr,
+            tag,
+            req_ctx.deadline,
+        )
+        .into_boxed(),
+    )
+}
+
+fn build_remote_dag_request(
+    dag: &DagRequest,
+    req_ctx: &ReqContext,
+) -> kvproto::coprocessor::Request {
+    // Preserve the existing remote DAG paging behavior after removing the
+    // shared request builder helper.
+    let mut cop_req = kvproto::coprocessor::Request::default();
+    cop_req.set_context(req_ctx.context.clone());
+    cop_req.tp = REQ_TYPE_DAG;
+    cop_req.start_ts = req_ctx.txn_start_ts.into_inner();
+    cop_req.data = dag.write_to_bytes().unwrap();
+    cop_req.ranges = req_ctx.ranges.clone().into();
+    cop_req.paging_size = u32::MAX as u64;
+    cop_req
+}
+
+fn build_remote_db9_request(
+    db9: &Db9DagRequest,
+    req_ctx: &ReqContext,
+) -> kvproto::coprocessor::Request {
+    // DB9 remote cop remains unary and must not participate in DAG paging.
+    let mut cop_req = kvproto::coprocessor::Request::default();
+    cop_req.set_context(req_ctx.context.clone());
+    cop_req.tp = REQ_TYPE_DB9_DAG;
+    cop_req.start_ts = req_ctx.txn_start_ts.into_inner();
+    cop_req.data = db9.write_to_bytes().unwrap();
+    cop_req.ranges = req_ctx.ranges.clone().into();
+    cop_req
+}
+
 fn is_index_full_scan(dag: &DagRequest) -> bool {
     let executors = dag.get_executors();
     executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
 }
 
-pub struct RemoteCopDispatcher {
+pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
     ranges: Vec<(Bytes, Bytes)>,
@@ -428,7 +460,7 @@ pub struct RemoteCopDispatcher {
     deadline: Deadline,
 }
 
-impl RemoteCopDispatcher {
+impl RemoteDagDispatcher {
     fn new(
         req: kvproto::coprocessor::Request,
         snap: SnapAccess,
@@ -516,7 +548,7 @@ impl RemoteCopDispatcher {
 }
 
 #[async_trait]
-impl RequestHandler for RemoteCopDispatcher {
+impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
         self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
@@ -966,26 +998,26 @@ mod tests {
     }
 
     #[test]
-    fn test_build_remote_cop_request_preserves_existing_dag_paging_size() {
-        let paging_size = u32::MAX as u64;
+    fn test_build_remote_dag_request_preserves_paging_contract() {
         let req_ctx = ReqContext::default_for_test();
-        let req =
-            build_remote_cop_request(REQ_TYPE_DAG, vec![1, 2, 3], &req_ctx, Some(paging_size));
+        let dag = DagRequest::default();
+        let req = build_remote_dag_request(&dag, &req_ctx);
 
         assert_eq!(req.get_tp(), REQ_TYPE_DAG);
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
-        assert_eq!(req.get_data(), &[1, 2, 3]);
-        assert_eq!(req.get_paging_size(), paging_size);
+        assert_eq!(req.get_data(), dag.write_to_bytes().unwrap().as_slice());
+        assert_eq!(req.get_paging_size(), u32::MAX as u64);
     }
 
     #[test]
-    fn test_build_remote_cop_request_leaves_db9_paging_size_unset() {
+    fn test_build_remote_db9_request_keeps_paging_unset() {
         let req_ctx = ReqContext::default_for_test();
-        let req = build_remote_cop_request(REQ_TYPE_DB9_DAG, vec![7], &req_ctx, None);
+        let db9 = Db9DagRequest::default();
+        let req = build_remote_db9_request(&db9, &req_ctx);
 
         assert_eq!(req.get_tp(), REQ_TYPE_DB9_DAG);
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
-        assert_eq!(req.get_data(), &[7]);
+        assert_eq!(req.get_data(), db9.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), 0);
     }
 
