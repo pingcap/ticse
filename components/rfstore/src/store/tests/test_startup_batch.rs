@@ -65,11 +65,19 @@ fn test_startup_batch_activates_and_advances_on_connected() {
     let startup_batch_state = StartupBatchState::new(&raft_ctx.cfg, region_ids.iter().copied());
     assert!(startup_batch_state.enabled);
     let first_batch = startup_batch_state.next_batch_to_activate().unwrap();
-    let first_batch_peers = startup_batch_state.batch_peer_ids(first_batch).to_vec();
+    let first_batch_peers = startup_batch_state
+        .batch_peer_ids(first_batch)
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
     let second_batch = ((first_batch + 1)..startup_batch_state.batch_count)
         .find(|&batch_id| !startup_batch_state.batch_peer_ids(batch_id).is_empty())
         .unwrap();
-    let second_batch_peers = startup_batch_state.batch_peer_ids(second_batch).to_vec();
+    let second_batch_peers = startup_batch_state
+        .batch_peer_ids(second_batch)
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
 
     let store_meta = Arc::new(Mutex::new(StoreMeta::new(PENDING_MSG_CAP)));
     let mut store_ctx = StoreContext::new(raft_ctx, store_meta, startup_batch_state);

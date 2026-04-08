@@ -1064,7 +1064,7 @@ pub(crate) struct StartupBatchState {
     pub(crate) batch_count: usize,
     pub(crate) enabled: bool,
     pub(crate) activation_completed: bool,
-    batches: Vec<Vec<u64>>,
+    batches: Vec<HashSet<u64>>,
     current_batch: Option<usize>,
     last_activated_batch: Option<usize>,
     current_batch_pending_activation_peers: HashSet<u64>,
@@ -1110,10 +1110,10 @@ impl StartupBatchState {
             };
         }
 
-        let mut batches = vec![Vec::new(); batch_count];
+        let mut batches = vec![HashSet::default(); batch_count];
         for region_id in region_ids {
             let batch_id = Self::batch_id_for(region_id, batch_count);
-            batches[batch_id].push(region_id);
+            batches[batch_id].insert(region_id);
         }
         Self {
             local_peer_count,
@@ -1185,15 +1185,14 @@ impl StartupBatchState {
         self.next_batch_after(Some(batch_id)).is_some()
     }
 
-    pub(crate) fn batch_peer_ids(&self, batch_id: usize) -> &[u64] {
+    pub(crate) fn batch_peer_ids(&self, batch_id: usize) -> &HashSet<u64> {
         &self.batches[batch_id]
     }
 
     pub(crate) fn start_batch(&mut self, batch_id: usize, wait_timeout: Option<Duration>) {
         self.current_batch = Some(batch_id);
         self.last_activated_batch = Some(batch_id);
-        self.current_batch_pending_activation_peers =
-            self.batches[batch_id].iter().copied().collect();
+        self.current_batch_pending_activation_peers = self.batches[batch_id].clone();
         self.current_batch_connected_peers.clear();
         self.current_batch_wait_timeout = wait_timeout;
         self.current_batch_started_at = None;
@@ -1278,7 +1277,7 @@ impl StartupBatchState {
         let removed_from_batch = self
             .batches
             .get_mut(batch_id)
-            .is_some_and(|batch| remove_batch_peer(batch, region_id));
+            .is_some_and(|batch| batch.remove(&region_id));
         if self.current_batch == Some(batch_id) {
             let removed_from_current = self
                 .current_batch_pending_activation_peers
@@ -1288,13 +1287,6 @@ impl StartupBatchState {
         }
         removed_from_batch
     }
-}
-
-#[inline]
-fn remove_batch_peer(batch: &mut Vec<u64>, region_id: u64) -> bool {
-    let original_len = batch.len();
-    batch.retain(|&id| id != region_id);
-    batch.len() != original_len
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1725,12 +1717,7 @@ impl<'a> StoreMsgHandler<'a> {
             .startup_batch_state
             .has_pending_batch_after(batch_id);
         let wait_timeout = has_following_batch.then_some(self.ctx.cfg.startup_batch_wait_timeout());
-        let region_ids = self
-            .ctx
-            .startup_batch_state
-            .batch_peer_ids(batch_id)
-            .to_vec();
-        let activated_peer_count = region_ids.len();
+        let activated_peer_count = self.ctx.startup_batch_state.batch_peer_ids(batch_id).len();
         self.ctx
             .startup_batch_state
             .start_batch(batch_id, wait_timeout);
@@ -1744,7 +1731,16 @@ impl<'a> StoreMsgHandler<'a> {
             "wait_timeout" => wait_timeout.map(|timeout| timeout.as_millis() as u64),
             "final_batch" => !has_following_batch,
         );
-        for region_id in region_ids {
+        let mut peer_ids = self
+            .ctx
+            .startup_batch_state
+            .batch_peer_ids(batch_id)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        // Start peers in order by region id.
+        peer_ids.sort();
+        for &region_id in &peer_ids {
             if let Some(peer) = self.ctx.try_get_peer(region_id) {
                 if peer.startup_state.activate() {
                     self.ctx.global.router.send(region_id, PeerMsg::Start);
@@ -3425,7 +3421,11 @@ mod tests {
                 state.batch_peer_ids(batch_id).len() >= 2 && state.has_pending_batch_after(batch_id)
             })
             .unwrap();
-        let batch_peers = state.batch_peer_ids(batch_id).to_vec();
+        let batch_peers = state
+            .batch_peer_ids(batch_id)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
 
         state.start_batch(batch_id, Some(Duration::from_secs(1)));
         for region_id in batch_peers.iter().take(batch_peers.len() - 1) {
@@ -3481,7 +3481,11 @@ mod tests {
         assert!(state.enabled);
 
         let batch0 = state.next_batch_to_activate().unwrap();
-        let batch0_peers = state.batch_peer_ids(batch0).to_vec();
+        let batch0_peers = state
+            .batch_peer_ids(batch0)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
         state.start_batch(batch0, Some(Duration::from_secs(1)));
         for region_id in &batch0_peers {
             assert!(state.mark_peer_activated(*region_id));
@@ -3500,7 +3504,11 @@ mod tests {
         state.clear_current_batch();
 
         let batch1 = state.next_batch_to_activate().unwrap();
-        let batch1_peers = state.batch_peer_ids(batch1).to_vec();
+        let batch1_peers = state
+            .batch_peer_ids(batch1)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
         state.start_batch(batch1, Some(Duration::from_secs(1)));
         for region_id in &batch1_peers {
             assert!(state.mark_peer_activated(*region_id));
@@ -3529,7 +3537,11 @@ mod tests {
         let batch_id = (0..batch_count)
             .find(|&batch_id| state.batch_peer_ids(batch_id).len() >= 10)
             .unwrap();
-        let batch_peers = state.batch_peer_ids(batch_id).to_vec();
+        let batch_peers = state
+            .batch_peer_ids(batch_id)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
 
         state.start_batch(batch_id, Some(Duration::from_secs(1)));
         for region_id in &batch_peers {
@@ -3574,7 +3586,11 @@ mod tests {
 
         let mut state = StartupBatchState::new(&cfg, [1, 2, 3, 4]);
         let batch_id = state.next_batch_to_activate().unwrap();
-        let batch_peers = state.batch_peer_ids(batch_id).to_vec();
+        let batch_peers = state
+            .batch_peer_ids(batch_id)
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
 
         state.start_batch(batch_id, Some(Duration::from_secs(1)));
         for region_id in batch_peers.iter().take(batch_peers.len().saturating_sub(1)) {
