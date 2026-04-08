@@ -301,7 +301,7 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
 
         // If there is global memory pressure, calculate the overshoot speed limit.
         // Otherwise, calculate the normal speed limit.
-        let overshoot_speed_limit = Self::calculdate_overshoot_speed_limit(
+        let overshoot_speed_limit = Self::calculate_overshoot_speed_limit(
             usage,
             hard_limit,
             max_speed_limit,
@@ -321,7 +321,7 @@ impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
     }
 
     /// Calculate the speed limit for the overshoot mechanism.
-    fn calculdate_overshoot_speed_limit(
+    fn calculate_overshoot_speed_limit(
         usage: u64,
         hard_limit: u64,
         max_speed_limit: u64,
