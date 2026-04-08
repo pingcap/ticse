@@ -530,15 +530,7 @@ impl Applier {
     }
 
     fn take_prepared_txn_file(&mut self, engine: &Engine, log_index: u64) -> Option<TxnFile> {
-        self.prepared_txn_files
-            .discard_le(log_index.saturating_sub(1));
-        if let Some(shard) = engine.get_shard(self.region_id()) {
-            engine.cleanup_unapplied_pending_files(
-                &shard,
-                log_index.saturating_sub(1),
-                PendingFileType::TxnFile,
-            );
-        }
+        self.discard_prepared_txn_files_le(engine, log_index.saturating_sub(1));
         self.prepared_txn_files.take(log_index)
     }
 
