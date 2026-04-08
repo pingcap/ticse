@@ -255,7 +255,7 @@ fn test_delay_split_region() {
     cluster.cfg.raft_store.merge_max_log_gap = 100;
     cluster.cfg.raft_store.raft_log_gc_threshold = 500;
 
-    // To stable the test, we use a large hearbeat timeout 200ms(100ms * 2).
+    // To stable the test, we use a large heartbeat timeout 200ms(100ms * 2).
     // And to elect leader quickly, set election timeout to 1s(100ms * 10).
     configure_for_lease_read(&mut cluster, Some(100), Some(10));
 
@@ -382,7 +382,7 @@ fn test_apply_new_version_snapshot() {
     let engine3 = cluster.get_engine(3);
     must_get_none(&engine3, region.id, b"k2");
 
-    // transfer leader to ease the preasure of store 1.
+    // transfer leader to ease the pressure of store 1.
     cluster.must_transfer_leader(1, new_peer(2, 2));
 
     for _ in 0..100 {

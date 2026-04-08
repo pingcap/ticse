@@ -17,7 +17,7 @@ fn cfg_for_mem_quota(cfg: &mut TikvConfig, memory_quota: usize) {
     cfg.cdc.sink_memory_quota = ReadableSize(memory_quota as u64);
 }
 
-fn prewite_commit(suite: &mut TestSuite, region_id: u64, k: Vec<u8>, v: Vec<u8>) {
+fn prewrite_commit(suite: &mut TestSuite, region_id: u64, k: Vec<u8>, v: Vec<u8>) {
     // Prewrite
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut mutation = Mutation::default();
@@ -67,7 +67,7 @@ fn test_resolver_track_lock_memory_quota_exceeded() {
     let key_size = memory_quota / 2;
     let (mut k, v) = (vec![1; key_size], vec![5]);
     k[0] = b'x';
-    prewite_commit(&mut suite, region_id, k, v);
+    prewrite_commit(&mut suite, region_id, k, v);
 
     let mut events = receive_event(false).events.to_vec();
     assert_eq!(events.len(), 1, "{:?}", events);
@@ -83,7 +83,7 @@ fn test_resolver_track_lock_memory_quota_exceeded() {
     let key_size = memory_quota * 2;
     let (mut k, v) = (vec![2; key_size], vec![5]);
     k[0] = b'x';
-    prewite_commit(&mut suite, region_id, k, v);
+    prewrite_commit(&mut suite, region_id, k, v);
     let mut events = receive_event(false).events.to_vec();
     assert_eq!(events.len(), 1, "{:?}", events);
     match events.pop().unwrap().event.unwrap() {
@@ -193,7 +193,7 @@ fn test_pending_push_lock_memory_quota_exceeded() {
     let key_size = memory_quota * 2;
     let (mut k, v) = (vec![1; key_size], vec![5]);
     k[0] = b'x';
-    prewite_commit(&mut suite, region_id, k, v);
+    prewrite_commit(&mut suite, region_id, k, v);
     let mut events = receive_event(false).events.to_vec();
     assert_eq!(events.len(), 1, "{:?}", events);
     match events.pop().unwrap().event.unwrap() {
@@ -249,7 +249,7 @@ fn test_scan_lock_memory_quota_exceeded() {
     mutation.key = k.clone();
     mutation.value = v;
     suite.must_kv_prewrite(region_id, vec![mutation], k, start_ts);
-    // prewite_commit(&mut suite, region_id, k, v);
+    // prewrite_commit(&mut suite, region_id, k, v);
 
     // No region can be initialized.
     let req = suite.new_changedata_request(region_id);

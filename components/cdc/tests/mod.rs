@@ -259,7 +259,7 @@ impl CloudTestSuiteBuilder {
                         ));
                         if res.is_err() {
                             // TODO? (if needed): save `tx` and provide a method to manually refresh the new started nodes.
-                            warn!("!!!!!! now the test framework losts all extra tracking to a node after its restart.\
+                            warn!("!!!!!! now the test framework loses all extra tracking to a node after its restart.\
                                 packet filters, endpoints references, etc. won't work for this node then.";
                                 "node_id" => i);
                         }
