@@ -350,6 +350,7 @@ struct SchedulerInner<L: LockManager> {
     in_memory_pessimistic_lock: Arc<AtomicBool>,
 
     enable_async_apply_prewrite: bool,
+    max_txn_file_locks_per_region: Arc<AtomicUsize>,
 
     pessimistic_lock_wake_up_delay_duration_ms: Arc<AtomicU64>,
 
@@ -650,6 +651,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
             in_memory_pessimistic_lock: dynamic_configs.in_memory_pessimistic_lock,
             enable_async_apply_prewrite: config.enable_async_apply_prewrite,
+            max_txn_file_locks_per_region: Arc::new(AtomicUsize::new(
+                config.max_txn_file_locks_per_region,
+            )),
             pessimistic_lock_wake_up_delay_duration_ms: dynamic_configs.wake_up_delay_duration_ms,
             flow_controller,
             resource_tag_factory,
@@ -676,6 +680,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     pub fn scale_pool_size(&self, pool_size: usize) {
         self.inner.scale_pool_size(pool_size);
+    }
+
+    pub fn get_max_txn_file_locks_per_region(&self) -> usize {
+        self.inner
+            .max_txn_file_locks_per_region
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_txn_file_locks_per_region(&self, limit: usize) {
+        self.inner
+            .max_txn_file_locks_per_region
+            .store(limit, Ordering::Relaxed);
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
@@ -2184,10 +2200,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 {
                     Ok(snapshot) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
-                        let start_ts = cmd.ts();
+                        let cmd_start_ts = cmd.ts();
+                        let snap = snapshot.get_kvengine_snap().unwrap();
+                        let max_txn_file_locks_per_region =
+                            sched.get_max_txn_file_locks_per_region();
+                        if let Command::Prewrite(req) = &cmd
+                            && req.mutations.is_empty()
+                            && let Some(err) = txn_file::reject_new_txn_file_prewrite_by_lock_limit(
+                                req.start_ts.into_inner(),
+                                region_id,
+                                snap.get_lock_txn_files(),
+                                max_txn_file_locks_per_region,
+                            )
+                        {
+                            Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
+                            return;
+                        }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
-                            let snap = snapshot.get_kvengine_snap().unwrap();
                             let encryption_key = snap.get_encryption_key();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
@@ -2218,7 +2248,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             tikv_util::set_current_region(region_id);
                             if let Err(err) = prepare_res.unwrap() {
                                 error!("txn file: prepare failed";
-                                    "start_ts" => start_ts,
+                                    "start_ts" => cmd_start_ts,
                                     "cid" => cid,
                                     "err" => ?err);
                                 Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
@@ -2226,11 +2256,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                         }
 
-                        let txn_file_cmd = match TxnFileCommand::try_from(cmd, snapshot, manager) {
+                        let txn_file_cmd = match TxnFileCommand::try_from(
+                            cmd,
+                            snapshot,
+                            manager,
+                            max_txn_file_locks_per_region,
+                        ) {
                             Ok(txn_file_cmd) => txn_file_cmd,
                             Err(err) => {
                                 error!("txn file: build cmd failed";
-                                    "start_ts" => start_ts,
+                                    "start_ts" => cmd_start_ts,
                                     "cid" => cid,
                                     "err" => ?err);
                                 Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
