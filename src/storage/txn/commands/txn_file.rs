@@ -1249,30 +1249,32 @@ impl TxnFilePessimisticActionChecker {
     }
 
     #[maybe_async::both]
-    async fn amend_pessimistic_lock(&mut self, action: PessimisticAction) -> MvccResult<()> {
+    async fn amend_pessimistic_lock(&mut self) -> MvccResult<()> {
         // try amend the lock
-        if let Some((t, write)) = self
-            .reader
-            .get_extra_with_raw_key(&self.current_raw_key, self.start_ts)
-        {
-            return Err(match action {
-                PessimisticAction::DoCheck => ErrorInner::PessimisticLockNotFound {
-                    start_ts: self.start_ts,
-                    key: self.current_raw_key.clone(),
-                }
-                .into(),
-                PessimisticAction::DoConstraintCheck | PessimisticAction::SkipCheck => {
-                    ErrorInner::WriteConflict {
-                        start_ts: self.start_ts,
-                        conflict_start_ts: write.start_ts,
-                        conflict_commit_ts: t,
-                        key: self.current_raw_key.clone(),
-                        primary: vec![],
-                        reason: WriteConflictReason::SelfRolledBack,
-                    }
-                    .into()
-                }
-            });
+        if let Some(user_meta) = self.reader.find_extra_cf_conflict_record_with_raw_key(
+            &self.current_raw_key,
+            Some(self.start_ts),
+            Some(self.start_ts),
+        )? {
+            if user_meta.is_rollback() {
+                warn!(
+                    "prewrite failed (pessimistic lock not found): transaction has been rolled back";
+                    "start_ts" => self.start_ts,
+                    "key" => ?log_wrappers::Value::key(&self.current_raw_key),
+                );
+            } else {
+                warn!(
+                    "prewrite failed (pessimistic lock not found): another transaction acquired lock";
+                    "start_ts" => self.start_ts,
+                    "conflict_commit_ts" => user_meta.commit_ts,
+                    "key" => ?log_wrappers::Value::key(&self.current_raw_key),
+                );
+            }
+            return Err(ErrorInner::PessimisticLockNotFound {
+                start_ts: self.start_ts,
+                key: self.current_raw_key.clone(),
+            }
+            .into());
         }
 
         let write = self
@@ -1479,7 +1481,7 @@ impl TxnFilePessimisticActionChecker {
         if let Some(lock) = self.reader.load_lock_with_raw_key(&self.current_raw_key)? {
             self.check_lock(lock, action)?;
         } else if action == PessimisticAction::DoCheck {
-            self.amend_pessimistic_lock(action).await?;
+            self.amend_pessimistic_lock().await?;
         }
 
         // whether to skip constrain check.
