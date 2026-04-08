@@ -15,8 +15,8 @@ use std::{
 };
 
 use ::tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, TrackerToken,
-    clear_tls_tracker_token, get_tls_tracker_token, set_tls_tracker_token, with_tls_tracker,
+    GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN, RequestInfo, RequestType, TrackedFuture, TrackerToken,
+    get_tls_tracker_token, set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
 use api_version::{KvFormat, dispatch_api_version};
@@ -1220,6 +1220,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(api_version, {
         parse_request_and_handle_remote_cop_impl::<S, API>(
@@ -1242,17 +1243,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
-    struct RemoteCopTrackerGuard {
-        token: TrackerToken,
-    }
-
-    impl Drop for RemoteCopTrackerGuard {
-        fn drop(&mut self) {
-            clear_tls_tracker_token();
-            GLOBAL_TRACKERS.remove(self.token);
-        }
-    }
-
     let (context, data, ranges, mut start_ts) = (
         req.take_context(),
         req.take_data(),
@@ -1297,6 +1287,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 inner.bypass_locks = TsSet::All;
                 inner.into()
             };
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorDag;
+                tracker.req_info.start_ts = start_ts;
+            });
 
             let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
@@ -1348,6 +1342,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 cache_match_version,
                 None,
             );
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorAnalyze;
+                tracker.req_info.start_ts = start_ts;
+            });
             Box::new(
                 statistics::analyze::AnalyzeContext::<_, F>::new(
                     analyze,
@@ -1403,23 +1401,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
     let deadline = Deadline::from_now(max_handle_duration);
-    // Set up a TLS tracker for the remote coprocessor request so that
-    // kv_engine_cache_miss can be accumulated during execution.
-    let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
-        &req_ctx.context,
-        RequestType::CoprocessorDag,
-        start_ts,
-    )));
-    let _tracker_guard = RemoteCopTrackerGuard {
-        token: tracker_token,
-    };
-    let handle_request_future = {
-        set_tls_tracker_token(tracker_token);
-        let future = TrackedFuture::new(check_deadline(handler.handle_request(), deadline));
-        clear_tls_tracker_token();
-        future
-    };
-    let mut resp = handle_request_future.await??;
+    let mut resp = check_deadline(handler.handle_request(), deadline).await??;
 
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
@@ -1433,14 +1415,14 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     handler.collect_scan_statistics(&mut storage_stats);
 
     let mut detail_v2 = ScanDetailV2::default();
+    storage_stats.write_scan_detail(&mut detail_v2);
+    with_tls_tracker(|tracker| tracker.write_scan_detail(&mut detail_v2));
     // To be compatible with TiDB, we need to discount both processed_size and
     // total_size.
     // See https://github.com/tidbcloud/client-go-cse/blob/a6c924350/internal/resourcecontrol/resource_control.go#L154
     let discounted_processed_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
     let discounted_total_size = storage_stats.total_size * SIZE_DISCOUNT_PERCENT / 100;
-    detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
     detail_v2.set_processed_versions_size(discounted_processed_size as u64);
-    detail_v2.set_total_versions(storage_stats.write.total_op_count() as u64);
     detail_v2.set_total_versions_size(discounted_total_size as u64);
 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
@@ -1449,13 +1431,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     exec_details_v2.set_time_detail_v2(time_detail_v2);
     // Fill RUV2 for remote coprocessor.
     handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
-    write_tracker_ru_v2(tracker_token, exec_details_v2.mut_ru_v2());
+    with_tls_tracker(|tracker| tracker.write_ru_v2(exec_details_v2.mut_ru_v2()));
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
-}
-
-fn write_tracker_ru_v2(tracker_token: TrackerToken, ru_v2: &mut kvrpcpb::Ruv2) {
-    GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| tracker.write_ru_v2(ru_v2));
 }
 
 pub async fn prefetch_ia_remote_segments(
@@ -1511,7 +1489,7 @@ pub async fn prefetch_ia_remote_segments(
                 }
             }).await
         };
-        tasks.push(tokio::spawn(task));
+        tasks.push(tokio::spawn(TrackedFuture::new(task)));
     }
 
     match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
@@ -2976,33 +2954,6 @@ mod tests {
             region_err.get_message(),
             "Coprocessor task terminated due to exceeding the deadline"
         );
-    }
-
-    #[test]
-    fn test_write_tracker_ru_v2_without_tls_binding() {
-        clear_tls_tracker_token();
-
-        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
-            &kvrpcpb::Context::default(),
-            RequestType::CoprocessorDag,
-            42,
-        )));
-        defer! {
-            {
-                clear_tls_tracker_token();
-                GLOBAL_TRACKERS.remove(tracker);
-            }
-        }
-
-        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
-            tracker.metrics.kv_engine_cache_miss = 7;
-        });
-
-        let mut ru_v2 = kvrpcpb::Ruv2::default();
-        write_tracker_ru_v2(tracker, &mut ru_v2);
-
-        assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
-        assert_eq!(ru_v2.get_kv_engine_cache_miss(), 7);
     }
 
     // A default ReqContext that support to access another snapshot in a
