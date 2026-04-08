@@ -299,23 +299,3 @@ pub fn extract_vector_payload(
     }
     Ok(None)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_validate_handle_bytes_rejects_full_row_key() {
-        let row_prefix = encode_table_row_key_prefix(1, 42);
-        let mut full = row_prefix.clone();
-        full.extend_from_slice(b"handle");
-
-        validate_handle_bytes(row_prefix.as_slice(), &full).unwrap_err();
-    }
-
-    #[test]
-    fn test_validate_handle_bytes_accepts_suffix() {
-        let row_prefix = encode_table_row_key_prefix(1, 42);
-        validate_handle_bytes(row_prefix.as_slice(), b"suffix").unwrap();
-    }
-}

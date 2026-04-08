@@ -839,48 +839,16 @@ impl FixupWorker {
             return Ok(Vec::new());
         }
 
-        let index = self.upgrade_index()?;
-        // We only need sibling keys, not centroid vectors. Prefer the
-        // storage-level key scan helper to avoid decoding parent values.
-        let mut sibling_keys = match index
-            .store
-            .try_get_partition_child_partition_keys(parent_partition_key)
-            .await
-        {
-            Ok(keys) => keys,
-            Err(store_error::Error::PartitionNotFound(_)) => {
-                return Err(FixupError::Aborted(
-                    "parent partition not found".to_string(),
-                ));
-            }
-            Err(e) => return Err(map_store_error(e)),
-        };
-
-        if !sibling_keys.contains(&source_partition_key) {
+        let siblings = self
+            .load_other_child_partition_metadata(parent_partition_key, source_partition_key)
+            .await?;
+        if !siblings.source_is_child {
             return Err(FixupError::Aborted(format!(
                 "partition {} is no longer a child of parent partition {}",
                 source_partition_key, parent_partition_key
             )));
         }
-        sibling_keys.retain(|partition_key| *partition_key != source_partition_key);
-
-        let mut to_get: Vec<_> = sibling_keys
-            .iter()
-            .copied()
-            .map(PartitionMetadataToGet::new)
-            .collect();
-        if !to_get.is_empty() {
-            index
-                .store
-                .try_get_partition_metadata(&mut to_get)
-                .await
-                .map_err(map_store_error)?;
-        }
-
-        Ok(to_get
-            .into_iter()
-            .map(|mut entry| (entry.key, entry.take_metadata()))
-            .collect())
+        Ok(siblings.metadata)
     }
 
     async fn reassign_to_siblings(

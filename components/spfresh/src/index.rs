@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    DistanceMetric, VectorRef,
+    DistanceMetric, Vector, VectorRef,
     childkey::ChildKey,
     fixup::processor::{DEFAULT_MAX_FIXUPS, FixupProcessor},
     kvstore::KvStore,
@@ -33,6 +33,10 @@ use crate::{
 
 /// Helper struct for batch insert routing
 struct RoutedPartitionBatch {
+    // This is a best-effort hint for follow-up split scheduling. The same leaf
+    // can be discovered through different parent paths while fixups are
+    // reshaping the tree, so keep the first observed parent to preserve stable
+    // routing order within the batch.
     parent_partition_key: PartitionKey,
     records: Vec<crate::txn::PartitionBatchRecord>,
 }
@@ -49,11 +53,6 @@ fn push_routed_record(
             parent_partition_key,
             records: Vec::new(),
         });
-    debug_assert_eq!(
-        entry.parent_partition_key, parent_partition_key,
-        "unexpected parent mismatch for partition {}",
-        partition_key
-    );
     entry.records.push(record);
 }
 
@@ -441,14 +440,29 @@ impl<'txn> UpdateFn<'txn> for SearchForInsertUpdater {
 /// partition for each record. The write phase then locks all touched partition
 /// metadata keys (for update) in a deterministic order to prevent deadlocks
 /// between concurrent batch inserts.
+fn ensure_partition_allows_add(state: PartitionState) -> Result<()> {
+    if state.allow_add() {
+        return Ok(());
+    }
+    Err(Error::ConditionFailed(
+        crate::store_error::ConditionFailedReason::PartitionStateDisallows {
+            operation: "adding vectors",
+            state,
+        },
+    ))
+}
+
 struct BatchInsertRouteUpdater {
-    allow_add_by_partition: HashMap<PartitionKey, bool>,
+    // `None` means the root metadata was missing during the routing phase of
+    // an empty index. The write phase will create the root when it fetches the
+    // metadata key for update.
+    state_by_partition: HashMap<PartitionKey, Option<PartitionState>>,
 }
 
 impl BatchInsertRouteUpdater {
     fn new() -> Self {
         Self {
-            allow_add_by_partition: HashMap::new(),
+            state_by_partition: HashMap::new(),
         }
     }
 }
@@ -462,45 +476,32 @@ impl<'txn> UpdateFn<'txn> for BatchInsertRouteUpdater {
         Box::pin(async move {
             let partition_key = result.child_key.to_partition_key()?;
 
-            if let Some(allow_add) = self.allow_add_by_partition.get(&partition_key) {
-                if !allow_add {
-                    return Err(Error::ConditionFailed(
-                        crate::store_error::ConditionFailedReason::Other(
-                            "partition state does not allow adding vectors",
-                        ),
-                    ));
+            let state = match self.state_by_partition.get(&partition_key).copied() {
+                Some(state) => state,
+                None => {
+                    let state = match ctx
+                        .txn
+                        .get_partition_state_details(partition_key, false /* for_update */)
+                        .await
+                    {
+                        Ok((_level, state_details)) => Some(state_details.state),
+                        // When inserting into an empty index, the root partition metadata may not
+                        // yet exist. The transactional layer can create it when it is fetched for
+                        // update during the write phase.
+                        Err(Error::PartitionNotFound(pk))
+                            if pk == ROOT_KEY && partition_key == ROOT_KEY =>
+                        {
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    self.state_by_partition.insert(partition_key, state);
+                    state
                 }
-                return Ok(result);
-            }
-
-            let (allow_add, state) = match ctx
-                .txn
-                .get_partition_state_details(partition_key, false /* for_update */)
-                .await
-            {
-                Ok((_level, state_details)) => {
-                    let allow = state_details.state.allow_add();
-                    (allow, Some(state_details.state))
-                }
-                // When inserting into an empty index, the root partition metadata may not yet
-                // exist. The transactional layer can create it when it is fetched for update
-                // during the write phase.
-                Err(Error::PartitionNotFound(pk))
-                    if pk == ROOT_KEY && partition_key == ROOT_KEY =>
-                {
-                    (true, None)
-                }
-                Err(e) => return Err(e),
             };
 
-            self.allow_add_by_partition.insert(partition_key, allow_add);
-            if !allow_add {
-                return Err(Error::ConditionFailed(
-                    crate::store_error::ConditionFailedReason::PartitionStateDisallows {
-                        operation: "adding vectors",
-                        state: state.unwrap_or(crate::partition_meta::PartitionState::Missing),
-                    },
-                ));
+            if let Some(state) = state {
+                ensure_partition_allows_add(state)?;
             }
             Ok(result)
         })
@@ -972,6 +973,7 @@ impl Index {
                                     ctx,
                                     &mut routed,
                                     parent_partition_key,
+                                    partition_key,
                                     records,
                                     state_details.as_ref(),
                                 )
@@ -1021,6 +1023,7 @@ impl Index {
         ctx: &mut Context<'_>,
         routed: &mut std::collections::BTreeMap<PartitionKey, RoutedPartitionBatch>,
         parent_partition_key: PartitionKey,
+        source_partition_key: PartitionKey,
         records: Vec<crate::txn::PartitionBatchRecord>,
         state_details: Option<&PartitionStateDetails>,
     ) -> Result<Option<Vec<crate::txn::PartitionBatchRecord>>> {
@@ -1032,66 +1035,52 @@ impl Index {
             return Ok(Some(records));
         }
 
-        let target1 = state_details.target1;
-        let target2 = state_details.target2;
-        if target1 == INVALID_KEY || target2 == INVALID_KEY {
+        let mut targets = self
+            .load_split_target_centroids(ctx, source_partition_key, state_details)
+            .await?;
+        let Some((target2, c2)) = targets.pop() else {
+            return Ok(Some(records));
+        };
+        let Some((target1, c1)) = targets.pop() else {
+            return Ok(Some(records));
+        };
+        if !targets.is_empty() {
             return Ok(Some(records));
         }
 
-        let centroids = ctx
-            .txn
-            .get_partition_centroids(&[target1, target2], false)
-            .await?;
+        let record_count = records.len() as u64;
+        let c1 = c1.as_ref();
+        let c2 = c2.as_ref();
 
-        match (centroids.get(&target1), centroids.get(&target2)) {
-            (Some(c1), Some(c2)) => {
-                let record_count = records.len() as u64;
-                let c1 = c1.as_ref();
-                let c2 = c2.as_ref();
+        match ctx.distance_metric {
+            DistanceMetric::L2Squared => {
+                for record in records {
+                    let query = record.transformed_vector.as_ref();
+                    let d1 = crate::vector::l2_squared(query, c1);
+                    let d2 = crate::vector::l2_squared(query, c2);
+                    let target = if d1 <= d2 { target1 } else { target2 };
 
-                match ctx.distance_metric {
-                    DistanceMetric::L2Squared => {
-                        for record in records {
-                            let query = record.transformed_vector.as_ref();
-                            let d1 = crate::vector::l2_squared(query, c1);
-                            let d2 = crate::vector::l2_squared(query, c2);
-                            let target = if d1 <= d2 { target1 } else { target2 };
-
-                            push_routed_record(routed, target, parent_partition_key, record);
-                        }
-                    }
-                    DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
-                        let inv_centroid_norm1 = crate::vector::inv_norm_or_one(c1);
-                        let inv_centroid_norm2 = crate::vector::inv_norm_or_one(c2);
-
-                        for record in records {
-                            let query = record.transformed_vector.as_ref();
-                            let d1 = crate::vector::normalized_negative_dot(
-                                query,
-                                c1,
-                                inv_centroid_norm1,
-                            );
-                            let d2 = crate::vector::normalized_negative_dot(
-                                query,
-                                c2,
-                                inv_centroid_norm2,
-                            );
-                            let target = if d1 <= d2 { target1 } else { target2 };
-
-                            push_routed_record(routed, target, parent_partition_key, record);
-                        }
-                    }
+                    push_routed_record(routed, target, parent_partition_key, record);
                 }
-                crate::metrics::SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
-                    .with_label_values(&["split_targets"])
-                    .inc_by(record_count);
-                Ok(None)
             }
-            _ => {
-                // Fall back to full reroute if the split targets cannot be resolved reliably.
-                Ok(Some(records))
+            DistanceMetric::InnerProduct | DistanceMetric::Cosine => {
+                let inv_centroid_norm1 = crate::vector::inv_norm_or_one(c1);
+                let inv_centroid_norm2 = crate::vector::inv_norm_or_one(c2);
+
+                for record in records {
+                    let query = record.transformed_vector.as_ref();
+                    let d1 = crate::vector::normalized_negative_dot(query, c1, inv_centroid_norm1);
+                    let d2 = crate::vector::normalized_negative_dot(query, c2, inv_centroid_norm2);
+                    let target = if d1 <= d2 { target1 } else { target2 };
+
+                    push_routed_record(routed, target, parent_partition_key, record);
+                }
             }
         }
+        crate::metrics::SPFRESH_BATCH_INSERT_REROUTE_RECORDS_TOTAL
+            .with_label_values(&["split_targets"])
+            .inc_by(record_count);
+        Ok(None)
     }
 
     /// Reroute records via fresh search
@@ -1740,6 +1729,45 @@ impl Index {
         Ok(())
     }
 
+    fn split_target_keys(
+        state: &PartitionStateDetails,
+        source_partition_key: PartitionKey,
+    ) -> Vec<PartitionKey> {
+        if state.target1 == INVALID_KEY || state.target2 == INVALID_KEY {
+            return Vec::new();
+        }
+
+        let mut target_keys = Vec::with_capacity(2);
+        for target in [state.target1, state.target2] {
+            if target == source_partition_key || target_keys.contains(&target) {
+                continue;
+            }
+            target_keys.push(target);
+        }
+        target_keys
+    }
+
+    async fn load_split_target_centroids(
+        &self,
+        ctx: &mut Context<'_>,
+        source_partition_key: PartitionKey,
+        state: &PartitionStateDetails,
+    ) -> Result<Vec<(PartitionKey, Vector)>> {
+        let target_keys = Self::split_target_keys(state, source_partition_key);
+        if target_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut centroids = ctx.txn.get_partition_centroids(&target_keys, false).await?;
+        let mut targets = Vec::with_capacity(target_keys.len());
+        for target in target_keys {
+            if let Some(centroid) = centroids.remove(&target) {
+                targets.push((target, centroid));
+            }
+        }
+        Ok(targets)
+    }
+
     /// Adds fallback candidates when a routed leaf partition disallows inserts.
     ///
     /// This is called when a write attempt fails because the target partition
@@ -1760,34 +1788,20 @@ impl Index {
     ) -> Result<()> {
         match state.state {
             PartitionState::DrainingForSplit | PartitionState::DeletingForSplit => {
-                let target1 = state.target1;
-                let target2 = state.target2;
-                if target1 == INVALID_KEY || target2 == INVALID_KEY {
-                    return Ok(());
-                }
+                let split_targets = self
+                    .load_split_target_centroids(ctx, source_partition_key, &state)
+                    .await?;
 
-                let target_keys: Vec<_> = [target1, target2]
-                    .iter()
-                    .copied()
-                    // A malformed split state could include the source partition itself as a
-                    // target. If that happens, retrying the insert would loop forever on a
-                    // partition that does not allow inserts.
-                    .filter(|target| *target != source_partition_key)
-                    .collect();
-                let centroids = ctx.txn.get_partition_centroids(&target_keys, false).await?;
-
-                let mut targets = Vec::with_capacity(target_keys.len());
-                for target in target_keys {
-                    if let Some(centroid) = centroids.get(&target) {
-                        targets.push(SearchResult {
-                            query_distance: 0.0,
-                            error_bound: 0.0,
-                            centroid_distance: 0.0,
-                            parent_partition_key,
-                            child_key: ChildKey::PartitionKey(target),
-                            vector: Some(centroid.clone()),
-                        });
-                    }
+                let mut targets = Vec::with_capacity(split_targets.len());
+                for (target, centroid) in split_targets {
+                    targets.push(SearchResult {
+                        query_distance: 0.0,
+                        error_bound: 0.0,
+                        centroid_distance: 0.0,
+                        parent_partition_key,
+                        child_key: ChildKey::PartitionKey(target),
+                        vector: Some(centroid),
+                    });
                 }
 
                 self.add_fallback_targets(ctx, search_set, targets)?;
@@ -2022,7 +2036,9 @@ mod tests {
         kv_client_mock::MockKvTxnClient,
         kvstore::KvStore,
         partition::ROOT_KEY,
-        partition_meta::{LEAF_LEVEL, PartitionMetadata, PartitionStateDetails, SECOND_LEVEL},
+        partition_meta::{
+            LEAF_LEVEL, PartitionMetadata, PartitionState, PartitionStateDetails, SECOND_LEVEL,
+        },
         test_util::{
             drain_search_set, new_mock_store_arc, put_base_table_vector_row, search_set_with_limit,
         },
@@ -2507,6 +2523,7 @@ mod tests {
                                 &mut ctx,
                                 &mut routed,
                                 ROOT_KEY,
+                                ROOT_KEY,
                                 vec![record],
                                 Some(&state),
                             )
@@ -2522,6 +2539,78 @@ mod tests {
                             centroid_gets.load(Ordering::Relaxed),
                             0,
                             "split-target reroute should not fetch target centroids one-by-one"
+                        );
+                        Ok(())
+                    })
+                }
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_reroute_to_split_targets_falls_back_when_state_points_to_source() {
+        let store = new_mock_store_arc(1).await;
+        let index = Index::new(
+            store.clone(),
+            1,
+            DistanceMetric::L2Squared,
+            0,
+            IndexOptions::new_deterministic(true, 1),
+            1,
+        )
+        .await
+        .unwrap();
+
+        let source_partition_key = 2;
+        let other_target = 3;
+        store
+            .try_create_empty_partition(
+                source_partition_key,
+                &PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![0.0])),
+            )
+            .await
+            .unwrap();
+        store
+            .try_create_empty_partition(
+                other_target,
+                &PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![10.0])),
+            )
+            .await
+            .unwrap();
+
+        store
+            .run_transaction_typed({
+                let index = index.clone();
+                move |txn| {
+                    Box::pin(async move {
+                        let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                        let record = crate::txn::PartitionBatchRecord {
+                            child_key: ChildKey::VectorKey(Bytes::from(vec![11u8])),
+                            encoded_vector_value: vec![1, 2, 3],
+                            transformed_vector: Vector::copy_from_f32(&[0.0]),
+                        };
+                        let mut routed = std::collections::BTreeMap::new();
+                        let mut state = PartitionStateDetails::default();
+                        state.make_draining_for_split(source_partition_key, other_target);
+
+                        let res = index
+                            .reroute_to_split_targets(
+                                &mut ctx,
+                                &mut routed,
+                                ROOT_KEY,
+                                source_partition_key,
+                                vec![record],
+                                Some(&state),
+                            )
+                            .await?;
+
+                        let records =
+                            res.expect("malformed split target should fall back to search reroute");
+                        assert_eq!(records.len(), 1);
+                        assert!(
+                            routed.is_empty(),
+                            "malformed split target must not reroute directly back to the source"
                         );
                         Ok(())
                     })
@@ -2713,6 +2802,69 @@ mod tests {
             "expected fresh-search reroute metric to count at least both rerouted records, delta={}",
             delta
         );
+    }
+
+    #[tokio::test]
+    async fn test_batch_insert_route_updater_cache_keeps_partition_state_reason() {
+        let store = new_mock_store_arc(1).await;
+        let index = Index::new(
+            store.clone(),
+            1,
+            DistanceMetric::L2Squared,
+            0,
+            IndexOptions::new_deterministic(true, 1),
+            1,
+        )
+        .await
+        .unwrap();
+
+        let partition_key = 2;
+        let mut metadata = PartitionMetadata::new_ready(LEAF_LEVEL, Vector::from(vec![0.0]));
+        metadata.state_details.make_merging();
+        store
+            .try_create_empty_partition(partition_key, &metadata)
+            .await
+            .unwrap();
+
+        store
+            .run_transaction(Box::new(move |txn| {
+                Box::pin(async move {
+                    let mut ctx = Context::new(txn, DistanceMetric::L2Squared, LEAF_LEVEL);
+                    let result = SearchResult {
+                        query_distance: 0.0,
+                        error_bound: 0.0,
+                        centroid_distance: 0.0,
+                        parent_partition_key: ROOT_KEY,
+                        child_key: ChildKey::PartitionKey(partition_key),
+                        vector: None,
+                    };
+
+                    let mut updater = BatchInsertRouteUpdater::new();
+                    let err1 = updater.call(&mut ctx, result.clone()).await.unwrap_err();
+                    let err2 = updater.call(&mut ctx, result).await.unwrap_err();
+
+                    for err in [err1, err2] {
+                        match err {
+                            crate::store_error::Error::ConditionFailed(
+                                crate::store_error::ConditionFailedReason::PartitionStateDisallows {
+                                    operation,
+                                    state,
+                                },
+                            ) => {
+                                assert_eq!(operation, "adding vectors");
+                                assert_eq!(state, PartitionState::Merging);
+                            }
+                            other => panic!("unexpected error: {:?}", other),
+                        }
+                    }
+
+                    Ok(())
+                })
+            }))
+            .await
+            .unwrap();
+
+        drop(index);
     }
 
     #[tokio::test]

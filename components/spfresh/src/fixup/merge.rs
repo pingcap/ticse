@@ -12,15 +12,10 @@ use crate::{
     fixup::worker::{FixupError, FixupResult, FixupWorker, map_store_error},
     partition::{Partition, ROOT_KEY},
     partition_meta::{LEAF_LEVEL, PartitionKey, PartitionMetadata, PartitionState},
-    store::{MoveSourceBatch, PartitionMetadataToGet},
+    store::MoveSourceBatch,
     store_error,
     vector::l2_squared,
 };
-
-struct MergeSiblings {
-    source_is_child: bool,
-    metadata: Vec<(PartitionKey, PartitionMetadata)>,
-}
 
 fn map_retryable_store_error(err: store_error::Error) -> FixupError {
     match err {
@@ -125,7 +120,7 @@ impl FixupWorker {
         match source_state {
             PartitionState::Ready => {
                 let siblings = self
-                    .load_merge_siblings(parent_partition_key, partition_key)
+                    .load_other_child_partition_metadata(parent_partition_key, partition_key)
                     .await?;
                 if !siblings.source_is_child {
                     if source_partition.count() == 0 {
@@ -189,7 +184,7 @@ impl FixupWorker {
         }
 
         let siblings = self
-            .load_merge_siblings(parent_partition_key, partition_key)
+            .load_other_child_partition_metadata(parent_partition_key, partition_key)
             .await?;
         if !siblings.source_is_child {
             if source_partition.count() == 0 {
@@ -230,55 +225,6 @@ impl FixupWorker {
         self.remove_from_parent(parent_partition_key, partition_key)
             .await?;
         Ok(())
-    }
-
-    async fn load_merge_siblings(
-        &self,
-        parent_partition_key: PartitionKey,
-        source_partition_key: PartitionKey,
-    ) -> FixupResult<MergeSiblings> {
-        let index = self.upgrade_index()?;
-        // We only need sibling keys, not centroid vectors. Prefer the
-        // storage-level key scan helper to avoid decoding values.
-        let mut sibling_keys = index
-            .store
-            .try_get_partition_child_partition_keys(parent_partition_key)
-            .await
-            .map_err(map_store_error)?;
-
-        let source_is_child = sibling_keys.contains(&source_partition_key);
-        sibling_keys.retain(|partition_key| *partition_key != source_partition_key);
-        if sibling_keys.is_empty() {
-            return Ok(MergeSiblings {
-                source_is_child,
-                metadata: Vec::new(),
-            });
-        }
-
-        let mut to_get: Vec<_> = sibling_keys
-            .iter()
-            .copied()
-            .map(PartitionMetadataToGet::new)
-            .collect();
-        index
-            .store
-            .try_get_partition_metadata(&mut to_get)
-            .await
-            .map_err(map_store_error)?;
-
-        let metadata = to_get
-            .into_iter()
-            .filter_map(|mut to_get| {
-                let metadata = to_get.take_metadata();
-                (metadata.state_details.state != PartitionState::Missing)
-                    .then_some((to_get.key, metadata))
-            })
-            .collect();
-
-        Ok(MergeSiblings {
-            source_is_child,
-            metadata,
-        })
     }
 
     async fn move_vectors_to_siblings(
@@ -594,6 +540,25 @@ mod tests {
             source_partition.metadata().state_details.state,
             PartitionState::Ready
         );
+    }
+
+    #[tokio::test]
+    async fn test_load_other_child_partition_metadata_returns_other_children() {
+        let ctx = setup_test_context(1).await;
+        let (left_key, _) = create_child_partition(&ctx, 1.0, &[]).await;
+        let (source_key, _) = create_child_partition(&ctx, 5.0, &[2]).await;
+        let (right_key, _) = create_child_partition(&ctx, 9.0, &[]).await;
+
+        let siblings = ctx
+            .worker
+            .load_other_child_partition_metadata(ROOT_KEY, source_key)
+            .await
+            .unwrap();
+
+        assert!(siblings.source_is_child);
+        let mut keys: Vec<_> = siblings.metadata.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![left_key, right_key]);
     }
 
     #[tokio::test]

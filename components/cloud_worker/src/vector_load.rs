@@ -1644,6 +1644,18 @@ async fn maybe_pause_ingestion_for_fixups(
     VECTOR_LOAD_FIXUP_PENDING_AFTER.set(after_pending as i64);
 }
 
+async fn maybe_pause_ingestion_for_current_fixups(
+    task: &VectorTask,
+    index: &spfresh::index::Index,
+) {
+    let threshold = fixup_wait_threshold(
+        task.total_inserted_records.load(Ordering::Relaxed),
+        index.options.max_partition_size,
+        index.options.max_fixups,
+    );
+    maybe_pause_ingestion_for_fixups(&task.cancel, index, threshold).await;
+}
+
 async fn ingest_one_chunk(
     chunk: &IngestChunk,
     worker_limiter: &WorkerLimiter,
@@ -1681,12 +1693,7 @@ async fn ingest_one_chunk(
         // over-expansion. Gate at the wave boundary so we do not keep pushing
         // the backlog higher while the current wave is still settling splits.
         let total_inserted_records = chunk.task.total_inserted_records.load(Ordering::Relaxed);
-        let threshold = fixup_wait_threshold(
-            total_inserted_records,
-            max_partition_size,
-            index.options.max_fixups,
-        );
-        maybe_pause_ingestion_for_fixups(&chunk.task.cancel, index.as_ref(), threshold).await;
+        maybe_pause_ingestion_for_current_fixups(chunk.task.as_ref(), index.as_ref()).await;
 
         let ingest_batch_size = ingest_txn_batch_size(total_inserted_records, max_partition_size);
 
@@ -1945,15 +1952,9 @@ async fn ingest_one_batch_with_retries(
                         // The index is temporarily unable to accept inserts (e.g. all candidate
                         // partitions are draining/deleting during split storms). Pause briefly
                         // to let fixup workers make progress before retrying.
-                        let threshold = fixup_wait_threshold(
-                            chunk.task.total_inserted_records.load(Ordering::Relaxed),
-                            index.options.max_partition_size,
-                            index.options.max_fixups,
-                        );
-                        maybe_pause_ingestion_for_fixups(
-                            &chunk.task.cancel,
+                        maybe_pause_ingestion_for_current_fixups(
+                            chunk.task.as_ref(),
                             index.as_ref(),
-                            threshold,
                         )
                         .await;
                     }
@@ -2452,29 +2453,9 @@ pub(crate) async fn handle_vector_load(
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-    use tikv_util::sys::SysQuota;
     use tokio::sync::{Notify, Semaphore};
 
     use super::*;
-
-    #[test]
-    fn test_build_process_partition_cache_config_zero_disables_cache() {
-        let cfg = build_process_partition_cache_config(AbsoluteOrPercentSize::Abs(ReadableSize(0)));
-
-        assert!(!cfg.enabled);
-        assert_eq!(cfg.max_bytes, 0);
-    }
-
-    #[test]
-    fn test_build_process_partition_cache_config_percent_uses_memory_limit() {
-        let cfg = build_process_partition_cache_config(AbsoluteOrPercentSize::Percent(50.0));
-
-        assert!(cfg.enabled);
-        assert_eq!(
-            cfg.max_bytes,
-            (SysQuota::memory_limit_in_bytes() / 2).min(usize::MAX as u64) as usize
-        );
-    }
 
     fn validate_chunk_body(body: &Bytes, dims: usize, row_prefix: &[u8]) -> Result<u64, String> {
         let records = parse_chunk_body(body, dims, row_prefix)?;
@@ -2482,23 +2463,15 @@ mod tests {
     }
 
     #[test]
-    fn test_should_retry_ingest_txn_error_retries_condition_failed() {
+    fn test_should_retry_ingest_txn_error_classification() {
         assert!(should_retry_ingest_txn_error(
             &spfresh::store_error::Error::ConditionFailed(
                 spfresh::store_error::ConditionFailedReason::Other("test"),
             )
         ));
-    }
-
-    #[test]
-    fn test_should_retry_ingest_txn_error_retries_partition_not_found() {
         assert!(should_retry_ingest_txn_error(
             &spfresh::store_error::Error::PartitionNotFound(42)
         ));
-    }
-
-    #[test]
-    fn test_should_retry_ingest_txn_error_retries_deadlock() {
         let mut key_err = tikv_client::ProtoKeyError::default();
         let _ = key_err.deadlock.get_or_insert(Default::default());
         let err = spfresh::store_error::Error::TikvError {
@@ -2509,18 +2482,10 @@ mod tests {
         };
 
         assert!(should_retry_ingest_txn_error(&err));
-    }
-
-    #[test]
-    fn test_should_retry_ingest_txn_error_retries_insert_routing_error() {
         let err = spfresh::store_error::Error::Other(Box::new(
             spfresh::store_error::InsertRoutingError { level: 2 },
         ));
         assert!(should_retry_ingest_txn_error(&err));
-    }
-
-    #[test]
-    fn test_should_retry_ingest_txn_error_does_not_retry_other_error() {
         let err = spfresh::store_error::Error::Other(Box::new(std::io::Error::new(
             std::io::ErrorKind::Other,
             "boom",

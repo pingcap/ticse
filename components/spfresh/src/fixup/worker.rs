@@ -61,7 +61,8 @@ use crate::{
     fixup::processor::{FixupProcessor, FixupType},
     index::Index,
     partition::Partition,
-    partition_meta::PartitionKey,
+    partition_meta::{PartitionKey, PartitionMetadata},
+    store::PartitionMetadataToGet,
     store_error,
 };
 
@@ -115,6 +116,11 @@ impl Display for FixupError {
 impl std::error::Error for FixupError {}
 
 pub type FixupResult<T> = std::result::Result<T, FixupError>;
+
+pub(crate) struct OtherChildPartitionMetadata {
+    pub(crate) source_is_child: bool,
+    pub(crate) metadata: Vec<(PartitionKey, PartitionMetadata)>,
+}
 
 /// Maps store-layer errors to fixup control-flow errors.
 pub fn map_store_error(err: store_error::Error) -> FixupError {
@@ -198,6 +204,46 @@ impl FixupWorker {
         }
 
         Ok(vectors)
+    }
+
+    pub(crate) async fn load_other_child_partition_metadata(
+        &self,
+        parent_partition_key: PartitionKey,
+        source_partition_key: PartitionKey,
+    ) -> FixupResult<OtherChildPartitionMetadata> {
+        let index = self.upgrade_index()?;
+        let mut child_keys = index
+            .store
+            .try_get_partition_child_partition_keys(parent_partition_key)
+            .await
+            .map_err(map_store_error)?;
+
+        let source_is_child = child_keys.contains(&source_partition_key);
+        child_keys.retain(|partition_key| *partition_key != source_partition_key);
+        if child_keys.is_empty() {
+            return Ok(OtherChildPartitionMetadata {
+                source_is_child,
+                metadata: Vec::new(),
+            });
+        }
+
+        let mut to_get: Vec<_> = child_keys
+            .into_iter()
+            .map(PartitionMetadataToGet::new)
+            .collect();
+        index
+            .store
+            .try_get_partition_metadata(&mut to_get)
+            .await
+            .map_err(map_store_error)?;
+
+        Ok(OtherChildPartitionMetadata {
+            source_is_child,
+            metadata: to_get
+                .into_iter()
+                .map(|mut entry| (entry.key, entry.take_metadata()))
+                .collect(),
+        })
     }
 
     /// `start` continually processes queued fixups until a shutdown signal is
