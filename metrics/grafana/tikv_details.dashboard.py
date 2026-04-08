@@ -4382,6 +4382,24 @@ def CoprocessorOverview() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Coprocessor CPU Usage per Keyspace",
+                description="Average coprocessor CPU cores used by each keyspace over the recent window",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_coprocessor_keyspace_handle_cpu_cores",
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{instance}}-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Total Requests",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
@@ -4462,6 +4480,7 @@ def CoprocessorOverview() -> RowPanel:
             ),
         ]
     )
+
     layout.row(
         [
             graph_panel(
