@@ -641,6 +641,11 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER: IntCounter = register_int_counter!(
+        "tikv_scheduler_txn_file_prewrite_reject_by_lock_limit_total",
+        "Total count of txn-file prewrites rejected because a region already has too many txn-file locks",
+    ).unwrap();
+
     pub static ref SCHED_TXN_FILE_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_scheduler_txn_file_duration_seconds",
         "Bucketed histogram of txn file command execution",
