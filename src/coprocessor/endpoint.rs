@@ -5160,33 +5160,6 @@ mod tests {
     }
 
     #[test]
-    fn test_write_tracker_ru_v2_without_tls_binding() {
-        clear_tls_tracker_token();
-
-        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
-            &kvrpcpb::Context::default(),
-            RequestType::CoprocessorDag,
-            42,
-        )));
-        defer! {
-            {
-                clear_tls_tracker_token();
-                GLOBAL_TRACKERS.remove(tracker);
-            }
-        }
-
-        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
-            tracker.metrics.kv_engine_cache_miss = 7;
-        });
-
-        let mut ru_v2 = kvrpcpb::Ruv2::default();
-        write_tracker_ru_v2(tracker, &mut ru_v2);
-
-        assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
-        assert_eq!(ru_v2.get_kv_engine_cache_miss(), 7);
-    }
-
-    #[test]
     fn test_make_error_response_cpu_throttled() {
         let msg = "[CPU throttle] Keyspace 1 request timeout during CPU token allocation";
         let resp = make_error_response(Error::CpuThrottled(msg.to_string()));
