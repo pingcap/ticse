@@ -1,0 +1,138 @@
+name: risk-approval-policy
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - labeled
+      - unlabeled
+      - ready_for_review
+  pull_request_review:
+    types:
+      - submitted
+      - dismissed
+      - edited
+
+permissions:
+  pull-requests: read
+  contents: read
+
+jobs:
+  check-risk-approvals:
+    name: risk-approval-policy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check approvals against risk label
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr) {
+              core.setFailed("No pull request found in event payload.");
+              return;
+            }
+
+            if (pr.draft) {
+              core.setFailed("Draft PR is not eligible for merge.");
+              return;
+            }
+
+            const labels = (pr.labels || []).map(l => l.name);
+            const riskLabels = labels.filter(l =>
+              ["risk:low", "risk:medium", "risk:high"].includes(l)
+            );
+
+            if (riskLabels.length > 1) {
+              core.setFailed(`Multiple risk labels found: ${riskLabels.join(", ")}. Require exactly one.`);
+              return;
+            }
+
+            const requiredMap = {
+              "risk:low": 1,
+              "risk:medium": 2,
+              "risk:high": 3,
+            };
+
+            const riskLabel = riskLabels[0] || "risk:medium";
+            const requiredApprovals = requiredMap[riskLabel];
+
+            const { owner, repo } = context.repo;
+            const pull_number = pr.number;
+
+            const reviewQuery = `
+              query($owner: String!, $repo: String!, $pull_number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $pull_number) {
+                    author {
+                      login
+                    }
+                    reviewDecision
+                    latestOpinionatedReviews(first: 100, writersOnly: true) {
+                      nodes {
+                        state
+                        author {
+                          __typename
+                          login
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            const result = await github.graphql(reviewQuery, {
+              owner,
+              repo,
+              pull_number,
+            });
+            const pullRequest = result.repository?.pullRequest;
+            if (!pullRequest) {
+              core.setFailed(`Pull request #${pull_number} not found.`);
+              return;
+            }
+
+            const prAuthorLogin = pullRequest.author?.login || pr.user?.login || null;
+            const reviewDecision = pullRequest.reviewDecision;
+            const approvedUsers = (pullRequest.latestOpinionatedReviews?.nodes || [])
+              .filter(review => {
+                const author = review.author;
+                return (
+                  review.state === "APPROVED" &&
+                  author?.login &&
+                  author.login !== prAuthorLogin &&
+                  author.__typename === "User"
+                );
+              })
+              .map(review => review.author.login);
+
+            const actualApprovals = approvedUsers.length;
+
+            core.info(
+              riskLabels.length === 0
+                ? `Risk label: ${riskLabel} (defaulted because PR is unlabeled)`
+                : `Risk label: ${riskLabel}`
+            );
+            core.info(`GitHub review decision: ${reviewDecision || "(none)"}`);
+            core.info(`Required approvals: ${requiredApprovals}`);
+            core.info(`Actual approvals: ${actualApprovals}`);
+            core.info(`Approved users: ${approvedUsers.join(", ") || "(none)"}`);
+
+            if (reviewDecision === "CHANGES_REQUESTED") {
+              core.setFailed("PR has outstanding changes requested.");
+              return;
+            }
+
+            if (actualApprovals < requiredApprovals) {
+              core.setFailed(
+                `PR has label ${riskLabel}, requires ${requiredApprovals} approvals, but only ${actualApprovals} effective approval(s) found.`
+              );
+              return;
+            }
+
+            core.notice(
+              `Approval policy satisfied: ${actualApprovals}/${requiredApprovals} approvals for ${riskLabel}.`
+            );
