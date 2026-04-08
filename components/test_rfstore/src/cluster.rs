@@ -1340,12 +1340,17 @@ impl<T: Simulator> Cluster<T> {
         let resp = self
             .call_command_on_leader(transfer_leader, Duration::from_secs(5))
             .unwrap();
-        assert_eq!(
-            resp.get_admin_response().get_cmd_type(),
-            AdminCmdType::TransferLeader,
-            "{:?}",
-            resp
-        );
+        // Transfer leader may fail due to various reasons (eg, EpochNotMatch),
+        // so we don't assert it must succeed. But if it does succeed,
+        // the response must be correct.
+        if !resp.get_header().has_error() {
+            assert_eq!(
+                resp.get_admin_response().get_cmd_type(),
+                AdminCmdType::TransferLeader,
+                "{:?}",
+                resp
+            );
+        }
     }
 
     pub fn must_transfer_leader(&mut self, region_id: u64, leader: metapb::Peer) {
