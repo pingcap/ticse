@@ -70,6 +70,24 @@ fn test_update_config() {
 }
 
 #[test]
+fn test_update_config_txn_file_lock_limit() {
+    let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+    cfg.validate().unwrap();
+    let cfg_controller = ConfigController::new(cfg);
+
+    cfg_controller
+        .update(change("storage.max-txn-file-locks-per-region", "0"))
+        .unwrap();
+    assert_eq!(
+        cfg_controller
+            .get_current()
+            .storage
+            .max_txn_file_locks_per_region,
+        0
+    );
+}
+
+#[test]
 fn test_dispatch_change() {
     use std::{error::Error, result::Result};
 
