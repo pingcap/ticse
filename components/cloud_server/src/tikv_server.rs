@@ -1057,6 +1057,7 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
+        coprocessor::register_keyspace_cpu_metric();
         copr.set_remote_url(
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),

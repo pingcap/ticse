@@ -2,6 +2,8 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
     fmt::Display,
     future::Future,
     iter::FromIterator,
@@ -72,7 +74,7 @@ use tikv_util::{
     quota_limiter::{CpuObserveFuture, QuotaLimiter},
     store::find_peer,
     sys::SysQuota,
-    time::Instant,
+    time::{Instant, duration_to_us},
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
@@ -84,6 +86,7 @@ use crate::{
         cache::CachedRequestHandler,
         config_manager::CopConfigManager,
         interceptors::*,
+        keyspace_cpu::report_keyspace_cpu_time,
         metrics::*,
         remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
         runtime_budget::CpuTokenRuntimeBudget,
@@ -115,6 +118,10 @@ static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
+
+thread_local! {
+    static LOCAL_COPR_CPU_STATS: RefCell<ThreadLocalKeyspaceCpuStats> = RefCell::new(ThreadLocalKeyspaceCpuStats::new());
+}
 
 #[inline]
 fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
@@ -1153,8 +1160,15 @@ impl<E: Engine> Endpoint<E> {
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
         let total_size = storage_stats.total_size;
-        let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
+        let (exec_details, exec_details_v2) = tracker.get_exec_details();
+        tracker.on_finish_all_items();
+        record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
+        // Using "process_wall_time_ns"(in exec_details) here is better than
+        // "time_processed_ns" (in ExecSummary) as the latter may also include
+        // task suspending duration.
+        let processed_time =
+            Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
@@ -1164,9 +1178,10 @@ impl<E: Engine> Endpoint<E> {
                 );
             }
         }
-        let (exec_details, exec_details_v2) = tracker.get_exec_details();
-        tracker.on_finish_all_items();
-        record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
+        LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
+            local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, processed_time);
+        });
+
         let mut resp = match result {
             Ok(resp) => {
                 let resp_size = resp.data.len() as u64;
@@ -1540,6 +1555,10 @@ impl<E: Engine> Endpoint<E> {
                 };
 
                 let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
+
+                LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
+                    local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
+                });
 
                 match result {
                     Err(e) => {
@@ -2375,6 +2394,63 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
 
     fn get_original_region_id(&self) -> Option<u64> {
         Some(self.req_ctx.context.get_region_id())
+    }
+}
+
+struct KeyspaceCpuCounter {
+    cpu_us: u64,
+    last_updated_at: Instant,
+}
+
+struct ThreadLocalKeyspaceCpuStats {
+    last_flush_time: Instant,
+    cpu_metrics: HashMap<u32, KeyspaceCpuCounter>,
+}
+
+impl ThreadLocalKeyspaceCpuStats {
+    fn new() -> Self {
+        Self {
+            last_flush_time: Instant::now_coarse(),
+            cpu_metrics: HashMap::new(),
+        }
+    }
+
+    const EVICT_LOCAL_METRICS_IDLE_DUR: Duration = Duration::from_secs(600);
+    const FLUSH_METRICS_DUR: Duration = Duration::from_secs(1);
+    fn record_cpu_time(&mut self, keyspace_id: u32, dur: Duration) {
+        let now = Instant::now_coarse();
+        let cpu_us = duration_to_us(dur);
+        if let Some(entry) = self.cpu_metrics.get_mut(&keyspace_id) {
+            entry.cpu_us += cpu_us;
+            entry.last_updated_at = now;
+        } else {
+            self.cpu_metrics.insert(
+                keyspace_id,
+                KeyspaceCpuCounter {
+                    cpu_us,
+                    last_updated_at: now,
+                },
+            );
+        }
+        self.maybe_flush_metrics(now);
+    }
+
+    #[inline]
+    fn maybe_flush_metrics(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_flush_time) >= Self::FLUSH_METRICS_DUR {
+            let mut usages = Vec::with_capacity(self.cpu_metrics.len());
+            self.cpu_metrics.retain(|keyspace_id, metric| {
+                if metric.cpu_us > 0 {
+                    usages.push((*keyspace_id, metric.cpu_us));
+                    metric.cpu_us = 0;
+                }
+                now.saturating_duration_since(metric.last_updated_at)
+                    <= Self::EVICT_LOCAL_METRICS_IDLE_DUR
+            });
+            report_keyspace_cpu_time(usages);
+            self.cpu_metrics.shrink_to_fit();
+            self.last_flush_time = now;
+        }
     }
 }
 

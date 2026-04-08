@@ -30,6 +30,8 @@ pub mod dag;
 mod endpoint;
 mod error;
 mod interceptors;
+mod keyspace_cpu;
+pub use keyspace_cpu::register_keyspace_cpu_metric;
 pub(crate) mod metrics;
 pub mod readpool_impl;
 pub mod remote_dispatcher;
