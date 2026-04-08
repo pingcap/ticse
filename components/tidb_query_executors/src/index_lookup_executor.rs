@@ -130,6 +130,8 @@ pub struct BuildIndexLookUpExecutorOptions<Src, Accessor> {
     pub table_scan_child_index: usize,
     /// Optional limiter applied to table scan batches.
     pub scan_limiter: Option<Arc<dyn ScanLimiter>>,
+    /// Keyspace prefix to prepend to keys for table lookup in API V2.
+    pub keyspace_prefix: Vec<u8>,
 }
 
 #[inline]
@@ -149,6 +151,7 @@ pub fn build_index_lookup_executor<
         intermediate_channel_index,
         table_scan_child_index,
         scan_limiter,
+        keyspace_prefix,
     }: BuildIndexLookUpExecutorOptions<Src, Accessor>,
 ) -> Result<impl BatchExecutor<StorageStats = S::Statistics>> {
     if index_lookup.get_keep_order() {
@@ -185,6 +188,7 @@ pub fn build_index_lookup_executor<
                     handle_types,
                     handle_offsets,
                 },
+                keyspace_prefix,
             )
         }),
         intermediate_channel_index,
@@ -612,6 +616,9 @@ where
     table_id: i64,
     accessor: Accessor,
     index_layout: IndexLayout,
+    /// Keyspace prefix bytes to prepend to keys built by `encode_row_key` /
+    /// `encode_point_range_end`. Empty in API V1; non-empty in API V2.
+    keyspace_prefix: Vec<u8>,
     _phantom: std::marker::PhantomData<Handle>,
 }
 
@@ -621,11 +628,17 @@ where
     Handle: RowHandle,
 {
     #[inline]
-    pub fn new(table_id: i64, accessor: Accessor, index_layout: IndexLayout) -> Self {
+    pub fn new(
+        table_id: i64,
+        accessor: Accessor,
+        index_layout: IndexLayout,
+        keyspace_prefix: Vec<u8>,
+    ) -> Self {
         AccessorTableTaskIterBuilder {
             table_id,
             accessor,
             index_layout,
+            keyspace_prefix,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -662,6 +675,7 @@ where
             self.accessor.clone(),
             &self.index_layout,
             results,
+            self.keyspace_prefix.clone(),
         )
     }
 }
@@ -732,6 +746,8 @@ pub struct AccessorTableTaskIterator<Accessor, Handle> {
     // The rows that are failed to find regions.
     // Layout: result_index => { physical_row_index => () }
     left_rows: Vec<Option<HashSet<usize>>>,
+    // Keyspace prefix for API V2. Empty in V1.
+    keyspace_prefix: Vec<u8>,
 }
 
 impl<Accessor, Handle> AccessorTableTaskIterator<Accessor, Handle>
@@ -745,6 +761,7 @@ where
         accessor: Accessor,
         index_layout: &IndexLayout,
         mut results: Vec<BatchExecuteResult>,
+        keyspace_prefix: Vec<u8>,
     ) -> Result<Self> {
         let mut handles = Vec::with_capacity(results.len());
         let mut orders = vec![];
@@ -798,6 +815,7 @@ where
             handle_orders: orders,
             cursor_in_handle_orders: 0,
             left_rows: vec![],
+            keyspace_prefix,
         })
     }
 
@@ -828,6 +846,15 @@ where
         range
     }
 
+    fn with_keyspace_prefix(&self, mut key: Vec<u8>) -> Vec<u8> {
+        if self.keyspace_prefix.is_empty() {
+            return key;
+        }
+        key.extend_from_slice(&self.keyspace_prefix);
+        key.rotate_right(self.keyspace_prefix.len());
+        key
+    }
+
     #[inline]
     fn is_key_before_region_end(key: &[u8], region_end: &[u8]) -> bool {
         region_end.is_empty() || Key::from_raw(key).into_encoded().as_slice() < region_end
@@ -852,7 +879,7 @@ where
         >,
     > {
         let handle = self.get_handle_with_order_index(order_index);
-        let key = handle.encode_row_key(self.table_id);
+        let key = self.with_keyspace_prefix(handle.encode_row_key(self.table_id));
         let result = self
             .accessor
             .find_region_by_key(Key::from_raw(&key).as_encoded())
@@ -873,7 +900,10 @@ where
         Ok(Left((
             region,
             handle,
-            Self::new_key_range(key, handle.encode_point_range_end(self.table_id)),
+            Self::new_key_range(
+                key,
+                self.with_keyspace_prefix(handle.encode_point_range_end(self.table_id)),
+            ),
         )))
     }
 
@@ -915,13 +945,14 @@ where
 
         for i in self.cursor_in_handle_orders + 1..self.handle_orders.len() {
             let handle = self.get_handle_with_order_index(i);
-            let key = handle.encode_row_key(self.table_id);
+            let key = self.with_keyspace_prefix(handle.encode_row_key(self.table_id));
             if !Self::is_key_before_region_end(&key, end_exclusive) {
                 break;
             }
 
             if region.is_some() {
-                let point_range_end = handle.encode_point_range_end(self.table_id);
+                let point_range_end =
+                    self.with_keyspace_prefix(handle.encode_point_range_end(self.table_id));
                 if handle.is_next_of(previous_handle) {
                     key_ranges.last_mut().unwrap().end = point_range_end;
                 } else {
@@ -1172,6 +1203,7 @@ pub mod tests {
             TEST_TABLE_ID,
             accessor,
             index_layout,
+            vec![],
         )
         .build_iterator(&mut EvalContext::default(), results)
         .unwrap()
@@ -2570,5 +2602,41 @@ pub mod tests {
         let summary = stats.summary_per_executor[index_lookup.table_scan_child_index];
         assert_eq!(7, summary.num_produced_rows);
         assert_eq!(2, summary.num_iterations);
+    }
+
+    #[test]
+    fn test_with_keyspace_prefix_empty() {
+        let iter = build_table_task_iter(
+            MockRegionStorageAccessor::Data(vec![]),
+            IndexLayout {
+                handle_types: vec![FieldTypeTp::Long.into()],
+                handle_offsets: vec![0],
+            },
+            vec![],
+        );
+        // V1: empty prefix, key unchanged
+        let key = encode_row_key(TEST_TABLE_ID, 1);
+        assert_eq!(iter.with_keyspace_prefix(key.clone()), key);
+    }
+
+    #[test]
+    fn test_with_keyspace_prefix_non_empty() {
+        let prefix = vec![b'r', 0, 0, 7];
+        let builder = AccessorTableTaskIterBuilder::<MockRegionStorageAccessor, IntHandle>::new(
+            TEST_TABLE_ID,
+            MockRegionStorageAccessor::Data(vec![]),
+            IndexLayout {
+                handle_types: vec![FieldTypeTp::Long.into()],
+                handle_offsets: vec![0],
+            },
+            prefix.clone(),
+        );
+        let iter = builder
+            .build_iterator(&mut EvalContext::default(), vec![])
+            .unwrap();
+        let key = encode_row_key(TEST_TABLE_ID, 1);
+        let prefixed = iter.with_keyspace_prefix(key.clone());
+        assert_eq!(&prefixed[..prefix.len()], &prefix[..]);
+        assert_eq!(&prefixed[prefix.len()..], &key[..]);
     }
 }
