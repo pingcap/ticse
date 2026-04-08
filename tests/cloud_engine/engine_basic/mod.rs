@@ -332,58 +332,6 @@ fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_when_all_candida
 }
 
 #[test]
-fn test_cloud_reader_find_extra_cf_conflict_record_prioritizes_self_rollback() {
-    test_util::init_log_for_test();
-    let (mut cluster, mut client, node_id) = new_cloud_reader_test_cluster();
-    let key = i_to_key(14);
-
-    let rollback_start_ts = client.get_ts();
-    let rollback_muts = single_key_txn_mutations(&key, &i_to_val(14), Op::Put);
-    client
-        .kv_prewrite_with_retry(
-            rollback_muts.primary(),
-            None,
-            rollback_muts.clone(),
-            rollback_start_ts,
-        )
-        .unwrap();
-    client
-        .kv_rollback(rollback_muts, rollback_start_ts)
-        .unwrap();
-
-    let conflict_start_ts = client.get_ts();
-    let conflict_muts = single_key_txn_mutations(&key, &[], Op::Lock);
-    client
-        .kv_prewrite_with_retry(
-            conflict_muts.primary(),
-            None,
-            conflict_muts.clone(),
-            conflict_start_ts,
-        )
-        .unwrap();
-    let conflict_commit_ts = client.get_ts();
-    client
-        .kv_commit(conflict_muts, conflict_start_ts, conflict_commit_ts, false)
-        .unwrap();
-
-    let snapshot = snapshot_for_key(&cluster, &mut client, node_id, &key);
-    let mut reader = CloudReader::new_with_pruning_enabled(snapshot, false, true);
-    let user_meta = reader
-        .find_extra_cf_conflict_record(
-            &Key::from_raw(&key),
-            rollback_start_ts,
-            (conflict_commit_ts.into_inner() - 1).into(),
-        )
-        .unwrap()
-        .expect("self rollback should win over newer conflict");
-
-    assert_eq!(user_meta.start_ts, rollback_start_ts.into_inner());
-    assert_eq!(user_meta.commit_ts, 0);
-    assert!(user_meta.is_rollback());
-    cluster.stop();
-}
-
-#[test]
 fn test_cloud_reader_find_extra_cf_conflict_record_returns_none_for_exact_non_rollback_on_self_rollback_check()
  {
     test_util::init_log_for_test();

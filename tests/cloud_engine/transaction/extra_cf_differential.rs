@@ -168,9 +168,11 @@ fn should_continue_extra_cf_fuzz(
 
 fn extra_cf_fuzz_duration_from_env(env_var: &str) -> Option<Duration> {
     match std::env::var(env_var) {
-        Ok(value) => Some(Duration::from(value.parse::<ReadableDuration>().unwrap_or_else(
-            |err| panic!("invalid {}={value:?}: {}", env_var, err),
-        ))),
+        Ok(value) => Some(Duration::from(
+            value
+                .parse::<ReadableDuration>()
+                .unwrap_or_else(|err| panic!("invalid {}={value:?}: {}", env_var, err)),
+        )),
         Err(std::env::VarError::NotPresent) => None,
         Err(err) => panic!("failed to read {}: {}", env_var, err),
     }

@@ -21,6 +21,8 @@ pub(crate) const KEY_PREFIX: &str = "x123";
 const FEW_VERSION_COUNT: usize = 4;
 const LONG_HISTORY_OLD_VERSIONS: usize = 1 << 16;
 const LONG_HISTORY_TAIL_VERSIONS: usize = 64;
+const LOCK_CHAIN_OLD_VERSIONS: usize = 512;
+const LOCK_CHAIN_TAIL_VERSIONS: usize = 32;
 const BATCH_KEY_COUNT: usize = 64;
 const BATCH_HISTORY_VERSIONS: usize = 64;
 
@@ -79,11 +81,37 @@ pub(crate) fn build_single_key_cases() -> Vec<SingleKeyBenchCase> {
     ]
 }
 
+pub(crate) fn build_strategy_cases() -> Vec<SingleKeyBenchCase> {
+    vec![
+        build_few_versions_case(),
+        build_lock_chain_no_conflict_case(),
+        build_pessimistic_stale_start_ts_case(),
+    ]
+}
+
 pub(crate) fn build_batch_cases() -> Vec<BatchBenchCase> {
     vec![build_sorted_batch_case()]
 }
 
 pub(crate) fn bench_single_key_case(b: &mut Bencher<'_>, case: &SingleKeyBenchCase, mode: Mode) {
+    b.iter_batched(
+        || CloudReader::new_with_pruning_enabled(case.snap.clone(), false, mode.pruning_enabled),
+        |mut reader| {
+            let result = reader
+                .find_extra_cf_conflict_record(&case.key, case.probe_start_ts, case.threshold)
+                .unwrap();
+            assert_eq!(result.is_some(), case.expect_conflict, "case={}", case.name);
+            black_box(result);
+        },
+        BatchSize::SmallInput,
+    );
+}
+
+pub(crate) fn bench_single_key_strategy(
+    b: &mut Bencher<'_>,
+    case: &SingleKeyBenchCase,
+    mode: Mode,
+) {
     b.iter_batched(
         || CloudReader::new_with_pruning_enabled(case.snap.clone(), false, mode.pruning_enabled),
         |mut reader| {
@@ -183,6 +211,75 @@ fn build_recent_conflict_case() -> SingleKeyBenchCase {
     }
 }
 
+fn build_lock_chain_no_conflict_case() -> SingleKeyBenchCase {
+    let fixture = build_long_history_fixture_params(
+        4,
+        "lock_chain_no_conflict",
+        LOCK_CHAIN_OLD_VERSIONS,
+        LOCK_CHAIN_TAIL_VERSIONS,
+    );
+    SingleKeyBenchCase {
+        name: "lock_chain_no_conflict",
+        preflight: fixture.preflight,
+        snap: fixture.snap,
+        key: fixture.key,
+        probe_start_ts: fixture.probe_start_ts,
+        threshold: fixture.max_commit_ts,
+        expect_conflict: false,
+        _cluster: fixture.cluster,
+    }
+}
+
+/// Simulates a pessimistic transaction where for_update_ts >> start_ts.
+///
+/// The probe uses an old start_ts (captured before old history is written)
+/// but a recent threshold (= max_commit_ts, acting as for_update_ts).
+/// This gap is large enough to trigger the two-step fallback in the
+/// heuristic, so the benchmark shows both strategies converge.
+fn build_pessimistic_stale_start_ts_case() -> SingleKeyBenchCase {
+    let (cluster, mut client, node_id) = new_cluster();
+    let raw_key = i_to_key(5);
+    let region_id = client.get_region_id(&raw_key);
+
+    // Capture start_ts BEFORE writing history — simulates a long-lived
+    // pessimistic transaction that started early.
+    let stale_start_ts = client.get_ts();
+
+    for _ in 0..LOCK_CHAIN_OLD_VERSIONS {
+        commit_lock_record(&mut client, &raw_key);
+    }
+
+    wait_for_extra_cf_stable(&cluster, node_id, region_id, "pessimistic_stale");
+
+    let mut max_commit_ts = TimeStamp::zero();
+    for _ in 0..LOCK_CHAIN_TAIL_VERSIONS {
+        max_commit_ts = commit_lock_record(&mut client, &raw_key);
+    }
+
+    let snap = cluster
+        .get_kvengine(node_id)
+        .get_snap_access(region_id)
+        .unwrap();
+    let preflight = format_case_layout(
+        "pessimistic_stale",
+        &snap,
+        region_id,
+        &raw_key,
+        max_commit_ts,
+    );
+
+    SingleKeyBenchCase {
+        name: "pessimistic_stale_start_ts",
+        preflight,
+        snap,
+        key: Key::from_raw(&raw_key),
+        probe_start_ts: stale_start_ts,
+        threshold: max_commit_ts,
+        expect_conflict: false,
+        _cluster: cluster,
+    }
+}
+
 fn build_sorted_batch_case() -> BatchBenchCase {
     let (cluster, mut client, node_id) = new_cluster();
     let raw_keys = (0..BATCH_KEY_COUNT)
@@ -227,18 +324,32 @@ fn build_sorted_batch_case() -> BatchBenchCase {
 }
 
 fn build_long_history_fixture(key_idx: usize, label: &'static str) -> LongHistoryFixture {
+    build_long_history_fixture_params(
+        key_idx,
+        label,
+        LONG_HISTORY_OLD_VERSIONS,
+        LONG_HISTORY_TAIL_VERSIONS,
+    )
+}
+
+fn build_long_history_fixture_params(
+    key_idx: usize,
+    label: &'static str,
+    old_versions: usize,
+    tail_versions: usize,
+) -> LongHistoryFixture {
     let (cluster, mut client, node_id) = new_cluster();
     let raw_key = i_to_key(key_idx);
     let region_id = client.get_region_id(&raw_key);
 
-    for _ in 0..LONG_HISTORY_OLD_VERSIONS {
+    for _ in 0..old_versions {
         commit_lock_record(&mut client, &raw_key);
     }
 
     wait_for_extra_cf_stable(&cluster, node_id, region_id, label);
 
     let mut max_commit_ts = TimeStamp::zero();
-    for _ in 0..LONG_HISTORY_TAIL_VERSIONS {
+    for _ in 0..tail_versions {
         max_commit_ts = commit_lock_record(&mut client, &raw_key);
     }
 
@@ -347,6 +458,8 @@ fn format_case_layout(
     if label.contains("long_history")
         || label.contains("sorted_batch")
         || label.contains("recent_conflict")
+        || label.contains("lock_chain")
+        || label.contains("pessimistic_stale")
     {
         assert!(
             prune_stats.candidate_stables > 0 || prune_stats.candidate_l0s > 0,

@@ -60,6 +60,21 @@ pub(crate) struct LockSourceProbe {
     pub lock: Option<Lock>,
 }
 
+/// Parameters for EXTRA_CF conflict scanning. Separates pruning threshold
+/// (which datasets to include) from conflict threshold (which entries are
+/// conflicts) to support the unified scan strategy where these differ.
+struct ScanParams {
+    /// Threshold for dataset-level pruning: skip datasets with max_ts <=
+    /// this value.
+    pruning_threshold: TimeStamp,
+    /// Threshold for conflict detection: entries with commit_ts > this value
+    /// are conflicts.
+    conflict_threshold: TimeStamp,
+    /// When set, also detect self-rollback entries matching this start_ts
+    /// during the scan. When `None`, self-rollback is handled separately.
+    detect_self_rollback: Option<TimeStamp>,
+}
+
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
     fill_cache: bool,
@@ -118,9 +133,9 @@ impl CloudReader {
             .observe(entries as f64);
     }
 
-    fn observe_extra_cf_conflict_check(mode: &str, outcome: &str) {
+    fn observe_extra_cf_conflict_check(mode: &str, strategy: &str, outcome: &str) {
         EXTRA_CF_CONFLICT_CHECK_COUNTER
-            .with_label_values(&[mode, outcome])
+            .with_label_values(&[mode, strategy, outcome])
             .inc();
     }
 
@@ -240,12 +255,27 @@ impl CloudReader {
         }
     }
 
-    /// Find transaction status records using optimal strategy based on search
-    /// criteria.
+    /// If the physical time gap between `max_allowed_write` and `start_ts`
+    /// exceeds this threshold, fall back to the two-step approach (point GET +
+    /// scan with `max_allowed_write` as threshold) instead of the unified scan
+    /// (scan with `start_ts - 1` as threshold).
+    ///
+    /// Rationale: the unified scan uses a lower pruning threshold (`start_ts -
+    /// 1`) which retains more datasets. When the gap is large (e.g. pessimistic
+    /// transactions with many for_update_ts bumps), the extra datasets can make
+    /// the scan significantly slower, outweighing the saved point GET.
+    const UNIFIED_SCAN_MAX_PHYSICAL_GAP_MS: u64 = 1000;
+
     /// Check for write conflicts in EXTRA_CF.
     /// Returns the first conflict found (either self-rollback or newer write).
-    /// Always checks for self-rollback first (ExactMatch) before checking newer
-    /// writes.
+    ///
+    /// Uses a heuristic to choose between two strategies:
+    /// - **Unified scan** (when `max_allowed_write` is close to `start_ts`):
+    ///   single scan with `threshold = start_ts - 1`, detecting self-rollback
+    ///   inline. Saves one point GET in the common no-conflict path.
+    /// - **Two-step** (when `max_allowed_write >> start_ts`): separate point
+    ///   GET for self-rollback, then scan with `threshold = max_allowed_write`
+    ///   for better pruning.
     ///
     /// # Parameters
     /// - `start_ts`: The start_ts of the transaction to be checked for
@@ -258,6 +288,24 @@ impl CloudReader {
         start_ts: TimeStamp,
         max_allowed_write: TimeStamp,
     ) -> Result<Option<UserMeta>> {
+        let physical_gap = max_allowed_write
+            .physical()
+            .saturating_sub(start_ts.physical());
+        if physical_gap <= Self::UNIFIED_SCAN_MAX_PHYSICAL_GAP_MS {
+            self.find_extra_cf_conflict_unified(key, start_ts, max_allowed_write)
+        } else {
+            self.find_extra_cf_conflict_two_step(key, start_ts, max_allowed_write)
+        }
+    }
+
+    /// Two-step strategy: point GET for self-rollback, then scan with
+    /// `max_allowed_write` as the pruning/conflict threshold.
+    fn find_extra_cf_conflict_two_step(
+        &mut self,
+        key: &Key,
+        start_ts: TimeStamp,
+        max_allowed_write: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
         if let Some(user_meta) = self.check_self_rollback(key, start_ts)? {
             Self::observe_extra_cf_conflict_check(
                 if self.extra_cf_pruning_enabled {
@@ -265,6 +313,7 @@ impl CloudReader {
                 } else {
                     "legacy"
                 },
+                "two_step",
                 "self_rollback",
             );
             return Ok(Some(user_meta));
@@ -275,17 +324,21 @@ impl CloudReader {
         } else {
             "legacy"
         };
+        let params = ScanParams {
+            pruning_threshold: max_allowed_write,
+            conflict_threshold: max_allowed_write,
+            detect_self_rollback: None,
+        };
         let result = if self.extra_cf_pruning_enabled {
-            self.scan_extra_cf_for_write_conflict_pruned(key, max_allowed_write, true)?
+            self.scan_extra_cf_for_write_conflict_pruned(key, &params, true)?
         } else {
-            self.scan_extra_cf_for_write_conflict_full(key, max_allowed_write, true)?
+            self.scan_extra_cf_for_write_conflict_full(key, &params, true)?
         };
 
         #[cfg(any(test, feature = "testexport"))]
         if extra_cf_shadow_validate_enabled() {
-            let full = self.scan_extra_cf_for_write_conflict_full(key, max_allowed_write, false)?;
-            let pruned =
-                self.scan_extra_cf_for_write_conflict_pruned(key, max_allowed_write, false)?;
+            let full = self.scan_extra_cf_for_write_conflict_full(key, &params, false)?;
+            let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, &params, false)?;
             if pruned.is_none() && full.is_some() {
                 panic!(
                     "EXTRA_CF shadow validation found false negative: pruned={:?}, full={:?}",
@@ -302,12 +355,69 @@ impl CloudReader {
 
         Self::observe_extra_cf_conflict_check(
             mode,
+            "two_step",
             if result.is_some() {
                 "write_conflict"
             } else {
                 "no_conflict"
             },
         );
+        Ok(result)
+    }
+
+    /// Unified strategy: single scan with `start_ts - 1` as the pruning
+    /// threshold, detecting both self-rollback and write conflicts inline.
+    ///
+    /// Note: `start_ts - 1` is used for dataset pruning, but the conflict
+    /// condition still checks `commit_ts > max_allowed_write` to preserve
+    /// correct semantics.
+    fn find_extra_cf_conflict_unified(
+        &mut self,
+        key: &Key,
+        start_ts: TimeStamp,
+        max_allowed_write: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        let pruning_threshold = start_ts.prev();
+        let mode = if self.extra_cf_pruning_enabled {
+            "pruned"
+        } else {
+            "legacy"
+        };
+        let params = ScanParams {
+            pruning_threshold,
+            conflict_threshold: max_allowed_write,
+            detect_self_rollback: Some(start_ts),
+        };
+        let result = if self.extra_cf_pruning_enabled {
+            self.scan_extra_cf_for_write_conflict_pruned(key, &params, true)?
+        } else {
+            self.scan_extra_cf_for_write_conflict_full(key, &params, true)?
+        };
+
+        #[cfg(any(test, feature = "testexport"))]
+        if extra_cf_shadow_validate_enabled() {
+            let full = self.scan_extra_cf_for_write_conflict_full(key, &params, false)?;
+            let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, &params, false)?;
+            if pruned.is_none() && full.is_some() {
+                panic!(
+                    "EXTRA_CF unified shadow validation found false negative: pruned={:?}, full={:?}",
+                    pruned, full
+                );
+            }
+            if pruned.is_some() && full.is_none() {
+                warn!(
+                    "EXTRA_CF unified shadow validation found false positive: pruned={:?}, full={:?}",
+                    pruned, full
+                );
+            }
+        }
+
+        let outcome = match &result {
+            Some(um) if um.is_rollback() => "self_rollback",
+            Some(_) => "write_conflict",
+            None => "no_conflict",
+        };
+        Self::observe_extra_cf_conflict_check(mode, "unified", outcome);
         Ok(result)
     }
 
@@ -335,19 +445,17 @@ impl CloudReader {
     /// dataset pruning. Kept explicit for future shadow validation and
     /// fallback.
     ///
-    /// Does NOT check self-rollback — the caller is expected to handle that
-    /// separately before invoking this method (same as `_pruned`).
-    ///
     /// Note: uses `SnapAccess::new_iterator` (outer-key API), so `key()` and
     /// `starts_with` operate on outer keys directly — unlike `_pruned` which
     /// operates on inner keys via the lower-level `table::Iterator`.
     fn scan_extra_cf_for_write_conflict_full(
         &mut self,
         key: &Key,
-        threshold: TimeStamp,
+        params: &ScanParams,
         observe_metrics: bool,
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
+        let conflict_threshold = params.conflict_threshold.into_inner();
         // High-level iterator: keys are outer keys (no inner-key prefix).
         let mut extra_iter =
             self.snapshot
@@ -376,7 +484,15 @@ impl CloudReader {
             }
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
-            if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
+            if let Some(self_start_ts) = params.detect_self_rollback {
+                if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
+                    if observe_metrics {
+                        Self::observe_extra_cf_scan_examined_entries("legacy", iterations);
+                    }
+                    return Ok(Some(um));
+                }
+            }
+            if !um.is_rollback() && um.commit_ts > conflict_threshold {
                 if observe_metrics {
                     Self::observe_extra_cf_scan_examined_entries("legacy", iterations);
                 }
@@ -395,15 +511,16 @@ impl CloudReader {
     fn scan_extra_cf_for_write_conflict_pruned(
         &mut self,
         key: &Key,
-        threshold: TimeStamp,
+        params: &ScanParams,
         observe_metrics: bool,
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
         let raw_inner_key = InnerKey::from_outer_key(&raw_key);
+        let conflict_threshold = params.conflict_threshold.into_inner();
         let mut prune_stats = kvengine::read::TsFilterStats::default();
         let mut extra_iter = self.snapshot.build_pruned_extra_cf_iter(
             &raw_key,
-            threshold.into_inner(),
+            params.pruning_threshold.into_inner(),
             self.fill_cache,
             &mut prune_stats,
         );
@@ -421,12 +538,10 @@ impl CloudReader {
         }
 
         let mut iterations = 0usize;
-        // Raw keys can interleave in the EXTRA CF.
-        // This loop handles it well by checking the prefix and the length match.
         // NOTE: raw keys in EXTRA CF must not interleave. This depends on the
-        // property that all TiDB keys are mem-comparable, i.e. their order won't change
-        // when appending a ts. In other words, no key can be a prefix of
-        // another key.
+        // property that all TiDB keys are mem-comparable, i.e. their order
+        // won't change when appending a ts. In other words, no key can be a
+        // prefix of another key.
         while extra_iter.valid() && extra_iter.key().starts_with(raw_inner_key.deref()) {
             iterations += 1;
             // Protective check: find a key prefixed by raw_key with wrong
@@ -449,7 +564,15 @@ impl CloudReader {
 
             let um = UserMeta::from_slice(extra_iter.value().user_meta());
 
-            if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
+            if let Some(self_start_ts) = params.detect_self_rollback {
+                if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
+                    if observe_metrics {
+                        Self::observe_extra_cf_scan_examined_entries("pruned", iterations);
+                    }
+                    return Ok(Some(um));
+                }
+            }
+            if !um.is_rollback() && um.commit_ts > conflict_threshold {
                 if observe_metrics {
                     Self::observe_extra_cf_scan_examined_entries("pruned", iterations);
                 }

@@ -137,8 +137,8 @@ lazy_static! {
     .unwrap();
     pub static ref EXTRA_CF_CONFLICT_CHECK_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_storage_extra_cf_conflict_check_total",
-        "Total EXTRA_CF conflict checks by scan mode and outcome",
-        &["mode", "outcome"]
+        "Total EXTRA_CF conflict checks by scan mode, strategy and outcome",
+        &["mode", "strategy", "outcome"]
     )
     .unwrap();
     pub static ref EXTRA_CF_PRUNING_DATASETS_COUNTER: IntCounterVec = register_int_counter_vec!(
