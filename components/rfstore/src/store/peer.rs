@@ -2992,8 +2992,9 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        let Some(_) = ctx.kv() else {
-            // kv is none, we don't need to load txn file.
+        if ctx.kv().is_none() {
+            // Restore and merged-engine preprocess intentionally skip online
+            // txn-file preparation because kvengine is unavailable here.
             return Ok(());
         };
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
