@@ -1378,12 +1378,15 @@ fn test_get_access_details() {
 }
 
 #[test]
-fn test_build_pruned_extra_cf_iters_prunes_writable_memtable() {
+fn test_build_pruned_extra_cf_iters_never_prunes_writable_memtable() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     let raw_key = b"extra-prune-key";
 
+    // The writable memtable (index 0) has data_max_ts below the threshold,
+    // but it must NOT be pruned because data_max_ts may lag behind actual
+    // entry versions during concurrent writes.
     let writable = CfTable::new();
     put_extra_cf_memtable_record(&writable, raw_key, 20, 20);
 
@@ -1401,10 +1404,10 @@ fn test_build_pruned_extra_cf_iters_prunes_writable_memtable() {
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, 30, true, &mut stats);
 
     assert_eq!(stats.candidate_memtables, 1);
-    assert_eq!(stats.pruned_memtables_by_max_ts, 1);
-    assert_eq!(stats.surviving_memtables, 0);
+    assert_eq!(stats.pruned_memtables_by_max_ts, 0);
+    assert_eq!(stats.surviving_memtables, 1);
     iter.seek(InnerKey::from_inner_buf(raw_key));
-    assert!(!iter.valid());
+    assert!(iter.valid());
 }
 
 #[test]
@@ -1414,12 +1417,17 @@ fn test_build_pruned_extra_cf_iters_uses_per_cf_memtable_max_ts() {
     let shard = engine.get_shard(1).unwrap();
     let raw_key = b"extra-prune-key";
 
+    // Use a frozen memtable (index 1) so the pruning check is exercised.
+    // WRITE_CF data_max_ts (500) is above threshold, but EXTRA_CF (100) is
+    // below — the pruning helper must use per-CF max_ts, not the cross-CF
+    // aggregate.
     let writable = CfTable::new();
-    put_extra_cf_memtable_record(&writable, raw_key, 100, 100);
-    put_write_cf_memtable_record(&writable, b"write-only-key", 200, 500);
+    let frozen = CfTable::new();
+    put_extra_cf_memtable_record(&frozen, raw_key, 100, 100);
+    put_write_cf_memtable_record(&frozen, b"write-only-key", 200, 500);
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_mem_tbls(vec![writable]);
+    builder.set_mem_tbls(vec![writable, frozen]);
     builder.set_cfs([
         ShardCf::new(WRITE_CF),
         ShardCf::new(LOCK_CF),
@@ -1499,7 +1507,8 @@ fn test_build_pruned_extra_cf_iters_keeps_stable_source_when_max_ts_equals_thres
     let raw_key = b"extra-prune-key";
 
     let writable = CfTable::new();
-    put_extra_cf_memtable_record(&writable, raw_key, 30, 30);
+    let frozen = CfTable::new();
+    put_extra_cf_memtable_record(&frozen, raw_key, 30, 30);
 
     let l0_tbl = new_extra_cf_l0_table(&engine, 7101, raw_key, &[(30, 30)]);
     let stable_tbl = new_extra_cf_table(&engine, 7102, raw_key, &[(30, 30)]);
@@ -1508,7 +1517,7 @@ fn test_build_pruned_extra_cf_iters_keeps_stable_source_when_max_ts_equals_thres
     extra_cf_builder.add_table(stable_tbl, 1);
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_mem_tbls(vec![writable]);
+    builder.set_mem_tbls(vec![writable, frozen]);
     builder.set_l0_tbls(vec![l0_tbl]);
     builder.set_cfs([
         ShardCf::new(WRITE_CF),
@@ -1542,7 +1551,8 @@ fn test_build_pruned_extra_cf_iters_keeps_only_l0_survivor_above_threshold() {
     let raw_key = b"extra-prune-key";
 
     let writable = CfTable::new();
-    put_extra_cf_memtable_record(&writable, raw_key, 250, 250);
+    let frozen = CfTable::new();
+    put_extra_cf_memtable_record(&frozen, raw_key, 250, 250);
 
     let l0_tbl = new_extra_cf_l0_table(&engine, 7201, raw_key, &[(251, 251)]);
     let stable_tbl = new_extra_cf_table(&engine, 7202, raw_key, &[(249, 249)]);
@@ -1551,7 +1561,7 @@ fn test_build_pruned_extra_cf_iters_keeps_only_l0_survivor_above_threshold() {
     extra_cf_builder.add_table(stable_tbl, 1);
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_mem_tbls(vec![writable]);
+    builder.set_mem_tbls(vec![writable, frozen]);
     builder.set_l0_tbls(vec![l0_tbl]);
     builder.set_cfs([
         ShardCf::new(WRITE_CF),
@@ -1628,7 +1638,8 @@ fn test_build_pruned_extra_cf_iters_keeps_only_stable_survivor_above_threshold()
     let raw_key = b"extra-prune-key";
 
     let writable = CfTable::new();
-    put_extra_cf_memtable_record(&writable, raw_key, 250, 250);
+    let frozen = CfTable::new();
+    put_extra_cf_memtable_record(&frozen, raw_key, 250, 250);
 
     let l0_tbl = new_extra_cf_l0_table(&engine, 7301, raw_key, &[(250, 250)]);
     let stable_tbl = new_extra_cf_table(&engine, 7302, raw_key, &[(251, 251)]);
@@ -1637,7 +1648,7 @@ fn test_build_pruned_extra_cf_iters_keeps_only_stable_survivor_above_threshold()
     extra_cf_builder.add_table(stable_tbl, 1);
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_mem_tbls(vec![writable]);
+    builder.set_mem_tbls(vec![writable, frozen]);
     builder.set_l0_tbls(vec![l0_tbl]);
     builder.set_cfs([
         ShardCf::new(WRITE_CF),
