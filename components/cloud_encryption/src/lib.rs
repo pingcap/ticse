@@ -747,26 +747,31 @@ impl EncryptionKeyManager {
         }
     }
 
-    // Records the best-effort signal for future new-keyspace admission. If a
-    // different signal is already present, warn and keep going.
+    // Records the best-effort signal for future new-keyspace admission.
+    // Metadata wins if both modes are observed so the final latch does not
+    // depend on shard load order.
     pub fn set_mode_if_unset(&self, next: EncryptionMethod) {
-        let current_mode = {
-            let mut mode = self.mode.lock().unwrap();
-            match *mode {
-                Some(current_mode) => current_mode,
-                None => {
-                    *mode = Some(next);
-                    return;
-                }
+        let mut mode = self.mode.lock().unwrap();
+        match *mode {
+            None => {
+                *mode = Some(next);
             }
-        };
-
-        if current_mode != next {
-            log::warn!(
-                "incoming encryption mode does not match current process mode, continuing: current_mode={:?}, incoming_mode={:?}",
-                current_mode,
-                next
-            );
+            Some(EncryptionMethod::Legacy) if next == EncryptionMethod::Metadata => {
+                log::warn!(
+                    "incoming metadata encryption mode overrides current legacy process mode, current_mode={:?}, incoming_mode={:?}",
+                    EncryptionMethod::Legacy,
+                    next,
+                );
+                *mode = Some(next);
+            }
+            Some(current_mode) if current_mode != next => {
+                log::warn!(
+                    "incoming encryption mode does not match current process mode, continuing: current_mode={:?}, incoming_mode={:?}",
+                    current_mode,
+                    next
+                );
+            }
+            Some(_) => {}
         }
     }
 
@@ -1391,11 +1396,16 @@ mod tests {
     }
 
     #[test]
-    fn test_encryption_key_manager_keeps_first_mode() {
+    fn test_encryption_key_manager_prefers_metadata_mode() {
         let mgr = EncryptionKeyManager::new();
         mgr.set_mode_if_unset(EncryptionMethod::Legacy);
         mgr.set_mode_if_unset(EncryptionMethod::Metadata);
-        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Legacy));
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
+
+        let mgr = EncryptionKeyManager::new();
+        mgr.set_mode_if_unset(EncryptionMethod::Metadata);
+        mgr.set_mode_if_unset(EncryptionMethod::Legacy);
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
     }
 
     #[test]
