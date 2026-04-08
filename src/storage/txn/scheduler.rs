@@ -2306,7 +2306,7 @@ mod tests {
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
-    use txn_types::{Key, Mutation, TimeStamp};
+    use txn_types::{Key, TimeStamp};
 
     use super::*;
     use crate::{
@@ -2316,7 +2316,7 @@ mod tests {
             RocksEngine, TestEngineBuilder, TxnStatus,
             kv::{Error as KvError, ErrorInner as KvErrorInner},
             lock_manager::{MockLockManager, WaitTimeout},
-            mvcc,
+            mvcc::{self, Mutation},
             test_util::latest_feature_gate,
             txn::{commands, commands::TypedCommand, flow_controller::FlowController, latch::*},
         },
