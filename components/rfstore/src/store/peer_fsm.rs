@@ -291,9 +291,10 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::PrepareTxnFileResult {
                     entry_index,
                     peer_id,
+                    apply_generation,
                     txn_file,
                 } => {
-                    self.on_prepared_txn_file(entry_index, peer_id, txn_file);
+                    self.on_prepared_txn_file(entry_index, peer_id, apply_generation, txn_file);
                 }
                 PeerMsg::RaftlogFetched(fetched) => {
                     self.on_raft_log_fetched(fetched.context, fetched.logs);
@@ -2416,6 +2417,7 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         entry_index: u64,
         peer_id: u64,
+        apply_generation: u64,
         txn_file: kvengine::table::TxnFile,
     ) {
         // Ignore peer_msg from a stale peer.
@@ -2431,6 +2433,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         self.ctx.apply_msgs.msgs.push(ApplyMsg::ResumeTxnFile {
             commit_index: entry_index,
+            apply_generation,
             txn_file,
         });
     }

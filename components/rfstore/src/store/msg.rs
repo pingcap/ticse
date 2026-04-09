@@ -57,6 +57,7 @@ pub enum PeerMsg {
     PrepareTxnFileResult {
         entry_index: u64,
         peer_id: u64,
+        apply_generation: u64,
         txn_file: TxnFile,
     },
     Persisted(PersistReady),
@@ -181,6 +182,7 @@ pub(crate) enum ApplyMsg {
     },
     ResumeTxnFile {
         commit_index: u64,
+        apply_generation: u64,
         txn_file: TxnFile,
     },
     TriggerRefreshShardStates,
@@ -392,6 +394,7 @@ pub struct MsgApplyResult {
 pub struct MsgRegistration {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
+    pub(crate) apply_generation: u64,
     pub(crate) apply_state: RaftApplyState,
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
@@ -403,6 +406,7 @@ impl MsgRegistration {
         Self {
             peer: peer.peer.clone(),
             term: peer.term(),
+            apply_generation: peer.apply_generation,
             apply_state: peer.get_store().apply_state(),
             region: peer.get_store().region().clone(),
             encryption_key: peer.encryption_key.clone(),

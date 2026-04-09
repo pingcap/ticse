@@ -1160,6 +1160,7 @@ fn test_on_prepared_txn_file(#[case] mismatch: bool) {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let mut peer_id = fsm.peer.peer.get_id();
+    let apply_generation = 7;
     if mismatch {
         peer_id += 1;
     }
@@ -1177,16 +1178,18 @@ fn test_on_prepared_txn_file(#[case] mismatch: bool) {
     .unwrap();
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_prepared_txn_file(123, peer_id, txn_file.clone());
+    handler.on_prepared_txn_file(123, peer_id, apply_generation, txn_file.clone());
     if mismatch {
         assert!(raft_ctx.apply_msgs.msgs.is_empty());
     } else {
         match raft_ctx.apply_msgs.msgs.pop() {
             Some(ApplyMsg::ResumeTxnFile {
                 commit_index,
+                apply_generation: resumed_generation,
                 txn_file: resumed_txn_file,
             }) => {
                 assert_eq!(commit_index, 123);
+                assert_eq!(resumed_generation, apply_generation);
                 assert_eq!(resumed_txn_file.start_ts(), txn_file.start_ts());
             }
             other => panic!("unexpected apply msg: {:?}", other),

@@ -607,10 +607,21 @@ Apply phase.
   and clear that state.
 - `handle_prepare_txn_file` prepares txn chunks and materializes a full
   `TxnFile` on the txn-chunk worker pool.
-- `PeerMsg::PrepareTxnFileResult` carries that `TxnFile`, and
-  `ApplyMsg::ResumeTxnFile` forwards it back to the applier.
+- `PeerMsg::PrepareTxnFileResult` and `ApplyMsg::ResumeTxnFile` carry an
+  in-memory `apply_generation` token in addition to peer/log identity.
+- Snapshot-ready re-registration bumps `Peer.apply_generation` before
+  enqueuing `ApplyMsg::Registration`, so async txn-file results from the old
+  applier lifetime can be identified later.
+- Generation validation happens only in the applier. Peer FSM still checks
+  `peer_id`, but it must not reject results by generation because the old
+  applier stays current until registration is actually applied.
 - The applier keeps prepared txn files ordered by raft log index and prunes
-  stale entries on snapshot jumps, re-registration, and destroy.
+  stale entries on snapshot jumps.
+- Re-registration and destroy may bulk-drop the old lifetime's txn-file
+  pending-file tracking, while a stale same-peer cross-generation result only
+  removes pending-file tracking for its exact log index.
+- After generation matches, missing pause entries are still treated as logic
+  bugs; `pick_unpause()` must continue to succeed for same-generation results.
 - `exec_txn_file_ref` writes metadata for primary keys into `EXTRA_CF`.
 - It only attaches the prepared `TxnFile` when the entry reaches the real
   write path, then sets `TXN_FILE_REF` for kvengine.
