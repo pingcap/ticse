@@ -914,7 +914,9 @@ Specific cautions:
 - cloud_worker runtime changes can alter load-shedding behavior.
 - txn-file admission is split between a scheduler fast path and an authoritative
   `TxnFileCommand::process_prewrite` check; preserve same-`start_ts` merge/update
-  semantics and never block cleanup commands for existing txn-file locks.
+  semantics, keep txn-file prewrite flow-controlled, and keep rollback /
+  check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
+  unblocked for existing txn-file locks.
 
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
