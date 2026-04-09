@@ -142,6 +142,8 @@ pub struct LoadDataContext {
     pub dir: PathBuf,
     pub dfs: Arc<dyn dfs::Dfs>,
     pub pd: Arc<dyn PdClient>,
+    // Load-data work runs on detached std::threads. Keep an owned runtime ref
+    // here so the worker thread pool outlives any in-flight task threads.
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,

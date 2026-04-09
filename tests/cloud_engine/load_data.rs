@@ -126,7 +126,7 @@ fn test_load_data() {
         dir: load_data_dir,
         dfs,
         pd: pd_client,
-        runtime,
+        runtime: runtime.clone(),
         master_key,
         encryption_key_manager: cluster
             .get_kvengine(node_ids[0])

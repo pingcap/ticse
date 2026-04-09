@@ -135,7 +135,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
     );
     let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let running_ctl = RunningController::default();
-    let (server, _) = start_server(
+    let (server, ctx) = start_server(
         config,
         config_file_path,
         thread_pool.clone(),
@@ -159,6 +159,18 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             _ = close_rx => {}
         }
     });
+    // Keep one synchronous owner of `Context` until the Hyper server future has
+    // fully exited. `Context` owns managers that in turn own Tokio runtimes.
+    // `shutdown_runtimes!` only closes the top-level worker runtimes if their
+    // `Arc` ownership has already become unique; it cannot prevent a later
+    // async-held `Arc<Context>` from becoming the last owner of a nested
+    // runtime. If that happened on a Hyper task, Tokio would panic with
+    // "Cannot drop a runtime in a context where blocking is not allowed".
+    // Drop `ctx` here, on the caller thread, before shutting down the top-level
+    // worker runtimes.
+    drop(running_ctl);
+    stop_services(&ctx);
+    drop(ctx);
     // Final shutdown sequence for all background tasks (centralized macro)
     shutdown_runtimes!(hyper_runtime, thread_pool);
 }
@@ -268,7 +280,7 @@ fn start_server(
         native_br_data_dir,
         config.clone(),
     ));
-    spawn_br_background_worker(br_manager.clone(), config_file_path);
+    spawn_br_background_worker(br_manager.clone(), config_file_path, running_ctl.handle());
 
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_entries));
 
@@ -448,6 +460,12 @@ fn start_server(
     (ServerFuture::new(server, cop_server_opt), ctx)
 }
 
+fn stop_services(ctx: &Arc<server::Context>) {
+    if let Some(rep_scheduler) = &ctx.replication_scheduler {
+        rep_scheduler.schedule(CdcMsg::Stop);
+    }
+}
+
 fn apply_redact_info_log(security: &SecurityConfig) {
     let redact_info_log = security.redact_info_log.unwrap_or(false);
     log_wrappers::set_redact_info_log(redact_info_log);
@@ -612,33 +630,51 @@ impl CloudWorker {
     }
 
     pub fn shutdown(mut self) {
-        if let Some(ctx) = self.ctx.take() {
-            if let Some(rep_scheduler) = &ctx.replication_scheduler {
-                rep_scheduler.schedule(CdcMsg::Stop);
-            }
-        }
+        self.running_ctl.stop();
         if let Some(handle) = self.svc_handle.take() {
             self.notify.notify_waiters();
             handle.join().unwrap();
         }
+        // Keep one synchronous owner of `Context` until the Hyper service
+        // thread has fully exited. `Context` owns managers such as
+        // `EncryptionKeyManager`, `LoadDataManager`, and `NativeBrManager`,
+        // which in turn own Tokio runtimes. `shutdown_runtimes!` only handles
+        // the top-level runtimes when their `Arc`s are unique; it does not fix
+        // a later async-held `Arc<Context>` becoming the last owner of a nested
+        // runtime. Drop `ctx` here so the final release happens on this
+        // synchronous shutdown path rather than inside a Hyper task.
+        let ctx = self.ctx.take();
+        if let Some(ctx) = ctx.as_ref() {
+            stop_services(ctx);
+        }
+        drop(ctx);
         // Final shutdown sequence for all background tasks (centralized macro)
         shutdown_runtimes!(self.hyper_runtime, self.thread_pool);
     }
 }
 
-fn spawn_br_background_worker(br_manager: Arc<NativeBrManager>, path: Option<PathBuf>) {
+fn spawn_br_background_worker(
+    br_manager: Arc<NativeBrManager>,
+    path: Option<PathBuf>,
+    running: Running,
+) {
     std::thread::Builder::new()
         .name("br-bg-worker".into())
         .spawn_wrapper(move || {
             info!("start br background worker");
-            loop {
+            while running.get() {
                 if let Some(path) = path.as_ref() {
                     update_native_br_config(br_manager.clone(), path.as_path());
                 }
 
                 br_manager.cleanup_expired_restores();
 
-                std::thread::sleep(BACKGROUND_WORKER_INTERVAL);
+                for _ in 0..BACKGROUND_WORKER_INTERVAL.as_secs() {
+                    if !running.get() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
         })
         .unwrap();

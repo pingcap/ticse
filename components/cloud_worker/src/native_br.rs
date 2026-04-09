@@ -682,6 +682,9 @@ pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
     pub s3fs: Arc<S3Fs>,
+    // Native BR restore tasks run on detached std::threads. Keep an owned
+    // runtime ref so the worker thread pool is not shut down while they still
+    // call `block_on` / `spawn` through this context.
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
