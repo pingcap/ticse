@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use cloud_encryption::master_key_encryption_context;
 use hyper::{self, header, Body, Request, Response, StatusCode};
 use kvengine::{dfs, Shard, ENCRYPTION_META_KEY};
 use kvproto::metapb;
@@ -124,6 +125,9 @@ fn validate_master_key_match(
     }
     if old.get_endpoint() != new.get_endpoint() {
         mismatch.push("endpoint");
+    }
+    if master_key_encryption_context(old) != master_key_encryption_context(new) {
+        mismatch.push("encryption_context");
     }
     if old.get_ciphertext() != new.get_ciphertext() {
         mismatch.push("ciphertext");

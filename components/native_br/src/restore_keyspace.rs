@@ -16,7 +16,10 @@ use std::{
 use ahash::HashMapExt;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig, MasterKey};
+use cloud_encryption::{
+    master_key_encryption_context, EncryptionKey, EncryptionKeyManager, KeyspaceEncryptionConfig,
+    MasterKey,
+};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashSet};
 pub use engine_traits::ObjectCache;
@@ -277,18 +280,18 @@ async fn patch_target_keyspace_encryption_from_exported_meta(
             ))
         })?;
     let master_key = meta.get_master_key();
-    let encryption_config = KeyspaceEncryptionConfig {
-        enabled: true,
-        cmek_id: (!master_key.get_cmek_id().is_empty()).then(|| master_key.get_cmek_id().into()),
-        vendor: (!master_key.get_vendor().is_empty()).then(|| master_key.get_vendor().into()),
-        region: (!master_key.get_region().is_empty()).then(|| master_key.get_region().into()),
-        endpoint: (!master_key.get_endpoint().is_empty()).then(|| master_key.get_endpoint().into()),
-    };
+    let encryption_config = KeyspaceEncryptionConfig::enabled(
+        (!master_key.get_cmek_id().is_empty()).then(|| master_key.get_cmek_id().into()),
+        (!master_key.get_vendor().is_empty()).then(|| master_key.get_vendor().into()),
+        (!master_key.get_region().is_empty()).then(|| master_key.get_region().into()),
+        (!master_key.get_endpoint().is_empty()).then(|| master_key.get_endpoint().into()),
+        master_key_encryption_context(master_key),
+    );
 
     let mut config = std::collections::HashMap::new();
     config.insert(
         KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(),
-        Some(serde_json::to_string(&encryption_config).unwrap()),
+        Some(encryption_config.to_pd_config_value().unwrap()),
     );
     pd_client
         .patch_keyspace_config(target_keyspace_id, config)

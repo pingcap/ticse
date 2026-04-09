@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use api_version::ApiV2;
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -129,6 +132,11 @@ pub struct GenMetaArgs {
     /// KMS endpoint. Optional for `enable-cmek` mode.
     #[clap(long)]
     endpoint: Option<String>,
+    /// KMS encryption context as a JSON object, for example:
+    /// `{\"ExternalId\":\"customer-42\",\"tenant\":\"acme\"}`.
+    /// Optional for `enable-cmek` mode.
+    #[clap(long)]
+    encryption_context: Option<String>,
 }
 
 #[derive(Args)]
@@ -737,6 +745,7 @@ fn build_gen_meta_output(
         vendor,
         region,
         endpoint,
+        encryption_context,
     } = mode
     {
         output["encryption_config"] = serde_json::json!({
@@ -745,6 +754,7 @@ fn build_gen_meta_output(
             "vendor": vendor,
             "region": region,
             "endpoint": endpoint,
+            "encryption_context": (!encryption_context.is_empty()).then_some(encryption_context),
         });
     }
 
@@ -765,6 +775,29 @@ fn option_non_empty(name: &str, v: &Option<String>) -> Result<Option<String>, St
     }
 }
 
+fn parse_encryption_context(value: &str) -> Result<BTreeMap<String, String>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("--encryption-context must not be empty".to_owned());
+    }
+
+    serde_json::from_str::<BTreeMap<String, String>>(trimmed).map_err(|err| {
+        format!(
+            "--encryption-context must be a JSON object like '{{\"k1\":\"v1\",\"k2\":\"v2\"}}': {}",
+            err
+        )
+    })
+}
+
+fn parse_encryption_context_arg(
+    value: &Option<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let Some(value) = option_non_empty("encryption-context", value)? else {
+        return Ok(BTreeMap::new());
+    };
+    parse_encryption_context(&value)
+}
+
 fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, String> {
     match args.mode {
         GenMetaMode::RotateDataKey => {
@@ -780,6 +813,9 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
             }
             if args.endpoint.is_some() {
                 invalid_flags.push("--endpoint");
+            }
+            if args.encryption_context.is_some() {
+                invalid_flags.push("--encryption-context");
             }
             if !invalid_flags.is_empty() {
                 return Err(format!(
@@ -804,12 +840,14 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
                 .ok_or_else(|| "--vendor is required when --mode enable-cmek".to_owned())?;
             let region = option_non_empty("region", &args.region)?;
             let endpoint = option_non_empty("endpoint", &args.endpoint)?;
+            let encryption_context = parse_encryption_context_arg(&args.encryption_context)?;
 
             Ok(EncryptionMetaGenMode::EnableCmek {
                 cmek_id,
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             })
         }
     }
@@ -987,6 +1025,8 @@ fn execute_sync_meta(args: SyncMetaArgs) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use clap::Parser;
     use cloud_encryption::KeyspaceEncryptionConfig;
 
@@ -1012,6 +1052,7 @@ mod tests {
             vendor: None,
             region: None,
             endpoint: None,
+            encryption_context: None,
         }
     }
 
@@ -1096,6 +1137,8 @@ mod tests {
         args.vendor = Some("aws".to_owned());
         args.region = Some("us-west-2".to_owned());
         args.endpoint = Some("https://kms.example".to_owned());
+        args.encryption_context =
+            Some(r#"{"ExternalId":"customer-42","tenant":"acme"}"#.to_owned());
 
         match build_gen_meta_mode(&args).unwrap() {
             EncryptionMetaGenMode::EnableCmek {
@@ -1103,11 +1146,19 @@ mod tests {
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             } => {
                 assert_eq!(cmek_id, "k");
                 assert_eq!(vendor, "aws");
                 assert_eq!(region.as_deref(), Some("us-west-2"));
                 assert_eq!(endpoint.as_deref(), Some("https://kms.example"));
+                assert_eq!(
+                    encryption_context,
+                    BTreeMap::from([
+                        ("ExternalId".to_owned(), "customer-42".to_owned()),
+                        ("tenant".to_owned(), "acme".to_owned()),
+                    ])
+                );
             }
             EncryptionMetaGenMode::RotateDataKey { .. } => panic!("unexpected rotate mode"),
         }
@@ -1115,12 +1166,16 @@ mod tests {
 
     #[test]
     fn test_encryption_config_json_round_trip() {
+        let mut encryption_context = BTreeMap::new();
+        encryption_context.insert("ExternalId".to_owned(), "customer-42".to_owned());
+        encryption_context.insert("tenant".to_owned(), "acme".to_owned());
         let encryption_cfg = KeyspaceEncryptionConfig {
             enabled: true,
             cmek_id: Some("arn:aws:kms:us-west-2:123456:key/abc-def".to_owned()),
             vendor: Some("aws".to_owned()),
             region: Some("us-west-2".to_owned()),
             endpoint: None,
+            encryption_context: encryption_context.clone(),
         };
         let encryption_json = serde_json::to_string(&encryption_cfg).unwrap();
         let parsed: KeyspaceEncryptionConfig = serde_json::from_str(&encryption_json).unwrap();
@@ -1129,8 +1184,29 @@ mod tests {
             parsed.cmek_id.as_deref(),
             Some("arn:aws:kms:us-west-2:123456:key/abc-def")
         );
+        assert_eq!(parsed.encryption_context, encryption_context);
         assert_eq!(parsed.vendor.as_deref(), Some("aws"));
         assert_eq!(parsed.region.as_deref(), Some("us-west-2"));
         assert_eq!(parsed.endpoint, None);
+    }
+
+    #[test]
+    fn test_parse_encryption_context() {
+        let parsed = parse_encryption_context(r#"{"k1":"v1","k2":"v2"}"#).unwrap();
+        assert_eq!(
+            parsed,
+            BTreeMap::from([
+                ("k1".to_owned(), "v1".to_owned()),
+                ("k2".to_owned(), "v2".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_encryption_context_rejects_invalid_input() {
+        let err = parse_encryption_context(r#"{"k1":"v1""#).unwrap_err();
+        assert!(err.contains("JSON object"));
+        let err = parse_encryption_context(r#"{"k1":1}"#).unwrap_err();
+        assert!(err.contains("JSON object"));
     }
 }

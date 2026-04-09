@@ -3,7 +3,7 @@
 mod metrics;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error as StdError,
     fmt,
     sync::{
@@ -374,7 +374,7 @@ impl EncryptionConfChangeManager {
 
         let encryption_config = config
             .get(KEYSPACE_CONFIG_ENCRYPTION)
-            .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
+            .and_then(|value| KeyspaceEncryptionConfig::from_pd_config_value(value).ok());
 
         let encryption_meta_job_owner_store_id =
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID)?
@@ -628,16 +628,17 @@ impl EncryptionConfChangeManager {
             vendor,
             region,
             endpoint,
+            encryption_context,
         } = mode
         {
-            let encryption_cfg = KeyspaceEncryptionConfig {
-                enabled: true,
-                cmek_id: Some(cmek_id.to_owned()),
-                vendor: Some(vendor.to_owned()),
-                region: region.clone(),
-                endpoint: endpoint.clone(),
-            };
-            let encryption_json = serde_json::to_string(&encryption_cfg).map_err(|e| {
+            let encryption_cfg = KeyspaceEncryptionConfig::enabled(
+                Some(cmek_id.to_owned()),
+                Some(vendor.to_owned()),
+                region.clone(),
+                endpoint.clone(),
+                encryption_context.clone(),
+            );
+            let encryption_json = encryption_cfg.to_pd_config_value().map_err(|e| {
                 EncryptionConfChangeError::failed(format!(
                     "failed to serialize encryption config: {}",
                     e
@@ -1430,6 +1431,8 @@ pub enum EncryptionMetaGenMode {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
     },
 }
 
