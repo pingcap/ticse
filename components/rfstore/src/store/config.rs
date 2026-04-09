@@ -317,6 +317,10 @@ pub struct Config {
     /// derived from `LockInfo.lock_version` reaches it.
     /// `0` disables active resolve.
     pub txn_file_lock_active_resolve_threshold: ReadableDuration,
+    /// Maximum number of scheduled active txn-file lock resolve tasks that may
+    /// execute concurrently on this store.
+    /// Must be `>= 1`.
+    pub txn_file_lock_active_resolve_concurrency: usize,
 
     pub pd_heartbeat_tick_interval: ReadableDuration,
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
@@ -590,6 +594,7 @@ impl Default for Config {
             max_apply_unpersisted_log_limit: 16384,
             split_region_check_tick_interval: ReadableDuration::secs(3),
             txn_file_lock_active_resolve_threshold: ReadableDuration::secs(30),
+            txn_file_lock_active_resolve_concurrency: 1,
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
             max_peer_down_duration: ReadableDuration::minutes(10),
@@ -761,6 +766,12 @@ impl Config {
         if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
             return Err(box_err!(
                 "raft entry max size should be greater than 0 and less than or equal to 16MiB"
+            ));
+        }
+
+        if self.txn_file_lock_active_resolve_concurrency == 0 {
+            return Err(box_err!(
+                "raftstore.txn-file-lock-active-resolve-concurrency should be >= 1"
             ));
         }
 

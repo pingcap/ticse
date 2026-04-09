@@ -194,6 +194,20 @@ lazy_static! {
         )
         .unwrap();
 
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS: IntGauge =
+        register_int_gauge!(
+            "tikv_rfstore_txn_file_active_resolve_running_tasks",
+            "Current number of active txn-file lock resolve tasks in progress"
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT: IntGauge =
+        register_int_gauge!(
+            "tikv_rfstore_txn_file_active_resolve_concurrency_limit",
+            "Current configured concurrency limit for active txn-file lock resolve"
+        )
+        .unwrap();
+
     pub static ref TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "tikv_rfstore_txn_file_active_resolve_locks_total",

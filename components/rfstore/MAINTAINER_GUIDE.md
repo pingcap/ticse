@@ -604,6 +604,12 @@ Interaction with split and merge.
   split key only for region routing; it does not need the original txn-file key.
 - A threshold value of `0` disables active resolve entirely; non-zero means
   active resolve is enabled online without restarting the worker.
+- Execution concurrency is controlled separately by
+  `txn_file_lock_active_resolve_concurrency`; region-level dedup still ensures
+  at most one active resolve task per region.
+- Concurrency decreases do not cancel already running tasks. A shared semaphore
+  retires idle permits immediately and records shrink debt for permits that must
+  be retired when current tasks finish.
 - Lock age is always derived from `LockInfo.lock_version`, not from
   `duration_to_last_update_ms`.
 - Scheduling is deduplicated per region so repeated split checks do not flood
@@ -968,6 +974,9 @@ Split and merge behavior.
 - `txn_file_lock_active_resolve_threshold` gates when split-time txn-file locks
   are old enough for best-effort active resolve; `0` disables it and the
   default is `30s`.
+- `txn_file_lock_active_resolve_concurrency` caps how many scheduled active
+  resolve tasks may execute concurrently on one store; the default is `1` and
+  it is online configurable with validation `>= 1`.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.

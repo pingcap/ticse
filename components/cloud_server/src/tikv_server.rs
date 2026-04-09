@@ -71,7 +71,7 @@ use rfstore::{
     store::{
         BlackList, CheckLeaderRunner, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP,
         PdIdAllocator, RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta, StoreMsg,
-        TxnFileLockResolveScheduler, load_raft_engine_meta,
+        TxnFileLockResolveLimiter, TxnFileLockResolveScheduler, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
 };
@@ -777,12 +777,18 @@ impl TikvServer {
                 TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY,
             ),
         );
+        let txn_file_lock_resolve_limiter = TxnFileLockResolveLimiter::new(
+            self.config
+                .raft_store
+                .txn_file_lock_active_resolve_concurrency,
+        );
         let txn_file_lock_resolve_scheduler =
             TxnFileLockResolveScheduler::new(txn_file_lock_resolve_worker.scheduler());
         let txn_file_lock_resolver_runner = TxnFileLockResolverRunner::new(
             self.config.pd.endpoints.clone(),
             self.config.security.clone(),
             txn_file_lock_resolve_scheduler.clone(),
+            txn_file_lock_resolve_limiter.clone(),
         );
         assert!(txn_file_lock_resolve_worker.start(txn_file_lock_resolver_runner));
         self.to_stop.push(txn_file_lock_resolve_worker);
@@ -1112,7 +1118,9 @@ impl TikvServer {
         };
 
         // RfstoreConfigManager is only available after node started.
-        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
+        let rfstore_cfg_manager = node
+            .mut_raft_batch_system()
+            .get_rfstore_config_manager(txn_file_lock_resolve_limiter);
         cfg_controller.register(
             tikv::config::Module::Raftstore,
             Box::new(rfstore_cfg_manager),

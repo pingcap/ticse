@@ -1,10 +1,14 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{any::Any, fmt, panic::AssertUnwindSafe, time::Duration};
+
+use futures::FutureExt;
 use kvproto::kvrpcpb;
 use rfstore::store::{
-    ResolveTxnFileLocksTask, TxnFileLockResolveScheduler,
+    ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
     metrics::{
-        TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL, TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM,
+        TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL, TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS,
+        TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM,
     },
 };
 use security::SecurityConfig;
@@ -19,14 +23,82 @@ use txn_types::TimeStamp;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 128 * 1024 * 1024; // 128MB
+const RESOLVER_RUNTIME_WORKER_THREADS: usize = 2;
+const RESOLVER_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+struct ResolveTaskMetadata {
+    tag: rfstore::store::PeerTag,
+    source: ResolveSource,
+    total_locks: usize,
+    min_age_ms: u64,
+    max_age_ms: u64,
+}
+
+impl ResolveTaskMetadata {
+    fn from_task(task: &ResolveTxnFileLocksTask) -> Self {
+        let physical_now = TimeStamp::physical_now();
+        let (first_lock, other_locks) = task.locks.split_first().unwrap();
+        let first_age_ms = txn_file_lock_age_ms(first_lock.get_lock_version(), physical_now);
+        let (min_age_ms, max_age_ms) = other_locks.iter().fold(
+            (first_age_ms, first_age_ms),
+            |(min_age_ms, max_age_ms), lock| {
+                let age_ms = txn_file_lock_age_ms(lock.get_lock_version(), physical_now);
+                (min_age_ms.min(age_ms), max_age_ms.max(age_ms))
+            },
+        );
+        Self {
+            tag: task.tag,
+            source: task.source,
+            total_locks: task.locks.len(),
+            min_age_ms,
+            max_age_ms,
+        }
+    }
+}
+
+struct RunningTaskGuard;
+
+impl RunningTaskGuard {
+    fn new() -> Self {
+        TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.inc();
+        Self
+    }
+}
+
+impl Drop for RunningTaskGuard {
+    fn drop(&mut self) {
+        TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.dec();
+    }
+}
+
+enum ResolveExecutor {
+    Client(TransactionClient),
+    #[cfg(test)]
+    Stub(std::sync::Arc<dyn Fn(ResolveTxnFileLocksTask) -> ResolveTaskFuture + Send + Sync>),
+}
+
+#[cfg(test)]
+type ResolveTaskFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct TxnFileLockResolverTestState {
+    force_init_error: bool,
+    resolve_task:
+        Option<std::sync::Arc<dyn Fn(ResolveTxnFileLocksTask) -> ResolveTaskFuture + Send + Sync>>,
+}
 
 /// Background runner that reuses the normal online resolve-lock path.
 pub(crate) struct TxnFileLockResolverRunner {
     runtime: Option<Runtime>,
     scheduler: TxnFileLockResolveScheduler,
+    limiter: TxnFileLockResolveLimiter,
     pd_endpoints: Vec<String>,
     client_config: TxnClientConfig,
     txn_client: Option<TransactionClient>,
+    #[cfg(test)]
+    test_state: TxnFileLockResolverTestState,
 }
 
 impl TxnFileLockResolverRunner {
@@ -34,6 +106,7 @@ impl TxnFileLockResolverRunner {
         pd_endpoints: Vec<String>,
         security_config: SecurityConfig,
         scheduler: TxnFileLockResolveScheduler,
+        limiter: TxnFileLockResolveLimiter,
     ) -> Self {
         let mut client_config = TxnClientConfig::default()
             .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
@@ -53,16 +126,43 @@ impl TxnFileLockResolverRunner {
         Self {
             runtime: None,
             scheduler,
+            limiter,
             pd_endpoints,
             client_config,
             txn_client: None,
+            #[cfg(test)]
+            test_state: TxnFileLockResolverTestState::default(),
         }
     }
 
-    fn ensure_txn_client(&mut self) -> Result<()> {
+    fn ensure_runtime(&mut self) -> Result<()> {
         if self.runtime.is_none() {
-            self.runtime = Some(box_try!(Builder::new_current_thread().enable_all().build()));
+            self.runtime = Some(box_try!(
+                Builder::new_multi_thread()
+                    .worker_threads(RESOLVER_RUNTIME_WORKER_THREADS)
+                    .thread_name("txn-file-lock-resolve")
+                    .enable_all()
+                    .build()
+            ));
         }
+        Ok(())
+    }
+
+    fn ensure_txn_client(&mut self) -> Result<()> {
+        self.ensure_runtime()?;
+
+        #[cfg(test)]
+        if self.test_state.force_init_error {
+            return Err(tikv_util::box_err!(
+                "txn file lock resolver init failure (test)"
+            ));
+        }
+
+        #[cfg(test)]
+        if self.test_state.resolve_task.is_some() {
+            return Ok(());
+        }
+
         if self.txn_client.is_none() {
             let runtime = self.runtime.as_ref().unwrap();
             let txn_client = box_try!(runtime.block_on(
@@ -76,26 +176,13 @@ impl TxnFileLockResolverRunner {
         Ok(())
     }
 
-    fn resolve_task(&mut self, task: ResolveTxnFileLocksTask) -> Result<usize> {
-        self.ensure_txn_client()?;
+    fn resolve_executor(&self) -> ResolveExecutor {
+        #[cfg(test)]
+        if let Some(resolve_task) = &self.test_state.resolve_task {
+            return ResolveExecutor::Stub(resolve_task.clone());
+        }
 
-        let client_locks = task
-            .locks
-            .into_iter()
-            .map(convert_lock_info)
-            .collect::<Vec<_>>();
-
-        // Use a zero start_ts to avoid pushing min_commit_ts, matching the
-        // server-side resolve-lock flow used elsewhere in the repo.
-        let runtime = self.runtime.as_ref().unwrap();
-        let txn_client = self.txn_client.as_ref().unwrap();
-        let live_locks = box_try!(runtime.block_on(txn_client.resolve_locks(
-            client_locks,
-            TxnTimestamp::from_version(0),
-            OPTIMISTIC_BACKOFF,
-        )));
-
-        Ok(live_locks.len())
+        ResolveExecutor::Client(self.txn_client.as_ref().unwrap().clone())
     }
 }
 
@@ -103,73 +190,175 @@ impl Runnable for TxnFileLockResolverRunner {
     type Task = ResolveTxnFileLocksTask;
 
     fn run(&mut self, task: Self::Task) {
-        let _guard = self.scheduler.finish_guard(task.region_id);
         if task.locks.is_empty() {
+            self.scheduler.finish(task.region_id);
             return;
         }
 
         let start = Instant::now_coarse();
-        let tag = task.tag;
-        let source = task.source;
-        let total_locks = task.locks.len();
-        let physical_now = TimeStamp::physical_now();
-        let (first_lock, other_locks) = task.locks.split_first().unwrap();
-        let first_age_ms =
-            physical_now.saturating_sub(TimeStamp::new(first_lock.get_lock_version()).physical());
-        let (min_age_ms, max_age_ms) = other_locks.iter().fold(
-            (first_age_ms, first_age_ms),
-            |(min_age_ms, max_age_ms), lock| {
-                let age_ms =
-                    physical_now.saturating_sub(TimeStamp::new(lock.get_lock_version()).physical());
-                (min_age_ms.min(age_ms), max_age_ms.max(age_ms))
-            },
-        );
-        match self.resolve_task(task) {
-            Ok(live_locks) => {
-                let resolved_locks = total_locks.saturating_sub(live_locks);
-                TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-                    .with_label_values(&["resolved"])
-                    .inc_by(resolved_locks as u64);
-                if live_locks > 0 {
-                    TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-                        .with_label_values(&["live"])
-                        .inc_by(live_locks as u64);
-                    warn!("{} active resolve txn file locks completed with live locks", tag;
-                        "source" => source.as_str(),
-                        "total_locks" => total_locks,
-                        "resolved_locks" => resolved_locks,
-                        "live_locks" => live_locks,
-                        "min_age_ms" => min_age_ms,
-                        "max_age_ms" => max_age_ms,
-                    );
-                } else {
-                    info!("{} active resolve txn file locks completed", tag;
-                        "source" => source.as_str(),
-                        "total_locks" => total_locks,
-                        "resolved_locks" => resolved_locks,
-                        "live_locks" => live_locks,
-                        "min_age_ms" => min_age_ms,
-                        "max_age_ms" => max_age_ms,
-                    );
-                }
-            }
-            Err(err) => {
-                TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-                    .with_label_values(&["error"])
-                    .inc_by(total_locks as u64);
-                error!("{} active resolve txn file locks failed", tag;
-                    "source" => source.as_str(),
-                    "total_locks" => total_locks,
-                    "min_age_ms" => min_age_ms,
-                    "max_age_ms" => max_age_ms,
-                    "err" => ?err,
-                );
-            }
+        let metadata = ResolveTaskMetadata::from_task(&task);
+        let region_id = task.region_id;
+
+        if let Err(err) = self.ensure_txn_client() {
+            self.scheduler.finish(region_id);
+            record_resolve_error(metadata, start, err);
+            return;
         }
 
-        TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM
-            .observe(start.saturating_elapsed().as_secs_f64());
+        let runtime = self.runtime.as_ref().unwrap();
+        let permit = match runtime.block_on(self.limiter.acquire()) {
+            Ok(permit) => permit,
+            Err(err) => {
+                self.scheduler.finish(region_id);
+                record_resolve_error(metadata, start, err);
+                return;
+            }
+        };
+        let scheduler = self.scheduler.clone();
+        let executor = self.resolve_executor();
+        runtime.spawn(async move {
+            let region_id = task.region_id;
+            if let Err(panic_payload) = AssertUnwindSafe(async move {
+                let _finish_guard = scheduler.finish_guard(region_id);
+                let _running_guard = RunningTaskGuard::new();
+                let _permit = permit;
+
+                match executor.resolve(task).await {
+                    Ok(live_locks) => record_resolve_completion(metadata, start, live_locks),
+                    Err(err) => record_resolve_error(metadata, start, err),
+                }
+            })
+            .catch_unwind()
+            .await
+            {
+                record_resolve_panic(metadata, start, panic_payload);
+            }
+        });
     }
+
+    fn shutdown(&mut self) {
+        self.txn_client.take();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(RESOLVER_RUNTIME_SHUTDOWN_TIMEOUT);
+        }
+    }
+}
+
+impl ResolveExecutor {
+    async fn resolve(self, task: ResolveTxnFileLocksTask) -> Result<usize> {
+        match self {
+            Self::Client(txn_client) => resolve_task(task.locks, txn_client).await,
+            #[cfg(test)]
+            Self::Stub(resolve_task) => resolve_task(task).await,
+        }
+    }
+}
+
+fn txn_file_lock_age_ms(lock_version: u64, physical_now: u64) -> u64 {
+    physical_now.saturating_sub(TimeStamp::new(lock_version).physical())
+}
+
+async fn resolve_task(
+    locks: Vec<kvrpcpb::LockInfo>,
+    txn_client: TransactionClient,
+) -> Result<usize> {
+    let client_locks = locks.into_iter().map(convert_lock_info).collect::<Vec<_>>();
+
+    // Use a zero start_ts to avoid pushing min_commit_ts, matching the
+    // server-side resolve-lock flow used elsewhere in the repo.
+    let live_locks = box_try!(
+        txn_client
+            .resolve_locks(
+                client_locks,
+                TxnTimestamp::from_version(0),
+                OPTIMISTIC_BACKOFF,
+            )
+            .await
+    );
+
+    Ok(live_locks.len())
+}
+
+fn record_resolve_completion(metadata: ResolveTaskMetadata, start: Instant, live_locks: usize) {
+    let resolved_locks = metadata.total_locks.saturating_sub(live_locks);
+    TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+        .with_label_values(&["resolved"])
+        .inc_by(resolved_locks as u64);
+    if live_locks > 0 {
+        TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+            .with_label_values(&["live"])
+            .inc_by(live_locks as u64);
+        warn!(
+            "{} active resolve txn file locks completed with live locks",
+            metadata.tag;
+            "source" => metadata.source.as_str(),
+            "total_locks" => metadata.total_locks,
+            "resolved_locks" => resolved_locks,
+            "live_locks" => live_locks,
+            "min_age_ms" => metadata.min_age_ms,
+            "max_age_ms" => metadata.max_age_ms,
+        );
+    } else {
+        info!("{} active resolve txn file locks completed", metadata.tag;
+            "source" => metadata.source.as_str(),
+            "total_locks" => metadata.total_locks,
+            "resolved_locks" => resolved_locks,
+            "live_locks" => live_locks,
+            "min_age_ms" => metadata.min_age_ms,
+            "max_age_ms" => metadata.max_age_ms,
+        );
+    }
+    observe_resolve_duration(start);
+}
+
+fn record_resolve_error<E>(metadata: ResolveTaskMetadata, start: Instant, err: E)
+where
+    E: fmt::Debug,
+{
+    TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+        .with_label_values(&["error"])
+        .inc_by(metadata.total_locks as u64);
+    error!("{} active resolve txn file locks failed", metadata.tag;
+        "source" => metadata.source.as_str(),
+        "total_locks" => metadata.total_locks,
+        "min_age_ms" => metadata.min_age_ms,
+        "max_age_ms" => metadata.max_age_ms,
+        "err" => ?err,
+    );
+    observe_resolve_duration(start);
+}
+
+fn record_resolve_panic(
+    metadata: ResolveTaskMetadata,
+    start: Instant,
+    panic_payload: Box<dyn Any + Send>,
+) {
+    TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+        .with_label_values(&["error"])
+        .inc_by(metadata.total_locks as u64);
+    error!("{} active resolve txn file locks panicked", metadata.tag;
+        "source" => metadata.source.as_str(),
+        "total_locks" => metadata.total_locks,
+        "min_age_ms" => metadata.min_age_ms,
+        "max_age_ms" => metadata.max_age_ms,
+        "panic" => panic_payload_message(panic_payload.as_ref()),
+    );
+    observe_resolve_duration(start);
+}
+
+fn observe_resolve_duration(start: Instant) {
+    TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM
+        .observe(start.saturating_elapsed().as_secs_f64());
+}
+
+fn panic_payload_message(panic_payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = panic_payload.downcast_ref::<&'static str>() {
+        return (*message).to_owned();
+    }
+    if let Some(message) = panic_payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "Box<Any>".to_owned()
 }
 
 fn convert_lock_info(mut lock: kvrpcpb::LockInfo) -> ProtoLockInfo {
@@ -186,5 +375,203 @@ fn convert_lock_info(mut lock: kvrpcpb::LockInfo) -> ProtoLockInfo {
         secondaries: lock.take_secondaries().into_iter().collect(),
         duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
         is_txn_file: lock.get_is_txn_file(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Arc, Mutex as StdMutex, mpsc},
+        thread,
+        time::Duration as StdDuration,
+    };
+
+    use security::SecurityConfig;
+    use tikv_util::worker::dummy_scheduler;
+    use tokio::{runtime::Builder, sync::oneshot, time::timeout};
+
+    use super::*;
+
+    static TEST_GUARD: StdMutex<()> = StdMutex::new(());
+
+    fn block_on<F>(future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn wait_until(timeout: StdDuration, mut condition: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            if condition() {
+                return;
+            }
+            thread::sleep(StdDuration::from_millis(10));
+        }
+        panic!("condition not met within {:?}", timeout);
+    }
+
+    fn build_task(region_id: u64) -> ResolveTxnFileLocksTask {
+        let mut lock = kvrpcpb::LockInfo::default();
+        lock.set_primary_lock(b"primary".to_vec());
+        lock.set_key(b"key".to_vec());
+        lock.set_lock_version(1);
+        ResolveTxnFileLocksTask {
+            tag: Default::default(),
+            region_id,
+            source: ResolveSource::AutoSplit,
+            locks: vec![lock],
+        }
+    }
+
+    fn build_runner(
+        scheduler: TxnFileLockResolveScheduler,
+        limiter: TxnFileLockResolveLimiter,
+    ) -> TxnFileLockResolverRunner {
+        TxnFileLockResolverRunner::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            SecurityConfig::default(),
+            scheduler,
+            limiter,
+        )
+    }
+
+    #[test]
+    fn test_run_finishes_region_on_init_failure() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        let (raw_scheduler, _receiver) = dummy_scheduler();
+        let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
+        let limiter = TxnFileLockResolveLimiter::new(1);
+        let mut runner = build_runner(scheduler.clone(), limiter);
+        runner.test_state.force_init_error = true;
+
+        let task = build_task(1);
+        assert!(scheduler.schedule(build_task(task.region_id)).unwrap());
+        let error_before = TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+            .with_label_values(&["error"])
+            .get();
+
+        runner.run(task);
+
+        assert!(!scheduler.is_inflight(1));
+        assert_eq!(
+            TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+                .with_label_values(&["error"])
+                .get(),
+            error_before + 1
+        );
+    }
+
+    #[test]
+    fn test_finish_guard_is_held_until_spawned_future_completes() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        let (raw_scheduler, _receiver) = dummy_scheduler();
+        let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
+        let limiter = TxnFileLockResolveLimiter::new(1);
+        let mut runner = build_runner(scheduler.clone(), limiter);
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let finish_rx = Arc::new(StdMutex::new(Some(finish_rx)));
+        runner.test_state.resolve_task = Some(Arc::new(move |_task| {
+            let started_tx = started_tx.clone();
+            let finish_rx = finish_rx.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                started_tx.send(()).unwrap();
+                finish_rx.await.unwrap();
+                Ok(0)
+            })
+        }));
+
+        let task = build_task(2);
+        assert!(scheduler.schedule(build_task(task.region_id)).unwrap());
+
+        runner.run(task);
+        started_rx.recv_timeout(StdDuration::from_secs(1)).unwrap();
+        assert!(scheduler.is_inflight(2));
+
+        finish_tx.send(()).unwrap();
+        wait_until(StdDuration::from_secs(1), || !scheduler.is_inflight(2));
+    }
+
+    #[test]
+    fn test_running_task_gauge_tracks_spawned_future_lifetime() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        let (raw_scheduler, _receiver) = dummy_scheduler();
+        let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
+        let limiter = TxnFileLockResolveLimiter::new(1);
+        let mut runner = build_runner(scheduler.clone(), limiter);
+
+        let baseline = TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let finish_rx = Arc::new(StdMutex::new(Some(finish_rx)));
+        runner.test_state.resolve_task = Some(Arc::new(move |_task| {
+            let started_tx = started_tx.clone();
+            let finish_rx = finish_rx.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                started_tx.send(()).unwrap();
+                finish_rx.await.unwrap();
+                Ok(0)
+            })
+        }));
+
+        let task = build_task(3);
+        assert!(scheduler.schedule(build_task(task.region_id)).unwrap());
+
+        runner.run(task);
+        started_rx.recv_timeout(StdDuration::from_secs(1)).unwrap();
+        assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), baseline + 1);
+
+        finish_tx.send(()).unwrap();
+        wait_until(StdDuration::from_secs(1), || {
+            TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get() == baseline
+        });
+    }
+
+    #[test]
+    fn test_panic_in_spawned_task_counts_error_and_releases_state() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        let (raw_scheduler, _receiver) = dummy_scheduler();
+        let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
+        let limiter = TxnFileLockResolveLimiter::new(1);
+        let mut runner = build_runner(scheduler.clone(), limiter.clone());
+        let error_before = TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+            .with_label_values(&["error"])
+            .get();
+
+        runner.test_state.resolve_task = Some(Arc::new(move |_task| {
+            Box::pin(async move {
+                panic!("resolve task panic");
+                #[allow(unreachable_code)]
+                Ok(0)
+            })
+        }));
+
+        let task = build_task(4);
+        assert!(scheduler.schedule(build_task(task.region_id)).unwrap());
+
+        runner.run(task);
+
+        wait_until(StdDuration::from_secs(1), || !scheduler.is_inflight(4));
+        assert_eq!(
+            TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+                .with_label_values(&["error"])
+                .get(),
+            error_before + 1
+        );
+        assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), 0);
+
+        let _permit = block_on(async {
+            timeout(StdDuration::from_secs(1), limiter.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+        });
     }
 }
