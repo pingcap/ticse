@@ -15,7 +15,7 @@ pub struct RfstoreConfigManager {
     config: Arc<VersionTrack<Config>>,
     io_worker_sender: Sender<Option<IoWorkerTask>>,
     apply_pool: FuturePool,
-    limiter: TxnFileLockResolveLimiter,
+    txn_file_limiter: TxnFileLockResolveLimiter,
 }
 
 impl RfstoreConfigManager {
@@ -23,13 +23,13 @@ impl RfstoreConfigManager {
         config: Arc<VersionTrack<Config>>,
         io_worker_sender: Sender<Option<IoWorkerTask>>,
         apply_pool: FuturePool,
-        limiter: TxnFileLockResolveLimiter,
+        txn_file_limiter: TxnFileLockResolveLimiter,
     ) -> Self {
         Self {
             config,
             io_worker_sender,
             apply_pool,
-            limiter,
+            txn_file_limiter,
         }
     }
 }
@@ -66,7 +66,7 @@ impl ConfigManager for RfstoreConfigManager {
 
         self.config.update(|c| c.update(change.clone()))?;
         if let Some(new_limit) = new_limit {
-            self.limiter.update_limit(new_limit);
+            self.txn_file_limiter.update_limit(new_limit);
         }
         Ok(())
     }

@@ -19,7 +19,7 @@ use crate::store::{PeerTag, metrics::TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT};
 pub enum ResolveSource {
     AutoSplit,
     HalfSplit,
-    ValidateSplit,
+    UseKeySplit,
 }
 
 impl ResolveSource {
@@ -27,7 +27,7 @@ impl ResolveSource {
         match self {
             Self::AutoSplit => "auto_split",
             Self::HalfSplit => "half_split",
-            Self::ValidateSplit => "validate_split",
+            Self::UseKeySplit => "use_key_split",
         }
     }
 }

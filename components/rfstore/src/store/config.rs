@@ -593,7 +593,7 @@ impl Default for Config {
             max_apply_unpersisted_log_limit: 0,
             split_region_check_tick_interval: ReadableDuration::secs(3),
             txn_file_lock_active_resolve_threshold: ReadableDuration::secs(30),
-            txn_file_lock_active_resolve_concurrency: 1,
+            txn_file_lock_active_resolve_concurrency: 4,
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
             max_peer_down_duration: ReadableDuration::minutes(10),
