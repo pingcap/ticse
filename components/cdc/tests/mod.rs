@@ -26,6 +26,7 @@ use kvproto::{
 };
 use online_config::OnlineConfig;
 use pd_client::PdClient;
+use raftstore::coprocessor::RegionInfoProvider;
 use test_cloud_server::{ServerClusterExt, alloc_node_id_vec};
 use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::*;
@@ -698,6 +699,52 @@ impl TestCluster {
         match self {
             TestCluster::Tikv(c) => c.shutdown(),
             TestCluster::CloudEngine { server: c, .. } => c.stop(),
+        }
+    }
+
+    pub fn wait_region_info_ready(&mut self, region: &kvproto::metapb::Region) {
+        match self {
+            TestCluster::Tikv(_) => {}
+            TestCluster::CloudEngine {
+                server: c,
+                store_id_to_node_id,
+                ..
+            } => {
+                let timer = Instant::now();
+                let region_id = region.get_id();
+                let expected_epoch = region.get_region_epoch().clone();
+                loop {
+                    let store_ids: Vec<_> =
+                        block_on(c.cluster.get_pd_client().get_region_leader_by_id(region_id))
+                            .unwrap()
+                            .map(|(_, leader)| vec![leader.get_store_id()])
+                            .unwrap_or_else(|| {
+                                region
+                                    .get_peers()
+                                    .iter()
+                                    .map(|peer| peer.get_store_id())
+                                    .collect()
+                            });
+
+                    for store_id in store_ids {
+                        let node_id = store_id_to_node_id[&store_id];
+                        let accessor = c.get_region_info_accessor(node_id);
+                        if let Some(info) = accessor.find_region_by_id(region_id) {
+                            if info.region.get_region_epoch() == &expected_epoch {
+                                return;
+                            }
+                        }
+                    }
+
+                    assert!(
+                        timer.elapsed() <= Duration::from_secs(5),
+                        "timed out waiting for region {} to appear in region info accessor with epoch {:?}",
+                        region_id,
+                        expected_epoch
+                    );
+                    sleep_ms(20);
+                }
+            }
         }
     }
 

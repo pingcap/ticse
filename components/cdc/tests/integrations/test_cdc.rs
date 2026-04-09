@@ -1,6 +1,9 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::*, time::Duration};
+use std::{
+    sync::*,
+    time::{Duration, Instant},
+};
 
 use api_version::{KvFormat, test_kv_format_impl};
 use cdc::{Task, Validate};
@@ -23,11 +26,41 @@ use crate::{
     new_event_feed, new_event_feed_v2,
 };
 
+fn must_get_stable_region_and_leader(
+    suite: &mut TestSuite,
+    key: &[u8],
+) -> (kvproto::metapb::Region, kvproto::metapb::Peer) {
+    let timer = Instant::now();
+    loop {
+        let region = suite.cluster.get_region(key);
+        let leader = suite.cluster.leader_of_region(region.get_id()).unwrap();
+        sleep_ms(100);
+
+        let region_after_wait = suite.cluster.get_region(key);
+        let leader_after_wait = suite
+            .cluster
+            .leader_of_region(region_after_wait.get_id())
+            .unwrap();
+        if region.get_id() == region_after_wait.get_id() && leader == leader_after_wait {
+            return (region_after_wait, leader_after_wait);
+        }
+
+        assert!(
+            timer.elapsed() <= Duration::from_secs(5),
+            "timed out waiting for region containing {:?} to stabilize; last region = {:?}, last leader = {:?}",
+            key,
+            region_after_wait,
+            leader_after_wait
+        );
+    }
+}
+
 #[test]
 fn test_cdc_basic() {
     let mut suite = TestSuite::new(1, ApiVersion::V2);
 
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey0");
+    let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
@@ -102,12 +135,13 @@ fn test_cdc_basic() {
     suite.cluster.must_split(&region1, b"xkey2");
     let mut events = receive_event(false).events.to_vec();
     assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
+    let split_regions = match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(err.has_epoch_not_match(), "{:?}", err);
+            err.get_epoch_not_match().get_current_regions().to_vec()
         }
         other => panic!("unknown event {:?}", other),
-    }
+    };
     // The delegate must be removed.
     scheduler
         .schedule(Task::Validate(Validate::Region(
@@ -119,11 +153,26 @@ fn test_cdc_basic() {
         .unwrap();
 
     // request again.
-    // Cloud-engine keeps the original region id on the right half after split.
-    // Re-subscribe with the region that currently owns `xkey0`, otherwise the
-    // request carries the wrong region id / epoch and CDC will correctly reject it.
-    let region_id2 = suite.cluster.get_region(b"xkey0").id;
-    let req = suite.new_changedata_request(region_id2);
+    // Cloud-engine keeps the original region id on the right half after split,
+    // so the left half containing `xkey0` is the newly created region.
+    // Reuse the split response instead of querying the region cache again:
+    // immediately after split, the cache can still report the previous epoch and
+    // CDC will correctly reject the resubscribe request as stale.
+    let left_region = split_regions
+        .iter()
+        .find(|region| region.get_id() != region_id)
+        .unwrap();
+    let region_id2 = left_region.get_id();
+    // The new left-half region may not be queryable through `get_context()` yet,
+    // so build the request directly from the split response instead of going back
+    // through `new_changedata_request()`.
+    let mut req = ChangeDataRequest {
+        region_id: region_id2,
+        ..Default::default()
+    };
+    req.mut_header()
+        .set_cluster_id(suite.cluster.pd_client().get_cluster_id().unwrap());
+    req.set_region_epoch(left_region.get_region_epoch().clone());
     let (mut req_tx, resp_rx) = suite
         .get_region_cdc_client(region_id2)
         .event_feed()
@@ -275,13 +324,12 @@ fn test_cdc_not_leader() {
 fn test_cdc_not_leader_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
 
-    // `TestSuite::new()` pre-splits the magic keyspace ranges. The left-most
-    // region selected by `b""` is still stabilizing when this test starts, so
-    // it can fail with an unrelated `NotLeader` before the explicit transfer
-    // below. Use the already-active `xkey` region so this case only observes
-    // the leader change triggered by the test itself.
-    let region_id = suite.cluster.get_region(b"xkey1").id;
-    let leader = suite.cluster.leader_of_region(region_id).unwrap();
+    // `TestSuite::new()` pre-splits the magic keyspace ranges during bootstrap.
+    // Wait until the chosen region and its leader stop changing, otherwise the
+    // initial subscription can fail with bootstrap-time `NotLeader` before this
+    // test performs its own explicit leader transfer.
+    let (region, leader) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
@@ -326,9 +374,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     );
 
     // Transfer leader.
-    let peer = suite
-        .cluster
-        .get_region(b"xkey1")
+    let peer = region
         .get_peers()
         .iter()
         .find(|p| **p != leader)
@@ -377,6 +423,14 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
         )))
         .unwrap();
     rx.recv_timeout(Duration::from_millis(200)).unwrap();
+
+    // PD may report the transferee as leader before the region is fully ready to
+    // serve CDC initialization on that node. Wait until the same region/leader
+    // stays stable before opening a new stream to the new leader.
+    let (region_after_transfer, leader_after_transfer) =
+        must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    assert_eq!(region_after_transfer.get_id(), region_id);
+    assert_eq!(leader_after_transfer, peer);
 
     // Reconnect through the current leader instead of reusing the stale stream on
     // the old leader. The old leader path above already verified that it reports
@@ -716,7 +770,11 @@ fn test_cdc_tso_failure() {
 fn test_cdc_tso_failure_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"").id;
+    // The left-most bootstrap region is still settling after the magic keyspace
+    // split. Pick a stable `xkey` region so this case only validates resolved-ts
+    // progress under TSO failures.
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
@@ -808,6 +866,11 @@ fn test_region_split() {
         .find(|region| region.get_id() == req.get_region_id())
         .unwrap();
     assert_eq!(req.get_region_id(), region.get_id());
+    // `EpochNotMatch` tells us the correct post-split epoch immediately, but
+    // the region may still be absent from the leader's RegionInfoAccessor for a
+    // brief window. Wait until CDC can resolve the region again before
+    // re-subscribing, otherwise the request can race into `region_not_found`.
+    suite.cluster.wait_region_info_ready(region);
     req.set_region_epoch(region.get_region_epoch().clone());
     block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
     let mut events = receive_event(false).events.to_vec();
@@ -826,6 +889,7 @@ fn test_region_split() {
         .iter()
         .find(|region| region.get_id() != req.get_region_id())
         .unwrap();
+    suite.cluster.wait_region_info_ready(region1);
     req.region_id = region1.get_id();
     req.set_region_epoch(region1.get_region_epoch().clone());
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
@@ -876,7 +940,11 @@ fn test_duplicate_subscribe() {
 fn test_duplicate_subscribe_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"").id;
+    // This test only cares about duplicate registration semantics, so avoid the
+    // bootstrap region that may still be electing right after the magic keyspace
+    // split and would turn the first subscribe into an unrelated `NotLeader`.
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
