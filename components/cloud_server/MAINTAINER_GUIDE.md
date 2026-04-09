@@ -582,20 +582,23 @@ Design note.
 - cloud_server also starts a dedicated `txn-file-lock-resolve-worker` for
   split-triggered active resolution of old txn-file locks.
 - That worker owns a small multi-thread tokio runtime plus a single shared
-  `tikv_client::TransactionClient` built in `api_v2_no_prefix` mode from PD
-  endpoints plus `SecurityConfig`.
-- A shared `TxnFileLockResolveLimiter` gates how many spawned resolve tasks may
-  run concurrently; the worker thread still waits for a permit before spawning
-  so the existing bounded `LazyWorker` queue remains the only intentional
-  buffering layer.
+  `tikv_client::TransactionClient` cache built lazily in `api_v2_no_prefix`
+  mode from PD endpoints plus `SecurityConfig`.
+- A shared `TxnFileLockResolveLimiter` gates how many started resolve tasks may
+  run concurrently.
+- A separate admission semaphore, sized to the resolver worker's pending
+  capacity, bounds how many spawned attempts may live in the runtime at once.
+  If admission is full, the task is dropped before start, the region returns to
+  `Ready`, and a distinct load-shedding metric is recorded.
 - rfstore now keeps per-region scheduler state with both `Inflight` and
   `CoolingDown` entries. cloud_server receives tasks only after rfstore has
   already done the authoritative per-region schedule decision.
 - The resolver creates an attempt guard before `runtime.spawn`. The spawned
-  future marks that guard as started on its first line, before any `await`.
-- If startup, client initialization, limiter acquisition, or runtime shutdown
-  prevents the future from ever starting, the pending guard cancels the region
-  immediately and no cooldown is recorded.
+  future marks that guard as started only after async client initialization and
+  limiter acquisition both succeed.
+- If startup, admission overflow, client initialization, limiter acquisition,
+  or runtime shutdown prevents the future from reaching `mark_started`, the
+  pending guard cancels the region immediately and no cooldown is recorded.
 - If the future started, dropping the guard completes the region and lets
   rfstore enter cooldown using the rate limit captured when the task was
   scheduled.

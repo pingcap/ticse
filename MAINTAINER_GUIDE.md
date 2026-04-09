@@ -917,6 +917,9 @@ Specific cautions:
   semantics, keep txn-file prewrite flow-controlled, and keep rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- cloud_server's active txn-file resolver now does client initialization and
+  concurrency waiting asynchronously behind a separate in-runtime admission
+  bound; only attempts that reach `mark_started()` may enter cooldown.
 
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
