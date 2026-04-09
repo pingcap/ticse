@@ -1803,7 +1803,7 @@ impl<'a> PeerMsgHandler<'a> {
                     .get_lock_infos(&raw_key)
                     .map_err(|err| {
                         Self::record_txn_file_active_resolve_schedule(
-                            ResolveSource::ValidateSplit,
+                            ResolveSource::UseKeySplit,
                             "parse_error",
                         );
                         error!("{} validate_split_region: get txn file key errors failed", tag;
@@ -1812,7 +1812,7 @@ impl<'a> PeerMsgHandler<'a> {
                         Error::Other(box_err!("get txn file key errors failed"))
                     })?;
                 self.schedule_txn_file_lock_active_resolve_from_lock_infos(
-                    ResolveSource::ValidateSplit,
+                    ResolveSource::UseKeySplit,
                     &lock_infos,
                 );
                 return Err(Error::KeyErrors(lock_infos_to_key_errors(lock_infos)));

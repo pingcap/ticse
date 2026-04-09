@@ -825,7 +825,7 @@ fn test_validate_split_region() {
             .unwrap()
             .unwrap();
         assert_eq!(task.region_id, fsm.peer.region().get_id());
-        assert_eq!(task.source, ResolveSource::ValidateSplit);
+        assert_eq!(task.source, ResolveSource::UseKeySplit);
         assert_eq!(task.locks.len(), 1);
         assert_eq!(task.locks[0].get_key(), b"valid_key");
         assert_eq!(task.locks[0].get_lock_version(), old_start_ts.into_inner());

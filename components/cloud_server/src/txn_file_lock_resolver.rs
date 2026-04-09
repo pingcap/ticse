@@ -281,9 +281,11 @@ async fn resolve_task(
 
 fn record_resolve_completion(metadata: ResolveTaskMetadata, start: Instant, live_locks: usize) {
     let resolved_locks = metadata.total_locks.saturating_sub(live_locks);
-    TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-        .with_label_values(&["resolved"])
-        .inc_by(resolved_locks as u64);
+    if resolved_locks > 0 {
+        TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+            .with_label_values(&["resolved"])
+            .inc_by(resolved_locks as u64);
+    }
     if live_locks > 0 {
         TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
             .with_label_values(&["live"])
@@ -334,7 +336,7 @@ fn record_resolve_panic(
     panic_payload: Box<dyn Any + Send>,
 ) {
     TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-        .with_label_values(&["error"])
+        .with_label_values(&["panic"])
         .inc_by(metadata.total_locks as u64);
     error!("{} active resolve txn file locks panicked", metadata.tag;
         "source" => metadata.source.as_str(),
@@ -344,6 +346,7 @@ fn record_resolve_panic(
         "panic" => panic_payload_message(panic_payload.as_ref()),
     );
     observe_resolve_duration(start);
+    debug_assert!(false, "txn file lock resolve task panicked");
 }
 
 fn observe_resolve_duration(start: Instant) {
