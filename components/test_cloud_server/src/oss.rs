@@ -503,11 +503,11 @@ impl ObjectStorageService {
         req: Request<Body>,
     ) -> Result<Response<Body>> {
         // CopyObject error injection: return HTTP 200 with <Error> XML body.
-        let should_inject = ctx
-            .copy_error_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                if c > 0 { Some(c - 1) } else { None }
-            });
+        let should_inject =
+            ctx.copy_error_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    if c > 0 { Some(c - 1) } else { None }
+                });
         if should_inject.is_ok() {
             return Ok(Response::builder()
                 .status(StatusCode::OK)

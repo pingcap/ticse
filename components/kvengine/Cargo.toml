@@ -120,4 +120,5 @@ proptest = "1.4"
 rstest = "0.18"
 tempfile = "3"
 test_util = { workspace = true }
+tokio = { version = "1.5", features = ["test-util"] }
 zipf = "7.0"
