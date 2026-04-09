@@ -1324,25 +1324,51 @@ impl S3FsCore {
                     );
                 }
             }
-            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
+            // Dispatch the request; on failure decide whether to retry.
+            let copy_err = match self.dispatch(req, CopyObjectError::from_response).await {
+                Err(err) => Some(format!(
+                    "failed to copy file {} from {}, err {:?}",
+                    target_key, source_key, err,
+                )),
+                // S3 CopyObject can return HTTP 200 with an error in the XML
+                // body.  We must read and check the body to detect this case.
+                // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+                Ok(mut resp) => match self
+                    .read_body(&mut resp)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                {
+                    Ok(body_str) if body_str.contains("<Error>") => Some(format!(
+                        "copy object {} from {} got 200 with error body: {}",
+                        target_key, source_key, body_str,
+                    )),
+                    Err(err) => Some(format!(
+                        "failed to read copy response body for {} from {}: {:?}",
+                        target_key, source_key, err,
+                    )),
+                    _ => None, // Success: body is empty or contains <CopyObjectResult>.
+                },
+            };
+
+            // Retry on transient errors with exponential backoff.
+            if let Some(err_msg) = copy_err {
                 if retry_cnt < self.opts.max_retry_count {
                     KVENGINE_DFS_RETRY_COUNTER.copy.get(metrics_file_type).inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                     warn!(
-                        "retry copy file {}, retry count {}, retry after {:?}, err {:?}",
-                        target_key, retry_cnt, retry_sleep, err,
+                        "retry copy file {}, retry count {}, retry after {:?}, err: {}",
+                        target_key, retry_cnt, retry_sleep, err_msg,
                     );
                     tokio::time::sleep(retry_sleep).await;
                     continue;
-                } else {
-                    let err_msg = format!(
-                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                        target_key, source_key, self.opts.max_retry_count, err,
-                    );
-                    error!("{}", err_msg);
-                    return Err(dfs::Error::S3(err_msg));
                 }
+                let err_msg = format!(
+                    "failed to copy file {} from {}, reach max retry count {}, err: {}",
+                    target_key, source_key, self.opts.max_retry_count, err_msg,
+                );
+                error!("{}", err_msg);
+                return Err(dfs::Error::S3(err_msg));
             }
 
             let duration = start_time.saturating_elapsed();
@@ -2030,6 +2056,53 @@ pub mod test_util {
         }
     }
 
+    /// Creates a test S3Fs where CopyObject (PUT with x-amz-copy-source)
+    /// returns HTTP 200 with the given XML body. This simulates the S3
+    /// "200-with-Error" behavior for CopyObject operations.
+    pub fn new_test_s3fs_copy_error(error_body: &str) -> S3Fs {
+        let error_body = error_body.to_string();
+        let dispatcher = CopyErrorDispatcher {
+            error_body: Arc::new(error_body),
+        };
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("test-s3-copy-err")
+            .enable_all()
+            .build()
+            .unwrap();
+        S3Fs::new_for_test(runtime, s3c, "shard-db".into(), "prefix".into())
+    }
+
+    #[derive(Clone)]
+    struct CopyErrorDispatcher {
+        error_body: Arc<String>,
+    }
+
+    impl rusoto_core::request::DispatchSignedRequest for CopyErrorDispatcher {
+        fn dispatch(
+            &self,
+            request: SignedRequest,
+            _timeout: Option<std::time::Duration>,
+        ) -> rusoto_core::request::DispatchSignedRequestFuture {
+            let is_copy = request.headers.contains_key("x-amz-copy-source");
+            let error_body = self.error_body.clone();
+            Box::pin(async move {
+                if is_copy {
+                    // Simulate S3 CopyObject 200-with-Error
+                    MockRequestDispatcher::with_status(200)
+                        .with_body(&error_body)
+                        .dispatch(request, _timeout)
+                        .await
+                } else {
+                    MockRequestDispatcher::with_status(200)
+                        .dispatch(request, _timeout)
+                        .await
+                }
+            })
+        }
+    }
+
     pub fn new_test_s3fs(file_data: &[u8]) -> S3Fs {
         let state = Arc::new(Mutex::new(State {
             created: false,
@@ -2306,5 +2379,35 @@ mod tests {
         // HTTP 400 (Bad Request) should NOT be retryable.
         let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::BAD_REQUEST);
         assert!(!s3fs.is_err_retryable(&err));
+    }
+
+    #[test]
+    fn test_copy_object_200_with_error() {
+        ::test_util::init_log_for_test();
+
+        let error_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <Error>\
+                <Code>InternalError</Code>\
+                <Message>We encountered an internal error. Please try again.</Message>\
+            </Error>";
+        let s3fs = crate::dfs::test_util::new_test_s3fs_copy_error(error_xml);
+
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        s3fs.runtime.spawn(async move {
+            let result = s3fs
+                .raw_copy_object("src-bucket/src-key", "dst-key", None, None)
+                .await;
+            tx.send(result).unwrap();
+        });
+
+        let result = rx.recv().unwrap();
+        assert!(result.is_err(), "should detect 200-with-Error");
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("200 with error body"),
+            "error message should mention 200-with-error, got: {}",
+            err_msg,
+        );
     }
 }
