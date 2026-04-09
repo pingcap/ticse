@@ -250,7 +250,7 @@ impl ResolveExecutor {
         match self {
             Self::Client(txn_client) => resolve_task(task.locks, txn_client).await,
             #[cfg(test)]
-            Self::Stub(resolve_task) => resolve_task(task).await,
+            Self::Stub(resolve_fn) => resolve_fn(task).await,
         }
     }
 }

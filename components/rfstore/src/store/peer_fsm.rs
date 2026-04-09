@@ -107,16 +107,6 @@ fn new_read_index_request(
     cmd
 }
 
-fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::KeyError> {
-    let mut key_errors = Vec::with_capacity(lock_infos.len());
-    for lock_info in lock_infos {
-        let mut key_error = kvrpcpb::KeyError::default();
-        key_error.set_locked(lock_info);
-        key_errors.push(key_error);
-    }
-    key_errors
-}
-
 pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
@@ -1574,7 +1564,7 @@ impl<'a> PeerMsgHandler<'a> {
                     "schedule_ask_split",
                     shard_meta.txn_file_locks().len(),
                 );
-                info!("{} skip ask split because txn file locks exist", self.peer.tag();
+                warn!("{} skip ask split because txn file locks exist", self.peer.tag();
                     "source" => source.as_str(),
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
@@ -1775,7 +1765,7 @@ impl<'a> PeerMsgHandler<'a> {
                     "validate_split_region",
                     shard_meta.txn_file_locks().len(),
                 );
-                info!("{} prepare split: txn file locks exist, retry later", tag;
+                warn!("{} prepare split: txn file locks exist, retry later", tag;
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
                 let raw_key =
@@ -3094,6 +3084,174 @@ impl<'a> PeerMsgHandler<'a> {
         );
     }
 
+    /// Check whether the peer is pending on applying raft logs.
+    ///
+    /// If busy, the peer will be recorded, until the pending logs are
+    /// applied. And after it completes applying, it will be removed from
+    /// the recording list.
+    fn on_check_peer_complete_apply_logs(&mut self) {
+        // Already completed, skip.
+        if self.fsm.peer.busy_on_apply.is_none() {
+            return;
+        }
+
+        let peer_id = self.fsm.peer.peer_id();
+        // No need to check the applying state if the peer is leader.
+        if self.fsm.peer.is_leader() {
+            self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
+            // Clear it from recoding list and update the counter, to avoid
+            // missing it when the peer is changed to leader.
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            meta.mark_peer_apply_completed(peer_id);
+            return;
+        }
+
+        let applied_idx = self.fsm.peer.get_store().applied_index();
+        let mut last_idx = self.fsm.peer.get_store().last_index();
+        // If the peer is newly added or created, no need to check the apply status.
+        if last_idx <= RAFT_INIT_LOG_INDEX {
+            self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
+            // And it should be recorded in the `completed_apply_peers_count`.
+            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+            meta.mark_peer_apply_completed(peer_id);
+            debug!(
+                "no need to check uninitialized peer";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+            );
+            return;
+        }
+        assert!(self.fsm.peer.busy_on_apply.is_some());
+
+        // This peer is restarted and the last leader commit index is not set, so
+        // it use `u64::MAX` as the last commit index to make it wait for the update
+        // of the `last_leader_committed_idx` until the `last_leader_committed_idx` has
+        // been updated.
+        last_idx = self.fsm.peer.last_leader_committed_idx.unwrap_or(u64::MAX);
+
+        // If the peer has large unapplied logs, this peer should be recorded until
+        // the lag is less than the given threshold.
+        if last_idx >= applied_idx + self.ctx.cfg.leader_transfer_max_log_lag {
+            if !self.fsm.peer.busy_on_apply.unwrap() {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.insert_busy_peer(peer_id);
+            }
+            self.fsm.peer.busy_on_apply = Some(true);
+            debug!(
+                "peer is busy on applying logs";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+            );
+        } else {
+            // Already finish apply, remove it from recording list.
+            let mut completed_count = 0;
+            {
+                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
+                meta.mark_peer_apply_completed(peer_id);
+                if let Some(count) = meta.completed_apply_peers_count.as_mut() {
+                    completed_count = *count;
+                }
+            }
+            debug!(
+                "peer completes applying logs";
+                "last_commit_idx" => last_idx,
+                "last_applied_idx" => applied_idx,
+                "region_id" => self.fsm.region_id(),
+                "peer_id" => peer_id,
+                "completed_count" => completed_count,
+            );
+            self.fsm.peer.busy_on_apply = None;
+            self.fsm.peer.reset_last_leader_committed_idx_tracking();
+        }
+    }
+}
+
+pub fn new_admin_request(region_id: u64, peer: metapb::Peer) -> RaftCmdRequest {
+    let mut request = RaftCmdRequest::default();
+    request.mut_header().set_region_id(region_id);
+    request.mut_header().set_peer(peer);
+    request
+}
+
+/// For status command.
+impl PeerMsgHandler<'_> {
+    // Handle status commands here, separate the logic, maybe we can move it
+    // to another file later.
+    // Unlike other commands (write or admin), status commands only show current
+    // store status, so no need to handle it in raft group.
+    fn execute_status_command(&mut self, request: &RaftCmdRequest) -> Result<RaftCmdResponse> {
+        let cmd_type = request.get_status_request().get_cmd_type();
+
+        let mut response = match cmd_type {
+            StatusCmdType::RegionLeader => self.execute_region_leader(),
+            StatusCmdType::RegionDetail => self.execute_region_detail(request),
+            StatusCmdType::InvalidStatus => {
+                Err(box_err!("{} invalid status command!", self.fsm.peer.tag()))
+            }
+        }?;
+        response.set_cmd_type(cmd_type);
+
+        let mut resp = RaftCmdResponse::default();
+        resp.set_status_response(response);
+        // Bind peer current term here.
+        bind_term(&mut resp, self.fsm.peer.term());
+        Ok(resp)
+    }
+
+    fn execute_region_leader(&mut self) -> Result<StatusResponse> {
+        let mut resp = StatusResponse::default();
+        if let Some(leader) = self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()) {
+            resp.mut_region_leader().set_leader(leader);
+        }
+
+        Ok(resp)
+    }
+
+    fn execute_region_detail(&mut self, request: &RaftCmdRequest) -> Result<StatusResponse> {
+        if !self.fsm.peer.get_store().is_initialized() {
+            let region_id = request.get_header().get_region_id();
+            return Err(Error::RegionNotInitialized(region_id));
+        }
+        let mut resp = StatusResponse::default();
+        resp.mut_region_detail()
+            .set_region(self.fsm.peer.region().clone());
+        if let Some(leader) = self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()) {
+            resp.mut_region_detail().set_leader(leader);
+        }
+
+        Ok(resp)
+    }
+}
+
+pub struct MsgDebug<'a>(pub &'a RaftMessage);
+
+impl std::fmt::Display for MsgDebug<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = self.0.get_message();
+        write!(
+            f,
+            "{:?}, to: {}, from: {}, term: {}, log_term: {}, index: {}, commit: {}, reject: {}, num_entries: {}",
+            msg.msg_type,
+            msg.to,
+            msg.from,
+            msg.term,
+            msg.log_term,
+            msg.index,
+            msg.commit,
+            msg.reject,
+            msg.get_entries().len(),
+        )
+    }
+}
+
+// For active resolve txn file locks.
+impl PeerMsgHandler<'_> {
     #[inline]
     fn record_txn_file_active_resolve_schedule(source: ResolveSource, result: &'static str) {
         TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL
@@ -3107,7 +3265,9 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     #[inline]
-    fn txn_file_lock_active_resolve_settings(&self) -> Option<(u64, Duration)> {
+    fn txn_file_lock_active_resolve_settings(
+        &self,
+    ) -> Option<(u64 /* threshold_ms */, Duration /* rate_limit */)> {
         let cfg = &self.ctx.cfg.txn_file_lock_active_resolve;
         let threshold_ms = cfg.threshold.as_millis();
         (threshold_ms != 0).then_some((threshold_ms, cfg.rate_limit.0))
@@ -3321,171 +3481,16 @@ impl<'a> PeerMsgHandler<'a> {
 
         self.schedule_txn_file_lock_resolve_task(source, eligible_locks, rate_limit);
     }
-
-    /// Check whether the peer is pending on applying raft logs.
-    ///
-    /// If busy, the peer will be recorded, until the pending logs are
-    /// applied. And after it completes applying, it will be removed from
-    /// the recording list.
-    fn on_check_peer_complete_apply_logs(&mut self) {
-        // Already completed, skip.
-        if self.fsm.peer.busy_on_apply.is_none() {
-            return;
-        }
-
-        let peer_id = self.fsm.peer.peer_id();
-        // No need to check the applying state if the peer is leader.
-        if self.fsm.peer.is_leader() {
-            self.fsm.peer.busy_on_apply = None;
-            self.fsm.peer.reset_last_leader_committed_idx_tracking();
-            // Clear it from recoding list and update the counter, to avoid
-            // missing it when the peer is changed to leader.
-            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-            meta.mark_peer_apply_completed(peer_id);
-            return;
-        }
-
-        let applied_idx = self.fsm.peer.get_store().applied_index();
-        let mut last_idx = self.fsm.peer.get_store().last_index();
-        // If the peer is newly added or created, no need to check the apply status.
-        if last_idx <= RAFT_INIT_LOG_INDEX {
-            self.fsm.peer.busy_on_apply = None;
-            self.fsm.peer.reset_last_leader_committed_idx_tracking();
-            // And it should be recorded in the `completed_apply_peers_count`.
-            let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-            meta.mark_peer_apply_completed(peer_id);
-            debug!(
-                "no need to check uninitialized peer";
-                "last_commit_idx" => last_idx,
-                "last_applied_idx" => applied_idx,
-                "region_id" => self.fsm.region_id(),
-                "peer_id" => peer_id,
-            );
-            return;
-        }
-        assert!(self.fsm.peer.busy_on_apply.is_some());
-
-        // This peer is restarted and the last leader commit index is not set, so
-        // it use `u64::MAX` as the last commit index to make it wait for the update
-        // of the `last_leader_committed_idx` until the `last_leader_committed_idx` has
-        // been updated.
-        last_idx = self.fsm.peer.last_leader_committed_idx.unwrap_or(u64::MAX);
-
-        // If the peer has large unapplied logs, this peer should be recorded until
-        // the lag is less than the given threshold.
-        if last_idx >= applied_idx + self.ctx.cfg.leader_transfer_max_log_lag {
-            if !self.fsm.peer.busy_on_apply.unwrap() {
-                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-                meta.insert_busy_peer(peer_id);
-            }
-            self.fsm.peer.busy_on_apply = Some(true);
-            debug!(
-                "peer is busy on applying logs";
-                "last_commit_idx" => last_idx,
-                "last_applied_idx" => applied_idx,
-                "region_id" => self.fsm.region_id(),
-                "peer_id" => peer_id,
-            );
-        } else {
-            // Already finish apply, remove it from recording list.
-            let mut completed_count = 0;
-            {
-                let mut meta = self.ctx.global.busy_apply_status.lock().unwrap();
-                meta.mark_peer_apply_completed(peer_id);
-                if let Some(count) = meta.completed_apply_peers_count.as_mut() {
-                    completed_count = *count;
-                }
-            }
-            debug!(
-                "peer completes applying logs";
-                "last_commit_idx" => last_idx,
-                "last_applied_idx" => applied_idx,
-                "region_id" => self.fsm.region_id(),
-                "peer_id" => peer_id,
-                "completed_count" => completed_count,
-            );
-            self.fsm.peer.busy_on_apply = None;
-            self.fsm.peer.reset_last_leader_committed_idx_tracking();
-        }
-    }
 }
 
-pub fn new_admin_request(region_id: u64, peer: metapb::Peer) -> RaftCmdRequest {
-    let mut request = RaftCmdRequest::default();
-    request.mut_header().set_region_id(region_id);
-    request.mut_header().set_peer(peer);
-    request
-}
-
-/// For status command.
-impl PeerMsgHandler<'_> {
-    // Handle status commands here, separate the logic, maybe we can move it
-    // to another file later.
-    // Unlike other commands (write or admin), status commands only show current
-    // store status, so no need to handle it in raft group.
-    fn execute_status_command(&mut self, request: &RaftCmdRequest) -> Result<RaftCmdResponse> {
-        let cmd_type = request.get_status_request().get_cmd_type();
-
-        let mut response = match cmd_type {
-            StatusCmdType::RegionLeader => self.execute_region_leader(),
-            StatusCmdType::RegionDetail => self.execute_region_detail(request),
-            StatusCmdType::InvalidStatus => {
-                Err(box_err!("{} invalid status command!", self.fsm.peer.tag()))
-            }
-        }?;
-        response.set_cmd_type(cmd_type);
-
-        let mut resp = RaftCmdResponse::default();
-        resp.set_status_response(response);
-        // Bind peer current term here.
-        bind_term(&mut resp, self.fsm.peer.term());
-        Ok(resp)
+fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::KeyError> {
+    let mut key_errors = Vec::with_capacity(lock_infos.len());
+    for lock_info in lock_infos {
+        let mut key_error = kvrpcpb::KeyError::default();
+        key_error.set_locked(lock_info);
+        key_errors.push(key_error);
     }
-
-    fn execute_region_leader(&mut self) -> Result<StatusResponse> {
-        let mut resp = StatusResponse::default();
-        if let Some(leader) = self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()) {
-            resp.mut_region_leader().set_leader(leader);
-        }
-
-        Ok(resp)
-    }
-
-    fn execute_region_detail(&mut self, request: &RaftCmdRequest) -> Result<StatusResponse> {
-        if !self.fsm.peer.get_store().is_initialized() {
-            let region_id = request.get_header().get_region_id();
-            return Err(Error::RegionNotInitialized(region_id));
-        }
-        let mut resp = StatusResponse::default();
-        resp.mut_region_detail()
-            .set_region(self.fsm.peer.region().clone());
-        if let Some(leader) = self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()) {
-            resp.mut_region_detail().set_leader(leader);
-        }
-
-        Ok(resp)
-    }
-}
-
-pub struct MsgDebug<'a>(pub &'a RaftMessage);
-
-impl std::fmt::Display for MsgDebug<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let msg = self.0.get_message();
-        write!(
-            f,
-            "{:?}, to: {}, from: {}, term: {}, log_term: {}, index: {}, commit: {}, reject: {}, num_entries: {}",
-            msg.msg_type,
-            msg.to,
-            msg.from,
-            msg.term,
-            msg.log_term,
-            msg.index,
-            msg.commit,
-            msg.reject,
-            msg.get_entries().len(),
-        )
-    }
+    key_errors
 }
 
 #[cfg(test)]

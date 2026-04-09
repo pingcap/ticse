@@ -22,6 +22,7 @@ use kvproto::{
 use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
 use tikv_util::{
+    codec::bytes::encode_bytes,
     config::ReadableDuration,
     thread_group::{GroupProperties, mark_shutdown, set_properties},
     worker::{ReceiverWrapper, Worker},
@@ -599,10 +600,10 @@ fn test_half_split_region() {
         let mut bucket_stats = pd_client::BucketStat::default();
         let mut meta = pd_client::BucketMeta::default();
         meta.keys = vec![
-            tikv_util::codec::bytes::encode_bytes(b"k0"),
-            tikv_util::codec::bytes::encode_bytes(b"k1"),
-            tikv_util::codec::bytes::encode_bytes(b"k2"),
-            tikv_util::codec::bytes::encode_bytes(b"k3"),
+            encode_bytes(b"k0"),
+            encode_bytes(b"k1"),
+            encode_bytes(b"k2"),
+            encode_bytes(b"k3"),
         ];
         bucket_stats.meta = Arc::new(meta);
 
@@ -634,10 +635,10 @@ fn test_half_split_region() {
         let mut bucket_stats = pd_client::BucketStat::default();
         let mut meta = pd_client::BucketMeta::default();
         meta.keys = vec![
-            tikv_util::codec::bytes::encode_bytes(b"k0"),
-            tikv_util::codec::bytes::encode_bytes(b"k1"),
-            tikv_util::codec::bytes::encode_bytes(b"k2"),
-            tikv_util::codec::bytes::encode_bytes(b"k3"),
+            encode_bytes(b"k0"),
+            encode_bytes(b"k1"),
+            encode_bytes(b"k2"),
+            encode_bytes(b"k3"),
         ];
         bucket_stats.meta = Arc::new(meta);
 
@@ -741,10 +742,10 @@ fn test_half_split_region_active_resolve_respects_cooldown() {
     let mut bucket_stats = pd_client::BucketStat::default();
     let mut meta = pd_client::BucketMeta::default();
     meta.keys = vec![
-        tikv_util::codec::bytes::encode_bytes(b"k0"),
-        tikv_util::codec::bytes::encode_bytes(b"k1"),
-        tikv_util::codec::bytes::encode_bytes(b"k2"),
-        tikv_util::codec::bytes::encode_bytes(b"k3"),
+        encode_bytes(b"k0"),
+        encode_bytes(b"k1"),
+        encode_bytes(b"k2"),
+        encode_bytes(b"k3"),
     ];
     bucket_stats.meta = Arc::new(meta);
 
@@ -817,7 +818,7 @@ fn test_validate_split_region() {
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
-    let valid_split_keys = vec![tikv_util::codec::bytes::encode_bytes(b"valid_key")];
+    let valid_split_keys = vec![encode_bytes(b"valid_key")];
 
     // ─────────────────────────────────────────────────────────────────────────────
     // SCENARIO: invalid split_keys
@@ -1288,8 +1289,8 @@ fn test_on_restore_shard(
     };
 
     let mut region = fsm.peer.region().clone();
-    region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00000"));
-    region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k99999"));
+    region.set_start_key(encode_bytes(b"k00000"));
+    region.set_end_key(encode_bytes(b"k99999"));
     fsm.peer.mut_store().set_region(region.clone());
 
     if !invalid_command {
@@ -1398,8 +1399,8 @@ fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling:
     let (mut fsm, mut raft_ctx, _tmp) = build_test_env(TestConfig::default());
 
     let mut fsm_region = fsm.peer.region().clone();
-    fsm_region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00000"));
-    fsm_region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k00001"));
+    fsm_region.set_start_key(encode_bytes(b"k00000"));
+    fsm_region.set_end_key(encode_bytes(b"k00001"));
     fsm.peer.mut_store().set_region(fsm_region.clone());
 
     let mut store_meta = StoreMeta::new(0);
@@ -1407,8 +1408,8 @@ fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling:
 
     let mut region = metapb::Region::default();
     if is_sibling {
-        region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00001"));
-        region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k00002"));
+        region.set_start_key(encode_bytes(b"k00001"));
+        region.set_end_key(encode_bytes(b"k00002"));
     }
 
     let mut admin_req = AdminRequest::default();
