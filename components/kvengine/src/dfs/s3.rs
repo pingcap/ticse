@@ -2065,9 +2065,7 @@ pub mod test_util {
             error_body: Arc::new(error_body),
         };
         let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("test-s3-copy-err")
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
@@ -2393,15 +2391,13 @@ mod tests {
             </Error>";
         let s3fs = crate::dfs::test_util::new_test_s3fs_copy_error(error_xml);
 
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
-        s3fs.runtime.spawn(async move {
-            let result = s3fs
-                .raw_copy_object("src-bucket/src-key", "dst-key", None, None)
-                .await;
-            tx.send(result).unwrap();
+        // Use block_on on the current_thread runtime so tokio's mock clock
+        // auto-advances through all retry sleeps (~511s) instantly.
+        let result = s3fs.runtime.block_on(async {
+            tokio::time::pause();
+            s3fs.raw_copy_object("src-bucket/src-key", "dst-key", None, None)
+                .await
         });
-
-        let result = rx.recv().unwrap();
         assert!(result.is_err(), "should detect 200-with-Error");
         let err_msg = format!("{:?}", result.unwrap_err());
         assert!(
