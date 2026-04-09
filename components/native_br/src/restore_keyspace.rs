@@ -311,6 +311,7 @@ pub fn restore_keyspace(
             restore_config: config.clone(),
             data_dir: &working_path,
             truncate_ts,
+            master_key,
         };
         let restored = env.execute(packed)?;
         return Ok(restored);
@@ -1068,12 +1069,13 @@ impl BackupCluster {
         restore_conf: RestoreConfig,
         target_keyspace_id: u32,
         truncate_ts: u64,
+        master_key: Option<MasterKey>,
     ) -> Result<Self> {
         let (keyspace_start, keyspace_end) =
             ApiV2::get_keyspace_range_by_id(packed_backup.keyspace_id);
         let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
         let security_conf = restore_conf.security.clone();
-        let master_key = box_try!(dfs.get_runtime().block_on(security_conf.new_master_key()));
+        let master_key = resolve_master_key(&dfs, &security_conf, master_key)?;
         let mut cluster = Self {
             tag: tag.clone(),
             path,
@@ -3592,9 +3594,36 @@ mod tests {
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use kvengine::dfs::test_util::new_test_s3fs;
-    use security::SecurityConfig;
+    use security::{GetSecurityManager, SecurityConfig};
+    use tempdir::TempDir;
 
     use super::*;
+
+    struct MockPdClient;
+
+    impl PdClient for MockPdClient {}
+
+    impl GetSecurityManager for MockPdClient {}
+
+    fn new_test_packed_backup(keyspace_id: u32) -> PackedBackup {
+        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let mut snapshot = pb::Snapshot::new();
+        snapshot.set_outer_start(keyspace_start);
+        snapshot.set_outer_end(keyspace_end);
+
+        let mut shard = pb::ChangeSet::new();
+        shard.set_shard_id(1);
+        shard.set_shard_ver(1);
+        shard.set_snapshot(snapshot);
+
+        let mut packed = PackedBackup::new();
+        packed.set_backup_ts(123);
+        packed.set_safe_ts(120);
+        packed.set_keyspace_id(keyspace_id);
+        packed.set_unpacked(true);
+        packed.mut_shards().push(shard);
+        packed
+    }
 
     #[test]
     fn test_resolve_master_key_prefers_injected_key() {
@@ -3633,6 +3662,43 @@ mod tests {
         expected.resize(32, 11);
 
         assert_eq!(resolved.export(), MasterKey::new(&expected).export());
+    }
+
+    #[test]
+    fn test_of_packed_prefers_injected_master_key() {
+        const KEYSPACE_ID: u32 = 42;
+
+        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
+        let injected = MasterKey::new(&[9; 32]);
+        let restore_conf = RestoreConfig {
+            security: SecurityConfig {
+                master_key: cloud_encryption::MasterKeyConfig {
+                    vendor: "aws".to_owned(),
+                    key_id: "test-key".to_owned(),
+                    cipher_text: "%%%not-base64%%%".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let packed = new_test_packed_backup(KEYSPACE_ID);
+        let dir = TempDir::new("packed-master-key").unwrap();
+
+        let cluster = BackupCluster::of_packed(
+            &packed,
+            dir.path().to_path_buf(),
+            Arc::new(MockPdClient) as Arc<dyn PdClient>,
+            None,
+            dfs,
+            restore_conf,
+            KEYSPACE_ID,
+            packed.backup_ts,
+            Some(injected.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(cluster.get_master_key().export(), injected.export());
     }
 
     #[test]
