@@ -54,6 +54,7 @@ use spfresh::{
     index_manager::{ActiveIndex, IndexInitConfig, IndexKey, IndexManager, IndexManagerError},
     store::Store,
     tikv_row_vector::{encode_table_row_key_prefix, validate_handle_bytes},
+    txn::{AppliedBaseTs, IndexState},
 };
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableSize},
@@ -73,6 +74,7 @@ use crate::{
         VECTOR_LOAD_TXN_RECORDS, VECTOR_LOAD_TXN_RETRIES_TOTAL, VECTOR_LOAD_TXN_RETRY_REASON_TOTAL,
         VECTOR_LOAD_TXN_SECONDS,
     },
+    spfresh_incremental_lifecycle::{LifecycleRegistration, SpfreshIncrementalLifecycleManager},
     spfresh_index_config::{
         IndexOptionsConfig, PersistedIndexConfig, build_spfresh_index_options,
         parse_distance_metric, parse_rot_algorithm,
@@ -145,7 +147,7 @@ impl VectorLoadConfig {
     }
 }
 
-fn build_process_partition_cache_config(
+pub(crate) fn build_process_partition_cache_config(
     capacity: AbsoluteOrPercentSize,
 ) -> spfresh::PartitionCacheConfig {
     let max_bytes = capacity.as_memory_size().min(usize::MAX as u64) as usize;
@@ -340,6 +342,7 @@ struct InitTaskRequest {
     distance_metric: String,
     seed: u64,
     vector_column_id: i64,
+    base_snapshot_ts: u64,
 
     #[serde(default)]
     index_options: IndexOptionsConfig,
@@ -403,6 +406,8 @@ struct TaskCheckpoint {
     status: TaskStatus,
     index: IndexId,
     config: PersistedIndexConfig,
+    #[serde(default)]
+    base_snapshot_ts: u64,
     writers: Vec<WriterCheckpoint>,
     updated_at_ms: i64,
     canceled_at_ms: Option<i64>,
@@ -420,6 +425,7 @@ struct VectorTask {
     task_id: String,
     index: IndexId,
     config: PersistedIndexConfig,
+    base_snapshot_ts: u64,
     state: Mutex<TaskRuntimeState>,
     writers: DashMap<u64, Arc<WriterState>>,
     ingest_senders: DashMap<u64, mpsc::Sender<IngestChunk>>,
@@ -433,11 +439,17 @@ struct VectorTask {
 }
 
 impl VectorTask {
-    fn new(task_id: String, index: IndexId, config: PersistedIndexConfig) -> Self {
+    fn new(
+        task_id: String,
+        index: IndexId,
+        config: PersistedIndexConfig,
+        base_snapshot_ts: u64,
+    ) -> Self {
         Self {
             task_id,
             index,
             config,
+            base_snapshot_ts,
             state: Mutex::new(TaskRuntimeState {
                 status: TaskStatus::Running,
                 error: String::new(),
@@ -457,6 +469,14 @@ impl VectorTask {
 
     fn status(&self) -> TaskStatus {
         self.state.lock().unwrap().status.clone()
+    }
+
+    fn index_key(&self) -> IndexKey {
+        IndexKey {
+            keyspace_id: self.index.keyspace_id,
+            table_id: self.index.table_id,
+            index_id: self.index.index_id,
+        }
     }
 
     fn set_error(&self, err: String) {
@@ -586,6 +606,7 @@ impl VectorTask {
             status: guard.status,
             index: self.index.clone(),
             config: self.config.clone(),
+            base_snapshot_ts: self.base_snapshot_ts,
             writers,
             updated_at_ms: self.updated_at_ms.load(Ordering::Acquire),
             canceled_at_ms: guard.canceled_at_ms,
@@ -603,12 +624,195 @@ impl VectorTask {
     }
 }
 
+async fn persist_vector_load_index_state(
+    index_entry: &ActiveIndex,
+    index_state: IndexState,
+) -> Result<(), String> {
+    Store::run_transaction(
+        &*index_entry.kv_store,
+        Box::new(move |txn| {
+            Box::pin(async move {
+                txn.put_index_state(index_state).await?;
+                Ok(())
+            })
+        }),
+    )
+    .await
+    .map_err(|e| format!("persist index state: {e}"))
+}
+
+async fn attach_index_entry_for_task(
+    task: &Arc<VectorTask>,
+    entry: Arc<ActiveIndex>,
+    checkpoint_writer: &CheckpointWriter,
+) -> Result<(), String> {
+    persist_vector_load_index_state(&entry, IndexState::Building).await?;
+    task.attach_index_entry(entry);
+    checkpoint_writer
+        .write(
+            task.clone(),
+            CheckpointWriteMode::Force,
+            CheckpointWriteRequirement::Required,
+        )
+        .await
+}
+
+async fn persist_vector_load_finalize_metadata(
+    index_entry: &ActiveIndex,
+    base_snapshot_ts: u64,
+) -> Result<(), String> {
+    Store::run_transaction(
+        &*index_entry.kv_store,
+        Box::new(move |txn| {
+            Box::pin(async move {
+                // The watermark and READY state must become visible atomically.
+                txn.put_applied_base_ts(AppliedBaseTs(base_snapshot_ts))
+                    .await?;
+                txn.put_index_state(IndexState::Ready).await?;
+                Ok(())
+            })
+        }),
+    )
+    .await
+    .map_err(|e| format!("persist finalize metadata: {e}"))
+}
+
+async fn finish_finalize_after_barrier(
+    task: &Arc<VectorTask>,
+    checkpoint_writer: &CheckpointWriter,
+) -> Result<Response<Body>, (StatusCode, String)> {
+    let Some(index_entry) = task.get_index_entry() else {
+        return Err((
+            StatusCode::CONFLICT,
+            "task not initialized, call init first".to_string(),
+        ));
+    };
+    persist_vector_load_finalize_metadata(&index_entry, task.base_snapshot_ts)
+        .await
+        .map_err(|e| {
+            error!(
+                "vector load finalize metadata write failed: {}",
+                e;
+                "task_id" => &task.task_id,
+                "keyspace_id" => task.index.keyspace_id,
+                "table_id" => task.index.table_id,
+                "index_id" => task.index.index_id,
+                "base_snapshot_ts" => task.base_snapshot_ts,
+            );
+            (StatusCode::INTERNAL_SERVER_ERROR, e)
+        })?;
+
+    task.set_finished();
+    checkpoint_writer
+        .write(
+            task.clone(),
+            CheckpointWriteMode::Force,
+            CheckpointWriteRequirement::Required,
+        )
+        .await
+        .map_err(|e| {
+            task.set_error(e.clone());
+            (StatusCode::INTERNAL_SERVER_ERROR, e)
+        })?;
+
+    let writer_progresses = task.collect_writer_progresses();
+    let total_inserted_records = writer_progresses
+        .iter()
+        .map(|(_, progress)| progress.inserted_records)
+        .sum::<u64>();
+    let max_received_chunk_id = writer_progresses
+        .iter()
+        .map(|(_, progress)| progress.received_chunk_id)
+        .max()
+        .unwrap_or(0);
+    let max_ingested_chunk_id = writer_progresses
+        .iter()
+        .map(|(_, progress)| progress.ingested_chunk_id)
+        .max()
+        .unwrap_or(0);
+    let pending_fixups = task
+        .get_index_entry()
+        .map(|entry| entry.index.pending_fixup_count())
+        .unwrap_or(0);
+    info!(
+        "vector load finished";
+        "task_id" => &task.task_id,
+        "keyspace_id" => task.index.keyspace_id,
+        "table_id" => task.index.table_id,
+        "index_id" => task.index.index_id,
+        "writers" => writer_progresses.len(),
+        "total_inserted_records" => total_inserted_records,
+        "max_received_chunk_id" => max_received_chunk_id,
+        "max_ingested_chunk_id" => max_ingested_chunk_id,
+        "pending_fixups" => pending_fixups,
+        "base_snapshot_ts" => task.base_snapshot_ts,
+    );
+
+    let resp = task.snapshot_states();
+    Ok(make_json_response(StatusCode::OK, &resp))
+}
+
+fn finished_task_lifecycle_registration(task: &VectorTask) -> LifecycleRegistration {
+    LifecycleRegistration {
+        key: task.index_key(),
+        base_snapshot_ts: task.base_snapshot_ts,
+    }
+}
+
+fn collect_finished_task_lifecycle_registrations(
+    tasks: &DashMap<String, Arc<VectorTask>>,
+) -> Vec<LifecycleRegistration> {
+    let mut registrations = Vec::new();
+    for entry in tasks.iter() {
+        let task = entry.value();
+        if task.status() == TaskStatus::Finished {
+            registrations.push(finished_task_lifecycle_registration(task));
+        }
+    }
+    registrations.sort_by(|left, right| {
+        (left.key.keyspace_id, left.key.table_id, left.key.index_id).cmp(&(
+            right.key.keyspace_id,
+            right.key.table_id,
+            right.key.index_id,
+        ))
+    });
+    registrations
+}
+
+fn register_finished_task_with_lifecycle(
+    lifecycle_manager: &SpfreshIncrementalLifecycleManager,
+    task: &VectorTask,
+) -> Result<(), String> {
+    if task.status() != TaskStatus::Finished {
+        return Err("task must be finished before lifecycle registration".to_string());
+    }
+    lifecycle_manager
+        .register_ready_index(task.index_key(), task.base_snapshot_ts)
+        .map(|_| ())
+}
+
+async fn finish_finalize_with_lifecycle_registration(
+    task: &Arc<VectorTask>,
+    checkpoint_writer: &CheckpointWriter,
+    lifecycle_manager: &SpfreshIncrementalLifecycleManager,
+) -> Result<Response<Body>, (StatusCode, String)> {
+    let response = finish_finalize_after_barrier(task, checkpoint_writer).await?;
+    register_finished_task_with_lifecycle(lifecycle_manager, task).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("register lifecycle after finalize: {err}"),
+        )
+    })?;
+    Ok(response)
+}
+
 #[derive(Clone)]
 pub(crate) struct VectorLoadManager {
     pd: Arc<dyn PdClient>,
     runtime: Arc<tokio::runtime::Runtime>,
     txn_client: tikv_client::TransactionClient,
     index_manager: IndexManager,
+    lifecycle_manager: Arc<SpfreshIncrementalLifecycleManager>,
     tasks: Arc<DashMap<String, Arc<VectorTask>>>,
     checkpoint_storage: Option<Arc<CheckpointDir>>,
     checkpoint_writer: CheckpointWriter,
@@ -619,23 +823,11 @@ pub(crate) struct VectorLoadManager {
 }
 
 impl VectorLoadManager {
-    pub(crate) fn new(
-        pd: Arc<dyn PdClient>,
+    pub(crate) fn build_txn_client(
         endpoints: Vec<String>,
         security_config: SecurityConfig,
-        runtime: Arc<tokio::runtime::Runtime>,
-        data_dir: &str,
-        worker_limiter: WorkerLimiter,
-        partition_cache_capacity: AbsoluteOrPercentSize,
-        cfg: VectorLoadConfig,
-    ) -> Result<Self, String> {
-        cfg.validate().map_err(|e| e.to_string())?;
-        let writer_queue_capacity = cfg.writer_queue_capacity;
-        let writer_ingest_txn_concurrency = cfg.writer_ingest_txn_concurrency;
-        let inflight_limiter = InflightBytesLimiter::new(
-            cfg.global_max_inflight_bytes.0,
-            cfg.task_max_inflight_bytes.0,
-        );
+        runtime: &Arc<tokio::runtime::Runtime>,
+    ) -> Result<tikv_client::TransactionClient, String> {
         let mut client_config = tikv_client::Config::default()
             .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
         if !security_config.ca_path.is_empty()
@@ -651,14 +843,62 @@ impl VectorLoadManager {
             client_config = client_config.with_security(ca_path, cert_path, key_path);
         }
 
-        let txn_client = runtime
+        runtime
             .block_on(
                 tikv_client::TransactionClient::new_with_config_api_v2_no_prefix(
                     endpoints,
                     client_config,
                 ),
             )
-            .map_err(|e| format!("create txn client failed: {:?}", e))?;
+            .map_err(|e| format!("create txn client failed: {:?}", e))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        pd: Arc<dyn PdClient>,
+        endpoints: Vec<String>,
+        security_config: SecurityConfig,
+        runtime: Arc<tokio::runtime::Runtime>,
+        lifecycle_manager: Arc<SpfreshIncrementalLifecycleManager>,
+        data_dir: &str,
+        worker_limiter: WorkerLimiter,
+        partition_cache_capacity: AbsoluteOrPercentSize,
+        cfg: VectorLoadConfig,
+    ) -> Result<Self, String> {
+        let txn_client = Self::build_txn_client(endpoints, security_config, &runtime)?;
+        let index_manager = IndexManager::new_tikv(
+            txn_client.clone(),
+            build_process_partition_cache_config(partition_cache_capacity),
+        );
+        Self::new_with_shared_clients(
+            pd,
+            runtime,
+            txn_client,
+            index_manager,
+            lifecycle_manager,
+            data_dir,
+            worker_limiter,
+            cfg,
+        )
+    }
+
+    pub(crate) fn new_with_shared_clients(
+        pd: Arc<dyn PdClient>,
+        runtime: Arc<tokio::runtime::Runtime>,
+        txn_client: tikv_client::TransactionClient,
+        index_manager: IndexManager,
+        lifecycle_manager: Arc<SpfreshIncrementalLifecycleManager>,
+        data_dir: &str,
+        worker_limiter: WorkerLimiter,
+        cfg: VectorLoadConfig,
+    ) -> Result<Self, String> {
+        cfg.validate().map_err(|e| e.to_string())?;
+        let writer_queue_capacity = cfg.writer_queue_capacity;
+        let writer_ingest_txn_concurrency = cfg.writer_ingest_txn_concurrency;
+        let inflight_limiter = InflightBytesLimiter::new(
+            cfg.global_max_inflight_bytes.0,
+            cfg.task_max_inflight_bytes.0,
+        );
 
         let checkpoint_storage = if data_dir.is_empty() {
             None
@@ -679,16 +919,12 @@ impl VectorLoadManager {
         };
         let checkpoint_writer = CheckpointWriter::new(checkpoint_storage.clone());
 
-        let index_manager = IndexManager::new_tikv(
-            txn_client.clone(),
-            build_process_partition_cache_config(partition_cache_capacity),
-        );
-
         Ok(Self {
             pd,
             runtime,
             txn_client,
             index_manager,
+            lifecycle_manager,
             tasks: Arc::new(DashMap::default()),
             checkpoint_storage,
             checkpoint_writer,
@@ -705,6 +941,12 @@ impl VectorLoadManager {
 
     pub(crate) fn index_manager(&self) -> IndexManager {
         self.index_manager.clone()
+    }
+
+    pub(crate) fn lifecycle_recovery_registrations(&self) -> Vec<LifecycleRegistration> {
+        // Step 8 foundation uses recovered finished vector-load checkpoints as
+        // the bounded restart source until a stronger durable registry exists.
+        collect_finished_task_lifecycle_registrations(self.tasks.as_ref())
     }
 
     pub(crate) fn try_recover_or_clean_tasks_by_checkpoint(&self) {
@@ -743,6 +985,8 @@ impl VectorLoadManager {
                 "default keyspace is not supported".to_string(),
             ));
         }
+        validate_base_snapshot_ts(req.base_snapshot_ts)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let index = IndexId {
             keyspace_id: req.keyspace_id,
             table_id: req.table_id,
@@ -769,6 +1013,12 @@ impl VectorLoadManager {
                         "task_id already exists with different index config".to_string(),
                     ));
                 }
+                if task.base_snapshot_ts != req.base_snapshot_ts {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "task_id already exists with different base_snapshot_ts".to_string(),
+                    ));
+                }
                 match task.status() {
                     TaskStatus::Running | TaskStatus::Finalizing => task.clone(),
                     TaskStatus::Finished => {
@@ -783,7 +1033,12 @@ impl VectorLoadManager {
                 }
             }
             Entry::Vacant(entry) => {
-                let task = Arc::new(VectorTask::new(task_id.to_string(), index, config));
+                let task = Arc::new(VectorTask::new(
+                    task_id.to_string(),
+                    index,
+                    config,
+                    req.base_snapshot_ts,
+                ));
                 entry.insert(task.clone());
                 VECTOR_LOAD_TASK_TOTAL
                     .with_label_values(&[TaskStatus::Running.as_str()])
@@ -809,16 +1064,7 @@ impl VectorLoadManager {
                 return Err((code, msg));
             }
         };
-        task.attach_index_entry(entry);
-        if let Err(err) = self
-            .checkpoint_writer
-            .write(
-                task.clone(),
-                CheckpointWriteMode::Force,
-                CheckpointWriteRequirement::Required,
-            )
-            .await
-        {
+        if let Err(err) = attach_index_entry_for_task(&task, entry, &self.checkpoint_writer).await {
             if created {
                 self.tasks.remove(task_id);
                 VECTOR_LOAD_TASK_TOTAL
@@ -1158,61 +1404,30 @@ impl VectorLoadManager {
         let fixups_wait_timed_out = wait_for_task_fixups(&task, timeout_ms)
             .await
             .map_err(|e| (StatusCode::CONFLICT, e))?;
-
-        task.set_finished();
-        self.checkpoint_writer
-            .write(
-                task.clone(),
-                CheckpointWriteMode::Force,
-                CheckpointWriteRequirement::Required,
-            )
-            .await
-            .map_err(|e| {
-                task.set_error(e.clone());
-                (StatusCode::INTERNAL_SERVER_ERROR, e)
-            })?;
-
-        let writer_progresses = task.collect_writer_progresses();
-        let total_inserted_records = writer_progresses
-            .iter()
-            .map(|(_, progress)| progress.inserted_records)
-            .sum::<u64>();
-        let max_received_chunk_id = writer_progresses
-            .iter()
-            .map(|(_, progress)| progress.received_chunk_id)
-            .max()
-            .unwrap_or(0);
-        let max_ingested_chunk_id = writer_progresses
-            .iter()
-            .map(|(_, progress)| progress.ingested_chunk_id)
-            .max()
-            .unwrap_or(0);
-        let pending_fixups = task
-            .get_index_entry()
-            .map(|entry| entry.index.pending_fixup_count())
-            .unwrap_or(0);
-        info!(
-            "vector load finished";
-            "task_id" => &task.task_id,
-            "keyspace_id" => task.index.keyspace_id,
-            "table_id" => task.index.table_id,
-            "index_id" => task.index.index_id,
-            "writers" => writer_progresses.len(),
-            "total_inserted_records" => total_inserted_records,
-            "max_received_chunk_id" => max_received_chunk_id,
-            "max_ingested_chunk_id" => max_ingested_chunk_id,
-            "pending_fixups" => pending_fixups,
-            "fixups_wait_timed_out" => fixups_wait_timed_out,
-        );
-
-        let resp = task.snapshot_states();
-
-        let status = if fixups_wait_timed_out {
-            StatusCode::ACCEPTED
-        } else {
-            StatusCode::OK
-        };
-        Ok(make_json_response(status, &resp))
+        if fixups_wait_timed_out {
+            info!(
+                "vector load finalize waiting for fixups timed out";
+                "task_id" => &task.task_id,
+                "keyspace_id" => task.index.keyspace_id,
+                "table_id" => task.index.table_id,
+                "index_id" => task.index.index_id,
+                "base_snapshot_ts" => task.base_snapshot_ts,
+                "pending_fixups" => task
+                    .get_index_entry()
+                    .map(|entry| entry.index.pending_fixup_count())
+                    .unwrap_or(0),
+            );
+            return Ok(make_json_response(
+                StatusCode::ACCEPTED,
+                &task.snapshot_states(),
+            ));
+        }
+        finish_finalize_with_lifecycle_registration(
+            &task,
+            &self.checkpoint_writer,
+            self.lifecycle_manager.as_ref(),
+        )
+        .await
     }
 
     async fn delete(&self, task_id: &str) -> Result<bool, (StatusCode, String)> {
@@ -1286,6 +1501,7 @@ fn load_tasks_from_checkpoints(tasks: &DashMap<String, Arc<VectorTask>>, storage
             checkpoint.task_id.clone(),
             checkpoint.index.clone(),
             checkpoint.config.clone(),
+            checkpoint.base_snapshot_ts,
         ));
         {
             let mut state = task.state.lock().unwrap();
@@ -1985,6 +2201,13 @@ fn should_retry_ingest_txn_error(err: &spfresh::store_error::Error) -> bool {
         )
 }
 
+fn validate_base_snapshot_ts(base_snapshot_ts: u64) -> Result<(), String> {
+    if base_snapshot_ts == 0 {
+        return Err("base_snapshot_ts must be > 0".to_string());
+    }
+    Ok(())
+}
+
 fn normalize_persisted_config(req: &InitTaskRequest) -> Result<PersistedIndexConfig, String> {
     if req.dims == 0 {
         return Err("dims must be > 0".to_string());
@@ -2360,8 +2583,8 @@ async fn handle_vector_load_delete(
 /// 4. Finalize task (flush all writers, wait for fixups, and mark finished):
 ///    `POST /vector_load?cluster_id=%d&task_id=%s&finalize=true&timeout_ms=%d`
 ///    Finalize waits for fixup queue convergence (`pending=0`) before
-///    returning. On timeout, finalize still reports ingestion completion and
-///    returns a non-converged convergence state.
+///    returning. On timeout, finalize returns a non-converged state and leaves
+///    the task in `finalizing` so clients can retry the barrier later.
 ///
 /// 5. Query task state: `GET /vector_load?cluster_id=%d&task_id=%s`
 ///
@@ -2453,6 +2676,7 @@ pub(crate) async fn handle_vector_load(
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+    use tikv_client::TimestampExt;
     use tokio::sync::{Notify, Semaphore};
 
     use super::*;
@@ -2693,6 +2917,7 @@ mod tests {
             keyspace_id: 1,
             table_id: 10,
             index_id: 3,
+            base_snapshot_ts: 123,
             dims: 4,
             distance_metric: "cosine".to_string(),
             seed: 42,
@@ -2744,6 +2969,12 @@ mod tests {
         assert_eq!(err, "vector_column_id must be > 0");
     }
 
+    #[test]
+    fn test_validate_base_snapshot_ts_rejects_zero() {
+        let err = validate_base_snapshot_ts(0).unwrap_err();
+        assert_eq!(err, "base_snapshot_ts must be > 0");
+    }
+
     #[tokio::test]
     async fn test_checkpoint_writer_writes_checkpoint() {
         test_util::init_log_for_test();
@@ -2765,6 +2996,7 @@ mod tests {
                 index_id: 4,
             },
             new_task_config(2),
+            123,
         ));
 
         let writer = task.ensure_writer(7);
@@ -2788,6 +3020,7 @@ mod tests {
         let checkpoint: TaskCheckpoint = serde_json::from_str(&data).unwrap();
         assert_eq!(checkpoint.task_id, "t1");
         assert_eq!(checkpoint.status, TaskStatus::Running);
+        assert_eq!(checkpoint.base_snapshot_ts, 123);
         assert_eq!(checkpoint.writers.len(), 1);
         assert_eq!(checkpoint.writers[0].writer_id, 7);
         assert_eq!(checkpoint.writers[0].ingested_chunk_id, 11);
@@ -2815,6 +3048,7 @@ mod tests {
                 index_id: 4,
             },
             new_task_config(2),
+            456,
         ));
 
         let tmp_path = storage.tmp_file_path("t1");
@@ -2863,6 +3097,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         let writer_id = 7;
         let writer = task.ensure_writer(writer_id);
@@ -2944,6 +3179,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         let writer_id = 7;
         let writer = task.ensure_writer(writer_id);
@@ -3027,6 +3263,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         let writer_id = 7;
         let writer = task.ensure_writer(writer_id);
@@ -3114,6 +3351,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         let writer_id = 7;
 
@@ -3209,6 +3447,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         task.set_canceled("test cancel".to_string());
 
@@ -3283,6 +3522,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         let inflight = InflightBytesLimiter::new(1, 1);
         let row_prefix = encode_table_row_key_prefix(1, 1);
@@ -3361,6 +3601,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         let writer_id = 42;
         let writer = task.ensure_writer(writer_id);
@@ -3418,6 +3659,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         task.attach_index_entry(Arc::new(ActiveIndex {
             kv_store,
@@ -3460,6 +3702,7 @@ mod tests {
                 index_id: 1,
             },
             new_task_config(dims),
+            123,
         ));
         task.attach_index_entry(Arc::new(ActiveIndex {
             kv_store,
@@ -3470,6 +3713,275 @@ mod tests {
 
         let timed_out = wait_for_task_fixups(&task, Some(1)).await.unwrap();
         assert!(timed_out);
+    }
+
+    struct BeginTxnErrorClient;
+
+    #[async_trait::async_trait]
+    impl spfresh::kv_txn_client::KvTxnClientTrait for BeginTxnErrorClient {
+        async fn current_timestamp(&self) -> spfresh::store_error::Result<tikv_client::Timestamp> {
+            Ok(tikv_client::Timestamp::from_version(1))
+        }
+
+        async fn begin_txn(
+            &self,
+        ) -> spfresh::store_error::Result<Box<dyn spfresh::kv_txn_client::KvClientTxnTrait + Send>>
+        {
+            Err(spfresh::store_error::Error::Other(Box::new(
+                std::io::Error::other("begin_txn failed for test"),
+            )))
+        }
+
+        async fn begin_snapshot(
+            &self,
+            _timestamp: tikv_client::Timestamp,
+        ) -> spfresh::store_error::Result<Box<dyn spfresh::kv_txn_client::KvClientTxnTrait + Send>>
+        {
+            Err(spfresh::store_error::Error::Other(Box::new(
+                std::io::Error::other("begin_snapshot failed for test"),
+            )))
+        }
+
+        async fn unsafe_destroy_range(
+            &self,
+            _start_key: tikv_client::Key,
+            _end_key: tikv_client::Key,
+        ) -> spfresh::store_error::Result<()> {
+            Err(spfresh::store_error::Error::Other(Box::new(
+                std::io::Error::other("unsafe_destroy_range failed for test"),
+            )))
+        }
+    }
+
+    async fn new_test_active_index(
+        dims: usize,
+        base_snapshot_ts: u64,
+    ) -> (Arc<ActiveIndex>, Arc<VectorTask>) {
+        let client = spfresh::kv_client_mock::MockKvTxnClient::new();
+        let kv_store = Arc::new(
+            spfresh::kvstore::KvStore::new(Box::new(client), 1, 1, 1, dims)
+                .await
+                .unwrap(),
+        );
+        let index = spfresh::index::Index::new(
+            kv_store.clone(),
+            dims,
+            spfresh::DistanceMetric::L2Squared,
+            42,
+            new_test_index_options(0),
+            1,
+        )
+        .await
+        .unwrap();
+        let index_entry = Arc::new(ActiveIndex { kv_store, index });
+        let task = Arc::new(VectorTask::new(
+            "t1".to_string(),
+            IndexId {
+                keyspace_id: 1,
+                table_id: 1,
+                index_id: 1,
+            },
+            new_task_config(dims),
+            base_snapshot_ts,
+        ));
+        (index_entry, task)
+    }
+
+    fn new_test_task(
+        task_id: &str,
+        index: IndexId,
+        dims: usize,
+        base_snapshot_ts: u64,
+    ) -> Arc<VectorTask> {
+        Arc::new(VectorTask::new(
+            task_id.to_string(),
+            index,
+            new_task_config(dims),
+            base_snapshot_ts,
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_attach_index_entry_for_task_persists_building_state() {
+        let (index_entry, task) = new_test_active_index(2, 123).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(CheckpointDir::new(
+            dir.path().to_owned(),
+            CHECKPOINT_PREFIX,
+            CHECKPOINT_FILE_SUFFIX,
+            CHECKPOINT_TMP_FILE_SUFFIX,
+        ));
+        let checkpoint_writer = CheckpointWriter::new(Some(storage));
+
+        attach_index_entry_for_task(&task, index_entry.clone(), &checkpoint_writer)
+            .await
+            .unwrap();
+
+        let read_ts = tikv_client::Timestamp::from_version(10_000);
+        assert!(task.get_index_entry().is_some());
+        assert_eq!(
+            index_entry
+                .kv_store
+                .get_index_state_at(read_ts.clone())
+                .await
+                .unwrap(),
+            Some(spfresh::txn::IndexState::Building)
+        );
+        assert_eq!(
+            index_entry
+                .kv_store
+                .get_applied_base_ts_at(read_ts)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_finalize_after_barrier_writes_ready_state_and_applied_base_ts() {
+        let (index_entry, task) = new_test_active_index(2, 123).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(CheckpointDir::new(
+            dir.path().to_owned(),
+            CHECKPOINT_PREFIX,
+            CHECKPOINT_FILE_SUFFIX,
+            CHECKPOINT_TMP_FILE_SUFFIX,
+        ));
+        let checkpoint_writer = CheckpointWriter::new(Some(storage));
+        task.attach_index_entry(index_entry.clone());
+        task.set_finalizing().unwrap();
+
+        finish_finalize_after_barrier(&task, &checkpoint_writer)
+            .await
+            .unwrap();
+
+        let read_ts = tikv_client::Timestamp::from_version(10_000);
+        assert_eq!(
+            index_entry
+                .kv_store
+                .get_applied_base_ts_at(read_ts.clone())
+                .await
+                .unwrap(),
+            Some(spfresh::txn::AppliedBaseTs(123))
+        );
+        assert_eq!(
+            index_entry
+                .kv_store
+                .get_index_state_at(read_ts.clone())
+                .await
+                .unwrap(),
+            Some(spfresh::txn::IndexState::Ready)
+        );
+        assert_eq!(task.status(), TaskStatus::Finished);
+    }
+
+    #[test]
+    fn test_lifecycle_recovery_entries_only_include_finished_tasks() {
+        let tasks = DashMap::default();
+        let finished = new_test_task(
+            "finished",
+            IndexId {
+                keyspace_id: 1,
+                table_id: 2,
+                index_id: 3,
+            },
+            2,
+            123,
+        );
+        finished.set_finished();
+        tasks.insert("finished".to_string(), finished);
+
+        let running = new_test_task(
+            "running",
+            IndexId {
+                keyspace_id: 1,
+                table_id: 2,
+                index_id: 4,
+            },
+            2,
+            124,
+        );
+        tasks.insert("running".to_string(), running);
+
+        let errored = new_test_task(
+            "errored",
+            IndexId {
+                keyspace_id: 1,
+                table_id: 2,
+                index_id: 5,
+            },
+            2,
+            125,
+        );
+        errored.set_error("boom".to_string());
+        tasks.insert("errored".to_string(), errored);
+
+        assert_eq!(
+            collect_finished_task_lifecycle_registrations(&tasks),
+            vec![LifecycleRegistration {
+                key: IndexKey {
+                    keyspace_id: 1,
+                    table_id: 2,
+                    index_id: 3,
+                },
+                base_snapshot_ts: 123,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_finalize_lifecycle_registration_after_barrier_success() {
+        let (index_entry, task) = new_test_active_index(2, 123).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(CheckpointDir::new(
+            dir.path().to_owned(),
+            CHECKPOINT_PREFIX,
+            CHECKPOINT_FILE_SUFFIX,
+            CHECKPOINT_TMP_FILE_SUFFIX,
+        ));
+        let checkpoint_writer = CheckpointWriter::new(Some(storage));
+        let lifecycle_manager = SpfreshIncrementalLifecycleManager::new();
+        task.attach_index_entry(index_entry);
+        task.set_finalizing().unwrap();
+
+        finish_finalize_with_lifecycle_registration(&task, &checkpoint_writer, &lifecycle_manager)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            lifecycle_manager.registrations_snapshot(),
+            vec![LifecycleRegistration {
+                key: IndexKey {
+                    keyspace_id: 1,
+                    table_id: 1,
+                    index_id: 1,
+                },
+                base_snapshot_ts: 123,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_finalize_after_barrier_failure_does_not_mark_task_finished() {
+        let (index_entry, task) = new_test_active_index(2, 123).await;
+        let checkpoint_writer = CheckpointWriter::new(None);
+
+        let failing_store = Arc::new(
+            spfresh::kvstore::KvStore::open_existing(Box::new(BeginTxnErrorClient), 1, 1, 1, 2)
+                .unwrap(),
+        );
+        let failing_index_entry = Arc::new(ActiveIndex {
+            kv_store: failing_store,
+            index: index_entry.index.clone(),
+        });
+        task.attach_index_entry(failing_index_entry);
+        task.set_finalizing().unwrap();
+
+        let err = finish_finalize_after_barrier(&task, &checkpoint_writer)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(task.status(), TaskStatus::Finalizing);
     }
 
     #[test]
@@ -3498,6 +4010,7 @@ mod tests {
             updated_at_ms: 12345,
             canceled_at_ms: None,
             error: String::new(),
+            base_snapshot_ts: 789,
         };
         let path = storage.file_path(&checkpoint.task_id);
         fs::write(path, serde_json::to_string(&checkpoint).unwrap()).unwrap();
@@ -3508,6 +4021,7 @@ mod tests {
         let task = tasks.get("t1").unwrap().value().clone();
         assert_eq!(task.status(), TaskStatus::Running);
         assert_eq!(task.updated_at_ms.load(Ordering::Acquire), 12345);
+        assert_eq!(task.base_snapshot_ts, 789);
         let writer = task.writers.get(&7).unwrap().value().clone();
         let progress = writer.progress.lock().unwrap().clone();
         assert_eq!(progress.ingested_chunk_id, 11);

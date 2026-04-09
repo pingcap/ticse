@@ -952,7 +952,7 @@ impl Delegate {
 
                 let start_ts = TimeStamp::from(row.v.start_ts);
                 if row.v.r_type == EventLogType::Commit {
-                    let read_old_ts = TimeStamp::from(row.v.commit_ts).prev();
+                    let read_old_ts = TimeStamp::from(row.v.commit_ts);
                     row.needs_old_value = Some(read_old_ts);
                     assert_eq!(row.lock_count_modify, 0);
                     // In next-gen, here must be a default cf modification or short value.
@@ -1311,12 +1311,17 @@ const WARN_LAG_INTERVAL: Duration = Duration::from_secs(60);
 mod tests {
     use std::cell::Cell;
 
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use futures::{executor::block_on, stream::StreamExt};
     use kvproto::{errorpb::Error as ErrorHeader, metapb::Region};
-    use tikv_util::memory::MemoryQuota;
+    use tikv::storage::txn::tests::{must_commit, must_prewrite_put};
+    use tikv_util::{config::ReadableSize, memory::MemoryQuota};
 
     use super::*;
-    use crate::channel::{channel, recv_timeout};
+    use crate::{
+        channel::{channel, recv_timeout},
+        endpoint::tests::api_v2_key,
+    };
 
     #[test]
     fn test_error() {
@@ -1640,6 +1645,83 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(e.events[0].get_entries().get_entries().len(), 2, "{:?}", e);
+    }
+
+    #[test]
+    fn test_committed_old_value_reads_pre_commit_state() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let raw_key = api_v2_key(b"k");
+        let key = raw_key.as_ref();
+        must_prewrite_put(&mut engine, key, b"v1", key, 1);
+        must_commit(&mut engine, key, 1, 2);
+        must_prewrite_put(&mut engine, key, b"v2", key, 2);
+        must_commit(&mut engine, key, 2, 3);
+
+        let snapshot = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let mut old_value_cache = OldValueCache::new(ReadableSize::kb(1));
+        let mut statistics = Statistics::default();
+
+        let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let txn_extra_op = Arc::new(AtomicCell::new(TxnExtraOp::ReadOldValue));
+        let mut delegate = Delegate::new(1, memory_quota, txn_extra_op);
+        assert!(delegate.init_lock_tracker());
+
+        let (sink, mut drain) = channel(ConnId::default(), 1, Arc::new(MemoryQuota::new(1024)));
+        let mut downstream = Downstream::new(
+            "peer".to_owned(),
+            RegionEpoch::default(),
+            RequestId(1),
+            ConnId::new(),
+            false,
+            ObservedRange::default(),
+        );
+        downstream.set_sink(sink);
+        downstream.get_state().store(DownstreamState::Normal);
+        delegate.add_downstream(downstream);
+
+        let mut put = PutRequest::default();
+        put.key = Key::from_raw(key)
+            .append_ts(TimeStamp::new(3))
+            .into_encoded();
+        put.cf = "write".to_owned();
+        put.value = txn_types::Write::new(WriteType::Put, 2.into(), Some(b"v2".to_vec()))
+            .as_ref()
+            .to_bytes();
+
+        let mut rows_builder = RowsBuilder::default();
+        delegate.sink_txn_put(put, &mut rows_builder).unwrap();
+        let entries = rows_builder.finish_build();
+        delegate
+            .sink_downstream_tidb(entries, |row, query_ts| {
+                let key = Key::from_raw(&row.key).append_ts(row.start_ts.into());
+                row.old_value = crate::old_value::get_old_value(
+                    &snapshot,
+                    key,
+                    query_ts,
+                    &mut old_value_cache,
+                    &mut statistics,
+                )?
+                .unwrap_or_default();
+                Ok(())
+            })
+            .unwrap();
+
+        let (mut tx, mut rx) = futures::channel::mpsc::unbounded();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.spawn(async move {
+            drain.forward(&mut tx, None).await.unwrap();
+        });
+
+        let (event, _) = recv_timeout(&mut rx, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let entries = event.events[0].get_entries().get_entries();
+        assert_eq!(entries.len(), 1);
+        let row = &entries[0];
+        assert_eq!(row.get_type(), EventLogType::Committed);
+        assert_eq!(row.key.as_slice(), key);
+        assert_eq!(row.get_value(), b"v2");
+        assert_eq!(row.get_old_value(), b"v1");
     }
 
     fn test_downstream_txn_source_filter(txn_source: TxnSource, filter_loop: bool) {

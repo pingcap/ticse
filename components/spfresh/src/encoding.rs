@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::convert::TryInto;
 // Vector indexes are encoded as shown below.
 //
 // Partition metadata is stored as multiple fixed-length "item" keys per
@@ -13,8 +14,8 @@
 //
 // Where `Level 0` is `INVALID_LEVEL` (used as a metadata marker) and `Item`
 // (u8) selects which metadata value is stored:
-// - Item=0 (state): level:u32 | state:u32 | target1:u64 | target2:u64 |
-//   source:u64 | timestamp_nanos:u64
+// - Item=0 (state): level:u32 | state:u32 | target1:u64 | target2:u64 | source:u64 |
+//   timestamp_nanos:u64
 // - Item=1 (centroid): centroid_len:u32 | centroid_f32_bytes...
 // - Item=2 (hints): data_version:u64 | count_hint:u32 | reserved:u32
 //
@@ -35,7 +36,6 @@
 // - Interior partitions: encoded `f32` bytes (centroid in storage/ROT space).
 // - Leaf partitions: encoded leaf payload in storage/ROT space.
 //   - Current format is SPFresh RaBitQ7 (see `quantize::rabitq`).
-
 use std::time::{Duration, UNIX_EPOCH};
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
@@ -53,6 +53,7 @@ use crate::{
         INVALID_LEVEL, LEAF_LEVEL, LEVEL_LEN, Level, PARTITION_KEY_LEN, PartitionKey,
         PartitionState, PartitionStateDetails,
     },
+    txn::{AppliedBaseTs, IncrementalOwnerLease, IndexState},
 };
 
 /// Identifies which partition metadata item is stored under
@@ -144,6 +145,81 @@ pub fn encode_index_metadata_key(index_prefix: &[u8], item: IndexMetaItem) -> Ve
     key.encode_u64(0).unwrap();
     key.encode_u32(item as u32).unwrap();
     key
+}
+
+/// Encodes the applied-base-timestamp metadata value.
+pub fn encode_applied_base_ts_value(applied_base_ts: AppliedBaseTs) -> Vec<u8> {
+    applied_base_ts.0.to_be_bytes().to_vec()
+}
+
+/// Decodes the applied-base-timestamp metadata value.
+pub fn decode_applied_base_ts_value(data: &[u8]) -> anyhow::Result<AppliedBaseTs> {
+    if data.len() != std::mem::size_of::<u64>() {
+        anyhow::bail!(
+            "applied base ts value must be {} bytes, got {}",
+            std::mem::size_of::<u64>(),
+            data.len()
+        );
+    }
+
+    let bytes: [u8; std::mem::size_of::<u64>()] = data.try_into().expect("length checked above");
+    Ok(AppliedBaseTs(u64::from_be_bytes(bytes)))
+}
+
+/// Encodes the index-state metadata value.
+pub fn encode_index_state_value(index_state: IndexState) -> Vec<u8> {
+    (index_state as u32).to_be_bytes().to_vec()
+}
+
+/// Decodes the index-state metadata value.
+pub fn decode_index_state_value(data: &[u8]) -> anyhow::Result<IndexState> {
+    if data.len() != std::mem::size_of::<u32>() {
+        anyhow::bail!(
+            "index state value must be {} bytes, got {}",
+            std::mem::size_of::<u32>(),
+            data.len()
+        );
+    }
+
+    let bytes: [u8; std::mem::size_of::<u32>()] = data.try_into().expect("length checked above");
+    let raw = u32::from_be_bytes(bytes);
+    IndexState::from_u32(raw).ok_or_else(|| anyhow::anyhow!("unknown index state {}", raw))
+}
+
+/// Encodes the incremental-owner-lease metadata value.
+pub fn encode_incremental_owner_lease_value(
+    incremental_owner_lease: IncrementalOwnerLease,
+) -> Vec<u8> {
+    let mut value = Vec::with_capacity(std::mem::size_of::<u64>() * 2);
+    value.extend_from_slice(&incremental_owner_lease.owner_id.to_be_bytes());
+    value.extend_from_slice(&incremental_owner_lease.lease_expire_ts.to_be_bytes());
+    value
+}
+
+/// Decodes the incremental-owner-lease metadata value.
+pub fn decode_incremental_owner_lease_value(data: &[u8]) -> anyhow::Result<IncrementalOwnerLease> {
+    if data.len() != std::mem::size_of::<u64>() * 2 {
+        anyhow::bail!(
+            "incremental owner lease value must be {} bytes, got {}",
+            std::mem::size_of::<u64>() * 2,
+            data.len()
+        );
+    }
+
+    let owner_id = u64::from_be_bytes(
+        data[..std::mem::size_of::<u64>()]
+            .try_into()
+            .expect("length checked above"),
+    );
+    let lease_expire_ts = u64::from_be_bytes(
+        data[std::mem::size_of::<u64>()..]
+            .try_into()
+            .expect("length checked above"),
+    );
+    Ok(IncrementalOwnerLease {
+        owner_id,
+        lease_expire_ts,
+    })
 }
 
 /// Encodes the partition state metadata value (`PartitionMetaItem::State`).
@@ -336,7 +412,10 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::partition_meta::SECOND_LEVEL;
+    use crate::{
+        partition_meta::SECOND_LEVEL,
+        txn::{AppliedBaseTs, IncrementalOwnerLease, IndexState},
+    };
 
     #[test]
     fn test_vector_value_round_trip() {
@@ -525,5 +604,61 @@ mod tests {
     #[test]
     fn test_partition_hints_decode_rejects_truncated_data() {
         decode_partition_hints_value(&[0u8; 15]).unwrap_err();
+    }
+
+    #[test]
+    fn test_applied_base_ts_round_trip() {
+        let encoded = encode_applied_base_ts_value(AppliedBaseTs(42));
+        let decoded = decode_applied_base_ts_value(&encoded).expect("decode should succeed");
+        assert_eq!(decoded, AppliedBaseTs(42));
+    }
+
+    #[test]
+    fn test_applied_base_ts_decode_rejects_invalid_length() {
+        let err = decode_applied_base_ts_value(&[0u8; 7]).unwrap_err();
+        assert!(
+            err.to_string().contains("applied base ts"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_index_state_round_trip() {
+        let encoded = encode_index_state_value(IndexState::Ready);
+        let decoded = decode_index_state_value(&encoded).expect("decode should succeed");
+        assert_eq!(decoded, IndexState::Ready);
+    }
+
+    #[test]
+    fn test_index_state_decode_rejects_unknown_state() {
+        let err = decode_index_state_value(&3u32.to_be_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown index state"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_incremental_owner_lease_round_trip() {
+        let lease = IncrementalOwnerLease {
+            owner_id: 7,
+            lease_expire_ts: 11,
+        };
+        let encoded = encode_incremental_owner_lease_value(lease);
+        let decoded =
+            decode_incremental_owner_lease_value(&encoded).expect("decode should succeed");
+        assert_eq!(decoded, lease);
+    }
+
+    #[test]
+    fn test_incremental_owner_lease_decode_rejects_invalid_length() {
+        let err = decode_incremental_owner_lease_value(&[0u8; 15]).unwrap_err();
+        assert!(
+            err.to_string().contains("incremental owner lease"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

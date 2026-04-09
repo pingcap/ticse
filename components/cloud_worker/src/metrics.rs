@@ -375,6 +375,57 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref SPFRESH_INCREMENTAL_APPLIED_BASE_TS: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_spfresh_incremental_applied_base_ts",
+        "Current applied base tso for SPFresh incremental lifecycle registrations.",
+        &["keyspace_id", "table_id", "index_id"],
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_INCREMENTAL_GLOBAL_RESOLVED_TS: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_worker_spfresh_incremental_global_resolved_ts",
+            "Current global resolved tso for SPFresh incremental lifecycle registrations.",
+            &["keyspace_id", "table_id", "index_id"],
+        )
+        .unwrap();
+
+    pub static ref SPFRESH_INCREMENTAL_LAG_SECONDS: GaugeVec = register_gauge_vec!(
+        "tikv_worker_spfresh_incremental_lag_seconds",
+        "Current lag to now in seconds for SPFresh incremental lifecycle registrations.",
+        &["keyspace_id", "table_id", "index_id"],
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_INCREMENTAL_BUFFERED_EVENTS: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_worker_spfresh_incremental_buffered_events",
+            "Current buffered event count for SPFresh incremental lifecycle registrations.",
+            &["keyspace_id", "table_id", "index_id"],
+        )
+        .unwrap();
+
+    pub static ref SPFRESH_INCREMENTAL_BUFFERED_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_spfresh_incremental_buffered_bytes",
+        "Current buffered byte count for SPFresh incremental lifecycle registrations.",
+        &["keyspace_id", "table_id", "index_id"],
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_INCREMENTAL_ACTIVE_REGIONS: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_spfresh_incremental_active_regions",
+        "Current active region count for SPFresh incremental lifecycle registrations.",
+        &["keyspace_id", "table_id", "index_id"],
+    )
+    .unwrap();
+
+    pub static ref SPFRESH_INCREMENTAL_LIFECYCLE_STATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_spfresh_incremental_lifecycle_state",
+        "One-hot lifecycle state for SPFresh incremental lifecycle registrations.",
+        &["keyspace_id", "table_id", "index_id", "state"],
+    )
+    .unwrap();
+
     // Incremental fixup wait metrics for vector_load
     pub static ref VECTOR_LOAD_FIXUP_PENDING_BEFORE: IntGauge = register_int_gauge!(
         "tikv_worker_vector_load_fixup_pending_before",

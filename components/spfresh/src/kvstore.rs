@@ -8,7 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tikv_client::{BoundRange, Key, Timestamp, TimestampExt, transaction::Mutation};
+use tikv_client::{BoundRange, Key, KvPair, Timestamp, TimestampExt, transaction::Mutation};
 use tikv_util::codec::number::NumberEncoder;
 use tokio::sync::Mutex as TokioMutex;
 
@@ -16,7 +16,8 @@ use crate::{
     Vector, VectorRef,
     childkey::ChildKey,
     encoding::{
-        PartitionMetaItem, decode_partition_centroid_value, decode_partition_hints_value,
+        PartitionMetaItem, decode_applied_base_ts_value, decode_index_state_value,
+        decode_partition_centroid_value, decode_partition_hints_value,
         decode_partition_state_value, decode_vector_value_owned, encode_end_vector_key,
         encode_index_key_prefix, encode_index_metadata_key, encode_partition_centroid_value,
         encode_partition_hints_value, encode_partition_meta_item_key, encode_partition_state_value,
@@ -35,11 +36,18 @@ use crate::{
     quantize::rabitq::{decode_leaf_value_rabitq, encoded_leaf_value_len},
     store::{MoveSourceBatch, PartitionMetadataToGet},
     store_error::{Error, Result, is_key_already_exists_error, map_other_error},
-    txn::Txn,
+    txn::{AppliedBaseTs, IndexState, Txn},
     vector_key_decode::{decode_interior_child_key, decode_leaf_child_key},
 };
 
 const PARTITION_ID_ALLOC_BATCH_SIZE: PartitionKey = 1024;
+
+/// MVCC-visible per-index metadata needed by `/vector_search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexSearchMetadata {
+    pub applied_base_ts: Option<AppliedBaseTs>,
+    pub index_state: Option<IndexState>,
+}
 
 #[derive(Debug, Default)]
 struct PartitionIdAllocator {
@@ -532,6 +540,87 @@ impl KvStore {
         let value = txn.get(self.index_config_key_for_store()).await;
         let _ = txn.rollback().await;
         value
+    }
+
+    /// Reads the applied-base timestamp from an MVCC snapshot at `read_ts`.
+    pub async fn get_applied_base_ts_at(
+        &self,
+        read_ts: Timestamp,
+    ) -> Result<Option<AppliedBaseTs>> {
+        let mut txn = self.client.begin_snapshot(read_ts).await?;
+        let value = txn
+            .get(encode_index_metadata_key(&self.prefix, IndexMetaItem::AppliedBaseTs).into())
+            .await;
+        let _ = txn.rollback().await;
+        match value? {
+            Some(value) => decode_applied_base_ts_value(&value).map(Some).map_err(|e| {
+                Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to decode applied base ts: {e}"),
+                )))
+            }),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads the index state from an MVCC snapshot at `read_ts`.
+    pub async fn get_index_state_at(&self, read_ts: Timestamp) -> Result<Option<IndexState>> {
+        let mut txn = self.client.begin_snapshot(read_ts).await?;
+        let value = txn
+            .get(encode_index_metadata_key(&self.prefix, IndexMetaItem::IndexState).into())
+            .await;
+        let _ = txn.rollback().await;
+        match value? {
+            Some(value) => decode_index_state_value(&value).map(Some).map_err(|e| {
+                Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to decode index state: {e}"),
+                )))
+            }),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads the metadata needed by `/vector_search` from one MVCC snapshot.
+    pub async fn get_search_metadata_at(&self, read_ts: Timestamp) -> Result<IndexSearchMetadata> {
+        let applied_base_ts_key: Key =
+            encode_index_metadata_key(&self.prefix, IndexMetaItem::AppliedBaseTs).into();
+        let index_state_key: Key =
+            encode_index_metadata_key(&self.prefix, IndexMetaItem::IndexState).into();
+
+        let mut txn = self.client.begin_snapshot(read_ts).await?;
+        let found = txn
+            .batch_get(vec![applied_base_ts_key.clone(), index_state_key.clone()])
+            .await;
+        let _ = txn.rollback().await;
+
+        let mut applied_base_ts = None;
+        let mut index_state = None;
+        for KvPair(key, value) in found? {
+            if key == applied_base_ts_key {
+                applied_base_ts = Some(decode_applied_base_ts_value(&value).map_err(|e| {
+                    Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("failed to decode applied base ts: {e}"),
+                    )))
+                })?);
+                continue;
+            }
+
+            if key == index_state_key {
+                index_state = Some(decode_index_state_value(&value).map_err(|e| {
+                    Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("failed to decode index state: {e}"),
+                    )))
+                })?);
+            }
+        }
+
+        Ok(IndexSearchMetadata {
+            applied_base_ts,
+            index_state,
+        })
     }
 
     /// Initializes the raw index configuration blob if it does not already
@@ -1841,6 +1930,7 @@ impl KvStore {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use tikv_client::Timestamp;
 
     use super::*;
     use crate::{
@@ -1852,6 +1942,7 @@ mod tests {
         store::{MoveSourceBatch, PartitionMetadataToGet, PartitionToSearch, Store},
         store_error::Error,
         test_util::{default_partition_to_search, new_ready_leaf_metadata, search_set_with_limit},
+        txn::{AppliedBaseTs, IncrementalOwnerLease, IndexState, Txn},
     };
 
     async fn new_mock_store() -> KvStore {
@@ -1862,11 +1953,281 @@ mod tests {
         new_ready_leaf_metadata(3)
     }
 
+    async fn run_snapshot_txn_typed<T, F>(store: &KvStore, read_ts: Timestamp, f: F) -> Result<T>
+    where
+        F: for<'a> FnOnce(&'a mut dyn Txn) -> crate::store::BoxFuture<'a, Result<T>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<T>();
+        store
+            .run_snapshot_transaction_at(
+                read_ts,
+                Box::new(move |txn| {
+                    Box::pin(async move {
+                        let result = f(txn).await?;
+                        let _ = tx.send(result);
+                        Ok(())
+                    })
+                }),
+            )
+            .await?;
+
+        rx.await.map_err(|_| {
+            Error::Other(Box::new(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "snapshot transaction did not return a result",
+            )))
+        })
+    }
+
     #[test]
     fn test_max_partition_id_key() {
         let prefix = vec![1, 2, 3];
         let key: Vec<u8> = KvStore::max_partition_id_key(&prefix).into();
         assert_eq!(key, vec![1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn test_applied_base_ts_visibility_across_commit_and_rollback() {
+        let committed_store = new_mock_store().await;
+        let committed_value = AppliedBaseTs(42);
+        let initial_value = committed_store
+            .run_transaction_typed(move |txn| {
+                Box::pin(async move {
+                    let before = txn.get_applied_base_ts().await?;
+                    txn.put_applied_base_ts(committed_value).await?;
+                    Ok(before)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(initial_value, None);
+        assert_eq!(
+            committed_store
+                .run_transaction_typed(|txn| Box::pin(
+                    async move { txn.get_applied_base_ts().await }
+                ))
+                .await
+                .unwrap(),
+            Some(committed_value)
+        );
+
+        let rolled_back_store = new_mock_store().await;
+        let rollback_res = Store::run_transaction(
+            &rolled_back_store,
+            Box::new(|txn| {
+                Box::pin(async move {
+                    txn.put_applied_base_ts(AppliedBaseTs(99)).await?;
+                    Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "force rollback",
+                    ))))
+                })
+            }),
+        )
+        .await;
+        assert!(rollback_res.is_err());
+        assert_eq!(
+            rolled_back_store
+                .run_transaction_typed(|txn| Box::pin(
+                    async move { txn.get_applied_base_ts().await }
+                ))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_index_state_visibility_across_commit_and_rollback() {
+        let committed_store = new_mock_store().await;
+        let initial_value = committed_store
+            .run_transaction_typed(|txn| {
+                Box::pin(async move {
+                    let before = txn.get_index_state().await?;
+                    txn.put_index_state(IndexState::Ready).await?;
+                    Ok(before)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(initial_value, None);
+        assert_eq!(
+            committed_store
+                .run_transaction_typed(|txn| Box::pin(async move { txn.get_index_state().await }))
+                .await
+                .unwrap(),
+            Some(IndexState::Ready)
+        );
+
+        let rolled_back_store = new_mock_store().await;
+        let rollback_res = Store::run_transaction(
+            &rolled_back_store,
+            Box::new(|txn| {
+                Box::pin(async move {
+                    txn.put_index_state(IndexState::NeedsRebuild).await?;
+                    Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "force rollback",
+                    ))))
+                })
+            }),
+        )
+        .await;
+        assert!(rollback_res.is_err());
+        assert_eq!(
+            rolled_back_store
+                .run_transaction_typed(|txn| Box::pin(async move { txn.get_index_state().await }))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_incremental_owner_lease_visibility_across_commit_and_rollback() {
+        let committed_store = new_mock_store().await;
+        let lease = IncrementalOwnerLease {
+            owner_id: 7,
+            lease_expire_ts: 11,
+        };
+        committed_store
+            .run_transaction_typed(move |txn| {
+                Box::pin(async move {
+                    txn.put_incremental_owner_lease(lease).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            committed_store
+                .run_transaction_typed(|txn| {
+                    Box::pin(async move { txn.get_incremental_owner_lease().await })
+                })
+                .await
+                .unwrap(),
+            Some(lease)
+        );
+
+        let rolled_back_store = new_mock_store().await;
+        let rollback_res = Store::run_transaction(
+            &rolled_back_store,
+            Box::new(|txn| {
+                Box::pin(async move {
+                    txn.put_incremental_owner_lease(IncrementalOwnerLease {
+                        owner_id: 17,
+                        lease_expire_ts: 19,
+                    })
+                    .await?;
+                    Err(Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "force rollback",
+                    ))))
+                })
+            }),
+        )
+        .await;
+        assert!(rollback_res.is_err());
+        assert_eq!(
+            rolled_back_store
+                .run_transaction_typed(|txn| {
+                    Box::pin(async move { txn.get_incremental_owner_lease().await })
+                })
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_meta_reads_follow_mvcc_and_snapshot_meta_writes_fail() {
+        let store = new_mock_store().await;
+        store
+            .run_transaction_typed(|txn| {
+                Box::pin(async move {
+                    txn.put_applied_base_ts(AppliedBaseTs(10)).await?;
+                    txn.put_index_state(IndexState::Building).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        let read_ts = store.client.current_timestamp().await.unwrap();
+        store
+            .run_transaction_typed(|txn| {
+                Box::pin(async move {
+                    txn.put_applied_base_ts(AppliedBaseTs(20)).await?;
+                    txn.put_index_state(IndexState::Ready).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.get_applied_base_ts_at(read_ts.clone()).await.unwrap(),
+            Some(AppliedBaseTs(10))
+        );
+        assert_eq!(
+            store.get_index_state_at(read_ts.clone()).await.unwrap(),
+            Some(IndexState::Building)
+        );
+        assert_eq!(
+            store.get_search_metadata_at(read_ts.clone()).await.unwrap(),
+            IndexSearchMetadata {
+                applied_base_ts: Some(AppliedBaseTs(10)),
+                index_state: Some(IndexState::Building),
+            }
+        );
+
+        let err = run_snapshot_txn_typed(&store, read_ts.clone(), |txn| {
+            Box::pin(async move {
+                txn.put_applied_base_ts(AppliedBaseTs(30)).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("snapshot transaction"),
+            "unexpected error: {}",
+            err
+        );
+
+        let err = run_snapshot_txn_typed(&store, read_ts.clone(), |txn| {
+            Box::pin(async move {
+                txn.put_index_state(IndexState::NeedsRebuild).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("snapshot transaction"),
+            "unexpected error: {}",
+            err
+        );
+
+        let err = run_snapshot_txn_typed(&store, read_ts, |txn| {
+            Box::pin(async move {
+                txn.put_incremental_owner_lease(IncrementalOwnerLease {
+                    owner_id: 1,
+                    lease_expire_ts: 2,
+                })
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("snapshot transaction"),
+            "unexpected error: {}",
+            err
+        );
     }
 
     #[tokio::test]

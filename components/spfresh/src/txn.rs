@@ -64,6 +64,40 @@ pub enum AddToPartitionsBatchOutcome {
     },
 }
 
+/// Persisted CDC watermark for an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedBaseTs(pub u64);
+
+/// Persisted lifecycle state for incremental CDC consumers of an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum IndexState {
+    /// The index is still catching up and should not serve incremental reads.
+    Building = 0,
+    /// The index is fully caught up and can serve incremental reads.
+    Ready = 1,
+    /// The incremental state is invalid and must be rebuilt from base data.
+    NeedsRebuild = 2,
+}
+
+impl IndexState {
+    pub(crate) fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Building),
+            1 => Some(Self::Ready),
+            2 => Some(Self::NeedsRebuild),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted owner lease for incremental CDC processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncrementalOwnerLease {
+    pub owner_id: u64,
+    pub lease_expire_ts: u64,
+}
+
 /// Rejected partition metadata returned by
 /// [`AddToPartitionsBatchOutcome::Retry`].
 #[derive(Debug)]
@@ -111,6 +145,27 @@ pub trait Txn: Send {
     ///
     /// Implementations may ignore this hint.
     fn set_search_process_cache_validation(&mut self, _validate: bool) {}
+
+    /// Returns the applied base timestamp, if present.
+    async fn get_applied_base_ts(&mut self) -> Result<Option<AppliedBaseTs>>;
+
+    /// Stores the applied base timestamp.
+    async fn put_applied_base_ts(&mut self, applied_base_ts: AppliedBaseTs) -> Result<()>;
+
+    /// Returns the index state, if present.
+    async fn get_index_state(&mut self) -> Result<Option<IndexState>>;
+
+    /// Stores the index state.
+    async fn put_index_state(&mut self, index_state: IndexState) -> Result<()>;
+
+    /// Returns the incremental owner lease, if present.
+    async fn get_incremental_owner_lease(&mut self) -> Result<Option<IncrementalOwnerLease>>;
+
+    /// Stores the incremental owner lease.
+    async fn put_incremental_owner_lease(
+        &mut self,
+        incremental_owner_lease: IncrementalOwnerLease,
+    ) -> Result<()>;
 
     /// Returns metadata for the given partition.
     /// If `for_update` is true, the store may perform locking.

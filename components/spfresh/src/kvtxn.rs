@@ -15,13 +15,16 @@ use crate::{
     cache_eviction::{QueueEvictAction, QueuesByLevel, evict_one_from_queue},
     childkey::ChildKey,
     encoding::{
-        PartitionMetaItem, decode_partition_centroid_value, decode_partition_hints_value,
-        decode_partition_state_value, decode_vector_value_owned, encode_end_vector_key,
-        encode_partition_centroid_value, encode_partition_hints_value,
+        PartitionMetaItem, decode_applied_base_ts_value, decode_incremental_owner_lease_value,
+        decode_index_state_value, decode_partition_centroid_value, decode_partition_hints_value,
+        decode_partition_state_value, decode_vector_value_owned, encode_applied_base_ts_value,
+        encode_end_vector_key, encode_incremental_owner_lease_value, encode_index_metadata_key,
+        encode_index_state_value, encode_partition_centroid_value, encode_partition_hints_value,
         encode_partition_meta_item_key, encode_partition_state_value, encode_prefix_vector_key,
         encode_start_vector_key, encode_vector_key, encode_vector_value,
     },
     index_manager::IndexKey,
+    index_meta::IndexMetaItem,
     kv_txn_client::KvClientTxnTrait,
     partition::{LeafRabitqPartition, MAX_PARTITION_SIZE, Partition, ROOT_KEY},
     partition_cache::PartitionCache,
@@ -33,11 +36,21 @@ use crate::{
     search_set::SearchSet,
     store::PartitionToSearch,
     store_error::{Error, is_key_already_exists_error},
-    txn::{AddToPartitionsBatchOutcome, BatchRejectedPartition, PartitionBatch, Txn},
+    txn::{
+        AddToPartitionsBatchOutcome, AppliedBaseTs, BatchRejectedPartition, IncrementalOwnerLease,
+        IndexState, PartitionBatch, Txn,
+    },
     vector_key_decode::{decode_interior_child_key, decode_leaf_child_key},
 };
 
 fn invalid_partition_metadata_error(message: impl Into<String>) -> Error {
+    Error::Other(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message.into(),
+    )))
+}
+
+fn invalid_index_metadata_error(message: impl Into<String>) -> Error {
     Error::Other(Box::new(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         message.into(),
@@ -287,6 +300,25 @@ impl<'a> KvTxn<'a> {
             partition_hints_batch_get_count: 0,
         }
     }
+
+    fn index_metadata_key(&self, item: IndexMetaItem) -> Key {
+        encode_index_metadata_key(self.prefix, item).into()
+    }
+
+    async fn get_index_metadata_value(
+        &mut self,
+        item: IndexMetaItem,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.txn.get(self.index_metadata_key(item)).await
+    }
+
+    async fn put_index_metadata_value(
+        &mut self,
+        item: IndexMetaItem,
+        value: Vec<u8>,
+    ) -> Result<(), Error> {
+        self.txn.put(self.index_metadata_key(item), value).await
+    }
 }
 
 #[async_trait]
@@ -306,6 +338,75 @@ impl Txn for KvTxn<'_> {
 
     fn set_search_process_cache_validation(&mut self, validate: bool) {
         self.validate_process_cache_data_version = validate;
+    }
+
+    async fn get_applied_base_ts(&mut self) -> Result<Option<AppliedBaseTs>, Error> {
+        match self
+            .get_index_metadata_value(IndexMetaItem::AppliedBaseTs)
+            .await?
+        {
+            Some(value) => decode_applied_base_ts_value(&value).map(Some).map_err(|e| {
+                invalid_index_metadata_error(format!("failed to decode applied base ts: {e}"))
+            }),
+            None => Ok(None),
+        }
+    }
+
+    async fn put_applied_base_ts(&mut self, applied_base_ts: AppliedBaseTs) -> Result<(), Error> {
+        self.put_index_metadata_value(
+            IndexMetaItem::AppliedBaseTs,
+            encode_applied_base_ts_value(applied_base_ts),
+        )
+        .await
+    }
+
+    async fn get_index_state(&mut self) -> Result<Option<IndexState>, Error> {
+        match self
+            .get_index_metadata_value(IndexMetaItem::IndexState)
+            .await?
+        {
+            Some(value) => decode_index_state_value(&value).map(Some).map_err(|e| {
+                invalid_index_metadata_error(format!("failed to decode index state: {e}"))
+            }),
+            None => Ok(None),
+        }
+    }
+
+    async fn put_index_state(&mut self, index_state: IndexState) -> Result<(), Error> {
+        self.put_index_metadata_value(
+            IndexMetaItem::IndexState,
+            encode_index_state_value(index_state),
+        )
+        .await
+    }
+
+    async fn get_incremental_owner_lease(
+        &mut self,
+    ) -> Result<Option<IncrementalOwnerLease>, Error> {
+        match self
+            .get_index_metadata_value(IndexMetaItem::IncrementalOwnerLease)
+            .await?
+        {
+            Some(value) => decode_incremental_owner_lease_value(&value)
+                .map(Some)
+                .map_err(|e| {
+                    invalid_index_metadata_error(format!(
+                        "failed to decode incremental owner lease: {e}"
+                    ))
+                }),
+            None => Ok(None),
+        }
+    }
+
+    async fn put_incremental_owner_lease(
+        &mut self,
+        incremental_owner_lease: IncrementalOwnerLease,
+    ) -> Result<(), Error> {
+        self.put_index_metadata_value(
+            IndexMetaItem::IncrementalOwnerLease,
+            encode_incremental_owner_lease_value(incremental_owner_lease),
+        )
+        .await
     }
 
     async fn get_partition_metadata(

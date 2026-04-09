@@ -1,5 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+#![recursion_limit = "256"]
+
 mod common;
 mod error;
 mod load_data;
@@ -9,6 +11,10 @@ pub mod native_br; // pub for tests.
 mod remote_cop;
 mod schema_manager;
 mod server;
+mod spfresh_cdc_row;
+mod spfresh_cdc_subscriptions;
+mod spfresh_incremental;
+mod spfresh_incremental_lifecycle;
 mod spfresh_index_config;
 mod txn_chunk;
 mod vector_load;
@@ -81,6 +87,7 @@ use crate::{
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::RemoteCopServer,
+    spfresh_incremental_lifecycle::SpfreshIncrementalLifecycleManager,
     txn_chunk::TxnChunkHandler,
     vector_load::VectorLoadManager,
     vector_search::{VectorSearchConfig, VectorSearchManager},
@@ -145,6 +152,10 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .build()
             .unwrap(),
     );
+    let pd_for_gc_safepoint = pd.clone();
+    thread_pool.spawn(async move {
+        pd_for_gc_safepoint.watch_gc_safepoint_v2().await;
+    });
 
     let running_ctl = RunningController::default();
     let (server, ctx, svc_handles) = start_server(
@@ -335,15 +346,32 @@ fn start_server_impl(
         WorkerType::WriteSst,
     );
 
-    let vector_load_manager = Arc::new(
-        VectorLoadManager::new(
+    let vector_load_txn_client = VectorLoadManager::build_txn_client(
+        config.pd.endpoints.clone(),
+        config.security.clone(),
+        &thread_pool,
+    )
+    .unwrap();
+    let vector_load_index_manager = spfresh::index_manager::IndexManager::new_tikv(
+        vector_load_txn_client.clone(),
+        vector_load::build_process_partition_cache_config(config.spfresh_partition_cache_capacity),
+    );
+    let spfresh_incremental_lifecycle_manager =
+        Arc::new(SpfreshIncrementalLifecycleManager::new_production(
             pd.clone(),
-            config.pd.endpoints.clone(),
-            config.security.clone(),
             thread_pool.clone(),
+            vector_load_txn_client.clone(),
+            vector_load_index_manager.clone(),
+        ));
+    let vector_load_manager = Arc::new(
+        VectorLoadManager::new_with_shared_clients(
+            pd.clone(),
+            thread_pool.clone(),
+            vector_load_txn_client,
+            vector_load_index_manager,
+            spfresh_incremental_lifecycle_manager.clone(),
             &config.data_dir,
             coprocessor_limiter.clone(),
-            config.spfresh_partition_cache_capacity,
             config.vector_load.clone(),
         )
         .unwrap(),
@@ -360,6 +388,7 @@ fn start_server_impl(
         config.vector_search.max_rerank_candidates,
         config.vector_search.default_base_beam_size,
         config.vector_search.slow_search_log_threshold.0,
+        config.vector_search.max_start_ts_age_ms,
         config.vector_search.max_keys_per_batch,
     ));
 
@@ -430,6 +459,7 @@ fn start_server_impl(
         load_manager: load_manager.clone(),
         vector_load_manager: vector_load_manager.clone(),
         vector_search_manager: vector_search_manager.clone(),
+        spfresh_incremental_lifecycle_manager: spfresh_incremental_lifecycle_manager.clone(),
         br_manager,
         rep_scheduler,
         txn_chunk_handler,
@@ -466,6 +496,20 @@ fn start_server_impl(
     // try recover task from checkpoint
     load_manager.try_recover_or_clean_tasks_by_checkpoint();
     vector_load_manager.try_recover_or_clean_tasks_by_checkpoint();
+    match spfresh_incremental_lifecycle_manager
+        .recover_ready_indexes(vector_load_manager.lifecycle_recovery_registrations())
+    {
+        Ok(recovered) if recovered > 0 => {
+            info!(
+                "recovered spfresh incremental lifecycle registrations";
+                "count" => recovered
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!("failed to recover spfresh incremental lifecycle registrations"; "err" => %err);
+        }
+    }
 
     if config.register {
         let remote_compact_url = security_mgr
@@ -765,9 +809,11 @@ fn init_load_data_config(
     pd_client: &Arc<dyn PdClient>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> LoadDataConfig {
-    let mut load_data_config = LoadDataConfig::default();
-    load_data_config.enable_checkpoint = config.enable_load_data_check_point;
-    load_data_config.checksum_type = config.checksum_type;
+    let mut load_data_config = LoadDataConfig {
+        enable_checkpoint: config.enable_load_data_check_point,
+        checksum_type: config.checksum_type,
+        ..LoadDataConfig::default()
+    };
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     if is_load_data_worker {

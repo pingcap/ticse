@@ -1038,4 +1038,30 @@ mod tests {
             assert_all!([&ob1.called, &ob2.called], &[0, base_score + 1]);
         }
     }
+
+    #[test]
+    fn test_new_observer_registration_does_not_affect_existing_host_clones() {
+        let observer = TestCoprocessor::default();
+        let mut host = CoprocessorHost::default();
+        let stale_host = host.clone();
+        host.registry
+            .register_cmd_observer(1, BoxCmdObserver::new(observer.clone()));
+
+        let observe_info = CmdObserveInfo::from_handle(
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        let mut batch = CmdBatch::new(&observe_info, 1);
+        batch.push(&observe_info, 1, Cmd::default());
+
+        stale_host.on_flush_applied_cmd_batch(batch.level, vec![batch.clone()]);
+        assert_all!([&observer.called], &[0]);
+
+        host.on_flush_applied_cmd_batch(batch.level, vec![batch]);
+        assert_all!(
+            [&observer.called],
+            &[ObserverIndex::OnFlushAppliedCmdBatch as usize]
+        );
+    }
 }

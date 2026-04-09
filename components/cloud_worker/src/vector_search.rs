@@ -36,14 +36,16 @@ use spfresh::{
     encode_index_key_prefix,
     index::{Context as SearchContext, SearchOptions},
     index_manager::{IndexInitConfig, IndexKey, IndexManager, IndexManagerError},
-    kvstore::KvStore,
+    kvstore::{IndexSearchMetadata, KvStore},
     partition_meta::LEAF_LEVEL,
     search_set::SearchSet,
     tikv_row_vector::encode_table_row_key_prefix,
+    txn::{AppliedBaseTs, IndexState},
 };
 use spfreshpb::{VectorSearchRequest, VectorSearchResponse, VectorSearchRow, VectorSearchStats};
 use tikv_client::{KvPair, Timestamp, TimestampExt, TransactionOptions, Value};
 use tikv_util::{config::ReadableDuration, time::Instant, warn};
+use txn_types::TimeStamp;
 
 use crate::{
     common::{get_param, make_response},
@@ -82,9 +84,15 @@ const DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES: usize = 4096;
 // oversample_factor=2 => 200 candidates).
 const DEFAULT_VECTOR_SEARCH_MAX_KEYS_PER_BATCH: usize = 512;
 const DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD: ReadableDuration = ReadableDuration::millis(200);
+const DEFAULT_VECTOR_SEARCH_MAX_START_TS_AGE_MS: u64 = 60_000;
 
 const TIKV_RPC_RESULT_OK: &str = "ok";
 const TIKV_RPC_RESULT_ERR: &str = "err";
+const ERR_HISTORICAL_START_TS: &str = "historical start_ts is not supported; use latest start_ts";
+const ERR_INDEX_BUILDING: &str = "index building; finalize not completed";
+const ERR_INDEX_NEEDS_REBUILD: &str = "index needs rebuild; run rebuild";
+const ERR_INDEX_STATE_MISSING: &str = "index state missing; finalize not completed";
+const ERR_APPLIED_BASE_TS_MISSING: &str = "applied base ts missing; index not initialized";
 
 fn observe_tikv_client_rpc(op: &'static str, duration: Duration, result: &'static str) {
     SPFRESH_TIKV_CLIENT_RPC_TOTAL
@@ -118,6 +126,9 @@ pub struct VectorSearchConfig {
     /// Slow-search log threshold for `/vector_search`.
     pub slow_search_log_threshold: ReadableDuration,
 
+    /// Reject requests whose `start_ts` is older than this guardrail.
+    pub max_start_ts_age_ms: u64,
+
     /// Max row keys fetched in each batch_get during table lookup.
     pub max_keys_per_batch: usize,
 }
@@ -129,6 +140,7 @@ impl Default for VectorSearchConfig {
             max_rerank_candidates: DEFAULT_VECTOR_SEARCH_MAX_RERANK_CANDIDATES,
             default_base_beam_size: DEFAULT_VECTOR_SEARCH_BASE_BEAM_SIZE,
             slow_search_log_threshold: DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD,
+            max_start_ts_age_ms: DEFAULT_VECTOR_SEARCH_MAX_START_TS_AGE_MS,
             max_keys_per_batch: DEFAULT_VECTOR_SEARCH_MAX_KEYS_PER_BATCH,
         }
     }
@@ -161,6 +173,9 @@ impl VectorSearchConfig {
         }
         if self.default_base_beam_size == 0 {
             return Err("vector_search.default_base_beam_size must be > 0".into());
+        }
+        if self.max_start_ts_age_ms == 0 {
+            return Err("vector_search.max_start_ts_age_ms must be > 0".into());
         }
         if self.max_keys_per_batch == 0 {
             return Err("vector_search.max_keys_per_batch must be > 0".into());
@@ -203,6 +218,57 @@ fn should_log_slow_search(total_micros: u64, slow_search_log_threshold: Duration
     total_micros >= duration_to_micros_u64(slow_search_log_threshold)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchSnapshotPlan {
+    index_search_ts: u64,
+    table_lookup_ts: u64,
+    applied_base_ts: u64,
+}
+
+fn validate_start_ts_freshness(
+    start_ts: u64,
+    now_ms: u64,
+    max_start_ts_age_ms: u64,
+) -> Result<(), (StatusCode, String)> {
+    let start_ts_ms = TimeStamp::new(start_ts).physical();
+    let age_ms = now_ms.saturating_sub(start_ts_ms);
+    if age_ms > max_start_ts_age_ms {
+        return Err((StatusCode::BAD_REQUEST, ERR_HISTORICAL_START_TS.to_string()));
+    }
+    Ok(())
+}
+
+fn select_search_snapshot_plan(
+    index_search_ts: u64,
+    meta: IndexSearchMetadata,
+) -> Result<SearchSnapshotPlan, (StatusCode, String)> {
+    match meta.index_state {
+        Some(IndexState::Ready) => {}
+        Some(IndexState::Building) => {
+            return Err((StatusCode::CONFLICT, ERR_INDEX_BUILDING.to_string()));
+        }
+        Some(IndexState::NeedsRebuild) => {
+            return Err((StatusCode::CONFLICT, ERR_INDEX_NEEDS_REBUILD.to_string()));
+        }
+        None => {
+            return Err((StatusCode::CONFLICT, ERR_INDEX_STATE_MISSING.to_string()));
+        }
+    }
+
+    let AppliedBaseTs(applied_base_ts) = meta.applied_base_ts.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            ERR_APPLIED_BASE_TS_MISSING.to_string(),
+        )
+    })?;
+
+    Ok(SearchSnapshotPlan {
+        index_search_ts,
+        table_lookup_ts: applied_base_ts,
+        applied_base_ts,
+    })
+}
+
 pub(crate) struct VectorSearchManager {
     cluster_id: u64,
     txn_client: tikv_client::TransactionClient,
@@ -212,6 +278,7 @@ pub(crate) struct VectorSearchManager {
     max_rerank_candidates: usize,
     default_base_beam_size: u32,
     slow_search_log_threshold: Duration,
+    max_start_ts_age_ms: u64,
     max_keys_per_batch: usize,
 
     /// Derived parsed config cache: `(keyspace_id, table_id, index_id) ->
@@ -232,6 +299,7 @@ impl VectorSearchManager {
         max_rerank_candidates: usize,
         default_base_beam_size: u32,
         slow_search_log_threshold: Duration,
+        max_start_ts_age_ms: u64,
         max_keys_per_batch: usize,
     ) -> Self {
         Self {
@@ -243,6 +311,7 @@ impl VectorSearchManager {
             max_rerank_candidates,
             default_base_beam_size,
             slow_search_log_threshold,
+            max_start_ts_age_ms,
             max_keys_per_batch,
             vector_column_id_cache: DashMap::default(),
         }
@@ -352,6 +421,12 @@ impl VectorSearchManager {
                 format!("query dims too large: {query_dims} > {MAX_QUERY_DIMS}"),
             ));
         }
+        let index_search_ts = Timestamp::from_version(req.get_start_ts());
+        validate_start_ts_freshness(
+            req.get_start_ts(),
+            TimeStamp::physical_now(),
+            self.max_start_ts_age_ms,
+        )?;
 
         let permit_start = Instant::now_coarse();
         let _permit =
@@ -411,7 +486,9 @@ impl VectorSearchManager {
             let query_vector = Arc::new(decode_f32_le_bytes(&query_vector_f32_le, query_dims)?);
             let read_only = req.get_read_only();
             let metric = active.index.distance_metric();
-            let vector_column_id = self.vector_column_id(index_key).await?;
+            let vector_column_id = self
+                .vector_column_id(index_key, index_search_ts.clone())
+                .await?;
 
             let config_micros = duration_to_micros_u64(config_start.saturating_elapsed());
             stats.set_config_micros(config_micros);
@@ -426,6 +503,7 @@ impl VectorSearchManager {
             let config_start = Instant::now_coarse();
             let (cfg_value, cfg) = self
                 .load_persisted_index_config(
+                    index_search_ts.clone(),
                     index_key.keyspace_id,
                     index_key.table_id,
                     index_key.index_id,
@@ -475,16 +553,31 @@ impl VectorSearchManager {
             (active, metric, query_vector, read_only, vector_column_id)
         };
 
+        let meta_get_start = Instant::now_coarse();
+        let meta = active
+            .kv_store
+            .get_search_metadata_at(index_search_ts.clone())
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("get search metadata: {e}"),
+                )
+            })?;
+        let meta_get_micros = duration_to_micros_u64(meta_get_start.saturating_elapsed());
+        SPFRESH_SEARCH_STAGE_MICROS
+            .with_label_values(&["meta_get"])
+            .observe(meta_get_micros as f64);
+        let search_plan = select_search_snapshot_plan(req.get_start_ts(), meta)?;
+
         let rough_candidates = compute_rough_candidates(top_k, oversample)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "top_k overflow".to_string()))?;
         let max_results = rough_candidates.min(self.max_rerank_candidates);
 
-        let read_ts = Timestamp::from_version(req.get_start_ts());
-
         let search_start = Instant::now_coarse();
         let (mut candidates, search_stats) = search_candidates(
             active.kv_store.clone(),
-            read_ts.clone(),
+            index_search_ts.clone(),
             active.index.clone(),
             metric,
             query_vector.clone(),
@@ -505,11 +598,14 @@ impl VectorSearchManager {
 
         let projection = RowProjection::from_required_columns(&req.required_columns)?;
 
-        // Table lookup (MVCC snapshot at start_ts) + exact rerank.
+        // Table lookup uses the explicit base-table watermark persisted by the
+        // incremental updater. We never silently fall back to `start_ts`
+        // because the index may lag behind the request snapshot.
         let table_lookup_start = Instant::now_coarse();
-        let mut snapshot = self
-            .txn_client
-            .snapshot(read_ts, TransactionOptions::new_pessimistic());
+        let mut snapshot = self.txn_client.snapshot(
+            Timestamp::from_version(search_plan.table_lookup_ts),
+            TransactionOptions::new_pessimistic(),
+        );
 
         let mut reranker = ExactReranker::new(
             metric,
@@ -623,7 +719,11 @@ impl VectorSearchManager {
         Ok(resp)
     }
 
-    async fn vector_column_id(&self, key: IndexKey) -> Result<i64, (StatusCode, String)> {
+    async fn vector_column_id(
+        &self,
+        key: IndexKey,
+        read_ts: Timestamp,
+    ) -> Result<i64, (StatusCode, String)> {
         if let Some(entry) = self.vector_column_id_cache.get(&key) {
             return Ok(*entry.value());
         }
@@ -640,7 +740,7 @@ impl VectorSearchManager {
 
         // Fall back to reading persisted config from TiKV (should be rare).
         let (_value, cfg) = self
-            .load_persisted_index_config(key.keyspace_id, key.table_id, key.index_id)
+            .load_persisted_index_config(read_ts, key.keyspace_id, key.table_id, key.index_id)
             .await?;
         let vector_column_id = cfg.vector_column_id;
         self.vector_column_id_cache.insert(key, vector_column_id);
@@ -649,6 +749,7 @@ impl VectorSearchManager {
 
     async fn load_persisted_index_config(
         &self,
+        read_ts: Timestamp,
         keyspace_id: u32,
         table_id: i64,
         index_id: i64,
@@ -667,24 +768,8 @@ impl VectorSearchManager {
         let prefix = encode_index_key_prefix(keyspace_id, table_id, index_id);
         let config_key = KvStore::index_config_key(&prefix);
 
-        // Index data is always read at the latest snapshot; keep config reads
-        // consistent with that behavior.
-        const OP_CURRENT_TIMESTAMP: &str = "current_timestamp";
-        let read_ts_start = Instant::now_coarse();
-        let read_ts_res = self.txn_client.current_timestamp().await;
-        let read_ts_duration = read_ts_start.saturating_elapsed();
-        let read_ts_result = if read_ts_res.is_ok() {
-            TIKV_RPC_RESULT_OK
-        } else {
-            TIKV_RPC_RESULT_ERR
-        };
-        observe_tikv_client_rpc(OP_CURRENT_TIMESTAMP, read_ts_duration, read_ts_result);
-        let read_ts = read_ts_res.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("current_timestamp: {e:?}"),
-            )
-        })?;
+        // Use the request snapshot to avoid an extra `current_timestamp` RPC on
+        // the cold path and keep config reads aligned with the search snapshot.
         let mut snapshot = self
             .txn_client
             .snapshot(read_ts, TransactionOptions::new_pessimistic());
@@ -1556,6 +1641,90 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_start_ts_freshness_rejects_stale_request() {
+        let err = validate_start_ts_freshness(TimeStamp::compose(1_000, 7).into_inner(), 1_061, 60)
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, ERR_HISTORICAL_START_TS);
+    }
+
+    #[test]
+    fn test_select_search_snapshot_plan_rejects_building() {
+        let err = select_search_snapshot_plan(
+            123,
+            IndexSearchMetadata {
+                applied_base_ts: Some(AppliedBaseTs(100)),
+                index_state: Some(IndexState::Building),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, ERR_INDEX_BUILDING);
+    }
+
+    #[test]
+    fn test_select_search_snapshot_plan_rejects_needs_rebuild() {
+        let err = select_search_snapshot_plan(
+            123,
+            IndexSearchMetadata {
+                applied_base_ts: Some(AppliedBaseTs(100)),
+                index_state: Some(IndexState::NeedsRebuild),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, ERR_INDEX_NEEDS_REBUILD);
+    }
+
+    #[test]
+    fn test_select_search_snapshot_plan_rejects_missing_applied_base_ts() {
+        let err = select_search_snapshot_plan(
+            123,
+            IndexSearchMetadata {
+                applied_base_ts: None,
+                index_state: Some(IndexState::Ready),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert_eq!(err.1, ERR_APPLIED_BASE_TS_MISSING);
+    }
+
+    #[test]
+    fn test_select_search_snapshot_plan_rejects_missing_index_state() {
+        let err = select_search_snapshot_plan(
+            123,
+            IndexSearchMetadata {
+                applied_base_ts: Some(AppliedBaseTs(100)),
+                index_state: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1, ERR_INDEX_STATE_MISSING);
+    }
+
+    #[test]
+    fn test_select_search_snapshot_plan_uses_applied_base_ts_for_table_lookup() {
+        let plan = select_search_snapshot_plan(
+            123,
+            IndexSearchMetadata {
+                applied_base_ts: Some(AppliedBaseTs(88)),
+                index_state: Some(IndexState::Ready),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            SearchSnapshotPlan {
+                index_search_ts: 123,
+                table_lookup_ts: 88,
+                applied_base_ts: 88,
+            }
+        );
+    }
+
+    #[test]
     fn test_compute_rough_candidates_applies_ceil_factor() {
         assert_eq!(compute_rough_candidates(100, 1.5), Some(150));
         assert_eq!(compute_rough_candidates(101, 1.5), Some(152));
@@ -1634,6 +1803,18 @@ mod tests {
     }
 
     #[test]
+    fn test_vector_search_config_validate_rejects_zero_max_start_ts_age_ms() {
+        let cfg = VectorSearchConfig {
+            max_start_ts_age_ms: 0,
+            ..VectorSearchConfig::default()
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "vector_search.max_start_ts_age_ms must be > 0"
+        );
+    }
+
+    #[test]
     fn test_vector_search_config_validate_rejects_zero_max_rerank_candidates() {
         let cfg = VectorSearchConfig {
             max_rerank_candidates: 0,
@@ -1674,6 +1855,10 @@ mod tests {
         assert_eq!(
             VectorSearchConfig::default().slow_search_log_threshold,
             DEFAULT_VECTOR_SEARCH_SLOW_LOG_THRESHOLD
+        );
+        assert_eq!(
+            VectorSearchConfig::default().max_start_ts_age_ms,
+            DEFAULT_VECTOR_SEARCH_MAX_START_TS_AGE_MS
         );
         assert_eq!(
             VectorSearchConfig::default().max_keys_per_batch,

@@ -93,7 +93,10 @@ In addition:
 `index_meta::IndexMetaItem` currently includes:
 
 - `MaxPartitionId`: partition ID allocator state,
-- `IndexConfig`: raw serialized config blob for consistency checks.
+- `IndexConfig`: raw serialized config blob for consistency checks,
+- `AppliedBaseTs`: latest base-table timestamp applied into the index,
+- `IndexState`: incremental CDC lifecycle state (`Building`/`Ready`/`NeedsRebuild`),
+- `IncrementalOwnerLease`: current incremental CDC owner ID plus lease expiry timestamp.
 
 ### 3.5 Vector KV keys and values
 

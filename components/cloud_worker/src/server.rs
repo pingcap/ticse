@@ -63,9 +63,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     Config,
+    common::make_json_response,
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
+    spfresh_incremental_lifecycle::SpfreshIncrementalLifecycleManager,
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     vector_load::{self, VectorLoadManager},
@@ -86,6 +88,8 @@ pub(crate) struct Context {
     pub load_manager: Arc<LoadDataManager>,
     pub vector_load_manager: Arc<VectorLoadManager>,
     pub vector_search_manager: Arc<VectorSearchManager>,
+    #[allow(dead_code)]
+    pub spfresh_incremental_lifecycle_manager: Arc<SpfreshIncrementalLifecycleManager>,
     pub br_manager: Arc<NativeBrManager>,
     pub rep_scheduler: Option<ReplicationScheduler>,
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
@@ -189,6 +193,9 @@ where
                         "/vector_load" => handle_vector_load(ctx, req).await,
                         "/vector_search" => handle_vector_search(ctx, req).await,
                         "/metrics" => handle_get_metrics(req).await,
+                        "/debug/spfresh/incremental_lifecycle" => {
+                            handle_spfresh_incremental_lifecycle_debug(ctx, req).await
+                        }
                         "/debug/pprof/profile" => {
                             StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
                         }
@@ -580,6 +587,7 @@ async fn handle_remote_coprocessor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_remote_coprocessor_internal(
     ctx: Arc<Context>,
     cop_req: kvproto::coprocessor::Request,
@@ -781,6 +789,59 @@ async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>>
             .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     Ok(resp)
+}
+
+#[derive(serde::Serialize)]
+struct SpfreshIncrementalLifecycleDebugRegistration {
+    keyspace_id: u32,
+    table_id: i64,
+    index_id: i64,
+    runtime_state: &'static str,
+    base_snapshot_ts: u64,
+    applied_base_ts: u64,
+    global_resolved_ts: u64,
+    lag_seconds: u64,
+    active_regions: usize,
+    buffered_events: usize,
+    buffered_bytes: usize,
+    lease_expire_ts: u64,
+    last_error: Option<String>,
+    generation: u64,
+    runtime_running: bool,
+}
+
+async fn handle_spfresh_incremental_lifecycle_debug(
+    ctx: Arc<Context>,
+    req: Request<Body>,
+) -> hyper::Result<Response<Body>> {
+    if req.method() != Method::GET {
+        return http_response!(hyper::StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+    }
+
+    let registrations = ctx
+        .spfresh_incremental_lifecycle_manager
+        .registrations_snapshot()
+        .into_iter()
+        .map(|snapshot| SpfreshIncrementalLifecycleDebugRegistration {
+            keyspace_id: snapshot.registration.key.keyspace_id,
+            table_id: snapshot.registration.key.table_id,
+            index_id: snapshot.registration.key.index_id,
+            runtime_state: snapshot.status.runtime_state.as_metric_label(),
+            base_snapshot_ts: snapshot.status.base_snapshot_ts,
+            applied_base_ts: snapshot.status.applied_base_ts,
+            global_resolved_ts: snapshot.status.global_resolved_ts,
+            lag_seconds: snapshot.status.lag_seconds,
+            active_regions: snapshot.status.active_regions,
+            buffered_events: snapshot.status.buffered_events,
+            buffered_bytes: snapshot.status.buffered_bytes,
+            lease_expire_ts: snapshot.status.lease_expire_ts,
+            last_error: snapshot.status.last_error,
+            generation: snapshot.generation,
+            runtime_running: snapshot.runtime_running,
+        })
+        .collect::<Vec<_>>();
+
+    Ok(make_json_response(StatusCode::OK, &registrations))
 }
 
 // check if the client allow return response with gzip compression

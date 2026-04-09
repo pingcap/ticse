@@ -2055,6 +2055,47 @@ mod tests {
             self.inner.enable_txn_partition_cache();
         }
 
+        async fn get_applied_base_ts(
+            &mut self,
+        ) -> crate::store_error::Result<Option<crate::txn::AppliedBaseTs>> {
+            self.inner.get_applied_base_ts().await
+        }
+
+        async fn put_applied_base_ts(
+            &mut self,
+            applied_base_ts: crate::txn::AppliedBaseTs,
+        ) -> crate::store_error::Result<()> {
+            self.inner.put_applied_base_ts(applied_base_ts).await
+        }
+
+        async fn get_index_state(
+            &mut self,
+        ) -> crate::store_error::Result<Option<crate::txn::IndexState>> {
+            self.inner.get_index_state().await
+        }
+
+        async fn put_index_state(
+            &mut self,
+            index_state: crate::txn::IndexState,
+        ) -> crate::store_error::Result<()> {
+            self.inner.put_index_state(index_state).await
+        }
+
+        async fn get_incremental_owner_lease(
+            &mut self,
+        ) -> crate::store_error::Result<Option<crate::txn::IncrementalOwnerLease>> {
+            self.inner.get_incremental_owner_lease().await
+        }
+
+        async fn put_incremental_owner_lease(
+            &mut self,
+            incremental_owner_lease: crate::txn::IncrementalOwnerLease,
+        ) -> crate::store_error::Result<()> {
+            self.inner
+                .put_incremental_owner_lease(incremental_owner_lease)
+                .await
+        }
+
         async fn get_partition_metadata(
             &mut self,
             partition_key: PartitionKey,
@@ -2253,6 +2294,47 @@ mod tests {
         impl Txn for RejectOnceBatchWriteTxn<'_> {
             fn enable_txn_partition_cache(&mut self) {
                 self.inner.enable_txn_partition_cache();
+            }
+
+            async fn get_applied_base_ts(
+                &mut self,
+            ) -> crate::store_error::Result<Option<crate::txn::AppliedBaseTs>> {
+                self.inner.get_applied_base_ts().await
+            }
+
+            async fn put_applied_base_ts(
+                &mut self,
+                applied_base_ts: crate::txn::AppliedBaseTs,
+            ) -> crate::store_error::Result<()> {
+                self.inner.put_applied_base_ts(applied_base_ts).await
+            }
+
+            async fn get_index_state(
+                &mut self,
+            ) -> crate::store_error::Result<Option<crate::txn::IndexState>> {
+                self.inner.get_index_state().await
+            }
+
+            async fn put_index_state(
+                &mut self,
+                index_state: crate::txn::IndexState,
+            ) -> crate::store_error::Result<()> {
+                self.inner.put_index_state(index_state).await
+            }
+
+            async fn get_incremental_owner_lease(
+                &mut self,
+            ) -> crate::store_error::Result<Option<crate::txn::IncrementalOwnerLease>> {
+                self.inner.get_incremental_owner_lease().await
+            }
+
+            async fn put_incremental_owner_lease(
+                &mut self,
+                incremental_owner_lease: crate::txn::IncrementalOwnerLease,
+            ) -> crate::store_error::Result<()> {
+                self.inner
+                    .put_incremental_owner_lease(incremental_owner_lease)
+                    .await
             }
 
             async fn get_partition_metadata(
@@ -2633,6 +2715,47 @@ mod tests {
         impl Txn for RejectOnceBatchWriteTxn<'_> {
             fn enable_txn_partition_cache(&mut self) {
                 self.inner.enable_txn_partition_cache();
+            }
+
+            async fn get_applied_base_ts(
+                &mut self,
+            ) -> crate::store_error::Result<Option<crate::txn::AppliedBaseTs>> {
+                self.inner.get_applied_base_ts().await
+            }
+
+            async fn put_applied_base_ts(
+                &mut self,
+                applied_base_ts: crate::txn::AppliedBaseTs,
+            ) -> crate::store_error::Result<()> {
+                self.inner.put_applied_base_ts(applied_base_ts).await
+            }
+
+            async fn get_index_state(
+                &mut self,
+            ) -> crate::store_error::Result<Option<crate::txn::IndexState>> {
+                self.inner.get_index_state().await
+            }
+
+            async fn put_index_state(
+                &mut self,
+                index_state: crate::txn::IndexState,
+            ) -> crate::store_error::Result<()> {
+                self.inner.put_index_state(index_state).await
+            }
+
+            async fn get_incremental_owner_lease(
+                &mut self,
+            ) -> crate::store_error::Result<Option<crate::txn::IncrementalOwnerLease>> {
+                self.inner.get_incremental_owner_lease().await
+            }
+
+            async fn put_incremental_owner_lease(
+                &mut self,
+                incremental_owner_lease: crate::txn::IncrementalOwnerLease,
+            ) -> crate::store_error::Result<()> {
+                self.inner
+                    .put_incremental_owner_lease(incremental_owner_lease)
+                    .await
             }
 
             async fn get_partition_metadata(
