@@ -1433,7 +1433,7 @@ impl PdRunner {
                     // TODO(x): support recovery plan.
                     if GLOBAL_SERVER_READINESS
                         .connected_to_pd
-                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
                         // Log when the server readiness condition changes.

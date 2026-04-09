@@ -46,6 +46,43 @@ lazy_static! {
         register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
     pub static ref LOCK_CACHE_CAPCITY: IntGauge =
         register_int_gauge!("rfstore_lock_cache_capacity", "The capacity of lock cache").unwrap();
+    pub static ref STARTUP_BATCH_LOADED_PEERS_GAUGE: IntGauge = register_int_gauge!(
+        "rfstore_startup_batch_loaded_peers",
+        "The number of local peers loaded during store startup."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_ENABLED_GAUGE: IntGauge = register_int_gauge!(
+        "rfstore_startup_batch_enabled",
+        "Whether deterministic peer startup batching is enabled for the current store."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_CURRENT_BATCH_GAUGE: IntGauge = register_int_gauge!(
+        "rfstore_startup_batch_current_batch",
+        "The currently active startup batch id. -1 means no batch is waiting."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_CURRENT_BATCH_PEERS_GAUGE: IntGauge = register_int_gauge!(
+        "rfstore_startup_batch_current_batch_peers",
+        "The number of peers in the currently active startup batch."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_CURRENT_BATCH_CONNECTED_PEERS_GAUGE: IntGauge =
+        register_int_gauge!(
+            "rfstore_startup_batch_current_batch_connected_peers",
+            "The number of peers in the current startup batch that have observed raft connectivity."
+        )
+        .unwrap();
+    pub static ref STARTUP_BATCH_TIMEOUT_COUNTER: IntCounter = register_int_counter!(
+        "rfstore_startup_batch_timeout_total",
+        "The number of startup batches advanced by timeout."
+    )
+    .unwrap();
+    pub static ref STARTUP_BATCH_WAIT_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "rfstore_startup_batch_wait_duration_seconds",
+        "Bucketed histogram of startup batch wait durations before advancing to the next batch.",
+        exponential_buckets(0.1, 2.0, 12).unwrap()
+    )
+    .unwrap();
     pub static ref STORE_INGEST_CONVERT_TASK_STATUS: GaugeVec = register_gauge_vec!(
         "rfstore_ingest_convert_sst_task_status_counter",
         "Counter of rfstore ingest convert sst task status",
