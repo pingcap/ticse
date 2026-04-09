@@ -257,6 +257,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: env.offline,
+            master_key: None,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 

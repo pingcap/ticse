@@ -164,6 +164,7 @@ pub fn restore_keyspace_with_cfg(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
@@ -211,6 +212,7 @@ pub fn restore_keyspace_with_cfg(
         Some(pd_control),
         runtime,
         truncate_ts,
+        master_key,
         reporter,
         object_cache,
         limiter,
@@ -261,6 +263,7 @@ pub fn restore_keyspace(
     pd_control: Option<PdControl>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
@@ -357,6 +360,7 @@ pub fn restore_keyspace(
         load_all_tables: false,
         override_dfs: None,
         offline_packing: false,
+        master_key,
         object_cache,
         rfengine_cache,
     };
@@ -686,6 +690,11 @@ pub struct BackupClusterOptions {
     pub load_all_tables: bool, // `true` for "check_table" ONLY.
     pub override_dfs: Option<Arc<dyn Dfs>>,
     pub offline_packing: bool,
+    /// A runtime-resolved master key to reuse for restore setup.
+    ///
+    /// When this is `Some`, `BackupCluster` must use it directly instead of
+    /// resolving a new key from `restore_conf.security`.
+    pub master_key: Option<MasterKey>,
 }
 
 pub struct BackupCluster {
@@ -751,6 +760,19 @@ impl Drop for BackupCluster {
     fn drop(&mut self) {
         self.stop_engines();
     }
+}
+
+fn resolve_master_key(
+    dfs: &Arc<dyn Dfs>,
+    security_conf: &SecurityConfig,
+    injected: Option<MasterKey>,
+) -> Result<MasterKey> {
+    if let Some(master_key) = injected {
+        return Ok(master_key);
+    }
+    Ok(box_try!(
+        dfs.get_runtime().block_on(security_conf.new_master_key())
+    ))
 }
 
 impl BackupCluster {
@@ -823,6 +845,7 @@ impl BackupCluster {
             load_all_tables,
             override_dfs: None,
             offline_packing: false,
+            master_key: None,
         })
     }
 
@@ -844,6 +867,7 @@ impl BackupCluster {
             load_all_tables,
             override_dfs,
             offline_packing,
+            master_key: injected_master_key,
         } = options;
 
         let (keyspace_start, keyspace_end) = if archiving {
@@ -852,7 +876,7 @@ impl BackupCluster {
             ApiV2::get_keyspace_range_by_id(keyspace_id)
         };
         let security_conf = restore_conf.security.clone();
-        let master_key = box_try!(dfs.get_runtime().block_on(security_conf.new_master_key()));
+        let master_key = resolve_master_key(&dfs, &security_conf, injected_master_key)?;
         let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let mut cluster = Self {
             tag: tag.clone(),
@@ -3567,8 +3591,49 @@ mod tests {
     use std::collections::BTreeMap;
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+    use kvengine::dfs::test_util::new_test_s3fs;
+    use security::SecurityConfig;
 
     use super::*;
+
+    #[test]
+    fn test_resolve_master_key_prefers_injected_key() {
+        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
+        let injected = MasterKey::new(&[7; 32]);
+        let security_conf = SecurityConfig {
+            master_key: cloud_encryption::MasterKeyConfig {
+                vendor: "aws".to_owned(),
+                key_id: "test-key".to_owned(),
+                cipher_text: "%%%not-base64%%%".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let resolved = resolve_master_key(&dfs, &security_conf, Some(injected.clone())).unwrap();
+
+        assert_eq!(resolved.export(), injected.export());
+    }
+
+    #[test]
+    fn test_resolve_master_key_falls_back_to_security_config() {
+        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
+        let key_id = "resolve-master-key";
+        let security_conf = SecurityConfig {
+            master_key: cloud_encryption::MasterKeyConfig {
+                vendor: "test".to_owned(),
+                key_id: key_id.to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let resolved = resolve_master_key(&dfs, &security_conf, None).unwrap();
+        let mut expected = key_id.as_bytes().to_vec();
+        expected.resize(32, 11);
+
+        assert_eq!(resolved.export(), MasterKey::new(&expected).export());
+    }
 
     #[test]
     fn test_handle_overlapping_shards() {

@@ -296,6 +296,7 @@ fn start_server_impl(
         pd.clone(),
         dfs.clone(),
         native_br_data_dir,
+        master_key.clone(),
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
