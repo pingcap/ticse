@@ -41,7 +41,7 @@ use schema::schema::{
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv_client::{BoundRange, Key, KvPair, TransactionOptions, Value};
-use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
+use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn, AsyncSafeRuntime};
 
 use crate::{
     error::{Error, Result},
@@ -352,7 +352,7 @@ impl SchemaManager {
         }
     }
 
-    pub(crate) fn run(&self, runtime: Arc<tokio::runtime::Runtime>) {
+    pub(crate) fn run(&self, runtime: Arc<AsyncSafeRuntime>) {
         let self_clone = self.clone();
         runtime.spawn(async move {
             loop {

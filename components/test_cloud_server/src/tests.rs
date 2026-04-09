@@ -802,6 +802,30 @@ fn test_tikv_worker_shutdown_without_encryption_requests() {
     oss.shutdown();
 }
 
+#[test]
+fn test_tikv_worker_shutdown_with_register_enabled() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_with_register");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    // Validate the default lifecycle as well: `register=true` should not leave
+    // the remote-compactor registration thread running after shutdown starts.
+    cluster.stop_tikv_workers();
+    cluster.stop();
+    oss.shutdown();
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn test_tikv_worker_shutdown_with_inflight_request() {
@@ -822,7 +846,7 @@ fn test_tikv_worker_shutdown_with_inflight_request() {
 
     let endpoint = cluster.tikv_worker_endpoints().pop().unwrap();
     let cli = RestfulClient::new(
-        "tikv-worker-debug-sleep",
+        "tikv-worker-debug-load-data-sleep",
         vec![endpoint],
         Arc::new(SecurityManager::default()),
     )
@@ -832,25 +856,25 @@ fn test_tikv_worker_shutdown_with_inflight_request() {
         rt.block_on(async move {
             match tokio::time::timeout(
                 Duration::from_secs(15),
-                cli.request("debug/sleep", Method::GET, None),
+                cli.request("debug/load-data-sleep", Method::GET, None),
             )
             .await
             {
                 Ok(Ok(_)) => Ok(()),
                 Ok(Err(err)) => {
                     info!(
-                        "debug sleep request finished with error during shutdown: {:?}",
+                        "debug load-data sleep request finished with error during shutdown: {:?}",
                         err
                     );
                     Ok(())
                 }
-                Err(_) => Err("debug sleep request timed out during shutdown".to_owned()),
+                Err(_) => Err("debug load-data sleep request timed out during shutdown".to_owned()),
             }
         })
     });
 
-    // Give Hyper time to accept the request and enter the handler so `ctx` is
-    // definitely retained by an in-flight async service future during shutdown.
+    // Give Hyper time to dispatch the request onto the worker thread pool so
+    // `LoadDataManager` still owns the worker runtime when shutdown begins.
     std::thread::sleep(Duration::from_secs(1));
     cluster.stop_tikv_workers();
     req_handle

@@ -66,8 +66,8 @@ use tikv_util::{
         SysQuota,
     },
     time::Instant,
+    AsyncSafeRuntime,
 };
-use tokio::runtime::Runtime;
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
@@ -117,7 +117,7 @@ impl Future for ServerFuture {
 
 // Entry for `tikv_worker` binary.
 pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: Arc<dyn PdClient>) {
-    let thread_pool = Arc::new(
+    let thread_pool = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(SysQuota::cpu_cores_quota() as usize)
@@ -125,14 +125,14 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .with_sys_hooks()
             .build()
             .unwrap(),
-    );
-    let hyper_runtime = Arc::new(
+    ));
+    let hyper_runtime = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("hyper-server")
             .build()
             .unwrap(),
-    );
+    ));
     let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let running_ctl = RunningController::default();
     let (server, ctx) = start_server(
@@ -180,8 +180,8 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
 fn start_server(
     config: Config,
     config_file_path: Option<PathBuf>,
-    thread_pool: Arc<Runtime>,
-    hyper_runtime: Arc<Runtime>,
+    thread_pool: Arc<AsyncSafeRuntime>,
+    hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
@@ -416,17 +416,21 @@ fn start_server(
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
+        // Keep the detached register thread under the worker running state so
+        // shutdown can stop it promptly instead of letting it outlive the
+        // synchronous shutdown path with its captured DFS state.
+        let running = running_ctl.handle();
         std::thread::Builder::new()
             .name("upd-remote-compact-worker".into())
             .spawn_wrapper(move || {
-                loop {
+                while running.get() {
                     register_compactor_to_all_stores(
                         pd.clone(),
                         s3fs.clone(),
                         remote_compact_url.clone(),
                         security_mgr.clone(),
                     );
-                    std::thread::sleep(duration);
+                    sleep_with_running(&running, duration);
                 }
             })
             .unwrap();
@@ -463,6 +467,16 @@ fn start_server(
 fn stop_services(ctx: &Arc<server::Context>) {
     if let Some(rep_scheduler) = &ctx.replication_scheduler {
         rep_scheduler.schedule(CdcMsg::Stop);
+    }
+}
+
+fn sleep_with_running(running: &Running, duration: Duration) {
+    let mut remaining = duration;
+    let tick = Duration::from_secs(1);
+    while running.get() && !remaining.is_zero() {
+        let sleep_dur = remaining.min(tick);
+        std::thread::sleep(sleep_dur);
+        remaining = remaining.saturating_sub(sleep_dur);
     }
 }
 
@@ -541,8 +555,8 @@ fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
 pub struct CloudWorker {
     config: Config,
     config_file_path: Option<PathBuf>,
-    thread_pool: Arc<Runtime>,
-    hyper_runtime: Arc<Runtime>,
+    thread_pool: Arc<AsyncSafeRuntime>,
+    hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
 
     svc_handle: Option<thread::JoinHandle<()>>,
@@ -559,7 +573,7 @@ impl CloudWorker {
         threads_cnt: usize,
         pd: Arc<dyn PdClient>,
     ) -> Self {
-        let thread_pool = Arc::new(
+        let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(threads_cnt)
@@ -567,14 +581,14 @@ impl CloudWorker {
                 .with_sys_hooks()
                 .build()
                 .unwrap(),
-        );
-        let hyper_runtime = Arc::new(
+        ));
+        let hyper_runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_name("hyper-server")
                 .build()
                 .unwrap(),
-        );
+        ));
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         CloudWorker {
             config,
@@ -669,12 +683,7 @@ fn spawn_br_background_worker(
 
                 br_manager.cleanup_expired_restores();
 
-                for _ in 0..BACKGROUND_WORKER_INTERVAL.as_secs() {
-                    if !running.get() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
-                }
+                sleep_with_running(&running, BACKGROUND_WORKER_INTERVAL);
             }
         })
         .unwrap();
@@ -692,7 +701,7 @@ fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
 
 fn get_rg_config_from_pd(
     pd_client: &Arc<dyn PdClient>,
-    runtime: &Arc<tokio::runtime::Runtime>,
+    runtime: &tokio::runtime::Runtime,
 ) -> Result<ResourceGroupConfig, error::Error> {
     let configs =
         runtime.block_on(pd_client.load_global_config_by_path(RG_CONFIG_PATH.to_string()))?;
@@ -709,7 +718,7 @@ fn get_rg_config_from_pd(
 fn init_load_data_config(
     config: &Config,
     pd_client: &Arc<dyn PdClient>,
-    runtime: &Arc<tokio::runtime::Runtime>,
+    runtime: &tokio::runtime::Runtime,
 ) -> LoadDataConfig {
     let mut load_data_config = LoadDataConfig::default();
     load_data_config.enable_checkpoint = config.enable_load_data_check_point;

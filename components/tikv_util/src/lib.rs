@@ -795,6 +795,12 @@ impl AsyncSafeRuntime {
     pub fn new(runtime: tokio::runtime::Runtime) -> Self {
         Self(Some(runtime))
     }
+
+    pub fn shutdown_background(mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl Deref for AsyncSafeRuntime {
