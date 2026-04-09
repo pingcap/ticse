@@ -218,6 +218,7 @@ Why a single HTTP server?
 Remote cop blacklist semantics:
 - The blacklist is keyed by request type (`remote-cop`, `analyze`, `checksum`)
   and keyspace ID.
+- `remote-cop` covers both the classic DAG request and `REQ_TYPE_DB9_DAG`.
 - TOML config layout uses `black-list` as the top-level table:
   ```toml
   [black-list.remote-cop]
