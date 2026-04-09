@@ -123,7 +123,7 @@ impl TxnFileCommand {
         // insensitive.
         // Force to high priority for
         // rollback/check_txn_status/resolve_lock_lite/resolve_lock to improve the
-        // effeciency of cleaning up txn file locks.
+        // efficiency of cleaning up txn file locks.
         // Ref: Command::need_flow_control().
         match self.inner_cmd.as_ref().unwrap().as_ref() {
             Command::Prewrite(_) => CommandPri::Low,
