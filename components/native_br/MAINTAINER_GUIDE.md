@@ -323,6 +323,9 @@ Important invariants:
   reconstructed if the keyspace changes.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
+- The master key is decrypted once when `BackupCluster` is built, then the
+  cached key is reused for WAL scanning and kvengine setup. Do not issue a
+  second KMS decrypt from later helper paths.
 
 ### Shard selection and leader choice
 

@@ -852,12 +852,7 @@ impl BackupCluster {
             ApiV2::get_keyspace_range_by_id(keyspace_id)
         };
         let security_conf = restore_conf.security.clone();
-        let master_key = dfs
-            .get_runtime()
-            .block_on(security_conf.new_master_key())
-            .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
-                box_err!("failed to decrypt master key: {}", err)
-            })?;
+        let master_key = box_try!(dfs.get_runtime().block_on(security_conf.new_master_key()));
         let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let mut cluster = Self {
             tag: tag.clone(),
@@ -1054,12 +1049,7 @@ impl BackupCluster {
             ApiV2::get_keyspace_range_by_id(packed_backup.keyspace_id);
         let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
         let security_conf = restore_conf.security.clone();
-        let master_key = dfs
-            .get_runtime()
-            .block_on(security_conf.new_master_key())
-            .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
-                box_err!("failed to decrypt master key: {}", err)
-            })?;
+        let master_key = box_try!(dfs.get_runtime().block_on(security_conf.new_master_key()));
         let mut cluster = Self {
             tag: tag.clone(),
             path,
@@ -2234,6 +2224,11 @@ impl BackupCluster {
         self.raft_engines.get(&store_id).cloned()
     }
 
+    /// Returns the master key decrypted during cluster construction.
+    pub fn get_master_key(&self) -> MasterKey {
+        self.master_key.clone()
+    }
+
     pub fn get_shard_meta_getter(&self) -> RegionMetaGetter {
         RegionMetaGetter {
             shard_store_map: self.shards_store_map.as_ref().unwrap().clone(),
@@ -2817,13 +2812,7 @@ impl BackupCluster {
     fn collect_txn_chunks_in_wal(&mut self) -> Result<()> {
         let mut total_chunk_ids = Vec::new();
 
-        let master_key = self
-            .dfs
-            .get_runtime()
-            .block_on(self.security_conf.new_master_key())
-            .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
-                box_err!("failed to decrypt master key: {}", err)
-            })?;
+        let master_key = self.get_master_key();
         let mut decryption_buf = Vec::new();
 
         for store_id in self.get_all_stores_id() {

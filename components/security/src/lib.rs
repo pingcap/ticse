@@ -15,7 +15,7 @@ use std::{
     time::SystemTime,
 };
 
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyError, MasterKey};
 use collections::HashSet;
 use encryption::EncryptionConfig;
 use grpcio::{
@@ -151,11 +151,8 @@ impl SecurityConfig {
     }
 
     /// Decrypts and returns the configured master key.
-    pub async fn new_master_key(&self) -> Result<MasterKey, Box<dyn Error + Send + Sync>> {
-        self.master_key
-            .decrypt()
-            .await
-            .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>)
+    pub async fn new_master_key(&self) -> Result<MasterKey, EncryptionKeyError> {
+        self.master_key.decrypt().await
     }
 
     pub fn override_from_env(&mut self) {
@@ -426,11 +423,8 @@ mod tests {
             Ok(_) => panic!("invalid master key config should return error"),
             Err(err) => err,
         };
-        let err = err
-            .downcast::<cloud_encryption::EncryptionKeyError>()
-            .unwrap();
         assert!(matches!(
-            *err,
+            err,
             cloud_encryption::EncryptionKeyError::InvalidEncryptionMeta(_)
         ));
     }
