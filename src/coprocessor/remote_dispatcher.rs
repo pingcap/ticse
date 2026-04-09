@@ -57,6 +57,7 @@ const COP_WORKER_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const COP_WORKER_UNROUTABLE_TTL: Duration = Duration::from_secs(5);
 const COP_WORKER_EWMA_ALPHA: f64 = 0.2;
 const COP_WORKER_INITIAL_LATENCY_MS: f64 = 100.0;
+const COP_WORKER_STATUS_PATH: &str = "/coprocessor/status";
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -90,6 +91,19 @@ pub enum CopWorkerRequestOutcome {
     NonRetryableFailure,
 }
 
+fn parse_cop_worker_meta(headers: &http::HeaderMap) -> RemoteResponseMeta {
+    RemoteResponseMeta {
+        worker_state: headers
+            .get("X-Copr-Worker-State")
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_cop_worker_state),
+        inflight: headers
+            .get("X-Copr-Worker-Inflight")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok()),
+    }
+}
+
 pub async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
@@ -116,18 +130,7 @@ pub async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
-                let meta = RemoteResponseMeta {
-                    worker_state: response
-                        .headers()
-                        .get("X-Copr-Worker-State")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(parse_cop_worker_state),
-                    inflight: response
-                        .headers()
-                        .get("X-Copr-Worker-Inflight")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.parse::<u64>().ok()),
-                };
+                let meta = parse_cop_worker_meta(response.headers());
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
@@ -235,6 +238,14 @@ pub struct RemoteContextCore {
     status_addr: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CopWorkerStatusProbeConfig {
+    pub interval: Duration,
+    pub stale_ttl: Duration,
+    pub timeout: Duration,
+    pub max_per_round: usize,
+}
+
 pub trait CopWorkerProvider: Send + Sync {
     fn get(&self, keyspace_id: u32, start_ts: u64) -> Option<String>;
     fn is_available(&self, keyspace_id: u32, start_ts: u64) -> bool {
@@ -270,7 +281,16 @@ impl CopWorkerProvider for StaticCopWorkerProvider {
 #[derive(Clone)]
 struct CopWorkerEndpoint {
     url: String,
+    status_url: String,
     stats: Arc<Mutex<CopWorkerEndpointStats>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeDecision {
+    Probe,
+    SkipFresh,
+    SkipRecent,
+    SkipInProgress,
 }
 
 #[derive(Debug)]
@@ -279,7 +299,11 @@ struct CopWorkerEndpointStats {
     worker_inflight: u64,
     ewma_latency_ms: f64,
     failure_count: u32,
+    worker_state: Option<CopWorkerLifecycleState>,
     unroutable_until: Option<Instant>,
+    last_observed_at: Instant,
+    last_probe_at: Option<Instant>,
+    probing: bool,
 }
 
 impl Default for CopWorkerEndpointStats {
@@ -289,18 +313,144 @@ impl Default for CopWorkerEndpointStats {
             worker_inflight: 0,
             ewma_latency_ms: COP_WORKER_INITIAL_LATENCY_MS,
             failure_count: 0,
+            worker_state: None,
             unroutable_until: None,
+            last_observed_at: Instant::now(),
+            last_probe_at: None,
+            probing: false,
         }
     }
 }
 
 impl CopWorkerEndpoint {
-    fn new(url: String) -> Self {
+    fn new(url: String, status_url: String, stale_ttl: Duration) -> Self {
+        let mut stats = CopWorkerEndpointStats::default();
+        stats.last_observed_at = Instant::now() - stale_ttl;
         Self {
             url,
-            stats: Arc::new(Mutex::new(CopWorkerEndpointStats::default())),
+            status_url,
+            stats: Arc::new(Mutex::new(stats)),
         }
     }
+}
+
+fn apply_cop_worker_meta(stats: &mut CopWorkerEndpointStats, meta: &RemoteResponseMeta) {
+    let now = Instant::now();
+    stats.last_observed_at = now;
+    if let Some(state) = meta.worker_state {
+        stats.worker_state = Some(state);
+        stats.unroutable_until = match state {
+            CopWorkerLifecycleState::Ready => None,
+            CopWorkerLifecycleState::Draining => Some(now + COP_WORKER_UNROUTABLE_TTL),
+        };
+    } else {
+        stats.unroutable_until = None;
+    }
+    if let Some(inflight) = meta.inflight {
+        stats.worker_inflight = inflight;
+    }
+}
+
+fn should_log_probe_success(
+    previous_state: Option<CopWorkerLifecycleState>,
+    previous_inflight: u64,
+    meta: &RemoteResponseMeta,
+) -> bool {
+    meta.worker_state != previous_state || meta.inflight != Some(previous_inflight)
+}
+
+fn stale_duration(stats: &CopWorkerEndpointStats, now: Instant) -> Duration {
+    now.duration_since(stats.last_observed_at)
+}
+
+fn probe_decision(
+    stats: &CopWorkerEndpointStats,
+    now: Instant,
+    probe_config: CopWorkerStatusProbeConfig,
+) -> ProbeDecision {
+    if stats.probing {
+        return ProbeDecision::SkipInProgress;
+    }
+    if now.duration_since(stats.last_observed_at) < probe_config.stale_ttl {
+        return ProbeDecision::SkipFresh;
+    }
+    if let Some(last_probe_at) = stats.last_probe_at {
+        if now.duration_since(last_probe_at) < probe_config.interval {
+            return ProbeDecision::SkipRecent;
+        }
+    }
+    ProbeDecision::Probe
+}
+
+async fn probe_cop_worker_status(
+    client: &security::HttpClient,
+    status_url: &str,
+    timeout: Duration,
+) -> std::result::Result<RemoteResponseMeta, String> {
+    let req = hyper::Request::builder()
+        .method(hyper::Method::GET)
+        .uri(status_url)
+        .body(hyper::Body::empty())
+        .map_err(|err| err.to_string())?;
+    let response = tokio::time::timeout(timeout, client.request(req))
+        .await
+        .map_err(|_| "timeout".to_string())?
+        .map_err(|err| err.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("unexpected status {}", response.status()));
+    }
+    Ok(parse_cop_worker_meta(response.headers()))
+}
+
+fn collect_probe_candidates(
+    endpoints: &[Arc<CopWorkerEndpoint>],
+    now: Instant,
+    probe_config: CopWorkerStatusProbeConfig,
+) -> Vec<(Arc<CopWorkerEndpoint>, Duration, u32)> {
+    let mut stale_endpoints = Vec::new();
+    for endpoint in endpoints {
+        let stats = endpoint.stats.lock();
+        match probe_decision(&stats, now, probe_config) {
+            ProbeDecision::Probe => {}
+            ProbeDecision::SkipFresh => {
+                COPR_REMOTE_WORKER_STATUS_PROBE_SKIPPED_TOTAL
+                    .with_label_values(&["fresh"])
+                    .inc();
+                continue;
+            }
+            ProbeDecision::SkipRecent => {
+                COPR_REMOTE_WORKER_STATUS_PROBE_SKIPPED_TOTAL
+                    .with_label_values(&["recent"])
+                    .inc();
+                continue;
+            }
+            ProbeDecision::SkipInProgress => {
+                COPR_REMOTE_WORKER_STATUS_PROBE_SKIPPED_TOTAL
+                    .with_label_values(&["in_progress"])
+                    .inc();
+                continue;
+            }
+        }
+        let stale_for = stale_duration(&stats, now);
+        let failure_count = stats.failure_count;
+        stale_endpoints.push((endpoint.clone(), stale_for, failure_count));
+    }
+
+    stale_endpoints.sort_by(
+        |(_, lhs_stale_for, lhs_failure_count), (_, rhs_stale_for, rhs_failure_count)| {
+            rhs_stale_for
+                .cmp(lhs_stale_for)
+                .then_with(|| rhs_failure_count.cmp(lhs_failure_count))
+        },
+    );
+
+    stale_endpoints
+}
+
+fn mark_probe_started(endpoint: &CopWorkerEndpoint, now: Instant) {
+    let mut stats = endpoint.stats.lock();
+    stats.probing = true;
+    stats.last_probe_at = Some(now);
 }
 
 struct SrvCopWorkerProvider {
@@ -314,6 +464,8 @@ impl SrvCopWorkerProvider {
         fallback_url: String,
         discovery_url: String,
         fallback_local: bool,
+        probe_config: CopWorkerStatusProbeConfig,
+        client: security::HttpClient,
         runtime: tokio::runtime::Handle,
     ) -> std::result::Result<Arc<dyn CopWorkerProvider>, String> {
         let resolver = TokioAsyncResolver::tokio_from_system_conf()
@@ -340,15 +492,21 @@ impl SrvCopWorkerProvider {
             loop {
                 match resolver.lookup(srv_name.as_str(), RecordType::SRV).await {
                     Ok(lookup) => {
-                        let mut refreshed = Vec::new();
-                        for record in lookup {
-                            let Some(srv) = record.as_srv() else {
-                                continue;
-                            };
-                            let host = srv.target().to_utf8();
-                            let url = url_builder.build(host.trim_end_matches('.'), srv.port());
-                            refreshed.push(Arc::new(CopWorkerEndpoint::new(url)));
-                        }
+                            let mut refreshed = Vec::new();
+                            for record in lookup {
+                                let Some(srv) = record.as_srv() else {
+                                    continue;
+                                };
+                                let host = srv.target().to_utf8();
+                                let url = url_builder.build(host.trim_end_matches('.'), srv.port());
+                                let status_url =
+                                    url_builder.build_status(host.trim_end_matches('.'), srv.port());
+                                refreshed.push(Arc::new(CopWorkerEndpoint::new(
+                                    url,
+                                    status_url,
+                                    probe_config.stale_ttl,
+                                )));
+                            }
                         if !refreshed.is_empty() {
                             COPR_REMOTE_WORKER_SRV_REFRESH_SUCCESS
                                 .with_label_values(&[srv_name.as_str()])
@@ -417,6 +575,73 @@ impl SrvCopWorkerProvider {
             }
         });
 
+        let endpoints_for_probe = endpoints.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(probe_config.interval).await;
+
+                let now = Instant::now();
+                let stale_endpoints = {
+                    let endpoints = endpoints_for_probe.read();
+                    collect_probe_candidates(&endpoints, now, probe_config)
+                };
+
+                for (endpoint, stale_for, failure_count) in
+                    stale_endpoints.into_iter().take(probe_config.max_per_round)
+                {
+                    mark_probe_started(&endpoint, now);
+                    match probe_cop_worker_status(
+                        &client,
+                        &endpoint.status_url,
+                        probe_config.timeout,
+                    )
+                    .await
+                    {
+                        Ok(meta) => {
+                            COPR_REMOTE_WORKER_STATUS_PROBE_TOTAL
+                                .with_label_values(&["success"])
+                                .inc();
+                            let mut stats = endpoint.stats.lock();
+                            let previous_state = stats.worker_state;
+                            let previous_inflight = stats.worker_inflight;
+                            stats.probing = false;
+                            apply_cop_worker_meta(&mut stats, &meta);
+                            stats.failure_count = stats.failure_count.saturating_sub(1);
+                            if should_log_probe_success(previous_state, previous_inflight, &meta) {
+                                info!(
+                                    "probed copr-worker status";
+                                    "endpoint" => &endpoint.url,
+                                    "stale_for" => ?stale_for,
+                                    "failure_count" => failure_count,
+                                    "state" => ?meta.worker_state,
+                                    "inflight" => ?meta.inflight,
+                                    "previous_state" => ?previous_state,
+                                    "previous_inflight" => previous_inflight
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            COPR_REMOTE_WORKER_STATUS_PROBE_TOTAL
+                                .with_label_values(&["failure"])
+                                .inc();
+                            let mut stats = endpoint.stats.lock();
+                            stats.probing = false;
+                            stats.failure_count = stats.failure_count.saturating_add(1);
+                            stats.unroutable_until =
+                                Some(Instant::now() + COP_WORKER_UNROUTABLE_TTL);
+                            warn!(
+                                "probe copr-worker status failed";
+                                "endpoint" => &endpoint.url,
+                                "stale_for" => ?stale_for,
+                                "failure_count" => failure_count,
+                                "err" => %err
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
         Ok(Arc::new(Self {
             fallback_url,
             fallback_local,
@@ -426,6 +651,9 @@ impl SrvCopWorkerProvider {
 
     fn score(endpoint: &CopWorkerEndpoint) -> Option<f64> {
         let stats = endpoint.stats.lock();
+        if matches!(stats.worker_state, Some(CopWorkerLifecycleState::Draining)) {
+            return None;
+        }
         if let Some(until) = stats.unroutable_until {
             if until > Instant::now() {
                 return None;
@@ -454,6 +682,7 @@ impl CopWorkerProvider for SrvCopWorkerProvider {
             }
             return Some(self.fallback_url.clone());
         }
+        COPR_REMOTE_WORKER_CANDIDATES.observe(candidates.len() as f64);
 
         let mut rng = thread_rng();
         candidates.shuffle(&mut rng);
@@ -468,7 +697,23 @@ impl CopWorkerProvider for SrvCopWorkerProvider {
                 second.0
             }
         };
-        selected.stats.lock().inflight += 1;
+        {
+            let mut selected_stats = selected.stats.lock();
+            debug!(
+                "selected copr-worker endpoint";
+                "endpoint" => &selected.url,
+                "candidates" => candidates.len() + 1,
+                "inflight" => selected_stats.inflight,
+                "worker_inflight" => selected_stats.worker_inflight,
+                "ewma_latency_ms" => selected_stats.ewma_latency_ms,
+                "failure_count" => selected_stats.failure_count,
+                "worker_state" => ?selected_stats.worker_state
+            );
+            selected_stats.inflight += 1;
+        }
+        COPR_REMOTE_WORKER_SELECTED_TOTAL
+            .with_label_values(&[selected.url.as_str()])
+            .inc();
         Some(selected.url.clone())
     }
 
@@ -488,16 +733,8 @@ impl CopWorkerProvider for SrvCopWorkerProvider {
         match outcome {
             CopWorkerRequestOutcome::Success => {
                 stats.failure_count = 0;
-                stats.unroutable_until =
-                    meta.and_then(|meta| meta.worker_state)
-                        .and_then(|state| match state {
-                            CopWorkerLifecycleState::Ready => None,
-                            CopWorkerLifecycleState::Draining => {
-                                Some(Instant::now() + COP_WORKER_UNROUTABLE_TTL)
-                            }
-                        });
-                if let Some(inflight) = meta.and_then(|meta| meta.inflight) {
-                    stats.worker_inflight = inflight;
+                if let Some(meta) = meta {
+                    apply_cop_worker_meta(&mut stats, meta);
                 }
                 let latency_ms = latency.as_secs_f64() * 1000.0;
                 stats.ewma_latency_ms = COP_WORKER_EWMA_ALPHA * latency_ms
@@ -529,6 +766,13 @@ struct CopWorkerUrlBuilder {
 impl CopWorkerUrlBuilder {
     fn build(&self, host: &str, port: u16) -> String {
         format!("{}://{}:{}{}", self.scheme, host, port, self.path_and_query)
+    }
+
+    fn build_status(&self, host: &str, port: u16) -> String {
+        format!(
+            "{}://{}:{}{}",
+            self.scheme, host, port, COP_WORKER_STATUS_PATH
+        )
     }
 }
 
@@ -592,6 +836,10 @@ impl RemoteContext {
         cop_worker_fallback_local: bool,
         cop_min_blocks_size: usize,
         cop_num_ranges: usize,
+        cop_status_probe_interval: Duration,
+        cop_status_stale_ttl: Duration,
+        cop_status_probe_timeout: Duration,
+        cop_status_probe_max_per_round: usize,
         cop_min_process_duration: Duration,
         security_mgr: Arc<SecurityManager>,
         runtime: tokio::runtime::Handle,
@@ -616,10 +864,18 @@ impl RemoteContext {
         } else {
             String::new()
         };
+        let probe_config = CopWorkerStatusProbeConfig {
+            interval: cop_status_probe_interval,
+            stale_ttl: cop_status_stale_ttl,
+            timeout: cop_status_probe_timeout,
+            max_per_round: cop_status_probe_max_per_round,
+        };
         let cop_worker_provider = SrvCopWorkerProvider::new(
             cop_worker_url.clone(),
             cop_worker_discovery_url,
             cop_worker_fallback_local,
+            probe_config,
+            client.clone(),
             runtime.clone(),
         )
         .unwrap_or_else(|err| {
@@ -1335,6 +1591,10 @@ mod tests {
             false,
             100,
             2,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_secs(3),
+            2,
             Duration::from_millis(10),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
@@ -1549,6 +1809,13 @@ mod tests {
             ),
             "https://db-xxxxx-tikv-zzzzz.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local:19000/coprocessor"
         );
+        assert_eq!(
+            builder.build_status(
+                "db-xxxxx-tikv-zzzzz.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local",
+                19000,
+            ),
+            "https://db-xxxxx-tikv-zzzzz.db-xxxxx-coprocessor-tikv-worker-peer.tidbyyyyy.svc.cluster.local:19000/coprocessor/status"
+        );
     }
 
     #[test]
@@ -1600,5 +1867,130 @@ mod tests {
             Some(CopWorkerLifecycleState::Draining)
         );
         assert_eq!(parse_cop_worker_state("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn test_probe_decision() {
+        let now = Instant::now();
+        let probe_config = CopWorkerStatusProbeConfig {
+            interval: Duration::from_secs(5),
+            stale_ttl: Duration::from_secs(30),
+            timeout: Duration::from_secs(3),
+            max_per_round: 2,
+        };
+        let mut stats = CopWorkerEndpointStats {
+            last_observed_at: now - probe_config.stale_ttl - Duration::from_secs(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            probe_decision(&stats, now, probe_config),
+            ProbeDecision::Probe
+        );
+
+        stats.probing = true;
+        assert_eq!(
+            probe_decision(&stats, now, probe_config),
+            ProbeDecision::SkipInProgress
+        );
+        stats.probing = false;
+
+        stats.last_observed_at = now;
+        assert_eq!(
+            probe_decision(&stats, now, probe_config),
+            ProbeDecision::SkipFresh
+        );
+
+        stats.last_observed_at = now - probe_config.stale_ttl - Duration::from_secs(1);
+        stats.last_probe_at = Some(now);
+        assert_eq!(
+            probe_decision(&stats, now, probe_config),
+            ProbeDecision::SkipRecent
+        );
+    }
+
+    #[test]
+    fn test_collect_probe_candidates_orders_by_stale_then_failure_count() {
+        let now = Instant::now();
+        let endpoint_a = Arc::new(CopWorkerEndpoint::new(
+            "https://a:19000/coprocessor".to_string(),
+            "https://a:19000/coprocessor/status".to_string(),
+            Duration::from_secs(30),
+        ));
+        let endpoint_b = Arc::new(CopWorkerEndpoint::new(
+            "https://b:19000/coprocessor".to_string(),
+            "https://b:19000/coprocessor/status".to_string(),
+            Duration::from_secs(30),
+        ));
+        let endpoint_c = Arc::new(CopWorkerEndpoint::new(
+            "https://c:19000/coprocessor".to_string(),
+            "https://c:19000/coprocessor/status".to_string(),
+            Duration::from_secs(30),
+        ));
+
+        {
+            let mut stats = endpoint_a.stats.lock();
+            stats.last_observed_at = now - Duration::from_secs(35);
+            stats.failure_count = 1;
+        }
+        {
+            let mut stats = endpoint_b.stats.lock();
+            stats.last_observed_at = now - Duration::from_secs(35);
+            stats.failure_count = 3;
+        }
+        {
+            let mut stats = endpoint_c.stats.lock();
+            stats.last_observed_at = now - Duration::from_secs(40);
+            stats.failure_count = 0;
+        }
+
+        let probe_config = CopWorkerStatusProbeConfig {
+            interval: Duration::from_secs(5),
+            stale_ttl: Duration::from_secs(30),
+            timeout: Duration::from_secs(3),
+            max_per_round: 2,
+        };
+        let candidates = collect_probe_candidates(
+            &[endpoint_a.clone(), endpoint_b.clone(), endpoint_c.clone()],
+            now,
+            probe_config,
+        );
+        let urls: Vec<_> = candidates
+            .iter()
+            .map(|(endpoint, ..)| endpoint.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://c:19000/coprocessor",
+                "https://b:19000/coprocessor",
+                "https://a:19000/coprocessor",
+            ]
+        );
+
+        assert!(!endpoint_a.stats.lock().probing);
+        assert!(!endpoint_b.stats.lock().probing);
+        assert!(!endpoint_c.stats.lock().probing);
+    }
+
+    #[test]
+    fn test_mark_probe_started_updates_selected_endpoint_only() {
+        let now = Instant::now();
+        let endpoint = Arc::new(CopWorkerEndpoint::new(
+            "https://a:19000/coprocessor".to_string(),
+            "https://a:19000/coprocessor/status".to_string(),
+            Duration::from_secs(30),
+        ));
+
+        {
+            let stats = endpoint.stats.lock();
+            assert!(!stats.probing);
+            assert!(stats.last_probe_at.is_none());
+        }
+
+        mark_probe_started(&endpoint, now);
+
+        let stats = endpoint.stats.lock();
+        assert!(stats.probing);
+        assert_eq!(stats.last_probe_at, Some(now));
     }
 }

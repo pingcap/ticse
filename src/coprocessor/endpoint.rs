@@ -286,6 +286,10 @@ impl<E: Engine> Endpoint<E> {
         remote_cop_fallback_local: bool,
         remote_cop_min_blocks_size: usize,
         remote_cop_num_ranges: usize,
+        remote_cop_status_probe_interval: Duration,
+        remote_cop_status_stale_ttl: Duration,
+        remote_cop_status_probe_timeout: Duration,
+        remote_cop_status_probe_max_per_round: usize,
         remote_cop_min_process_duration: Duration,
     ) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
@@ -308,6 +312,10 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_fallback_local,
             remote_cop_min_blocks_size,
             remote_cop_num_ranges,
+            remote_cop_status_probe_interval,
+            remote_cop_status_stale_ttl,
+            remote_cop_status_probe_timeout,
+            remote_cop_status_probe_max_per_round,
             remote_cop_min_process_duration,
             self.security_mgr.clone(),
             pool.handle().clone(),

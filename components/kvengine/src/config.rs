@@ -102,6 +102,20 @@ pub struct Config {
     /// value.
     pub remote_coprocessor_num_ranges: usize,
 
+    /// Interval between remote copr-worker status probe rounds.
+    pub remote_coprocessor_status_probe_interval: ReadableDuration,
+
+    /// Endpoint state older than this duration is considered stale and
+    /// eligible for background probing.
+    pub remote_coprocessor_status_stale_ttl: ReadableDuration,
+
+    /// Timeout for a single remote copr-worker status probe request.
+    pub remote_coprocessor_status_probe_timeout: ReadableDuration,
+
+    /// Maximum number of stale remote copr-worker endpoints probed in a single
+    /// background round.
+    pub remote_coprocessor_status_probe_max_per_round: usize,
+
     /// The minimum duration for a coprocessor request to be run on remote.
     /// Currently, it is used by DAG that matches lazy remote pattern and
     /// dynamically determines whether to run on remote or local.
@@ -198,6 +212,10 @@ impl Default for Config {
             remote_coprocessor_fallback_local: false,
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
+            remote_coprocessor_status_probe_interval: ReadableDuration::secs(5),
+            remote_coprocessor_status_stale_ttl: ReadableDuration::secs(30),
+            remote_coprocessor_status_probe_timeout: ReadableDuration::secs(3),
+            remote_coprocessor_status_probe_max_per_round: 2,
             remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
             flush_split_l0: true,
             txn_file_worker_pool_size: None,
@@ -248,6 +266,11 @@ impl Config {
             if !keyspace_set.insert(cfg.keyspace) {
                 return Err(format!("duplicate keyspace {}", cfg.keyspace).into());
             }
+        }
+        if self.remote_coprocessor_status_probe_max_per_round == 0 {
+            return Err(
+                "remote-coprocessor-status-probe-max-per-round must be greater than 0".into(),
+            );
         }
         Ok(())
     }

@@ -224,6 +224,7 @@ where
                     let path = req.uri().path().to_owned();
                     match path.as_ref() {
                         "/healthz" => http_response!(hyper::StatusCode::OK, "ok"),
+                        "/coprocessor/status" => handle_coprocessor_status(ctx).await,
                         "/compact" => handle_compaction(ctx, req).await,
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
@@ -479,6 +480,17 @@ async fn handle_coprocessor(
         handle_remote_coprocessor(ctx, parts, body),
     )
     .await
+}
+
+async fn handle_coprocessor_status(
+    ctx: Arc<Context>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let mut resp = hyper::Response::builder()
+        .status(http::StatusCode::OK)
+        .body(hyper::Body::from("ok"))
+        .unwrap();
+    attach_copr_headers(&ctx, &mut resp);
+    Ok(resp)
 }
 
 async fn handle_load_data(

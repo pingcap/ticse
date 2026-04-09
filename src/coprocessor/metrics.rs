@@ -224,6 +224,30 @@ lazy_static! {
         "Total number of remote DAG local fallback executions that succeed"
     )
     .unwrap();
+    pub static ref COPR_REMOTE_WORKER_STATUS_PROBE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_worker_status_probe_total",
+        "Total number of remote copr-worker status probes by result",
+        &["result"]
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_WORKER_STATUS_PROBE_SKIPPED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_worker_status_probe_skipped_total",
+        "Total number of skipped remote copr-worker status probes by reason",
+        &["reason"]
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_WORKER_SELECTED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_worker_selected_total",
+        "Total number of times a remote copr-worker endpoint is selected",
+        &["endpoint"]
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_WORKER_CANDIDATES: Histogram = register_histogram!(
+        "tikv_coprocessor_remote_worker_candidates",
+        "Bucketed histogram of routable remote copr-worker candidates per selection",
+        exponential_buckets(1.0, 2.0, 8).unwrap()
+    )
+    .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",

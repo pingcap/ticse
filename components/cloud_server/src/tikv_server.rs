@@ -1044,6 +1044,18 @@ impl TikvServer {
             self.config.kvengine.remote_coprocessor_num_ranges,
             self.config
                 .kvengine
+                .remote_coprocessor_status_probe_interval
+                .0,
+            self.config.kvengine.remote_coprocessor_status_stale_ttl.0,
+            self.config
+                .kvengine
+                .remote_coprocessor_status_probe_timeout
+                .0,
+            self.config
+                .kvengine
+                .remote_coprocessor_status_probe_max_per_round,
+            self.config
+                .kvengine
                 .remote_coprocessor_min_process_duration
                 .0,
         );
