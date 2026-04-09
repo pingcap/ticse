@@ -6,29 +6,47 @@ use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack},
     mpsc::Sender,
+    yatp_pool::FuturePool,
 };
 
-use crate::store::{Config, IoWorkerTask};
+use crate::store::{Config, IoWorkerTask, TxnFileLockResolveLimiter};
 
 pub struct RfstoreConfigManager {
     config: Arc<VersionTrack<Config>>,
     io_worker_sender: Sender<Option<IoWorkerTask>>,
+    apply_pool: FuturePool,
+    limiter: TxnFileLockResolveLimiter,
 }
 
 impl RfstoreConfigManager {
     pub(crate) fn new(
         config: Arc<VersionTrack<Config>>,
         io_worker_sender: Sender<Option<IoWorkerTask>>,
+        apply_pool: FuturePool,
+        limiter: TxnFileLockResolveLimiter,
     ) -> Self {
         Self {
             config,
             io_worker_sender,
+            apply_pool,
+            limiter,
         }
     }
 }
 
 impl ConfigManager for RfstoreConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+        let new_limit = change
+            .get("txn_file_lock_active_resolve_concurrency")
+            .map(usize::from);
+        if new_limit == Some(0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "raftstore.txn-file-lock-active-resolve-concurrency should be >= 1",
+            )
+            .into());
+        }
+
         if change.contains_key("raft_worker_max_batch_size")
             || change.contains_key("io_worker_min_write_duration")
         {
@@ -46,6 +64,112 @@ impl ConfigManager for RfstoreConfigManager {
                 .unwrap();
         }
 
-        self.config.update(|c| c.update(change))
+        self.config.update(|c| c.update(change.clone()))?;
+        if let Some(new_limit) = new_limit {
+            self.limiter.update_limit(new_limit);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use online_config::{ConfigChange, ConfigValue};
+    use tikv_util::{
+        mpsc,
+        yatp_pool::{Config as YatpPoolConfig, DefaultTicker, YatpPoolBuilder},
+    };
+
+    use super::*;
+
+    fn build_apply_pool(name: &str) -> FuturePool {
+        let mut builder = YatpPoolBuilder::new(DefaultTicker);
+        builder
+            .name_prefix(name)
+            .config(YatpPoolConfig::default_for_test());
+        builder.build_future_pool()
+    }
+
+    fn build_manager(
+        initial_limit: usize,
+    ) -> (RfstoreConfigManager, TxnFileLockResolveLimiter, FuturePool) {
+        let mut config = Config::default();
+        config.txn_file_lock_active_resolve_concurrency = initial_limit;
+        let (io_worker_sender, _io_worker_receiver) = mpsc::unbounded();
+        let apply_pool = build_apply_pool("rfstore-config-manager-test");
+        let limiter = TxnFileLockResolveLimiter::new(initial_limit);
+        let manager = RfstoreConfigManager::new(
+            Arc::new(VersionTrack::new(config)),
+            io_worker_sender,
+            apply_pool.clone(),
+            limiter.clone(),
+        );
+        (manager, limiter, apply_pool)
+    }
+
+    #[test]
+    fn test_dispatch_rejects_zero_active_resolve_concurrency() {
+        let (mut manager, limiter, apply_pool) = build_manager(1);
+        let mut change = ConfigChange::new();
+        change.insert(
+            "txn_file_lock_active_resolve_concurrency".to_owned(),
+            ConfigValue::Usize(0),
+        );
+
+        let err = manager.dispatch(change).unwrap_err().to_string();
+        assert!(err.contains("txn-file-lock-active-resolve-concurrency"));
+        assert_eq!(
+            manager
+                .get_config()
+                .txn_file_lock_active_resolve_concurrency,
+            1
+        );
+        assert_eq!(limiter.configured_limit(), 1);
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_updates_config_and_limiter_on_success() {
+        let (mut manager, limiter, apply_pool) = build_manager(1);
+        let mut change = ConfigChange::new();
+        change.insert(
+            "txn_file_lock_active_resolve_concurrency".to_owned(),
+            ConfigValue::Usize(4),
+        );
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(
+            manager
+                .get_config()
+                .txn_file_lock_active_resolve_concurrency,
+            4
+        );
+        assert_eq!(limiter.configured_limit(), 4);
+        assert_eq!(limiter.available_permits(), 4);
+
+        apply_pool.shutdown();
+    }
+
+    #[test]
+    fn test_dispatch_preserves_unrelated_apply_pool_updates() {
+        let (mut manager, limiter, apply_pool) = build_manager(3);
+
+        let mut apply_change = ConfigChange::new();
+        apply_change.insert("pool_size".to_owned(), ConfigValue::Usize(1));
+        let mut change = ConfigChange::new();
+        change.insert(
+            "apply_batch_system".to_owned(),
+            ConfigValue::Module(apply_change),
+        );
+
+        manager.dispatch(change).unwrap();
+
+        assert_eq!(manager.get_config().apply_batch_system.pool_size, 1);
+        assert_eq!(apply_pool.get_pool_size(), 1);
+        assert_eq!(limiter.configured_limit(), 3);
+
+        apply_pool.shutdown();
     }
 }

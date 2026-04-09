@@ -17,7 +17,7 @@ pub use self::{
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
     txn_file_lock_resolve::{
-        ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveGuard,
-        TxnFileLockResolveScheduler,
+        ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveGuard, TxnFileLockResolveLimiter,
+        TxnFileLockResolvePermit, TxnFileLockResolveScheduler,
     },
 };

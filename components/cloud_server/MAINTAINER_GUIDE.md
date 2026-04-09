@@ -581,9 +581,13 @@ Design note.
 - The actual file data is stored in DFS and loaded by kvengine.
 - cloud_server also starts a dedicated `txn-file-lock-resolve-worker` for
   split-triggered active resolution of old txn-file locks.
-- That worker owns a current-thread tokio runtime and a single
+- That worker owns a small multi-thread tokio runtime plus a single shared
   `tikv_client::TransactionClient` built in `api_v2_no_prefix` mode from PD
   endpoints plus `SecurityConfig`.
+- A shared `TxnFileLockResolveLimiter` gates how many spawned resolve tasks may
+  run concurrently; the worker thread still waits for a permit before spawning
+  so the existing bounded `LazyWorker` queue remains the only intentional
+  buffering layer.
 - It resolves locks through the normal online `resolve_locks` path, so region
   routing comes from each lock key instead of the original region id.
 
