@@ -922,8 +922,8 @@ Specific cautions:
 - txn-file admission is split between a scheduler fast path and an authoritative
   `TxnFileCommand::process_prewrite` check; preserve same-`start_ts` merge/update
   semantics, keep txn-file prewrite flow-controlled, and keep rollback /
-  check-txn-status / resolve-lock cleanup paths unblocked for existing txn-file
-  locks.
+  check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
+  unblocked for existing txn-file locks.
 
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
