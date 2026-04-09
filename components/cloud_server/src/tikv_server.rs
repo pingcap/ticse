@@ -790,6 +790,7 @@ impl TikvServer {
             self.config.security.clone(),
             txn_file_lock_resolve_scheduler.clone(),
             txn_file_lock_resolve_limiter.clone(),
+            TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY,
         );
         assert!(txn_file_lock_resolve_worker.start(txn_file_lock_resolver_runner));
         self.to_stop.push(txn_file_lock_resolve_worker);

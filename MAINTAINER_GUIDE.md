@@ -922,6 +922,9 @@ Specific cautions:
 - txn-file admission is split between a scheduler fast path and an authoritative
   `TxnFileCommand::process_prewrite` check; preserve same-`start_ts` merge/update
   semantics and never block cleanup commands for existing txn-file locks.
+- cloud_server's active txn-file resolver now does client initialization and
+  concurrency waiting asynchronously behind a separate in-runtime admission
+  bound; only attempts that reach `mark_started()` may enter cooldown.
 
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
