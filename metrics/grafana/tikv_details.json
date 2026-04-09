@@ -7382,7 +7382,7 @@
           },
           "gridPos": {
             "h": 7,
-            "w": 6,
+            "w": 12,
             "x": 0,
             "y": 7
           },
@@ -7530,8 +7530,8 @@
           },
           "gridPos": {
             "h": 7,
-            "w": 6,
-            "x": 6,
+            "w": 12,
+            "x": 12,
             "y": 7
           },
           "height": null,
@@ -7657,7 +7657,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The $optional_quantile of the receive-delay / post-send timing of batch commands",
+          "description": "The $optional_quantile of the resp_ready_to_send_wait / receive_delay / post_send timings of batch commands",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -7678,9 +7678,9 @@
           },
           "gridPos": {
             "h": 7,
-            "w": 6,
-            "x": 12,
-            "y": 7
+            "w": 12,
+            "x": 0,
+            "y": 14
           },
           "height": null,
           "hideTimeOverride": false,
@@ -7725,6 +7725,21 @@
           "stack": false,
           "steppedLine": false,
           "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_grpc_batch_commands_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (le, $additional_groupby) \n    \n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "resp_ready_to_send_wait-P9999 {{$additional_groupby}}",
+              "metric": "",
+              "query": "histogram_quantile(0.9999,(\n    sum(rate(\n    tikv_grpc_batch_commands_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (le, $additional_groupby) \n    \n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
             {
               "datasource": "${DS_TEST-CLUSTER}",
               "expr": "histogram_quantile($optional_quantile,(\n    sum(rate(\n    tikv_grpc_batch_commands_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (type, le, $additional_groupby) \n    \n    \n))  ",
@@ -7826,9 +7841,9 @@
           },
           "gridPos": {
             "h": 7,
-            "w": 6,
-            "x": 18,
-            "y": 7
+            "w": 12,
+            "x": 12,
+            "y": 14
           },
           "height": null,
           "hideTimeOverride": false,
@@ -7976,7 +7991,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 14
+            "y": 21
           },
           "height": null,
           "hideTimeOverride": false,
@@ -8184,7 +8199,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 14
+            "y": 21
           },
           "height": null,
           "hideTimeOverride": false,
@@ -8332,7 +8347,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 21
+            "y": 28
           },
           "height": null,
           "hideTimeOverride": false,
@@ -8465,7 +8480,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 21
+            "y": 28
           },
           "height": null,
           "hideTimeOverride": false,
@@ -8598,7 +8613,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 28
+            "y": 35
           },
           "height": null,
           "hideTimeOverride": false,
@@ -8748,7 +8763,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 28
+            "y": 35
           },
           "height": null,
           "hideTimeOverride": false,
@@ -8844,7 +8859,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 28
+            "y": 35
           },
           "height": null,
           "hideTimeOverride": false,

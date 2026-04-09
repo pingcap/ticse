@@ -1275,14 +1275,26 @@ def gRPC() -> RowPanel:
                     ),
                 ],
             ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel(
-                title=r"gRPC batch commands duration"
-                + OPTIONAL_QUANTILE_INPUT,
+                title=r"gRPC batch commands duration" + OPTIONAL_QUANTILE_INPUT,
                 description=r"The "
                 + OPTIONAL_QUANTILE_INPUT
-                + r" of the receive-delay / post-send timing of batch commands",
+                + r" of the resp_ready_to_send_wait / receive_delay / post_send timings of batch commands",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.9999,
+                            "tikv_grpc_batch_commands_wait_duration_seconds",
+                            is_optional_quantile=False,
+                        ),
+                        legend_format="resp_ready_to_send_wait-P9999",
+                        additional_groupby=True,
+                    ),
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
