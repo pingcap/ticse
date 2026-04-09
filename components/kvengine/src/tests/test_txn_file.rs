@@ -350,9 +350,10 @@ fn test_attached_txn_file_rebased_to_final_snap_version(
     let (engine, _tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     let start_ts = 4_101;
     let chunk_id = 40_101;
-    let expected_version = 7;
+    let expected_sequence = 7;
+    let expected_version = engine.get_shard(1).unwrap().get_base_version() + expected_sequence;
     let mut wb = build_attached_prewrite_wb(&engine, chunk_id, start_ts, 200, 300, enc_key);
-    wb.set_sequence(expected_version);
+    wb.set_sequence(expected_sequence);
 
     engine.write(&mut wb, b"");
     let snap = engine.get_snap_access(1).unwrap();
@@ -432,7 +433,7 @@ fn build_attached_prewrite_wb(
         .prepare(chunk_id, enc_key.cloned())
         .unwrap();
     let chunk = engine.txn_chunk_mgr.get(chunk_id).unwrap();
-    let lock_prefix = make_lock_prefix(engine.key_builder().i_to_outer_key(start), start_ts);
+    let lock_prefix = make_lock_prefix(engine.key_builder().i_to_outer_key(0), start_ts);
     let txn_file_refs = make_txn_file_refs(start_ts, vec![chunk_id], lock_prefix, vec![]);
     let mut txn_file_refs_pb = TxnFileRefs::new();
     txn_file_refs_pb.merge_from_bytes(&txn_file_refs).unwrap();
