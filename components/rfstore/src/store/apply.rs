@@ -1986,27 +1986,27 @@ impl Applier {
         let tag = self.tag();
         self.paused_apply_queue
             .pause(entry_index, &format!("{} txn file", tag));
+        // Record GC protection before dispatching async preparation so
+        // re-registration and destroy cleanup can always observe it.
+        ctx.engine.track_unapplied_pending_files_txn_file(
+            self.region_id(),
+            entry_index,
+            PendingFileType::TxnFile,
+            txn_file_ref.get_chunk_ids().to_vec(),
+        );
         let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
         let router = ctx.router.clone().unwrap();
         let region_id = self.region_id();
         let peer_id = self.id();
         let worker_pool = txn_chunk_manager.worker_pool().clone();
-        let engine = ctx.engine.clone();
         let start = Instant::now();
         worker_pool.spawn_blocking(move || {
             tikv_util::set_current_region(region_id);
             PREPARE_TASK_WAIT_TIME_HISTOGRAM
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
+            fail_point!("before_prepare_txn_file_worker", |_| {});
             let prepare_encryption_key = encryption_key.clone();
-            // Track pending txn files to avoid GC mistakenly deleting them before they are
-            // applied to KvEngine. Will be untracked in KvEngine::Write().
-            engine.track_unapplied_pending_files_txn_file(
-                region_id,
-                entry_index,
-                PendingFileType::TxnFile,
-                txn_file_ref.get_chunk_ids().to_vec(),
-            );
             if let Err(err) = txn_chunk_manager
                 .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), prepare_encryption_key)
             {
@@ -3272,6 +3272,105 @@ impl PreparedTxnFileQueue {
     #[cfg(test)]
     fn iter(&self) -> vec_deque::Iter<'_, (u64, TxnFile)> {
         self.entries.iter()
+    }
+}
+
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util {
+    use super::*;
+
+    fn new_test_txn_file_ref(chunk_ids: Vec<u64>) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::default();
+        txn_file_ref.set_start_ts(123);
+        txn_file_ref.set_shard_ver(1);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    fn new_test_apply_ctx(engine: Engine) -> ApplyContext {
+        let (peer_sender, _) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        ApplyContext::new(
+            engine,
+            Some(RaftRouter::new(peer_sender, store_sender)),
+            None,
+        )
+    }
+
+    fn assert_tracked_txn_chunks(engine: &Engine, region_id: u64, chunk_ids: &[u64]) {
+        let shard = engine.get_shard(region_id).unwrap();
+        let tracked = shard.get_unapplied_pending_files();
+        let expected = chunk_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(tracked, expected);
+    }
+
+    struct ScopedFailPoint(&'static str);
+
+    impl ScopedFailPoint {
+        fn new(name: &'static str, actions: &str) -> Self {
+            fail::cfg(name, actions).unwrap();
+            Self(name)
+        }
+    }
+
+    impl Drop for ScopedFailPoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+
+    fn assert_prepare_txn_file_pending_files_are_cleared(
+        entry_index: u64,
+        chunk_ids: Vec<u64>,
+        cleanup: impl FnOnce(&mut Applier, &mut ApplyContext),
+    ) {
+        let _guard = ScopedFailPoint::new("before_prepare_txn_file_worker", "return");
+
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let engine = test_engine.engine.clone();
+        let mut ctx = new_test_apply_ctx(engine.clone());
+        let mut applier = Applier::new_for_test();
+
+        applier.handle_prepare_txn_file(
+            &mut ctx,
+            new_test_txn_file_ref(chunk_ids.clone()),
+            entry_index,
+            None,
+        );
+
+        assert_tracked_txn_chunks(&engine, applier.region_id(), &chunk_ids);
+        cleanup(&mut applier, &mut ctx);
+
+        let shard = engine.get_shard(1).unwrap();
+        assert!(shard.get_unapplied_pending_files().is_empty());
+    }
+
+    /// Test helper that verifies re-registration cleanup removes tracked
+    /// pending txn-file chunks even if async txn-file preparation exits
+    /// before the worker can send a resume result.
+    pub fn assert_prepare_txn_file_pending_files_are_cleared_on_registration_cleanup() {
+        assert_prepare_txn_file_pending_files_are_cleared(9, vec![11, 12], |applier, ctx| {
+            let reg = MsgRegistration {
+                peer: applier.peer.clone(),
+                term: applier.term + 1,
+                apply_state: applier.apply_state,
+                region: applier.region.clone(),
+                encryption_key: None,
+            };
+            applier.handle_registration(ctx, reg);
+        });
+    }
+
+    /// Test helper that verifies unsafe-destroy cleanup removes tracked pending
+    /// txn-file chunks even if async txn-file preparation exits before the
+    /// worker can send a resume result.
+    pub fn assert_prepare_txn_file_pending_files_are_cleared_on_destroy_cleanup() {
+        assert_prepare_txn_file_pending_files_are_cleared(10, vec![21, 22], |applier, ctx| {
+            applier.handle_unsafe_destroy(ctx, applier.region_id());
+        });
     }
 }
 

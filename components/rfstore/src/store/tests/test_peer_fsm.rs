@@ -118,7 +118,7 @@ fn test_peer_fsm_create() {
 
 #[test]
 fn test_validate_raft_msg() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let my_store_id = fsm.peer.peer.get_store_id();
@@ -161,7 +161,7 @@ fn test_validate_raft_msg() {
 
 #[test]
 fn test_check_msg() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let mut raft_msg = RaftMessage::default();
@@ -185,7 +185,7 @@ fn test_check_msg() {
 
 #[test]
 fn test_pre_propose_raft_command() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let my_store_id = fsm.peer.peer.get_store_id();
@@ -374,7 +374,7 @@ fn test_pre_propose_raft_command() {
 
 #[test]
 fn test_propose_raft_command() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     // Test that a Raft command proposal will fail if the peer is pending removal.
@@ -420,7 +420,7 @@ impl tikv_util::worker::Runnable for TestPdRunner {
 
 #[test]
 fn test_half_split_region() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
 
     let mut pd_worker = LazyWorker::new("test-pd-worker");
     let pd_scheduler = pd_worker.scheduler();
@@ -525,7 +525,7 @@ fn test_half_split_region() {
 
 #[test]
 fn test_validate_split_region() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
     let valid_split_keys = vec![tikv_util::codec::bytes::encode_bytes(b"valid_key")];
@@ -690,7 +690,7 @@ fn test_on_delete_prefix(
     #[case] expected_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
 
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
@@ -731,7 +731,7 @@ fn test_on_manual_major_compact(
     #[case] expected_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     // Set the peer's raft role
@@ -768,7 +768,7 @@ fn test_on_update_schema_file(
     #[case] stale_file_ver: bool,
     #[case] expected_proposal: bool,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let schema_file_ver = 10;
     let schema_restore_ver = 100;
@@ -829,7 +829,7 @@ fn test_on_check_leader(
     #[case] version_mismatch: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let mut shard_ver = fsm.peer.region().get_region_epoch().version;
     if version_mismatch {
@@ -861,7 +861,7 @@ fn test_on_ingest_files(
     #[case] shard_version_mismatch: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     fsm.peer.raft_group.raft.state = role;
@@ -923,7 +923,7 @@ fn test_on_restore_shard(
     #[case] expect_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.state = role;
 
@@ -972,7 +972,7 @@ fn test_on_restore_shard(
 
 #[test]
 fn test_preprocess_restore_shard_respects_scene() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
 
     let cases = [
@@ -1112,7 +1112,7 @@ fn test_is_merge_target_region_stale(
     #[case] local_state_info: Option<(PeerState, u64)>, // peer_state, epoch version
     #[case] expected_is_stale: bool,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let target_peer_id = 1001;
     let store_id = fsm.peer.get_store().store_id;
@@ -1157,7 +1157,7 @@ fn test_is_merge_target_region_stale(
 #[case::mismatch(true)]
 #[case::correct(false)]
 fn test_on_prepared_txn_file(#[case] mismatch: bool) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let mut peer_id = fsm.peer.peer.get_id();
     if mismatch {
@@ -1203,7 +1203,7 @@ fn test_on_prepared_txn_file(#[case] mismatch: bool) {
 #[case::commit_not_sibling(AdminCmdType::CommitMerge, false)]
 #[case::commit_not_same_stores(AdminCmdType::CommitMerge, true)]
 fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling: bool) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp) = build_test_env(TestConfig::default());
 
     let mut fsm_region = fsm.peer.region().clone();

@@ -591,6 +591,9 @@ Preprocess phase.
 
 Apply phase.
 - The applier pauses the apply queue at the entry index for txn file refs.
+- The applier records GC protection for txn chunks before dispatching the
+  txn-chunk worker, so re-registration and destroy cleanup can always observe
+  and clear that state.
 - `handle_prepare_txn_file` prepares txn chunks and materializes a full
   `TxnFile` on the txn-chunk worker pool.
 - `PeerMsg::PrepareTxnFileResult` carries that `TxnFile`, and
