@@ -1148,23 +1148,9 @@ impl S3FsCore {
                     );
                 }
             }
-            let mut resp = match self.dispatch(req, CopyObjectError::from_response).await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
-                        KVENGINE_DFS_RETRY_COUNTER
-                            .copy
-                            .get(MetricsFileType::from(file_type))
-                            .inc();
-                        retry_cnt += 1;
-                        let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                        warn!(
-                            "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
-                            target_key, retry_cnt, retry_sleep, err,
-                        );
-                        tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                        continue;
-                    }
+            // Dispatch the request; on failure decide whether to retry.
+            let copy_err = match self.dispatch(req, CopyObjectError::from_response).await {
+                Err(err) if !self.is_err_retryable(&err) => {
                     let err_msg = format!(
                         "failed to copy file {} from {}, err {:?}",
                         target_key, source_key, err,
@@ -1172,53 +1158,48 @@ impl S3FsCore {
                     error!("{}", err_msg);
                     return Err(dfs::Error::S3(err_msg));
                 }
-            };
-
-            // S3 CopyObject can return HTTP 200 with an error in the XML body.
-            // We must read and check the body to detect this case.
-            // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-            match self
-                .read_body(&mut resp)
-                .await
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-            {
-                Ok(body_str) if body_str.contains("<Error>") => {
-                    let err_msg = format!(
+                Err(err) => Some(format!(
+                    "failed to copy file {} from {}, err {:?}",
+                    target_key, source_key, err,
+                )),
+                // S3 CopyObject can return HTTP 200 with an error in the XML
+                // body.  We must read and check the body to detect this case.
+                // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
+                Ok(mut resp) => match self
+                    .read_body(&mut resp)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                {
+                    Ok(body_str) if body_str.contains("<Error>") => Some(format!(
                         "copy object {} from {} got 200 with error body: {}",
                         target_key, source_key, body_str,
-                    );
-                    warn!("{}", err_msg);
-                    if retry_cnt < MAX_RETRY_COUNT {
-                        KVENGINE_DFS_RETRY_COUNTER
-                            .copy
-                            .get(MetricsFileType::from(file_type))
-                            .inc();
-                        retry_cnt += 1;
-                        let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                        tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                        continue;
-                    }
-                    return Err(dfs::Error::S3(err_msg));
-                }
-                Err(err) => {
-                    let err_msg = format!(
+                    )),
+                    Err(err) => Some(format!(
                         "failed to read copy response body for {} from {}: {:?}",
                         target_key, source_key, err,
+                    )),
+                    _ => None, // Success: body is empty or contains <CopyObjectResult>.
+                },
+            };
+
+            // Retry on transient errors with exponential backoff.
+            if let Some(err_msg) = copy_err {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .copy
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
+                    retry_cnt += 1;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    warn!(
+                        "retry copy file {}, retry count {}, retry after {}ms, err: {}",
+                        target_key, retry_cnt, retry_sleep, err_msg,
                     );
-                    warn!("{}", err_msg);
-                    if retry_cnt < MAX_RETRY_COUNT {
-                        KVENGINE_DFS_RETRY_COUNTER
-                            .copy
-                            .get(MetricsFileType::from(file_type))
-                            .inc();
-                        retry_cnt += 1;
-                        let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                        tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                        continue;
-                    }
-                    return Err(dfs::Error::S3(err_msg));
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    continue;
                 }
-                _ => {} // Success: body is empty or contains <CopyObjectResult>.
+                error!("{}", err_msg);
+                return Err(dfs::Error::S3(err_msg));
             }
 
             let duration = start_time.saturating_elapsed();
