@@ -426,10 +426,11 @@ impl<'a> PrewriteMutation<'a> {
                 Some(WriteConflictReason::Optimistic),
             ),
             TransactionKind::Pessimistic(for_update_ts) => {
+                // DoConstraintCheck: For keys that do not acquire pessimistic locks
                 if self.pessimistic_action == DoConstraintCheck {
                     (
                         self.txn_props.start_ts,
-                        Some(WriteConflictReason::LazyUniquenessCheck),
+                        Some(WriteConflictReason::NotLockedKeyConflict),
                     )
                 } else {
                     (for_update_ts, None)
@@ -526,7 +527,7 @@ impl<'a> PrewriteMutation<'a> {
                             self.write_conflict_error(
                                 &write,
                                 commit_ts,
-                                WriteConflictReason::LazyUniquenessCheck,
+                                WriteConflictReason::NotLockedKeyConflict,
                             )?;
                         }
                     }
@@ -792,8 +793,7 @@ impl<'a> PrewriteMutation<'a> {
                     DoPessimisticCheck => true,
                     // SkipPessimisticCheck: Deprecated action, should not be used.
                     // For non-pessimistic-locked keys, do not skip constraint check when retrying.
-                    // This intents to protect idempotency.
-                    // Ref: https://github.com/tikv/tikv/issues/11187
+                    // This intends to protect idempotency. Ref: https://github.com/tikv/tikv/issues/11187
                     SkipPessimisticCheck => {
                         debug!(
                             "SkipPessimisticCheck is deprecated, should not be used";
@@ -803,8 +803,8 @@ impl<'a> PrewriteMutation<'a> {
                         );
                         false
                     }
-                    // For keys that postpones constraint check to prewrite, do not skip constraint
-                    // check.
+                    // DoConstraintCheck: For keys that do not acquire pessimistic locks.
+                    // Must perform constraint checking during prewrite.
                     DoConstraintCheck => false,
                 }
             }
@@ -1053,7 +1053,7 @@ fn find_extra_cf_conflict(
             let conflict_reason = match txn_kind {
                 TransactionKind::Optimistic(_) => WriteConflictReason::Optimistic,
                 TransactionKind::Pessimistic(_) if pessimistic_action == DoConstraintCheck => {
-                    WriteConflictReason::LazyUniquenessCheck
+                    WriteConflictReason::NotLockedKeyConflict
                 }
                 TransactionKind::Pessimistic(_) => {
                     // This shouldn't happen - pessimistic lock should have been lost
@@ -2525,7 +2525,7 @@ pub mod tests {
         assert!(matches!(
             err,
             Error(box ErrorInner::WriteConflict {
-                reason: WriteConflictReason::LazyUniquenessCheck,
+                reason: WriteConflictReason::NotLockedKeyConflict,
                 ..
             })
         ));
