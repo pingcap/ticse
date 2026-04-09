@@ -1976,9 +1976,6 @@ impl ClusterDataStats {
                 )
             })?;
             let bucketable_size = shard_bucketable_size(region_shard_stats);
-            if bucketable_size == 0 {
-                continue;
-            }
             // If the entries is too small, the bucket count is not accurate. The region
             // only contains a few large keys.
             if region_shard_stats.entries < 10 {
@@ -2005,8 +2002,26 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = bucketable_size.div_ceil(bucket_size);
                 let actual_bucket_count = buckets.count() as u64;
+                if bucketable_size == 0 {
+                    // `update_buckets` always reports `[start, end]` even when the shard
+                    // has no write/lock split sources, so zero-bucketable regions must
+                    // converge back to a single PD bucket.
+                    if actual_bucket_count != 1 {
+                        return Err((
+                            format!(
+                                "buckets {:?}, bucketable_size 0 requires exactly one bucket, actual {}, total_size {}, shard stats {:?}",
+                                buckets,
+                                actual_bucket_count,
+                                region_shard_stats.total_size - region_shard_stats.mem_table_size,
+                                region_shard_stats,
+                            ),
+                            Some(region),
+                        ));
+                    }
+                    continue;
+                }
+                let expected_bucket_count = bucketable_size.div_ceil(bucket_size);
                 let write_cf_tables = region_shard_stats
                     .cfs
                     .get(WRITE_CF)
@@ -2178,7 +2193,10 @@ pub enum MajorCompactionTarget {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use kvengine::{CfStats, LevelStats};
+    use pd_client::{BucketMeta, BucketStat, PdClient};
 
     use super::*;
 
@@ -2226,5 +2244,43 @@ mod tests {
             (shard_stats.total_size - shard_stats.mem_table_size).div_ceil(64 * 1024),
             11
         );
+    }
+
+    #[test]
+    fn test_check_buckets_rejects_stale_multi_bucket_metadata_for_zero_bucketable_shard() {
+        let pd_client = Arc::new(TestPdClient::new(1, false));
+        test_pd_client::bootstrap_with_first_region(pd_client.clone()).unwrap();
+
+        let region = pd_client.get_all_regions().pop().unwrap();
+        let mut bucket_meta = BucketMeta::new(
+            &region,
+            vec![
+                region.start_key.clone(),
+                encode_bytes(b"mid"),
+                region.end_key.clone(),
+            ],
+            64 * 1024,
+        );
+        bucket_meta.incr_version(1);
+        let buckets = BucketStat::new(Arc::new(bucket_meta), metapb::BucketStats::default());
+        block_on(pd_client.report_region_buckets(&buckets, Duration::from_secs(1))).unwrap();
+
+        let mut data_stats = ClusterDataStats::default();
+        data_stats.add(
+            1,
+            vec![ShardStats {
+                id: region.get_id(),
+                ver: region.get_region_epoch().get_version(),
+                entries: 10,
+                total_size: 1024,
+                ..Default::default()
+            }],
+        );
+
+        let (reason, failed_region) = data_stats
+            .check_buckets(pd_client.as_ref(), 64 * 1024, &[])
+            .unwrap_err();
+        assert_eq!(failed_region.unwrap().get_id(), region.get_id());
+        assert!(reason.contains("requires exactly one bucket"), "{reason}");
     }
 }
