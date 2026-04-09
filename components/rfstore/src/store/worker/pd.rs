@@ -16,7 +16,9 @@ use std::{
 };
 
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
-use cloud_encryption::{KeyspaceEncryptionConfig, MasterKeyConfig};
+use cloud_encryption::{
+    set_master_key_encryption_context, KeyspaceEncryptionConfig, MasterKeyConfig,
+};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
@@ -2392,6 +2394,7 @@ pub async fn build_encryption_meta(
         endpoint: cfg.endpoint.clone().unwrap_or_default(),
         region: cfg.region.clone().unwrap_or_default(),
         cipher_text: "".into(),
+        encryption_context: cfg.encryption_context.clone(),
     };
     let cfg = master_key_config.clone();
 
@@ -2424,6 +2427,7 @@ pub async fn build_encryption_meta(
     master_key.set_region(master_key_config.region.clone());
     master_key.set_endpoint(master_key_config.endpoint.clone());
     master_key.set_ciphertext(encrypted_master_key.to_vec());
+    set_master_key_encryption_context(&mut master_key, &master_key_config.encryption_context);
     meta.set_master_key(master_key);
     // Data key map.
     let mut data_key = kvenginepb::DataKey::new();
@@ -2437,7 +2441,7 @@ pub async fn build_encryption_meta(
 mod tests {
     use std::sync::Arc;
 
-    use cloud_encryption::KeyspaceEncryptionConfig;
+    use cloud_encryption::{master_key_encryption_context, KeyspaceEncryptionConfig};
     use futures::executor::block_on;
     use kvengine::dfs::Dfs;
     use pd_client::PdClient;
@@ -2449,10 +2453,14 @@ mod tests {
     use crate::store::worker::pd::{build_encryption_meta, prepare_and_persist_encryption_metas};
 
     fn new_sample_cfg() -> KeyspaceEncryptionConfig {
+        let mut encryption_context = std::collections::BTreeMap::new();
+        encryption_context.insert("ExternalId".to_string(), "customer-42".to_string());
+        encryption_context.insert("tenant".to_string(), "acme".to_string());
         let mut cfg = KeyspaceEncryptionConfig::default();
         cfg.enabled = true;
         cfg.cmek_id = Some("random".to_string());
         cfg.vendor = Some("test".to_string());
+        cfg.encryption_context = encryption_context;
         cfg
     }
 
@@ -2475,6 +2483,10 @@ mod tests {
         assert_eq!(
             meta.get_master_key().get_vendor(),
             cfg.vendor.as_ref().unwrap()
+        );
+        assert_eq!(
+            master_key_encryption_context(meta.get_master_key()),
+            cfg.encryption_context
         );
         assert!(!meta.get_data_keys().is_empty());
     }

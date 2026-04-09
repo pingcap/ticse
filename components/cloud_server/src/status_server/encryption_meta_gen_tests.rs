@@ -1,10 +1,15 @@
-use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc,
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKeyManager, KeyspaceEncryptionConfig};
+use cloud_encryption::{
+    master_key_encryption_context, EncryptionKeyManager, KeyspaceEncryptionConfig,
+};
 use futures::executor::block_on;
 use pd_client::{PdClient, PdFuture};
 use protobuf::Message;
@@ -248,6 +253,7 @@ fn test_enable_cmek_conflict_does_not_allocate_tso() {
         "test".to_string(),
         Some("us-west-2".to_string()),
         None,
+        BTreeMap::new(),
         &encryption_key_manager,
         &pd_client_dyn,
     )) {
@@ -264,6 +270,10 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
     let encryption_key_manager = EncryptionKeyManager::new();
     let pd_client = Arc::new(TestPdClient::new(2000));
     let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+    let encryption_context = BTreeMap::from([
+        ("ExternalId".to_string(), "customer-42".to_string()),
+        ("tenant".to_string(), "acme".to_string()),
+    ]);
 
     let keyspace_id = 7;
     let res = match block_on(encryption_meta::derive_enable_cmek(
@@ -273,6 +283,7 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
         "test".to_string(),
         Some("us-west-2".to_string()),
         Some("test-endpoint".to_string()),
+        encryption_context.clone(),
         &encryption_key_manager,
         &pd_client_dyn,
     )) {
@@ -298,6 +309,10 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
             assert_eq!(meta.get_master_key().get_vendor(), "test");
             assert_eq!(meta.get_master_key().get_region(), "us-west-2");
             assert_eq!(meta.get_master_key().get_endpoint(), "test-endpoint");
+            assert_eq!(
+                master_key_encryption_context(meta.get_master_key()),
+                encryption_context
+            );
         }
         DeriveResult::Skipped { .. } => panic!("expected enable_cmek to create new meta"),
     }
@@ -335,7 +350,7 @@ fn test_request_deserialization_rotate_data_key_defaults() {
 #[test]
 fn test_request_deserialization_enable_cmek() {
     let request: EncryptionMetaGenRequest = serde_json::from_str(
-        r#"{"keyspace_id":1,"region_id":2,"mode":"enable_cmek","cmek_id":"k","vendor":"test","region":"us-west-2","endpoint":"e"}"#,
+        r#"{"keyspace_id":1,"region_id":2,"mode":"enable_cmek","cmek_id":"k","vendor":"test","region":"us-west-2","endpoint":"e","encryption_context":{"ExternalId":"customer-42","tenant":"acme"}}"#,
     )
     .unwrap();
     assert_eq!(request.keyspace_id, 1);
@@ -346,11 +361,19 @@ fn test_request_deserialization_enable_cmek() {
             vendor,
             region,
             endpoint,
+            encryption_context,
         } => {
             assert_eq!(cmek_id, "k");
             assert_eq!(vendor, "test");
             assert_eq!(region.as_deref(), Some("us-west-2"));
             assert_eq!(endpoint.as_deref(), Some("e"));
+            assert_eq!(
+                encryption_context,
+                BTreeMap::from([
+                    ("ExternalId".to_string(), "customer-42".to_string()),
+                    ("tenant".to_string(), "acme".to_string()),
+                ])
+            );
         }
         EncryptionMetaGenMode::RotateDataKey { .. } => panic!("unexpected mode"),
     }
