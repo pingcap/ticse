@@ -81,7 +81,8 @@ use crate::{
         cmd_resp::{bind_term, err_resp},
         metrics::{
             APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
-            LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+            LOCK_CACHE_LEN, RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR,
+            STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
         },
     },
 };
