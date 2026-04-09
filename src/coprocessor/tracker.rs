@@ -1,6 +1,6 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
 use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
