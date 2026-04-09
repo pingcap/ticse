@@ -1345,33 +1345,49 @@ impl S3FsCore {
                 }
             }
             // Dispatch the request; on failure decide whether to retry.
-            let copy_err = match self.dispatch(req, CopyObjectError::from_response).await {
-                Err(err) => Some(format!(
-                    "failed to copy file {} from {}, err {:?}",
-                    target_key, source_key, err,
-                )),
-                // S3 CopyObject can return HTTP 200 with an error in the XML
-                // body.  We must read and check the body to detect this case.
-                // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-                Ok(mut resp) => match self
-                    .read_body(&mut resp, false)
-                    .await
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                {
-                    Ok(body_str) if body_str.contains("<Error>") => Some(format!(
-                        "copy object {} from {} got 200 with error body: {}",
-                        target_key, source_key, body_str,
-                    )),
-                    Err(err) => Some(format!(
-                        "failed to read copy response body for {} from {}: {:?}",
+            // S3 CopyObject can return HTTP 200 with an error in the XML body
+            // (InternalError or SlowDown). We verify the body contains the
+            // <CopyObjectResult> success marker; anything else is an error.
+            // Ref: https://repost.aws/knowledge-center/s3-resolve-200-internalerror
+            let body_err: Option<String>;
+            match self.dispatch(req, CopyObjectError::from_response).await {
+                Err(err) => {
+                    // Non-retryable dispatch errors (DNS, validation, parse)
+                    // fail immediately instead of burning through all retries.
+                    if !self.is_err_retryable(&err) {
+                        let err_msg = format!(
+                            "failed to copy file {} from {}, non-retryable err {:?}",
+                            target_key, source_key, err,
+                        );
+                        error!("{}", err_msg);
+                        return Err(dfs::Error::S3(err_msg));
+                    }
+                    body_err = Some(format!(
+                        "failed to copy file {} from {}, err {:?}",
                         target_key, source_key, err,
-                    )),
-                    _ => None, // Success: body is empty or contains <CopyObjectResult>.
-                },
-            };
+                    ));
+                }
+                Ok(mut resp) => {
+                    body_err = match self
+                        .read_body(&mut resp, false)
+                        .await
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    {
+                        Ok(body_str) if body_str.contains("<CopyObjectResult>") => None,
+                        Ok(body_str) => Some(format!(
+                            "copy object {} from {} got 200 without CopyObjectResult: {}",
+                            target_key, source_key, body_str,
+                        )),
+                        Err(err) => Some(format!(
+                            "failed to read copy response body for {} from {}: {:?}",
+                            target_key, source_key, err,
+                        )),
+                    };
+                }
+            }
 
             // Retry on transient errors with exponential backoff.
-            if let Some(err_msg) = copy_err {
+            if let Some(err_msg) = body_err {
                 if retry_cnt < self.opts.max_retry_count {
                     KVENGINE_DFS_RETRY_COUNTER.copy.get(metrics_file_type).inc();
                     retry_cnt += 1;
@@ -2418,8 +2434,8 @@ mod tests {
         assert!(result.is_err(), "should detect 200-with-Error");
         let err_msg = format!("{:?}", result.unwrap_err());
         assert!(
-            err_msg.contains("200 with error body"),
-            "error message should mention 200-with-error, got: {}",
+            err_msg.contains("without CopyObjectResult"),
+            "error message should mention missing CopyObjectResult, got: {}",
             err_msg,
         );
     }
