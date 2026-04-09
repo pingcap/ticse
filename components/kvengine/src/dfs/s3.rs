@@ -1177,11 +1177,12 @@ impl S3FsCore {
             // S3 CopyObject can return HTTP 200 with an error in the XML body.
             // We must read and check the body to detect this case.
             // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
-            match self.read_body(&mut resp).await {
-                Ok(body) if !body.is_empty()
-                    && body.as_ref().windows(7).any(|w| w == b"<Error>") =>
-                {
-                    let body_str = String::from_utf8_lossy(&body);
+            match self
+                .read_body(&mut resp)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            {
+                Ok(body_str) if body_str.contains("<Error>") => {
                     let err_msg = format!(
                         "copy object {} from {} got 200 with error body: {}",
                         target_key, source_key, body_str,
@@ -1217,7 +1218,7 @@ impl S3FsCore {
                     }
                     return Err(dfs::Error::S3(err_msg));
                 }
-                _ => {} // Body is empty or does not contain <Error> — success.
+                _ => {} // Success: body is empty or contains <CopyObjectResult>.
             }
 
             let duration = start_time.saturating_elapsed();
