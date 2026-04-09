@@ -2222,12 +2222,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         let snap = snapshot.get_kvengine_snap().unwrap();
                         let max_txn_file_locks_per_region =
                             sched.get_max_txn_file_locks_per_region();
-                        // reject txn-file prewrite request is the region has too many txn-file locks.
+                        // reject txn-file prewrite request is the region has too many txn-file
+                        // locks.
                         if matches!(&cmd, Command::Prewrite(_) | Command::PrewritePessimistic(_)) {
                             let start_ts = match &cmd {
                                 Command::Prewrite(r) => r.start_ts,
                                 Command::PrewritePessimistic(r) => r.start_ts,
-                                _ => unreachable!()
+                                _ => unreachable!(),
                             };
                             if let Some(err) = txn_file::reject_new_txn_file_prewrite_by_lock_limit(
                                 start_ts.into_inner(),
@@ -2238,7 +2239,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
                                 return;
                             }
-                        } 
+                        }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
                             let encryption_key = snap.get_encryption_key();

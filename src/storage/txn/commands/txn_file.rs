@@ -1570,7 +1570,14 @@ impl TxnFilePessimisticActionChecker {
         //    because the txn_file is only write once, its retry do not actually write
         //    the key again to kvengine as normal txn, so there is no need to do
         //    constraint check as normal txn for all keys.
-        if action == PessimisticAction::DoConstraintCheck {
+
+        // NOTE: while its safe to skip constraint check for txn-file request, but here
+        // we keep the same behavior with normal prewrite to keep to logic
+        // simpler.
+        if matches!(
+            action,
+            PessimisticAction::DoConstraintCheck | PessimisticAction::SkipCheck
+        ) {
             self.check_for_newer_version(op, action).await?;
         }
         Ok(())
