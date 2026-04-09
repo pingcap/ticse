@@ -1598,6 +1598,8 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "cse_test".to_string(),
+            DFSConnOptions::default(),
+            false,
         );
 
         let runtime = s3fs.get_runtime();

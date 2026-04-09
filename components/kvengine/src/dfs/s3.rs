@@ -241,6 +241,26 @@ impl S3Fs {
         }
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn new_for_test_with_opts(
+        s3c: rusoto_core::Client,
+        bucket: String,
+        prefix: String,
+        opts: ConnOptions,
+    ) -> Self {
+        Self {
+            core: Arc::new(S3FsCore::new_with_s3_client(
+                s3c,
+                "".to_string(),
+                "local".to_string(),
+                bucket,
+                prefix,
+                opts,
+                false,
+            )),
+        }
+    }
+
     /// Set whether to move removed files to STANDARD_IA storage class.
     /// If false, removed files will keep their current storage class.
     pub fn set_removed_files_to_ia(&self, removed_files_to_ia: bool) {
@@ -1334,7 +1354,7 @@ impl S3FsCore {
                 // body.  We must read and check the body to detect this case.
                 // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html
                 Ok(mut resp) => match self
-                    .read_body(&mut resp)
+                    .read_body(&mut resp, false)
                     .await
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                 {
@@ -1983,7 +2003,7 @@ pub mod test_util {
     use rusoto_core::signature::SignedRequest;
     use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
-    use crate::dfs::S3Fs;
+    use crate::dfs::{S3Fs, s3::ConnOptions};
 
     struct State {
         created: bool,
@@ -2065,11 +2085,10 @@ pub mod test_util {
             error_body: Arc::new(error_body),
         };
         let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        S3Fs::new_for_test(runtime, s3c, "shard-db".into(), "prefix".into())
+        let mut opts = ConnOptions::default();
+        // Use a small retry count to keep the test fast (~3s instead of ~511s).
+        opts.max_retry_count = 2;
+        S3Fs::new_for_test_with_opts(s3c, "shard-db".into(), "prefix".into(), opts)
     }
 
     #[derive(Clone)]
@@ -2391,10 +2410,8 @@ mod tests {
             </Error>";
         let s3fs = crate::dfs::test_util::new_test_s3fs_copy_error(error_xml);
 
-        // Use block_on on the current_thread runtime so tokio's mock clock
-        // auto-advances through all retry sleeps (~511s) instantly.
-        let result = s3fs.runtime.block_on(async {
-            tokio::time::pause();
+        // max_retry_count=2, so total sleep is 2^1*500ms + 2^2*500ms = 3s.
+        let result = s3fs.get_runtime().block_on(async {
             s3fs.raw_copy_object("src-bucket/src-key", "dst-key", None, None)
                 .await
         });
