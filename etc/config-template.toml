@@ -503,6 +503,18 @@
 ## threads to generate raft snapshots
 # snap-generator-pool-size = 2
 
+[raftstore.txn-file-lock-active-resolve]
+## Minimum lock age required to trigger best-effort active resolve for txn-file
+## locks seen on split paths. Set to "0s" to disable active resolve entirely.
+# threshold = "30s"
+
+## Maximum concurrent active-resolve tasks on this store.
+# concurrency = 4
+
+## Minimum interval between completed resolve attempts for the same region. Set
+## to "0s" to disable cooldown while keeping active resolve enabled.
+# rate-limit = "10s"
+
 [coprocessor]
 ## When it is set to `true`, TiKV will try to split a Region with table prefix if that Region
 ## crosses tables.

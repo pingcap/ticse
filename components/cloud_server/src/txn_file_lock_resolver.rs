@@ -191,7 +191,7 @@ impl Runnable for TxnFileLockResolverRunner {
 
     fn run(&mut self, task: Self::Task) {
         if task.locks.is_empty() {
-            self.scheduler.finish(task.region_id);
+            self.scheduler.cancel(task.region_id);
             return;
         }
 
@@ -200,7 +200,7 @@ impl Runnable for TxnFileLockResolverRunner {
         let region_id = task.region_id;
 
         if let Err(err) = self.ensure_txn_client() {
-            self.scheduler.finish(region_id);
+            self.scheduler.cancel(region_id);
             record_resolve_error(metadata, start, err);
             return;
         }
@@ -209,17 +209,18 @@ impl Runnable for TxnFileLockResolverRunner {
         let permit = match runtime.block_on(self.limiter.acquire()) {
             Ok(permit) => permit,
             Err(err) => {
-                self.scheduler.finish(region_id);
+                self.scheduler.cancel(region_id);
                 record_resolve_error(metadata, start, err);
                 return;
             }
         };
-        let scheduler = self.scheduler.clone();
         let executor = self.resolve_executor();
+        let mut attempt_guard = self.scheduler.attempt_guard(region_id);
         runtime.spawn(async move {
-            let region_id = task.region_id;
+            attempt_guard.mark_started();
+            let attempt_guard = attempt_guard;
             if let Err(panic_payload) = AssertUnwindSafe(async move {
-                let _finish_guard = scheduler.finish_guard(region_id);
+                let _attempt_guard = attempt_guard;
                 let _running_guard = RunningTaskGuard::new();
                 let _permit = permit;
 
@@ -389,6 +390,7 @@ mod tests {
         time::Duration as StdDuration,
     };
 
+    use rfstore::store::ResolveScheduleCheck;
     use security::SecurityConfig;
     use tikv_util::worker::dummy_scheduler;
     use tokio::{runtime::Builder, sync::oneshot, time::timeout};
@@ -444,24 +446,38 @@ mod tests {
         )
     }
 
+    fn schedule_task(
+        scheduler: &TxnFileLockResolveScheduler,
+        region_id: u64,
+        rate_limit: StdDuration,
+    ) {
+        assert_eq!(
+            scheduler
+                .schedule(build_task(region_id), rate_limit)
+                .unwrap(),
+            rfstore::store::ResolveScheduleOutcome::Scheduled
+        );
+    }
+
     #[test]
-    fn test_run_finishes_region_on_init_failure() {
+    fn test_run_cancels_region_on_init_failure() {
         let _guard = TEST_GUARD.lock().unwrap();
         let (raw_scheduler, _receiver) = dummy_scheduler();
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
         let limiter = TxnFileLockResolveLimiter::new(1);
         let mut runner = build_runner(scheduler.clone(), limiter);
         runner.test_state.force_init_error = true;
+        let rate_limit = StdDuration::from_millis(50);
 
         let task = build_task(1);
-        assert!(scheduler.schedule(build_task(task.region_id)).unwrap());
+        schedule_task(&scheduler, task.region_id, rate_limit);
         let error_before = TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
             .with_label_values(&["error"])
             .get();
 
         runner.run(task);
 
-        assert!(!scheduler.is_inflight(1));
+        assert_eq!(scheduler.check(1), ResolveScheduleCheck::Ready);
         assert_eq!(
             TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
                 .with_label_values(&["error"])
@@ -471,12 +487,13 @@ mod tests {
     }
 
     #[test]
-    fn test_finish_guard_is_held_until_spawned_future_completes() {
+    fn test_cooldown_starts_after_spawned_future_completes() {
         let _guard = TEST_GUARD.lock().unwrap();
         let (raw_scheduler, _receiver) = dummy_scheduler();
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
         let limiter = TxnFileLockResolveLimiter::new(1);
         let mut runner = build_runner(scheduler.clone(), limiter);
+        let rate_limit = StdDuration::from_millis(50);
 
         let (started_tx, started_rx) = mpsc::channel();
         let (finish_tx, finish_rx) = oneshot::channel();
@@ -492,14 +509,19 @@ mod tests {
         }));
 
         let task = build_task(2);
-        assert!(scheduler.schedule(build_task(task.region_id)).unwrap());
+        schedule_task(&scheduler, task.region_id, rate_limit);
 
         runner.run(task);
         started_rx.recv_timeout(StdDuration::from_secs(1)).unwrap();
-        assert!(scheduler.is_inflight(2));
+        assert_eq!(scheduler.check(2), ResolveScheduleCheck::Inflight);
 
         finish_tx.send(()).unwrap();
-        wait_until(StdDuration::from_secs(1), || !scheduler.is_inflight(2));
+        wait_until(StdDuration::from_secs(1), || {
+            matches!(
+                scheduler.check(2),
+                ResolveScheduleCheck::RateLimited { remaining } if remaining > StdDuration::ZERO
+            )
+        });
     }
 
     #[test]
@@ -509,6 +531,7 @@ mod tests {
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
         let limiter = TxnFileLockResolveLimiter::new(1);
         let mut runner = build_runner(scheduler.clone(), limiter);
+        let rate_limit = StdDuration::from_millis(50);
 
         let baseline = TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get();
         let (started_tx, started_rx) = mpsc::channel();
@@ -525,7 +548,7 @@ mod tests {
         }));
 
         let task = build_task(3);
-        assert!(scheduler.schedule(build_task(task.region_id)).unwrap());
+        schedule_task(&scheduler, task.region_id, rate_limit);
 
         runner.run(task);
         started_rx.recv_timeout(StdDuration::from_secs(1)).unwrap();
@@ -538,14 +561,15 @@ mod tests {
     }
 
     #[test]
-    fn test_panic_in_spawned_task_counts_error_and_releases_state() {
+    fn test_panic_in_spawned_task_counts_panic_and_enters_cooldown() {
         let _guard = TEST_GUARD.lock().unwrap();
         let (raw_scheduler, _receiver) = dummy_scheduler();
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
         let limiter = TxnFileLockResolveLimiter::new(1);
         let mut runner = build_runner(scheduler.clone(), limiter.clone());
-        let error_before = TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-            .with_label_values(&["error"])
+        let rate_limit = StdDuration::from_millis(50);
+        let panic_before = TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
+            .with_label_values(&["panic"])
             .get();
 
         runner.test_state.resolve_task = Some(Arc::new(move |_task| {
@@ -557,16 +581,21 @@ mod tests {
         }));
 
         let task = build_task(4);
-        assert!(scheduler.schedule(build_task(task.region_id)).unwrap());
+        schedule_task(&scheduler, task.region_id, rate_limit);
 
         runner.run(task);
 
-        wait_until(StdDuration::from_secs(1), || !scheduler.is_inflight(4));
+        wait_until(StdDuration::from_secs(1), || {
+            matches!(
+                scheduler.check(4),
+                ResolveScheduleCheck::RateLimited { remaining } if remaining > StdDuration::ZERO
+            )
+        });
         assert_eq!(
             TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
-                .with_label_values(&["error"])
+                .with_label_values(&["panic"])
                 .get(),
-            error_before + 1
+            panic_before + 1
         );
         assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), 0);
 
@@ -575,6 +604,47 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap()
+        });
+    }
+
+    #[test]
+    fn test_queued_future_dropped_before_first_poll_cancels_without_cooldown() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        let (raw_scheduler, _receiver) = dummy_scheduler();
+        let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
+        let limiter = TxnFileLockResolveLimiter::new(1);
+        let mut runner = build_runner(scheduler.clone(), limiter);
+        let rate_limit = StdDuration::from_millis(50);
+
+        runner.ensure_runtime().unwrap();
+        let runtime = runner.runtime.as_ref().unwrap();
+        let (blocker_started_tx, blocker_started_rx) = mpsc::channel();
+        for _ in 0..2 {
+            let blocker_started_tx = blocker_started_tx.clone();
+            runtime.spawn(async move {
+                blocker_started_tx.send(()).unwrap();
+                std::thread::sleep(StdDuration::from_millis(200));
+            });
+        }
+        blocker_started_rx
+            .recv_timeout(StdDuration::from_secs(1))
+            .unwrap();
+        blocker_started_rx
+            .recv_timeout(StdDuration::from_secs(1))
+            .unwrap();
+
+        let task = build_task(5);
+        schedule_task(&scheduler, task.region_id, rate_limit);
+        runner.run(task);
+
+        runner
+            .runtime
+            .take()
+            .unwrap()
+            .shutdown_timeout(StdDuration::from_millis(10));
+
+        wait_until(StdDuration::from_secs(1), || {
+            scheduler.check(5) == ResolveScheduleCheck::Ready
         });
     }
 }

@@ -613,18 +613,27 @@ Interaction with split and merge.
   old txn file locks before asking PD for split ids.
 - Active resolve reconstructs `LockInfo` from `TxnFileLocks` by using the first
   split key only for region routing; it does not need the original txn-file key.
+- Active-resolve config now lives under the
+  `txn_file_lock_active_resolve` submodule with `threshold`,
+  `concurrency`, and `rate_limit`.
 - A threshold value of `0` disables active resolve entirely; non-zero means
   active resolve is enabled online without restarting the worker.
-- Execution concurrency is controlled separately by
-  `txn_file_lock_active_resolve_concurrency`; region-level dedup still ensures
-  at most one active resolve task per region.
+- Execution concurrency is controlled by
+  `txn_file_lock_active_resolve.concurrency`; region-level scheduling still
+  tracks state per region so only one attempt or cooldown entry exists at a
+  time.
+- A started attempt enters cooldown for
+  `txn_file_lock_active_resolve.rate_limit` after it finishes, regardless of
+  whether locks were resolved, remained live, returned an error, or panicked.
+- A rate limit value of `0` disables cooldown only; it does not disable active
+  resolve.
 - Concurrency decreases do not cancel already running tasks. A shared semaphore
   retires idle permits immediately and records shrink debt for permits that must
   be retired when current tasks finish.
 - Lock age is always derived from `LockInfo.lock_version`, not from
   `duration_to_last_update_ms`.
-- Scheduling is deduplicated per region so repeated split checks do not flood
-  the resolver worker.
+- Scheduling is deduplicated and cooldown-limited per region so repeated split
+  checks do not flood the resolver worker.
 - Merge preparation is rejected when txn file locks exist.
 - This prevents range changes while txn file data is incomplete.
 
@@ -720,6 +729,9 @@ Split flow (high level).
   enqueue active resolve for locks older than the configured threshold.
 - `validate_split_region` keeps returning `KeyErrors` for txn file locks, but it
   can also enqueue active resolve for old locks to shorten retry time.
+- Both split-side entry points consult the scheduler first, so regions in
+  active cooldown return early as `rate_limited` before reconstructing more
+  lock state than necessary.
 - Split-denied metrics are phase labeled:
   `schedule_ask_split` and `validate_split_region` are leader-local checks,
   while `preprocess_pending_splits` is replay/apply-side and can run on
@@ -982,12 +994,14 @@ Split and merge behavior.
 - `split_region_check_tick_interval` controls periodic split checks.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
-- `txn_file_lock_active_resolve_threshold` gates when split-time txn-file locks
+- `txn_file_lock_active_resolve.threshold` gates when split-time txn-file locks
   are old enough for best-effort active resolve; `0` disables it and the
   default is `30s`.
-- `txn_file_lock_active_resolve_concurrency` caps how many scheduled active
-  resolve tasks may execute concurrently on one store; the default is `1` and
-  it is online configurable with validation `>= 1`.
+- `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
+  may execute concurrently on one store; the default is `4` and it is online
+  configurable with validation `>= 1`.
+- `txn_file_lock_active_resolve.rate_limit` controls the post-attempt cooldown
+  per region; the default is `10s` and `0` disables only the cooldown.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.

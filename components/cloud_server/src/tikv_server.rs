@@ -780,7 +780,8 @@ impl TikvServer {
         let txn_file_lock_resolve_limiter = TxnFileLockResolveLimiter::new(
             self.config
                 .raft_store
-                .txn_file_lock_active_resolve_concurrency,
+                .txn_file_lock_active_resolve
+                .concurrency,
         );
         let txn_file_lock_resolve_scheduler =
             TxnFileLockResolveScheduler::new(txn_file_lock_resolve_worker.scheduler());
