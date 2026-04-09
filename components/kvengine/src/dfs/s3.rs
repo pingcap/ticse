@@ -1349,8 +1349,7 @@ impl S3FsCore {
             // (InternalError or SlowDown). We verify the body contains the
             // <CopyObjectResult> success marker; anything else is an error.
             // Ref: https://repost.aws/knowledge-center/s3-resolve-200-internalerror
-            let body_err: Option<String>;
-            match self.dispatch(req, CopyObjectError::from_response).await {
+            let body_err = match self.dispatch(req, CopyObjectError::from_response).await {
                 Err(err) => {
                     // Non-retryable dispatch errors (DNS, validation, parse)
                     // fail immediately instead of burning through all retries.
@@ -1362,29 +1361,27 @@ impl S3FsCore {
                         error!("{}", err_msg);
                         return Err(dfs::Error::S3(err_msg));
                     }
-                    body_err = Some(format!(
+                    Some(format!(
                         "failed to copy file {} from {}, err {:?}",
                         target_key, source_key, err,
-                    ));
+                    ))
                 }
-                Ok(mut resp) => {
-                    body_err = match self
-                        .read_body(&mut resp, false)
-                        .await
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                    {
-                        Ok(body_str) if body_str.contains("<CopyObjectResult>") => None,
-                        Ok(body_str) => Some(format!(
-                            "copy object {} from {} got 200 without CopyObjectResult: {}",
-                            target_key, source_key, body_str,
-                        )),
-                        Err(err) => Some(format!(
-                            "failed to read copy response body for {} from {}: {:?}",
-                            target_key, source_key, err,
-                        )),
-                    };
-                }
-            }
+                Ok(mut resp) => match self
+                    .read_body(&mut resp, false)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                {
+                    Ok(body_str) if body_str.contains("<CopyObjectResult>") => None,
+                    Ok(body_str) => Some(format!(
+                        "copy object {} from {} got 200 without CopyObjectResult: {}",
+                        target_key, source_key, body_str,
+                    )),
+                    Err(err) => Some(format!(
+                        "failed to read copy response body for {} from {}: {:?}",
+                        target_key, source_key, err,
+                    )),
+                },
+            };
 
             // Retry on transient errors with exponential backoff.
             if let Some(err_msg) = body_err {
@@ -2101,9 +2098,11 @@ pub mod test_util {
             error_body: Arc::new(error_body),
         };
         let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
-        let mut opts = ConnOptions::default();
         // Use a small retry count to keep the test fast (~3s instead of ~511s).
-        opts.max_retry_count = 2;
+        let opts = ConnOptions {
+            max_retry_count: 2,
+            ..Default::default()
+        };
         S3Fs::new_for_test_with_opts(s3c, "shard-db".into(), "prefix".into(), opts)
     }
 

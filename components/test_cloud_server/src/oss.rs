@@ -639,7 +639,17 @@ impl ObjectStorageService {
 
         // TODO: support storage class
 
-        Ok(Response::default())
+        // Return a valid CopyObjectResult XML so the client recognises success.
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <CopyObjectResult>\
+                 <ETag>\"mock-etag\"</ETag>\
+                 <LastModified>2025-01-01T00:00:00.000Z</LastModified>\
+                 </CopyObjectResult>",
+            ))
+            .unwrap())
     }
 
     fn is_tagging_object_request(req: &Request<Body>) -> bool {
