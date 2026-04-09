@@ -760,6 +760,10 @@ fn test_builtin_dfs() {
     let node_ids = alloc_node_id_vec(6);
     let cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
         conf.dfs.s3_endpoint = "local".to_string();
+        // This test relies on a sequence of manual peer changes through PD.
+        // Hibernate can stall region heartbeats, preventing the scheduled
+        // operators (e.g. remove-peer) from making progress and causing flakes.
+        conf.raft_store.hibernate_regions = false;
     });
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -844,6 +848,9 @@ fn test_builtin_dfs_create_excludes_learner() {
     let node_ids = alloc_node_id_vec(6);
     let mut cluster = ServerCluster::new(node_ids, |_, conf| {
         conf.dfs.s3_endpoint = "local".to_string();
+        // This test also relies on a sequence of manual peer changes through
+        // PD before asserting the Builtin DFS placement result.
+        conf.raft_store.hibernate_regions = false;
     });
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
