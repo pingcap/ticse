@@ -240,6 +240,8 @@ pub enum StoreMsg {
         region_id: u64,
         peer_id: u64,
     },
+    PeerStartupActivated(u64 /* region id */),
+    PeerStartupConnected(u64 /* region id */),
     DependentsEmpty(u64 /* region id */),
     PrepareMerge {
         region_id: u64,

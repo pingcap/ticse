@@ -34,7 +34,7 @@ use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::store::{fsm::ChangeObserver, util};
 use tikv_util::{
-    box_err,
+    GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
     debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
@@ -45,7 +45,7 @@ use tikv_util::{
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{RequestInspector, SchemaTask, WorkerType};
+use super::{RequestInspector, SchemaTask, StartupPeerState, WorkerType};
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
@@ -101,6 +101,7 @@ pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
     pub(crate) ticker: Ticker,
+    pub(crate) startup_state: Arc<StartupPeerState>,
 }
 
 impl PeerFsm {
@@ -134,6 +135,7 @@ impl PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
+            startup_state: Arc::new(StartupPeerState::default()),
         })
     }
 
@@ -166,6 +168,7 @@ impl PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
+            startup_state: Arc::new(StartupPeerState::default()),
         })
     }
 
@@ -187,6 +190,20 @@ impl PeerFsm {
     #[inline]
     pub fn stop(&mut self) {
         self.stopped = true;
+    }
+
+    pub(crate) fn maybe_report_startup_connected(&self, ctx: &mut RaftContext) {
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .load(Ordering::Relaxed)
+            || !(self.peer.is_leader() || self.peer.leader_id() != raft::INVALID_ID)
+            || !self.startup_state.maybe_mark_connected()
+        {
+            return;
+        }
+        ctx.global
+            .router
+            .send_store(StoreMsg::PeerStartupConnected(self.region_id()));
     }
 }
 
@@ -382,6 +399,17 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .load(Ordering::Relaxed)
+            || !self.fsm.startup_state.is_managed()
+        {
+            return;
+        }
+        self.ctx
+            .global
+            .router
+            .send_store(StoreMsg::PeerStartupActivated(self.region_id()));
     }
 
     fn on_leader_callback(&mut self, cb: Callback) {
