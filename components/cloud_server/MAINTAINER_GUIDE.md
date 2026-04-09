@@ -588,6 +588,17 @@ Design note.
   run concurrently; the worker thread still waits for a permit before spawning
   so the existing bounded `LazyWorker` queue remains the only intentional
   buffering layer.
+- rfstore now keeps per-region scheduler state with both `Inflight` and
+  `CoolingDown` entries. cloud_server receives tasks only after rfstore has
+  already done the authoritative per-region schedule decision.
+- The resolver creates an attempt guard before `runtime.spawn`. The spawned
+  future marks that guard as started on its first line, before any `await`.
+- If startup, client initialization, limiter acquisition, or runtime shutdown
+  prevents the future from ever starting, the pending guard cancels the region
+  immediately and no cooldown is recorded.
+- If the future started, dropping the guard completes the region and lets
+  rfstore enter cooldown using the rate limit captured when the task was
+  scheduled.
 - It resolves locks through the normal online `resolve_locks` path, so region
   routing comes from each lock key instead of the original region id.
 

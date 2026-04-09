@@ -5205,6 +5205,14 @@ mod tests {
                 "raftstore.raft_store_max_leader_lease",
                 "raft_store.raft_store_max_leader_lease",
             ),
+            (
+                "raftstore.txn-file-lock-active-resolve.threshold",
+                "raft_store.txn_file_lock_active_resolve.threshold",
+            ),
+            (
+                "raftstore.txn-file-lock-active-resolve.concurrency",
+                "raft_store.txn_file_lock_active_resolve.concurrency",
+            ),
         ];
 
         for (name, res) in cases {

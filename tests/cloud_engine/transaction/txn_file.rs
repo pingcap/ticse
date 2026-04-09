@@ -54,7 +54,7 @@ const KEYSPACE_ID: u32 = 10;
 fn update_active_resolve_threshold(cluster: &ServerCluster, node_ids: &[u16], threshold: &str) {
     let mut change = HashMap::new();
     change.insert(
-        "raftstore.txn-file-lock-active-resolve-threshold".to_owned(),
+        "raftstore.txn-file-lock-active-resolve.threshold".to_owned(),
         threshold.to_owned(),
     );
     let body = serde_json::to_vec(&change).unwrap();
@@ -693,7 +693,7 @@ fn test_txn_file_split_active_resolve_old_lock(#[case] split_method: ActiveResol
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.raft_store.txn_file_lock_active_resolve_threshold = ReadableDuration::secs(0);
+        conf.raft_store.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(0);
     })
     .pd(pd_wrapper)
     .build();
@@ -777,7 +777,7 @@ fn test_txn_file_split_active_resolve_live_lock_stays_blocked() {
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.raft_store.txn_file_lock_active_resolve_threshold = ReadableDuration::millis(100);
+        conf.raft_store.txn_file_lock_active_resolve.threshold = ReadableDuration::millis(100);
     })
     .pd(pd_wrapper)
     .build();
