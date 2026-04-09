@@ -21,7 +21,7 @@ use std::{
 };
 
 use rand::Rng;
-use tikv_util::{logger, sys::thread::StdThreadBuildWrapper};
+use tikv_util::sys::thread::StdThreadBuildWrapper;
 
 pub use crate::{
     encryption::*,
