@@ -275,7 +275,12 @@ fn test_cdc_not_leader() {
 fn test_cdc_not_leader_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"").id;
+    // `TestSuite::new()` pre-splits the magic keyspace ranges. The left-most
+    // region selected by `b""` is still stabilizing when this test starts, so
+    // it can fail with an unrelated `NotLeader` before the explicit transfer
+    // below. Use the already-active `xkey` region so this case only observes
+    // the leader change triggered by the test itself.
+    let region_id = suite.cluster.get_region(b"xkey1").id;
     let leader = suite.cluster.leader_of_region(region_id).unwrap();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -323,10 +328,11 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     // Transfer leader.
     let peer = suite
         .cluster
-        .get_region(&[])
-        .take_peers()
-        .into_iter()
-        .find(|p| *p != leader)
+        .get_region(b"xkey1")
+        .get_peers()
+        .iter()
+        .find(|p| **p != leader)
+        .cloned()
         .unwrap();
     suite.cluster.must_transfer_leader(region_id, peer.clone());
     let mut events = receive_event(false).events.to_vec();
@@ -338,7 +344,12 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
             // built. CDC intentionally maps such request errors to
             // `region_not_found`, so accept both representations here.
             if err.has_not_leader() {
-                assert_eq!(*err.get_not_leader().get_leader(), peer, "{:?}", err);
+                // The old leader may step down before it knows who won the new
+                // term, in which case CDC forwards a `NotLeader` error without
+                // filling the leader field.
+                if err.get_not_leader().has_leader() {
+                    assert_eq!(*err.get_not_leader().get_leader(), peer, "{:?}", err);
+                }
             } else {
                 assert!(err.has_region_not_found(), "{:?}", err);
             }
@@ -457,7 +468,10 @@ fn test_cdc_stale_epoch_after_region_ready() {
 fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"").id;
+    // Like `test_cdc_not_leader`, avoid the left-most pre-split region. This
+    // case wants a region that is already ready so a zero epoch is rejected as
+    // stale, not one that is still finishing leader election after bootstrap.
+    let region_id = suite.cluster.get_region(b"xkey1").id;
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
