@@ -436,22 +436,6 @@ impl fmt::Display for TxnFileLocks {
 }
 
 impl TxnFileLocks {
-    fn parse_lock_info(
-        start_ts: u64,
-        lock_val_prefix: &[u8],
-        raw_key: &[u8],
-    ) -> crate::Result<kvrpcpb::LockInfo> {
-        let lock = Lock::parse(lock_val_prefix).map_err(|err| {
-            crate::Error::Other(box_err!(
-                "failed to parse lock: start_ts {}, lock_val_prefix {:?}, err {:?}",
-                start_ts,
-                lock_val_prefix,
-                err
-            ))
-        })?;
-        Ok(lock.into_lock_info(raw_key.to_vec()))
-    }
-
     pub fn from_lock_txn_files(seq: u64, lock_txn_files: &[TxnFile]) -> Self {
         let locks = lock_txn_files
             .iter()
@@ -512,7 +496,7 @@ impl TxnFileLocks {
     pub fn get_lock_infos(&self, raw_key: &[u8]) -> crate::Result<Vec<kvrpcpb::LockInfo>> {
         let mut lock_infos = Vec::with_capacity(self.inner.len());
         for (start_ts, lock_val_prefix) in &self.inner {
-            lock_infos.push(Self::parse_lock_info(*start_ts, lock_val_prefix, raw_key)?);
+            lock_infos.push(parse_lock_info(*start_ts, lock_val_prefix, raw_key)?);
         }
         Ok(lock_infos)
     }
@@ -531,7 +515,7 @@ impl TxnFileLocks {
             let lock_val_prefix = self.inner.get(&start_ts).ok_or_else(|| {
                 crate::Error::Other(box_err!("missing txn file lock for start_ts {}", start_ts))
             })?;
-            lock_infos.push(Self::parse_lock_info(start_ts, lock_val_prefix, raw_key)?);
+            lock_infos.push(parse_lock_info(start_ts, lock_val_prefix, raw_key)?);
         }
         Ok(lock_infos)
     }
@@ -562,6 +546,22 @@ pub unsafe fn extend_lifetime<'b, T: ?Sized>(r: &'b T) -> &'static T {
 
 pub fn estimated_entries_by_table_count(table_count: usize) -> u64 {
     table_count as u64 * 100_000
+}
+
+fn parse_lock_info(
+    start_ts: u64,
+    lock_val_prefix: &[u8],
+    raw_key: &[u8],
+) -> crate::Result<kvrpcpb::LockInfo> {
+    let lock = Lock::parse(lock_val_prefix).map_err(|err| {
+        crate::Error::Other(box_err!(
+            "failed to parse lock: start_ts {}, lock_val_prefix {:?}, err {:?}",
+            start_ts,
+            lock_val_prefix,
+            err
+        ))
+    })?;
+    Ok(lock.into_lock_info(raw_key.to_vec()))
 }
 
 #[cfg(any(test, feature = "testexport"))]

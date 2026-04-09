@@ -2,14 +2,17 @@
 
 use std::{
     cmp::Ordering,
-    collections::HashMap,
     fmt,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+use collections::HashMap;
 use kvproto::kvrpcpb;
-use tikv_util::worker::{ScheduleError, Scheduler};
+use tikv_util::{
+    time::Instant,
+    worker::{ScheduleError, Scheduler},
+};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::store::{PeerTag, metrics::TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT};
@@ -175,7 +178,7 @@ impl TxnFileLockResolveScheduler {
     }
 
     pub fn check(&self, region_id: u64) -> ResolveScheduleCheck {
-        let now = Instant::now();
+        let now = Instant::now_coarse();
         let mut state = self.state.lock().unwrap();
         state.maybe_gc(now);
         state.check(region_id, now)
@@ -191,7 +194,7 @@ impl TxnFileLockResolveScheduler {
             return Ok(ResolveScheduleOutcome::Empty);
         }
 
-        let now = Instant::now();
+        let now = Instant::now_coarse();
         {
             let mut state = self.state.lock().unwrap();
             state.maybe_gc(now);
@@ -217,7 +220,7 @@ impl TxnFileLockResolveScheduler {
     }
 
     pub fn cancel(&self, region_id: u64) {
-        let now = Instant::now();
+        let now = Instant::now_coarse();
         let mut state = self.state.lock().unwrap();
         state.maybe_gc(now);
         state.cancel(region_id);
@@ -232,7 +235,7 @@ impl TxnFileLockResolveScheduler {
     }
 
     fn finish_started(&self, region_id: u64) {
-        let now = Instant::now();
+        let now = Instant::now_coarse();
         let mut state = self.state.lock().unwrap();
         state.maybe_gc(now);
         state.finish_started(region_id, now);
@@ -254,9 +257,9 @@ impl TxnFileLockResolveGuard {
 
 impl SchedulerState {
     fn new() -> Self {
-        let now = Instant::now();
+        let now = Instant::now_coarse();
         Self {
-            regions: HashMap::new(),
+            regions: HashMap::default(),
             next_gc_at: now + SCHEDULER_GC_INTERVAL,
         }
     }
@@ -327,7 +330,7 @@ impl SchedulerState {
         };
 
         if rate_limit != Duration::ZERO {
-            let until = now.checked_add(rate_limit).unwrap_or(now);
+            let until = now + rate_limit;
             self.regions
                 .insert(region_id, RegionResolveState::CoolingDown { until });
         }
@@ -342,7 +345,7 @@ impl SchedulerState {
                     RegionStatus::Expired
                 } else {
                     RegionStatus::CoolingDown {
-                        remaining: until.checked_duration_since(now).unwrap_or_default(),
+                        remaining: until.saturating_duration_since(now),
                     }
                 }
             }
