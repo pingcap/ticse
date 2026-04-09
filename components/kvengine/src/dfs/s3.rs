@@ -1148,8 +1148,48 @@ impl S3FsCore {
                     );
                 }
             }
-            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
-                if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+            // Dispatch the request; on failure decide whether to retry.
+            // S3 CopyObject can return HTTP 200 with an error in the XML body
+            // (InternalError or SlowDown). We verify the body contains the
+            // <CopyObjectResult> success marker; anything else is an error.
+            // Ref: https://repost.aws/knowledge-center/s3-resolve-200-internalerror
+            let body_err = match self.dispatch(req, CopyObjectError::from_response).await {
+                Err(err) => {
+                    // Non-retryable dispatch errors (DNS, validation, parse)
+                    // fail immediately instead of burning through all retries.
+                    if !self.is_err_retryable(&err) {
+                        let err_msg = format!(
+                            "failed to copy file {} from {}, non-retryable err {:?}",
+                            target_key, source_key, err,
+                        );
+                        error!("{}", err_msg);
+                        return Err(dfs::Error::S3(err_msg));
+                    }
+                    Some(format!(
+                        "failed to copy file {} from {}, err {:?}",
+                        target_key, source_key, err,
+                    ))
+                }
+                Ok(mut resp) => match self
+                    .read_body(&mut resp)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                {
+                    Ok(body_str) if body_str.contains("<CopyObjectResult>") => None,
+                    Ok(body_str) => Some(format!(
+                        "copy object {} from {} got 200 without CopyObjectResult: {}",
+                        target_key, source_key, body_str,
+                    )),
+                    Err(err) => Some(format!(
+                        "failed to read copy response body for {} from {}: {:?}",
+                        target_key, source_key, err,
+                    )),
+                },
+            };
+
+            // Retry on transient errors with exponential backoff.
+            if let Some(err_msg) = body_err {
+                if retry_cnt < MAX_RETRY_COUNT {
                     KVENGINE_DFS_RETRY_COUNTER
                         .copy
                         .get(MetricsFileType::from(file_type))
@@ -1157,15 +1197,15 @@ impl S3FsCore {
                     retry_cnt += 1;
                     let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
                     warn!(
-                        "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
-                        target_key, retry_cnt, retry_sleep, err,
+                        "retry copy file {}, retry count {}, retry after {}ms, err: {}",
+                        target_key, retry_cnt, retry_sleep, err_msg,
                     );
                     tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                     continue;
                 }
                 let err_msg = format!(
-                    "failed to copy file {} from {}, err {:?}",
-                    target_key, source_key, err,
+                    "failed to copy file {} from {}, reach max retry count {}, err: {}",
+                    target_key, source_key, MAX_RETRY_COUNT, err_msg,
                 );
                 error!("{}", err_msg);
                 return Err(dfs::Error::S3(err_msg));
@@ -1665,9 +1705,21 @@ pub mod test_util {
                             let mut state = state.lock().unwrap();
                             state.created = true;
                         }
-                        MockRequestDispatcher::with_status(200)
+                        let is_copy = request.headers.contains_key("x-amz-copy-source");
+                        let mock = MockRequestDispatcher::with_status(200);
+                        if is_copy {
+                            mock.with_body(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                                 <CopyObjectResult>\
+                                 <ETag>\"mock-etag\"</ETag>\
+                                 <LastModified>2025-01-01T00:00:00.000Z</LastModified>\
+                                 </CopyObjectResult>",
+                            )
                             .dispatch(request, _timeout)
                             .await
+                        } else {
+                            mock.dispatch(request, _timeout).await
+                        }
                     }
                     "GET" => {
                         let (created, file_data) = {
