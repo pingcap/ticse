@@ -2059,9 +2059,21 @@ pub mod test_util {
                             let mut state = state.lock().unwrap();
                             state.created = true;
                         }
-                        MockRequestDispatcher::with_status(200)
+                        let is_copy = request.headers.contains_key("x-amz-copy-source");
+                        let mock = MockRequestDispatcher::with_status(200);
+                        if is_copy {
+                            mock.with_body(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                                 <CopyObjectResult>\
+                                 <ETag>\"mock-etag\"</ETag>\
+                                 <LastModified>2025-01-01T00:00:00.000Z</LastModified>\
+                                 </CopyObjectResult>",
+                            )
                             .dispatch(request, _timeout)
                             .await
+                        } else {
+                            mock.dispatch(request, _timeout).await
+                        }
                     }
                     "GET" => {
                         let (created, file_data) = {
