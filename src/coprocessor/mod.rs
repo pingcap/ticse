@@ -27,6 +27,7 @@ mod cache;
 mod checksum;
 mod config_manager;
 pub mod dag;
+pub mod db9;
 mod endpoint;
 mod error;
 mod interceptors;
@@ -64,6 +65,7 @@ use crate::storage::{Statistics, mvcc::TimeStamp};
 pub const REQ_TYPE_DAG: i64 = 103;
 pub const REQ_TYPE_ANALYZE: i64 = 104;
 pub const REQ_TYPE_CHECKSUM: i64 = 105;
+pub const REQ_TYPE_DB9_DAG: i64 = 10001;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 
