@@ -1176,28 +1176,6 @@ impl EngineCore {
         });
     }
 
-    /// Remove exactly one unapplied pending-file record for `seq` when its
-    /// recorded type matches `file_type`.
-    pub fn cleanup_unapplied_pending_file_exact(
-        &self,
-        shard: &Shard,
-        seq: u64,
-        file_type: PendingFileType,
-    ) {
-        let mut pending_files = shard.unapplied_pending_files.lock().unwrap();
-        let Some(info) = pending_files.get(&seq) else {
-            return;
-        };
-        if info.file_type != file_type {
-            return;
-        }
-        debug!(
-            "cleanup exact unapplied pending files: seq {} -> files: {:?}",
-            seq, info.file_ids
-        );
-        pending_files.remove(&seq);
-    }
-
     // meta_committed should be called when a change set is committed in the raft
     // group.
     // Return `None` when the shard is not found.

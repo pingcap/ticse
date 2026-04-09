@@ -535,23 +535,6 @@ impl Applier {
         }
     }
 
-    fn cleanup_all_pending_txn_files(&mut self, engine: &Engine) {
-        self.prepared_txn_files.clear();
-        if let Some(shard) = engine.get_shard(self.region_id()) {
-            engine.cleanup_unapplied_pending_files(&shard, u64::MAX, PendingFileType::TxnFile);
-        }
-    }
-
-    fn cleanup_pending_txn_file_exact(&self, engine: &Engine, log_index: u64) {
-        if let Some(shard) = engine.get_shard(self.region_id()) {
-            engine.cleanup_unapplied_pending_file_exact(
-                &shard,
-                log_index,
-                PendingFileType::TxnFile,
-            );
-        }
-    }
-
     fn take_prepared_txn_file(&mut self, engine: &Engine, log_index: u64) -> Option<TxnFile> {
         self.discard_prepared_txn_files_le(engine, log_index.saturating_sub(1));
         self.prepared_txn_files.take(log_index)
@@ -1604,7 +1587,6 @@ impl Applier {
             }
         }
         if self.pending_remove {
-            self.cleanup_all_pending_txn_files(&ctx.engine);
             self.destroy();
         }
     }
@@ -1742,7 +1724,7 @@ impl Applier {
 
     /// Handles peer registration. When a peer is created, it will register an
     /// apply delegate.
-    fn handle_registration(&mut self, ctx: &mut ApplyContext, reg: MsgRegistration) {
+    fn handle_registration(&mut self, reg: MsgRegistration) {
         info!(
             "re-register to applier";
             "tag" => self.tag(),
@@ -1753,7 +1735,6 @@ impl Applier {
         assert_eq!(self.get_peer().get_id(), reg.peer.id);
         assert!(self.apply_state.applied_index <= reg.apply_state.applied_index);
         self.term = reg.term;
-        self.cleanup_all_pending_txn_files(&ctx.engine);
         self.clear_all_commands_as_stale();
         *self = Applier::new_from_reg(reg);
     }
@@ -1795,7 +1776,6 @@ impl Applier {
         if !self.stopped {
             let mut results = VecDeque::new();
             results.push_back(ExecResult::UnsafeDestroy);
-            self.cleanup_all_pending_txn_files(&ctx.engine);
             self.destroy();
             ctx.finish_for(self, results);
         }
@@ -2085,7 +2065,6 @@ impl Applier {
                 "result_generation" => apply_generation,
                 "current_generation" => self.apply_generation,
             );
-            self.cleanup_pending_txn_file_exact(&ctx.engine, commit_index);
             return;
         }
 
@@ -2214,7 +2193,7 @@ impl Applier {
                 self.handle_apply(ctx, apply);
             }
             ApplyMsg::Registration(reg) => {
-                self.handle_registration(ctx, reg);
+                self.handle_registration(reg);
             }
             ApplyMsg::UnsafeDestroy { region_id } => {
                 self.handle_unsafe_destroy(ctx, region_id);
@@ -3422,7 +3401,7 @@ pub mod test_util {
                 region: applier.region.clone(),
                 encryption_key: None,
             };
-            applier.handle_registration(ctx, reg);
+            applier.handle_registration(reg);
         });
     }
 
@@ -3457,7 +3436,7 @@ pub mod test_util {
             region: applier.region.clone(),
             encryption_key: None,
         };
-        applier.handle_registration(&mut ctx, reg);
+        applier.handle_registration(reg);
 
         applier.handle_prepare_txn_file(&mut ctx, new_test_txn_file_ref(vec![21, 22]), 12, None);
         applier.handle_resume_txn_file(&mut ctx, 9, old_generation, new_test_txn_file(9));

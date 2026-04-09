@@ -949,9 +949,6 @@ Cleanup rules that matter to correctness:
 - When an entire applier lifetime is abandoned (for example re-registration
   after snapshot reset), rfstore may bulk-remove all txn-file pending records
   for that old lifetime.
-- When rfstore discards one stale async txn-file result in an otherwise-live
-  applier, it must remove only that exact `(seq, PendingFileType::TxnFile)`
-  record so other live prepares in the same shard stay protected from GC.
 
 ### 21.4 Lock Reads
 
