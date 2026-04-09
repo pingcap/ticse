@@ -150,8 +150,12 @@ impl SecurityConfig {
         Ok(true)
     }
 
-    pub async fn new_master_key(&self) -> MasterKey {
-        self.master_key.decrypt().await.unwrap()
+    /// Decrypts and returns the configured master key.
+    pub async fn new_master_key(&self) -> Result<MasterKey, Box<dyn Error + Send + Sync>> {
+        self.master_key
+            .decrypt()
+            .await
+            .map_err(|err| Box::new(err) as Box<dyn Error + Send + Sync>)
     }
 
     pub fn override_from_env(&mut self) {
@@ -400,5 +404,34 @@ mod tests {
         writeln!(file, "something").unwrap();
         assert!(cfg.is_modified(&mut last).unwrap());
         assert!(!cfg.is_modified(&mut last).unwrap());
+    }
+
+    #[test]
+    fn test_new_master_key_returns_decrypt_error() {
+        let cfg = SecurityConfig {
+            master_key: cloud_encryption::MasterKeyConfig {
+                vendor: "aws".to_owned(),
+                key_id: "test-key".to_owned(),
+                cipher_text: "%%%not-base64%%%".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let err = match rt.block_on(cfg.new_master_key()) {
+            Ok(_) => panic!("invalid master key config should return error"),
+            Err(err) => err,
+        };
+        let err = err
+            .downcast::<cloud_encryption::EncryptionKeyError>()
+            .unwrap();
+        assert!(matches!(
+            *err,
+            cloud_encryption::EncryptionKeyError::InvalidEncryptionMeta(_)
+        ));
     }
 }

@@ -84,7 +84,10 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_cfg);
-    let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
+    let master_key = dfs
+        .get_runtime()
+        .block_on(config.security.new_master_key())
+        .unwrap_or_else(|err| panic!("failed to decrypt master key: {}", err));
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         dfs.clone(),
