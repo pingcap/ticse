@@ -1975,9 +1975,8 @@ impl ClusterDataStats {
                     Some(region.clone()),
                 )
             })?;
-            let shard_level_size: u64 =
-                region_shard_stats.total_size - region_shard_stats.mem_table_size;
-            if shard_level_size == 0 {
+            let bucketable_size = shard_bucketable_size(region_shard_stats);
+            if bucketable_size == 0 {
                 continue;
             }
             // If the entries is too small, the bucket count is not accurate. The region
@@ -2006,7 +2005,7 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = shard_level_size.div_ceil(bucket_size);
+                let expected_bucket_count = bucketable_size.div_ceil(bucket_size);
                 let actual_bucket_count = buckets.count() as u64;
                 let write_cf_tables = region_shard_stats
                     .cfs
@@ -2021,7 +2020,7 @@ impl ClusterDataStats {
                 let total_tables = write_cf_tables + lock_cf_tables;
                 if actual_bucket_count <= 1
                     && total_tables <= 2
-                    && region_shard_stats.l0_table_size <= bucket_size
+                    && shard_bucketable_l0_size(region_shard_stats) <= bucket_size
                 {
                     continue;
                 }
@@ -2029,9 +2028,10 @@ impl ClusterDataStats {
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err((
                         format!(
-                            "buckets {:?}, shard_level_size {}, expected {}, actual {}, shard stats {:?}",
+                            "buckets {:?}, bucketable_size {}, total_size {}, expected {}, actual {}, shard stats {:?}",
                             buckets,
-                            shard_level_size,
+                            bucketable_size,
+                            region_shard_stats.total_size - region_shard_stats.mem_table_size,
                             expected_bucket_count,
                             actual_bucket_count,
                             region_shard_stats,
@@ -2041,7 +2041,11 @@ impl ClusterDataStats {
                 };
             } else {
                 return Err((
-                    format!("no buckets, shard_level_size {}", shard_level_size),
+                    format!(
+                        "no buckets, bucketable_size {}, total_size {}",
+                        bucketable_size,
+                        region_shard_stats.total_size - region_shard_stats.mem_table_size
+                    ),
                     Some(region),
                 ));
             }
@@ -2149,6 +2153,23 @@ impl RegionShardStats {
     }
 }
 
+fn shard_bucketable_l0_size(shard_stats: &ShardStats) -> u64 {
+    shard_stats.l0_cf_table_size[WRITE_CF] + shard_stats.l0_cf_table_size[LOCK_CF]
+}
+
+fn shard_bucketable_size(shard_stats: &ShardStats) -> u64 {
+    // Buckets are split from write/lock SST boundaries and L0 block samples.
+    // Blob-backed bytes, columnar files, and other non-write/lock data do not
+    // add split points.
+    let level_size = [WRITE_CF, LOCK_CF]
+        .into_iter()
+        .filter_map(|cf| shard_stats.cfs.get(cf))
+        .flat_map(|cf_stats| cf_stats.levels.iter())
+        .map(|level| level.data_size)
+        .sum::<u64>();
+    shard_bucketable_l0_size(shard_stats) + level_size
+}
+
 pub enum MajorCompactionTarget {
     Keyspace(u32),
     Region(u64),
@@ -2157,6 +2178,8 @@ pub enum MajorCompactionTarget {
 
 #[cfg(test)]
 mod tests {
+    use kvengine::{CfStats, LevelStats};
+
     use super::*;
 
     #[test]
@@ -2176,5 +2199,32 @@ mod tests {
 
         let ok = try_wait(|| true, 1);
         assert!(ok);
+    }
+
+    #[test]
+    fn test_shard_bucketable_size_ignores_blob_backed_bytes() {
+        let mut shard_stats = ShardStats {
+            entries: 2297,
+            total_size: 683_350,
+            mem_table_size: 0,
+            in_use_blob_size: 648_298,
+            cfs: vec![CfStats::default(), CfStats::default()],
+            ..Default::default()
+        };
+        shard_stats.cfs[WRITE_CF].levels.push(LevelStats {
+            level: 3,
+            num_tables: 3,
+            data_size: 35_052,
+            in_use_blob_size: 648_298,
+            ..Default::default()
+        });
+
+        assert_eq!(shard_bucketable_l0_size(&shard_stats), 0);
+        assert_eq!(shard_bucketable_size(&shard_stats), 35_052);
+        assert_eq!(shard_bucketable_size(&shard_stats).div_ceil(64 * 1024), 1);
+        assert_eq!(
+            (shard_stats.total_size - shard_stats.mem_table_size).div_ceil(64 * 1024),
+            11
+        );
     }
 }
