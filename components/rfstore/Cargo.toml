@@ -73,7 +73,7 @@ tikv_util = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
-tracker ={ workspace = true }
+tracker = { workspace = true }
 txn_types = { workspace = true }
 uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
