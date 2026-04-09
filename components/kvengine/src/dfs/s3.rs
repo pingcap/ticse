@@ -2438,4 +2438,22 @@ mod tests {
             err_msg,
         );
     }
+
+    #[test]
+    fn test_copy_object_200_with_empty_body() {
+        ::test_util::init_log_for_test();
+
+        let s3fs = crate::dfs::test_util::new_test_s3fs_copy_error("");
+        let result = s3fs.get_runtime().block_on(async {
+            s3fs.raw_copy_object("src-bucket/src-key", "dst-key", None, None)
+                .await
+        });
+        assert!(result.is_err(), "empty body should be treated as error");
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("without CopyObjectResult"),
+            "error message should mention missing CopyObjectResult, got: {}",
+            err_msg,
+        );
+    }
 }
