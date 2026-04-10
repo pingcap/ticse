@@ -1449,49 +1449,11 @@ fn test_db9_column_expr(index: u32, kind: Db9TypeKind) -> Db9Expr {
 fn test_db9_cast_expr(expr: Db9Expr, target_kind: Db9TypeKind) -> Db9Expr {
     let mut out = Db9Expr::default();
     out.set_return_type(test_db9_type(target_kind));
-    let mut cast = Db9CastExpr::default();
+    let mut cast = kvproto::db9_coprocessor::Db9CastExpr::default();
     cast.set_expr(expr);
     cast.set_target_type(test_db9_type(target_kind));
     out.set_cast(cast);
     out
-}
-
-#[cfg(test)]
-fn test_db9_aggregate_spec(
-    function_name: &str,
-    arg: Option<Db9Expr>,
-    partial_state_kinds: &[Db9TypeKind],
-) -> kvproto::db9_coprocessor::Db9AggregateSpec {
-    let mut spec = kvproto::db9_coprocessor::Db9AggregateSpec::default();
-    spec.set_function_name(function_name.to_owned());
-    if let Some(arg) = arg {
-        spec.set_arg(arg);
-    }
-    for kind in partial_state_kinds {
-        spec.mut_partial_state_types().push(test_db9_type(*kind));
-    }
-    spec
-}
-
-#[cfg(test)]
-fn test_db9_aggregate_request(
-    specs: Vec<kvproto::db9_coprocessor::Db9AggregateSpec>,
-) -> Db9DagRequest {
-    test_db9_grouped_aggregate_request(vec![], specs)
-}
-
-#[cfg(test)]
-fn test_db9_grouped_aggregate_request(
-    group_keys: Vec<Db9Expr>,
-    specs: Vec<kvproto::db9_coprocessor::Db9AggregateSpec>,
-) -> Db9DagRequest {
-    let mut request = Db9DagRequest::default();
-    let mut aggregate = kvproto::db9_coprocessor::Db9AggregatePlan::default();
-    aggregate.set_mode(Db9AggregateMode::Db9AggregateModePartialOnly);
-    aggregate.set_group_keys(group_keys.into());
-    aggregate.set_aggregates(specs.into());
-    request.set_aggregate(aggregate);
-    request
 }
 
 #[cfg(test)]
@@ -3029,6 +2991,7 @@ fn datetime_functions_evaluate_timestamp_inputs() {
 #[cfg(test)]
 #[test]
 fn cast_expr_supports_text_and_identity_targets() {
+    let table = test_db9_table(&[Db9TypeKind::Db9TypeKindInt32]);
     let row = StoredRow {
         values: vec![StoredValue::Int32(42)],
     };
@@ -3037,7 +3000,7 @@ fn cast_expr_supports_text_and_identity_targets() {
         Db9TypeKind::Db9TypeKindText,
     );
     assert_eq!(
-        eval_expr(&cast_to_text, &row).unwrap(),
+        eval_expr(&cast_to_text, &table, &row).unwrap(),
         StoredValue::Text("42".to_owned())
     );
 
@@ -3065,7 +3028,12 @@ fn cast_expr_supports_text_and_identity_targets() {
         Db9TypeKind::Db9TypeKindFloat64,
     );
     assert_eq!(
-        eval_expr(&identity_cast, &StoredRow { values: vec![] }).unwrap(),
+        eval_expr(
+            &identity_cast,
+            &test_db9_table(&[]),
+            &StoredRow { values: vec![] }
+        )
+        .unwrap(),
         StoredValue::Float64(183_845.5)
     );
 }
@@ -3140,6 +3108,7 @@ fn interval_datetime_functions_cover_defaults_nulls_and_reverse_order() {
 #[cfg(test)]
 #[test]
 fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
+    let table = test_db9_table(&[]);
     let row = StoredRow { values: vec![] };
     let timestamp = 1_704_198_896_000;
 
@@ -3153,6 +3122,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
                     test_db9_int32_const_expr(5),
                 ],
             ),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3161,6 +3131,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
     assert_eq!(
         eval_function_call(
             &test_db9_func_call("trim", vec![test_db9_text_const_expr("  Bravo  ")]),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3175,6 +3146,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
                     test_db9_text_const_expr("Bravo"),
                 ],
             ),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3183,6 +3155,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
     assert_eq!(
         eval_function_call(
             &test_db9_func_call("ceiling", vec![test_db9_float64_const_expr(-20.6)]),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3197,6 +3170,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
                     test_db9_timestamp_const_expr(timestamp),
                 ],
             ),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3205,6 +3179,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
     assert_eq!(
         eval_function_call(
             &test_db9_func_call("date", vec![test_db9_date_const_expr(19_725)]),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3220,6 +3195,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
                     test_db9_int32_const_expr(2),
                 ],
             ),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3235,6 +3211,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
                     test_db9_float64_const_expr(23.5),
                 ],
             ),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3259,6 +3236,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
                     test_db9_float64_const_expr(23.5),
                 ],
             ),
+            &table,
             &row,
         )
         .unwrap(),
@@ -3275,6 +3253,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
                 "to_timestamp",
                 vec![test_db9_float64_const_expr(1_704_187_323.5)],
             ),
+            &table,
             &row,
         )
         .unwrap(),
