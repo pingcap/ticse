@@ -84,9 +84,10 @@ pub(crate) fn spawn_txn_file_write(
                     .get_keyspace_ref_store(keyspace_id);
                 client.replace_ref_store(ref_store.clone());
                 let put_time = Instant::now();
+                let is_pessimistic = rng.gen_bool(0.5);
                 let commit_ts = if put_kv {
                     client
-                        .try_put_kv(
+                        .try_put_kv_with_txn(
                             i..(i + 10),
                             gen_key,
                             generate_random_string(format!("txnf-{}-", start_ts)),
@@ -99,6 +100,7 @@ pub(crate) fn spawn_txn_file_write(
                                 gen_index: Some(Box::new(gen_index)),
                                 ..Default::default()
                             },
+                            is_pessimistic,
                         )
                         .unwrap()
                 } else {

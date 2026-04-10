@@ -872,7 +872,7 @@ fn async_commit_timestamps(
             "max_commit_ts" => max_commit_ts,
             "max_ts" => max_ts,
             "lock.min_commit_ts" => lock.min_commit_ts,
-            "min_commit_t" => min_commit_ts
+            "min_commit_ts" => min_commit_ts
         );
 
         let mut reject_by_backup_ts = false;
