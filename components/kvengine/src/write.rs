@@ -86,8 +86,13 @@ impl WriteBatch {
     }
 
     pub fn delete(&mut self, cf: usize, key: &[u8], version: u64) {
-        self.validate_version(cf, version);
         let inner_key = InnerKey::from_outer_key(key);
+        self.delete_with_inner_key(cf, inner_key, version);
+    }
+
+    #[inline]
+    pub fn delete_with_inner_key(&mut self, cf: usize, inner_key: InnerKey<'_>, version: u64) {
+        self.validate_version(cf, version);
         self.get_cf_mut(cf)
             .put(inner_key, table::BIT_DELETE, &[], version, &[]);
     }

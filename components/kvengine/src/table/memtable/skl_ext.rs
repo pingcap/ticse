@@ -215,7 +215,7 @@ mod tests {
     use crate::{
         GLOBAL_SHARD_END_KEY, UserMeta, WRITE_CF,
         table::{
-            InnerKey,
+            InnerKey, PessimisticAction, TXN_FILE_FORMAT_V2,
             file::InMemFile,
             memtable::{SkipList, WriteBatch, skl_ext::SkipListExt},
             sstable::BlockCache,
@@ -253,11 +253,16 @@ mod tests {
     }
 
     fn build_txn_file_chunk_data(chunk_id: u64, keys: Vec<usize>, kb: &KeyBuilder) -> Bytes {
-        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in keys {
             let key = kb.i_to_key(i);
             let val = new_val(i);
-            batch_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, val.as_bytes());
+            batch_builder.add_entry(
+                InnerKey::from_outer_key(&key),
+                OP_PUT,
+                PessimisticAction::SkipCheck,
+                val.as_bytes(),
+            );
         }
         let mut data_buf = vec![];
         batch_builder.finish(&mut data_buf);
