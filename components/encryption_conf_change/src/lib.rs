@@ -716,6 +716,34 @@ impl EncryptionConfChangeManager {
             });
         }
 
+        if let EncryptionMetaGenMode::EnableCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+        } = &mode
+        {
+            let requested_cfg = build_enable_cmek_config(cmek_id, vendor, region, endpoint);
+            if let Some(current_cfg) = status.encryption_config.as_ref() {
+                if pd_before.current_file_id != 0
+                    && cmek_configs_match(current_cfg, &requested_cfg)
+                {
+                    let file_id = pd_before.current_file_id;
+                    return Ok(GenMetaResult {
+                        keyspace_id,
+                        pd_before,
+                        pd_after: pd_before,
+                        owner_store_id: status.encryption_meta_job_owner_store_id,
+                        gen_meta: EncryptionMetaGenResponse {
+                            file_id,
+                            new_data_key_generated: Some(false),
+                        },
+                        pd_updated: false,
+                    });
+                }
+            }
+        }
+
         let first_region = self
             .resolve_first_region_of_keyspace(pd_client.as_ref(), keyspace_id)
             .await?;
