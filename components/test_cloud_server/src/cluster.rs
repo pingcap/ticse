@@ -22,7 +22,7 @@ use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use health_controller::space_usage::reset_update_storage_stats_interval;
 use hyper::{Body, Request, http};
 use kvengine::{
-    LOCK_CF, ShardStats, WRITE_CF, dfs,
+    ShardStats, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{
@@ -1976,10 +1976,6 @@ impl ClusterDataStats {
                     Some(region.clone()),
                 )
             })?;
-            let bucketable_size = shard_bucketable_size(region_shard_stats);
-            if bucketable_size == 0 {
-                continue;
-            }
             // If the entries is too small, the bucket count is not accurate. The region
             // only contains a few large keys.
             if region_shard_stats.entries < 10 {
@@ -1998,7 +1994,24 @@ impl ClusterDataStats {
                 ));
             }
 
-            if let Some(buckets) = pd_client.get_buckets(region_id) {
+            let shard = cluster.get_latest_shard(region_id).ok_or_else(|| {
+                (
+                    "live shard not found in cluster".to_owned(),
+                    Some(region.clone()),
+                )
+            })?;
+            if shard.ver != region_shard_version {
+                return Err((
+                    format!(
+                        "version not match, shard stats: {}, live shard: {}",
+                        region_shard_version, shard.ver
+                    ),
+                    Some(region),
+                ));
+            }
+            let expected_bucket_count = shard_expected_bucket_count(shard.as_ref(), bucket_size);
+            let buckets = pd_client.get_buckets(region_id);
+            let actual_bucket_count = if let Some(buckets) = &buckets {
                 for i in 1..buckets.meta.keys.len() {
                     let prev_key = &buckets.meta.keys[i - 1];
                     let key = &buckets.meta.keys[i];
@@ -2006,53 +2019,15 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let shard = cluster.get_latest_shard(region_id).ok_or_else(|| {
-                    (
-                        "live shard not found in cluster".to_owned(),
-                        Some(region.clone()),
-                    )
-                })?;
-                let expected_bucket_count =
-                    shard_expected_bucket_count(shard.as_ref(), bucket_size);
-                let actual_bucket_count = buckets.count() as u64;
-                let write_cf_tables = region_shard_stats
-                    .cfs
-                    .get(WRITE_CF)
-                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
-                    .unwrap_or(0);
-                let lock_cf_tables = region_shard_stats
-                    .cfs
-                    .get(LOCK_CF)
-                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
-                    .unwrap_or(0);
-                let total_tables = write_cf_tables + lock_cf_tables;
-                if actual_bucket_count <= 1
-                    && total_tables <= 2
-                    && shard_bucketable_l0_size(region_shard_stats) <= bucket_size
-                {
-                    continue;
-                }
-                let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
-                if !(0.3..=3.0).contains(&ratio) {
-                    return Err((
-                        format!(
-                            "buckets {:?}, bucketable_size {}, total_size {}, expected {}, actual {}, shard stats {:?}",
-                            buckets,
-                            bucketable_size,
-                            region_shard_stats.total_size - region_shard_stats.mem_table_size,
-                            expected_bucket_count,
-                            actual_bucket_count,
-                            region_shard_stats,
-                        ),
-                        Some(region),
-                    ));
-                };
+                buckets.count() as u64
             } else {
+                1
+            };
+            if expected_bucket_count != actual_bucket_count {
                 return Err((
                     format!(
-                        "no buckets, bucketable_size {}, total_size {}",
-                        bucketable_size,
-                        region_shard_stats.total_size - region_shard_stats.mem_table_size
+                        "buckets {:?}, expected {}, actual {}, shard stats {:?}",
+                        buckets, expected_bucket_count, actual_bucket_count, region_shard_stats,
                     ),
                     Some(region),
                 ));
@@ -2161,23 +2136,6 @@ impl RegionShardStats {
     }
 }
 
-fn shard_bucketable_l0_size(shard_stats: &ShardStats) -> u64 {
-    shard_stats.l0_cf_table_size[WRITE_CF] + shard_stats.l0_cf_table_size[LOCK_CF]
-}
-
-fn shard_bucketable_size(shard_stats: &ShardStats) -> u64 {
-    // Buckets are split from write/lock SST boundaries and L0 block samples.
-    // Blob-backed bytes, columnar files, and other non-write/lock data do not
-    // add split points.
-    let level_size = [WRITE_CF, LOCK_CF]
-        .into_iter()
-        .filter_map(|cf| shard_stats.cfs.get(cf))
-        .flat_map(|cf_stats| cf_stats.levels.iter())
-        .map(|level| level.data_size)
-        .sum::<u64>();
-    shard_bucketable_l0_size(shard_stats) + level_size
-}
-
 fn planned_bucket_count(
     estimated_size: u64,
     has_vector_index: bool,
@@ -2219,8 +2177,6 @@ pub enum MajorCompactionTarget {
 
 #[cfg(test)]
 mod tests {
-    use kvengine::{CfStats, LevelStats};
-
     use super::*;
 
     #[test]
@@ -2240,33 +2196,6 @@ mod tests {
 
         let ok = try_wait(|| true, 1);
         assert!(ok);
-    }
-
-    #[test]
-    fn test_shard_bucketable_size_ignores_blob_backed_bytes() {
-        let mut shard_stats = ShardStats {
-            entries: 2297,
-            total_size: 683_350,
-            mem_table_size: 0,
-            in_use_blob_size: 648_298,
-            cfs: vec![CfStats::default(), CfStats::default()],
-            ..Default::default()
-        };
-        shard_stats.cfs[WRITE_CF].levels.push(LevelStats {
-            level: 3,
-            num_tables: 3,
-            data_size: 35_052,
-            in_use_blob_size: 648_298,
-            ..Default::default()
-        });
-
-        assert_eq!(shard_bucketable_l0_size(&shard_stats), 0);
-        assert_eq!(shard_bucketable_size(&shard_stats), 35_052);
-        assert_eq!(shard_bucketable_size(&shard_stats).div_ceil(64 * 1024), 1);
-        assert_eq!(
-            (shard_stats.total_size - shard_stats.mem_table_size).div_ceil(64 * 1024),
-            11
-        );
     }
 
     #[test]
