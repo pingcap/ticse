@@ -33,6 +33,7 @@ use ::memory_profile::{
     AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER, MemoryProfileAutoDumpConfig, spawn_auto_dump_observer,
 };
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
+use cloud_server::fatal;
 use dashmap::DashMap;
 use kvengine::{
     context::{IaCtx, new_meta_file_cache},
@@ -59,7 +60,7 @@ pub use schema_manager::{
 };
 use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
-use slog_global::{error, info, warn};
+use slog_global::{crit, error, info, warn};
 use tikv::config::MemoryConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
