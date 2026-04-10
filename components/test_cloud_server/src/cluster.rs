@@ -22,7 +22,7 @@ use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use health_controller::space_usage::reset_update_storage_stats_interval;
 use hyper::{Body, Request, http};
 use kvengine::{
-    LOCK_CF, ShardStats, WRITE_CF, dfs,
+    ShardStats, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{
@@ -444,6 +444,13 @@ impl ServerCluster {
             .get_region_with_retry(&encode_bytes(key), Duration::from_secs(10))
             .unwrap();
         self.get_latest_shard(region.id)
+    }
+
+    fn get_store_shard(&self, store_id: u64, shard_id: u64) -> Option<Arc<kvengine::Shard>> {
+        let node_id = self.get_server_node_id(store_id)?;
+        self.servers
+            .get(&node_id)
+            .and_then(|server| server.get_kv_engine().get_shard(shard_id))
     }
 
     pub fn get_latest_snap(&self, key: &[u8]) -> Option<kvengine::SnapAccess> {
@@ -1948,18 +1955,17 @@ impl ClusterDataStats {
         });
     }
 
-    fn get_region_shard_stats(&self, region_id: u64) -> Option<&ShardStats> {
-        self.regions
-            .get(&region_id)
-            .map(|stats| stats.shard_stats.values().next().unwrap())
+    fn get_region_shard_stats(&self, region_id: u64) -> Option<&RegionShardStats> {
+        self.regions.get(&region_id)
     }
 
     pub fn check_buckets(
         &self,
-        pd_client: &dyn PdClientExt,
+        cluster: &ServerCluster,
         bucket_size: u64,
         starts_from_encoded_key: &[u8],
     ) -> Result<(), (String /* reason */, Option<metapb::Region>)> {
+        let pd_client = cluster.get_pd_client_ext();
         let regions = pd_client.get_all_regions(); // TODO: get regions from `starts_from_encoded_key`.
         check_regions_boundary(starts_from_encoded_key, &[], true, &regions)
             .map_err(|e| (format!("check_regions_boundary failed: {:?}", e), None))?;
@@ -1975,30 +1981,80 @@ impl ClusterDataStats {
                     Some(region.clone()),
                 )
             })?;
-            let shard_level_size: u64 =
-                region_shard_stats.total_size - region_shard_stats.mem_table_size;
-            if shard_level_size == 0 {
-                continue;
-            }
+            let (_, leader) = block_on(pd_client.get_region_leader_by_id(region_id))
+                .map_err(|e| {
+                    (
+                        format!("get_region_leader_by_id failed: {:?}", e),
+                        Some(region.clone()),
+                    )
+                })?
+                .ok_or_else(|| {
+                    (
+                        "region leader not found in pd".to_owned(),
+                        Some(region.clone()),
+                    )
+                })?;
+            let leader_store_id = leader.get_store_id();
+            let leader_shard_stats = region_shard_stats
+                .get_bucket_check_stats(leader_store_id)
+                .map_err(|e| {
+                    (
+                        format!("err {} stats: {:?}", e, region_shard_stats),
+                        Some(region.clone()),
+                    )
+                })?;
             // If the entries is too small, the bucket count is not accurate. The region
             // only contains a few large keys.
-            if region_shard_stats.entries < 10 {
+            if leader_shard_stats.entries < 10 {
                 continue;
             }
 
             let region_pd_version = region.get_region_epoch().get_version();
-            let region_shard_version = region_shard_stats.ver;
+            let region_shard_version = leader_shard_stats.ver;
             if region_pd_version != region_shard_version {
                 return Err((
                     format!(
-                        "version not match, pd: {}, shard: {}",
-                        region_pd_version, region_shard_version
+                        "version not match, pd: {}, leader shard: {}",
+                        region_pd_version, region_shard_version,
                     ),
                     Some(region),
                 ));
             }
 
-            if let Some(buckets) = pd_client.get_buckets(region_id) {
+            // PD bucket metadata comes from the current leader's local shard, so use the
+            // same store here instead of the freshest replica in the cluster.
+            let shard = cluster
+                .get_store_shard(leader_store_id, region_id)
+                .ok_or_else(|| {
+                    (
+                        format!(
+                            "leader shard not found in cluster, leader store {}",
+                            leader_store_id
+                        ),
+                        Some(region.clone()),
+                    )
+                })?;
+            if !shard.is_active() {
+                return Err((
+                    format!(
+                        "leader shard is not active, leader store {}",
+                        leader_store_id
+                    ),
+                    Some(region),
+                ));
+            }
+            if shard.ver != region_shard_version {
+                return Err((
+                    format!(
+                        "version not match, leader shard stats: {}, live shard: {}",
+                        region_shard_version, shard.ver
+                    ),
+                    Some(region),
+                ));
+            }
+            let expected_bucket_count = shard_expected_bucket_count(shard.as_ref(), bucket_size);
+            let buckets = pd_client.get_buckets(region_id);
+            let actual_bucket_count = if let Some(buckets) = &buckets {
                 for i in 1..buckets.meta.keys.len() {
                     let prev_key = &buckets.meta.keys[i - 1];
                     let key = &buckets.meta.keys[i];
@@ -2006,42 +2062,20 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = shard_level_size.div_ceil(bucket_size);
-                let actual_bucket_count = buckets.count() as u64;
-                let write_cf_tables = region_shard_stats
-                    .cfs
-                    .get(WRITE_CF)
-                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
-                    .unwrap_or(0);
-                let lock_cf_tables = region_shard_stats
-                    .cfs
-                    .get(LOCK_CF)
-                    .map(|cf| cf.levels.iter().map(|lv| lv.num_tables).sum::<usize>())
-                    .unwrap_or(0);
-                let total_tables = write_cf_tables + lock_cf_tables;
-                if actual_bucket_count <= 1
-                    && total_tables <= 2
-                    && region_shard_stats.l0_table_size <= bucket_size
-                {
-                    continue;
-                }
-                let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
-                if !(0.3..=3.0).contains(&ratio) {
-                    return Err((
-                        format!(
-                            "buckets {:?}, shard_level_size {}, expected {}, actual {}, shard stats {:?}",
-                            buckets,
-                            shard_level_size,
-                            expected_bucket_count,
-                            actual_bucket_count,
-                            region_shard_stats,
-                        ),
-                        Some(region),
-                    ));
-                };
+                buckets.count() as u64
             } else {
+                1
+            };
+            if expected_bucket_count != actual_bucket_count {
                 return Err((
-                    format!("no buckets, shard_level_size {}", shard_level_size),
+                    format!(
+                        "buckets {:?}, leader {:?}, expected {}, actual {}, shard stats {:?}",
+                        buckets,
+                        leader,
+                        expected_bucket_count,
+                        actual_bucket_count,
+                        leader_shard_stats,
+                    ),
                     Some(region),
                 ));
             }
@@ -2109,6 +2143,13 @@ impl RegionShardStats {
         Ok(item.unwrap())
     }
 
+    fn get_bucket_check_stats(&self, store_id: u64) -> anyhow::Result<&ShardStats> {
+        let Some(stats) = self.shard_stats.get(&store_id) else {
+            bail!("leader store {} shard stats missing", store_id);
+        };
+        Ok(stats)
+    }
+
     fn check_healthy(&self) -> anyhow::Result<&ShardStats> {
         let stats = self.get_leader_stats()?;
         if stats.mem_table_count > 1 {
@@ -2149,6 +2190,39 @@ impl RegionShardStats {
     }
 }
 
+fn planned_bucket_count(
+    estimated_size: u64,
+    has_vector_index: bool,
+    origin_bucket_size: u64,
+    mut split_keys_len: impl FnMut(usize, u64) -> usize,
+) -> u64 {
+    let mut bucket_size = origin_bucket_size;
+    if has_vector_index {
+        bucket_size = bucket_size.saturating_mul(2);
+    }
+    let expected_bucket_count = estimated_size.div_ceil(bucket_size);
+    if expected_bucket_count <= 1 {
+        return 1;
+    }
+    split_keys_len(expected_bucket_count as usize, origin_bucket_size) as u64 + 1
+}
+
+fn shard_expected_bucket_count(shard: &kvengine::Shard, origin_bucket_size: u64) -> u64 {
+    // Mirror `Peer::update_buckets`: estimate the requested bucket count from
+    // shard size, then let split candidates cap the final number of buckets.
+    planned_bucket_count(
+        shard.get_estimated_size(),
+        shard.has_vector_index(),
+        origin_bucket_size,
+        |expected_bucket_count, bucket_size| {
+            shard
+                .get_evenly_split_keys(expected_bucket_count, bucket_size)
+                .map(|keys| keys.len())
+                .unwrap_or(0)
+        },
+    )
+}
+
 pub enum MajorCompactionTarget {
     Keyspace(u32),
     Region(u64),
@@ -2176,5 +2250,74 @@ mod tests {
 
         let ok = try_wait(|| true, 1);
         assert!(ok);
+    }
+
+    #[test]
+    fn test_planned_bucket_count_respects_split_candidate_cap() {
+        let bucket_size = 64 * 1024;
+        let estimated_size = 11 * bucket_size;
+        let mut called = false;
+
+        let bucket_count = planned_bucket_count(
+            estimated_size,
+            false,
+            bucket_size,
+            |requested, split_size| {
+                called = true;
+                assert_eq!(requested, 11);
+                assert_eq!(split_size, bucket_size);
+                3
+            },
+        );
+
+        assert!(called);
+        assert_eq!(bucket_count, 4);
+    }
+
+    #[test]
+    fn test_planned_bucket_count_uses_vector_bucket_size_for_estimation() {
+        let bucket_size = 64 * 1024;
+        let estimated_size = 4 * bucket_size;
+        let mut called = false;
+
+        let bucket_count = planned_bucket_count(
+            estimated_size,
+            true,
+            bucket_size,
+            |requested, split_size| {
+                called = true;
+                assert_eq!(requested, 2);
+                assert_eq!(split_size, bucket_size);
+                1
+            },
+        );
+
+        assert!(called);
+        assert_eq!(bucket_count, 2);
+    }
+
+    #[test]
+    fn test_bucket_check_stats_uses_pd_leader_store() {
+        let mut stats = RegionShardStats::new(42);
+
+        let non_leader = ShardStats {
+            id: 42,
+            ver: 9,
+            active: false,
+            ..Default::default()
+        };
+        stats.shard_stats.insert(1, non_leader);
+
+        let leader = ShardStats {
+            id: 42,
+            ver: 7,
+            active: true,
+            ..Default::default()
+        };
+        stats.shard_stats.insert(2, leader);
+
+        let selected = stats.get_bucket_check_stats(2).unwrap();
+        assert_eq!(selected.ver, 7);
+        assert!(selected.active);
     }
 }
