@@ -272,6 +272,9 @@ Side effects of switching:
 - Locks are merged into shard state; commit entries go into memtables.
 - `TxnFileLocks` stores `start_ts -> lock_value_prefix` so shard metadata keeps
   only the lock payload prefix and avoids duplicating full user keys.
+- For a live txn-file lock, `TxnFileLocks` must keep the latest applied
+  `lock_value_prefix` for that `start_ts`. Heartbeat and `check_txn_status`
+  updates are overwrite operations, not write-once metadata.
 - `TxnFileLocks::get_lock_infos` and
   `TxnFileLocks::get_lock_infos_by_start_tss` reconstruct `LockInfo` on demand
   from metadata plus a caller-provided raw key for routing.
@@ -282,6 +285,7 @@ Side effects of switching:
 Why:
 
 - Store large lock payloads outside the main LSM;
+- Keep metadata-backed resolve paths consistent with the latest live lock state;
 - Prevent lock-heavy workloads from bloating memtables/L0 files.
 
 ### 6.5 DeletePrefixes And Destroy Range

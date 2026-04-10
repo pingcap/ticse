@@ -769,7 +769,7 @@ fn test_txn_file_split_active_resolve_old_lock(#[case] split_method: ActiveResol
 }
 
 #[test]
-fn test_txn_file_split_active_resolve_live_lock_stays_blocked() {
+fn test_txn_file_split_active_resolve_uses_heartbeat_updated_ttl() {
     test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -807,7 +807,7 @@ fn test_txn_file_split_active_resolve_live_lock_stays_blocked() {
     req.set_context(ctx.clone());
     req.set_txn_file_chunks(chunk_ids);
     req.set_primary_lock(primary_lock.clone());
-    req.set_lock_ttl(5_000);
+    req.set_lock_ttl(200);
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
     let ok = try_wait(
@@ -843,6 +843,9 @@ fn test_txn_file_split_active_resolve_live_lock_stays_blocked() {
     );
     assert_eq!(heartbeat_resp.lock_ttl, 20_000);
 
+    // Wait until the original prewrite TTL would have expired. If active
+    // resolve still reconstructs the old lock prefix from ShardMeta, it may
+    // roll back this live txn and allow the split to proceed.
     thread::sleep(Duration::from_millis(500));
 
     let split_key = gen_key(20);
@@ -850,7 +853,7 @@ fn test_txn_file_split_active_resolve_live_lock_stays_blocked() {
         ActiveResolveSplitMethod::TikvRpc,
         &mut client,
         &split_key,
-        "txn-file lock was still live",
+        "active resolve ignored the heartbeat-refreshed TTL",
     );
 
     let (ctx, kv_client) = prepare_ctx(&mut client, &primary_lock);
