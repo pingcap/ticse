@@ -807,7 +807,10 @@ impl TikvServer {
         );
         // Start resource metering.
         let (recorder_notifier, collector_reg_handle, resource_tag_factory, recorder_worker) =
-            resource_metering::init_recorder(self.config.resource_metering.precision.as_millis());
+            resource_metering::init_recorder(
+                self.config.resource_metering.precision.as_millis(),
+                self.config.resource_metering.enable_network_io_collection,
+            );
         self.to_stop.push(recorder_worker);
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
@@ -970,6 +973,7 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
+        coprocessor::register_keyspace_cpu_metric();
         copr.set_remote_url(
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),

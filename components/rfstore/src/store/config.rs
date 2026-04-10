@@ -384,6 +384,30 @@ pub struct Config {
     #[online_config(hidden)]
     pub store_busy_apply_check_window: ReadableDuration,
 
+    /// Number of peers per deterministic startup batch for stores with many
+    /// local peers.
+    ///
+    /// The number of startup batches is derived from:
+    /// `local_peer_count.div_ceil(startup_peer_per_batch)`.
+    ///
+    /// If the derived batch count is less than or equal to 1, batched startup
+    /// is disabled.
+    #[online_config(skip)]
+    pub startup_peer_per_batch: usize,
+
+    /// Minimum local peer count required to enable deterministic batched peer
+    /// startup.
+    #[online_config(skip)]
+    pub startup_batch_region_threshold: u64,
+
+    /// Minimum connected peer percentage required to advance a startup batch
+    /// before all peers in the batch are connected.
+    ///
+    /// Should be between 1 and 100. Set to 100 to keep the previous "all
+    /// connected or timeout" behavior.
+    #[online_config(skip)]
+    pub startup_batch_connected_threshold_percent: u64,
+
     #[online_config(hidden)]
     // Interval to inspect the latency of rfstore for slow store detection.
     pub inspect_interval: ReadableDuration,
@@ -470,6 +494,10 @@ pub struct Config {
 
     pub peer_idle_duration: ReadableDuration,
 
+    /// Discount factor for IA kv size when folding it into approximate kv size.
+    /// `0.0` disables discounting and preserves separate IA reporting; any
+    /// non-zero value keeps the legacy discounted single-bucket accounting.
+    // TODO: Deprecate this when metering no longer relies on it.
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,
@@ -637,6 +665,9 @@ impl Default for Config {
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
+            startup_peer_per_batch: 10_000,
+            startup_batch_region_threshold: 30_000,
+            startup_batch_connected_threshold_percent: 90,
             peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
@@ -662,6 +693,14 @@ impl Config {
 
     pub fn raft_heartbeat_interval(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
+    }
+
+    pub fn raft_election_timeout(&self) -> Duration {
+        self.raft_base_tick_interval.0 * self.raft_election_timeout_ticks as u32
+    }
+
+    pub fn startup_batch_wait_timeout(&self) -> Duration {
+        self.raft_election_timeout() * 2
     }
 
     pub fn raft_log_gc_count_limit(&self) -> u64 {
@@ -964,6 +1003,16 @@ impl Config {
             ));
         }
 
+        if self.startup_peer_per_batch == 0 {
+            return Err(box_err!("startup-peer-per-batch must be greater than 0"));
+        }
+
+        if !(1..=100).contains(&self.startup_batch_connected_threshold_percent) {
+            return Err(box_err!(
+                "startup_batch_connected_threshold_percent must be between 1 and 100"
+            ));
+        }
+
         // For tests only.
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
@@ -1073,6 +1122,9 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        startup-peer-per-batch = 16
+        startup-batch-region-threshold = 20480
+        startup-batch-connected-threshold-percent = 95
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1084,6 +1136,9 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(cfg.startup_peer_per_batch, 16);
+        assert_eq!(cfg.startup_batch_region_threshold, 20_480);
+        assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
     }
 
     #[test]
@@ -1182,6 +1237,26 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("raft base tick interval must greater than 0")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_startup_batch_connected_threshold_percent() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_connected_threshold_percent = 101;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
         );
     }
 }

@@ -1266,6 +1266,22 @@ def gRPC() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title=r"gRPC batch commands wait duration",
+                description=r"The 99.99% wait time of gRPC batch commands",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.9999,
+                            "tikv_grpc_batch_commands_wait_duration_seconds",
+                            is_optional_quantile=False,
+                        ),
+                        legend_format="P9999",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
         ]
     )
     layout.row(
@@ -4366,6 +4382,24 @@ def CoprocessorOverview() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Coprocessor CPU Usage per Keyspace",
+                description="Average coprocessor CPU cores used by each keyspace over the recent window",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_coprocessor_keyspace_handle_cpu_cores",
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{instance}}-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Total Requests",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
@@ -4446,6 +4480,7 @@ def CoprocessorOverview() -> RowPanel:
             ),
         ]
     )
+
     layout.row(
         [
             graph_panel(
@@ -5974,14 +6009,8 @@ def KvEngine() -> RowPanel:
                 description="Count of IA segment hit",
                 targets=[
                     target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "kv_engine_ia_read_segment_duration_seconds_count",
-                            ),
-                            "-",
-                            expr_sum_rate(
-                                "kv_engine_ia_read_segment_cache_miss",
-                            ),
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_remote_read_segment_cache_hit",
                         ),
                         legend_format="count-{{instance}}",
                     ),
@@ -5994,16 +6023,19 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_operator(
-                            "1",
-                            "-",
+                            expr_sum_rate(
+                                "kv_engine_ia_remote_read_segment_cache_hit",
+                                by_labels=["instance"],
+                            ),
+                            "/",
                             expr_operator(
                                 expr_sum_rate(
-                                    "kv_engine_ia_read_segment_cache_miss",
+                                    "kv_engine_ia_remote_read_segment_cache_hit",
                                     by_labels=["instance"],
                                 ),
-                                "/",
+                                "+",
                                 expr_sum_rate(
-                                    "kv_engine_ia_read_segment_duration_seconds_count",
+                                    "kv_engine_ia_remote_read_segment_cache_miss",
                                     by_labels=["instance"],
                                 ),
                             ),
@@ -6024,7 +6056,7 @@ def KvEngine() -> RowPanel:
             graph_by_labels=["instance"],
             graph_hides=["count", "avg"],
             yaxis_format=UNITS.SECONDS,
-            metric="kv_engine_ia_read_segment_duration_seconds",
+            metric="kv_engine_ia_remote_read_segment_duration_seconds",
         )
     )
     layout.row(

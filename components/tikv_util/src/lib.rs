@@ -758,13 +758,32 @@ lazy_static! {
 ///
 /// Each field is a flag indicating a condition that must be met for the server
 /// to be considered fully ready to serve.
-#[derive(Serialize, Default)]
+#[derive(Serialize)]
 pub struct ServerReadiness {
     /// Indicates whether the server has connected to PD.
     pub connected_to_pd: AtomicBool,
     /// Indicates whether a sufficient number of Raft peers have caught up
     /// applying logs.
     pub raft_peers_caught_up: AtomicBool,
+    /// Indicates whether all startup peer activation batches have been
+    /// activated.
+    pub startup_peer_activation_completed: AtomicBool,
+}
+
+impl Default for ServerReadiness {
+    fn default() -> Self {
+        Self {
+            connected_to_pd: AtomicBool::new(false),
+            raft_peers_caught_up: AtomicBool::new(false),
+            // Default to "completed" so `/ready` remains compatible for
+            // deployments that do not participate in startup peer batching.
+            //
+            // Components that manage deterministic startup batching should
+            // explicitly set this to false at startup and flip it to true once
+            // activation is completed.
+            startup_peer_activation_completed: AtomicBool::new(true),
+        }
+    }
 }
 
 impl ServerReadiness {
@@ -774,6 +793,9 @@ impl ServerReadiness {
     pub fn is_ready(&self) -> bool {
         self.connected_to_pd.load(Ordering::SeqCst)
             && self.raft_peers_caught_up.load(Ordering::SeqCst)
+            && self
+                .startup_peer_activation_completed
+                .load(Ordering::SeqCst)
     }
 
     pub fn to_json(&self) -> String {
@@ -1036,5 +1058,21 @@ mod tests {
             // the test would fail.
         });
         res.unwrap_err();
+    }
+
+    #[test]
+    fn test_server_readiness_gates_on_startup_activation_completion() {
+        let readiness = ServerReadiness::default();
+        readiness
+            .startup_peer_activation_completed
+            .store(false, Ordering::SeqCst);
+        readiness.connected_to_pd.store(true, Ordering::SeqCst);
+        readiness.raft_peers_caught_up.store(true, Ordering::SeqCst);
+        assert!(!readiness.is_ready());
+
+        readiness
+            .startup_peer_activation_completed
+            .store(true, Ordering::SeqCst);
+        assert!(readiness.is_ready());
     }
 }
