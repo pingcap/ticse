@@ -228,9 +228,13 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         .iter()
         .find_map(|&(node_id, store_id)| (store_id == target_store_id).then_some(node_id))
         .unwrap();
-    let synced_last_index = cluster
-        .get_rfengine(target_node_id)
-        .get_peer_stats(target_peer_id)
+    // Measure the lagging peer directly before stopping it. The restarted peer
+    // will resume from `last_idx + 1`, so the new leader must have already
+    // offloaded entries below that boundary to force async fetch.
+    let stopped_peer_id = client.get_peer_id(&[], stopped_store_id);
+    let stopped_last_index = cluster
+        .get_rfengine(stopped_node_id)
+        .get_peer_stats(stopped_peer_id)
         .last_idx;
 
     cluster.stop_node(stopped_node_id);
@@ -267,13 +271,17 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
                 .get_rfengine(target_node_id)
                 .get_peer_stats(target_peer_id)
                 .first_idx
-                > synced_last_index + 1
+                > stopped_last_index + 1
         },
         30,
         || {
             format!(
-                "wait for leader first index advance timeout, leader_node_id={}, leader_peer_id={}, synced_last_index={}",
-                target_node_id, target_peer_id, synced_last_index
+                "wait for leader first index advance timeout, leader_node_id={}, leader_peer_id={}, stopped_node_id={}, stopped_peer_id={}, stopped_last_index={}",
+                target_node_id,
+                target_peer_id,
+                stopped_node_id,
+                stopped_peer_id,
+                stopped_last_index
             )
         },
     );
