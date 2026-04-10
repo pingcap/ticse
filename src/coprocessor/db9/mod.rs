@@ -878,6 +878,41 @@ fn parse_db9_time_micros(value: &str) -> Result<i64> {
         + i64::from(parsed.nanosecond() / 1_000))
 }
 
+fn parse_db9_boolean_literal(value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" | "1" | "yes" | "on" => Ok(true),
+        "f" | "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(Error::Other(format!(
+            "invalid DB9 boolean literal '{}'",
+            value
+        ))),
+    }
+}
+
+fn decode_text_array_item_value(value: &str, expected_type: &Db9Type) -> Result<StoredValue> {
+    match expected_type.get_kind() {
+        Db9TypeKind::Db9TypeKindBoolean => {
+            Ok(StoredValue::Boolean(parse_db9_boolean_literal(value)?))
+        }
+        Db9TypeKind::Db9TypeKindInt32 => value
+            .trim()
+            .parse::<i32>()
+            .map(StoredValue::Int32)
+            .map_err(|_| Error::Other(format!("invalid DB9 integer literal '{}'", value))),
+        Db9TypeKind::Db9TypeKindInt64 => value
+            .trim()
+            .parse::<i64>()
+            .map(StoredValue::Int64)
+            .map_err(|_| Error::Other(format!("invalid DB9 bigint literal '{}'", value))),
+        Db9TypeKind::Db9TypeKindFloat64 => value
+            .trim()
+            .parse::<f64>()
+            .map(StoredValue::Float64)
+            .map_err(|_| Error::Other(format!("invalid DB9 double precision literal '{}'", value))),
+        _ => decode_text_wire_value(value, expected_type),
+    }
+}
+
 fn decode_text_wire_value(value: &str, expected_type: &Db9Type) -> Result<StoredValue> {
     match expected_type.get_kind() {
         Db9TypeKind::Db9TypeKindNumeric => Ok(StoredValue::Numeric(parse_stored_decimal(value)?)),
@@ -905,7 +940,7 @@ fn decode_text_wire_value(value: &str, expected_type: &Db9Type) -> Result<Stored
                     if !quoted && item.eq_ignore_ascii_case("NULL") {
                         Ok(StoredValue::Null)
                     } else {
-                        decode_text_wire_value(&item, expected_type.get_elem_type())
+                        decode_text_array_item_value(&item, expected_type.get_elem_type())
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
