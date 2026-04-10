@@ -443,6 +443,7 @@ enum SmallQueueAction {
     Evict(FileSegmentIdent),
 }
 
+#[cfg(any(test, feature = "testexport"))]
 #[derive(Clone, Debug)]
 pub struct QueueItem {
     // For debug info.
