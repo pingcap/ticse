@@ -360,32 +360,6 @@ pub(in super::super) fn eval_array_to_string_function(
     Ok(StoredValue::Text(parts.join(&delimiter)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_array_to_string_null_delimiter_returns_null() {
-        let expr = Db9Expr::default();
-        assert_eq!(
-            eval_array_to_string_function(
-                "array_to_string",
-                &[expr],
-                vec![
-                    StoredValue::Array(vec![
-                        StoredValue::Text("a".into()),
-                        StoredValue::Null,
-                        StoredValue::Text("b".into()),
-                    ]),
-                    StoredValue::Null,
-                ],
-            )
-            .unwrap(),
-            StoredValue::Null
-        );
-    }
-}
-
 pub(in super::super) fn eval_string_to_array_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -542,4 +516,30 @@ pub(in super::super) fn eval_array_overlap_function(
         &left_values,
         &right_values,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_array_to_string_null_delimiter_returns_null() {
+        let expr = Db9Expr::default();
+        assert_eq!(
+            eval_array_to_string_function(
+                "array_to_string",
+                &[expr],
+                vec![
+                    StoredValue::Array(vec![
+                        StoredValue::Text("a".into()),
+                        StoredValue::Null,
+                        StoredValue::Text("b".into()),
+                    ]),
+                    StoredValue::Null,
+                ],
+            )
+            .unwrap(),
+            StoredValue::Null
+        );
+    }
 }
