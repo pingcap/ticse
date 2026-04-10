@@ -725,8 +725,7 @@ impl EncryptionConfChangeManager {
         {
             let requested_cfg = build_enable_cmek_config(cmek_id, vendor, region, endpoint);
             if let Some(current_cfg) = status.encryption_config.as_ref() {
-                if pd_before.current_file_id != 0
-                    && cmek_configs_match(current_cfg, &requested_cfg)
+                if pd_before.current_file_id != 0 && cmek_configs_match(current_cfg, &requested_cfg)
                 {
                     let file_id = pd_before.current_file_id;
                     return Ok(GenMetaResult {
