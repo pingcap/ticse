@@ -474,11 +474,11 @@ impl TxnFileLocks {
     pub fn insert(&mut self, seq: u64, start_ts: u64, lock_val_prefix: &[u8]) {
         debug_assert!(self.seq < seq);
         self.seq = seq;
-        // Value of `lock_val_prefix` may be different (for `min_commit_ts`), but can be
-        // ignored, as it does not affect resolving the lock.
+        // The latest applied lock state must win for a live txn-file lock so
+        // metadata-backed lock reconstruction sees refreshed TTL and
+        // min_commit_ts values after heartbeat/check_txn_status updates.
         self.inner
-            .entry(start_ts)
-            .or_insert_with(|| Bytes::copy_from_slice(lock_val_prefix));
+            .insert(start_ts, Bytes::copy_from_slice(lock_val_prefix));
     }
 
     // Duplication should be checked before remove.
