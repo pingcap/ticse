@@ -446,6 +446,13 @@ impl ServerCluster {
         self.get_latest_shard(region.id)
     }
 
+    fn get_store_shard(&self, store_id: u64, shard_id: u64) -> Option<Arc<kvengine::Shard>> {
+        let node_id = self.get_server_node_id(store_id)?;
+        self.servers
+            .get(&node_id)
+            .and_then(|server| server.get_kv_engine().get_shard(shard_id))
+    }
+
     pub fn get_latest_snap(&self, key: &[u8]) -> Option<kvengine::SnapAccess> {
         let region = self
             .pd_client
@@ -1948,10 +1955,8 @@ impl ClusterDataStats {
         });
     }
 
-    fn get_region_shard_stats(&self, region_id: u64) -> Option<&ShardStats> {
-        self.regions
-            .get(&region_id)
-            .map(|stats| stats.shard_stats.values().next().unwrap())
+    fn get_region_shard_stats(&self, region_id: u64) -> Option<&RegionShardStats> {
+        self.regions.get(&region_id)
     }
 
     pub fn check_buckets(
@@ -1976,34 +1981,72 @@ impl ClusterDataStats {
                     Some(region.clone()),
                 )
             })?;
+            let (_, leader) = block_on(pd_client.get_region_leader_by_id(region_id))
+                .map_err(|e| {
+                    (
+                        format!("get_region_leader_by_id failed: {:?}", e),
+                        Some(region.clone()),
+                    )
+                })?
+                .ok_or_else(|| {
+                    (
+                        "region leader not found in pd".to_owned(),
+                        Some(region.clone()),
+                    )
+                })?;
+            let leader_store_id = leader.get_store_id();
+            let leader_shard_stats = region_shard_stats
+                .get_bucket_check_stats(leader_store_id)
+                .map_err(|e| {
+                    (
+                        format!("err {} stats: {:?}", e, region_shard_stats),
+                        Some(region.clone()),
+                    )
+                })?;
             // If the entries is too small, the bucket count is not accurate. The region
             // only contains a few large keys.
-            if region_shard_stats.entries < 10 {
+            if leader_shard_stats.entries < 10 {
                 continue;
             }
 
             let region_pd_version = region.get_region_epoch().get_version();
-            let region_shard_version = region_shard_stats.ver;
+            let region_shard_version = leader_shard_stats.ver;
             if region_pd_version != region_shard_version {
                 return Err((
                     format!(
-                        "version not match, pd: {}, shard: {}",
-                        region_pd_version, region_shard_version
+                        "version not match, pd: {}, leader shard: {}",
+                        region_pd_version, region_shard_version,
                     ),
                     Some(region),
                 ));
             }
 
-            let shard = cluster.get_latest_shard(region_id).ok_or_else(|| {
-                (
-                    "live shard not found in cluster".to_owned(),
-                    Some(region.clone()),
-                )
-            })?;
+            // PD bucket metadata comes from the current leader's local shard, so use the
+            // same store here instead of the freshest replica in the cluster.
+            let shard = cluster
+                .get_store_shard(leader_store_id, region_id)
+                .ok_or_else(|| {
+                    (
+                        format!(
+                            "leader shard not found in cluster, leader store {}",
+                            leader_store_id
+                        ),
+                        Some(region.clone()),
+                    )
+                })?;
+            if !shard.is_active() {
+                return Err((
+                    format!(
+                        "leader shard is not active, leader store {}",
+                        leader_store_id
+                    ),
+                    Some(region),
+                ));
+            }
             if shard.ver != region_shard_version {
                 return Err((
                     format!(
-                        "version not match, shard stats: {}, live shard: {}",
+                        "version not match, leader shard stats: {}, live shard: {}",
                         region_shard_version, shard.ver
                     ),
                     Some(region),
@@ -2026,8 +2069,12 @@ impl ClusterDataStats {
             if expected_bucket_count != actual_bucket_count {
                 return Err((
                     format!(
-                        "buckets {:?}, expected {}, actual {}, shard stats {:?}",
-                        buckets, expected_bucket_count, actual_bucket_count, region_shard_stats,
+                        "buckets {:?}, leader {:?}, expected {}, actual {}, shard stats {:?}",
+                        buckets,
+                        leader,
+                        expected_bucket_count,
+                        actual_bucket_count,
+                        leader_shard_stats,
                     ),
                     Some(region),
                 ));
@@ -2094,6 +2141,13 @@ impl RegionShardStats {
             bail!("no leader");
         }
         Ok(item.unwrap())
+    }
+
+    fn get_bucket_check_stats(&self, store_id: u64) -> anyhow::Result<&ShardStats> {
+        let Some(stats) = self.shard_stats.get(&store_id) else {
+            bail!("leader store {} shard stats missing", store_id);
+        };
+        Ok(stats)
     }
 
     fn check_healthy(&self) -> anyhow::Result<&ShardStats> {
@@ -2240,5 +2294,30 @@ mod tests {
 
         assert!(called);
         assert_eq!(bucket_count, 2);
+    }
+
+    #[test]
+    fn test_bucket_check_stats_uses_pd_leader_store() {
+        let mut stats = RegionShardStats::new(42);
+
+        let non_leader = ShardStats {
+            id: 42,
+            ver: 9,
+            active: false,
+            ..Default::default()
+        };
+        stats.shard_stats.insert(1, non_leader);
+
+        let leader = ShardStats {
+            id: 42,
+            ver: 7,
+            active: true,
+            ..Default::default()
+        };
+        stats.shard_stats.insert(2, leader);
+
+        let selected = stats.get_bucket_check_stats(2).unwrap();
+        assert_eq!(selected.ver, 7);
+        assert!(selected.active);
     }
 }
