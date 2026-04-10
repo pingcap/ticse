@@ -213,7 +213,10 @@ fn test_cdc_basic() {
         )))
         .unwrap();
 
-    // Drop stream and cancel its server streaming.
+    // Drop both halves of the bidi stream. Keeping `req_tx` alive leaves the
+    // client request stream open, so the server keeps the downstream
+    // registered and `Validate::Region` still sees the delegate.
+    drop(req_tx);
     event_feed_wrap.replace(None);
     // Sleep a while to make sure the stream is deregistered.
     sleep_ms(200);
