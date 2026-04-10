@@ -789,11 +789,7 @@ pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, ti
     try_wait_result(
         || {
             let data_stats = cluster.get_data_stats();
-            let res = data_stats.check_buckets(
-                cluster.get_pd_client_ext().as_ref(),
-                bucket_size,
-                &starts_from_encoded_key,
-            );
+            let res = data_stats.check_buckets(cluster, bucket_size, &starts_from_encoded_key);
             if let Err((reason, region)) = &res {
                 warn!(
                     "check_buckets failed, region {:?}, reason {:?}",

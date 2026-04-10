@@ -1956,10 +1956,11 @@ impl ClusterDataStats {
 
     pub fn check_buckets(
         &self,
-        pd_client: &dyn PdClientExt,
+        cluster: &ServerCluster,
         bucket_size: u64,
         starts_from_encoded_key: &[u8],
     ) -> Result<(), (String /* reason */, Option<metapb::Region>)> {
+        let pd_client = cluster.get_pd_client_ext();
         let regions = pd_client.get_all_regions(); // TODO: get regions from `starts_from_encoded_key`.
         check_regions_boundary(starts_from_encoded_key, &[], true, &regions)
             .map_err(|e| (format!("check_regions_boundary failed: {:?}", e), None))?;
@@ -2005,7 +2006,14 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = bucketable_size.div_ceil(bucket_size);
+                let shard = cluster.get_latest_shard(region_id).ok_or_else(|| {
+                    (
+                        "live shard not found in cluster".to_owned(),
+                        Some(region.clone()),
+                    )
+                })?;
+                let expected_bucket_count =
+                    shard_expected_bucket_count(shard.as_ref(), bucket_size);
                 let actual_bucket_count = buckets.count() as u64;
                 let write_cf_tables = region_shard_stats
                     .cfs
@@ -2170,6 +2178,39 @@ fn shard_bucketable_size(shard_stats: &ShardStats) -> u64 {
     shard_bucketable_l0_size(shard_stats) + level_size
 }
 
+fn planned_bucket_count(
+    estimated_size: u64,
+    has_vector_index: bool,
+    origin_bucket_size: u64,
+    mut split_keys_len: impl FnMut(usize, u64) -> usize,
+) -> u64 {
+    let mut bucket_size = origin_bucket_size;
+    if has_vector_index {
+        bucket_size = bucket_size.saturating_mul(2);
+    }
+    let expected_bucket_count = estimated_size.div_ceil(bucket_size);
+    if expected_bucket_count <= 1 {
+        return 1;
+    }
+    split_keys_len(expected_bucket_count as usize, origin_bucket_size) as u64 + 1
+}
+
+fn shard_expected_bucket_count(shard: &kvengine::Shard, origin_bucket_size: u64) -> u64 {
+    // Mirror `Peer::update_buckets`: estimate the requested bucket count from
+    // shard size, then let split candidates cap the final number of buckets.
+    planned_bucket_count(
+        shard.get_estimated_size(),
+        shard.has_vector_index(),
+        origin_bucket_size,
+        |expected_bucket_count, bucket_size| {
+            shard
+                .get_evenly_split_keys(expected_bucket_count, bucket_size)
+                .map(|keys| keys.len())
+                .unwrap_or(0)
+        },
+    )
+}
+
 pub enum MajorCompactionTarget {
     Keyspace(u32),
     Region(u64),
@@ -2226,5 +2267,49 @@ mod tests {
             (shard_stats.total_size - shard_stats.mem_table_size).div_ceil(64 * 1024),
             11
         );
+    }
+
+    #[test]
+    fn test_planned_bucket_count_respects_split_candidate_cap() {
+        let bucket_size = 64 * 1024;
+        let estimated_size = 11 * bucket_size;
+        let mut called = false;
+
+        let bucket_count = planned_bucket_count(
+            estimated_size,
+            false,
+            bucket_size,
+            |requested, split_size| {
+                called = true;
+                assert_eq!(requested, 11);
+                assert_eq!(split_size, bucket_size);
+                3
+            },
+        );
+
+        assert!(called);
+        assert_eq!(bucket_count, 4);
+    }
+
+    #[test]
+    fn test_planned_bucket_count_uses_vector_bucket_size_for_estimation() {
+        let bucket_size = 64 * 1024;
+        let estimated_size = 4 * bucket_size;
+        let mut called = false;
+
+        let bucket_count = planned_bucket_count(
+            estimated_size,
+            true,
+            bucket_size,
+            |requested, split_size| {
+                called = true;
+                assert_eq!(requested, 2);
+                assert_eq!(split_size, bucket_size);
+                1
+            },
+        );
+
+        assert!(called);
+        assert_eq!(bucket_count, 2);
     }
 }
