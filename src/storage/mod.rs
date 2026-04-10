@@ -103,7 +103,7 @@ use tikv_util::{
 use tracker::{
     TrackedFuture, TrackerToken, clear_tls_tracker_token, set_tls_tracker_token, with_tls_tracker,
 };
-use txn_types::{Key, KvPair, Lock, NULL_KEYSPACE_ID, TimeStamp, TsSet, Value};
+use txn_types::{Key, KvPair, Lock, TimeStamp, TsSet, Value};
 
 pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
