@@ -177,11 +177,13 @@ yatp = { workspace = true }
 
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
+cloud_server = { workspace = true, features = ["testexport"] }
 hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }
 reqwest = { workspace = true }
 rstest = { workspace = true }
+test_coprocessor = { workspace = true }
 test_sst_importer = { workspace = true }
 test_util = { workspace = true }
 tokio = { workspace = true }
