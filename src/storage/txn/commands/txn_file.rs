@@ -120,8 +120,16 @@ impl TxnFileCommand {
     pub fn priority(&self) -> CommandPri {
         // Force to low priority for prewrite as it's of high throughput but latency
         // insensitive.
-        match self.inner_cmd.as_ref().unwrap() {
-            box Command::Prewrite(_) | box Command::PrewritePessimistic(_) => CommandPri::Low,
+        // Force to high priority for
+        // rollback/check_txn_status/resolve_lock_lite/resolve_lock to improve the
+        // efficiency of cleaning up txn file locks.
+        // Ref: Command::need_flow_control().
+        match self.inner_cmd.as_ref().unwrap().as_ref() {
+            Command::Prewrite(_) | Command::PrewritePessimistic(_) => CommandPri::Low,
+            Command::Rollback(_)
+            | Command::CheckTxnStatus(_)
+            | Command::ResolveLockLite(_)
+            | Command::ResolveLock(_) => CommandPri::High,
             cmd => cmd.priority(),
         }
     }

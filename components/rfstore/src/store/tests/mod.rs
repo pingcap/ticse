@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_peer_fsm;
+mod test_startup_batch;
 
 use std::{
     collections::{HashMap, HashSet},
