@@ -116,10 +116,14 @@ pub async fn commit<S: Snapshot>(
             };
         }
     };
+    let short_value = match reader.cloud_reader {
+        Some(_) => None, // cloud reader doesn't need to put short value to commit entry.
+        None => lock.short_value.clone(),
+    };
     let mut write = Write::new(
         WriteType::from_lock_type(lock.lock_type).unwrap(),
         reader.start_ts,
-        None,
+        short_value,
     )
     .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
     .set_txn_source(lock.txn_source);
