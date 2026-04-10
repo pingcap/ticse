@@ -538,6 +538,7 @@ struct QueueState {
 
 impl QueueState {
     fn new(small_cap: Arc<AtomicI64>, main_cap: Arc<AtomicI64>, avg_item_size: i64) -> Self {
+        assert!(avg_item_size > 0, "avg_item_size must be positive");
         let main_queue_len = main_cap.load(Ordering::Relaxed) / avg_item_size;
         let mut ghost_queue = vec![];
         ghost_queue.resize(main_queue_len as usize, None);
@@ -587,10 +588,15 @@ impl QueueState {
         }
     }
 
+    fn ghost_index(&self, ident: FileSegmentIdent) -> Option<usize> {
+        (!self.ghost_queue.is_empty())
+            .then(|| ident.fingerprint() as usize % self.ghost_queue.len())
+    }
+
     fn is_in_ghost(&self, ident: FileSegmentIdent) -> bool {
-        let fingerprint = ident.fingerprint();
-        let idx = fingerprint as usize % self.ghost_queue.len();
-        self.ghost_queue[idx].as_ref().is_some_and(|&x| x == ident)
+        self.ghost_index(ident)
+            .and_then(|idx| self.ghost_queue[idx].as_ref())
+            .is_some_and(|&x| x == ident)
     }
 
     fn insert_small(&mut self, ident: FileSegmentIdent) {
@@ -633,8 +639,9 @@ impl QueueState {
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(ident, SegmentAction::InsertGhost);
 
-        let fingerprint = ident.fingerprint();
-        let idx = fingerprint as usize % self.ghost_queue.len();
+        let Some(idx) = self.ghost_index(ident) else {
+            return;
+        };
         self.ghost_queue[idx] = Some(ident);
     }
 
@@ -889,6 +896,31 @@ mod tests {
 
         drop(fifo);
         drop(runtime);
+    }
+
+    #[test]
+    #[should_panic(expected = "avg_item_size must be positive")]
+    fn test_queue_state_rejects_non_positive_avg_item_size() {
+        let _ = QueueState::new(Arc::new(AtomicI64::new(1)), Arc::new(AtomicI64::new(1)), 0);
+    }
+
+    #[test]
+    fn test_queue_state_skips_ghost_tracking_when_main_queue_is_smaller_than_item() {
+        let mut queue_state =
+            QueueState::new(Arc::new(AtomicI64::new(1)), Arc::new(AtomicI64::new(0)), 1);
+        let ident = test_ident(0);
+
+        assert!(!queue_state.is_in_ghost(ident));
+        queue_state.insert_ghost(ident);
+        assert!(!queue_state.is_in_ghost(ident));
+
+        queue_state.insert_small(ident);
+        let mut cap = Some(0);
+        assert!(matches!(
+            queue_state.evict_small(ident, &mut cap),
+            Some(SmallQueueAction::Evict(evicted)) if evicted == ident
+        ));
+        assert!(!queue_state.is_in_ghost(ident));
     }
 }
 
