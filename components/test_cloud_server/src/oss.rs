@@ -1546,10 +1546,10 @@ mod tests {
         // File should be retained (no longer removed).
         assert!(!runtime.block_on(s3fs.is_removed(&file_key)).unwrap());
 
-        // Verify retry happened: elapsed should be >= 500ms (one backoff sleep).
+        // Verify retry happened: first backoff is 2^1 * 500ms = 1s.
         assert!(
-            elapsed >= Duration::from_millis(500),
-            "expected >= 500ms from retry backoff, got {:?}",
+            elapsed >= Duration::from_millis(900),
+            "expected >= 900ms from retry backoff, got {:?}",
             elapsed
         );
 

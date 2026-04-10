@@ -1175,7 +1175,7 @@ impl S3FsCore {
                     .await
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                 {
-                    Ok(body_str) if body_str.contains("<CopyObjectResult>") => None,
+                    Ok(body_str) if body_str.contains("<CopyObjectResult") => None,
                     Ok(body_str) => Some(format!(
                         "copy object {} from {} got 200 without CopyObjectResult: {}",
                         target_key, source_key, body_str,
