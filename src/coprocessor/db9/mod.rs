@@ -3584,6 +3584,14 @@ fn extended_math_functions_match_server_semantics() {
     .unwrap();
     assert!(matches!(float_mod_zero, StoredValue::Float64(value) if value.is_nan()));
     assert_eq!(
+        values_equal(&float_mod_zero, &float_mod_zero).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        compare_values(&float_mod_zero, &StoredValue::Float64(1.0)).unwrap(),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
         StoredValue::Float64(-1.0)
     );
@@ -3787,6 +3795,38 @@ fn int_float_comparisons_remain_exact_above_f64_precision_limit() {
     assert_eq!(
         compare_values(&StoredValue::Float64(rounded), &StoredValue::Int64(large)).unwrap(),
         Some(Ordering::Less)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn float_nan_comparisons_match_pg_like_semantics() {
+    let nan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+    let nan2 = f64::from_bits(0x7ff8_0000_0000_0002);
+
+    assert_eq!(
+        values_equal(&StoredValue::Float64(nan1), &StoredValue::Float64(nan2)).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Float64(nan1), &StoredValue::Float64(nan2)).unwrap(),
+        Some(Ordering::Equal)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Float64(1.0), &StoredValue::Float64(nan1)).unwrap(),
+        Some(Ordering::Less)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Float64(nan1), &StoredValue::Float64(1.0)).unwrap(),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Int64(1), &StoredValue::Float64(nan1)).unwrap(),
+        Some(Ordering::Less)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Float64(nan1), &StoredValue::Int64(1)).unwrap(),
+        Some(Ordering::Greater)
     );
 }
 
@@ -5749,7 +5789,9 @@ fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>>
         }
         (StoredValue::Int64(left), StoredValue::Float64(right)) => int_float_equal(*left, *right)?,
         (StoredValue::Float64(left), StoredValue::Int64(right)) => int_float_equal(*right, *left)?,
-        (StoredValue::Float64(left), StoredValue::Float64(right)) => left == right,
+        (StoredValue::Float64(left), StoredValue::Float64(right)) => {
+            compare_float64_pg(*left, *right) == Ordering::Equal
+        }
         (StoredValue::Text(left), StoredValue::Text(right)) => left == right,
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left == right,
         (StoredValue::Timestamp(left), StoredValue::Timestamp(right)) => left == right,
@@ -5810,9 +5852,9 @@ fn compare_values(left: &StoredValue, right: &StoredValue) -> Result<Option<Orde
         (StoredValue::Float64(left), StoredValue::Int64(right)) => {
             compare_int64_and_float64(*right, *left)?.reverse()
         }
-        (StoredValue::Float64(left), StoredValue::Float64(right)) => left
-            .partial_cmp(right)
-            .ok_or_else(|| Error::Other("DB9 float comparison failed".to_owned()))?,
+        (StoredValue::Float64(left), StoredValue::Float64(right)) => {
+            compare_float64_pg(*left, *right)
+        }
         (StoredValue::Text(left), StoredValue::Text(right)) => left.cmp(right),
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left.cmp(right),
         (StoredValue::Timestamp(left), StoredValue::Timestamp(right)) => left.cmp(right),
@@ -5856,9 +5898,20 @@ fn int_float_equal(left: i64, right: f64) -> Result<bool> {
     Ok(compare_int64_and_float64(left, right)? == Ordering::Equal)
 }
 
+fn compare_float64_pg(left: f64, right: f64) -> Ordering {
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => left
+            .partial_cmp(&right)
+            .expect("non-NaN floats must be comparable"),
+    }
+}
+
 fn compare_int64_and_float64(left: i64, right: f64) -> Result<Ordering> {
     if right.is_nan() {
-        return Err(Error::Other("DB9 float comparison failed".to_owned()));
+        return Ok(Ordering::Less);
     }
     if right.is_infinite() {
         return Ok(if right.is_sign_positive() {
