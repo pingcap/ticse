@@ -58,6 +58,7 @@ bincode = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 case_macros = { workspace = true }
+causal_ts = { workspace = true }
 chrono = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
