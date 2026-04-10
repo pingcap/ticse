@@ -681,6 +681,217 @@ impl QueueState {
 }
 
 #[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tikv_util::worker_pool::WorkerPool;
+    use tokio::{
+        runtime::Runtime,
+        time::{Duration, sleep},
+    };
+
+    use super::*;
+
+    fn test_ident(start_off: u64) -> FileSegmentIdent {
+        FileSegmentIdent::new(42, start_off, start_off + 1)
+    }
+
+    fn insert_in_mem_segment(ctx: &SegmentDataContext, ident: FileSegmentIdent) {
+        ctx.set_segment_data_for_test(ident, FileSegmentData::InMem(Bytes::from_static(b"x")));
+    }
+
+    async fn wait_for_fifo_idle(fifo: &S3FifoHandle) {
+        for _ in 0..50 {
+            if fifo.flush_tasks().await.unwrap() == 0 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        panic!("wait for fifo idle timeout");
+    }
+
+    fn test_fifo(
+        runtime: &Runtime,
+        small_cap: i64,
+        main_cap: i64,
+    ) -> (S3FifoHandle, SegmentDataContext) {
+        let segment_data_ctx = SegmentDataContext::new_for_test();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let fifo = S3FifoHandle::new(
+            Arc::new(AtomicI64::new(small_cap)),
+            Arc::new(AtomicI64::new(main_cap)),
+            1,
+            Duration::ZERO,
+            worker_pool.handle(),
+            segment_data_ctx.clone(),
+        );
+        (fifo, segment_data_ctx)
+    }
+
+    #[test]
+    fn test_s3fifo_first_read_inserts_small() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 2, 4);
+        let ident = test_ident(0);
+
+        insert_in_mem_segment(&segment_data_ctx, ident);
+        fifo.read(ident, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let queue_item = runtime.block_on(fifo.get_item(ident)).unwrap().unwrap();
+        assert_eq!(queue_item.pos, QueueItemPos::Small);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(ident),
+            Some(FileSegmentData::InMem(_))
+        ));
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_insert_main_flag_bypasses_small_queue() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 2, 4);
+        let ident = test_ident(0);
+
+        insert_in_mem_segment(&segment_data_ctx, ident);
+        fifo.read(ident, true).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let queue_item = runtime.block_on(fifo.get_item(ident)).unwrap().unwrap();
+        assert_eq!(queue_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(ident),
+            Some(FileSegmentData::InStore)
+        ));
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_hot_small_item_promotes_to_main() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 2, 4);
+        let hot = test_ident(0);
+        let cold = test_ident(1);
+        let incoming = test_ident(2);
+
+        insert_in_mem_segment(&segment_data_ctx, hot);
+        insert_in_mem_segment(&segment_data_ctx, cold);
+        insert_in_mem_segment(&segment_data_ctx, incoming);
+
+        fifo.read(hot, false).unwrap();
+        fifo.read(hot, false).unwrap();
+        fifo.read(hot, false).unwrap();
+        fifo.read(cold, false).unwrap();
+        fifo.read(incoming, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let hot_item = runtime.block_on(fifo.get_item(hot)).unwrap().unwrap();
+        assert_eq!(hot_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(hot),
+            Some(FileSegmentData::InStore)
+        ));
+
+        let cold_item = runtime.block_on(fifo.get_item(cold)).unwrap().unwrap();
+        assert_eq!(cold_item.pos, QueueItemPos::Small);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(cold),
+            Some(FileSegmentData::InMem(_))
+        ));
+
+        let incoming_item = runtime.block_on(fifo.get_item(incoming)).unwrap().unwrap();
+        assert_eq!(incoming_item.pos, QueueItemPos::Small);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(incoming),
+            Some(FileSegmentData::InMem(_))
+        ));
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_ghost_hit_promotes_reloaded_segment_to_main() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 1, 4);
+        let evicted = test_ident(0);
+        let survivor = test_ident(1);
+
+        insert_in_mem_segment(&segment_data_ctx, evicted);
+        insert_in_mem_segment(&segment_data_ctx, survivor);
+
+        fifo.read(evicted, false).unwrap();
+        fifo.read(survivor, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        assert!(runtime.block_on(fifo.get_item(evicted)).unwrap().is_none());
+        assert!(segment_data_ctx.get_segment_data(evicted).is_none());
+
+        insert_in_mem_segment(&segment_data_ctx, evicted);
+        fifo.read(evicted, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let queue_item = runtime.block_on(fifo.get_item(evicted)).unwrap().unwrap();
+        assert_eq!(queue_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(evicted),
+            Some(FileSegmentData::InStore)
+        ));
+
+        let survivor_item = runtime.block_on(fifo.get_item(survivor)).unwrap().unwrap();
+        assert_eq!(survivor_item.pos, QueueItemPos::Small);
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_main_queue_keeps_recently_accessed_item() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 0, 2);
+        let hot = test_ident(0);
+        let cold = test_ident(1);
+        let incoming = test_ident(2);
+
+        insert_in_mem_segment(&segment_data_ctx, hot);
+        insert_in_mem_segment(&segment_data_ctx, cold);
+        insert_in_mem_segment(&segment_data_ctx, incoming);
+
+        fifo.read(hot, false).unwrap();
+        fifo.read(cold, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        fifo.read(hot, false).unwrap();
+        fifo.read(incoming, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let hot_item = runtime.block_on(fifo.get_item(hot)).unwrap().unwrap();
+        assert_eq!(hot_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(hot),
+            Some(FileSegmentData::InStore)
+        ));
+
+        assert!(runtime.block_on(fifo.get_item(cold)).unwrap().is_none());
+        assert!(segment_data_ctx.get_segment_data(cold).is_none());
+
+        let incoming_item = runtime.block_on(fifo.get_item(incoming)).unwrap().unwrap();
+        assert_eq!(incoming_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(incoming),
+            Some(FileSegmentData::InStore)
+        ));
+
+        drop(fifo);
+        drop(runtime);
+    }
+}
+
+#[cfg(test)]
 mod benches {
     use futures::future::join_all;
     use rand::prelude::*;
