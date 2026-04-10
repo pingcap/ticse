@@ -8168,6 +8168,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "maybe-async",
  "memory_trace_macros",
  "online_config",
  "papaya",

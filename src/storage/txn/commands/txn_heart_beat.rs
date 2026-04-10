@@ -70,10 +70,18 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
 
         let lock = match reader.load_lock(&self.primary_key)? {
             Some(mut lock) if lock.ts == self.start_ts => {
-                if lock.ttl < self.advise_ttl {
-                    lock.ttl = self.advise_ttl;
-                    txn.put_lock(self.primary_key.clone(), &lock);
+                if !lock.is_txn_file {
+                    if lock.ttl < self.advise_ttl {
+                        lock.ttl = self.advise_ttl;
+                        txn.put_lock(self.primary_key.clone(), &lock);
+                    }
+                } else {
+                    // We do not try to update the txn file's ttl from this late received
+                    // pessimistic lock txn heartbeat for simplicity. The txn
+                    // file's ttl should be updated in the next round.
+                    warn!("ignore late lock txn heartbeat after txn file is prewrited"; "lock_info" => ?lock);
                 }
+
                 lock
             }
             _ => {
@@ -88,6 +96,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
         let pr = ProcessResult::TxnStatus {
             txn_status: TxnStatus::uncommitted(lock, false),
         };
+
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Heartbeat);
         write_data.set_allowed_on_disk_almost_full();
