@@ -125,12 +125,12 @@ pub(crate) fn remaining_timeout(start_time: Instant, timeout: Duration) -> Optio
     (elapsed < timeout).then(|| timeout - elapsed)
 }
 
-pub(crate) fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -> JoinHandle<()> {
+pub(crate) fn spawn_move(scheduler: Scheduler, schedule_lock: Arc<RwLock<()>>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < TIMEOUT {
             sleep(Duration::from_millis(1000));
-            let guard = two_node_down.read().unwrap();
+            let guard = schedule_lock.read().unwrap();
             let ok = scheduler.move_random_region();
             drop(guard);
             if ok {
@@ -141,11 +141,18 @@ pub(crate) fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -
     })
 }
 
-pub(crate) fn spawn_merge(scheduler: Scheduler, disallow_cross_keyspace: bool) -> JoinHandle<()> {
+pub(crate) fn spawn_merge(
+    scheduler: Scheduler,
+    disallow_cross_keyspace: bool,
+    schedule_lock: Arc<RwLock<()>>,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < TIMEOUT {
-            if scheduler.merge_random_region(disallow_cross_keyspace) {
+            let guard = schedule_lock.read().unwrap();
+            let ok = scheduler.merge_random_region(disallow_cross_keyspace);
+            drop(guard);
+            if ok {
                 MERGE_COUNTER.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -683,6 +690,17 @@ pub(crate) fn random_node_restart<F>(
 ) where
     F: Fn(u16, &mut TikvConfig),
 {
+    random_node_restart_with_schedule_lock(cluster, None, update_conf, always_force_stop);
+}
+
+pub(crate) fn random_node_restart_with_schedule_lock<F>(
+    cluster: &mut ServerCluster,
+    schedule_lock: Option<&RwLock<()>>,
+    update_conf: F,
+    always_force_stop: bool,
+) where
+    F: Fn(u16, &mut TikvConfig),
+{
     let mut rng = rand::thread_rng();
 
     // Some regions would lose majority for a wile when the sleep duration is small.
@@ -693,6 +711,7 @@ pub(crate) fn random_node_restart<F>(
     let node_id = *nodes.choose(&mut rng).unwrap();
     let sleep_sec = rng.gen_range(0..3);
     let force_stop = always_force_stop || rng.gen();
+    let _guard = schedule_lock.map(|lock| lock.write().unwrap());
     cluster.restart_node(
         node_id,
         Duration::from_secs(sleep_sec),
