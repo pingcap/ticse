@@ -1948,6 +1948,7 @@ fn write_simple_data(cluster: &ServerCluster, keyspace: u32) {
     let chunks = handle
         .block_on(TxnMutations::build(
             muts,
+            vec![],
             TxnWriteMethod::FileBased,
             client.txn_file_helper(),
         ))
