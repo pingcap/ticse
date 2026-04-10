@@ -758,6 +758,40 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
     Ok(out)
 }
 
+fn decode_db9_array_text_item(raw: &str) -> Result<(String, bool)> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('"') {
+        return Ok((trimmed.to_owned(), false));
+    }
+
+    let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return Err(Error::Other(format!("invalid DB9 array literal '{}'", raw)));
+    };
+
+    let mut decoded = String::new();
+    let mut escape_next = false;
+    for ch in inner.chars() {
+        if escape_next {
+            decoded.push(ch);
+            escape_next = false;
+            continue;
+        }
+        if ch == '\\' {
+            escape_next = true;
+        } else {
+            decoded.push(ch);
+        }
+    }
+    if escape_next {
+        decoded.push('\\');
+    }
+
+    Ok((decoded, true))
+}
+
 fn parse_db9_array_text_items(value: &str) -> Result<Vec<(String, bool)>> {
     let trimmed = value.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
@@ -775,8 +809,8 @@ fn parse_db9_array_text_items(value: &str) -> Result<Vec<(String, bool)>> {
     let mut result = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
-    let mut quoted = false;
     let mut escape_next = false;
+    let mut brace_depth = 0usize;
 
     for ch in inner.chars() {
         if escape_next {
@@ -785,25 +819,52 @@ fn parse_db9_array_text_items(value: &str) -> Result<Vec<(String, bool)>> {
             continue;
         }
 
-        match ch {
-            '\\' if in_quotes => escape_next = true,
-            '"' => {
-                if !in_quotes && current.trim().is_empty() {
-                    quoted = true;
-                }
-                in_quotes = !in_quotes;
+        if in_quotes {
+            current.push(ch);
+            match ch {
+                '\\' => escape_next = true,
+                '"' => in_quotes = false,
+                _ => {}
             }
-            ',' if !in_quotes => {
-                result.push((current.trim().to_owned(), quoted));
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_quotes = true;
+                current.push(ch);
+            }
+            '{' => {
+                brace_depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return Err(Error::Other(format!(
+                        "invalid DB9 array literal '{}'",
+                        value
+                    )));
+                }
+                brace_depth -= 1;
+                current.push(ch);
+            }
+            ',' if brace_depth == 0 => {
+                result.push(decode_db9_array_text_item(&current)?);
                 current.clear();
-                quoted = false;
             }
             other => current.push(other),
         }
     }
 
-    if !current.is_empty() || inner.ends_with(',') || quoted {
-        result.push((current.trim().to_owned(), quoted));
+    if in_quotes || brace_depth != 0 {
+        return Err(Error::Other(format!(
+            "invalid DB9 array literal '{}'",
+            value
+        )));
+    }
+
+    if !current.is_empty() || inner.ends_with(',') {
+        result.push(decode_db9_array_text_item(&current)?);
     }
 
     Ok(result)
@@ -1685,6 +1746,15 @@ fn parse_db9_array_text_items_preserves_quoted_empty_final_element() {
 
 #[cfg(test)]
 #[test]
+fn parse_db9_array_text_items_preserves_nested_array_shape() {
+    assert_eq!(
+        parse_db9_array_text_items("{{1,2},{3,4}}").unwrap(),
+        vec![("{1,2}".to_owned(), false), ("{3,4}".to_owned(), false),]
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn decode_wire_value_preserves_quoted_empty_array_text_elements() {
     let mut array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
     array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
@@ -1694,6 +1764,39 @@ fn decode_wire_value_preserves_quoted_empty_array_text_elements() {
     assert_eq!(
         decode_wire_value(&array_wire, &array_type).unwrap(),
         StoredValue::Array(vec![StoredValue::Text(String::new())])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_preserves_nested_array_text_elements() {
+    let mut inner_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    inner_array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
+    let mut outer_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    outer_array_type.set_elem_type(inner_array_type);
+
+    let mut array_wire = Db9Value::default();
+    array_wire.set_text_value("{{1,2},{3,4}}".to_owned());
+    assert_eq!(
+        decode_wire_value(&array_wire, &outer_array_type).unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+        ])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_preserves_quoted_whitespace_array_text_elements() {
+    let mut array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+
+    let mut array_wire = Db9Value::default();
+    array_wire.set_text_value("{\"  hi  \"}".to_owned());
+    assert_eq!(
+        decode_wire_value(&array_wire, &array_type).unwrap(),
+        StoredValue::Array(vec![StoredValue::Text("  hi  ".to_owned())])
     );
 }
 
@@ -3474,6 +3577,12 @@ fn extended_math_functions_match_server_semantics() {
     let err =
         eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();
     assert!(err.to_string().contains("division by zero"));
+    let float_mod_zero = eval_mod_function(
+        "mod",
+        vec![StoredValue::Float64(5.0), StoredValue::Float64(0.0)],
+    )
+    .unwrap();
+    assert!(matches!(float_mod_zero, StoredValue::Float64(value) if value.is_nan()));
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
         StoredValue::Float64(-1.0)
