@@ -42,6 +42,7 @@ kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
+maybe-async = { workspace = true }
 memory_trace_macros = { workspace = true }
 online_config = { workspace = true }
 papaya = { workspace = true }
