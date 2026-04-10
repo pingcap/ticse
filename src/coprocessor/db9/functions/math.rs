@@ -1,0 +1,550 @@
+use super::super::*;
+
+pub(in super::super) fn stored_value_to_i64(value: &StoredValue) -> Option<i64> {
+    match value {
+        StoredValue::Int32(value) => Some(i64::from(*value)),
+        StoredValue::Int64(value) => Some(*value),
+        _ => None,
+    }
+}
+
+pub(in super::super) fn eval_bitwise_binary_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    op_name: &str,
+    op_fn: fn(i64, i64) -> i64,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let both_i32 = matches!(
+        (&left, &right),
+        (StoredValue::Int32(_), StoredValue::Int32(_))
+    );
+    let left_value = stored_value_to_i64(&left).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 bitwise {} not supported for {}",
+            op_name,
+            left.kind_name()
+        ))
+    })?;
+    let right_value = stored_value_to_i64(&right).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 bitwise {} not supported for {}",
+            op_name,
+            right.kind_name()
+        ))
+    })?;
+
+    let result = op_fn(left_value, right_value);
+    if both_i32 {
+        Ok(StoredValue::Int32(result as i32))
+    } else {
+        Ok(StoredValue::Int64(result))
+    }
+}
+
+pub(in super::super) fn eval_shift_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    op_name: &str,
+    is_left: bool,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let shift = stored_value_to_i64(&right).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 bitwise {} not supported for {}",
+            op_name,
+            right.kind_name()
+        ))
+    })?;
+
+    match left {
+        StoredValue::Int32(value) => {
+            if !(0..32).contains(&shift) {
+                return Err(Error::Other(format!(
+                    "shift count {} out of range for integer",
+                    shift
+                )));
+            }
+            let shift = shift as u32;
+            let result = if is_left {
+                value.checked_shl(shift).unwrap()
+            } else {
+                value.checked_shr(shift).unwrap()
+            };
+            Ok(StoredValue::Int32(result))
+        }
+        StoredValue::Int64(value) => {
+            if !(0..64).contains(&shift) {
+                return Err(Error::Other(format!(
+                    "shift count {} out of range for bigint",
+                    shift
+                )));
+            }
+            let shift = shift as u32;
+            let result = if is_left {
+                value.checked_shl(shift).unwrap()
+            } else {
+                value.checked_shr(shift).unwrap()
+            };
+            Ok(StoredValue::Int64(result))
+        }
+        other => Err(Error::Other(format!(
+            "DB9 bitwise {} not supported for {}",
+            op_name,
+            other.kind_name()
+        ))),
+    }
+}
+
+pub(in super::super) fn eval_bitwise_not_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    match iter.next().unwrap() {
+        StoredValue::Null => Ok(StoredValue::Null),
+        StoredValue::Int32(value) => Ok(StoredValue::Int32(!value)),
+        StoredValue::Int64(value) => Ok(StoredValue::Int64(!value)),
+        other => Err(Error::Other(format!(
+            "DB9 bitwise NOT not supported for {}",
+            other.kind_name()
+        ))),
+    }
+}
+
+pub(in super::super) fn eval_trunc_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 or 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let precision = match iter.next() {
+        None => 0,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Int32(value)) => value,
+        Some(StoredValue::Int64(value)) => value as i32,
+        Some(_) => return Ok(StoredValue::Null),
+    };
+
+    match value {
+        StoredValue::Float64(value) => {
+            let factor = 10_f64.powi(precision);
+            Ok(StoredValue::Float64((value * factor).trunc() / factor))
+        }
+        StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
+        StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+pub(in super::super) fn eval_float64_unary_math_function<F>(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    f: F,
+) -> Result<StoredValue>
+where
+    F: FnOnce(f64) -> f64,
+{
+    eval_unary_function(function_name, args, |value| {
+        match numeric_value_as_f64(value)? {
+            Some(value) => Ok(StoredValue::Float64(f(value))),
+            None => Ok(StoredValue::Null),
+        }
+    })
+}
+
+pub(in super::super) fn pg_like_cbrt(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value.signum() * ((value.abs().ln() / 3.0).exp())
+    }
+}
+
+pub(in super::super) fn eval_power_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let base = numeric_value_as_f64(iter.next().unwrap())?;
+    let exponent = numeric_value_as_f64(iter.next().unwrap())?;
+    match (base, exponent) {
+        (Some(base), Some(exponent)) => Ok(StoredValue::Float64(base.powf(exponent))),
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+pub(in super::super) fn eval_mod_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    match (left, right) {
+        (StoredValue::Int32(_), StoredValue::Int32(0))
+        | (StoredValue::Int64(_), StoredValue::Int64(0))
+        | (StoredValue::Float64(_), StoredValue::Float64(0.0)) => {
+            Err(Error::Other("division by zero".to_owned()))
+        }
+        (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => {
+            Ok(StoredValue::Int32(left % right))
+        }
+        (StoredValue::Int64(left), StoredValue::Int64(right)) if right != 0 => {
+            Ok(StoredValue::Int64(left % right))
+        }
+        (StoredValue::Float64(left), StoredValue::Float64(right)) => {
+            Ok(StoredValue::Float64(left % right))
+        }
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+pub(in super::super) fn eval_sign_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    match args.into_iter().next().unwrap() {
+        StoredValue::Int32(value) => Ok(StoredValue::Float64(match value.cmp(&0) {
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+        })),
+        StoredValue::Int64(value) => Ok(StoredValue::Float64(match value.cmp(&0) {
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+        })),
+        StoredValue::Float64(value) => Ok(StoredValue::Float64(if value > 0.0 {
+            1.0
+        } else if value < 0.0 {
+            -1.0
+        } else {
+            0.0
+        })),
+        StoredValue::Numeric(value) => {
+            let sign = if stored_decimal_is_zero(&value) {
+                "0"
+            } else if value.negative {
+                "-1"
+            } else {
+                "1"
+            };
+            Ok(StoredValue::Numeric(parse_stored_decimal(sign)?))
+        }
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+pub(in super::super) fn eval_atan2_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let y = numeric_value_as_f64(iter.next().unwrap())?;
+    let x = numeric_value_as_f64(iter.next().unwrap())?;
+    match (y, x) {
+        (Some(y), Some(x)) => Ok(StoredValue::Float64(y.atan2(x))),
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+pub(in super::super) fn eval_hashtext_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| {
+        let text = match value {
+            StoredValue::Text(text) => text,
+            StoredValue::Null => return Ok(StoredValue::Null),
+            _ => return Ok(StoredValue::Null),
+        };
+        Ok(StoredValue::Int32(pg_hash_bytes(text.as_bytes()) as i32))
+    })
+}
+
+pub(in super::super) fn pg_hash_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(4);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(6);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(8);
+    *b = b.wrapping_add(*a);
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(16);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(19);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(4);
+    *b = b.wrapping_add(*a);
+}
+
+pub(in super::super) fn pg_hash_final(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(14));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(11));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(25));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(16));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(4));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(14));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(24));
+}
+
+pub(in super::super) fn pg_hash_bytes(bytes: &[u8]) -> u32 {
+    let len = bytes.len() as u32;
+    let mut a = 0x9e37_79b9_u32.wrapping_add(len).wrapping_add(3_923_095);
+    let mut b = a;
+    let mut c = a;
+    let mut offset = 0usize;
+    let mut remaining = bytes.len();
+
+    while remaining >= 12 {
+        a = a.wrapping_add(u32::from_le_bytes(
+            bytes[offset..offset + 4].try_into().unwrap(),
+        ));
+        b = b.wrapping_add(u32::from_le_bytes(
+            bytes[offset + 4..offset + 8].try_into().unwrap(),
+        ));
+        c = c.wrapping_add(u32::from_le_bytes(
+            bytes[offset + 8..offset + 12].try_into().unwrap(),
+        ));
+        pg_hash_mix(&mut a, &mut b, &mut c);
+        offset += 12;
+        remaining -= 12;
+    }
+
+    let tail = &bytes[offset..];
+    if remaining == 11 {
+        c = c.wrapping_add((tail[10] as u32) << 24);
+    }
+    if remaining >= 10 {
+        c = c.wrapping_add((tail[9] as u32) << 16);
+    }
+    if remaining >= 9 {
+        c = c.wrapping_add((tail[8] as u32) << 8);
+    }
+    if remaining >= 8 {
+        b = b.wrapping_add((tail[7] as u32) << 24);
+    }
+    if remaining >= 7 {
+        b = b.wrapping_add((tail[6] as u32) << 16);
+    }
+    if remaining >= 6 {
+        b = b.wrapping_add((tail[5] as u32) << 8);
+    }
+    if remaining >= 5 {
+        b = b.wrapping_add(tail[4] as u32);
+    }
+    if remaining >= 4 {
+        a = a.wrapping_add((tail[3] as u32) << 24);
+    }
+    if remaining >= 3 {
+        a = a.wrapping_add((tail[2] as u32) << 16);
+    }
+    if remaining >= 2 {
+        a = a.wrapping_add((tail[1] as u32) << 8);
+    }
+    if remaining >= 1 {
+        a = a.wrapping_add(tail[0] as u32);
+    }
+
+    pg_hash_final(&mut a, &mut b, &mut c);
+    c
+}
+
+pub(in super::super) fn eval_width_bucket_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 4 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 4 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let operand = numeric_value_as_f64_strict(function_name, "operand", iter.next().unwrap())?;
+    let low = numeric_value_as_f64_strict(function_name, "lower_bound", iter.next().unwrap())?;
+    let high = numeric_value_as_f64_strict(function_name, "upper_bound", iter.next().unwrap())?;
+    let count = integer_value_as_i32(function_name, "count", iter.next().unwrap())?;
+    let (Some(operand), Some(low), Some(high), Some(count)) = (operand, low, high, count) else {
+        return Ok(StoredValue::Null);
+    };
+
+    if !operand.is_finite() || !low.is_finite() || !high.is_finite() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' arguments must be finite",
+            function_name
+        )));
+    }
+    if count <= 0 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' count must be greater than zero",
+            function_name
+        )));
+    }
+    if low == high {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' lower_bound and upper_bound must not be equal",
+            function_name
+        )));
+    }
+
+    let count_f64 = f64::from(count);
+    let bucket = if low < high {
+        if operand < low {
+            0
+        } else if operand >= high {
+            count + 1
+        } else {
+            ((operand - low) * count_f64 / (high - low)).floor() as i32 + 1
+        }
+    } else if operand > low {
+        0
+    } else if operand <= high {
+        count + 1
+    } else {
+        ((low - operand) * count_f64 / (low - high)).floor() as i32 + 1
+    };
+
+    Ok(StoredValue::Int32(bucket))
+}
+
+pub(in super::super) fn eval_pi_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if !args.is_empty() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 0 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+    Ok(StoredValue::Float64(std::f64::consts::PI))
+}
+
+pub(in super::super) fn eval_round_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 or 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let precision = match iter.next() {
+        None => 0,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Int32(value)) => value,
+        Some(StoredValue::Int64(value)) => value as i32,
+        Some(_) => return Ok(StoredValue::Null),
+    };
+
+    match value {
+        StoredValue::Float64(value) => {
+            let factor = 10_f64.powi(precision);
+            Ok(StoredValue::Float64((value * factor).round() / factor))
+        }
+        StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
+        StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+        _ => Ok(StoredValue::Null),
+    }
+}

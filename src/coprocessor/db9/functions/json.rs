@@ -1,0 +1,1794 @@
+use super::super::*;
+
+pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json::Value {
+    match value {
+        StoredValue::Null => serde_json::Value::Null,
+        StoredValue::Boolean(value) => serde_json::Value::Bool(*value),
+        StoredValue::Int32(value) => serde_json::Value::Number(serde_json::Number::from(*value)),
+        StoredValue::Int64(value) => serde_json::Value::Number(serde_json::Number::from(*value)),
+        StoredValue::Float64(value) => serde_json::Number::from_f64(*value)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        StoredValue::Text(value) => serde_json::Value::String(value.clone()),
+        StoredValue::Json(value) | StoredValue::Jsonb(value) => {
+            serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.clone()))
+        }
+        StoredValue::Array(values) => {
+            serde_json::Value::Array(values.iter().map(stored_value_to_json).collect())
+        }
+        StoredValue::Timestamp(value) => {
+            serde_json::Value::Number(serde_json::Number::from(*value))
+        }
+        StoredValue::Uuid(bytes) => {
+            serde_json::Value::String(uuid::Uuid::from_bytes(*bytes).to_string())
+        }
+        StoredValue::Bytes(value) => {
+            serde_json::Value::String(format!("\\x{}", hex::encode(value)))
+        }
+        StoredValue::Interval(value) => serde_json::Value::String(stored_interval_to_string(value)),
+        StoredValue::Vector(values) => serde_json::Value::Array(
+            values
+                .iter()
+                .filter_map(|value| serde_json::Number::from_f64(*value))
+                .map(serde_json::Value::Number)
+                .collect(),
+        ),
+        StoredValue::Time(value) => serde_json::Value::Number(serde_json::Number::from(*value)),
+        StoredValue::Date(value) => serde_json::Value::String(stored_date_to_string(*value)),
+        StoredValue::Numeric(value) => {
+            let rendered = stored_decimal_to_string(value);
+            if let Ok(parsed) = rendered.parse::<i64>() {
+                return serde_json::Value::Number(serde_json::Number::from(parsed));
+            }
+            if let Ok(parsed) = rendered.parse::<u64>() {
+                return serde_json::Value::Number(serde_json::Number::from(parsed));
+            }
+            if let Ok(parsed) = rendered.parse::<f64>() {
+                if let Some(number) = serde_json::Number::from_f64(parsed) {
+                    return serde_json::Value::Number(number);
+                }
+            }
+            serde_json::Value::String(rendered)
+        }
+        StoredValue::Tsvector(value) | StoredValue::Tsquery(value) => {
+            serde_json::Value::String(value.clone())
+        }
+    }
+}
+
+pub(in super::super) fn render_json_text_pg_from_stored_value(value: &StoredValue) -> String {
+    match value {
+        StoredValue::Json(value) => value.clone(),
+        StoredValue::Jsonb(value) => format_jsonb_pg_str(value),
+        StoredValue::Array(values) => render_json_text_pg_array(values),
+        other => stored_value_to_json(other).to_string(),
+    }
+}
+
+pub(in super::super) fn render_json_text_pg_array(values: &[StoredValue]) -> String {
+    let rendered: Vec<String> = values
+        .iter()
+        .map(render_json_text_pg_from_stored_value)
+        .collect();
+    format!("[{}]", rendered.join(", "))
+}
+
+fn stored_interval_to_string(interval: &StoredIntervalValue) -> String {
+    let mut parts = Vec::new();
+    if interval.months != 0 {
+        let years = interval.months / 12;
+        let months = interval.months % 12;
+        if years != 0 {
+            parts.push(format!(
+                "{} year{}",
+                years,
+                if years.abs() != 1 { "s" } else { "" }
+            ));
+        }
+        if months != 0 {
+            parts.push(format!(
+                "{} mon{}",
+                months,
+                if months.abs() != 1 { "s" } else { "" }
+            ));
+        }
+    }
+
+    let days = interval.millis / (1000 * 60 * 60 * 24);
+    let remaining = interval.millis % (1000 * 60 * 60 * 24);
+    if days != 0 {
+        parts.push(format!(
+            "{} day{}",
+            days,
+            if days.abs() != 1 { "s" } else { "" }
+        ));
+    }
+    if remaining != 0 || parts.is_empty() {
+        let negative = remaining < 0;
+        let abs_remaining = remaining.unsigned_abs();
+        let hours = abs_remaining / (1000_u64 * 60 * 60);
+        let mins = (abs_remaining % (1000_u64 * 60 * 60)) / (1000_u64 * 60);
+        let secs = (abs_remaining % (1000_u64 * 60)) / 1000_u64;
+        let millis = abs_remaining % 1000_u64;
+        let sign = if negative { "-" } else { "" };
+        if millis == 0 {
+            parts.push(format!("{sign}{hours:02}:{mins:02}:{secs:02}"));
+        } else {
+            let mut fraction = format!("{millis:03}");
+            while fraction.ends_with('0') {
+                fraction.pop();
+            }
+            parts.push(format!("{sign}{hours:02}:{mins:02}:{secs:02}.{fraction}"));
+        }
+    }
+
+    parts.join(" ")
+}
+
+fn stored_date_to_string(days: i32) -> String {
+    let epoch =
+        chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("unix epoch date should always exist");
+    epoch
+        .checked_add_signed(chrono::Duration::days(i64::from(days)))
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| days.to_string())
+}
+
+pub(in super::super) fn format_jsonb_pg(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    write_jsonb_pg(&mut out, value);
+    out
+}
+
+pub(in super::super) fn format_jsonb_pg_str(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(value) => format_jsonb_pg(&value),
+        Err(_) => raw.to_owned(),
+    }
+}
+
+pub(in super::super) fn sorted_jsonb_object_items(
+    values: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<(&String, &serde_json::Value)> {
+    use std::cmp::Ordering;
+
+    let mut items: Vec<(&String, &serde_json::Value)> = values.iter().collect();
+    items.sort_by(
+        |(left_key, _), (right_key, _)| match left_key.len().cmp(&right_key.len()) {
+            Ordering::Equal => left_key.cmp(right_key),
+            other => other,
+        },
+    );
+    items
+}
+
+pub(in super::super) fn write_jsonb_pg(out: &mut String, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        serde_json::Value::Number(value) => out.push_str(&value.to_string()),
+        serde_json::Value::String(value) => {
+            if let Ok(escaped) = serde_json::to_string(value) {
+                out.push_str(&escaped);
+            } else {
+                out.push_str("\"\"");
+            }
+        }
+        serde_json::Value::Array(values) => {
+            out.push('[');
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_jsonb_pg(out, item);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(values) => {
+            use std::cmp::Ordering;
+
+            let mut items: Vec<(&String, &serde_json::Value)> = values.iter().collect();
+            items.sort_by(|(left_key, _), (right_key, _)| {
+                match left_key.len().cmp(&right_key.len()) {
+                    Ordering::Equal => left_key.cmp(right_key),
+                    other => other,
+                }
+            });
+
+            out.push('{');
+            for (index, (key, value)) in items.into_iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(escaped_key) = serde_json::to_string(key) {
+                    out.push_str(&escaped_key);
+                } else {
+                    out.push_str("\"\"");
+                }
+                out.push_str(": ");
+                write_jsonb_pg(out, value);
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub(in super::super) fn format_jsonb_pretty_pg(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    write_jsonb_pretty_pg(&mut out, value, 0);
+    out
+}
+
+pub(in super::super) fn write_jsonb_pretty_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("    ");
+    }
+}
+
+pub(in super::super) fn write_jsonb_pretty_pg(
+    out: &mut String,
+    value: &serde_json::Value,
+    depth: usize,
+) {
+    match value {
+        serde_json::Value::Array(values) => {
+            if values.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+
+            out.push_str("[\n");
+            for (index, item) in values.iter().enumerate() {
+                write_jsonb_pretty_indent(out, depth + 1);
+                write_jsonb_pretty_pg(out, item, depth + 1);
+                if index + 1 < values.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            write_jsonb_pretty_indent(out, depth);
+            out.push(']');
+        }
+        serde_json::Value::Object(values) => {
+            if values.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+
+            out.push_str("{\n");
+            let items = sorted_jsonb_object_items(values);
+            for (index, (key, value)) in items.iter().enumerate() {
+                write_jsonb_pretty_indent(out, depth + 1);
+                if let Ok(escaped_key) = serde_json::to_string(key) {
+                    out.push_str(&escaped_key);
+                } else {
+                    out.push_str("\"\"");
+                }
+                out.push_str(": ");
+                write_jsonb_pretty_pg(out, value, depth + 1);
+                if index + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            write_jsonb_pretty_indent(out, depth);
+            out.push('}');
+        }
+        _ => write_jsonb_pg(out, value),
+    }
+}
+
+pub(in super::super) fn jsonb_contains(
+    container: &serde_json::Value,
+    containee: &serde_json::Value,
+) -> bool {
+    match (container, containee) {
+        (serde_json::Value::Object(container_obj), serde_json::Value::Object(containee_obj)) => {
+            containee_obj.iter().all(|(key, containee_value)| {
+                container_obj
+                    .get(key)
+                    .is_some_and(|container_value| jsonb_contains(container_value, containee_value))
+            })
+        }
+        (serde_json::Value::Array(container_arr), serde_json::Value::Array(containee_arr)) => {
+            containee_arr.iter().all(|containee_elem| {
+                container_arr
+                    .iter()
+                    .any(|container_elem| jsonb_contains(container_elem, containee_elem))
+            })
+        }
+        _ => jsonb_scalar_eq(container, containee),
+    }
+}
+
+pub(in super::super) fn jsonb_exists(json: &serde_json::Value, key: &str) -> bool {
+    match json {
+        serde_json::Value::Object(values) => values.contains_key(key),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .any(|value| matches!(value, serde_json::Value::String(candidate) if candidate == key)),
+        _ => false,
+    }
+}
+
+pub(in super::super) fn jsonb_exists_any<'a, I>(json: &serde_json::Value, keys: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    match json {
+        serde_json::Value::Object(values) => keys.into_iter().any(|key| values.contains_key(key)),
+        serde_json::Value::Array(values) => keys.into_iter().any(|key| {
+            values.iter().any(
+                |value| matches!(value, serde_json::Value::String(candidate) if candidate == key),
+            )
+        }),
+        _ => false,
+    }
+}
+
+pub(in super::super) fn jsonb_exists_all<'a, I>(json: &serde_json::Value, keys: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    match json {
+        serde_json::Value::Object(values) => keys.into_iter().all(|key| values.contains_key(key)),
+        serde_json::Value::Array(values) => keys.into_iter().all(|key| {
+            values.iter().any(
+                |value| matches!(value, serde_json::Value::String(candidate) if candidate == key),
+            )
+        }),
+        _ => false,
+    }
+}
+
+pub(in super::super) fn jsonb_scalar_eq(
+    left: &serde_json::Value,
+    right: &serde_json::Value,
+) -> bool {
+    match (left, right) {
+        (serde_json::Value::Number(left), serde_json::Value::Number(right)) => {
+            json_number_eq(left, right)
+        }
+        _ => left == right,
+    }
+}
+
+pub(in super::super) fn json_number_eq(
+    left: &serde_json::Number,
+    right: &serde_json::Number,
+) -> bool {
+    if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
+        return left == right;
+    }
+    if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
+        return left == right;
+    }
+    if let (Some(left), Some(right)) = (left.as_i64(), right.as_u64()) {
+        return left >= 0 && (left as u64) == right;
+    }
+    if let (Some(left), Some(right)) = (left.as_u64(), right.as_i64()) {
+        return right >= 0 && left == (right as u64);
+    }
+
+    let (Some(left_f64), Some(right_f64)) = (left.as_f64(), right.as_f64()) else {
+        return false;
+    };
+
+    if let Some(value) = left.as_i64() {
+        return json_float_equals_i64(right_f64, value);
+    }
+    if let Some(value) = right.as_i64() {
+        return json_float_equals_i64(left_f64, value);
+    }
+    if let Some(value) = left.as_u64() {
+        return json_float_equals_u64(right_f64, value);
+    }
+    if let Some(value) = right.as_u64() {
+        return json_float_equals_u64(left_f64, value);
+    }
+
+    left_f64 == right_f64
+}
+
+pub(in super::super) fn json_float_equals_i64(value: f64, int_value: i64) -> bool {
+    if !value.is_finite() || value.fract() != 0.0 {
+        return false;
+    }
+    if value < (i64::MIN as f64) || value > (i64::MAX as f64) {
+        return false;
+    }
+    (value as i64) == int_value
+}
+
+pub(in super::super) fn json_float_equals_u64(value: f64, int_value: u64) -> bool {
+    if !value.is_finite() || value.fract() != 0.0 {
+        return false;
+    }
+    if value < 0.0 || value > (u64::MAX as f64) {
+        return false;
+    }
+    (value as u64) == int_value
+}
+
+pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<String>> {
+    let trimmed = value.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(inner
+            .split(',')
+            .map(|part| part.trim().trim_matches('"').to_owned())
+            .collect());
+    }
+    Ok(vec![trimmed.to_owned()])
+}
+
+pub(in super::super) fn json_path_from_stored_value(path: &StoredValue) -> Result<Vec<String>> {
+    match path {
+        StoredValue::Array(values) => values
+            .iter()
+            .map(|value| match value {
+                StoredValue::Text(value) => Ok(value.clone()),
+                other => stored_value_to_string(other),
+            })
+            .collect(),
+        StoredValue::Text(value) => parse_pg_text_array_literal(value),
+        StoredValue::Null => Ok(Vec::new()),
+        other => Err(Error::Other(format!(
+            "DB9 JSON path must be text[] or array literal, got {}",
+            other.kind_name()
+        ))),
+    }
+}
+
+pub(in super::super) fn json_get_path<'a>(
+    mut current: &'a serde_json::Value,
+    path: &[String],
+) -> Option<&'a serde_json::Value> {
+    for key in path {
+        match current {
+            serde_json::Value::Object(values) => current = values.get(key)?,
+            serde_json::Value::Array(values) => {
+                let index: i64 = key.parse().ok()?;
+                let index = if index < 0 {
+                    (values.len() as i64 + index) as usize
+                } else {
+                    index as usize
+                };
+                current = values.get(index)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+pub(in super::super) fn json_delete_path(current: &mut serde_json::Value, path: &[String]) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    if path.len() == 1 {
+        let key = &path[0];
+        match current {
+            serde_json::Value::Object(values) => values.remove(key).is_some(),
+            serde_json::Value::Array(values) => {
+                if let Ok(index) = key.parse::<i64>() {
+                    let index = if index < 0 {
+                        values.len() as i64 + index
+                    } else {
+                        index
+                    };
+                    if index >= 0 && (index as usize) < values.len() {
+                        values.remove(index as usize);
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    } else {
+        let key = &path[0];
+        match current {
+            serde_json::Value::Object(values) => values
+                .get_mut(key)
+                .is_some_and(|child| json_delete_path(child, &path[1..])),
+            serde_json::Value::Array(values) => {
+                let Ok(index) = key.parse::<i64>() else {
+                    return false;
+                };
+                let index = if index < 0 {
+                    values.len() as i64 + index
+                } else {
+                    index
+                };
+                if index >= 0 && (index as usize) < values.len() {
+                    json_delete_path(&mut values[index as usize], &path[1..])
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(in super::super) fn json_text_output(
+    value: &serde_json::Value,
+    jsonb_text: bool,
+) -> StoredValue {
+    match value {
+        serde_json::Value::Null => StoredValue::Null,
+        serde_json::Value::String(value) => StoredValue::Text(value.clone()),
+        other => StoredValue::Text(if jsonb_text {
+            format_jsonb_pg(other)
+        } else {
+            other.to_string()
+        }),
+    }
+}
+
+pub(in super::super) fn eval_json_access_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    operator: InternalJsonAccessOp,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    let (json_str, jsonb_input) = match left {
+        StoredValue::Text(value) | StoredValue::Json(value) => (value, false),
+        StoredValue::Jsonb(value) => (value, true),
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb input, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+
+    match operator {
+        InternalJsonAccessOp::HashArrow
+        | InternalJsonAccessOp::HashLongArrow
+        | InternalJsonAccessOp::HashMinus => {
+            let path = json_path_from_stored_value(&right)?;
+            match operator {
+                InternalJsonAccessOp::HashArrow => Ok(match json_get_path(&json_value, &path) {
+                    Some(value) => {
+                        if jsonb_input {
+                            StoredValue::Jsonb(value.to_string())
+                        } else {
+                            StoredValue::Json(value.to_string())
+                        }
+                    }
+                    None => StoredValue::Null,
+                }),
+                InternalJsonAccessOp::HashLongArrow => {
+                    Ok(match json_get_path(&json_value, &path) {
+                        Some(value) => json_text_output(value, jsonb_input),
+                        None => StoredValue::Null,
+                    })
+                }
+                InternalJsonAccessOp::HashMinus => {
+                    json_delete_path(&mut json_value, &path);
+                    Ok(StoredValue::Jsonb(json_value.to_string()))
+                }
+                _ => unreachable!(),
+            }
+        }
+        InternalJsonAccessOp::Arrow | InternalJsonAccessOp::LongArrow => {
+            if right.is_null() {
+                return Ok(StoredValue::Null);
+            }
+
+            let accessed = match right {
+                StoredValue::Text(key) => json_value.get(&key),
+                StoredValue::Int32(index) => {
+                    if let Some(values) = json_value.as_array() {
+                        let index = if index < 0 {
+                            (values.len() as i32 + index) as usize
+                        } else {
+                            index as usize
+                        };
+                        values.get(index)
+                    } else {
+                        None
+                    }
+                }
+                StoredValue::Int64(index) => {
+                    if let Some(values) = json_value.as_array() {
+                        let index = if index < 0 {
+                            (values.len() as i64 + index) as usize
+                        } else {
+                            index as usize
+                        };
+                        values.get(index)
+                    } else {
+                        None
+                    }
+                }
+                other => {
+                    return Err(Error::Other(format!(
+                        "DB9 function '{}' JSON key must be text or integer, got {}",
+                        function_name,
+                        other.kind_name()
+                    )));
+                }
+            };
+
+            match accessed {
+                None => Ok(StoredValue::Null),
+                Some(value) => match operator {
+                    InternalJsonAccessOp::Arrow => Ok(if jsonb_input {
+                        StoredValue::Jsonb(value.to_string())
+                    } else {
+                        StoredValue::Json(value.to_string())
+                    }),
+                    InternalJsonAccessOp::LongArrow => Ok(json_text_output(value, jsonb_input)),
+                    _ => unreachable!(),
+                },
+            }
+        }
+    }
+}
+
+pub(in super::super) fn eval_json_contains_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    contained_by: bool,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    if let (StoredValue::Array(left_values), StoredValue::Array(right_values)) = (&left, &right) {
+        let (container, containee) = if contained_by {
+            (right_values, left_values)
+        } else {
+            (left_values, right_values)
+        };
+        for candidate in containee {
+            let mut found = false;
+            for value in container.iter() {
+                if matches!(values_equal(value, candidate)?, Some(true)) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(StoredValue::Boolean(false));
+            }
+        }
+        return Ok(StoredValue::Boolean(true));
+    }
+
+    let parse_json = |value: StoredValue| -> Result<serde_json::Value> {
+        let raw = match value {
+            StoredValue::Text(value) | StoredValue::Json(value) | StoredValue::Jsonb(value) => {
+                value
+            }
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 function '{}' requires json/jsonb input, got {}",
+                    function_name,
+                    other.kind_name()
+                )));
+            }
+        };
+        serde_json::from_str(&raw).map_err(|err| {
+            Error::Other(format!(
+                "DB9 function '{}' received invalid JSON input: {err}",
+                function_name
+            ))
+        })
+    };
+
+    let left_json = parse_json(left)?;
+    let right_json = parse_json(right)?;
+    let result = if contained_by {
+        jsonb_contains(&right_json, &left_json)
+    } else {
+        jsonb_contains(&left_json, &right_json)
+    };
+    Ok(StoredValue::Boolean(result))
+}
+
+pub(in super::super) fn eval_json_array_length_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let json_str = match args.into_iter().next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => value,
+        Some(StoredValue::Null) | None => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+    match json_value {
+        serde_json::Value::Array(values) => Ok(StoredValue::Int32(values.len() as i32)),
+        _ => Err(Error::Other(format!(
+            "DB9 function '{}' cannot get array length of a non-array",
+            function_name
+        ))),
+    }
+}
+
+pub(in super::super) fn eval_json_typeof_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let json_str = match args.into_iter().next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => value,
+        Some(StoredValue::Null) | None => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+    let type_name = match json_value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    };
+    Ok(StoredValue::Text(type_name.to_owned()))
+}
+
+pub(in super::super) fn eval_json_build_object_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    jsonb_output: bool,
+) -> Result<StoredValue> {
+    if !args.len().is_multiple_of(2) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' argument list must have even number of elements",
+            function_name
+        )));
+    }
+
+    let mut object = serde_json::Map::new();
+    let mut json_pairs = Vec::with_capacity(args.len() / 2);
+    for (index, chunk) in args.chunks(2).enumerate() {
+        if matches!(chunk[0], StoredValue::Null) {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' argument {}: key must not be null",
+                function_name,
+                index * 2 + 1
+            )));
+        }
+
+        let key = match &chunk[0] {
+            StoredValue::Text(value) => value.clone(),
+            other => stored_value_to_string(other)?,
+        };
+        let value = stored_value_to_json(&chunk[1]);
+        if jsonb_output {
+            object.insert(key, value);
+        } else {
+            json_pairs.push(format!(
+                "{} : {}",
+                serde_json::Value::String(key),
+                render_json_text_pg_from_stored_value(&chunk[1])
+            ));
+        }
+    }
+
+    if jsonb_output {
+        Ok(StoredValue::Jsonb(
+            serde_json::Value::Object(object).to_string(),
+        ))
+    } else {
+        Ok(StoredValue::Json(format!("{{{}}}", json_pairs.join(", "))))
+    }
+}
+
+pub(in super::super) fn eval_json_build_array_function(
+    _function_name: &str,
+    args: Vec<StoredValue>,
+    jsonb_output: bool,
+) -> Result<StoredValue> {
+    Ok(if jsonb_output {
+        let values = args
+            .into_iter()
+            .map(|value| stored_value_to_json(&value))
+            .collect();
+        StoredValue::Jsonb(serde_json::Value::Array(values).to_string())
+    } else {
+        StoredValue::Json(render_json_text_pg_array(&args))
+    })
+}
+
+fn json_object_value_text(value: &StoredValue) -> Result<Option<String>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Text(value) => Ok(Some(value.clone())),
+        other => Ok(Some(stored_value_to_string(other)?)),
+    }
+}
+
+fn json_object_pairs_from_single_array(
+    values: &[StoredValue],
+) -> Result<Vec<(String, Option<String>)>> {
+    if values
+        .iter()
+        .any(|value| matches!(value, StoredValue::Array(_)))
+    {
+        let mut pairs = Vec::with_capacity(values.len());
+        for row in values {
+            let StoredValue::Array(columns) = row else {
+                return Err(Error::Other("array must have two columns".to_owned()));
+            };
+            if columns.len() != 2
+                || columns
+                    .iter()
+                    .any(|value| matches!(value, StoredValue::Array(_)))
+            {
+                return Err(Error::Other("array must have two columns".to_owned()));
+            }
+            let key = match &columns[0] {
+                StoredValue::Null => {
+                    return Err(Error::Other(
+                        "null value not allowed for object key".to_owned(),
+                    ));
+                }
+                StoredValue::Text(value) => value.clone(),
+                other => stored_value_to_string(other)?,
+            };
+            pairs.push((key, json_object_value_text(&columns[1])?));
+        }
+        return Ok(pairs);
+    }
+
+    if !values.len().is_multiple_of(2) {
+        return Err(Error::Other(
+            "array must have even number of elements".to_owned(),
+        ));
+    }
+
+    let mut pairs = Vec::with_capacity(values.len() / 2);
+    for chunk in values.chunks(2) {
+        let key = match &chunk[0] {
+            StoredValue::Null => {
+                return Err(Error::Other(
+                    "null value not allowed for object key".to_owned(),
+                ));
+            }
+            StoredValue::Text(value) => value.clone(),
+            other => stored_value_to_string(other)?,
+        };
+        pairs.push((key, json_object_value_text(&chunk[1])?));
+    }
+    Ok(pairs)
+}
+
+fn json_object_pairs_from_two_arrays(
+    keys: &[StoredValue],
+    values: &[StoredValue],
+) -> Result<Vec<(String, Option<String>)>> {
+    if keys.len() != values.len() {
+        return Err(Error::Other("mismatched array dimensions".to_owned()));
+    }
+    if keys
+        .iter()
+        .any(|value| matches!(value, StoredValue::Array(_)))
+        || values
+            .iter()
+            .any(|value| matches!(value, StoredValue::Array(_)))
+    {
+        return Err(Error::Other("wrong number of array subscripts".to_owned()));
+    }
+
+    let mut pairs = Vec::with_capacity(keys.len());
+    for (key, value) in keys.iter().zip(values.iter()) {
+        let key = match key {
+            StoredValue::Null => {
+                return Err(Error::Other(
+                    "null value not allowed for object key".to_owned(),
+                ));
+            }
+            StoredValue::Text(value) => value.clone(),
+            other => stored_value_to_string(other)?,
+        };
+        pairs.push((key, json_object_value_text(value)?));
+    }
+    Ok(pairs)
+}
+
+fn build_json_object_value(pairs: &[(String, Option<String>)], jsonb_output: bool) -> StoredValue {
+    if jsonb_output {
+        let mut object = serde_json::Map::new();
+        for (key, value) in pairs {
+            object.insert(
+                key.clone(),
+                match value {
+                    Some(value) => serde_json::Value::String(value.clone()),
+                    None => serde_json::Value::Null,
+                },
+            );
+        }
+        StoredValue::Jsonb(serde_json::Value::Object(object).to_string())
+    } else {
+        let rendered: Vec<String> = pairs
+            .iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    Some(value) => serde_json::Value::String(value.clone()).to_string(),
+                    None => "null".to_owned(),
+                };
+                format!("{} : {}", serde_json::Value::String(key.clone()), value)
+            })
+            .collect();
+        StoredValue::Json(format!("{{{}}}", rendered.join(", ")))
+    }
+}
+
+pub(in super::super) fn eval_json_object_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    jsonb_output: bool,
+) -> Result<StoredValue> {
+    let pairs = match args.as_slice() {
+        [StoredValue::Null] => return Ok(StoredValue::Null),
+        [StoredValue::Array(values)] => json_object_pairs_from_single_array(values)?,
+        [StoredValue::Array(keys), StoredValue::Array(values)] => {
+            json_object_pairs_from_two_arrays(keys, values)?
+        }
+        [StoredValue::Null, _] | [_, StoredValue::Null] => return Ok(StoredValue::Null),
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires text[] arguments",
+                function_name
+            )));
+        }
+    };
+    Ok(build_json_object_value(&pairs, jsonb_output))
+}
+
+pub(in super::super) fn eval_json_extract_path_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    jsonb_output: bool,
+) -> Result<StoredValue> {
+    let mut iter = args.into_iter();
+    let json_str = match iter.next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => value,
+        Some(StoredValue::Null) | None => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+
+    for path_part in iter {
+        let key = match path_part {
+            StoredValue::Text(value) => value,
+            other => stored_value_to_string(&other)?,
+        };
+        json_value = match json_value.get(&key) {
+            Some(value) => value.clone(),
+            None => return Ok(StoredValue::Null),
+        };
+    }
+
+    Ok(if jsonb_output {
+        StoredValue::Jsonb(json_value.to_string())
+    } else {
+        StoredValue::Json(json_value.to_string())
+    })
+}
+
+pub(in super::super) fn eval_json_extract_path_text_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    jsonb_text: bool,
+) -> Result<StoredValue> {
+    let mut iter = args.into_iter();
+    let json_str = match iter.next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => value,
+        Some(StoredValue::Null) | None => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+
+    for path_part in iter {
+        let key = match path_part {
+            StoredValue::Text(value) => value,
+            other => stored_value_to_string(&other)?,
+        };
+        json_value = match json_value.get(&key) {
+            Some(value) => value.clone(),
+            None => return Ok(StoredValue::Null),
+        };
+    }
+
+    Ok(json_text_output(&json_value, jsonb_text))
+}
+
+pub(in super::super) fn eval_json_pretty_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let json_str = match args.into_iter().next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => value,
+        Some(StoredValue::Null) | None => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+    Ok(StoredValue::Text(format_jsonb_pretty_pg(&json_value)))
+}
+
+fn strip_json_nulls(json_value: &mut serde_json::Value, strip_in_arrays: bool) {
+    match json_value {
+        serde_json::Value::Object(values) => {
+            for value in values.values_mut() {
+                strip_json_nulls(value, strip_in_arrays);
+            }
+            values.retain(|_, value| !value.is_null());
+        }
+        serde_json::Value::Array(values) => {
+            for value in values.iter_mut() {
+                strip_json_nulls(value, strip_in_arrays);
+            }
+            if strip_in_arrays {
+                values.retain(|value| !value.is_null());
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(in super::super) fn eval_jsonb_strip_nulls_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let mut iter = args.into_iter();
+    let json_str = match iter.next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => value,
+        Some(StoredValue::Null) | None => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let strip_in_arrays = match iter.next() {
+        Some(StoredValue::Boolean(value)) => value,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        None => false,
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires boolean second argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+    strip_json_nulls(&mut json_value, strip_in_arrays);
+    Ok(StoredValue::Jsonb(json_value.to_string()))
+}
+
+pub(in super::super) fn eval_to_json_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    jsonb_output: bool,
+) -> Result<StoredValue> {
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let rendered = stored_value_to_json(&args[0]).to_string();
+    Ok(if jsonb_output {
+        StoredValue::Jsonb(rendered)
+    } else {
+        StoredValue::Json(rendered)
+    })
+}
+
+pub(in super::super) fn eval_row_to_json_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 1 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 1 arg, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    match &args[0] {
+        StoredValue::Null => Ok(StoredValue::Null),
+        StoredValue::Array(values) => {
+            let mut object = serde_json::Map::new();
+            for (index, value) in values.iter().enumerate() {
+                object.insert(format!("f{}", index + 1), stored_value_to_json(value));
+            }
+            Ok(StoredValue::Json(
+                serde_json::Value::Object(object).to_string(),
+            ))
+        }
+        other => Ok(StoredValue::Json(stored_value_to_json(other).to_string())),
+    }
+}
+
+pub(in super::super) fn parse_jsonb_set_text_path(path: &str) -> Result<Vec<StoredValue>> {
+    let mut path = path.trim();
+    if path.len() >= 2 && path.starts_with('\'') && path.ends_with('\'') {
+        path = &path[1..path.len() - 1];
+    }
+    if !path.starts_with('{') || !path.ends_with('}') {
+        return Err(Error::Other("invalid text[] path literal".to_owned()));
+    }
+
+    let inner = &path[1..path.len() - 1];
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut elements = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escape_next = false;
+
+    for ch in inner.chars() {
+        if escape_next {
+            current.push(ch);
+            escape_next = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                current.push(ch);
+                escape_next = true;
+            }
+            '"' => {
+                current.push(ch);
+                in_quotes = !in_quotes;
+            }
+            ',' if !in_quotes => {
+                elements.push(current);
+                current = String::new();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if in_quotes {
+        return Err(Error::Other("invalid text[] path literal".to_owned()));
+    }
+    elements.push(current);
+
+    let mut path_elems = Vec::with_capacity(elements.len());
+    for element in elements {
+        let element = element.trim();
+        if element.len() >= 2 && element.starts_with('"') && element.ends_with('"') {
+            path_elems.push(StoredValue::Text(
+                element[1..element.len() - 1].replace("\\\"", "\""),
+            ));
+        } else if element.eq_ignore_ascii_case("NULL") {
+            path_elems.push(StoredValue::Null);
+        } else {
+            path_elems.push(StoredValue::Text(element.to_owned()));
+        }
+    }
+    Ok(path_elems)
+}
+
+fn jsonb_insert_existing_key_message() -> String {
+    "cannot replace existing key\nHINT:  Try using the function jsonb_set to replace key value."
+        .to_owned()
+}
+
+pub(in super::super) fn eval_jsonb_set_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let mut iter = args.into_iter();
+    let json_str = match iter.next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => value,
+        Some(StoredValue::Null) | None => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb as first argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let path = match iter.next() {
+        Some(StoredValue::Array(values)) => values,
+        Some(StoredValue::Text(value)) => parse_jsonb_set_text_path(&value)?,
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array path as second argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+        None => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array path as second argument",
+                function_name
+            )));
+        }
+    };
+    let new_value = match iter.next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => {
+            serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value))
+        }
+        Some(StoredValue::Int32(value)) => serde_json::Value::Number(value.into()),
+        Some(StoredValue::Int64(value)) => serde_json::Value::Number(value.into()),
+        Some(StoredValue::Boolean(value)) => serde_json::Value::Bool(value),
+        Some(StoredValue::Null) => serde_json::Value::Null,
+        Some(other) => serde_json::Value::String(stored_value_to_string(&other)?),
+        None => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires new value as third argument",
+                function_name
+            )));
+        }
+    };
+    let create_missing = match iter.next() {
+        Some(StoredValue::Boolean(value)) => value,
+        Some(_) | None => true,
+    };
+
+    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+
+    fn set_at_path(
+        value: &mut serde_json::Value,
+        path: &[StoredValue],
+        new_value: serde_json::Value,
+        create_missing: bool,
+    ) -> Result<bool> {
+        if path.is_empty() {
+            return Ok(false);
+        }
+        let key = match &path[0] {
+            StoredValue::Text(value) => value.clone(),
+            other => stored_value_to_string(other)?,
+        };
+        match value {
+            serde_json::Value::Object(values) => {
+                if path.len() == 1 {
+                    if create_missing || values.contains_key(&key) {
+                        values.insert(key, new_value);
+                        return Ok(true);
+                    }
+                } else if let Some(child) = values.get_mut(&key) {
+                    return set_at_path(child, &path[1..], new_value, create_missing);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                let raw_index = key.parse::<isize>().map_err(|_| {
+                    Error::Other(format!("invalid input syntax for type integer: \"{key}\""))
+                })?;
+                let index = if raw_index >= 0 {
+                    Some(raw_index as usize)
+                } else {
+                    let abs = raw_index.unsigned_abs();
+                    if abs <= values.len() {
+                        Some(values.len() - abs)
+                    } else {
+                        None
+                    }
+                };
+                if path.len() == 1 {
+                    if let Some(index) = index {
+                        if index < values.len() {
+                            values[index] = new_value;
+                            return Ok(true);
+                        }
+                    }
+                    if create_missing {
+                        if raw_index < 0 && index.is_none() {
+                            values.insert(0, new_value);
+                        } else {
+                            values.push(new_value);
+                        }
+                        return Ok(true);
+                    }
+                } else if let Some(index) = index {
+                    if index < values.len() {
+                        return set_at_path(
+                            &mut values[index],
+                            &path[1..],
+                            new_value,
+                            create_missing,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    for (index, value) in path.iter().enumerate() {
+        if matches!(value, StoredValue::Null) {
+            return Err(Error::Other(format!(
+                "path element at position {} is null",
+                index + 1
+            )));
+        }
+    }
+
+    if path.is_empty() {
+        if matches!(
+            json_value,
+            serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::String(_)
+        ) {
+            return Err(Error::Other("cannot set path in scalar".to_owned()));
+        }
+        return Ok(StoredValue::Jsonb(json_str));
+    }
+
+    let original_json = json_value.clone();
+    if set_at_path(&mut json_value, &path, new_value, create_missing)? {
+        Ok(StoredValue::Jsonb(json_value.to_string()))
+    } else {
+        Ok(StoredValue::Jsonb(original_json.to_string()))
+    }
+}
+
+pub(in super::super) fn eval_jsonb_insert_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    let mut iter = args.into_iter();
+    let json_str = match iter.next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => value,
+        Some(StoredValue::Null) | None => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb as first argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let path = match iter.next() {
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(StoredValue::Array(values)) => values,
+        Some(StoredValue::Text(value)) => parse_jsonb_set_text_path(&value)?,
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array path as second argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+        None => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array path as second argument",
+                function_name
+            )));
+        }
+    };
+    let new_value = match iter.next() {
+        Some(StoredValue::Text(value))
+        | Some(StoredValue::Json(value))
+        | Some(StoredValue::Jsonb(value)) => {
+            serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value))
+        }
+        Some(StoredValue::Int32(value)) => serde_json::Value::Number(value.into()),
+        Some(StoredValue::Int64(value)) => serde_json::Value::Number(value.into()),
+        Some(StoredValue::Boolean(value)) => serde_json::Value::Bool(value),
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(other) => serde_json::Value::String(stored_value_to_string(&other)?),
+        None => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires new value as third argument",
+                function_name
+            )));
+        }
+    };
+    let insert_after = match iter.next() {
+        Some(StoredValue::Boolean(value)) => value,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
+        Some(_) | None => false,
+    };
+
+    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+
+    fn insert_at_path(
+        value: &mut serde_json::Value,
+        path: &[StoredValue],
+        new_value: serde_json::Value,
+        insert_after: bool,
+        path_offset: usize,
+    ) -> Result<bool> {
+        if path.is_empty() {
+            return Ok(false);
+        }
+        let key = match &path[0] {
+            StoredValue::Text(value) => value.clone(),
+            other => stored_value_to_string(other)?,
+        };
+        match value {
+            serde_json::Value::Object(values) => {
+                if path.len() == 1 {
+                    if values.contains_key(&key) {
+                        return Err(Error::Other(jsonb_insert_existing_key_message()));
+                    }
+                    values.insert(key, new_value);
+                    return Ok(true);
+                } else if let Some(child) = values.get_mut(&key) {
+                    return insert_at_path(
+                        child,
+                        &path[1..],
+                        new_value,
+                        insert_after,
+                        path_offset + 1,
+                    );
+                }
+            }
+            serde_json::Value::Array(values) => {
+                let raw_index = key.parse::<isize>().map_err(|_| {
+                    Error::Other(format!(
+                        "path element at position {} is not an integer: \"{}\"",
+                        path_offset + 1,
+                        key
+                    ))
+                })?;
+                let len = values.len();
+                let access_index = if raw_index >= 0 {
+                    ((raw_index as usize) < len).then_some(raw_index as usize)
+                } else {
+                    let abs = raw_index.unsigned_abs();
+                    if abs <= len { Some(len - abs) } else { None }
+                };
+                let insert_index = if raw_index >= 0 {
+                    let index = raw_index as usize;
+                    if index >= len {
+                        len
+                    } else if insert_after {
+                        index + 1
+                    } else {
+                        index
+                    }
+                } else {
+                    let abs = raw_index.unsigned_abs();
+                    if abs > len {
+                        0
+                    } else {
+                        let index = len - abs;
+                        if insert_after { index + 1 } else { index }
+                    }
+                };
+                if path.len() == 1 {
+                    values.insert(insert_index, new_value);
+                    return Ok(true);
+                } else if let Some(index) = access_index {
+                    return insert_at_path(
+                        &mut values[index],
+                        &path[1..],
+                        new_value,
+                        insert_after,
+                        path_offset + 1,
+                    );
+                }
+            }
+            _ => {
+                if path_offset == 0 {
+                    return Err(Error::Other("cannot set path in scalar".to_owned()));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    for (index, value) in path.iter().enumerate() {
+        if matches!(value, StoredValue::Null) {
+            return Err(Error::Other(format!(
+                "path element at position {} is null",
+                index + 1
+            )));
+        }
+    }
+
+    if path.is_empty() {
+        if matches!(
+            json_value,
+            serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::String(_)
+        ) {
+            return Err(Error::Other("cannot set path in scalar".to_owned()));
+        }
+        return Ok(StoredValue::Jsonb(json_str));
+    }
+
+    let original_json = json_value.clone();
+    if insert_at_path(&mut json_value, &path, new_value, insert_after, 0)? {
+        Ok(StoredValue::Jsonb(json_value.to_string()))
+    } else {
+        Ok(StoredValue::Jsonb(original_json.to_string()))
+    }
+}
+
+pub(in super::super) fn eval_json_exists_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let json_str = match iter.next().unwrap() {
+        StoredValue::Text(value) | StoredValue::Json(value) | StoredValue::Jsonb(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => stored_value_to_string(&other)?,
+    };
+    let key = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => stored_value_to_string(&other)?,
+    };
+
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+    Ok(StoredValue::Boolean(jsonb_exists(&json_value, &key)))
+}
+
+pub(in super::super) fn eval_json_exists_any_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let json_str = match iter.next().unwrap() {
+        StoredValue::Text(value) | StoredValue::Json(value) | StoredValue::Jsonb(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => stored_value_to_string(&other)?,
+    };
+    let keys = iter.next().unwrap();
+
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+
+    let exists_any = match keys {
+        StoredValue::Array(values) => {
+            if values
+                .iter()
+                .all(|value| matches!(value, StoredValue::Null | StoredValue::Text(_)))
+            {
+                jsonb_exists_any(
+                    &json_value,
+                    values.iter().filter_map(|value| match value {
+                        StoredValue::Text(value) => Some(value.as_str()),
+                        _ => None,
+                    }),
+                )
+            } else {
+                values.iter().any(|value| {
+                    if let StoredValue::Null = value {
+                        return false;
+                    }
+                    match value {
+                        StoredValue::Text(value) => jsonb_exists(&json_value, value),
+                        other => stored_value_to_string(other)
+                            .map(|value| jsonb_exists(&json_value, &value))
+                            .unwrap_or(false),
+                    }
+                })
+            }
+        }
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => jsonb_exists(&json_value, &stored_value_to_string(&other)?),
+    };
+
+    Ok(StoredValue::Boolean(exists_any))
+}
+
+pub(in super::super) fn eval_json_exists_all_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let json_str = match iter.next().unwrap() {
+        StoredValue::Text(value) | StoredValue::Json(value) | StoredValue::Jsonb(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => stored_value_to_string(&other)?,
+    };
+    let keys = iter.next().unwrap();
+
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
+
+    let exists_all = match keys {
+        StoredValue::Array(values) => {
+            if values
+                .iter()
+                .all(|value| matches!(value, StoredValue::Null | StoredValue::Text(_)))
+            {
+                jsonb_exists_all(
+                    &json_value,
+                    values.iter().filter_map(|value| match value {
+                        StoredValue::Text(value) => Some(value.as_str()),
+                        _ => None,
+                    }),
+                )
+            } else {
+                values.iter().all(|value| {
+                    if let StoredValue::Null = value {
+                        return true;
+                    }
+                    match value {
+                        StoredValue::Text(value) => jsonb_exists(&json_value, value),
+                        other => stored_value_to_string(other)
+                            .map(|value| jsonb_exists(&json_value, &value))
+                            .unwrap_or(false),
+                    }
+                })
+            }
+        }
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => jsonb_exists(&json_value, &stored_value_to_string(&other)?),
+    };
+
+    Ok(StoredValue::Boolean(exists_all))
+}
