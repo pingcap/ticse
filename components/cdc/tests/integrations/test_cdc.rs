@@ -10,7 +10,7 @@ use cdc::{Task, Validate};
 use concurrency_manager::ConcurrencyManager;
 use futures::{SinkExt, executor::block_on};
 use grpcio::WriteFlags;
-use kvproto::{cdcpb::*, kvrpcpb::*};
+use kvproto::{cdcpb::*, kvrpcpb::*, metapb::PeerRole};
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
 use test_pd_client::PdClientExt;
@@ -52,6 +52,47 @@ fn must_get_stable_region_and_leader(
             region_after_wait,
             leader_after_wait
         );
+    }
+}
+
+fn assert_same_peer_identity(actual: &kvproto::metapb::Peer, expected: &kvproto::metapb::Peer) {
+    assert_eq!(actual.get_id(), expected.get_id());
+    assert_eq!(actual.get_store_id(), expected.get_store_id());
+}
+
+fn is_same_peer_identity(actual: &kvproto::metapb::Peer, expected: &kvproto::metapb::Peer) -> bool {
+    actual.get_id() == expected.get_id() && actual.get_store_id() == expected.get_store_id()
+}
+
+fn must_get_stable_transfer_leader_target(
+    suite: &mut TestSuite,
+    key: &[u8],
+    region_id: u64,
+    leader: &kvproto::metapb::Peer,
+) -> kvproto::metapb::Peer {
+    let timer = Instant::now();
+    loop {
+        let (region, current_leader) = must_get_stable_region_and_leader(suite, key);
+        if region.get_id() == region_id && is_same_peer_identity(&current_leader, leader) {
+            if let Some(peer) = region
+                .get_peers()
+                .iter()
+                .find(|p| {
+                    p.get_role() == PeerRole::Voter && !is_same_peer_identity(p, &current_leader)
+                })
+                .cloned()
+            {
+                return peer;
+            }
+        }
+
+        assert!(
+            timer.elapsed() <= Duration::from_secs(5),
+            "timed out waiting for region {} to expose a stable voter transferee while leader {:?} is still serving",
+            region_id,
+            leader
+        );
+        sleep_ms(100);
     }
 }
 
@@ -376,13 +417,10 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
             .is_some()
     );
 
-    // Transfer leader.
-    let peer = region
-        .get_peers()
-        .iter()
-        .find(|p| **p != leader)
-        .cloned()
-        .unwrap();
+    // Bootstrap keeps rebalancing replicas for a short time after the region
+    // layout becomes readable. Wait until this exact region still has the same
+    // leader and also exposes a non-leader voter before issuing transfer leader.
+    let peer = must_get_stable_transfer_leader_target(&mut suite, b"xkey1", region_id, &leader);
     suite.cluster.must_transfer_leader(region_id, peer.clone());
     let mut events = receive_event(false).events.to_vec();
     assert_eq!(events.len(), 1);
@@ -397,7 +435,11 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
                 // term, in which case CDC forwards a `NotLeader` error without
                 // filling the leader field.
                 if err.get_not_leader().has_leader() {
-                    assert_eq!(*err.get_not_leader().get_leader(), peer, "{:?}", err);
+                    // CDC only needs to tell clients which peer to reconnect to.
+                    // The protobuf may omit or normalize auxiliary fields such as
+                    // `role`, so compare leader identity instead of the entire
+                    // peer message.
+                    assert_same_peer_identity(err.get_not_leader().get_leader(), &peer);
                 }
             } else {
                 assert!(err.has_region_not_found(), "{:?}", err);
@@ -433,7 +475,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     let (region_after_transfer, leader_after_transfer) =
         must_get_stable_region_and_leader(&mut suite, b"xkey1");
     assert_eq!(region_after_transfer.get_id(), region_id);
-    assert_eq!(leader_after_transfer, peer);
+    assert_same_peer_identity(&leader_after_transfer, &peer);
 
     // Reconnect through the current leader instead of reusing the stale stream on
     // the old leader. The old leader path above already verified that it reports
