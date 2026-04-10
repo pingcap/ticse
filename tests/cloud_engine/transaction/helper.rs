@@ -19,39 +19,7 @@ pub fn must_locked_with_properties(
     expected_start_ts: impl Into<TimeStamp>,
     expected_lock_type: LockType,
 ) -> kvrpcpb::MvccLock {
-    let expected_lock_type = match expected_lock_type {
-        LockType::Put => kvrpcpb::Op::Put,
-        LockType::Lock => kvrpcpb::Op::Lock,
-        LockType::Delete => kvrpcpb::Op::Del,
-        LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
-    };
-
-    let mut mvcc_info = get_mvcc_info(client, key).expect("MVCC info not found for locked key");
-    assert!(
-        mvcc_info.has_lock(),
-        "Key {:?} should be locked but is not",
-        key
-    );
-    let lock_info = mvcc_info.take_lock();
-    assert_eq!(
-        lock_info.get_primary(),
-        primary_key,
-        "Lock primary mismatch for key {:?}",
-        key
-    );
-    assert_eq!(
-        lock_info.get_start_ts(),
-        expected_start_ts.into().into_inner(),
-        "Lock start_ts mismatch for key {:?}",
-        key
-    );
-    assert_eq!(
-        lock_info.get_type(),
-        expected_lock_type,
-        "Lock type mismatch for key {:?}",
-        key
-    );
-    lock_info
+    client.must_locked_with_properties(key, primary_key, expected_start_ts, expected_lock_type)
 }
 
 // Helper to assert absence of lock
