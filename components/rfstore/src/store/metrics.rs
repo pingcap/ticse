@@ -214,4 +214,11 @@ lazy_static! {
         "Counter for how many times manual major compaction proposal failed for ingest"
     )
     .unwrap();
+
+    pub static ref RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR: Histogram =
+        register_histogram!(
+            "tikv_rfstore_txn_file_collect_pessimistic_lock_dur",
+            "Bucketed histogram of inspect duration.",
+            exponential_buckets(0.001, 2.0, 15).unwrap() // 1ms ~ 32s.
+        ).unwrap();
 }
