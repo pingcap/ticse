@@ -648,10 +648,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         self.inner.dump_wait_for_entries(cb);
     }
 
-    pub fn scale_pool_size(&self, pool_size: usize) {
-        self.inner.scale_pool_size(pool_size);
-    }
-
     pub fn get_max_txn_file_locks_per_region(&self) -> usize {
         self.inner
             .max_txn_file_locks_per_region

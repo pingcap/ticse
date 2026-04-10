@@ -17,8 +17,6 @@ pub struct StorageConfigManger<E: Engine, L: LockManager> {
     concurrency_manager: ConcurrencyManager,
     io_rate_limiter: Arc<IoRateLimiter>,
     scheduler: TxnScheduler<E, L>,
-    // Whether the scheduler worker pool is independent from the unified read pool.
-    use_separated_scheduler_pool: bool,
 }
 
 impl<E: Engine, L: LockManager> StorageConfigManger<E, L> {
@@ -26,13 +24,11 @@ impl<E: Engine, L: LockManager> StorageConfigManger<E, L> {
         concurrency_manager: ConcurrencyManager,
         io_rate_limiter: Arc<IoRateLimiter>,
         scheduler: TxnScheduler<E, L>,
-        use_separated_scheduler_pool: bool,
     ) -> Self {
         StorageConfigManger {
             concurrency_manager,
             io_rate_limiter,
             scheduler,
-            use_separated_scheduler_pool,
         }
     }
 }
@@ -61,16 +57,6 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
                     let priority: IoPriority = priority.try_into()?;
                     self.io_rate_limiter.set_io_priority(t, priority);
                 }
-            }
-        }
-        if let Some(v) = change.get("scheduler_worker_pool_size") {
-            if self.use_separated_scheduler_pool {
-                let pool_size: usize = v.into();
-                self.scheduler.scale_pool_size(pool_size);
-            } else {
-                warn!(
-                    "cannot scale scheduler worker pool when config 'use_separated_scheduler_pool' is false."
-                );
             }
         }
         if let Some(v) = change.remove("max_txn_file_locks_per_region") {

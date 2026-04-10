@@ -16,7 +16,6 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
     let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
     cfg.storage.max_txn_file_locks_per_region = 1;
     cfg.validate().unwrap();
-    let use_separated_scheduler_pool = cfg.storage.use_separated_scheduler_pool;
 
     let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
         TestEngineBuilder::new().build().unwrap(),
@@ -35,7 +34,6 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
             storage.get_concurrency_manager(),
             Arc::new(IoRateLimiter::new_for_test()),
             scheduler.clone(),
-            use_separated_scheduler_pool,
         )),
     );
 
