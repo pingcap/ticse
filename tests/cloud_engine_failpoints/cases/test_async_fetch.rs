@@ -209,19 +209,12 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
             (store_id != leader_store_id).then_some((node_id, store_id))
         })
         .unwrap();
-
-    cluster.stop_node(stopped_node_id);
-    let large_value = vec![b'y'; 1024];
-    client.put_kv(2..1000, i_to_key, |_| large_value.clone());
-
-    region = client.get_region_by_key(&[]);
     let target_store_id = region
         .peers
         .iter()
         .find_map(|peer| {
             let store_id = peer.get_store_id();
-            (store_id != region.get_leader().get_store_id() && store_id != stopped_store_id)
-                .then_some(store_id)
+            (store_id != leader_store_id && store_id != stopped_store_id).then_some(store_id)
         })
         .unwrap();
     let target_peer = region
@@ -231,17 +224,27 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         .cloned()
         .unwrap();
     let target_peer_id = target_peer.get_id();
-    cluster
-        .get_pd_client()
-        .must_transfer_leader(region.id, target_peer);
-
-    // Ensure raft logs are already offloaded on the leader before restarting the
-    // lagging peer. Otherwise the catch-up can be served from memory and won't
-    // trigger async fetch.
     let target_node_id = node_store_ids
         .iter()
         .find_map(|&(node_id, store_id)| (store_id == target_store_id).then_some(node_id))
         .unwrap();
+    let synced_last_index = cluster
+        .get_rfengine(target_node_id)
+        .get_peer_stats(target_peer_id)
+        .last_idx;
+
+    cluster.stop_node(stopped_node_id);
+    let large_value = vec![b'y'; 1024];
+    client.put_kv(2..1000, i_to_key, |_| large_value.clone());
+
+    region = client.get_region_by_key(&[]);
+    cluster
+        .get_pd_client()
+        .must_transfer_leader(region.id, target_peer.clone());
+
+    // Ensure raft logs are already offloaded on the leader before restarting the
+    // lagging peer. Otherwise the catch-up can be served from memory and won't
+    // trigger async fetch.
     must_wait(
         || {
             cluster
@@ -255,6 +258,22 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
             format!(
                 "wait for leader offload timeout, leader_node_id={}, leader_peer_id={}",
                 target_node_id, target_peer_id
+            )
+        },
+    );
+    must_wait(
+        || {
+            cluster
+                .get_rfengine(target_node_id)
+                .get_peer_stats(target_peer_id)
+                .first_idx
+                > synced_last_index + 1
+        },
+        30,
+        || {
+            format!(
+                "wait for leader first index advance timeout, leader_node_id={}, leader_peer_id={}, synced_last_index={}",
+                target_node_id, target_peer_id, synced_last_index
             )
         },
     );
