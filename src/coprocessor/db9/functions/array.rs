@@ -1,0 +1,537 @@
+use super::super::*;
+
+pub(in super::super) fn array_element_matches(
+    left: &StoredValue,
+    right: &StoredValue,
+) -> Result<bool> {
+    if left.is_null() && right.is_null() {
+        return Ok(true);
+    }
+    Ok(matches!(values_equal(left, right)?, Some(true)))
+}
+
+fn array_contains_element_like_pg(
+    container: &[StoredValue],
+    candidate: &StoredValue,
+) -> Result<bool> {
+    match candidate {
+        StoredValue::Array(values) => {
+            for value in values {
+                if !array_contains_element_like_pg(container, value)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        StoredValue::Null => Ok(false),
+        _ => {
+            for value in container {
+                match value {
+                    StoredValue::Array(values) => {
+                        if array_contains_element_like_pg(values, candidate)? {
+                            return Ok(true);
+                        }
+                    }
+                    StoredValue::Null => continue,
+                    _ if array_element_matches(value, candidate)? => return Ok(true),
+                    _ => {}
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+pub(in super::super) fn arrays_overlap_like_pg(
+    left: &[StoredValue],
+    right: &[StoredValue],
+) -> Result<bool> {
+    for right_value in right {
+        match right_value {
+            StoredValue::Array(values) => {
+                if arrays_overlap_like_pg(left, values)? {
+                    return Ok(true);
+                }
+            }
+            StoredValue::Null => continue,
+            _ if array_contains_element_like_pg(left, right_value)? => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+pub(in super::super) fn array_dimension_arg(value: Option<StoredValue>) -> Option<i32> {
+    match value {
+        Some(StoredValue::Int32(value)) => Some(value),
+        Some(StoredValue::Int64(value)) => i32::try_from(value).ok(),
+        None => Some(1),
+        _ => None,
+    }
+}
+
+pub(in super::super) fn eval_make_array_function(args: Vec<StoredValue>) -> Result<StoredValue> {
+    Ok(StoredValue::Array(args))
+}
+
+pub(in super::super) fn eval_array_length_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let Some(dim) = array_dimension_arg(iter.next()) else {
+        return Ok(StoredValue::Null);
+    };
+    if dim == 1 {
+        Ok(StoredValue::Int32(array.len() as i32))
+    } else {
+        Ok(StoredValue::Null)
+    }
+}
+
+pub(in super::super) fn eval_array_upper_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let Some(dim) = array_dimension_arg(iter.next()) else {
+        return Ok(StoredValue::Null);
+    };
+    if dim == 1 && !array.is_empty() {
+        Ok(StoredValue::Int32(array.len() as i32))
+    } else {
+        Ok(StoredValue::Null)
+    }
+}
+
+pub(in super::super) fn eval_array_lower_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let Some(dim) = array_dimension_arg(iter.next()) else {
+        return Ok(StoredValue::Null);
+    };
+    if dim == 1 && !array.is_empty() {
+        Ok(StoredValue::Int32(1))
+    } else {
+        Ok(StoredValue::Null)
+    }
+}
+
+pub(in super::super) fn eval_cardinality_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Array(values) => Ok(StoredValue::Int32(values.len() as i32)),
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+pub(in super::super) fn eval_array_position_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let needle = iter.next().unwrap();
+    for (index, value) in array.iter().enumerate() {
+        if array_element_matches(value, &needle)? {
+            return Ok(StoredValue::Int32((index + 1) as i32));
+        }
+    }
+    Ok(StoredValue::Null)
+}
+
+pub(in super::super) fn eval_array_cat_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut result = Vec::new();
+    for arg in args {
+        match arg {
+            StoredValue::Array(values) => result.extend(values),
+            StoredValue::Null => {}
+            _ => return Ok(StoredValue::Null),
+        }
+    }
+    Ok(StoredValue::Array(result))
+}
+
+pub(in super::super) fn eval_array_append_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let mut array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => Vec::new(),
+        _ => return Ok(StoredValue::Null),
+    };
+    array.push(iter.next().unwrap());
+    Ok(StoredValue::Array(array))
+}
+
+pub(in super::super) fn eval_array_prepend_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let value = iter.next().unwrap();
+    let mut array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => Vec::new(),
+        _ => return Ok(StoredValue::Null),
+    };
+    array.insert(0, value);
+    Ok(StoredValue::Array(array))
+}
+
+pub(in super::super) fn eval_array_remove_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let needle = iter.next().unwrap();
+    let mut result = Vec::with_capacity(array.len());
+    for value in array {
+        if !array_element_matches(&value, &needle)? {
+            result.push(value);
+        }
+    }
+    Ok(StoredValue::Array(result))
+}
+
+pub(in super::super) fn eval_array_to_string_function(
+    function_name: &str,
+    arg_exprs: &[Db9Expr],
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let elem_type = arg_exprs
+        .first()
+        .map(|arg| arg.get_return_type().get_elem_type())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' is missing array arg",
+                function_name
+            ))
+        })?;
+
+    let mut iter = args.into_iter();
+    let array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let delimiter = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => stored_value_to_string(&other)?,
+    };
+    let null_text = iter
+        .next()
+        .map(|value| -> Result<Option<String>> {
+            match value {
+                StoredValue::Text(value) => Ok(Some(value)),
+                StoredValue::Null => Ok(None),
+                other => Ok(Some(stored_value_to_string(&other)?)),
+            }
+        })
+        .transpose()?
+        .flatten();
+
+    let parts = array
+        .into_iter()
+        .map(|value| match value {
+            StoredValue::Null => Ok(null_text.clone()),
+            other => stored_scalar_text(&other, elem_type).map(Some),
+        })
+        .filter_map(|value| match value {
+            Ok(Some(value)) => Some(Ok(value)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(StoredValue::Text(parts.join(&delimiter)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_array_to_string_null_delimiter_returns_null() {
+        let expr = Db9Expr::default();
+        assert_eq!(
+            eval_array_to_string_function(
+                "array_to_string",
+                &[expr],
+                vec![
+                    StoredValue::Array(vec![
+                        StoredValue::Text("a".into()),
+                        StoredValue::Null,
+                        StoredValue::Text("b".into()),
+                    ]),
+                    StoredValue::Null,
+                ],
+            )
+            .unwrap(),
+            StoredValue::Null
+        );
+    }
+}
+
+pub(in super::super) fn eval_string_to_array_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 or 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let text = match iter.next().unwrap() {
+        StoredValue::Text(value) => value,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        other => stored_value_to_string(&other)?,
+    };
+    if text.is_empty() {
+        return Ok(StoredValue::Array(Vec::new()));
+    }
+    let delimiter = match iter.next().unwrap() {
+        StoredValue::Text(value) => Some(value),
+        StoredValue::Null => None,
+        other => Some(stored_value_to_string(&other)?),
+    };
+    let null_text = iter
+        .next()
+        .map(|value| -> Result<Option<String>> {
+            match value {
+                StoredValue::Text(value) => Ok(Some(value)),
+                StoredValue::Null => Ok(None),
+                other => Ok(Some(stored_value_to_string(&other)?)),
+            }
+        })
+        .transpose()?
+        .flatten();
+
+    let parts = match delimiter {
+        None => text
+            .chars()
+            .map(|ch| StoredValue::Text(ch.to_string()))
+            .collect(),
+        Some(delimiter) if delimiter.is_empty() => vec![StoredValue::Text(text)],
+        Some(delimiter) => text
+            .split(&delimiter)
+            .map(|part| {
+                if null_text
+                    .as_ref()
+                    .is_some_and(|null_text| part == null_text)
+                {
+                    StoredValue::Null
+                } else {
+                    StoredValue::Text(part.to_owned())
+                }
+            })
+            .collect(),
+    };
+    Ok(StoredValue::Array(parts))
+}
+
+pub(in super::super) fn eval_array_contains_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    contained_by: bool,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let left_values = match &left {
+        StoredValue::Array(values) => values.as_slice(),
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array input, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let right_values = match &right {
+        StoredValue::Array(values) => values.as_slice(),
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array input on right, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    let result = if contained_by {
+        array_contains_element_like_pg(right_values, &left)?
+    } else {
+        array_contains_element_like_pg(left_values, &right)?
+    };
+    Ok(StoredValue::Boolean(result))
+}
+
+pub(in super::super) fn eval_array_overlap_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let left = iter.next().unwrap();
+    let right = iter.next().unwrap();
+
+    if left.is_null() || right.is_null() {
+        return Ok(StoredValue::Null);
+    }
+
+    let left_values = match left {
+        StoredValue::Array(values) => values,
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array operands, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+    let right_values = match right {
+        StoredValue::Array(values) => values,
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires array operands, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
+    };
+
+    Ok(StoredValue::Boolean(arrays_overlap_like_pg(
+        &left_values,
+        &right_values,
+    )?))
+}

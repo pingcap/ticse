@@ -54,6 +54,7 @@ api_version = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 backtrace = { workspace = true }
+base64 = { workspace = true }
 bincode = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
@@ -103,6 +104,7 @@ log = { workspace = true }
 log_wrappers = { workspace = true }
 match-template = { workspace = true }
 maybe-async = { workspace = true }
+md5 = { workspace = true }
 memory_profile = { workspace = true }
 memory_trace_macros = { workspace = true }
 mime = { workspace = true }
@@ -136,6 +138,7 @@ resource_metering = { workspace = true }
 rev_lines = { workspace = true }
 rfengine = { workspace = true }
 rfstore = { workspace = true }
+rmp-serde = "1"
 
 seahash = { workspace = true }
 security = { workspace = true }
@@ -144,6 +147,8 @@ serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_ignored = { workspace = true }
 serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = "0.10"
 slog = { workspace = true }
 slog-global = { workspace = true }
 smallvec = { workspace = true }
@@ -646,9 +651,8 @@ semver = { version = "1.0", default-features = true }
 serde = { version = "1.0.194", features = ["derive"], default-features = true }
 serde_derive = { version = "1.0", default-features = true }
 serde_ignored = { version = "0.1", default-features = true }
-serde_json = { version = "1.0.140", features = [
-    "preserve_order",
-], default-features = true }
+serde_json = { version = "1.0.140", features = ["preserve_order"], default-features = true }
+sha1 = { version = "0.10.6", default-features = true }
 serde_repr = { version = "0.1", default-features = true }
 serde_with = { version = "1.4", default-features = true }
 serial_test = { version = "3.0", default-features = true }

@@ -1,15 +1,22 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, convert::TryFrom, sync::Arc, time::Instant};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    convert::{TryFrom, TryInto},
+    sync::Arc,
+    time::Instant,
+};
 
 use api_version::{ApiV1, ApiV2};
 use async_trait::async_trait;
+use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
     coprocessor::{KeyRange, Response},
     db9_coprocessor::{
-        Db9BinaryOp, Db9ColumnRefExpr, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr,
-        Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo,
-        Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
+        Db9AggregateMode, Db9BinaryOp, Db9ColumnRefExpr, Db9DagRequest, Db9Expr,
+        Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row,
+        Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
     },
     kvrpcpb,
 };
@@ -30,6 +37,9 @@ use tikv_util::{
 };
 use txn_types::Key;
 
+mod functions;
+
+use self::functions::*;
 use crate::{
     coprocessor::{
         Error, ReqContext, RequestHandler, Result, dag::TikvStorage, scan_limiter::ScanLimiterRef,
@@ -43,6 +53,7 @@ pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
     "streaming DB9 DAG requests are not supported";
 
 const DB9_CODEC_VERSION: u32 = 1;
+const MAX_STRING_OUTPUT_BYTES: usize = 1_073_741_823; // 1GB - 1
 const DB9_DATA_PREFIX: &[u8] = b"d_";
 const DB9_TABLE_DATA_PREFIX: &[u8] = b"t_";
 const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
@@ -53,6 +64,14 @@ const INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY: &str =
 const INDEX_SCAN_ROW_FETCH_FAILED: &str =
     "DB9 index scan row fetch returned no row; inconsistent index entries are not distinguished";
 const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MVP";
+const DB9_AGGREGATE_LIMIT_UNSUPPORTED: &str = "DB9 aggregate requests do not support LIMIT";
+const DB9_AGGREGATE_PROJECTION_UNSUPPORTED: &str =
+    "DB9 aggregate requests do not support projection lists";
+const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
+const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
+
+static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, regex::Regex>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
@@ -258,11 +277,14 @@ where
     fn validate_request(&self) -> Result<()> {
         validate_codec_version(self.req.get_codec_version())?;
         match self.req.get_scan().get_kind() {
-            Db9ScanKind::Db9ScanKindTable => Ok(()),
+            Db9ScanKind::Db9ScanKindTable => self.validate_aggregate_request(),
             Db9ScanKind::Db9ScanKindIndex
             | Db9ScanKind::Db9ScanKindIndexRange
             | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList => self.validate_index_scan_request(),
+            | Db9ScanKind::Db9ScanKindInList => {
+                self.validate_index_scan_request()?;
+                self.validate_aggregate_request()
+            }
             _ => Err(Error::Other(TABLE_SCAN_REQUIRED.to_owned())),
         }
     }
@@ -278,6 +300,41 @@ where
             return Err(Error::Other(INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY.to_owned()));
         }
         find_index_info(&self.req)?;
+        Ok(())
+    }
+
+    fn validate_aggregate_request(&self) -> Result<()> {
+        if !self.req.has_aggregate() {
+            return Ok(());
+        }
+        if self.req.has_limit() {
+            return Err(Error::Other(DB9_AGGREGATE_LIMIT_UNSUPPORTED.to_owned()));
+        }
+        if !self.req.get_projections().is_empty() {
+            return Err(Error::Other(
+                DB9_AGGREGATE_PROJECTION_UNSUPPORTED.to_owned(),
+            ));
+        }
+
+        let aggregate = self.req.get_aggregate();
+        if aggregate.get_mode() != Db9AggregateMode::Db9AggregateModePartialOnly {
+            return Err(Error::Other(format!(
+                "DB9 aggregate mode {:?} is not supported",
+                aggregate.get_mode()
+            )));
+        }
+        for group_key in aggregate.get_group_keys() {
+            validate_partial_group_key_expr(group_key)?;
+        }
+        if aggregate.get_aggregates().is_empty() {
+            return Err(Error::Other(
+                "DB9 aggregate request must include at least one aggregate".to_owned(),
+            ));
+        }
+
+        for spec in aggregate.get_aggregates() {
+            validate_partial_aggregate_spec(spec)?;
+        }
         Ok(())
     }
 
@@ -504,6 +561,67 @@ fn encode_projected_row(projections: &[Db9NamedExpr], values: Vec<StoredValue>) 
     Ok(out)
 }
 
+fn db9_array_text_needs_quotes(value: &str) -> bool {
+    value.is_empty()
+        || value.eq_ignore_ascii_case("NULL")
+        || value
+            .chars()
+            .any(|ch| matches!(ch, '{' | '}' | ',' | '"' | '\\') || ch.is_ascii_whitespace())
+}
+
+fn escape_db9_array_text(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn stored_scalar_text(value: &StoredValue, data_type: &Db9Type) -> Result<String> {
+    match (value, data_type.get_kind()) {
+        (StoredValue::Uuid(bytes), Db9TypeKind::Db9TypeKindUuid) => {
+            Ok(uuid::Uuid::from_bytes(*bytes).to_string())
+        }
+        (StoredValue::Json(value), Db9TypeKind::Db9TypeKindJson) => Ok(value.clone()),
+        (StoredValue::Jsonb(value), Db9TypeKind::Db9TypeKindJsonb) => Ok(value.clone()),
+        (StoredValue::Array(values), Db9TypeKind::Db9TypeKindArray) => {
+            stored_array_text(values, data_type.get_elem_type())
+        }
+        (StoredValue::Numeric(value), Db9TypeKind::Db9TypeKindNumeric) => {
+            Ok(stored_decimal_to_string(value))
+        }
+        (other, _) => stored_value_to_string(other),
+    }
+}
+
+fn db9_array_next_nested_elem_type(elem_type: &Db9Type) -> &Db9Type {
+    match elem_type.get_kind() {
+        Db9TypeKind::Db9TypeKindArray => elem_type.get_elem_type(),
+        _ => elem_type,
+    }
+}
+
+fn stored_array_element_text(value: &StoredValue, elem_type: &Db9Type) -> Result<String> {
+    if matches!(value, StoredValue::Null) {
+        return Ok("NULL".to_owned());
+    }
+
+    if let StoredValue::Array(values) = value {
+        return stored_array_text(values, db9_array_next_nested_elem_type(elem_type));
+    }
+
+    let raw = stored_scalar_text(value, elem_type)?;
+    if db9_array_text_needs_quotes(&raw) {
+        Ok(format!("\"{}\"", escape_db9_array_text(&raw)))
+    } else {
+        Ok(raw)
+    }
+}
+
+fn stored_array_text(values: &[StoredValue], elem_type: &Db9Type) -> Result<String> {
+    let rendered = values
+        .iter()
+        .map(|value| stored_array_element_text(value, elem_type))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("{{{}}}", rendered.join(",")))
+}
+
 fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9Value> {
     let mut out = Db9Value::default();
     match value {
@@ -524,59 +642,108 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
                 )));
             }
         },
-        StoredValue::Interval(StoredIntervalValue { months, millis }) => {
-            return Err(Error::Other(format!(
-                "DB9 value type interval is not supported yet ({months} months, {millis} millis)"
-            )));
-        }
-        StoredValue::Uuid(_) => {
-            return Err(Error::Other(
-                "DB9 value type uuid is not supported yet".to_owned(),
-            ));
-        }
-        StoredValue::Array(values) => {
-            return Err(Error::Other(format!(
-                "DB9 value type array is not supported yet ({} elements)",
-                values.len()
-            )));
-        }
+        StoredValue::Time(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindTime => out.set_int64_value(value),
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 time value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
+        StoredValue::Date(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindDate => out.set_int32_value(value),
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 date value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
+        StoredValue::Interval(StoredIntervalValue { months, millis }) => match data_type.get_kind()
+        {
+            Db9TypeKind::Db9TypeKindInterval => {
+                let mut interval = kvproto::db9_coprocessor::Db9IntervalValue::default();
+                interval.set_months(months);
+                interval.set_millis(millis);
+                out.set_interval_value(interval);
+            }
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 interval value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
+        StoredValue::Uuid(bytes) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindUuid => {
+                out.set_bytes_value(bytes.to_vec());
+            }
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 uuid value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
+        StoredValue::Array(values) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindArray => {
+                out.set_text_value(stored_array_text(&values, data_type.get_elem_type())?);
+            }
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 array value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
         StoredValue::Vector(values) => {
             return Err(Error::Other(format!(
                 "DB9 value type vector is not supported yet ({} elements)",
                 values.len()
             )));
         }
-        StoredValue::Json(_) => {
-            return Err(Error::Other(
-                "DB9 value type json is not supported yet".to_owned(),
-            ));
-        }
-        StoredValue::Jsonb(_) => {
-            return Err(Error::Other(
-                "DB9 value type jsonb is not supported yet".to_owned(),
-            ));
-        }
-        StoredValue::Time(_) => {
-            return Err(Error::Other(
-                "DB9 value type time is not supported yet".to_owned(),
-            ));
-        }
-        StoredValue::Date(_) => {
-            return Err(Error::Other(
-                "DB9 value type date is not supported yet".to_owned(),
-            ));
-        }
+        StoredValue::Json(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindJson => out.set_text_value(value),
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 json value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
+        StoredValue::Jsonb(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindJsonb => out.set_bytes_value(encode_jsonb_wire_bytes(&value)?),
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 jsonb value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
         StoredValue::Numeric(StoredDecimal {
             lo,
             mid,
             hi,
             negative,
             scale,
-        }) => {
-            return Err(Error::Other(format!(
-                "DB9 value type numeric is not supported yet (lo={lo}, mid={mid}, hi={hi}, negative={negative}, scale={scale})"
-            )));
-        }
+        }) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindNumeric => {
+                out.set_text_value(stored_decimal_to_string(&StoredDecimal {
+                    lo,
+                    mid,
+                    hi,
+                    negative,
+                    scale,
+                }))
+            }
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 numeric value cannot be encoded as {:?} (lo={lo}, mid={mid}, hi={hi}, negative={negative}, scale={scale})",
+                    other
+                )));
+            }
+        },
         StoredValue::Tsvector(_) => {
             return Err(Error::Other(
                 "DB9 value type tsvector is not supported yet".to_owned(),
@@ -589,6 +756,139 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
         }
     }
     Ok(out)
+}
+
+fn parse_db9_array_text_items(value: &str) -> Result<Vec<(String, bool)>> {
+    let trimmed = value.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(Error::Other(format!(
+            "invalid DB9 array literal '{}'",
+            value
+        )));
+    }
+
+    let inner = &trimmed[1..trimmed.len() - 1];
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut quoted = false;
+    let mut escape_next = false;
+
+    for ch in inner.chars() {
+        if escape_next {
+            current.push(ch);
+            escape_next = false;
+            continue;
+        }
+
+        match ch {
+            '\\' if in_quotes => escape_next = true,
+            '"' => {
+                if !in_quotes && current.trim().is_empty() {
+                    quoted = true;
+                }
+                in_quotes = !in_quotes;
+            }
+            ',' if !in_quotes => {
+                result.push((current.trim().to_owned(), quoted));
+                current.clear();
+                quoted = false;
+            }
+            other => current.push(other),
+        }
+    }
+
+    if !current.is_empty() || inner.ends_with(',') || quoted {
+        result.push((current.trim().to_owned(), quoted));
+    }
+
+    Ok(result)
+}
+
+fn parse_db9_time_micros(value: &str) -> Result<i64> {
+    let parsed = chrono::NaiveTime::parse_from_str(value.trim(), "%H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(value.trim(), "%H:%M:%S"))
+        .map_err(|_| Error::Other(format!("invalid DB9 time literal '{}'", value)))?;
+    Ok(i64::from(parsed.num_seconds_from_midnight()) * 1_000_000
+        + i64::from(parsed.nanosecond() / 1_000))
+}
+
+fn decode_text_wire_value(value: &str, expected_type: &Db9Type) -> Result<StoredValue> {
+    match expected_type.get_kind() {
+        Db9TypeKind::Db9TypeKindNumeric => Ok(StoredValue::Numeric(parse_stored_decimal(value)?)),
+        Db9TypeKind::Db9TypeKindUuid => {
+            let parsed = uuid::Uuid::parse_str(value.trim())
+                .map_err(|_| Error::Other(format!("invalid DB9 uuid literal '{}'", value)))?;
+            Ok(StoredValue::Uuid(*parsed.as_bytes()))
+        }
+        Db9TypeKind::Db9TypeKindJson => {
+            serde_json::from_str::<serde_json::Value>(value).map_err(|err| {
+                Error::Other(format!("invalid DB9 json literal '{}': {err}", value))
+            })?;
+            Ok(StoredValue::Json(value.to_owned()))
+        }
+        Db9TypeKind::Db9TypeKindJsonb => {
+            let parsed: serde_json::Value = serde_json::from_str(value).map_err(|err| {
+                Error::Other(format!("invalid DB9 jsonb literal '{}': {err}", value))
+            })?;
+            Ok(StoredValue::Jsonb(parsed.to_string()))
+        }
+        Db9TypeKind::Db9TypeKindArray => {
+            let values = parse_db9_array_text_items(value)?
+                .into_iter()
+                .map(|(item, quoted)| {
+                    if !quoted && item.eq_ignore_ascii_case("NULL") {
+                        Ok(StoredValue::Null)
+                    } else {
+                        decode_text_wire_value(&item, expected_type.get_elem_type())
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(StoredValue::Array(values))
+        }
+        Db9TypeKind::Db9TypeKindTime => Ok(StoredValue::Time(parse_db9_time_micros(value)?)),
+        Db9TypeKind::Db9TypeKindDate => Ok(StoredValue::Date(parse_date_days(value)?)),
+        Db9TypeKind::Db9TypeKindTimestamp | Db9TypeKind::Db9TypeKindTimestamptz => {
+            Ok(StoredValue::Timestamp(parse_timestamp_millis(value)?))
+        }
+        Db9TypeKind::Db9TypeKindText
+        | Db9TypeKind::Db9TypeKindName
+        | Db9TypeKind::Db9TypeKindVarchar
+        | Db9TypeKind::Db9TypeKindUserDefined => Ok(StoredValue::Text(value.to_owned())),
+        other => Err(Error::Other(format!(
+            "DB9 text wire value cannot be decoded as {:?}",
+            other
+        ))),
+    }
+}
+
+fn encode_jsonb_wire_bytes(value: &str) -> Result<Vec<u8>> {
+    let parsed: serde_json::Value = serde_json::from_str(value)
+        .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{value}': {err}")))?;
+    let payload = rmp_serde::to_vec(&parsed)
+        .map_err(|err| Error::Other(format!("failed to serialize DB9 jsonb payload: {err}")))?;
+    let mut encoded = Vec::with_capacity(DB9_JSONB_BINARY_MAGIC.len() + payload.len());
+    encoded.extend_from_slice(DB9_JSONB_BINARY_MAGIC);
+    encoded.extend_from_slice(&payload);
+    Ok(encoded)
+}
+
+fn decode_jsonb_wire_bytes(value: &[u8]) -> Result<String> {
+    if let Some(payload) = value.strip_prefix(DB9_JSONB_BINARY_MAGIC) {
+        let parsed: serde_json::Value = rmp_serde::from_slice(payload)
+            .map_err(|err| Error::Other(format!("invalid DB9 jsonb binary payload: {err}")))?;
+        return Ok(parsed.to_string());
+    }
+
+    let text = std::str::from_utf8(value)
+        .map_err(|err| Error::Other(format!("invalid DB9 jsonb utf8 payload: {err}")))?;
+    let parsed: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{text}': {err}")))?;
+    Ok(parsed.to_string())
 }
 
 fn encode_database_data_prefix(db_id: u64) -> Vec<u8> {
@@ -710,6 +1010,9 @@ pub(crate) enum TestStoredValue {
     Int32(i32),
     Int64(i64),
     Float64(f64),
+    Timestamp(i64),
+    Time(i64),
+    Date(i32),
     Text(String),
     Bytes(Vec<u8>),
 }
@@ -723,6 +1026,9 @@ impl From<TestStoredValue> for StoredValue {
             TestStoredValue::Int32(value) => StoredValue::Int32(value),
             TestStoredValue::Int64(value) => StoredValue::Int64(value),
             TestStoredValue::Float64(value) => StoredValue::Float64(value),
+            TestStoredValue::Timestamp(value) => StoredValue::Timestamp(value),
+            TestStoredValue::Time(value) => StoredValue::Time(value),
+            TestStoredValue::Date(value) => StoredValue::Date(value),
             TestStoredValue::Text(value) => StoredValue::Text(value),
             TestStoredValue::Bytes(value) => StoredValue::Bytes(value),
         }
@@ -760,6 +1066,15 @@ fn test_encode_index_value(value: TestStoredValue, out: &mut Vec<u8>) {
             out.push(0x01);
             out.encode_f64(value)
                 .expect("DB9 test float64 encoding should succeed");
+        }
+        TestStoredValue::Timestamp(_) => {
+            panic!("DB9 test timestamp values are not supported in index keys");
+        }
+        TestStoredValue::Time(_) => {
+            panic!("DB9 test time values are not supported in index keys");
+        }
+        TestStoredValue::Date(_) => {
+            panic!("DB9 test date values are not supported in index keys");
         }
         TestStoredValue::Text(value) => {
             out.push(0x01);
@@ -1028,6 +1343,158 @@ fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
 }
 
 #[cfg(test)]
+fn test_db9_text_const_expr(value: &str) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_text_value(value.to_owned());
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_int32_const_expr(value: i32) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_int32_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_float64_const_expr(value: f64) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindFloat64));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_float64_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_numeric_const_expr(value: &str) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindNumeric));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_text_value(value.to_owned());
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_timestamp_const_expr(value: i64) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindTimestamp));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_timestamp_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_date_const_expr(value: i32) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindDate));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_int32_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_func_call(function_name: &str, args: Vec<Db9Expr>) -> Db9FuncCallExpr {
+    let mut func_call = Db9FuncCallExpr::default();
+    func_call.set_function_name(function_name.to_owned());
+    func_call.set_args(args.into());
+    func_call
+}
+
+#[cfg(test)]
+fn test_db9_func_expr(
+    function_name: &str,
+    return_kind: Db9TypeKind,
+    args: Vec<Db9Expr>,
+) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(return_kind));
+    expr.set_func_call(test_db9_func_call(function_name, args));
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_column_expr(index: u32, kind: Db9TypeKind) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(kind));
+    let mut column = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
+    column.set_column_index(index);
+    column.set_column_name(format!("c{index}"));
+    expr.set_column_ref(column);
+    expr
+}
+
+#[cfg(test)]
+fn test_db9_cast_expr(expr: Db9Expr, target_kind: Db9TypeKind) -> Db9Expr {
+    let mut out = Db9Expr::default();
+    out.set_return_type(test_db9_type(target_kind));
+    let mut cast = Db9CastExpr::default();
+    cast.set_expr(expr);
+    cast.set_target_type(test_db9_type(target_kind));
+    out.set_cast(cast);
+    out
+}
+
+#[cfg(test)]
+fn test_db9_aggregate_spec(
+    function_name: &str,
+    arg: Option<Db9Expr>,
+    partial_state_kinds: &[Db9TypeKind],
+) -> kvproto::db9_coprocessor::Db9AggregateSpec {
+    let mut spec = kvproto::db9_coprocessor::Db9AggregateSpec::default();
+    spec.set_function_name(function_name.to_owned());
+    if let Some(arg) = arg {
+        spec.set_arg(arg);
+    }
+    for kind in partial_state_kinds {
+        spec.mut_partial_state_types().push(test_db9_type(*kind));
+    }
+    spec
+}
+
+#[cfg(test)]
+fn test_db9_aggregate_request(
+    specs: Vec<kvproto::db9_coprocessor::Db9AggregateSpec>,
+) -> Db9DagRequest {
+    test_db9_grouped_aggregate_request(vec![], specs)
+}
+
+#[cfg(test)]
+fn test_db9_grouped_aggregate_request(
+    group_keys: Vec<Db9Expr>,
+    specs: Vec<kvproto::db9_coprocessor::Db9AggregateSpec>,
+) -> Db9DagRequest {
+    let mut request = Db9DagRequest::default();
+    let mut aggregate = kvproto::db9_coprocessor::Db9AggregatePlan::default();
+    aggregate.set_mode(Db9AggregateMode::Db9AggregateModePartialOnly);
+    aggregate.set_group_keys(group_keys.into());
+    aggregate.set_aggregates(specs.into());
+    request.set_aggregate(aggregate);
+    request
+}
+
+#[cfg(test)]
 fn test_db9_table(columns: &[Db9TypeKind]) -> Db9TableInfo {
     let mut table = Db9TableInfo::default();
     for (idx, kind) in columns.iter().enumerate() {
@@ -1106,11 +1573,80 @@ fn encode_response_value_supports_timestamp_and_timestamptz() {
     .unwrap();
     assert!(timestamptz.has_timestamptz_value());
     assert_eq!(timestamptz.get_timestamptz_value(), 1_700_000_000_001);
+
+    let time = encode_response_value(
+        StoredValue::Time(3_723_004_005),
+        &test_db9_type(Db9TypeKind::Db9TypeKindTime),
+    )
+    .unwrap();
+    assert!(time.has_int64_value());
+    assert_eq!(time.get_int64_value(), 3_723_004_005);
+
+    let date = encode_response_value(
+        StoredValue::Date(19_724),
+        &test_db9_type(Db9TypeKind::Db9TypeKindDate),
+    )
+    .unwrap();
+    assert!(date.has_int32_value());
+    assert_eq!(date.get_int32_value(), 19_724);
+
+    let interval = encode_response_value(
+        StoredValue::Interval(StoredIntervalValue {
+            months: 2,
+            millis: 90_061_000,
+        }),
+        &test_db9_type(Db9TypeKind::Db9TypeKindInterval),
+    )
+    .unwrap();
+    assert!(interval.has_interval_value());
+    assert_eq!(interval.get_interval_value().get_months(), 2);
+    assert_eq!(interval.get_interval_value().get_millis(), 90_061_000);
 }
 
 #[cfg(test)]
 #[test]
-fn decode_wire_value_supports_timestamp_and_timestamptz() {
+fn encode_response_value_preserves_multidimensional_array_shape_for_flat_declared_type() {
+    let mut array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
+
+    let encoded = encode_response_value(
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+        ]),
+        &array_type,
+    )
+    .unwrap();
+
+    assert!(encoded.has_text_value());
+    assert_eq!(encoded.get_text_value(), "{{1,2},{3,4}}");
+}
+
+#[cfg(test)]
+#[test]
+fn encode_response_value_preserves_multidimensional_array_shape_for_nested_declared_type() {
+    let mut inner_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    inner_array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
+
+    let mut outer_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    outer_array_type.set_elem_type(inner_array_type);
+
+    let encoded = encode_response_value(
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+        ]),
+        &outer_array_type,
+    )
+    .unwrap();
+
+    assert!(encoded.has_text_value());
+    assert_eq!(encoded.get_text_value(), "{{1,2},{3,4}}");
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_supports_temporal_types() {
     let timestamp_type = test_db9_type(Db9TypeKind::Db9TypeKindTimestamp);
     let mut timestamp = Db9Value::default();
     timestamp.set_timestamp_value(1_700_000_000_000);
@@ -1126,11 +1662,1054 @@ fn decode_wire_value_supports_timestamp_and_timestamptz() {
         decode_wire_value(&timestamptz, &timestamptz_type).unwrap(),
         StoredValue::Timestamp(1_700_000_000_001)
     );
+
+    let time_type = test_db9_type(Db9TypeKind::Db9TypeKindTime);
+    let mut time = Db9Value::default();
+    time.set_int64_value(3_723_004_005);
+    assert_eq!(
+        decode_wire_value(&time, &time_type).unwrap(),
+        StoredValue::Time(3_723_004_005)
+    );
+
+    let date_type = test_db9_type(Db9TypeKind::Db9TypeKindDate);
+    let mut date = Db9Value::default();
+    date.set_int32_value(19_724);
+    assert_eq!(
+        decode_wire_value(&date, &date_type).unwrap(),
+        StoredValue::Date(19_724)
+    );
+
+    let interval_type = test_db9_type(Db9TypeKind::Db9TypeKindInterval);
+    let mut interval = Db9Value::default();
+    let mut interval_value = kvproto::db9_coprocessor::Db9IntervalValue::default();
+    interval_value.set_months(2);
+    interval_value.set_millis(90_061_000);
+    interval.set_interval_value(interval_value);
+    assert_eq!(
+        decode_wire_value(&interval, &interval_type).unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 2,
+            millis: 90_061_000,
+        })
+    );
 }
 
 #[cfg(test)]
 #[test]
-fn timestamp_values_support_equality_and_ordering() {
+fn decode_wire_value_supports_numeric_text_constants() {
+    let numeric_type = test_db9_type(Db9TypeKind::Db9TypeKindNumeric);
+    let mut numeric = Db9Value::default();
+    numeric.set_text_value("5.5".to_owned());
+    assert_eq!(
+        decode_wire_value(&numeric, &numeric_type).unwrap(),
+        StoredValue::Numeric(StoredDecimal {
+            lo: 55,
+            mid: 0,
+            hi: 0,
+            negative: false,
+            scale: 1,
+        })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn parse_db9_array_text_items_preserves_quoted_empty_final_element() {
+    assert_eq!(
+        parse_db9_array_text_items("{\"\"}").unwrap(),
+        vec![(String::new(), true)]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_preserves_quoted_empty_array_text_elements() {
+    let mut array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+
+    let mut array_wire = Db9Value::default();
+    array_wire.set_text_value("{\"\"}".to_owned());
+    assert_eq!(
+        decode_wire_value(&array_wire, &array_type).unwrap(),
+        StoredValue::Array(vec![StoredValue::Text(String::new())])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn uuid_and_jsonb_wire_values_use_bytes_payloads() {
+    let uuid = encode_response_value(
+        StoredValue::Uuid([0x33; 16]),
+        &test_db9_type(Db9TypeKind::Db9TypeKindUuid),
+    )
+    .unwrap();
+    assert!(uuid.has_bytes_value());
+    assert_eq!(uuid.get_bytes_value(), [0x33; 16]);
+
+    let jsonb = encode_response_value(
+        StoredValue::Jsonb("{\"a\":1}".to_owned()),
+        &test_db9_type(Db9TypeKind::Db9TypeKindJsonb),
+    )
+    .unwrap();
+    assert!(jsonb.has_bytes_value());
+    assert!(jsonb.get_bytes_value().starts_with(DB9_JSONB_BINARY_MAGIC));
+    assert_eq!(
+        decode_jsonb_wire_bytes(jsonb.get_bytes_value()).unwrap(),
+        "{\"a\":1}"
+    );
+
+    let mut uuid_wire = Db9Value::default();
+    uuid_wire.set_bytes_value([0x44; 16].to_vec());
+    assert_eq!(
+        decode_wire_value(&uuid_wire, &test_db9_type(Db9TypeKind::Db9TypeKindUuid)).unwrap(),
+        StoredValue::Uuid([0x44; 16])
+    );
+
+    let mut jsonb_wire = Db9Value::default();
+    jsonb_wire.set_bytes_value(encode_jsonb_wire_bytes("{\"b\":2,\"a\":1}").unwrap());
+    let expected_jsonb = serde_json::from_str::<serde_json::Value>("{\"b\":2,\"a\":1}")
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        decode_wire_value(&jsonb_wire, &test_db9_type(Db9TypeKind::Db9TypeKindJsonb)).unwrap(),
+        StoredValue::Jsonb(expected_jsonb)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_accepts_legacy_utf8_jsonb_bytes() {
+    let mut jsonb_wire = Db9Value::default();
+    jsonb_wire.set_bytes_value(b"{\"b\":2,\"a\":1}".to_vec());
+    let expected_jsonb = serde_json::from_str::<serde_json::Value>("{\"b\":2,\"a\":1}")
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        decode_wire_value(&jsonb_wire, &test_db9_type(Db9TypeKind::Db9TypeKindJsonb)).unwrap(),
+        StoredValue::Jsonb(expected_jsonb)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn encoding_and_hashing_functions_match_expected_outputs() {
+    assert_eq!(
+        eval_md5_function("md5", vec![StoredValue::Text("hello".to_owned())]).unwrap(),
+        StoredValue::Text("5d41402abc4b2a76b9719d911017c592".to_owned())
+    );
+    assert_eq!(
+        eval_sha256_function("sha256", vec![StoredValue::Text("hello".to_owned())]).unwrap(),
+        StoredValue::Bytes(
+            hex::decode("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        eval_digest_function(
+            "digest",
+            vec![
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Text("sha256".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Bytes(
+            hex::decode("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        eval_encode_function(
+            "encode",
+            vec![
+                StoredValue::Bytes(b"hello".to_vec()),
+                StoredValue::Text("base64".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("aGVsbG8=".to_owned())
+    );
+    assert_eq!(
+        eval_encode_function(
+            "encode",
+            vec![
+                StoredValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+                StoredValue::Text("hex".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("deadbeef".to_owned())
+    );
+    assert_eq!(
+        eval_encode_function(
+            "encode",
+            vec![
+                StoredValue::Bytes(vec![b'a', b'\\', 0xff]),
+                StoredValue::Text("escape".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("a\\\\\\377".to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_function_supports_base64_hex_and_escape() {
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("aGVsbG8=".to_owned()),
+                StoredValue::Text("base64".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Bytes(b"hello".to_vec())
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("deadbeef".to_owned()),
+                StoredValue::Text("hex".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef])
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text("a\\\\\\377".to_owned()),
+                StoredValue::Text("escape".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Bytes(vec![b'a', b'\\', 0xff])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn stored_value_to_string_uses_pg_hex_bytea_text() {
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef])).unwrap(),
+        "\\xdeadbeef"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn regex_functions_support_basic_cases() {
+    assert_eq!(
+        eval_regex_predicate_function(
+            "__db9_regex_imatch",
+            vec![
+                StoredValue::Text("Hello".to_owned()),
+                StoredValue::Text("he".to_owned()),
+            ],
+            true,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_regexp_replace_function(
+            "regexp_replace",
+            vec![
+                StoredValue::Text("hello hello".to_owned()),
+                StoredValue::Text("hello".to_owned()),
+                StoredValue::Text("hi".to_owned()),
+                StoredValue::Text("g".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("hi hi".to_owned())
+    );
+    assert_eq!(
+        eval_regexp_matches_function(
+            "regexp_matches",
+            vec![
+                StoredValue::Text("abc123xyz".to_owned()),
+                StoredValue::Text("(\\d+)".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Text("123".to_owned())])
+    );
+    assert_eq!(
+        eval_regexp_split_to_array_function(
+            "regexp_split_to_array",
+            vec![
+                StoredValue::Text("a,b,c".to_owned()),
+                StoredValue::Text(",".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Text("a".to_owned()),
+            StoredValue::Text("b".to_owned()),
+            StoredValue::Text("c".to_owned()),
+        ])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn operator_internal_functions_match_pg_semantics() {
+    assert_eq!(
+        eval_like_function(
+            "__db9_ilike",
+            vec![
+                StoredValue::Text("Hello".to_owned()),
+                StoredValue::Text("he%".to_owned()),
+            ],
+            true,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_between_function(
+            "__db9_between",
+            vec![
+                StoredValue::Int32(20),
+                StoredValue::Int32(10),
+                StoredValue::Int32(30),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_in_list_function(
+            "__db9_not_in_list",
+            vec![
+                StoredValue::Int32(20),
+                StoredValue::Int32(10),
+                StoredValue::Null,
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_is_test_function(
+            "__db9_is_unknown",
+            vec![StoredValue::Null],
+            InternalIsTestKind::Unknown,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_is_distinct_from_function(
+            "__db9_is_not_distinct_from",
+            vec![StoredValue::Null, StoredValue::Null],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn bitwise_internal_functions_match_pg_semantics() {
+    assert_eq!(
+        eval_bitwise_binary_function(
+            "__db9_bitand",
+            vec![StoredValue::Int32(6), StoredValue::Int32(3)],
+            "AND",
+            |a, b| a & b,
+        )
+        .unwrap(),
+        StoredValue::Int32(2)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int64(3), StoredValue::Int32(2)],
+            "<<",
+            true,
+        )
+        .unwrap(),
+        StoredValue::Int64(12)
+    );
+    assert_eq!(
+        eval_bitwise_not_function("__db9_bitnot", vec![StoredValue::Int32(1)]).unwrap(),
+        StoredValue::Int32(!1)
+    );
+    let err = eval_shift_function(
+        "__db9_shl",
+        vec![StoredValue::Int32(1), StoredValue::Int32(32)],
+        "<<",
+        true,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("shift count 32 out of range"));
+}
+
+#[cfg(test)]
+#[test]
+fn json_functions_support_basic_cases() {
+    assert_eq!(
+        eval_json_build_object_function(
+            "json_build_object",
+            vec![
+                StoredValue::Text("b".to_owned()),
+                StoredValue::Int32(2),
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Int32(1),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Json(r#"{"b" : 2, "a" : 1}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_build_array_function(
+            "json_build_array",
+            vec![StoredValue::Int32(1), StoredValue::Text("hello".to_owned())],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Json(r#"[1, "hello"]"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_pretty_function(
+            "jsonb_pretty",
+            vec![StoredValue::Jsonb(
+                r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()
+            )],
+        )
+        .unwrap(),
+        StoredValue::Text(
+            "{\n    \"a\": {\n        \"x\": 1,\n        \"y\": 2\n    },\n    \"b\": 2\n}"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        eval_json_extract_path_text_function(
+            "jsonb_extract_path_text",
+            vec![
+                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Text(r#"{"x": 1, "y": 2}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_exists_any_function(
+            "jsonb_exists_any",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1,"b":2}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("z".to_owned()),
+                    StoredValue::Text("a".to_owned()),
+                ]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb("[1,2]".to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("2".to_owned())]),
+                StoredValue::Int32(42),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb("[1,2,42]".to_owned())
+    );
+    assert_eq!(
+        eval_row_to_json_function(
+            "row_to_json",
+            vec![StoredValue::Array(vec![
+                StoredValue::Int32(1),
+                StoredValue::Text("x".to_owned()),
+            ])],
+        )
+        .unwrap(),
+        StoredValue::Json(r#"{"f1":1,"f2":"x"}"#.to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn json_internal_operators_match_pg_text_outputs() {
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_arrow",
+            vec![
+                StoredValue::Json(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+            ],
+            InternalJsonAccessOp::Arrow,
+        )
+        .unwrap(),
+        StoredValue::Json(r#"{"y":2,"x":1}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_arrow",
+            vec![
+                StoredValue::Json(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
+                StoredValue::Text("{a}".to_owned()),
+            ],
+            InternalJsonAccessOp::HashArrow,
+        )
+        .unwrap(),
+        StoredValue::Json(r#"{"y":2,"x":1}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_long_arrow",
+            vec![
+                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+            ],
+            InternalJsonAccessOp::LongArrow,
+        )
+        .unwrap(),
+        StoredValue::Text(r#"{"x": 1, "y": 2}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_minus",
+            vec![
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+                StoredValue::Text("{1}".to_owned()),
+            ],
+            InternalJsonAccessOp::HashMinus,
+        )
+        .unwrap(),
+        StoredValue::Jsonb("[1,3]".to_owned())
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1,"b":2}"#.to_owned()),
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+                StoredValue::Jsonb("1".to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contained_by",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb(r#"[{"a":1,"b":2}]"#.to_owned()),
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn array_internal_operators_match_pg_edge_cases() {
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contains",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(3)]),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contained_by",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(3)]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contains",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+                StoredValue::Array(vec![StoredValue::Null]),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+    assert_eq!(
+        eval_array_overlap_function(
+            "__db9_array_overlap",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(9)]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_array_overlap_function(
+            "__db9_array_overlap",
+            vec![
+                StoredValue::Array(vec![StoredValue::Null]),
+                StoredValue::Array(vec![StoredValue::Null]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contains",
+            vec![
+                StoredValue::Null,
+                StoredValue::Array(vec![StoredValue::Int32(1)])
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_contains_function(
+            "__db9_array_contained_by",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1)]),
+                StoredValue::Null
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_overlap_function(
+            "__db9_array_overlap",
+            vec![
+                StoredValue::Null,
+                StoredValue::Array(vec![StoredValue::Int32(1)])
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn json_object_matches_pg_edge_cases() {
+    assert_eq!(
+        eval_json_object_function(
+            "jsonb_object",
+            vec![StoredValue::Array(vec![
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Text("1".to_owned()),
+                StoredValue::Text("b".to_owned()),
+                StoredValue::Text("2".to_owned()),
+            ])],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":"1","b":"2"}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_object_function(
+            "json_object",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Array(vec![StoredValue::Text("1".to_owned()), StoredValue::Null,]),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Json(r#"{"a" : "1", "b" : null}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_object_function(
+            "jsonb_object",
+            vec![StoredValue::Array(vec![
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Text("1".to_owned()),
+                StoredValue::Text("b".to_owned()),
+            ])],
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "array must have even number of elements"
+    );
+    assert_eq!(
+        eval_json_object_function(
+            "jsonb_object",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Array(vec![StoredValue::Text("1".to_owned())]),
+            ],
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "mismatched array dimensions"
+    );
+    assert_eq!(
+        eval_json_object_function(
+            "jsonb_object",
+            vec![
+                StoredValue::Array(vec![StoredValue::Text("a".to_owned()), StoredValue::Null,]),
+                StoredValue::Array(vec![
+                    StoredValue::Text("1".to_owned()),
+                    StoredValue::Text("2".to_owned()),
+                ]),
+            ],
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "null value not allowed for object key"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn jsonb_strip_nulls_matches_pg_edge_cases() {
+    assert_eq!(
+        eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![StoredValue::Jsonb(
+                r#"{"a":1,"b":null,"c":{"d":null,"e":2},"f":[1,null,{"g":null,"h":3}]}"#.to_owned(),
+            )],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":1,"c":{"e":2},"f":[1,null,{"h":3}]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![
+                StoredValue::Jsonb(r#"[1,null,{"a":null,"b":2}]"#.to_owned()),
+                StoredValue::Boolean(true),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"[1,{"b":2}]"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![
+                StoredValue::Jsonb(r#"[1,null,{"a":null,"b":2}]"#.to_owned()),
+                StoredValue::Boolean(false),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"[1,null,{"b":2}]"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![StoredValue::Jsonb("[1]".to_owned()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn jsonb_insert_matches_pg_edge_cases() {
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("1".to_owned()),
+                ]),
+                StoredValue::Jsonb("9".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":[1,9,2]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("1".to_owned()),
+                ]),
+                StoredValue::Jsonb("9".to_owned()),
+                StoredValue::Boolean(true),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":[1,2,9]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("-99".to_owned()),
+                ]),
+                StoredValue::Jsonb("9".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":[9,1,2]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":{}}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("b".to_owned()),
+                    StoredValue::Text("c".to_owned()),
+                ]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":{}}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":{"b":1}}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("b".to_owned()),
+                ]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot replace existing key\nHINT:  Try using the function jsonb_set to replace key value."
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("0".to_owned())]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot set path in scalar"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn jsonb_set_matches_pg_sql_null_strictness() {
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Null,
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("a".to_owned())]),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("b".to_owned())]),
+                StoredValue::Jsonb("42".to_owned()),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn array_functions_match_pg_edge_cases() {
+    assert_eq!(
+        eval_array_position_function(
+            "array_position",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Int32(1),
+                    StoredValue::Null,
+                    StoredValue::Int32(2),
+                ]),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Int32(2)
+    );
+    assert_eq!(
+        eval_array_remove_function(
+            "array_remove",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Int32(1),
+                    StoredValue::Null,
+                    StoredValue::Int32(2),
+                    StoredValue::Null,
+                ]),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text(String::new()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Text("abc".to_owned())])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![StoredValue::Text("abc".to_owned()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Text("a".to_owned()),
+            StoredValue::Text("b".to_owned()),
+            StoredValue::Text("c".to_owned()),
+        ])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![
+                StoredValue::Text(String::new()),
+                StoredValue::Text(",".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![
+                StoredValue::Text(String::new()),
+                StoredValue::Text(String::new()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![StoredValue::Text(String::new()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![])
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn temporal_values_support_equality_and_ordering() {
     assert_eq!(
         values_equal(
             &StoredValue::Timestamp(1_700_000_000_000),
@@ -1147,6 +2726,795 @@ fn timestamp_values_support_equality_and_ordering() {
         .unwrap(),
         Some(Ordering::Less)
     );
+    assert_eq!(
+        values_equal(&StoredValue::Date(19_724), &StoredValue::Date(19_724)).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Date(19_724), &StoredValue::Date(19_725)).unwrap(),
+        Some(Ordering::Less)
+    );
+    assert_eq!(
+        values_equal(&StoredValue::Time(10), &StoredValue::Time(10)).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Time(10), &StoredValue::Time(11)).unwrap(),
+        Some(Ordering::Less)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn string_functions_propagate_null_args() {
+    assert_eq!(
+        eval_trim_function(
+            "btrim",
+            vec![StoredValue::Text("  Bravo  ".to_owned()), StoredValue::Null],
+            TrimSide::Both,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_strpos_function(
+            "strpos",
+            vec![StoredValue::Text("Bravo".to_owned()), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn round_with_null_precision_returns_null() {
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Float64(20.6), StoredValue::Null]).unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Float64(20.6)]).unwrap(),
+        StoredValue::Float64(21.0)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn datetime_functions_evaluate_timestamp_inputs() {
+    let timestamp = 1_704_198_896_000;
+
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("day".to_owned()),
+                StoredValue::Timestamp(timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(2.0)
+    );
+    assert_eq!(
+        eval_date_trunc_function(
+            "date_trunc",
+            vec![
+                StoredValue::Text("hour".to_owned()),
+                StoredValue::Timestamp(timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(1_704_196_800_000)
+    );
+    assert_eq!(
+        eval_date_function("date", vec![StoredValue::Timestamp(timestamp)]).unwrap(),
+        StoredValue::Date(19_724)
+    );
+    assert_eq!(
+        eval_date_function("date", vec![StoredValue::Text("2024-01-02".to_owned())]).unwrap(),
+        StoredValue::Date(19_724)
+    );
+    assert_eq!(
+        eval_make_date_function(
+            "make_date",
+            vec![
+                StoredValue::Int32(2024),
+                StoredValue::Int32(1),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Date(19_724)
+    );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(8),
+                StoredValue::Int32(15),
+                StoredValue::Float64(23.5),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(29_723_500_000)
+    );
+    let expected_timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+        .unwrap()
+        .and_hms_micro_opt(8, 15, 23, 500_000)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(
+        eval_make_timestamp_function(
+            "make_timestamp",
+            vec![
+                StoredValue::Int32(2024),
+                StoredValue::Int32(1),
+                StoredValue::Int32(2),
+                StoredValue::Int32(8),
+                StoredValue::Int32(15),
+                StoredValue::Float64(23.5),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(expected_timestamp)
+    );
+    let expected_timestamptz = Utc
+        .timestamp_opt(1_704_187_323, 500_000_000)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        eval_to_timestamp_function("to_timestamp", vec![StoredValue::Float64(1_704_187_323.5)],)
+            .unwrap(),
+        StoredValue::Timestamp(expected_timestamptz)
+    );
+    assert_eq!(
+        eval_make_interval_function(
+            "make_interval",
+            vec![
+                StoredValue::Int32(1),
+                StoredValue::Int32(2),
+                StoredValue::Int32(0),
+                StoredValue::Int32(3),
+                StoredValue::Int32(4),
+                StoredValue::Int32(5),
+                StoredValue::Float64(6.5),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 14,
+            millis: 273_906_500,
+        })
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("epoch".to_owned()),
+                StoredValue::Interval(StoredIntervalValue {
+                    months: 0,
+                    millis: 273_906_500,
+                }),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(273_906.5)
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text("2024-01-01 00:00:00".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 0,
+            millis: 131_696_000,
+        })
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text("YYYY-MM-DD HH24:MI:SS".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02 12:34:56".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Date(19_724),
+                StoredValue::Text("YYYY-MM-DD".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Text("2024-01-02 08:15:23".to_owned()),
+                StoredValue::Text("YYYY-MM-DD HH24:MI:SS".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02 08:15:23".to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn cast_expr_supports_text_and_identity_targets() {
+    let row = StoredRow {
+        values: vec![StoredValue::Int32(42)],
+    };
+    let cast_to_text = test_db9_cast_expr(
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+        Db9TypeKind::Db9TypeKindText,
+    );
+    assert_eq!(
+        eval_expr(&cast_to_text, &row).unwrap(),
+        StoredValue::Text("42".to_owned())
+    );
+
+    let identity_cast = test_db9_cast_expr(
+        test_db9_func_expr(
+            "date_part",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![
+                test_db9_text_const_expr("epoch"),
+                test_db9_func_expr(
+                    "make_interval",
+                    Db9TypeKind::Db9TypeKindInterval,
+                    vec![
+                        test_db9_int32_const_expr(0),
+                        test_db9_int32_const_expr(0),
+                        test_db9_int32_const_expr(0),
+                        test_db9_int32_const_expr(2),
+                        test_db9_int32_const_expr(3),
+                        test_db9_int32_const_expr(4),
+                        test_db9_numeric_const_expr("5.5"),
+                    ],
+                ),
+            ],
+        ),
+        Db9TypeKind::Db9TypeKindFloat64,
+    );
+    assert_eq!(
+        eval_expr(&identity_cast, &StoredRow { values: vec![] }).unwrap(),
+        StoredValue::Float64(183_845.5)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn interval_datetime_functions_cover_defaults_nulls_and_reverse_order() {
+    assert_eq!(
+        eval_make_interval_function("make_interval", vec![]).unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 0,
+            millis: 0,
+        })
+    );
+    assert_eq!(
+        eval_make_interval_function(
+            "make_interval",
+            vec![
+                StoredValue::Int32(1),
+                StoredValue::Int32(2),
+                StoredValue::Int32(0),
+                StoredValue::Int32(3),
+                StoredValue::Int32(4),
+                StoredValue::Int32(5),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Text("2024-01-01 00:00:00".to_owned()),
+                StoredValue::Text("2024-02-01 00:00:00".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: -1,
+            millis: 0,
+        })
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Null,
+                StoredValue::Text("2024-02-01 00:00:00".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Text("2024-05-01 08:00:00".to_owned()),
+                StoredValue::Text("2024-03-15 12:34:56.789".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(StoredIntervalValue {
+            months: 1,
+            millis: 1_452_303_211,
+        })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
+    let row = StoredRow { values: vec![] };
+    let timestamp = 1_704_198_896_000;
+
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "substr",
+                vec![
+                    test_db9_text_const_expr("  Bravo  "),
+                    test_db9_int32_const_expr(3),
+                    test_db9_int32_const_expr(5),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Text("Bravo".to_owned())
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call("trim", vec![test_db9_text_const_expr("  Bravo  ")]),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Text("Bravo".to_owned())
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "position",
+                vec![
+                    test_db9_text_const_expr("  Bravo  "),
+                    test_db9_text_const_expr("Bravo"),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Int32(3)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call("ceiling", vec![test_db9_float64_const_expr(-20.6)]),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Float64(-20.0)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "extract",
+                vec![
+                    test_db9_text_const_expr("day"),
+                    test_db9_timestamp_const_expr(timestamp),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Float64(2.0)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call("date", vec![test_db9_date_const_expr(19_725)]),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Date(19_725)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "make_date",
+                vec![
+                    test_db9_int32_const_expr(2024),
+                    test_db9_int32_const_expr(1),
+                    test_db9_int32_const_expr(2),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Date(19_724)
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "make_time",
+                vec![
+                    test_db9_int32_const_expr(8),
+                    test_db9_int32_const_expr(15),
+                    test_db9_float64_const_expr(23.5),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Time(29_723_500_000)
+    );
+    let expected_timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+        .unwrap()
+        .and_hms_micro_opt(8, 15, 23, 500_000)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "make_timestamp",
+                vec![
+                    test_db9_int32_const_expr(2024),
+                    test_db9_int32_const_expr(1),
+                    test_db9_int32_const_expr(2),
+                    test_db9_int32_const_expr(8),
+                    test_db9_int32_const_expr(15),
+                    test_db9_float64_const_expr(23.5),
+                ],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Timestamp(expected_timestamp)
+    );
+    let expected_timestamptz = Utc
+        .timestamp_opt(1_704_187_323, 500_000_000)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "to_timestamp",
+                vec![test_db9_float64_const_expr(1_704_187_323.5)],
+            ),
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Timestamp(expected_timestamptz)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn extended_string_functions_match_server_semantics() {
+    assert_eq!(
+        eval_concat_function(vec![
+            StoredValue::Text("a".to_owned()),
+            StoredValue::Null,
+            StoredValue::Int32(7),
+        ])
+        .unwrap(),
+        StoredValue::Text("a7".to_owned())
+    );
+    assert_eq!(
+        eval_concat_ws_function(vec![
+            StoredValue::Text("|".to_owned()),
+            StoredValue::Text("alpha".to_owned()),
+            StoredValue::Null,
+            StoredValue::Int32(7),
+        ])
+        .unwrap(),
+        StoredValue::Text("alpha|7".to_owned())
+    );
+    assert_eq!(
+        eval_pad_function(
+            "lpad",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Int32(8),
+                StoredValue::Text("xy".to_owned()),
+            ],
+            PadSide::Left,
+        )
+        .unwrap(),
+        StoredValue::Text("xyxBravo".to_owned())
+    );
+    assert_eq!(
+        eval_repeat_function(
+            "repeat",
+            vec![StoredValue::Text("ab".to_owned()), StoredValue::Int32(2)],
+        )
+        .unwrap(),
+        StoredValue::Text("abab".to_owned())
+    );
+    assert_eq!(
+        eval_replace_function(
+            "replace",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Text("av".to_owned()),
+                StoredValue::Text("_".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("Br_o".to_owned())
+    );
+    assert_eq!(
+        eval_initcap_function("initcap", vec![StoredValue::Text("hello-world".to_owned())],)
+            .unwrap(),
+        StoredValue::Text("Hello-World".to_owned())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("a-Bravo-c".to_owned()),
+                StoredValue::Text("-".to_owned()),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("Bravo".to_owned())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("a,b,c,d".to_owned()),
+                StoredValue::Text(",".to_owned()),
+                StoredValue::Int64(-2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("c".to_owned())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text(String::new()),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("abc".to_owned())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text(String::new()),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text(String::new())
+    );
+    assert_eq!(
+        eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text(String::new()),
+                StoredValue::Int32(-1),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("abc".to_owned())
+    );
+    let err = eval_split_part_function(
+        "split_part",
+        vec![
+            StoredValue::Text("a,b,c".to_owned()),
+            StoredValue::Text(",".to_owned()),
+            StoredValue::Int32(0),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("field position must not be zero"));
+    assert_eq!(
+        eval_translate_function(
+            "translate",
+            vec![
+                StoredValue::Text("bravo".to_owned()),
+                StoredValue::Text("ab".to_owned()),
+                StoredValue::Text("12".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2r1vo".to_owned())
+    );
+    assert_eq!(
+        eval_quote_ident_function(
+            "quote_ident",
+            vec![StoredValue::Text("Mixed Name".to_owned())],
+        )
+        .unwrap(),
+        StoredValue::Text("\"Mixed Name\"".to_owned())
+    );
+    assert_eq!(
+        eval_quote_literal_function("quote_literal", vec![StoredValue::Text("it's".to_owned())],)
+            .unwrap(),
+        StoredValue::Text("'it''s'".to_owned())
+    );
+    assert_eq!(
+        eval_quote_nullable_function("quote_nullable", vec![StoredValue::Null]).unwrap(),
+        StoredValue::Text("NULL".to_owned())
+    );
+    assert_eq!(
+        eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Text("Bravo".to_owned()),
+                StoredValue::Text("ZZ".to_owned()),
+                StoredValue::Int32(2),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("BZZvo".to_owned())
+    );
+    assert_eq!(
+        eval_format_function(vec![
+            StoredValue::Text("%s:%L:%I".to_owned()),
+            StoredValue::Int32(7),
+            StoredValue::Text("it's".to_owned()),
+            StoredValue::Text("odd name".to_owned()),
+        ])
+        .unwrap(),
+        StoredValue::Text("7:'it''s':\"odd name\"".to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn quote_ident_rejects_non_text_values() {
+    let err = eval_quote_ident_function("quote_ident", vec![StoredValue::Int32(7)]).unwrap_err();
+    assert!(err.to_string().contains("quote_ident(integer)"));
+}
+
+#[cfg(test)]
+#[test]
+fn extended_math_functions_match_server_semantics() {
+    assert_eq!(
+        eval_trunc_function("trunc", vec![StoredValue::Float64(8.75)]).unwrap(),
+        StoredValue::Float64(8.0)
+    );
+    assert_eq!(
+        eval_trunc_function(
+            "trunc",
+            vec![StoredValue::Float64(8.75), StoredValue::Int32(1)],
+        )
+        .unwrap(),
+        StoredValue::Float64(8.7)
+    );
+    assert_eq!(
+        eval_mod_function("mod", vec![StoredValue::Int64(27), StoredValue::Int64(4)]).unwrap(),
+        StoredValue::Int64(3)
+    );
+    let err =
+        eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();
+    assert!(err.to_string().contains("division by zero"));
+    assert_eq!(
+        eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
+        StoredValue::Float64(-1.0)
+    );
+    assert_eq!(
+        eval_sign_function("sign", vec![StoredValue::Int64(0)]).unwrap(),
+        StoredValue::Float64(0.0)
+    );
+    assert_eq!(
+        eval_sign_function("sign", vec![StoredValue::Float64(2.5)]).unwrap(),
+        StoredValue::Float64(1.0)
+    );
+    assert_eq!(
+        eval_pi_function("pi", vec![]).unwrap(),
+        StoredValue::Float64(std::f64::consts::PI)
+    );
+
+    let sqrt = eval_float64_unary_math_function("sqrt", vec![StoredValue::Int32(16)], |value| {
+        value.sqrt()
+    })
+    .unwrap();
+    let cbrt = eval_float64_unary_math_function("cbrt", vec![StoredValue::Int32(8)], pg_like_cbrt)
+        .unwrap();
+    let power =
+        eval_power_function("power", vec![StoredValue::Int32(2), StoredValue::Int32(3)]).unwrap();
+    let exp =
+        eval_float64_unary_math_function("exp", vec![StoredValue::Int32(0)], |value| value.exp())
+            .unwrap();
+    let ln =
+        eval_float64_unary_math_function("ln", vec![StoredValue::Int32(1)], |value| value.ln())
+            .unwrap();
+    let log10 = eval_float64_unary_math_function("log10", vec![StoredValue::Int32(100)], |value| {
+        value.log10()
+    })
+    .unwrap();
+    let degrees = eval_float64_unary_math_function(
+        "degrees",
+        vec![StoredValue::Float64(std::f64::consts::PI)],
+        |value| value.to_degrees(),
+    )
+    .unwrap();
+    let radians =
+        eval_float64_unary_math_function("radians", vec![StoredValue::Int32(180)], |value| {
+            value.to_radians()
+        })
+        .unwrap();
+    let asin = eval_float64_unary_math_function("asin", vec![StoredValue::Float64(0.0)], |value| {
+        value.asin()
+    })
+    .unwrap();
+    let acos = eval_float64_unary_math_function("acos", vec![StoredValue::Float64(1.0)], |value| {
+        value.acos()
+    })
+    .unwrap();
+    let atan = eval_float64_unary_math_function("atan", vec![StoredValue::Float64(0.0)], |value| {
+        value.atan()
+    })
+    .unwrap();
+    let atan2 = eval_atan2_function(
+        "atan2",
+        vec![StoredValue::Float64(1.0), StoredValue::Float64(1.0)],
+    )
+    .unwrap();
+    let hashtext =
+        eval_hashtext_function("hashtext", vec![StoredValue::Text("hello".to_owned())]).unwrap();
+    let width_bucket = eval_width_bucket_function(
+        "width_bucket",
+        vec![
+            StoredValue::Float64(5.0),
+            StoredValue::Float64(0.0),
+            StoredValue::Float64(10.0),
+            StoredValue::Int32(5),
+        ],
+    )
+    .unwrap();
+
+    let assert_float = |value: StoredValue, expected: f64| match value {
+        StoredValue::Float64(value) => assert!((value - expected).abs() < 1e-12),
+        other => panic!("expected FLOAT64 result, got {:?}", other),
+    };
+
+    assert_float(sqrt, 4.0);
+    assert_float(cbrt, 2.0);
+    assert_float(power, 8.0);
+    assert_float(exp, 1.0);
+    assert_float(ln, 0.0);
+    assert_float(log10, 2.0);
+    assert_float(degrees, 180.0);
+    assert_float(radians, std::f64::consts::PI);
+    assert_float(asin, 0.0);
+    assert_float(acos, 0.0);
+    assert_float(atan, 0.0);
+    assert_float(atan2, std::f64::consts::FRAC_PI_4);
+    assert_eq!(hashtext, StoredValue::Int32(-1_870_292_951));
+    assert_eq!(width_bucket, StoredValue::Int32(3));
 }
 
 #[cfg(test)]
@@ -1480,6 +3848,392 @@ fn project_row(request: &Db9DagRequest, row: &StoredRow) -> Result<Db9Row> {
     encode_projected_row(request.get_projections(), values)
 }
 
+#[derive(Debug, Clone)]
+enum PartialAggregateState {
+    Count(i64),
+    SumInt64(Option<i64>),
+    SumFloat64(Option<f64>),
+    Min(StoredValue),
+    Max(StoredValue),
+    BoolAnd(Option<bool>),
+    BoolOr(Option<bool>),
+    AvgFloat64 { sum: f64, count: i64 },
+}
+
+fn partial_state_layout_kinds(
+    spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
+) -> Vec<Db9TypeKind> {
+    spec.get_partial_state_types()
+        .iter()
+        .map(Db9Type::get_kind)
+        .collect()
+}
+
+fn validate_partial_aggregate_spec(
+    spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
+) -> Result<()> {
+    let layout = partial_state_layout_kinds(spec);
+    match spec.get_function_name().to_ascii_uppercase().as_str() {
+        "COUNT" if layout == [Db9TypeKind::Db9TypeKindInt64] => Ok(()),
+        "SUM"
+            if matches!(
+                layout.as_slice(),
+                [Db9TypeKind::Db9TypeKindInt64] | [Db9TypeKind::Db9TypeKindFloat64]
+            ) =>
+        {
+            Ok(())
+        }
+        "MIN" | "MAX"
+            if layout.len() == 1 && !matches!(layout[0], Db9TypeKind::Db9TypeKindUnspecified) =>
+        {
+            Ok(())
+        }
+        "BOOL_AND" | "BOOL_OR" | "EVERY" if layout == [Db9TypeKind::Db9TypeKindBoolean] => Ok(()),
+        "AVG"
+            if layout
+                == [
+                    Db9TypeKind::Db9TypeKindFloat64,
+                    Db9TypeKind::Db9TypeKindInt64,
+                ] =>
+        {
+            Ok(())
+        }
+        other => Err(Error::Other(format!(
+            "DB9 aggregate '{}' with partial state layout {:?} is not supported yet",
+            other, layout
+        ))),
+    }
+}
+
+fn partial_group_key_type_supported(data_type: &Db9Type) -> bool {
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindBoolean
+            | Db9TypeKind::Db9TypeKindInt32
+            | Db9TypeKind::Db9TypeKindInt64
+            | Db9TypeKind::Db9TypeKindDate
+            | Db9TypeKind::Db9TypeKindTime
+            | Db9TypeKind::Db9TypeKindTimestamp
+            | Db9TypeKind::Db9TypeKindTimestamptz
+    )
+}
+
+fn validate_partial_group_key_expr(expr: &Db9Expr) -> Result<()> {
+    if !partial_group_key_type_supported(expr.get_return_type()) {
+        return Err(Error::Other(format!(
+            "DB9 aggregate GROUP BY key type {:?} is not supported yet",
+            expr.get_return_type().get_kind()
+        )));
+    }
+    Ok(())
+}
+
+fn encode_stored_group_key_value(buf: &mut Vec<u8>, value: &StoredValue) -> Result<()> {
+    match value {
+        StoredValue::Null => buf.push(0),
+        StoredValue::Boolean(value) => {
+            buf.push(1);
+            buf.push(u8::from(*value));
+        }
+        StoredValue::Int32(value) => {
+            buf.push(2);
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        StoredValue::Int64(value) => {
+            buf.push(3);
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        StoredValue::Timestamp(value) => {
+            buf.push(4);
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        StoredValue::Time(value) => {
+            buf.push(5);
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        StoredValue::Date(value) => {
+            buf.push(6);
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 aggregate GROUP BY key does not support {}",
+                other.kind_name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encode_stored_group_key(values: &[StoredValue]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(values.len() * 16 + 8);
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    for value in values {
+        encode_stored_group_key_value(&mut out, value)?;
+    }
+    Ok(out)
+}
+
+impl PartialAggregateState {
+    fn new(spec: &kvproto::db9_coprocessor::Db9AggregateSpec) -> Result<Self> {
+        validate_partial_aggregate_spec(spec)?;
+        match spec.get_function_name().to_ascii_uppercase().as_str() {
+            "COUNT" => Ok(Self::Count(0)),
+            "SUM" => {
+                let kind = spec.get_partial_state_types()[0].get_kind();
+                match kind {
+                    Db9TypeKind::Db9TypeKindInt64 => Ok(Self::SumInt64(None)),
+                    Db9TypeKind::Db9TypeKindFloat64 => Ok(Self::SumFloat64(None)),
+                    _ => Err(Error::Other(format!(
+                        "DB9 SUM partial state kind {:?} is not supported",
+                        kind
+                    ))),
+                }
+            }
+            "MIN" => Ok(Self::Min(StoredValue::Null)),
+            "MAX" => Ok(Self::Max(StoredValue::Null)),
+            "BOOL_AND" | "EVERY" => Ok(Self::BoolAnd(None)),
+            "BOOL_OR" => Ok(Self::BoolOr(None)),
+            "AVG" => Ok(Self::AvgFloat64 { sum: 0.0, count: 0 }),
+            other => Err(Error::Other(format!(
+                "DB9 aggregate '{}' is not supported yet",
+                other
+            ))),
+        }
+    }
+
+    fn update(
+        &mut self,
+        spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
+        table: &Db9TableInfo,
+        row: &StoredRow,
+    ) -> Result<()> {
+        let value = if spec.has_arg() {
+            eval_expr(spec.get_arg(), table, row)?
+        } else {
+            StoredValue::Int32(1)
+        };
+
+        match self {
+            Self::Count(total) => {
+                if !value.is_null() {
+                    *total += 1;
+                }
+                Ok(())
+            }
+            Self::SumInt64(total) => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Int32(value) => {
+                    *total = Some(total.unwrap_or(0) + i64::from(value));
+                    Ok(())
+                }
+                StoredValue::Int64(value) => {
+                    *total = Some(total.unwrap_or(0) + value);
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 SUM(int8) does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+            Self::SumFloat64(total) => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Int32(value) => {
+                    *total = Some(total.unwrap_or(0.0) + f64::from(value));
+                    Ok(())
+                }
+                StoredValue::Int64(value) => {
+                    *total = Some(total.unwrap_or(0.0) + value as f64);
+                    Ok(())
+                }
+                StoredValue::Float64(value) => {
+                    *total = Some(total.unwrap_or(0.0) + value);
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 SUM(float8) does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+            Self::Min(current) => {
+                if value.is_null() {
+                    return Ok(());
+                }
+                if current.is_null()
+                    || matches!(compare_values(&value, current)?, Some(Ordering::Less))
+                {
+                    *current = value;
+                }
+                Ok(())
+            }
+            Self::Max(current) => {
+                if value.is_null() {
+                    return Ok(());
+                }
+                if current.is_null()
+                    || matches!(compare_values(&value, current)?, Some(Ordering::Greater))
+                {
+                    *current = value;
+                }
+                Ok(())
+            }
+            Self::BoolAnd(current) => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Boolean(value) => {
+                    *current = Some(current.unwrap_or(true) && value);
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 BOOL_AND does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+            Self::BoolOr(current) => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Boolean(value) => {
+                    *current = Some(current.unwrap_or(false) || value);
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 BOOL_OR does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+            Self::AvgFloat64 { sum, count } => match value {
+                StoredValue::Null => Ok(()),
+                StoredValue::Int32(value) => {
+                    *sum += f64::from(value);
+                    *count += 1;
+                    Ok(())
+                }
+                StoredValue::Int64(value) => {
+                    *sum += value as f64;
+                    *count += 1;
+                    Ok(())
+                }
+                StoredValue::Float64(value) => {
+                    *sum += value;
+                    *count += 1;
+                    Ok(())
+                }
+                other => Err(Error::Other(format!(
+                    "DB9 AVG(float8) does not support {} input",
+                    other.kind_name()
+                ))),
+            },
+        }
+    }
+
+    fn into_partial_values(self) -> Vec<StoredValue> {
+        match self {
+            Self::Count(total) => vec![StoredValue::Int64(total)],
+            Self::SumInt64(total) => {
+                vec![total.map(StoredValue::Int64).unwrap_or(StoredValue::Null)]
+            }
+            Self::SumFloat64(total) => {
+                vec![total.map(StoredValue::Float64).unwrap_or(StoredValue::Null)]
+            }
+            Self::Min(value) | Self::Max(value) => vec![value],
+            Self::BoolAnd(value) | Self::BoolOr(value) => {
+                vec![value.map(StoredValue::Boolean).unwrap_or(StoredValue::Null)]
+            }
+            Self::AvgFloat64 { sum, count } => {
+                let sum = if count == 0 {
+                    StoredValue::Null
+                } else {
+                    StoredValue::Float64(sum)
+                };
+                vec![sum, StoredValue::Int64(count)]
+            }
+        }
+    }
+}
+
+struct PartialAggregateGroupState {
+    group_values: Vec<StoredValue>,
+    states: Vec<PartialAggregateState>,
+}
+
+impl PartialAggregateGroupState {
+    fn new(
+        aggregate_specs: &[kvproto::db9_coprocessor::Db9AggregateSpec],
+        group_values: Vec<StoredValue>,
+    ) -> Result<Self> {
+        Ok(Self {
+            group_values,
+            states: aggregate_specs
+                .iter()
+                .map(PartialAggregateState::new)
+                .collect::<Result<Vec<_>>>()?,
+        })
+    }
+}
+
+fn encode_partial_aggregate_row(
+    request: &Db9DagRequest,
+    states: Vec<PartialAggregateState>,
+) -> Result<Db9Row> {
+    encode_partial_aggregate_group_row(request, &[], states)
+}
+
+fn encode_partial_aggregate_group_row(
+    request: &Db9DagRequest,
+    group_values: &[StoredValue],
+    states: Vec<PartialAggregateState>,
+) -> Result<Db9Row> {
+    let aggregate = request.get_aggregate();
+    if group_values.len() != aggregate.get_group_keys().len() {
+        return Err(Error::Other(format!(
+            "DB9 partial aggregate group width {} does not match request width {}",
+            group_values.len(),
+            aggregate.get_group_keys().len()
+        )));
+    }
+    if states.len() != aggregate.get_aggregates().len() {
+        return Err(Error::Other(format!(
+            "DB9 partial aggregate state width {} does not match request width {}",
+            states.len(),
+            aggregate.get_aggregates().len()
+        )));
+    }
+
+    let mut values = group_values.to_vec();
+    values.extend(
+        states
+            .into_iter()
+            .flat_map(PartialAggregateState::into_partial_values),
+    );
+    let mut expected_types = Vec::new();
+    for group_key in aggregate.get_group_keys() {
+        expected_types.push(group_key.get_return_type());
+    }
+    for spec in aggregate.get_aggregates() {
+        expected_types.extend(spec.get_partial_state_types().iter());
+    }
+    if values.len() != expected_types.len() {
+        return Err(Error::Other(format!(
+            "DB9 partial aggregate encoded {} values for {} state types",
+            values.len(),
+            expected_types.len()
+        )));
+    }
+    let named_exprs = expected_types
+        .iter()
+        .enumerate()
+        .map(|(idx, data_type)| {
+            let mut expr = Db9NamedExpr::default();
+            expr.set_name(format!("partial_state_{}", idx));
+            expr.set_expr({
+                let mut inner = Db9Expr::default();
+                inner.set_return_type(data_type.clone());
+                inner
+            });
+            expr
+        })
+        .collect::<Vec<_>>();
+    encode_projected_row(&named_exprs, values)
+}
+
 fn resolve_column_ref(
     table: &Db9TableInfo,
     row: &StoredRow,
@@ -1573,6 +4327,10 @@ fn eval_function_call(
                 _ => Ok(StoredValue::Null),
             })
         }
+        "concat" => eval_concat_function(args),
+        "concat_ws" => eval_concat_ws_function(args),
+        "left" => eval_left_function(&function_name, args),
+        "right" => eval_right_function(&function_name, args),
         "abs" => eval_unary_function(&function_name, args, |value| match value {
             StoredValue::Int32(value) => Ok(StoredValue::Int32(value.saturating_abs())),
             StoredValue::Int64(value) => Ok(StoredValue::Int64(value.saturating_abs())),
@@ -1598,11 +4356,214 @@ fn eval_function_call(
                 Ok(iter.next().unwrap())
             }
         }
+        "substring" | "substr" => eval_substring_function(&function_name, args),
+        "trim" | "btrim" => eval_trim_function(&function_name, args, TrimSide::Both),
+        "ltrim" => eval_trim_function(&function_name, args, TrimSide::Leading),
+        "rtrim" => eval_trim_function(&function_name, args, TrimSide::Trailing),
+        "lpad" => eval_pad_function(&function_name, args, PadSide::Left),
+        "rpad" => eval_pad_function(&function_name, args, PadSide::Right),
+        "repeat" => eval_repeat_function(&function_name, args),
+        "replace" => eval_replace_function(&function_name, args),
+        "reverse" => eval_reverse_function(&function_name, args),
+        "initcap" => eval_initcap_function(&function_name, args),
+        "ascii" => eval_ascii_function(&function_name, args),
+        "chr" => eval_chr_function(&function_name, args),
+        "strpos" | "position" => eval_strpos_function(&function_name, args),
+        "split_part" => eval_split_part_function(&function_name, args),
+        "translate" => eval_translate_function(&function_name, args),
+        "quote_ident" => eval_quote_ident_function(&function_name, args),
+        "quote_literal" => eval_quote_literal_function(&function_name, args),
+        "quote_nullable" => eval_quote_nullable_function(&function_name, args),
+        "__db9_make_array" => eval_make_array_function(args),
+        "__db9_like" => eval_like_function(&function_name, args, false, false),
+        "__db9_ilike" => eval_like_function(&function_name, args, true, false),
+        "__db9_not_like" => eval_like_function(&function_name, args, false, true),
+        "__db9_not_ilike" => eval_like_function(&function_name, args, true, true),
+        "__db9_between" => eval_between_function(&function_name, args, false),
+        "__db9_not_between" => eval_between_function(&function_name, args, true),
+        "__db9_in_list" => eval_in_list_function(&function_name, args, false),
+        "__db9_not_in_list" => eval_in_list_function(&function_name, args, true),
+        "__db9_is_true" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::True, false)
+        }
+        "__db9_is_not_true" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::True, true)
+        }
+        "__db9_is_false" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::False, false)
+        }
+        "__db9_is_not_false" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::False, true)
+        }
+        "__db9_is_unknown" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::Unknown, false)
+        }
+        "__db9_is_not_unknown" => {
+            eval_is_test_function(&function_name, args, InternalIsTestKind::Unknown, true)
+        }
+        "__db9_is_distinct_from" => eval_is_distinct_from_function(&function_name, args, false),
+        "__db9_is_not_distinct_from" => eval_is_distinct_from_function(&function_name, args, true),
+        "__db9_bitand" => eval_bitwise_binary_function(&function_name, args, "AND", |a, b| a & b),
+        "__db9_bitor" => eval_bitwise_binary_function(&function_name, args, "OR", |a, b| a | b),
+        "__db9_bitxor" => eval_bitwise_binary_function(&function_name, args, "XOR", |a, b| a ^ b),
+        "__db9_shl" => eval_shift_function(&function_name, args, "<<", true),
+        "__db9_shr" => eval_shift_function(&function_name, args, ">>", false),
+        "__db9_bitnot" => eval_bitwise_not_function(&function_name, args),
+        "__db9_regex_match" => eval_regex_predicate_function(&function_name, args, false, false),
+        "__db9_regex_imatch" => eval_regex_predicate_function(&function_name, args, true, false),
+        "__db9_regex_not_match" => eval_regex_predicate_function(&function_name, args, false, true),
+        "__db9_regex_not_imatch" => eval_regex_predicate_function(&function_name, args, true, true),
+        "md5" => eval_md5_function(&function_name, args),
+        "sha256" => eval_sha256_function(&function_name, args),
+        "digest" => eval_digest_function(&function_name, args),
+        "encode" => eval_encode_function(&function_name, args),
+        "decode" => eval_decode_function(&function_name, args),
+        "__db9_json_arrow" => {
+            eval_json_access_function(&function_name, args, InternalJsonAccessOp::Arrow)
+        }
+        "__db9_json_long_arrow" => {
+            eval_json_access_function(&function_name, args, InternalJsonAccessOp::LongArrow)
+        }
+        "__db9_json_hash_arrow" => {
+            eval_json_access_function(&function_name, args, InternalJsonAccessOp::HashArrow)
+        }
+        "__db9_json_hash_long_arrow" => {
+            eval_json_access_function(&function_name, args, InternalJsonAccessOp::HashLongArrow)
+        }
+        "__db9_json_hash_minus" => {
+            eval_json_access_function(&function_name, args, InternalJsonAccessOp::HashMinus)
+        }
+        "__db9_array_contains" => eval_array_contains_function(&function_name, args, false),
+        "__db9_array_contained_by" => eval_array_contains_function(&function_name, args, true),
+        "__db9_array_overlap" => eval_array_overlap_function(&function_name, args),
+        "__db9_json_contains" => eval_json_contains_function(&function_name, args, false),
+        "__db9_json_contained_by" => eval_json_contains_function(&function_name, args, true),
+        "json_array_length" => eval_json_array_length_function(&function_name, args),
+        "jsonb_array_length" => eval_json_array_length_function(&function_name, args),
+        "json_typeof" => eval_json_typeof_function(&function_name, args),
+        "jsonb_typeof" => eval_json_typeof_function(&function_name, args),
+        "json_build_object" => eval_json_build_object_function(&function_name, args, false),
+        "jsonb_build_object" => eval_json_build_object_function(&function_name, args, true),
+        "json_build_array" => eval_json_build_array_function(&function_name, args, false),
+        "jsonb_build_array" => eval_json_build_array_function(&function_name, args, true),
+        "json_extract_path" => eval_json_extract_path_function(&function_name, args, false),
+        "jsonb_extract_path" => eval_json_extract_path_function(&function_name, args, true),
+        "json_extract_path_text" => {
+            eval_json_extract_path_text_function(&function_name, args, false)
+        }
+        "jsonb_extract_path_text" => {
+            eval_json_extract_path_text_function(&function_name, args, true)
+        }
+        "jsonb_pretty" => eval_json_pretty_function(&function_name, args),
+        "to_json" => eval_to_json_function(&function_name, args, false),
+        "to_jsonb" => eval_to_json_function(&function_name, args, true),
+        "row_to_json" => eval_row_to_json_function(&function_name, args),
+        "jsonb_set" | "json_set" => eval_jsonb_set_function(&function_name, args),
+        "jsonb_exists" => eval_json_exists_function(&function_name, args),
+        "jsonb_exists_any" => eval_json_exists_any_function(&function_name, args),
+        "jsonb_exists_all" => eval_json_exists_all_function(&function_name, args),
+        "regexp_replace" => eval_regexp_replace_function(&function_name, args),
+        "regexp_matches" => eval_regexp_matches_function(&function_name, args),
+        "regexp_split_to_array" => eval_regexp_split_to_array_function(&function_name, args),
+        "array_length" => eval_array_length_function(&function_name, args),
+        "array_upper" => eval_array_upper_function(&function_name, args),
+        "array_lower" => eval_array_lower_function(&function_name, args),
+        "cardinality" => eval_cardinality_function(&function_name, args),
+        "array_position" => eval_array_position_function(&function_name, args),
+        "array_cat" => eval_array_cat_function(&function_name, args),
+        "array_append" => eval_array_append_function(&function_name, args),
+        "array_prepend" => eval_array_prepend_function(&function_name, args),
+        "array_remove" => eval_array_remove_function(&function_name, args),
+        "array_to_string" => {
+            eval_array_to_string_function(&function_name, func_call.get_args(), args)
+        }
+        "string_to_array" => eval_string_to_array_function(&function_name, args),
+        "overlay" => eval_overlay_function(&function_name, args),
+        "format" => eval_format_function(args),
+        "ceil" | "ceiling" => eval_unary_function(&function_name, args, |value| match value {
+            StoredValue::Float64(value) => Ok(StoredValue::Float64(value.ceil())),
+            StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
+            StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+            _ => Ok(StoredValue::Null),
+        }),
+        "floor" => eval_unary_function(&function_name, args, |value| match value {
+            StoredValue::Float64(value) => Ok(StoredValue::Float64(value.floor())),
+            StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
+            StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+            _ => Ok(StoredValue::Null),
+        }),
+        "trunc" | "truncate" => eval_trunc_function(&function_name, args),
+        "sqrt" => eval_float64_unary_math_function(&function_name, args, |value| value.sqrt()),
+        "cbrt" => eval_float64_unary_math_function(&function_name, args, pg_like_cbrt),
+        "power" | "pow" => eval_power_function(&function_name, args),
+        "exp" => eval_float64_unary_math_function(&function_name, args, |value| value.exp()),
+        "ln" => eval_float64_unary_math_function(&function_name, args, |value| value.ln()),
+        "log" | "log10" => {
+            eval_float64_unary_math_function(&function_name, args, |value| value.log10())
+        }
+        "mod" => eval_mod_function(&function_name, args),
+        "sign" => eval_sign_function(&function_name, args),
+        "degrees" => {
+            eval_float64_unary_math_function(&function_name, args, |value| value.to_degrees())
+        }
+        "radians" => {
+            eval_float64_unary_math_function(&function_name, args, |value| value.to_radians())
+        }
+        "sin" => eval_float64_unary_math_function(&function_name, args, |value| value.sin()),
+        "cos" => eval_float64_unary_math_function(&function_name, args, |value| value.cos()),
+        "tan" => eval_float64_unary_math_function(&function_name, args, |value| value.tan()),
+        "asin" => eval_float64_unary_math_function(&function_name, args, |value| value.asin()),
+        "acos" => eval_float64_unary_math_function(&function_name, args, |value| value.acos()),
+        "atan" => eval_float64_unary_math_function(&function_name, args, |value| value.atan()),
+        "atan2" => eval_atan2_function(&function_name, args),
+        "hashtext" => eval_hashtext_function(&function_name, args),
+        "width_bucket" => eval_width_bucket_function(&function_name, args),
+        "pi" => eval_pi_function(&function_name, args),
+        "round" => eval_round_function(&function_name, args),
+        "date" => eval_date_function(&function_name, args),
+        "age" => eval_age_function(&function_name, args),
+        "make_interval" => eval_make_interval_function(&function_name, args),
+        "make_date" => eval_make_date_function(&function_name, args),
+        "make_time" => eval_make_time_function(&function_name, args),
+        "make_timestamp" => eval_make_timestamp_function(&function_name, args),
+        "to_timestamp" => eval_to_timestamp_function(&function_name, args),
+        "to_char" => eval_to_char_function(&function_name, args),
+        "date_part" | "extract" => eval_date_part_function(&function_name, args),
+        "date_trunc" => eval_date_trunc_function(&function_name, args),
         _ => Err(Error::Other(format!(
             "DB9 function '{}' is not supported yet",
             func_call.get_function_name()
         ))),
     }
+}
+
+#[derive(Clone, Copy)]
+enum TrimSide {
+    Both,
+    Leading,
+    Trailing,
+}
+
+#[derive(Clone, Copy)]
+enum PadSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+enum InternalIsTestKind {
+    True,
+    False,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum InternalJsonAccessOp {
+    Arrow,
+    LongArrow,
+    HashArrow,
+    HashLongArrow,
+    HashMinus,
 }
 
 fn eval_unary_function<F>(
@@ -1622,6 +4583,945 @@ where
     }
     f(args.pop().unwrap())
 }
+
+fn stored_value_to_string(value: &StoredValue) -> Result<String> {
+    match value {
+        StoredValue::Null => Ok("NULL".to_owned()),
+        StoredValue::Boolean(value) => Ok(value.to_string()),
+        StoredValue::Int32(value) => Ok(value.to_string()),
+        StoredValue::Int64(value) => Ok(value.to_string()),
+        StoredValue::Float64(value) => Ok(value.to_string()),
+        StoredValue::Text(value) => Ok(value.clone()),
+        StoredValue::Bytes(value) => Ok(format!("\\x{}", hex::encode(value))),
+        StoredValue::Timestamp(value) => Ok(value.to_string()),
+        StoredValue::Uuid(value) => Ok(uuid::Uuid::from_bytes(*value).to_string()),
+        StoredValue::Json(value) | StoredValue::Jsonb(value) => Ok(value.clone()),
+        StoredValue::Numeric(value) => Ok(stored_decimal_to_string(value)),
+        other => Err(Error::Other(format!(
+            "DB9 string formatting for {} is not supported yet",
+            other.kind_name()
+        ))),
+    }
+}
+
+fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
+    match value {
+        StoredValue::Boolean(_) => "boolean",
+        StoredValue::Int32(_) => "integer",
+        StoredValue::Int64(_) => "bigint",
+        StoredValue::Float64(_) => "double precision",
+        StoredValue::Text(_) => "text",
+        StoredValue::Bytes(_) => "bytea",
+        StoredValue::Timestamp(_) => "timestamp",
+        StoredValue::Uuid(_) => "uuid",
+        StoredValue::Json(_) => "json",
+        StoredValue::Jsonb(_) => "jsonb",
+        StoredValue::Array(_) => "array",
+        StoredValue::Time(_) => "time",
+        StoredValue::Date(_) => "date",
+        StoredValue::Interval(_) => "interval",
+        StoredValue::Numeric(_) => "numeric",
+        _ => "unknown",
+    }
+}
+
+fn stored_value_matches_type_kind(value: &StoredValue, kind: Db9TypeKind) -> bool {
+    matches!(
+        (value, kind),
+        (StoredValue::Boolean(_), Db9TypeKind::Db9TypeKindBoolean)
+            | (StoredValue::Int32(_), Db9TypeKind::Db9TypeKindInt32)
+            | (StoredValue::Int64(_), Db9TypeKind::Db9TypeKindInt64)
+            | (StoredValue::Float64(_), Db9TypeKind::Db9TypeKindFloat64)
+            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindText)
+            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindName)
+            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindVarchar)
+            | (StoredValue::Timestamp(_), Db9TypeKind::Db9TypeKindTimestamp)
+            | (StoredValue::Time(_), Db9TypeKind::Db9TypeKindTime)
+            | (StoredValue::Date(_), Db9TypeKind::Db9TypeKindDate)
+            | (StoredValue::Interval(_), Db9TypeKind::Db9TypeKindInterval)
+            | (StoredValue::Uuid(_), Db9TypeKind::Db9TypeKindUuid)
+            | (StoredValue::Json(_), Db9TypeKind::Db9TypeKindJson)
+            | (StoredValue::Jsonb(_), Db9TypeKind::Db9TypeKindJsonb)
+            | (StoredValue::Array(_), Db9TypeKind::Db9TypeKindArray)
+            | (StoredValue::Numeric(_), Db9TypeKind::Db9TypeKindNumeric)
+    )
+}
+
+fn stored_value_to_naive_datetime(
+    function_name: &str,
+    value: &StoredValue,
+) -> Result<chrono::NaiveDateTime> {
+    match value {
+        StoredValue::Timestamp(ts) => Utc
+            .timestamp_millis_opt(*ts)
+            .single()
+            .ok_or_else(|| {
+                Error::Other(format!(
+                    "DB9 function '{}' received invalid timestamp",
+                    function_name
+                ))
+            })
+            .map(|dt| dt.naive_utc()),
+        StoredValue::Date(days) => {
+            let ts = date_days_to_timestamp_millis(*days)?;
+            Utc.timestamp_millis_opt(ts)
+                .single()
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "DB9 function '{}' received invalid date",
+                        function_name
+                    ))
+                })
+                .map(|dt| dt.naive_utc())
+        }
+        StoredValue::Text(text) => {
+            let ts = parse_timestamp_millis(text)?;
+            Utc.timestamp_millis_opt(ts)
+                .single()
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "DB9 function '{}' received invalid timestamp text",
+                        function_name
+                    ))
+                })
+                .map(|dt| dt.naive_utc())
+        }
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' cannot interpret {} as timestamp",
+            function_name,
+            stored_value_pg_display_name(other)
+        ))),
+    }
+}
+
+fn days_in_month(year: i32, month: u32) -> Result<u32> {
+    let first_of_next = if month == 12 {
+        chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .ok_or_else(|| Error::Other("invalid DB9 year/month".to_owned()))?;
+    let last_of_month = first_of_next - chrono::Duration::days(1);
+    Ok(last_of_month.day())
+}
+
+fn age_interval(
+    function_name: &str,
+    left: chrono::NaiveDateTime,
+    right: chrono::NaiveDateTime,
+) -> Result<StoredIntervalValue> {
+    let (left_year, left_month, left_day, left_hour, left_min, left_sec, left_usec) =
+        datetime_fields(left);
+    let (right_year, right_month, right_day, right_hour, right_min, right_sec, right_usec) =
+        datetime_fields(right);
+
+    let reverse = left < right;
+    let mut years = left_year - right_year;
+    let mut months = left_month - right_month;
+    let mut days = left_day - right_day;
+    let mut hours = left_hour - right_hour;
+    let mut minutes = left_min - right_min;
+    let mut seconds = left_sec - right_sec;
+    let mut usecs = left_usec - right_usec;
+
+    if reverse {
+        years = -years;
+        months = -months;
+        days = -days;
+        hours = -hours;
+        minutes = -minutes;
+        seconds = -seconds;
+        usecs = -usecs;
+    }
+
+    while usecs < 0 {
+        usecs += 1_000_000;
+        seconds -= 1;
+    }
+    while seconds < 0 {
+        seconds += 60;
+        minutes -= 1;
+    }
+    while minutes < 0 {
+        minutes += 60;
+        hours -= 1;
+    }
+    while hours < 0 {
+        hours += 24;
+        days -= 1;
+    }
+    while days < 0 {
+        let borrow_days = if reverse {
+            days_in_month(left_year, left_month as u32)?
+        } else {
+            days_in_month(right_year, right_month as u32)?
+        };
+        days += borrow_days as i32;
+        months -= 1;
+    }
+    while months < 0 {
+        months += 12;
+        years -= 1;
+    }
+
+    if reverse {
+        years = -years;
+        months = -months;
+        days = -days;
+        hours = -hours;
+        minutes = -minutes;
+        seconds = -seconds;
+        usecs = -usecs;
+    }
+
+    let total_months = years
+        .checked_mul(12)
+        .and_then(|value| value.checked_add(months))
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })?;
+    let millis = age_submonth_millis(function_name, days, hours, minutes, seconds, usecs)?;
+    Ok(StoredIntervalValue {
+        months: total_months,
+        millis,
+    })
+}
+
+fn datetime_fields(dt: chrono::NaiveDateTime) -> (i32, i32, i32, i32, i32, i32, i32) {
+    (
+        dt.year(),
+        dt.month() as i32,
+        dt.day() as i32,
+        dt.hour() as i32,
+        dt.minute() as i32,
+        dt.second() as i32,
+        dt.and_utc().timestamp_subsec_micros() as i32,
+    )
+}
+
+fn age_submonth_millis(
+    function_name: &str,
+    days: i32,
+    hours: i32,
+    minutes: i32,
+    seconds: i32,
+    usecs: i32,
+) -> Result<i64> {
+    const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
+    const MILLIS_PER_HOUR: i64 = 60 * 60 * 1000;
+    const MILLIS_PER_MINUTE: i64 = 60 * 1000;
+    const MILLIS_PER_SECOND: i64 = 1000;
+
+    let day_millis = i64::from(days).checked_mul(MILLIS_PER_DAY).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 function '{}' interval is out of range",
+            function_name
+        ))
+    })?;
+    let hour_millis = i64::from(hours)
+        .checked_mul(MILLIS_PER_HOUR)
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })?;
+    let minute_millis = i64::from(minutes)
+        .checked_mul(MILLIS_PER_MINUTE)
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })?;
+    let second_millis = i64::from(seconds)
+        .checked_mul(MILLIS_PER_SECOND)
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })?;
+    let usec_millis = i64::from(usecs / 1000);
+
+    day_millis
+        .checked_add(hour_millis)
+        .and_then(|value| value.checked_add(minute_millis))
+        .and_then(|value| value.checked_add(second_millis))
+        .and_then(|value| value.checked_add(usec_millis))
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' interval is out of range",
+                function_name
+            ))
+        })
+}
+
+fn stored_decimal_mantissa(decimal: &StoredDecimal) -> u128 {
+    u128::from(decimal.lo) | (u128::from(decimal.mid) << 32) | (u128::from(decimal.hi) << 64)
+}
+
+fn max_stored_decimal_mantissa() -> u128 {
+    u128::from(u32::MAX) | (u128::from(u32::MAX) << 32) | (u128::from(u32::MAX) << 64)
+}
+
+fn parse_stored_decimal(value: &str) -> Result<StoredDecimal> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Other("invalid DB9 numeric literal ''".to_owned()));
+    }
+
+    let (negative, unsigned) = match trimmed.as_bytes()[0] {
+        b'+' => (false, &trimmed[1..]),
+        b'-' => (true, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
+    if unsigned.is_empty() {
+        return Err(Error::Other(format!(
+            "invalid DB9 numeric literal '{value}'"
+        )));
+    }
+
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, frac_part),
+        None => (unsigned, ""),
+    };
+    if (!int_part.is_empty() && !int_part.chars().all(|ch| ch.is_ascii_digit()))
+        || (!frac_part.is_empty() && !frac_part.chars().all(|ch| ch.is_ascii_digit()))
+        || (int_part.is_empty() && frac_part.is_empty())
+    {
+        return Err(Error::Other(format!(
+            "invalid DB9 numeric literal '{value}'"
+        )));
+    }
+
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    if digits.is_empty() {
+        digits.push('0');
+    }
+    let scale = frac_part.len() as u32;
+    let digits = digits.trim_start_matches('0');
+    let mantissa = if digits.is_empty() {
+        0
+    } else {
+        digits
+            .parse::<u128>()
+            .map_err(|_| Error::Other(format!("invalid DB9 numeric literal '{value}'")))?
+    };
+    if mantissa > max_stored_decimal_mantissa() {
+        return Err(Error::Other(format!(
+            "DB9 numeric literal '{value}' is out of range"
+        )));
+    }
+
+    Ok(StoredDecimal {
+        lo: mantissa as u32,
+        mid: (mantissa >> 32) as u32,
+        hi: (mantissa >> 64) as u32,
+        negative: negative && mantissa != 0,
+        scale,
+    })
+}
+
+fn stored_decimal_to_string(decimal: &StoredDecimal) -> String {
+    let mantissa = stored_decimal_mantissa(decimal);
+    let mut digits = mantissa.to_string();
+    if decimal.scale > 0 {
+        let scale = decimal.scale as usize;
+        if digits.len() <= scale {
+            let zeros = "0".repeat(scale + 1 - digits.len());
+            digits = format!("{zeros}{digits}");
+        }
+        let split = digits.len() - scale;
+        digits.insert(split, '.');
+    }
+    if decimal.negative && mantissa != 0 {
+        format!("-{digits}")
+    } else {
+        digits
+    }
+}
+
+fn stored_decimal_is_zero(decimal: &StoredDecimal) -> bool {
+    stored_decimal_mantissa(decimal) == 0
+}
+
+fn stored_decimal_to_f64(decimal: &StoredDecimal) -> Result<f64> {
+    stored_decimal_to_string(decimal)
+        .parse::<f64>()
+        .map_err(|_| Error::Other("DB9 numeric value is out of range for f64".to_owned()))
+}
+
+fn normalize_decimal_parts(decimal: &StoredDecimal) -> (bool, String, String) {
+    let mut rendered = stored_decimal_to_string(decimal);
+    let mut negative = false;
+    if let Some(rest) = rendered.strip_prefix('-') {
+        negative = true;
+        rendered = rest.to_owned();
+    }
+
+    let (int_part_raw, frac_part_raw) = rendered.split_once('.').unwrap_or((rendered.as_str(), ""));
+    let int_part = int_part_raw.trim_start_matches('0');
+    let int_part = if int_part.is_empty() { "0" } else { int_part };
+    let frac_part = frac_part_raw.trim_end_matches('0');
+    if int_part == "0" && frac_part.is_empty() {
+        negative = false;
+    }
+    (negative, int_part.to_owned(), frac_part.to_owned())
+}
+
+fn compare_decimal_parts(left: &str, right: &str) -> Ordering {
+    match left.len().cmp(&right.len()) {
+        Ordering::Equal => left.cmp(right),
+        other => other,
+    }
+}
+
+fn compare_stored_decimals(left: &StoredDecimal, right: &StoredDecimal) -> Ordering {
+    let (left_negative, left_int, left_frac) = normalize_decimal_parts(left);
+    let (right_negative, right_int, right_frac) = normalize_decimal_parts(right);
+
+    if left_negative != right_negative {
+        return if left_negative {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
+    let magnitude = compare_decimal_parts(&left_int, &right_int).then_with(|| {
+        let width = left_frac.len().max(right_frac.len());
+        let mut left_frac_padded = left_frac.clone();
+        left_frac_padded.extend(std::iter::repeat_n('0', width - left_frac.len()));
+        let mut right_frac_padded = right_frac.clone();
+        right_frac_padded.extend(std::iter::repeat_n('0', width - right_frac.len()));
+        left_frac_padded.cmp(&right_frac_padded)
+    });
+
+    if left_negative {
+        magnitude.reverse()
+    } else {
+        magnitude
+    }
+}
+
+fn compare_array_elements(left: &StoredValue, right: &StoredValue) -> Result<Ordering> {
+    if left.is_null() && right.is_null() {
+        return Ok(Ordering::Equal);
+    }
+    if left.is_null() {
+        return Ok(Ordering::Less);
+    }
+    if right.is_null() {
+        return Ok(Ordering::Greater);
+    }
+    compare_values(left, right)?.ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 cannot order-compare {} with {}",
+            left.kind_name(),
+            right.kind_name()
+        ))
+    })
+}
+
+fn extract_interval_date_part(
+    function_name: &str,
+    field: &str,
+    interval: &StoredIntervalValue,
+) -> Result<f64> {
+    const MILLIS_PER_MINUTE: i64 = 60 * 1000;
+    const MILLIS_PER_HOUR: i64 = 60 * MILLIS_PER_MINUTE;
+    const MILLIS_PER_DAY: i64 = 24 * MILLIS_PER_HOUR;
+
+    let days = interval.millis / MILLIS_PER_DAY;
+    let remaining_after_days = interval.millis % MILLIS_PER_DAY;
+    let hours = remaining_after_days / MILLIS_PER_HOUR;
+    let remaining_after_hours = remaining_after_days % MILLIS_PER_HOUR;
+    let minutes = remaining_after_hours / MILLIS_PER_MINUTE;
+    let remaining_after_minutes = remaining_after_hours % MILLIS_PER_MINUTE;
+    let seconds = remaining_after_minutes as f64 / 1000.0;
+
+    match field {
+        "YEAR" => Ok((interval.months / 12) as f64),
+        "MONTH" => Ok((interval.months % 12) as f64),
+        "DAY" => Ok(days as f64),
+        "HOUR" => Ok(hours as f64),
+        "MINUTE" => Ok(minutes as f64),
+        "SECOND" => Ok(seconds),
+        "EPOCH" => {
+            let approx_millis = i64::from(interval.months) * 30 * MILLIS_PER_DAY + interval.millis;
+            Ok(approx_millis as f64 / 1000.0)
+        }
+        _ => Err(Error::Other(format!(
+            "DB9 function '{}' does not support field '{}'",
+            function_name, field
+        ))),
+    }
+}
+
+fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some(value as f64)),
+        StoredValue::Int64(value) => Ok(Some(value as f64)),
+        StoredValue::Float64(value) => Ok(Some(value)),
+        StoredValue::Numeric(value) => Ok(Some(stored_decimal_to_f64(&value)?)),
+        _ => Ok(None),
+    }
+}
+
+fn numeric_value_as_f64_named(
+    function_name: &str,
+    field_name: &str,
+    value: StoredValue,
+) -> Result<Option<f64>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some(value as f64)),
+        StoredValue::Int64(value) => Ok(Some(value as f64)),
+        StoredValue::Float64(value) => Ok(Some(value)),
+        StoredValue::Numeric(value) => Ok(Some(stored_decimal_to_f64(&value)?)),
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' {} must be numeric, got {}",
+            function_name,
+            field_name,
+            stored_value_pg_display_name(&other)
+        ))),
+    }
+}
+
+fn numeric_value_as_f64_strict(
+    function_name: &str,
+    field_name: &str,
+    value: StoredValue,
+) -> Result<Option<f64>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some(value as f64)),
+        StoredValue::Int64(value) => Ok(Some(value as f64)),
+        StoredValue::Float64(value) => Ok(Some(value)),
+        StoredValue::Numeric(value) => Ok(Some(stored_decimal_to_f64(&value)?)),
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' {} must be numeric, got {}",
+            function_name,
+            field_name,
+            stored_value_pg_display_name(&other)
+        ))),
+    }
+}
+
+fn integer_value_as_i32(
+    function_name: &str,
+    field_name: &str,
+    value: StoredValue,
+) -> Result<Option<i32>> {
+    match value {
+        StoredValue::Null => Ok(None),
+        StoredValue::Int32(value) => Ok(Some(value)),
+        StoredValue::Int64(value) => i32::try_from(value).map(Some).map_err(|_| {
+            Error::Other(format!(
+                "DB9 function '{}' {} is out of range for int4",
+                function_name, field_name
+            ))
+        }),
+        other => Err(Error::Other(format!(
+            "DB9 function '{}' {} must be integer, got {}",
+            function_name,
+            field_name,
+            stored_value_pg_display_name(&other)
+        ))),
+    }
+}
+
+fn interval_field_i32(
+    function_name: &str,
+    field_name: &str,
+    value: Option<&StoredValue>,
+) -> Result<Option<i32>> {
+    match value {
+        None => Ok(Some(0)),
+        Some(value) => integer_value_as_i32(function_name, field_name, value.clone()),
+    }
+}
+
+fn split_seconds_field(function_name: &str, seconds: f64) -> Result<(i32, u32)> {
+    if !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' second field value out of range",
+            function_name
+        )));
+    }
+
+    let whole_seconds = seconds.trunc() as i32;
+    let micros = ((seconds - f64::from(whole_seconds)) * 1_000_000.0).trunc() as u32;
+    Ok((whole_seconds, micros))
+}
+
+fn checked_add_interval_millis(
+    function_name: &str,
+    total: i64,
+    units: i64,
+    unit_millis: i64,
+    field_name: &str,
+) -> Result<i64> {
+    let delta = units.checked_mul(unit_millis).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 function '{}' {} overflowed",
+            function_name, field_name
+        ))
+    })?;
+    total.checked_add(delta).ok_or_else(|| {
+        Error::Other(format!(
+            "DB9 function '{}' {} overflowed",
+            function_name, field_name
+        ))
+    })
+}
+
+fn seconds_to_interval_millis(function_name: &str, seconds: f64) -> Result<i64> {
+    let millis = (seconds * 1000.0).trunc();
+    if millis < i64::MIN as f64 || millis > i64::MAX as f64 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' secs overflowed",
+            function_name
+        )));
+    }
+    Ok(millis as i64)
+}
+
+fn parse_timestamp_millis(value: &str) -> Result<i64> {
+    let trimmed = value.trim();
+
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp_millis());
+    }
+
+    {
+        use chrono::DateTime;
+
+        let tz_formats = [
+            "%Y-%m-%d %H:%M:%S%.f%:z",
+            "%Y-%m-%d %H:%M:%S%:z",
+            "%Y-%m-%d %H:%M:%S%.f %:z",
+            "%Y-%m-%d %H:%M:%S %:z",
+            "%Y-%m-%dT%H:%M:%S%.f%:z",
+            "%Y-%m-%dT%H:%M:%S%:z",
+            "%Y-%m-%dT%H:%M:%S%.f %:z",
+            "%Y-%m-%dT%H:%M:%S %:z",
+            "%Y-%m-%d %H:%M:%S%.f%z",
+            "%Y-%m-%d %H:%M:%S%z",
+            "%Y-%m-%d %H:%M:%S%.f %z",
+            "%Y-%m-%d %H:%M:%S %z",
+            "%Y-%m-%dT%H:%M:%S%.f%z",
+            "%Y-%m-%dT%H:%M:%S%z",
+            "%Y-%m-%dT%H:%M:%S%.f %z",
+            "%Y-%m-%dT%H:%M:%S %z",
+        ];
+
+        for fmt in &tz_formats {
+            if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+                return Ok(dt.timestamp_millis());
+            }
+        }
+
+        if trimmed.len() >= 3 {
+            let bytes = trimmed.as_bytes();
+            let len = bytes.len();
+            let sign = bytes[len - 3];
+            let d1 = bytes[len - 2];
+            let d2 = bytes[len - 1];
+            if matches!(sign, b'+' | b'-') && d1.is_ascii_digit() && d2.is_ascii_digit() {
+                let normalized = format!("{trimmed}:00");
+                for fmt in &tz_formats {
+                    if let Ok(dt) = DateTime::parse_from_str(&normalized, fmt) {
+                        return Ok(dt.timestamp_millis());
+                    }
+                }
+            }
+        }
+    }
+
+    let formats = [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d",
+    ];
+    for fmt in &formats {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Ok(Utc.from_utc_datetime(&dt).timestamp_millis());
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let datetime = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| Error::Other("failed to construct DB9 datetime from date".to_owned()))?;
+        return Ok(Utc.from_utc_datetime(&datetime).timestamp_millis());
+    }
+
+    Err(Error::Other(format!(
+        "invalid DB9 timestamp literal '{value}'"
+    )))
+}
+
+fn check_output_byte_size(byte_len: usize) -> Result<()> {
+    if byte_len > MAX_STRING_OUTPUT_BYTES {
+        return Err(Error::Other("requested length too large".to_owned()));
+    }
+    Ok(())
+}
+
+fn check_pad_output_size(
+    base_len: usize,
+    needed: usize,
+    fill: &str,
+    fill_chars: &[char],
+) -> Result<()> {
+    if fill_chars.is_empty() {
+        return Ok(());
+    }
+    let full_cycles = needed / fill_chars.len();
+    let remaining = needed % fill_chars.len();
+    let partial_bytes: usize = fill_chars[..remaining].iter().map(|ch| ch.len_utf8()).sum();
+    let fill_bytes = full_cycles
+        .saturating_mul(fill.len())
+        .saturating_add(partial_bytes);
+    check_output_byte_size(base_len.saturating_add(fill_bytes))
+}
+
+fn format_argument(value: &StoredValue, specifier: char) -> Result<String> {
+    match specifier {
+        's' => match value {
+            StoredValue::Null => Ok(String::new()),
+            other => stored_value_to_string(other),
+        },
+        'I' => match value {
+            StoredValue::Null => Err(Error::Other(
+                "null values cannot be formatted as an SQL identifier".to_owned(),
+            )),
+            StoredValue::Text(text) => Ok(quote_ident_string(text)),
+            other => Ok(quote_ident_string(&stored_value_to_string(other)?)),
+        },
+        'L' => match value {
+            StoredValue::Null => Ok("NULL".to_owned()),
+            StoredValue::Text(text) => Ok(quote_literal_string(text)),
+            other => Ok(quote_literal_string(&stored_value_to_string(other)?)),
+        },
+        _ => Err(format_specifier_error(specifier)),
+    }
+}
+
+fn format_specifier_error(specifier: char) -> Error {
+    Error::Other(format!(
+        "unrecognized format() type specifier \"{specifier}\"\nHINT:  For a single \"%\" use \"%%\"."
+    ))
+}
+
+fn quote_literal_string(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn quote_ident_string(ident: &str) -> String {
+    let needs_quote = ident.is_empty() || !is_simple_unquoted_ident(ident) || is_sql_keyword(ident);
+    if needs_quote {
+        format!("\"{}\"", ident.replace('"', "\"\""))
+    } else {
+        ident.to_owned()
+    }
+}
+
+fn is_simple_unquoted_ident(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '$')
+}
+
+fn is_sql_keyword(ident: &str) -> bool {
+    let upper = ident.to_ascii_uppercase();
+    PG_NON_UNRESERVED_KEYWORDS
+        .binary_search(&upper.as_str())
+        .is_ok()
+}
+
+static PG_NON_UNRESERVED_KEYWORDS: &[&str] = &[
+    "ALL",
+    "ANALYSE",
+    "ANALYZE",
+    "AND",
+    "ANY",
+    "ARRAY",
+    "AS",
+    "ASC",
+    "ASYMMETRIC",
+    "AUTHORIZATION",
+    "BETWEEN",
+    "BIGINT",
+    "BINARY",
+    "BIT",
+    "BOOLEAN",
+    "BOTH",
+    "CASE",
+    "CAST",
+    "CHAR",
+    "CHARACTER",
+    "CHECK",
+    "COALESCE",
+    "COLLATE",
+    "COLLATION",
+    "COLUMN",
+    "CONCURRENTLY",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT_CATALOG",
+    "CURRENT_DATE",
+    "CURRENT_ROLE",
+    "CURRENT_SCHEMA",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "DEC",
+    "DECIMAL",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DESC",
+    "DISTINCT",
+    "DO",
+    "ELSE",
+    "END",
+    "EXCEPT",
+    "EXISTS",
+    "EXTRACT",
+    "FALSE",
+    "FETCH",
+    "FLOAT",
+    "FOR",
+    "FOREIGN",
+    "FREEZE",
+    "FROM",
+    "FULL",
+    "GRANT",
+    "GREATEST",
+    "GROUP",
+    "GROUPING",
+    "HAVING",
+    "ILIKE",
+    "IN",
+    "INITIALLY",
+    "INNER",
+    "INOUT",
+    "INT",
+    "INTEGER",
+    "INTERSECT",
+    "INTERVAL",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "JSON",
+    "JSON_ARRAY",
+    "JSON_ARRAYAGG",
+    "JSON_EXISTS",
+    "JSON_OBJECT",
+    "JSON_OBJECTAGG",
+    "JSON_QUERY",
+    "JSON_SCALAR",
+    "JSON_SERIALIZE",
+    "JSON_TABLE",
+    "JSON_VALUE",
+    "LATERAL",
+    "LEADING",
+    "LEAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "MERGE_ACTION",
+    "NATIONAL",
+    "NATURAL",
+    "NCHAR",
+    "NONE",
+    "NORMALIZE",
+    "NOT",
+    "NOTNULL",
+    "NULL",
+    "NULLIF",
+    "NUMERIC",
+    "OFFSET",
+    "ON",
+    "ONLY",
+    "OR",
+    "ORDER",
+    "OUT",
+    "OUTER",
+    "OVERLAPS",
+    "OVERLAY",
+    "PLACING",
+    "POSITION",
+    "PRECISION",
+    "PRIMARY",
+    "REAL",
+    "REFERENCES",
+    "RETURNING",
+    "RIGHT",
+    "ROW",
+    "SELECT",
+    "SESSION_USER",
+    "SETOF",
+    "SIMILAR",
+    "SMALLINT",
+    "SOME",
+    "SUBSTRING",
+    "SYMMETRIC",
+    "SYSTEM_USER",
+    "TABLE",
+    "TABLESAMPLE",
+    "THEN",
+    "TIME",
+    "TIMESTAMP",
+    "TO",
+    "TRAILING",
+    "TREAT",
+    "TRIM",
+    "TRUE",
+    "UNION",
+    "UNIQUE",
+    "USER",
+    "USING",
+    "VALUES",
+    "VARCHAR",
+    "VARIADIC",
+    "VERBOSE",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "XMLATTRIBUTES",
+    "XMLCONCAT",
+    "XMLELEMENT",
+    "XMLEXISTS",
+    "XMLFOREST",
+    "XMLNAMESPACES",
+    "XMLPARSE",
+    "XMLPI",
+    "XMLROOT",
+    "XMLSERIALIZE",
+    "XMLTABLE",
+];
 
 fn eval_binary(
     left: &Db9Expr,
@@ -1708,6 +5608,28 @@ fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>>
         (StoredValue::Text(left), StoredValue::Text(right)) => left == right,
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left == right,
         (StoredValue::Timestamp(left), StoredValue::Timestamp(right)) => left == right,
+        (StoredValue::Time(left), StoredValue::Time(right)) => left == right,
+        (StoredValue::Date(left), StoredValue::Date(right)) => left == right,
+        (StoredValue::Uuid(left), StoredValue::Uuid(right)) => left == right,
+        (StoredValue::Json(left), StoredValue::Json(right)) => left == right,
+        (StoredValue::Jsonb(left), StoredValue::Jsonb(right)) => left == right,
+        (StoredValue::Numeric(left), StoredValue::Numeric(right)) => {
+            compare_stored_decimals(left, right) == Ordering::Equal
+        }
+        (StoredValue::Array(left), StoredValue::Array(right)) => {
+            if left.len() != right.len() {
+                false
+            } else {
+                let mut equal = true;
+                for (left, right) in left.iter().zip(right.iter()) {
+                    if !array_element_matches(left, right)? {
+                        equal = false;
+                        break;
+                    }
+                }
+                equal
+            }
+        }
         _ => {
             return Err(Error::Other(format!(
                 "DB9 cannot compare {} with {}",
@@ -1749,6 +5671,27 @@ fn compare_values(left: &StoredValue, right: &StoredValue) -> Result<Option<Orde
         (StoredValue::Text(left), StoredValue::Text(right)) => left.cmp(right),
         (StoredValue::Bytes(left), StoredValue::Bytes(right)) => left.cmp(right),
         (StoredValue::Timestamp(left), StoredValue::Timestamp(right)) => left.cmp(right),
+        (StoredValue::Time(left), StoredValue::Time(right)) => left.cmp(right),
+        (StoredValue::Date(left), StoredValue::Date(right)) => left.cmp(right),
+        (StoredValue::Uuid(left), StoredValue::Uuid(right)) => left.cmp(right),
+        (StoredValue::Numeric(left), StoredValue::Numeric(right)) => {
+            compare_stored_decimals(left, right)
+        }
+        (StoredValue::Array(left), StoredValue::Array(right)) => {
+            let min_len = left.len().min(right.len());
+            let mut ordering = Ordering::Equal;
+            for idx in 0..min_len {
+                ordering = compare_array_elements(&left[idx], &right[idx])?;
+                if ordering != Ordering::Equal {
+                    break;
+                }
+            }
+            if ordering == Ordering::Equal {
+                left.len().cmp(&right.len())
+            } else {
+                ordering
+            }
+        }
         _ => {
             return Err(Error::Other(format!(
                 "DB9 cannot order-compare {} with {}",
@@ -1839,13 +5782,17 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
         return Ok(StoredValue::Boolean(value.get_bool_value()));
     }
     if value.has_int32_value() {
-        return Ok(StoredValue::Int32(value.get_int32_value()));
+        return Ok(match expected_type.get_kind() {
+            Db9TypeKind::Db9TypeKindDate => StoredValue::Date(value.get_int32_value()),
+            _ => StoredValue::Int32(value.get_int32_value()),
+        });
     }
     if value.has_int64_value() {
         return Ok(match expected_type.get_kind() {
             Db9TypeKind::Db9TypeKindTimestamp | Db9TypeKind::Db9TypeKindTimestamptz => {
                 StoredValue::Timestamp(value.get_int64_value())
             }
+            Db9TypeKind::Db9TypeKindTime => StoredValue::Time(value.get_int64_value()),
             _ => StoredValue::Int64(value.get_int64_value()),
         });
     }
@@ -1853,10 +5800,22 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
         return Ok(StoredValue::Float64(value.get_float64_value()));
     }
     if value.has_text_value() {
-        return Ok(StoredValue::Text(value.get_text_value().to_owned()));
+        return decode_text_wire_value(value.get_text_value(), expected_type);
     }
     if value.has_bytes_value() {
-        return Ok(StoredValue::Bytes(value.get_bytes_value().to_vec()));
+        return match expected_type.get_kind() {
+            Db9TypeKind::Db9TypeKindUuid => {
+                let raw = value.get_bytes_value();
+                let bytes: [u8; 16] = raw.try_into().map_err(|_| {
+                    Error::Other(format!("invalid DB9 uuid payload length {}", raw.len()))
+                })?;
+                Ok(StoredValue::Uuid(bytes))
+            }
+            Db9TypeKind::Db9TypeKindJsonb => Ok(StoredValue::Jsonb(decode_jsonb_wire_bytes(
+                value.get_bytes_value(),
+            )?)),
+            _ => Ok(StoredValue::Bytes(value.get_bytes_value().to_vec())),
+        };
     }
     if value.has_timestamp_value() {
         return Ok(StoredValue::Timestamp(value.get_timestamp_value()));
@@ -1864,9 +5823,52 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
     if value.has_timestamptz_value() {
         return Ok(StoredValue::Timestamp(value.get_timestamptz_value()));
     }
+    if value.has_interval_value() {
+        let interval = value.get_interval_value();
+        return Ok(StoredValue::Interval(StoredIntervalValue {
+            months: interval.get_months(),
+            millis: interval.get_millis(),
+        }));
+    }
     Err(Error::Other(
         "DB9 constant contains an unsupported wire value".to_owned(),
     ))
+}
+
+fn timestamp_millis_to_date_days(ts_millis: i64) -> Result<i32> {
+    let dt = Utc
+        .timestamp_millis_opt(ts_millis)
+        .single()
+        .ok_or_else(|| Error::Other("invalid DB9 timestamp value".to_owned()))?;
+    naive_date_to_days(dt.date_naive())
+}
+
+fn parse_date_days(value: &str) -> Result<i32> {
+    let date = chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+        .map_err(|_| Error::Other(format!("invalid DB9 date literal '{value}'")))?;
+    naive_date_to_days(date)
+}
+
+fn date_days_to_timestamp_millis(days: i32) -> Result<i64> {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+        .ok_or_else(|| Error::Other("failed to construct DB9 date epoch".to_owned()))?;
+    let date = epoch
+        .checked_add_signed(chrono::Duration::days(i64::from(days)))
+        .ok_or_else(|| Error::Other("DB9 date is out of supported range".to_owned()))?;
+    Ok(Utc
+        .from_utc_datetime(
+            &date
+                .and_hms_opt(0, 0, 0)
+                .ok_or_else(|| Error::Other("failed to construct DB9 datetime".to_owned()))?,
+        )
+        .timestamp_millis())
+}
+
+fn naive_date_to_days(date: chrono::NaiveDate) -> Result<i32> {
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+        .ok_or_else(|| Error::Other("failed to construct DB9 date epoch".to_owned()))?;
+    let days = date.signed_duration_since(epoch).num_days();
+    i32::try_from(days).map_err(|_| Error::Other("DB9 date is out of supported range".to_owned()))
 }
 
 fn db9_length_delimited_field_size(payload_size: u32) -> u64 {
@@ -1980,7 +5982,9 @@ where
 {
     async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
         self.validate_request()?;
-
+        if self.req.has_aggregate() {
+            return self.handle_partial_aggregate_request().await;
+        }
         let limit = self.limit()?;
         let mut out = Db9SelectResponse::default();
         let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
@@ -2054,6 +6058,156 @@ where
             stats.set_returned_rows(stats.get_returned_rows() + 1);
             self.apply_exec_stats(&out);
             apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
+            let response_size = response_size_tracker.total_size(&out);
+            if response_size > self.max_resp_size {
+                return Err(Error::Other(format!(
+                    "DB9 response size {} exceeds coprocessor max_resp_size {}",
+                    response_size, self.max_resp_size,
+                )));
+            }
+        }
+
+        let data = out
+            .write_to_bytes()
+            .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}")))?;
+        let mut resp = Response::default();
+        resp.set_data(data);
+        self.apply_exec_stats(&out);
+        Ok(resp.into())
+    }
+
+    async fn handle_partial_aggregate_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        let aggregate_specs = self.req.get_aggregate().get_aggregates().to_vec();
+        let group_key_exprs = self.req.get_aggregate().get_group_keys().to_vec();
+        let mut states = if group_key_exprs.is_empty() {
+            Some(
+                aggregate_specs
+                    .iter()
+                    .map(PartialAggregateState::new)
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        } else {
+            None
+        };
+        let mut groups: HashMap<Vec<u8>, PartialAggregateGroupState> = HashMap::new();
+        let mut out = Db9SelectResponse::default();
+        let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
+        let uses_index_row_fetch = self.uses_index_row_fetch();
+
+        loop {
+            let next = {
+                let scanner = self.scanner()?;
+                scanner.next().await.map_err(Error::from)
+            };
+            let Some(kv) = next? else {
+                break;
+            };
+            let mut batch_bytes = kv.key().len().saturating_add(kv.value().len());
+            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(batch_bytes);
+
+            if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
+                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
+                continue;
+            }
+
+            {
+                let stats = out.mut_stats();
+                stats.set_scanned_keys(stats.get_scanned_keys() + 1);
+            }
+
+            let row_bytes = if uses_index_row_fetch {
+                let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
+                let stats = out.mut_stats();
+                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                batch_bytes = batch_bytes.saturating_add(row_bytes.len());
+                row_bytes
+            } else {
+                let stats = out.mut_stats();
+                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
+                kv.value().to_vec()
+            };
+            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(
+                batch_bytes.saturating_sub(kv.key().len().saturating_add(kv.value().len())),
+            );
+
+            let row = decode_stored_row(&row_bytes)?;
+            {
+                let stats = out.mut_stats();
+                stats.set_decoded_rows(stats.get_decoded_rows() + 1);
+            }
+            self.apply_exec_stats(&out);
+
+            if self.req.has_selection()
+                && !row_matches_selection(self.req.get_selection(), self.req.get_table(), &row)?
+            {
+                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
+                continue;
+            }
+
+            if let Some(states) = states.as_mut() {
+                for (state, spec) in states.iter_mut().zip(aggregate_specs.iter()) {
+                    state.update(spec, self.req.get_table(), &row)?;
+                }
+            } else {
+                let group_values = group_key_exprs
+                    .iter()
+                    .map(|expr| eval_expr(expr, self.req.get_table(), &row))
+                    .collect::<Result<Vec<_>>>()?;
+                let group_key = encode_stored_group_key(&group_values)?;
+                if !groups.contains_key(&group_key) {
+                    let group_state =
+                        PartialAggregateGroupState::new(&aggregate_specs, group_values.clone())?;
+                    groups.insert(group_key.clone(), group_state);
+                }
+                let group_state = groups.get_mut(&group_key).ok_or_else(|| {
+                    Error::Other("DB9 aggregate group state is missing".to_owned())
+                })?;
+                for (state, spec) in group_state.states.iter_mut().zip(aggregate_specs.iter()) {
+                    state.update(spec, self.req.get_table(), &row)?;
+                }
+            }
+            apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
+        }
+
+        if let Some(states) = states {
+            let row = encode_partial_aggregate_row(&self.req, states)?;
+            response_size_tracker.add_row(&row);
+            out.mut_rows().push(row);
+            let stats = out.mut_stats();
+            stats.set_returned_rows(stats.get_returned_rows() + 1);
+            self.apply_exec_stats(&out);
+            let response_size = response_size_tracker.total_size(&out);
+            if response_size > self.max_resp_size {
+                return Err(Error::Other(format!(
+                    "DB9 response size {} exceeds coprocessor max_resp_size {}",
+                    response_size, self.max_resp_size,
+                )));
+            }
+        } else {
+            for group_state in groups.into_values() {
+                let row = encode_partial_aggregate_group_row(
+                    &self.req,
+                    &group_state.group_values,
+                    group_state.states,
+                )?;
+                response_size_tracker.add_row(&row);
+                out.mut_rows().push(row);
+                let stats = out.mut_stats();
+                stats.set_returned_rows(stats.get_returned_rows() + 1);
+                self.apply_exec_stats(&out);
+                let response_size = response_size_tracker.total_size(&out);
+                if response_size > self.max_resp_size {
+                    return Err(Error::Other(format!(
+                        "DB9 response size {} exceeds coprocessor max_resp_size {}",
+                        response_size, self.max_resp_size,
+                    )));
+                }
+            }
+        }
+
+        if out.get_rows().is_empty() {
+            self.apply_exec_stats(&out);
+        } else {
             let response_size = response_size_tracker.total_size(&out);
             if response_size > self.max_resp_size {
                 return Err(Error::Other(format!(
