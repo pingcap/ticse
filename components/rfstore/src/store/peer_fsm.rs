@@ -1747,15 +1747,14 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
-            if shard_meta.has_txn_file_locks() {
-                info!("{} prepare split: txn file locks exist, retry later", tag;
+            if shard_meta.has_unsplittable_txn_file_locks() {
+                info!("{} prepare split: unsplittable txn file locks exist, retry later", tag;
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
                 let raw_key =
                     decode_bytes(&mut split_keys.first().unwrap().as_slice(), false).unwrap();
                 let key_errs = shard_meta
-                    .txn_file_locks()
-                    .get_key_errors(&raw_key)
+                    .unsplittable_txn_file_lock_errors(&raw_key)
                     .map_err(|err| {
                         error!("{} validate_split_region: get txn file key errors failed", tag;
                         "txn_file_locks" => ?shard_meta.txn_file_locks(),

@@ -236,7 +236,7 @@ pub fn is_property_must_persist(key: &str) -> bool {
 
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
-const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
+const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY];
 
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
@@ -996,6 +996,11 @@ impl Shard {
         self.get_data().has_txn_file_locks()
     }
 
+    #[inline]
+    pub fn has_unsplittable_txn_file_locks(&self) -> bool {
+        self.get_data().has_unsplittable_txn_file_locks()
+    }
+
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![CfTable::new()];
         for old_mem_tbl in parent_mem_tbls {
@@ -1004,6 +1009,13 @@ impl Shard {
             }
         }
         new_mem_tbls
+    }
+
+    pub(crate) fn rewrite_split_mem_table_properties(&self, mem_tbls: &[CfTable]) {
+        let props = self.properties.to_pb(self.id);
+        for mem_tbl in mem_tbls.iter().skip(1) {
+            mem_tbl.set_properties(props.clone());
+        }
     }
 
     pub fn get_base_version(&self) -> u64 {
@@ -2257,6 +2269,7 @@ impl Shard {
         let parent_data = parent.get_data();
 
         let mem_tbls = self.split_mem_tables(&parent_data.mem_tbls);
+        self.rewrite_split_mem_table_properties(&mem_tbls);
         let mem_tbl_vers: Vec<SnapVersion> =
             mem_tbls.iter().map(|tbl| tbl.get_snap_version()).collect();
 
@@ -2266,7 +2279,13 @@ impl Shard {
             }
         }
 
-        let lock_txn_files = parent_data.lock_txn_files.clone();
+        let lock_txn_files = parent_data
+            .lock_txn_files
+            .iter()
+            .filter_map(|txn_file| {
+                txn_file.slice_for_child(self.id, self.ver, self.inner_start(), self.inner_end())
+            })
+            .collect::<Vec<_>>();
 
         info!("{} add parent data", self.tag();
             "mem-tables" => ?mem_tbl_vers,
@@ -2867,8 +2886,10 @@ impl ShardDataCore {
     }
 
     #[inline]
-    pub(crate) fn get_lock_txn_files(&self) -> &[TxnFile] {
-        &self.lock_txn_files
+    pub(crate) fn has_unsplittable_txn_file_locks(&self) -> bool {
+        self.lock_txn_files
+            .iter()
+            .any(|txn_file| !txn_file.has_exact_chunk_refs())
     }
 
     pub(crate) fn for_each_level<F>(&self, mut f: F)

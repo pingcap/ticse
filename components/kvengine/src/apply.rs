@@ -1176,11 +1176,28 @@ impl EngineCore {
     fn apply_restore_shard(&self, old_shard: &Shard, cs: &ChangeSet) -> Result<()> {
         debug_assert!(cs.has_restore_shard());
         debug_assert!(cs.get_restore_version() > 0);
-        // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();
         assert_eq!(old_shard.outer_start, snap.outer_start);
         assert_eq!(old_shard.outer_end, snap.outer_end);
+        if let Some(shard) = self.get_shard(old_shard.id) {
+            let data = shard.get_data();
+            if shard.ver == cs.shard_ver + 1
+                && shard.outer_start == snap.outer_start
+                && shard.outer_end == snap.outer_end
+                && shard.get_base_version() == snap.base_version
+                && data.restore_version == cs.get_restore_version()
+                && data.schema_version == cs.get_schema_version()
+                && data.schema_file_id() == cs.get_schema_file_id()
+            {
+                info!(
+                    "{} skip duplicated restore shard, cs: {:?}",
+                    shard.tag(),
+                    cs
+                );
+                return Ok(());
+            }
+        }
 
         self.send_flush_msg(FlushMsg::Clear(old_shard.id));
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(old_shard.id, old_shard.ver)));

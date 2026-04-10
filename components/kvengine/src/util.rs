@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use bytes::{Buf, Bytes};
 use collections::HashMap;
@@ -11,8 +11,8 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
-    table::{SnapVersion, TxnFile},
+    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, TXN_FILE_REF, UserMeta,
+    table::{InnerKey, SnapVersion, TxnFile},
 };
 
 /// A helper function to evenly distribute `total` into `count` parts.
@@ -204,6 +204,7 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 ///    merging backup regions).
 pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
+    txn_file_refs: BTreeMap<u64, TxnFileRef>,
 
     /// Prefix of shard range, see `ShardRange::prefix()`.
     range_prefix: Vec<u8>,
@@ -217,12 +218,18 @@ impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
         Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
+            meta.current_txn_file_refs.clone(),
             meta.range.keyspace_id,
             meta.range.keyspace_prefix().to_owned(),
         )
     }
 
-    fn new(del_prefixes_bytes: Option<Bytes>, keyspace_id: u32, range_prefix: Vec<u8>) -> Self {
+    fn new(
+        del_prefixes_bytes: Option<Bytes>,
+        txn_file_refs: BTreeMap<u64, TxnFileRef>,
+        keyspace_id: u32,
+        range_prefix: Vec<u8>,
+    ) -> Self {
         let del_prefixes = if let Some(bs) = del_prefixes_bytes {
             DeletePrefixes::unmarshal(bs.chunk(), keyspace_id)
         } else {
@@ -230,6 +237,7 @@ impl PropertiesHelper {
         };
         Self {
             del_prefixes,
+            txn_file_refs,
             range_prefix,
             rewrite_range_prefix: false,
         }
@@ -284,6 +292,7 @@ impl PropertiesHelper {
         &self,
         start_key: &[u8],
         end_key: &[u8],
+        new_ver: u64,
         props: &mut kvenginepb::Properties,
     ) {
         let split_del_prefixes = self.split(start_key, end_key);
@@ -291,7 +300,89 @@ impl PropertiesHelper {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
         }
+
+        let child_lower = InnerKey::from_outer_key(start_key);
+        let child_upper = InnerKey::from_outer_end_key(end_key);
+        let mut child_refs = kvenginepb::TxnFileRefs::new();
+        for txn_file_ref in self.txn_file_refs.values() {
+            if let Some(child_ref) =
+                split_txn_file_ref_for_child(txn_file_ref, new_ver, child_lower, child_upper)
+            {
+                child_refs.mut_txn_file_refs().push(child_ref);
+            }
+        }
+        if !child_refs.get_txn_file_refs().is_empty() {
+            props.mut_keys().push(TXN_FILE_REF.to_owned());
+            props
+                .mut_values()
+                .push(child_refs.write_to_bytes().unwrap());
+        }
     }
+}
+
+fn split_txn_file_ref_for_child(
+    txn_file_ref: &TxnFileRef,
+    new_ver: u64,
+    child_lower: InnerKey<'_>,
+    child_upper: InnerKey<'_>,
+) -> Option<TxnFileRef> {
+    let new_lower = std::cmp::max(txn_file_ref.get_inner_lower_bound(), &*child_lower);
+    let new_upper = std::cmp::min(txn_file_ref.get_inner_upper_bound(), &*child_upper);
+    if new_lower >= new_upper {
+        return None;
+    }
+
+    let mut child_ref = txn_file_ref.clone();
+    child_ref.set_shard_ver(new_ver);
+    child_ref.set_inner_lower_bound(new_lower.to_vec());
+    child_ref.set_inner_upper_bound(new_upper.to_vec());
+
+    if txn_file_ref.is_locked() {
+        assert!(
+            txn_file_ref.has_exact_chunk_refs(),
+            "split lock txn file ref without exact chunk refs: {:?}",
+            txn_file_ref
+        );
+        let mut child_chunk_ids = Vec::new();
+        let mut child_chunk_refs = Vec::new();
+        for chunk_ref in txn_file_ref.get_chunk_refs() {
+            let chunk_lower = std::cmp::max(chunk_ref.get_inner_lower_bound(), new_lower);
+            let chunk_upper = std::cmp::min(chunk_ref.get_inner_upper_bound(), new_upper);
+            if chunk_lower >= chunk_upper {
+                continue;
+            }
+
+            child_chunk_ids.push(chunk_ref.get_chunk_id());
+            let mut new_chunk_ref = chunk_ref.clone();
+            new_chunk_ref.set_inner_lower_bound(chunk_lower.to_vec());
+            new_chunk_ref.set_inner_upper_bound(chunk_upper.to_vec());
+            child_chunk_refs.push(new_chunk_ref);
+        }
+        if child_chunk_ids.is_empty() {
+            return None;
+        }
+        child_ref.set_chunk_ids(child_chunk_ids);
+        child_ref.set_chunk_refs(child_chunk_refs.into());
+    } else if txn_file_ref.has_exact_chunk_refs() {
+        let mut child_chunk_refs = Vec::new();
+        for chunk_ref in txn_file_ref.get_chunk_refs() {
+            let chunk_lower = std::cmp::max(chunk_ref.get_inner_lower_bound(), new_lower);
+            let chunk_upper = std::cmp::min(chunk_ref.get_inner_upper_bound(), new_upper);
+            if chunk_lower >= chunk_upper {
+                continue;
+            }
+
+            let mut new_chunk_ref = chunk_ref.clone();
+            new_chunk_ref.set_inner_lower_bound(chunk_lower.to_vec());
+            new_chunk_ref.set_inner_upper_bound(chunk_upper.to_vec());
+            child_chunk_refs.push(new_chunk_ref);
+        }
+        if !child_chunk_refs.is_empty() {
+            child_ref.set_chunk_refs(child_chunk_refs.into());
+        }
+    }
+
+    Some(child_ref)
 }
 
 pub trait TxnFileRefExt {
@@ -300,6 +391,7 @@ pub trait TxnFileRefExt {
         !self.is_locked()
     }
     fn get_commit_or_rollback(&self) -> (bool /* is_commit */, bool /* is_rollback */);
+    fn has_exact_chunk_refs(&self) -> bool;
 }
 
 impl TxnFileRefExt for kvenginepb::TxnFileRef {
@@ -316,6 +408,32 @@ impl TxnFileRefExt for kvenginepb::TxnFileRef {
             let is_rollback = user_meta.is_rollback();
             (!is_rollback, is_rollback)
         }
+    }
+
+    fn has_exact_chunk_refs(&self) -> bool {
+        let chunk_refs = self.get_chunk_refs();
+        if self.get_chunk_ids().len() != chunk_refs.len() || chunk_refs.is_empty() {
+            return false;
+        }
+
+        let mut prev_upper: Option<&[u8]> = None;
+        for (chunk_id, chunk_ref) in self.get_chunk_ids().iter().zip(chunk_refs.iter()) {
+            if chunk_ref.get_chunk_id() != *chunk_id {
+                return false;
+            }
+            let lower_bound = chunk_ref.get_inner_lower_bound();
+            let upper_bound = chunk_ref.get_inner_upper_bound();
+            if !upper_bound.is_empty() && lower_bound >= upper_bound {
+                return false;
+            }
+            if let Some(prev_upper) = prev_upper {
+                if prev_upper.is_empty() || prev_upper > lower_bound {
+                    return false;
+                }
+            }
+            prev_upper = Some(upper_bound);
+        }
+        true
     }
 }
 
@@ -381,6 +499,14 @@ impl TxnFileRefPropertyHelper {
         self.txn_file_refs.set_txn_file_refs(refs.into());
     }
 
+    pub fn into_txn_file_ref_map(mut self) -> BTreeMap<u64, TxnFileRef> {
+        let mut refs = BTreeMap::new();
+        for txn_file_ref in self.txn_file_refs.take_txn_file_refs().into_vec() {
+            refs.insert(txn_file_ref.start_ts, txn_file_ref);
+        }
+        refs
+    }
+
     pub fn into_txn_file_locks(self, seq: u64) -> TxnFileLocks {
         let locks: HashMap<u64, Bytes> = self
             .txn_file_refs
@@ -435,6 +561,10 @@ impl fmt::Display for TxnFileLocks {
 }
 
 impl TxnFileLocks {
+    pub(crate) fn with_seq(seq: u64, inner: HashMap<u64, Bytes>) -> Self {
+        Self { seq, inner }
+    }
+
     pub fn from_lock_txn_files(seq: u64, lock_txn_files: &[TxnFile]) -> Self {
         let locks = lock_txn_files
             .iter()
@@ -638,7 +768,12 @@ mod tests {
             .merge_prefix(b"x0101033")
             .merge_prefix(b"x0101066");
 
-        let mut helper = PropertiesHelper::new(Some(dp0.marshal().into()), 1, b"x000".to_vec());
+        let mut helper = PropertiesHelper::new(
+            Some(dp0.marshal().into()),
+            BTreeMap::default(),
+            1,
+            b"x000".to_vec(),
+        );
         helper.set_rewrite_range_prefix(true);
         helper.merge(Some(dp1.marshal()), 1);
         assert_eq!(
@@ -665,5 +800,73 @@ mod tests {
                 b"x0201077".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn test_properties_helper_split_txn_file_refs() {
+        let mut lock_ref = TxnFileRef::new();
+        lock_ref.set_start_ts(10);
+        lock_ref.set_lock_val_prefix(b"lock".to_vec());
+        lock_ref.set_chunk_ids(vec![11, 12]);
+        lock_ref.set_inner_lower_bound(b"b".to_vec());
+        lock_ref.set_inner_upper_bound(b"z".to_vec());
+        let mut lock_chunk_1 = kvenginepb::TxnFileChunkRef::new();
+        lock_chunk_1.set_chunk_id(11);
+        lock_chunk_1.set_inner_lower_bound(b"b".to_vec());
+        lock_chunk_1.set_inner_upper_bound(b"m".to_vec());
+        let mut lock_chunk_2 = kvenginepb::TxnFileChunkRef::new();
+        lock_chunk_2.set_chunk_id(12);
+        lock_chunk_2.set_inner_lower_bound(b"m".to_vec());
+        lock_chunk_2.set_inner_upper_bound(b"z".to_vec());
+        lock_ref.set_chunk_refs(vec![lock_chunk_1, lock_chunk_2].into());
+
+        let mut commit_ref = TxnFileRef::new();
+        commit_ref.set_start_ts(20);
+        commit_ref.set_user_meta(UserMeta::new(20, 30).to_array().to_vec());
+        commit_ref.set_chunk_ids(vec![21, 22]);
+        commit_ref.set_inner_lower_bound(b"a".to_vec());
+        commit_ref.set_inner_upper_bound(b"y".to_vec());
+
+        let helper = PropertiesHelper::new(
+            None,
+            BTreeMap::from([(10, lock_ref), (20, commit_ref)]),
+            0,
+            vec![],
+        );
+        let mut props = kvenginepb::Properties::new();
+        helper.split_to_properties(b"n", b"x", 8, &mut props);
+
+        let txn_file_ref_bin = props
+            .get_keys()
+            .iter()
+            .zip(props.get_values())
+            .find_map(|(key, val)| (key == TXN_FILE_REF).then_some(val))
+            .unwrap();
+        let mut txn_file_refs = kvenginepb::TxnFileRefs::new();
+        txn_file_refs.merge_from_bytes(txn_file_ref_bin).unwrap();
+        assert_eq!(txn_file_refs.get_txn_file_refs().len(), 2);
+
+        let split_lock_ref = &txn_file_refs.get_txn_file_refs()[0];
+        assert_eq!(split_lock_ref.get_shard_ver(), 8);
+        assert_eq!(split_lock_ref.get_chunk_ids(), &[12]);
+        assert_eq!(split_lock_ref.get_inner_lower_bound(), b"n");
+        assert_eq!(split_lock_ref.get_inner_upper_bound(), b"x");
+        assert_eq!(split_lock_ref.get_chunk_refs().len(), 1);
+        assert_eq!(split_lock_ref.get_chunk_refs()[0].get_chunk_id(), 12);
+        assert_eq!(
+            split_lock_ref.get_chunk_refs()[0].get_inner_lower_bound(),
+            b"n"
+        );
+        assert_eq!(
+            split_lock_ref.get_chunk_refs()[0].get_inner_upper_bound(),
+            b"x"
+        );
+
+        let split_commit_ref = &txn_file_refs.get_txn_file_refs()[1];
+        assert_eq!(split_commit_ref.get_shard_ver(), 8);
+        assert_eq!(split_commit_ref.get_chunk_ids(), &[21, 22]);
+        assert_eq!(split_commit_ref.get_inner_lower_bound(), b"n");
+        assert_eq!(split_commit_ref.get_inner_upper_bound(), b"x");
+        assert!(split_commit_ref.get_chunk_refs().is_empty());
     }
 }

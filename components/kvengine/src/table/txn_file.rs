@@ -17,6 +17,7 @@ use crate::{
         search,
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
     },
+    util::TxnFileRefExt as _,
 };
 
 const TXN_FILE_PROP_CHECK_NON_EXIST_COUNT: &str = "check_ne";
@@ -60,6 +61,7 @@ pub struct TxnCtx {
     version: u64,
     lower_bound: OwnedInnerKey,
     upper_bound: OwnedInnerKey,
+    has_exact_chunk_refs: bool,
 }
 
 impl fmt::Debug for TxnCtx {
@@ -73,6 +75,7 @@ impl fmt::Debug for TxnCtx {
             .field("version", &self.version)
             .field("lower_bound", &self.lower_bound())
             .field("upper_bound", &self.upper_bound())
+            .field("has_exact_chunk_refs", &self.has_exact_chunk_refs)
             .finish()
     }
 }
@@ -92,6 +95,7 @@ impl TxnCtx {
             version,
             lower_bound: lower_bound.into(),
             upper_bound: upper_bound.into(),
+            has_exact_chunk_refs: false,
         }
     }
 
@@ -110,6 +114,7 @@ impl TxnCtx {
             upper_bound: OwnedInnerKey::new_end_key(Bytes::from(
                 txn_file_ref.inner_upper_bound.clone(),
             )),
+            has_exact_chunk_refs: txn_file_ref.has_exact_chunk_refs(),
         }
     }
 
@@ -137,6 +142,14 @@ impl TxnCtx {
 
     pub fn set_lock_val_prefix(&mut self, lock_val_prefix: Bytes) {
         self.lock_val_prefix = lock_val_prefix;
+    }
+
+    pub fn has_exact_chunk_refs(&self) -> bool {
+        self.has_exact_chunk_refs
+    }
+
+    pub fn set_has_exact_chunk_refs(&mut self, has_exact_chunk_refs: bool) {
+        self.has_exact_chunk_refs = has_exact_chunk_refs;
     }
 }
 
@@ -280,11 +293,15 @@ impl TxnFile {
         &self,
         bounds: Option<&[DataBound<'_>]>,
     ) -> Option<kvenginepb::TxnFileRef> {
-        let chunk_ids = if let Some(bounds) = bounds {
-            self.chunk_ids_in_bounds(bounds)
+        let selected_chunks = if let Some(bounds) = bounds {
+            self.selected_chunks_in_bounds(bounds)
         } else {
-            self.chunk_ids()
+            (0..self.chunks.len()).collect()
         };
+        let chunk_ids = selected_chunks
+            .iter()
+            .map(|&idx| self.chunks[idx].id())
+            .collect::<Vec<_>>();
         if chunk_ids.is_empty() {
             return None;
         }
@@ -294,7 +311,49 @@ impl TxnFile {
         txn_file_ref.set_shard_ver(self.id.shard_ver);
         self.txn_ctx.to_txn_file_ref(&mut txn_file_ref);
         txn_file_ref.set_chunk_ids(chunk_ids);
+        if self.has_exact_chunk_refs() {
+            txn_file_ref.set_chunk_refs(self.chunk_refs_for_selected(&selected_chunks).into());
+        }
         Some(txn_file_ref)
+    }
+
+    pub fn slice_for_child(
+        &self,
+        child_id: u64,
+        new_ver: u64,
+        child_lower: InnerKey<'_>,
+        child_upper: InnerKey<'_>,
+    ) -> Option<TxnFile> {
+        let lower_bound = std::cmp::max(self.lower_bound(), child_lower);
+        let upper_bound = std::cmp::min(self.upper_bound(), child_upper);
+        if lower_bound >= upper_bound {
+            return None;
+        }
+
+        let mut txn_ctx = self.txn_ctx.clone();
+        txn_ctx.lower_bound = lower_bound.into();
+        txn_ctx.upper_bound = upper_bound.into();
+        let child_file = TxnFile::new(
+            TxnFileId::new(child_id, new_ver, self.start_ts()),
+            self.chunks.clone(),
+            txn_ctx,
+        )
+        .ok()?;
+        child_file
+            .has_data_in_current_bounds()
+            .then_some(child_file)
+    }
+
+    pub fn has_exact_chunk_refs(&self) -> bool {
+        self.txn_ctx.has_exact_chunk_refs()
+    }
+
+    pub fn has_data_in_current_bounds(&self) -> bool {
+        self.has_data_in_bound(DataBound::new(
+            self.lower_bound(),
+            self.upper_bound(),
+            false,
+        ))
     }
 
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
@@ -402,14 +461,50 @@ impl TxnFileInner {
         self.chunks.iter().map(|chunk| chunk.id()).collect()
     }
 
-    pub fn chunk_ids_in_bounds(&self, bounds: &[DataBound<'_>]) -> Vec<u64> {
+    fn selected_chunks_in_bounds(&self, bounds: &[DataBound<'_>]) -> Vec<usize> {
         self.chunks
             .iter()
+            .enumerate()
             .filter(|chunk| {
-                let chunk_bound = chunk.data_bound();
+                let chunk_bound = chunk.1.data_bound();
                 bounds.iter().any(|bound| bound.overlap_bound(chunk_bound))
             })
-            .map(|chunk| chunk.id())
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn chunk_ids_in_bounds(&self, bounds: &[DataBound<'_>]) -> Vec<u64> {
+        self.selected_chunks_in_bounds(bounds)
+            .iter()
+            .map(|&idx| self.chunks[idx].id())
+            .collect()
+    }
+
+    fn chunk_refs_for_selected(
+        &self,
+        selected_chunks: &[usize],
+    ) -> Vec<kvenginepb::TxnFileChunkRef> {
+        selected_chunks
+            .iter()
+            .map(|&idx| {
+                let chunk = &self.chunks[idx];
+                let lower_bound = if idx == 0 {
+                    std::cmp::max(self.lower_bound(), chunk.index.smallest())
+                } else {
+                    chunk.index.smallest()
+                };
+                let upper_bound = if idx + 1 < self.chunks.len() {
+                    self.chunks[idx + 1].index.smallest()
+                } else {
+                    self.upper_bound()
+                };
+
+                let mut chunk_ref = kvenginepb::TxnFileChunkRef::new();
+                chunk_ref.set_chunk_id(chunk.id());
+                chunk_ref.set_inner_lower_bound(lower_bound.to_vec());
+                chunk_ref.set_inner_upper_bound(upper_bound.to_vec());
+                chunk_ref
+            })
             .collect()
     }
 
@@ -2369,6 +2464,103 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(txn_file.chunk_ids_in_bounds(&bounds), expect_ids);
         }
+    }
+
+    #[test]
+    fn test_txn_file_slice_for_child_preserves_exact_chunk_refs() {
+        let kb = new_key_builder();
+        let mut txn_ctx = TxnCtx::new(
+            Default::default(),
+            b"lock".to_vec().into(),
+            7,
+            kb.i_to_inner_key(50).as_ref(),
+            kb.i_to_inner_key(300).as_ref(),
+        );
+        txn_ctx.set_has_exact_chunk_refs(true);
+        let txn_file = TxnFile::new(
+            TxnFileId::new(10, 1, 3),
+            vec![
+                build_txn_chunk_ext(50, 100, 1, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+                build_txn_chunk_ext(100, 150, 2, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+                build_txn_chunk_ext(150, 200, 3, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+                build_txn_chunk_ext(200, 250, 4, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+                build_txn_chunk_ext(250, 300, 5, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+            ],
+            txn_ctx,
+        )
+        .unwrap();
+
+        let child = txn_file
+            .slice_for_child(
+                11,
+                2,
+                kb.i_to_inner_key(125).as_ref(),
+                kb.i_to_inner_key(225).as_ref(),
+            )
+            .unwrap();
+        let child_ref = child.to_txn_file_ref(None).unwrap();
+        let lower_125 = kb.i_to_inner_key(125);
+        let upper_150 = kb.i_to_inner_key(150);
+        let lower_200 = kb.i_to_inner_key(200);
+        let upper_225 = kb.i_to_inner_key(225);
+        assert_eq!(child_ref.get_shard_ver(), 2);
+        assert_eq!(child_ref.get_chunk_ids(), &[2, 3, 4]);
+        assert_eq!(child_ref.get_inner_lower_bound(), &*lower_125.as_ref());
+        assert_eq!(child_ref.get_inner_upper_bound(), &*upper_225.as_ref());
+        assert_eq!(child_ref.get_chunk_refs().len(), 3);
+        assert_eq!(
+            child_ref.get_chunk_refs()[0].get_inner_lower_bound(),
+            &*lower_125.as_ref()
+        );
+        assert_eq!(
+            child_ref.get_chunk_refs()[0].get_inner_upper_bound(),
+            &*upper_150.as_ref()
+        );
+        assert_eq!(
+            child_ref.get_chunk_refs()[2].get_inner_lower_bound(),
+            &*lower_200.as_ref()
+        );
+        assert_eq!(
+            child_ref.get_chunk_refs()[2].get_inner_upper_bound(),
+            &*upper_225.as_ref()
+        );
+    }
+
+    #[test]
+    fn test_txn_file_slice_for_child_drops_empty_sparse_child() {
+        let kb = new_key_builder();
+        let mut txn_ctx = TxnCtx::new(
+            Default::default(),
+            b"lock".to_vec().into(),
+            7,
+            kb.i_to_inner_key(100).as_ref(),
+            kb.i_to_inner_key(200).as_ref(),
+        );
+        txn_ctx.set_has_exact_chunk_refs(true);
+        let txn_file = TxnFile::new(
+            TxnFileId::new(10, 1, 3),
+            vec![build_txn_chunk_ext(
+                100,
+                200,
+                1,
+                |_| OP_LOCK,
+                None,
+                BLOCK_SIZE_DEF,
+            )],
+            txn_ctx,
+        )
+        .unwrap();
+
+        assert!(
+            txn_file
+                .slice_for_child(
+                    11,
+                    2,
+                    kb.i_to_inner_key(101).as_ref(),
+                    kb.i_to_inner_key(102).as_ref(),
+                )
+                .is_none()
+        );
     }
 
     #[test]

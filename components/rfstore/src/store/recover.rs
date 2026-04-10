@@ -273,8 +273,8 @@ impl RecoverHandler {
             if req.has_admin_request() {
                 let admin = req.get_admin_request();
                 let is_split_or_prepare_merge = admin.has_splits() || admin.has_prepare_merge();
-                if is_split_or_prepare_merge && shard.has_txn_file_locks() {
-                    info!("{} recover: split/prepare_merge is ignored due to txn file locks", tag; "log_index" => ctx.exec_log_index);
+                if is_split_or_prepare_merge && shard.has_unsplittable_txn_file_locks() {
+                    info!("{} recover: split/prepare_merge is ignored due to unsplittable txn file locks", tag; "log_index" => ctx.exec_log_index);
                 } else if is_split_or_prepare_merge || admin.has_commit_merge() {
                     // We are recovering an parent shard, we need to switch the mem-table for
                     // children to copy.

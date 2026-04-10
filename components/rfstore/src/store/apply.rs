@@ -2487,6 +2487,10 @@ pub(crate) fn build_split_pb(
 ) -> kvenginepb::Split {
     let mut split = kvenginepb::Split::new();
     let mut keyspace_encryption_keys = HashMap::new();
+    let new_ver = new_regions
+        .first()
+        .map(|region| region.get_region_epoch().get_version())
+        .unwrap_or_default();
     let flag_data = header.get_flag_data();
     if !flag_data.is_empty() {
         keyspace_encryption_keys = decode_split_flag_encryption_keys(flag_data);
@@ -2518,7 +2522,7 @@ pub(crate) fn build_split_pb(
                 props.mut_values().push(encryption_key);
             }
         }
-        properties_helper.split_to_properties(&raw_start, &raw_end, &mut props);
+        properties_helper.split_to_properties(&raw_start, &raw_end, new_ver, &mut props);
 
         split.mut_new_shards().push(props);
     }

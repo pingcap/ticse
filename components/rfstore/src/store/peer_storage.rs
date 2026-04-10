@@ -546,7 +546,7 @@ impl PeerStorage {
             if let Some(parent) = &meta.parent {
                 engines.raft.add_dependent(parent.id, meta.id);
             }
-            meta.recover_txn_file_locks_from_kv(&engines.kv);
+            meta.recover_current_txn_file_refs_from_kv(&engines.kv);
             meta.fix_table_meta_offset(&engines.kv);
             shard_meta = Some(meta);
         }
@@ -1231,7 +1231,6 @@ pub fn load_engine_meta(
         for cs in meta_diffs.change_sets.iter() {
             shard_meta.apply_change_set(cs);
         }
-        shard_meta.rebuild_txn_file_locks_from_properties();
     }
     Some(shard_meta)
 }

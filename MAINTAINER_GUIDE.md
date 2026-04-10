@@ -526,6 +526,9 @@ Why this matters:
 
 Splits and merges are coordinated through Raft proposals.
 rfstore tracks dependents to prevent unsafe truncation or destruction.
+Split safety for txn-file locks is now compatibility-based: live locks may
+cross a split only when exact per-chunk bounds were frozen into child
+`TXN_FILE_REF` metadata during preprocess.
 
 Why dependents are necessary:
 - After a split, the parent log must be retained until child data is safe.

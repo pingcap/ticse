@@ -2612,8 +2612,8 @@ impl PreprocessRef<'_> {
             );
             return Ok(());
         }
-        if shard_meta.has_txn_file_locks() {
-            warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
+        if shard_meta.has_unsplittable_txn_file_locks() {
+            warn!("{} preprocess_pending_splits denied, shard has unsplittable txn file locks", tag;
                 "txn_file_locks" => %self.shard_meta().txn_file_locks(),
             );
             let mut first_split_key = req
@@ -2634,8 +2634,7 @@ impl PreprocessRef<'_> {
                 ))
             })?;
             let key_errs = shard_meta
-                .txn_file_locks()
-                .get_key_errors(&raw_split_key)
+                .unsplittable_txn_file_lock_errors(&raw_split_key)
                 .map_err(|err| {
                     error!("{} preprocess_pending_splits: get txn file key errors failed", tag;
                         "txn_file_locks" => ?shard_meta.txn_file_locks(),

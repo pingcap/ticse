@@ -59,12 +59,6 @@ impl Engine {
         let new_shard_props = split.get_new_shards();
         let new_ver = old_shard.ver + new_shard_props.len() as u64 - 1;
         let old_data = old_shard.get_data();
-        assert!(
-            !old_data.has_txn_file_locks(),
-            "{} shard with txn files are not allowed to split, lock_txn_files {:?}",
-            old_shard.tag(),
-            old_data.lock_txn_files
-        );
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         let sc_spec = old_shard.get_property(STORAGE_CLASS_KEY);
         for i in 0..=split.keys.len() {
@@ -144,6 +138,19 @@ impl Engine {
                 .copied()
                 .collect();
             let new_mem_tbls = new_shard.split_mem_tables(&old_data.mem_tbls);
+            new_shard.rewrite_split_mem_table_properties(&new_mem_tbls);
+            let lock_txn_files = old_data
+                .lock_txn_files
+                .iter()
+                .filter_map(|txn_file| {
+                    txn_file.slice_for_child(
+                        new_shard.id,
+                        new_ver,
+                        new_shard.inner_start(),
+                        new_shard.inner_end(),
+                    )
+                })
+                .collect::<Vec<_>>();
             let mut new_l0s = vec![];
             let mut new_unconverted_l0s = vec![];
             for l0 in &old_data.l0_tbls {
@@ -222,6 +229,7 @@ impl Engine {
             );
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
+            builder.set_lock_txn_files(lock_txn_files);
             builder.set_l0_tbls(new_l0s);
             builder.set_blob_tbls(new_blob_tbl_map);
             builder.set_cfs(new_cfs);
