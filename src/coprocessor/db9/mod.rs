@@ -2047,14 +2047,36 @@ fn bitwise_internal_functions_match_pg_semantics() {
         eval_bitwise_not_function("__db9_bitnot", vec![StoredValue::Int32(1)]).unwrap(),
         StoredValue::Int32(!1)
     );
-    let err = eval_shift_function(
-        "__db9_shl",
-        vec![StoredValue::Int32(1), StoredValue::Int32(32)],
-        "<<",
-        true,
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("shift count 32 out of range"));
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int32(1), StoredValue::Int32(32)],
+            "<<",
+            true,
+        )
+        .unwrap(),
+        StoredValue::Int32(1)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int32(1), StoredValue::Int32(33)],
+            "<<",
+            true,
+        )
+        .unwrap(),
+        StoredValue::Int32(2)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shr",
+            vec![StoredValue::Int32(-1), StoredValue::Int32(32)],
+            ">>",
+            false,
+        )
+        .unwrap(),
+        StoredValue::Int32(-1)
+    );
 }
 
 #[cfg(test)]
@@ -2620,7 +2642,60 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
 
 #[cfg(test)]
 #[test]
+fn jsonb_set_empty_path_matches_pg_behavior() {
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Array(vec![]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a":1}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Array(vec![]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot set path in scalar"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn array_functions_match_pg_edge_cases() {
+    assert_eq!(
+        eval_array_cat_function("array_cat", vec![StoredValue::Null, StoredValue::Null]).unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![StoredValue::Array(vec![]), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![])
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Null,
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)])
+    );
     assert_eq!(
         eval_array_position_function(
             "array_position",
@@ -4222,10 +4297,10 @@ fn encode_partial_aggregate_group_row(
         .enumerate()
         .map(|(idx, data_type)| {
             let mut expr = Db9NamedExpr::default();
-            expr.set_name(format!("partial_state_{}", idx));
+            expr.set_output_name(format!("partial_state_{}", idx));
             expr.set_expr({
                 let mut inner = Db9Expr::default();
-                inner.set_return_type(data_type.clone());
+                inner.set_return_type((*data_type).clone());
                 inner
             });
             expr
@@ -4446,6 +4521,8 @@ fn eval_function_call(
         "jsonb_build_object" => eval_json_build_object_function(&function_name, args, true),
         "json_build_array" => eval_json_build_array_function(&function_name, args, false),
         "jsonb_build_array" => eval_json_build_array_function(&function_name, args, true),
+        "json_object" => eval_json_object_function(&function_name, args, false),
+        "jsonb_object" => eval_json_object_function(&function_name, args, true),
         "json_extract_path" => eval_json_extract_path_function(&function_name, args, false),
         "jsonb_extract_path" => eval_json_extract_path_function(&function_name, args, true),
         "json_extract_path_text" => {
@@ -4459,6 +4536,8 @@ fn eval_function_call(
         "to_jsonb" => eval_to_json_function(&function_name, args, true),
         "row_to_json" => eval_row_to_json_function(&function_name, args),
         "jsonb_set" | "json_set" => eval_jsonb_set_function(&function_name, args),
+        "jsonb_strip_nulls" => eval_jsonb_strip_nulls_function(&function_name, args),
+        "jsonb_insert" => eval_jsonb_insert_function(&function_name, args),
         "jsonb_exists" => eval_json_exists_function(&function_name, args),
         "jsonb_exists_any" => eval_json_exists_any_function(&function_name, args),
         "jsonb_exists_all" => eval_json_exists_all_function(&function_name, args),
@@ -4623,28 +4702,6 @@ fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
         StoredValue::Numeric(_) => "numeric",
         _ => "unknown",
     }
-}
-
-fn stored_value_matches_type_kind(value: &StoredValue, kind: Db9TypeKind) -> bool {
-    matches!(
-        (value, kind),
-        (StoredValue::Boolean(_), Db9TypeKind::Db9TypeKindBoolean)
-            | (StoredValue::Int32(_), Db9TypeKind::Db9TypeKindInt32)
-            | (StoredValue::Int64(_), Db9TypeKind::Db9TypeKindInt64)
-            | (StoredValue::Float64(_), Db9TypeKind::Db9TypeKindFloat64)
-            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindText)
-            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindName)
-            | (StoredValue::Text(_), Db9TypeKind::Db9TypeKindVarchar)
-            | (StoredValue::Timestamp(_), Db9TypeKind::Db9TypeKindTimestamp)
-            | (StoredValue::Time(_), Db9TypeKind::Db9TypeKindTime)
-            | (StoredValue::Date(_), Db9TypeKind::Db9TypeKindDate)
-            | (StoredValue::Interval(_), Db9TypeKind::Db9TypeKindInterval)
-            | (StoredValue::Uuid(_), Db9TypeKind::Db9TypeKindUuid)
-            | (StoredValue::Json(_), Db9TypeKind::Db9TypeKindJson)
-            | (StoredValue::Jsonb(_), Db9TypeKind::Db9TypeKindJsonb)
-            | (StoredValue::Array(_), Db9TypeKind::Db9TypeKindArray)
-            | (StoredValue::Numeric(_), Db9TypeKind::Db9TypeKindNumeric)
-    )
 }
 
 fn stored_value_to_naive_datetime(

@@ -208,14 +208,22 @@ pub(in super::super) fn eval_array_cat_function(
     }
 
     let mut result = Vec::new();
+    let mut has_array = false;
     for arg in args {
         match arg {
-            StoredValue::Array(values) => result.extend(values),
+            StoredValue::Array(values) => {
+                result.extend(values);
+                has_array = true;
+            }
             StoredValue::Null => {}
             _ => return Ok(StoredValue::Null),
         }
     }
-    Ok(StoredValue::Array(result))
+    if !has_array {
+        Ok(StoredValue::Null)
+    } else {
+        Ok(StoredValue::Array(result))
+    }
 }
 
 pub(in super::super) fn eval_array_append_function(

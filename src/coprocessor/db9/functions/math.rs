@@ -89,13 +89,7 @@ pub(in super::super) fn eval_shift_function(
 
     match left {
         StoredValue::Int32(value) => {
-            if !(0..32).contains(&shift) {
-                return Err(Error::Other(format!(
-                    "shift count {} out of range for integer",
-                    shift
-                )));
-            }
-            let shift = shift as u32;
+            let shift = shift.rem_euclid(32_i64) as u32;
             let result = if is_left {
                 value.checked_shl(shift).unwrap()
             } else {
@@ -104,13 +98,7 @@ pub(in super::super) fn eval_shift_function(
             Ok(StoredValue::Int32(result))
         }
         StoredValue::Int64(value) => {
-            if !(0..64).contains(&shift) {
-                return Err(Error::Other(format!(
-                    "shift count {} out of range for bigint",
-                    shift
-                )));
-            }
-            let shift = shift as u32;
+            let shift = shift.rem_euclid(64_i64) as u32;
             let result = if is_left {
                 value.checked_shl(shift).unwrap()
             } else {
