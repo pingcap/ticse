@@ -406,7 +406,7 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn flush(&mut self) -> Result<(u32, u64, bool)> {
+    pub(crate) fn flush(&mut self, request_rotate: bool) -> Result<(u32, u64, bool)> {
         self.compress_batch();
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
@@ -424,7 +424,7 @@ impl WalWriter {
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
         let mut throttle_sleep = Duration::ZERO;
-        if self.should_rotate() {
+        if self.should_rotate(request_rotate) {
             while !self.safe_to_rotate() {
                 let throttle_once_duration = Duration::from_secs(1);
                 std::thread::sleep(throttle_once_duration);
@@ -468,7 +468,11 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn write_batch(&mut self, wb: &[PeerBatch]) -> Result<(u32, u64, bool)> {
+    pub(crate) fn write_batch(
+        &mut self,
+        wb: &[PeerBatch],
+        request_rotate: bool,
+    ) -> Result<(u32, u64, bool)> {
         for peer_batch in wb {
             self.append_region_data(peer_batch);
         }
@@ -483,7 +487,7 @@ impl WalWriter {
             );
             return Err(Error::MaxBatchSizeExceeded);
         }
-        self.flush()
+        self.flush(request_rotate)
     }
 
     fn find_largest_region(&self, wb: &[PeerBatch]) -> u64 {
@@ -524,9 +528,9 @@ impl WalWriter {
         }
     }
 
-    fn should_rotate(&self) -> bool {
+    fn should_rotate(&self, ignore_size: bool) -> bool {
         let current_size = self.buf.len() + self.file_off as usize;
-        current_size > self.wal_size && self.writer_type != WriterType::Async
+        (ignore_size || current_size > self.wal_size) && self.writer_type != WriterType::Async
     }
 
     // If the current epoch id is 5, the rotated epoch id is 6, it would overwrite
@@ -593,10 +597,16 @@ pub(crate) enum WalWriterExt {
 }
 
 impl WalWriterExt {
-    pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
+    pub(crate) fn write_batch(
+        &mut self,
+        wb: Arc<Vec<PeerBatch>>,
+        request_rotate: bool,
+    ) -> Result<(u32, u64, bool)> {
         match self {
-            WalWriterExt::SingleWriter(writer) => writer.write_batch(wb.as_slice()),
-            WalWriterExt::DoubleWriter(double_writer) => double_writer.write_batch(wb),
+            WalWriterExt::SingleWriter(writer) => writer.write_batch(wb.as_slice(), request_rotate),
+            WalWriterExt::DoubleWriter(double_writer) => {
+                double_writer.write_batch(wb, request_rotate)
+            }
         }
     }
 
@@ -739,7 +749,11 @@ impl DoubleWriter {
         Ok(())
     }
 
-    pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
+    pub(crate) fn write_batch(
+        &mut self,
+        wb: Arc<Vec<PeerBatch>>,
+        request_rotate: bool,
+    ) -> Result<(u32, u64, bool)> {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
         self.total_size
             .fetch_add(write_batch_size(&wb), Ordering::SeqCst);
@@ -748,6 +762,7 @@ impl DoubleWriter {
                 .send(DoubleWriterMessage::Write {
                     wb: wb.clone(),
                     res_tx: tx.clone(),
+                    request_rotate,
                 })
                 .unwrap();
         }
@@ -799,6 +814,7 @@ pub(crate) enum DoubleWriterMessage {
     Write {
         wb: Arc<Vec<PeerBatch>>,
         res_tx: Sender<Result<(u32, u64, bool)>>,
+        request_rotate: bool,
     },
     OpenFile {
         epoch_id: u32,
@@ -832,7 +848,11 @@ impl DoubleWriterWorker {
     pub(crate) fn run(&mut self) {
         while let Ok(msg) = self.rx.recv() {
             match msg {
-                DoubleWriterMessage::Write { wb, res_tx } => {
+                DoubleWriterMessage::Write {
+                    wb,
+                    res_tx,
+                    request_rotate,
+                } => {
                     if !self.healthy {
                         continue;
                     }
@@ -850,7 +870,7 @@ impl DoubleWriterWorker {
                         continue;
                     }
                     self.handled_size += write_batch_size(&wb);
-                    let _ = res_tx.send(self.writer.write_batch(&wb));
+                    let _ = res_tx.send(self.writer.write_batch(&wb, request_rotate));
                 }
                 DoubleWriterMessage::OpenFile {
                     epoch_id,

@@ -109,6 +109,11 @@ pub struct Config {
     /// file size.
     pub delay_compaction_epoches: usize,
 
+    /// The max gap between now and last WAL chunk updated.
+    /// If `None`, will only flush chunks to S3 when the size limit reached or
+    /// shutting down.
+    pub max_wal_chunk_gap_duration: Option<ReadableDuration>,
+
     /// modified by test only, skip serde to avoid misconfiguration.
     #[serde(skip)]
     pub(crate) max_batch_size: ReadableSize,
@@ -131,6 +136,15 @@ pub struct Config {
     ///
     /// Default: "4GB"
     pub rlog_soft_memory_limit: ReadableSize,
+
+    /// When set, ensure at least one WAL rotation and snapshot upload happens
+    /// within this interval.
+    ///
+    /// This helps lightweight backup avoid referencing snapshots that may have
+    /// already expired.
+    ///
+    /// Default: None
+    pub force_rotate_interval: Option<ReadableDuration>,
 }
 
 #[allow(deprecated)]
@@ -157,8 +171,10 @@ impl Default for Config {
             enable_compact_rate_limiter: false,
             epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
             delay_compaction_epoches: 0,
+            max_wal_chunk_gap_duration: None,
             max_batch_size: ReadableSize::mb(256),
             rlog_soft_memory_limit: ReadableSize::gb(4),
+            force_rotate_interval: None,
         }
     }
 }

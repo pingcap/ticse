@@ -296,9 +296,7 @@ pub struct Config {
     pub raft_min_election_timeout_ticks: usize,
     #[online_config(hidden)]
     pub raft_max_election_timeout_ticks: usize,
-    #[online_config(hidden)]
     pub raft_max_size_per_msg: ReadableSize,
-    #[online_config(hidden)]
     pub raft_max_inflight_msgs: usize,
     // When the entry exceed the max size, reject to propose it.
     pub raft_entry_max_size: ReadableSize,
@@ -386,6 +384,30 @@ pub struct Config {
     #[online_config(hidden)]
     pub store_busy_apply_check_window: ReadableDuration,
 
+    /// Number of peers per deterministic startup batch for stores with many
+    /// local peers.
+    ///
+    /// The number of startup batches is derived from:
+    /// `local_peer_count.div_ceil(startup_peer_per_batch)`.
+    ///
+    /// If the derived batch count is less than or equal to 1, batched startup
+    /// is disabled.
+    #[online_config(skip)]
+    pub startup_peer_per_batch: usize,
+
+    /// Minimum local peer count required to enable deterministic batched peer
+    /// startup.
+    #[online_config(skip)]
+    pub startup_batch_region_threshold: u64,
+
+    /// Minimum connected peer percentage required to advance a startup batch
+    /// before all peers in the batch are connected.
+    ///
+    /// Should be between 1 and 100. Set to 100 to keep the previous "all
+    /// connected or timeout" behavior.
+    #[online_config(skip)]
+    pub startup_batch_connected_threshold_percent: u64,
+
     #[online_config(hidden)]
     // Interval to inspect the latency of rfstore for slow store detection.
     pub inspect_interval: ReadableDuration,
@@ -401,7 +423,6 @@ pub struct Config {
     #[online_config(hidden)]
     /// Threshold of CPU utilization to inspect for slow store detection.
     pub inspect_cpu_util_thd: f64,
-
     // =====================================================================
     // Extra configs for Next-gen
     // ---------------------------------------------------------------------
@@ -473,6 +494,10 @@ pub struct Config {
 
     pub peer_idle_duration: ReadableDuration,
 
+    /// Discount factor for IA kv size when folding it into approximate kv size.
+    /// `0.0` disables discounting and preserves separate IA reporting; any
+    /// non-zero value keeps the legacy discounted single-bucket accounting.
+    // TODO: Deprecate this when metering no longer relies on it.
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,
@@ -576,12 +601,12 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(32),
+            raft_entry_max_size: ReadableSize::mb(16),
             raft_log_gc_size_limit: Some(ReadableSize::mb(32)),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
-            // Disabled by default to keep apply persistence-gated.
-            // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/4672
-            max_apply_unpersisted_log_limit: 0,
+            // Enlarged to 16k. NextGen currently lacks entry cache eviction, so memory
+            // usage can be higher than OP; pick a more conservative default.
+            max_apply_unpersisted_log_limit: 16384,
             split_region_check_tick_interval: ReadableDuration::secs(3),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
@@ -595,8 +620,9 @@ impl Default for Config {
             allow_remove_leader: false,
             local_read_batch_size: 1024,
             apply_batch_system: BatchSystemConfig {
-                pool_size: (num_cpus / 4).max(1),
-                low_priority_pool_size: (num_cpus / 4).max(1),
+                pool_size: (num_cpus / 2).max(2),
+                // We replace the separate low-priority threads with a single async runtime.
+                low_priority_pool_size: 0,
                 ..Default::default()
             },
             store_batch_system: BatchSystemConfig {
@@ -639,6 +665,9 @@ impl Default for Config {
             raft_log_gc_no_kv_count: 4,
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
+            startup_peer_per_batch: 10_000,
+            startup_batch_region_threshold: 30_000,
+            startup_batch_connected_threshold_percent: 90,
             peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
@@ -664,6 +693,14 @@ impl Config {
 
     pub fn raft_heartbeat_interval(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
+    }
+
+    pub fn raft_election_timeout(&self) -> Duration {
+        self.raft_base_tick_interval.0 * self.raft_election_timeout_ticks as u32
+    }
+
+    pub fn startup_batch_wait_timeout(&self) -> Duration {
+        self.raft_election_timeout() * 2
     }
 
     pub fn raft_log_gc_count_limit(&self) -> u64 {
@@ -695,6 +732,10 @@ impl Config {
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
+        if self.raft_base_tick_interval.as_millis() == 0 {
+            return Err(box_err!("raft base tick interval must greater than 0"));
+        }
+
         if self.raft_heartbeat_ticks == 0 {
             return Err(box_err!("heartbeat tick must greater than 0"));
         }
@@ -746,9 +787,9 @@ impl Config {
             ));
         }
 
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::gb(3).0 {
+        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
             return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 3GiB"
+                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
             ));
         }
 
@@ -816,11 +857,25 @@ impl Config {
         // As the nextgen apply thread does not involve IO anymore, we set the pool size
         // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
         let limit = get_max_apply_pool_size();
-        if self.apply_batch_system.pool_size == 0 || self.apply_batch_system.pool_size > limit {
+        if self.apply_batch_system.pool_size == 0
+            || (self.apply_batch_system.pool_size + self.apply_batch_system.low_priority_pool_size)
+                > limit
+        {
             return Err(box_err!(
-                "apply-pool-size should be greater than 0 and less than or equal to: {}",
-                limit
+                "total apply pool size (apply-pool-size + apply-low-priority-pool-size) \
+                should be greater than 0 and less than or equal to: {}, \
+                current values: apply-pool-size={}, apply-low-priority-pool-size={}",
+                limit,
+                self.apply_batch_system.pool_size,
+                self.apply_batch_system.low_priority_pool_size
             ));
+        }
+        if self.apply_batch_system.low_priority_pool_size > 0 {
+            warn!(
+                "apply-low-priority-pool-size is larger than 0, enlarge apply pool size to also include its value"
+            );
+            self.apply_batch_system.pool_size += self.apply_batch_system.low_priority_pool_size;
+            self.apply_batch_system.low_priority_pool_size = 0;
         }
 
         if let Some(size) = self.apply_batch_system.max_batch_size {
@@ -948,11 +1003,25 @@ impl Config {
             ));
         }
 
+        if self.startup_peer_per_batch == 0 {
+            return Err(box_err!("startup-peer-per-batch must be greater than 0"));
+        }
+
+        if !(1..=100).contains(&self.startup_batch_connected_threshold_percent) {
+            return Err(box_err!(
+                "startup_batch_connected_threshold_percent must be between 1 and 100"
+            ));
+        }
+
         // For tests only.
         if cfg!(debug_assertions) && self.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
-            self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
-            self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            if self.update_gc_safe_point_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.update_gc_safe_point_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
+            if self.maintenance_tick_interval.0 > self.raft_base_tick_interval.0 * 60 {
+                self.maintenance_tick_interval.0 = self.raft_base_tick_interval.0 * 60;
+            }
             if self.local_file_gc_timeout.0 > self.raft_base_tick_interval.0 * 20 * 30 {
                 self.local_file_gc_timeout.0 = self.raft_base_tick_interval.0 * 20 * 30; // 30s, see `new_test_config`.
                 self.local_file_gc_tick_interval.0 = self.raft_base_tick_interval.0 * 20 * 10; // 10s, see `new_test_config`.
@@ -1027,10 +1096,10 @@ impl Config {
     pub fn write_into_metrics(&self) {}
 }
 
-// the maximum thread count of apply pool size is MAX(2, CPU_CORES/2).
+// the maximum thread count of apply pool size is MAX(2, ceil(CPU_CORES/2)).
 pub(crate) fn get_max_apply_pool_size() -> usize {
     let cpu_quota = SysQuota::cpu_cores_quota().ceil() as usize;
-    std::cmp::max(cpu_quota / 2, 2)
+    std::cmp::max(cpu_quota.div_ceil(2), 2)
 }
 
 #[cfg(test)]
@@ -1053,6 +1122,9 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        startup-peer-per-batch = 16
+        startup-batch-region-threshold = 20480
+        startup-batch-connected-threshold-percent = 95
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1064,6 +1136,29 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(cfg.startup_peer_per_batch, 16);
+        assert_eq!(cfg.startup_batch_region_threshold, 20_480);
+        assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
+    }
+
+    #[test]
+    fn test_validate_apply_pool_size() {
+        let content = r#"
+        apply-pool-size = 1
+        apply-low-priority-pool-size = 1
+        apply-max-batch-size = 2048
+        "#;
+        let mut cfg: Config = toml::from_str(content).unwrap();
+        cfg.validate(
+            ReadableSize::mb(96),
+            Some(960_000),
+            false,
+            ReadableSize::mb(96),
+        )
+        .unwrap();
+        assert_eq!(cfg.apply_batch_system.pool_size, 2);
+        assert_eq!(cfg.apply_batch_system.low_priority_pool_size, 0);
+        assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
     #[test]
@@ -1123,6 +1218,46 @@ mod tests {
         cfg.inspect_kvdb_interval = ReadableDuration::millis(1);
         cfg.tune_inspector_configs(true);
         assert_eq!(cfg.inspect_kvdb_interval, ReadableDuration::millis(1));
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_raft_base_tick_interval() {
+        let mut cfg = Config::new();
+        cfg.raft_base_tick_interval = ReadableDuration::ZERO;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("raft base tick interval must greater than 0")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_startup_batch_connected_threshold_percent() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_connected_threshold_percent = 101;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
+        );
     }
 }
 

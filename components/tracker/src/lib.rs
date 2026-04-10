@@ -40,9 +40,16 @@ impl Tracker {
         detail_v2.set_read_index_propose_wait_nanos(self.metrics.read_index_propose_wait_nanos);
         detail_v2.set_read_index_confirm_wait_nanos(self.metrics.read_index_confirm_wait_nanos);
         detail_v2.set_read_pool_schedule_wait_nanos(self.metrics.read_pool_schedule_wait_nanos);
+        detail_v2.set_ia_remote_read_segment_count(self.metrics.ia_remote_read_segment_count);
+        detail_v2.set_ia_remote_read_segment_bytes(self.metrics.ia_remote_read_segment_bytes);
+        detail_v2.set_ia_remote_read_segment_nanos(self.metrics.ia_remote_read_segment_nanos);
+        detail_v2.set_ia_cache_hit_count(self.metrics.ia_cache_hit_count);
     }
 
     pub fn write_write_detail(&self, detail: &mut pb::WriteDetail) {
+        detail.set_latch_wait_nanos(self.metrics.latch_wait_nanos);
+        detail.set_process_nanos(self.metrics.scheduler_process_nanos);
+        detail.set_throttle_nanos(self.metrics.scheduler_throttle_nanos);
         detail.set_pessimistic_lock_wait_nanos(self.metrics.pessimistic_lock_wait_nanos);
         detail.set_store_batch_wait_nanos(self.metrics.wf_batch_wait_nanos);
         detail.set_propose_send_wait_nanos(
@@ -51,7 +58,11 @@ impl Tracker {
                 .saturating_sub(self.metrics.wf_send_to_queue_nanos),
         );
         detail.set_persist_log_nanos(
-            self.metrics.wf_persist_log_nanos - self.metrics.wf_send_to_queue_nanos,
+            // Some requests can respond before persisting log, e.g., acquire_pessimistic_lock.
+            // Use saturating_sub to avoid underflow.
+            self.metrics
+                .wf_persist_log_nanos
+                .saturating_sub(self.metrics.wf_send_to_queue_nanos),
         );
         detail.set_raft_db_write_leader_wait_nanos(
             self.metrics.store_mutex_lock_nanos + self.metrics.store_thread_wait_nanos,
@@ -62,14 +73,27 @@ impl Tracker {
         // And note that the time before flushing the raft message to the RPC channel is
         // also counted in this value (to be improved in the future).
         detail.set_commit_log_nanos(
-            self.metrics.wf_commit_log_nanos - self.metrics.wf_batch_wait_nanos,
+            // Some requests can respond before committing log, e.g., acquire_pessimistic_lock.
+            // Use saturating_sub to avoid underflow.
+            self.metrics
+                .wf_commit_log_nanos
+                .saturating_sub(self.metrics.wf_batch_wait_nanos),
         );
         detail.set_apply_batch_wait_nanos(self.metrics.apply_wait_nanos);
-        detail.set_apply_log_nanos(self.metrics.apply_time_nanos - self.metrics.apply_wait_nanos);
+        // When async_prewrite_apply is set, the `apply_time_nanos` could be less than
+        // apply_wait_nanos.
+        if self.metrics.apply_time_nanos > self.metrics.apply_wait_nanos {
+            detail
+                .set_apply_log_nanos(self.metrics.apply_time_nanos - self.metrics.apply_wait_nanos);
+        }
         detail.set_apply_mutex_lock_nanos(self.metrics.apply_mutex_lock_nanos);
         detail.set_apply_write_leader_wait_nanos(self.metrics.apply_thread_wait_nanos);
-        detail.set_apply_write_wal_nanos(self.metrics.apply_wait_nanos);
+        detail.set_apply_write_wal_nanos(self.metrics.apply_write_wal_nanos);
         detail.set_apply_write_memtable_nanos(self.metrics.apply_write_memtable_nanos);
+    }
+
+    pub fn write_ru_v2(&self, ru_v2: &mut pb::Ruv2) {
+        ru_v2.set_kv_engine_cache_miss(self.metrics.kv_engine_cache_miss);
     }
 }
 
@@ -127,13 +151,28 @@ pub struct RequestMetrics {
     pub read_index_propose_wait_nanos: u64,
     pub read_index_confirm_wait_nanos: u64,
     pub read_pool_schedule_wait_nanos: u64,
+    pub local_read: bool,
     pub block_cache_hit_count: u64,
     pub block_read_count: u64,
     pub block_read_byte: u64,
     pub block_read_nanos: u64,
     pub internal_key_skipped_count: u64,
     pub deleted_key_skipped_count: u64,
+    /// Number of IA segments fetched from remote storage for this request.
+    pub ia_remote_read_segment_count: u64,
+    /// Total bytes fetched by those IA remote segment reads.
+    pub ia_remote_read_segment_bytes: u64,
+    /// Total time spent on those IA remote segment reads.
+    pub ia_remote_read_segment_nanos: u64,
+    /// Number of request-visible reads that were served from the IA cache.
+    ///
+    /// This includes executor reads that hit a segment populated by an earlier
+    /// prefetch in the same request.
+    pub ia_cache_hit_count: u64,
     pub pessimistic_lock_wait_nanos: u64,
+    pub latch_wait_nanos: u64,
+    pub scheduler_process_nanos: u64,
+    pub scheduler_throttle_nanos: u64,
     // temp instant used in raftstore metrics, first be the instant when creating the write
     // callback, then reset when it is ready to apply
     pub write_instant: Option<Instant>,
@@ -157,4 +196,8 @@ pub struct RequestMetrics {
     pub apply_thread_wait_nanos: u64,
     pub apply_write_wal_nanos: u64,
     pub apply_write_memtable_nanos: u64,
+    pub kv_engine_cache_miss: u64,
+
+    // recorded outside the read_pool thread, accessed inside the read_pool thread for topsql usage
+    pub grpc_req_size: u64,
 }

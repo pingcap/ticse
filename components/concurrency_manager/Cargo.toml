@@ -5,29 +5,30 @@ publish = false
 version = "0.0.1"
 
 [dependencies]
-crossbeam = "0.8"
-crossbeam-skiplist = "0.1"
-fail = "0.5"
+crossbeam = { workspace = true }
+crossbeam-skiplist = { workspace = true }
+fail = { workspace = true }
 kvproto = { workspace = true }
-lazy_static = "1.4.0"
-mockall = "0.13"
+lazy_static = { workspace = true }
+mockall = { workspace = true }
 online_config = { workspace = true }
-parking_lot = "0.12"
+parking_lot = { workspace = true }
 pd_client = { workspace = true }
-prometheus = "0.13"
-serde = { version = "1.0.194", features = ["derive"] }
+prometheus = { workspace = true }
+serde = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
-thiserror = "1.0"
+thiserror = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.5", features = ["macros", "sync", "time"] }
+tokio = { workspace = true }
 trace_event = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 criterion = "0.4"
-futures = "0.3"
+futures = { workspace = true }
 rand = "0.8.3"
 tikv_alloc = { workspace = true, features = ["jemalloc"] }
 

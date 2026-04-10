@@ -7,7 +7,7 @@ use std::{
     fmt::{self, Debug, Formatter},
     mem,
     ops::RangeBounds,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::Arc,
     time::Duration,
     vec::Drain,
 };
@@ -61,10 +61,11 @@ use tikv_util::{
     spawn_anonymous_thread_with,
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
-    time::{Instant, duration_to_sec},
+    time::{Instant, InstantExt, duration_to_sec},
     warn,
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, LockType, Write, WriteType};
 
 use self::memory::MEMTRACE_APPLYS;
@@ -75,7 +76,10 @@ use crate::{
     store::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
-        metrics::{LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER},
+        metrics::{
+            APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
+            LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+        },
     },
 };
 
@@ -251,14 +255,6 @@ impl ApplyMsgs {
     pub fn clear(&mut self) {
         self.msgs.clear();
     }
-}
-
-pub(crate) struct ApplyBatch {
-    pub(crate) applier: Arc<Mutex<Applier>>,
-    pub(crate) msgs: Vec<ApplyMsg>,
-    pub(crate) applying_cnt: Arc<AtomicU64>,
-    pub(crate) send_time: Instant,
-    pub(crate) estimated_size: usize,
 }
 
 /// The Applier of a Region which is responsible for handling committed
@@ -945,7 +941,6 @@ impl Applier {
         mem_states.update(mem_table_size, unpersisted_props_size);
         self.maybe_propose_switch_mem_table(ctx, timer);
         let elapsed = timer.saturating_elapsed_secs();
-        ctx.apply_time.observe(elapsed); // waterfall
         STORE_APPLY_LOG_HISTOGRAM.observe(elapsed);
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
@@ -1053,6 +1048,10 @@ impl Applier {
         }
 
         if let Some(cmd_cb) = cmd_cb {
+            let now = std::time::Instant::now();
+            for tracker in cmd_cb.write_trackers() {
+                tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
+            }
             cmd_cb.invoke_with_response(response);
         }
     }
@@ -2111,7 +2110,19 @@ impl Applier {
         }
 
         match msg {
-            ApplyMsg::Apply(apply) => {
+            ApplyMsg::Apply { start, apply } => {
+                let apply_wait = start.saturating_elapsed();
+                ctx.apply_wait.observe(apply_wait.as_secs_f64());
+                for tracker in apply
+                    .cbs
+                    .iter()
+                    .flat_map(|p| p.cb.write_trackers())
+                    .flat_map(|ts| ts.as_tracker_token())
+                {
+                    GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                        t.metrics.apply_wait_nanos = apply_wait.as_nanos() as u64;
+                    });
+                }
                 self.handle_apply(ctx, apply);
             }
             ApplyMsg::Registration(reg) => {
@@ -2720,6 +2731,10 @@ pub struct ApplyContext {
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
+    pub(crate) fut_handle_batch_count: LocalHistogram,
+    pub(crate) future_exec_dur: LocalHistogram,
+    // a counter used for flushing local metrics.
+    pub(crate) handle_counter: u64,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
     pub(crate) coprocessor_host: Option<CoprocessorHost>,
     pub(crate) cmd_batch: Vec<CmdBatch>,
@@ -2739,6 +2754,9 @@ impl ApplyContext {
             wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
+            fut_handle_batch_count: APPLY_HANDLE_BATCH_COUNT_HISTOGRAM.local(),
+            future_exec_dur: APPLY_POLL_DURATION_HISTOGRAM.local(),
+            handle_counter: 0,
             observer: None,
             coprocessor_host,
             cmd_batch: vec![],
@@ -2785,6 +2803,18 @@ impl ApplyContext {
             if let Err(err) = router.peer_sender.send((region_id, msg)) {
                 warn!("send apply result error {:?}", err);
             }
+        }
+    }
+
+    pub(crate) fn maybe_flush_metrics(&mut self) {
+        const METRICS_FLUSH_INTERVAL: u64 = 128;
+        self.handle_counter += 1;
+        if self.handle_counter >= METRICS_FLUSH_INTERVAL {
+            self.handle_counter = 0;
+            self.apply_wait.flush();
+            self.apply_time.flush();
+            self.fut_handle_batch_count.flush();
+            self.future_exec_dur.flush();
         }
     }
 }

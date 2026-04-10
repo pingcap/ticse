@@ -14,10 +14,20 @@ use kvproto::{
     coprocessor::{DelegateRequest, Request, Response},
     tikvpb::{Tikv, TikvClient, create_tikv},
 };
-use tikv::coprocessor::parse_request_and_handle_remote_cop;
-use tikv_util::{info, thd_name, time::Instant, warn};
+use tikv::coprocessor::{
+    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
+    parse_request_and_handle_remote_cop,
+};
+use tikv_util::{defer, info, thd_name, time::Instant, warn};
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
+    set_tls_tracker_token,
+};
 
-use crate::server::{Context, get_cop_req_tag};
+use crate::{
+    metrics::REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC,
+    server::{Context, get_cop_req_tag},
+};
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -93,6 +103,21 @@ impl Tikv for CopService {
         sink: grpcio::UnarySink<Response>,
     ) {
         let handle_start = Instant::now_coarse();
+        let tag = get_cop_req_tag(&req);
+        if self.ctx.config.black_list.rejects_request(&req) {
+            warn!("request rejected by blacklist"; "tag" => &tag);
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
+            ctx.spawn(
+                sink.fail(RpcStatus::with_message(
+                    RpcStatusCode::PERMISSION_DENIED,
+                    "rejected".to_string(),
+                ))
+                .unwrap_or_else(|e| {
+                    warn!("failed to send rpc status"; "err" => ?e);
+                }),
+            );
+            return;
+        }
         let store_id = req.get_context().get_peer().get_store_id();
         let client_res = self.get_client(store_id);
         if let Err(err) = client_res {
@@ -108,7 +133,6 @@ impl Tikv for CopService {
             );
             return;
         }
-        let tag = get_cop_req_tag(&req);
         let client = client_res.unwrap();
         let mut delegate_req = DelegateRequest::new();
         let key_ranges = req.get_ranges().to_vec();
@@ -141,15 +165,28 @@ impl Tikv for CopService {
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access, None, None);
 
+            let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
+                req.get_context(),
+                RequestType::Unknown,
+                req.start_ts,
+            )));
+            set_tls_tracker_token(tracker);
+            defer! {{
+                clear_tls_tracker_token();
+                GLOBAL_TRACKERS.remove(tracker);
+            }};
             let process_start = Instant::now_coarse();
-            let result = parse_request_and_handle_remote_cop(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                quota_limiter.clone(),
-                snapshot,
-            )
+            let result = TrackedFuture::new(async move {
+                parse_request_and_handle_remote_cop(
+                    req,
+                    peer,
+                    max_handle_duration,
+                    max_resp_size,
+                    quota_limiter.clone(),
+                    snapshot,
+                )
+                .await
+            })
             .await;
             drop(mem_limiter_guard);
 
@@ -221,5 +258,125 @@ impl CopService {
         let client = TikvClient::new(channel);
         channels.insert(addr, client.clone());
         Ok(client)
+    }
+}
+
+/// The blacklist entries for a single remote coprocessor request type.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct BlackListConfig {
+    /// Keyspace IDs rejected for the associated request type.
+    pub keyspace_ids: Vec<u32>,
+}
+
+/// The cloud-worker blacklist grouped by remote coprocessor request type.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct BlackListConfigWithReqTypes {
+    /// Rejected keyspace IDs for DAG-style remote coprocessor requests,
+    /// including DB9 DAG.
+    pub remote_cop: BlackListConfig,
+    /// Rejected keyspace IDs for remote analyze requests.
+    pub analyze: BlackListConfig,
+    /// Rejected keyspace IDs for remote checksum requests.
+    pub checksum: BlackListConfig,
+}
+
+impl BlackListConfigWithReqTypes {
+    /// Returns `true` when no request type rejects any keyspace.
+    pub fn is_empty(&self) -> bool {
+        self.remote_cop.keyspace_ids.is_empty()
+            && self.analyze.keyspace_ids.is_empty()
+            && self.checksum.keyspace_ids.is_empty()
+    }
+
+    /// Returns `true` when the given request type rejects the provided
+    /// keyspace.
+    pub fn contains_keyspace_id(&self, req_type: i64, keyspace_id: u32) -> bool {
+        let keyspace_ids = match req_type {
+            REQ_TYPE_DAG | REQ_TYPE_DB9_DAG => &self.remote_cop.keyspace_ids,
+            REQ_TYPE_ANALYZE => &self.analyze.keyspace_ids,
+            REQ_TYPE_CHECKSUM => &self.checksum.keyspace_ids,
+            _ => return false,
+        };
+        keyspace_ids.contains(&keyspace_id)
+    }
+
+    /// Returns `true` when the blacklist rejects the supplied request.
+    pub fn rejects_request(&self, req: &Request) -> bool {
+        self.contains_keyspace_id(req.get_tp(), req.get_context().keyspace_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_black_list_config_match_request_type() {
+        let black_list = BlackListConfigWithReqTypes {
+            remote_cop: BlackListConfig {
+                keyspace_ids: vec![1],
+            },
+            analyze: BlackListConfig {
+                keyspace_ids: vec![2],
+            },
+            checksum: BlackListConfig {
+                keyspace_ids: vec![3],
+            },
+        };
+
+        assert!(black_list.contains_keyspace_id(REQ_TYPE_DAG, 1));
+        assert!(black_list.contains_keyspace_id(REQ_TYPE_DB9_DAG, 1));
+        assert!(black_list.contains_keyspace_id(REQ_TYPE_ANALYZE, 2));
+        assert!(black_list.contains_keyspace_id(REQ_TYPE_CHECKSUM, 3));
+
+        assert!(!black_list.contains_keyspace_id(REQ_TYPE_DAG, 2));
+        assert!(!black_list.contains_keyspace_id(REQ_TYPE_DB9_DAG, 2));
+        assert!(!black_list.contains_keyspace_id(REQ_TYPE_ANALYZE, 3));
+        assert!(!black_list.contains_keyspace_id(REQ_TYPE_CHECKSUM, 1));
+        assert!(!black_list.contains_keyspace_id(0, 1));
+    }
+
+    #[test]
+    fn test_black_list_config_rejects_request() {
+        let black_list = BlackListConfigWithReqTypes {
+            remote_cop: BlackListConfig {
+                keyspace_ids: vec![7],
+            },
+            ..Default::default()
+        };
+        let mut req = Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.mut_context().keyspace_id = 7;
+
+        assert!(black_list.rejects_request(&req));
+
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        assert!(black_list.rejects_request(&req));
+
+        req.mut_context().keyspace_id = 8;
+        assert!(!black_list.rejects_request(&req));
+    }
+
+    #[test]
+    fn test_worker_config_black_list_toml_layout() {
+        let config: crate::Config = toml::from_str(
+            r#"
+                [black-list.remote-cop]
+                keyspace-ids = [3, 1, 3]
+
+                [black-list.analyze]
+                keyspace-ids = [2]
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.black_list.remote_cop.keyspace_ids,
+            vec![3_u32, 1_u32, 3_u32]
+        );
+        assert_eq!(config.black_list.analyze.keyspace_ids, vec![2_u32]);
+        assert!(config.black_list.checksum.keyspace_ids.is_empty());
     }
 }

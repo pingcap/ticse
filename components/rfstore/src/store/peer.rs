@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::VecDeque,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::ApiV2;
@@ -69,6 +69,7 @@ use tikv_util::{
     worker::Scheduler,
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::Key;
 use uuid::Uuid;
 
@@ -116,6 +117,15 @@ pub(crate) struct ProposalQueue {
 }
 
 impl ProposalQueue {
+    /// Find the trackers of given index.
+    /// Caller should check if term is matched before using trackers.
+    pub fn find_trackers(&self, index: u64) -> Option<(u64, &[TimeTracker])> {
+        self.queue
+            .binary_search_by_key(&index, |p: &Proposal| p.index)
+            .ok()
+            .map(|i| (self.queue[i].term, self.queue[i].cb.write_trackers()))
+    }
+
     fn find_propose_time(&self, term: u64, index: u64) -> Option<Timespec> {
         self.queue
             .binary_search_by_key(&(term, index), |p: &Proposal| (p.term, p.index))
@@ -253,6 +263,7 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_ia_kv_size: Option<u64>,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
 }
@@ -447,6 +458,8 @@ pub(crate) struct Peer {
     pub(crate) peer: metapb::Peer,
     /// The Raft state machine of this Peer.
     pub(crate) raft_group: raft::RawNode<PeerStorage>,
+    /// The online configurable Raft configurations
+    raft_max_inflight_msgs: usize,
     /// The cache of meta information for Region's other Peers.
     peer_cache: RefCell<HashMap<u64, metapb::Peer>>,
     /// Record the last instant of each peer's heartbeat response.
@@ -654,6 +667,7 @@ impl Peer {
             region_id: region.get_id(),
             keyspace_id,
             raft_group,
+            raft_max_inflight_msgs: cfg.raft_max_inflight_msgs,
             proposals: ProposalQueue::default(),
             pending_reads: Default::default(),
             pending_apply_results: Default::default(),
@@ -834,6 +848,7 @@ impl Peer {
         PdRunner::set_storage_size_metric(
             self.region().get_id(),
             ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+            None,
             None,
             None,
             self.get_store()
@@ -1201,8 +1216,66 @@ impl Peer {
                 }
             }
         }
+        let pre_commit_index = self.raft_group.raft.raft_log.committed;
         self.raft_group.step(m)?;
+        self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         Ok(())
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries persistence is
+    // reported to raft state machine.
+    pub fn report_persist_log_duration(&self, pre_persist_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_persist_index + 1..=self.raft_group.raft.raft_log.persisted {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    for tracker in trackers {
+                        tracker.observe(now, &metrics.wf_persist_log, |t| {
+                            &mut t.metrics.wf_persist_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries are committed.
+    pub fn report_commit_log_duration(&self, pre_commit_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_commit_index + 1..=self.raft_group.raft.raft_log.committed {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    let commit_persisted = index <= self.raft_group.raft.raft_log.persisted;
+                    let hist = if commit_persisted {
+                        &metrics.wf_commit_log
+                    } else {
+                        &metrics.wf_commit_not_persist_log
+                    };
+                    for tracker in trackers {
+                        tracker.observe(now, hist, |t| {
+                            t.metrics.commit_not_persisted = !commit_persisted;
+                            &mut t.metrics.wf_commit_log_nanos
+                        });
+                    }
+                }
+            }
+        }
     }
 
     fn maybe_report_snapshot(&mut self, m: &eraftpb::Message) {
@@ -1527,7 +1600,7 @@ impl Peer {
                     // A more recent read may happen on the old leader. So max ts should
                     // be updated after a peer becomes leader.
                     self.require_updating_max_ts(&ctx.global.pd_scheduler);
-                    self.heartbeat_pd(ctx);
+                    self.heartbeat_pd(ctx, true);
                 }
                 StateRole::Follower => {
                     if self.busy_on_apply.is_none() {
@@ -1541,6 +1614,7 @@ impl Peer {
                     PdRunner::set_storage_size_metric(
                         self.region().get_id(),
                         ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+                        None,
                         None,
                         None,
                         self.get_store()
@@ -1633,12 +1707,12 @@ impl Peer {
         None
     }
 
-    pub fn update_buckets(&mut self, ctx: &RaftContext) {
+    pub fn update_buckets(&mut self, ctx: &RaftContext) -> bool {
         if !ctx.cfg.enable_region_bucket {
-            return;
+            return false;
         }
         if !self.has_applied_to_current_term() {
-            return;
+            return false;
         }
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
             // Update the buckets whenever the shard meta sequence change, so the bucket
@@ -1647,7 +1721,7 @@ impl Peer {
             if meta_sequence == self.last_bucket_update_meta_sequence {
                 debug!("{} update_buckets:skip", self.tag();
                     "last_bucket_update_meta_sequence" => self.last_bucket_update_meta_sequence);
-                return;
+                return false;
             }
             self.last_bucket_update_meta_sequence = meta_sequence;
             let origin_bucket_size = ctx.cfg.region_bucket_size.0;
@@ -1679,7 +1753,7 @@ impl Peer {
                 if old_buckets.meta.keys == bucket_keys {
                     // Skip update if the keys are same.
                     info!("{} skip update buckets for same keys", self.tag());
-                    return;
+                    return false;
                 }
             }
             let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
@@ -1710,11 +1784,15 @@ impl Peer {
                 RegionChangeEvent::UpdateBuckets(bucket_meta),
                 self.get_role(),
             );
+            return true;
         }
+        false
     }
 
-    pub fn heartbeat_pd(&mut self, ctx: &RaftContext) {
-        self.update_buckets(ctx);
+    pub fn heartbeat_pd(&mut self, ctx: &RaftContext, enable_update_buckets: bool) {
+        if enable_update_buckets {
+            self.update_buckets(ctx);
+        }
         let bucket_stat = self.buckets.as_mut().map(|buckets| {
             let stats =
                 std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));
@@ -1753,6 +1831,7 @@ impl Peer {
             approximate_size: self.peer_stat.approximate_size,
             approximate_keys,
             approximate_kv_size: self.peer_stat.approximate_kv_size,
+            approximate_ia_kv_size: self.peer_stat.approximate_ia_kv_size,
             approximate_columnar_size: self.peer_stat.approximate_columnar_size,
             approximate_columnar_kv_size: self.peer_stat.approximate_columnar_kv_size,
             replication_status: None,
@@ -1861,6 +1940,27 @@ impl Peer {
         if ready_stats.messages > 0 {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
+
+            // Waterfall metrics: record the timestamp when raft entries are sent to other
+            // peers.
+            let now = StdInstant::now();
+            for index in raft_msgs
+                .iter()
+                .flat_map(|msg| msg.get_message().get_entries())
+                .map(|e| e.get_index())
+            {
+                if !ctx.raft_metrics.waterfall_metrics {
+                    break;
+                }
+                if let Some((_, trackers)) = self.proposals.find_trackers(index) {
+                    for tracker in trackers {
+                        tracker.observe(now, &ctx.raft_metrics.wf_send_proposal, |t| {
+                            &mut t.metrics.wf_send_proposal_nanos
+                        });
+                    }
+                }
+            }
+
             self.send_raft_messages(ctx, raft_msgs);
         }
 
@@ -1868,6 +1968,25 @@ impl Peer {
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+
+        // Waterfall metrics: record the timestamp when raft entries are sent to
+        // IoWorker's queue.
+        let mut trackers = vec![];
+        if ctx.raft_metrics.waterfall_metrics {
+            let now = StdInstant::now();
+            for entry in ready.entries() {
+                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
+                    if entry.term == term {
+                        for tracker in times {
+                            trackers.push(*tracker);
+                            tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
+                                &mut t.metrics.wf_send_to_queue_nanos
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let last_preprocessed_index = self.last_applying_idx;
         if let Some(snap_res) =
             self.mut_store()
@@ -1898,9 +2017,11 @@ impl Peer {
                 return;
             }
         }
+        ctx.raft_wb_entry_trackers.push(trackers);
+
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
-                self.heartbeat_pd(ctx)
+                self.heartbeat_pd(ctx, true)
             }
         }
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
@@ -1938,7 +2059,11 @@ impl Peer {
     pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready_number: u64) {
         // If peer is set `pending_remove`, no need to update persist index.
         if !self.pending_remove {
+            let pre_persist_index = self.raft_group.raft.raft_log.persisted;
+            let pre_commit_index = self.raft_group.raft.raft_log.committed;
             self.raft_group.on_persist_ready(ready_number);
+            self.report_persist_log_duration(pre_persist_index, &ctx.raft_metrics);
+            self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
 
         let store = self.mut_store();
@@ -2070,13 +2195,16 @@ impl Peer {
         } else {
             vec![]
         };
-        let apply_msg = ApplyMsg::Apply(MsgApply {
-            term: self.term(),
-            entries: committed_entries,
-            new_role,
-            cbs,
-            bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
-        });
+        let apply_msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply {
+                term: self.term(),
+                entries: committed_entries,
+                new_role,
+                cbs,
+                bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
+            },
+        };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
     }
@@ -2124,6 +2252,28 @@ pub enum RejectedReason {
     PreprocessError,
 }
 
+#[derive(Clone, Copy)]
+pub enum PreprocessScene<'a> {
+    /// Normal online preprocessing in raftstore.
+    Online {
+        kv: &'a kvengine::Engine,
+        router: &'a RaftRouter,
+    },
+    /// Offline preprocessing for native BR keyspace restore.
+    ///
+    /// This scene replays committed raft logs only to rebuild metadata for the
+    /// backup-side restore flow. It must reject `restore_shard`, because that
+    /// log does not carry a timestamp and cannot be ordered safely across the
+    /// later `truncate_ts` boundary.
+    Restore,
+    /// Offline replay of committed raft logs inside merged-engine.
+    ///
+    /// This scene reuses rfstore preprocessing without running the full online
+    /// apply path. The optional router is used by merged-engine sync paths that
+    /// need peer-style routing for prepared messages.
+    MergedEngine { router: Option<&'a RaftRouter> },
+}
+
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
     /// `preprocess_committed_entry` would process entries from applied index
@@ -2152,11 +2302,9 @@ impl PreprocessRef<'_> {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
-                    if let Err(err) = self.preprocess_change_set(ctx, entry, custom_req) {
-                        return PreprocessResult::Rejected {
-                            reason: RejectedReason::PreprocessError,
-                            report_err: Some(err),
-                        };
+                    let preprocess_result = self.preprocess_change_set(ctx, entry, custom_req);
+                    if !matches!(preprocess_result, PreprocessResult::Ok) {
+                        return preprocess_result;
                     }
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if let Err(err) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
@@ -2201,7 +2349,7 @@ impl PreprocessRef<'_> {
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
         custom_req: &CustomRequest,
-    ) -> Result<()> {
+    ) -> PreprocessResult {
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         let mut cs = custom_log.get_change_set().unwrap();
         cs.set_sequence(entry.get_index());
@@ -2210,17 +2358,18 @@ impl PreprocessRef<'_> {
         let tag = self.tag();
         let opt_parent_id = self.parent_id();
         let shard_meta = self.shard_meta();
-        let mut rejected = false;
-        let mut err: Option<Error> = None;
+        let mut rejected = None;
         if shard_meta.ver != cs.get_shard_ver() {
-            rejected = true;
-            err = Some(Error::EpochNotMatch(
-                format!(
-                    "preprocess change set: current version of region {} is {}",
-                    region_id, shard_meta.ver
-                ),
-                vec![self.region.clone()],
-            ));
+            rejected = Some(PreprocessResult::Rejected {
+                reason: RejectedReason::EpochNotMatch,
+                report_err: Some(Error::EpochNotMatch(
+                    format!(
+                        "preprocess change set: current version of region {} is {}",
+                        region_id, shard_meta.ver
+                    ),
+                    vec![self.region.clone()],
+                )),
+            });
             warn!(
                 "shard meta not match";
                 "region" => tag,
@@ -2231,7 +2380,10 @@ impl PreprocessRef<'_> {
             if self.is_leader {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
-            rejected = true;
+            rejected = Some(PreprocessResult::Rejected {
+                reason: RejectedReason::Duplicated,
+                report_err: None,
+            });
             warn!(
                 "shard meta is duplicated change set";
                 "region" => tag,
@@ -2251,28 +2403,34 @@ impl PreprocessRef<'_> {
                     "existed_file_id" => existed_file_id,
                     "ingest_file_id" => ingest_file_id,
                 );
-                return Err(Error::IngestOverlap {
-                    region_id,
-                    existed_file_id,
-                    ingest_file_id,
-                });
+                return PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(Error::IngestOverlap {
+                        region_id,
+                        existed_file_id,
+                        ingest_file_id,
+                    }),
+                };
             }
 
             let encode_key = |key: &[u8]| {
                 let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
                 Key::from_raw(&outer_key).into_encoded()
             };
-            for file in cs.get_ingest_files().get_table_creates() {
-                debug!(
-                    "check ingest file";
-                    "keyspace_id" => ?shard_meta.range,
-                    "region_start_key" => ?self.region.get_start_key(),
-                    "region_end_key" => ?self.region.get_end_key(),
-                    "smallest" => ?encode_key(file.get_smallest()),
-                    "biggest" => ?encode_key(file.get_biggest()),
+            let region = self.get_preprocessed_region();
+            if let Err(err) = check_ingest_files_bounds(cs.get_ingest_files(), region, encode_key) {
+                warn!(
+                    "check ingest files bounds failed";
+                    "region" => tag,
+                    "keyspace_id" => shard_meta.range.keyspace_id,
+                    "region_start_key" => ?region.get_start_key(),
+                    "region_end_key" => ?region.get_end_key(),
+                    "err" => ?err,
                 );
-                check_key_in_region(&encode_key(file.get_smallest()), self.region)?;
-                check_key_in_region(&encode_key(file.get_biggest()), self.region)?;
+                return PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(err),
+                };
             }
         } else if cs.has_compaction() || cs.has_major_compaction() {
             // Check if compaction output overlaps with existing files
@@ -2280,31 +2438,55 @@ impl PreprocessRef<'_> {
             if let Some((existed_file_id, output_file_id)) =
                 shard_meta.check_overlap_for_compaction(&cs)
             {
-                rejected = true;
+                rejected = Some(PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(Error::CompactionOverlap {
+                        region_id,
+                        existed_file_id,
+                        output_file_id,
+                    }),
+                });
                 warn!(
                     "compaction output overlaps with existing file";
                     "region" => tag,
                     "existed_file_id" => existed_file_id,
                     "output_file_id" => output_file_id,
                 );
-                err = Some(Error::CompactionOverlap {
-                    region_id,
-                    existed_file_id,
-                    output_file_id,
-                });
             }
         }
-        if let Some(kv) = ctx.kv {
-            // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
-            kv.meta_committed(&cs, rejected);
+        if let Some(kv) = ctx.kv() {
+            // Offline replay does not need `meta_committed`.
+            kv.meta_committed(&cs, rejected.is_some());
         }
-        if rejected {
-            if let Some(err) = err {
-                return Err(err);
-            }
-            return Ok(());
+        if let Some(rejected) = rejected {
+            return rejected;
         }
         if cs.has_restore_shard() {
+            match ctx.scene {
+                PreprocessScene::Restore => {
+                    warn!(
+                        "{} preprocess_change_set: reject restore_shard", tag;
+                        "log_index" => entry.index, "log_term" => entry.term,
+                    );
+                    return PreprocessResult::Rejected {
+                        reason: RejectedReason::PreprocessError,
+                        report_err: Some(Error::PreprocessRestoreShardRejected {
+                            region_id,
+                            log_index: entry.index,
+                            log_term: entry.term,
+                        }),
+                    };
+                }
+                PreprocessScene::MergedEngine { .. } => {
+                    // Note for CDC: `restore_shard` can not be captured and replicated to
+                    // downstream. Upstream & downstream will be inconsistent.
+                    warn!("{} preprocess_change_set: merged-engine replay restore_shard", tag;
+                        "log_index" => entry.index,
+                        "log_term" => entry.term,
+                    );
+                }
+                PreprocessScene::Online { .. } => {}
+            }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
         let shard_meta = self.mut_shard_meta();
@@ -2349,7 +2531,7 @@ impl PreprocessRef<'_> {
             reload_snap,
             prepare_type,
         });
-        Ok(())
+        PreprocessResult::Ok
     }
 
     fn preprocess_restore_shard(
@@ -2388,7 +2570,7 @@ impl PreprocessRef<'_> {
 
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
-        if let Some(en) = ctx.kv {
+        if let Some(en) = ctx.kv() {
             let master_key = en.get_master_key();
             let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
@@ -2570,7 +2752,7 @@ impl PreprocessRef<'_> {
         *self.preprocessed_region = Some(new_region.clone());
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
-        if let Some(en) = ctx.kv {
+        if let Some(en) = ctx.kv() {
             let master_key = en.get_master_key();
             let encryption_key = new_meta
                 .get_property(ENCRYPTION_KEY)
@@ -2810,11 +2992,10 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        if ctx.kv.is_none() {
-            // kv is none in restore, we don't need to load txn file.
+        let Some(kv) = ctx.kv() else {
+            // kv is none, we don't need to load txn file.
             return Ok(());
-        }
-        let kv = ctx.kv.unwrap();
+        };
         let chunk_manager = kv.get_txn_chunk_manager();
         #[allow(unused_mut)] // Make clippy happy when failpoint disabled
         let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
@@ -2942,7 +3123,14 @@ impl Peer {
             "peer_id" => self.peer.get_id(),
         );
         RAFT_READ_INDEX_PENDING_COUNT.sub(read.cmds().len() as i64);
+        let time = monotonic_raw_now();
         for (req, cb, mut read_index) in read.take_cmds().drain(..) {
+            cb.read_tracker().map(|tracker| {
+                GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                    t.metrics.read_index_confirm_wait_nanos =
+                        (time - read.propose_time).to_std().unwrap().as_nanos() as u64;
+                })
+            });
             // leader reports key is locked
             if let Some(locked) = read.locked.take() {
                 let mut response = raft_cmdpb::Response::default();
@@ -3920,7 +4108,7 @@ impl Peer {
             req.write_to_vec(buf)?;
             let mut data =
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
-            data.put_u32(encryption_key.current_ver);
+            data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
             data
         } else {
@@ -4286,6 +4474,39 @@ impl Peer {
             STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.dec();
         }
     }
+
+    pub fn adjust_cfg_if_changed(&mut self, ctx: &RaftContext) {
+        let raft_max_inflight_msgs = ctx.cfg.raft_max_inflight_msgs;
+        if self.is_leader() && (raft_max_inflight_msgs != self.raft_max_inflight_msgs) {
+            let peers: Vec<_> = self.region().get_peers().into();
+            for p in peers {
+                if p != self.peer {
+                    self.raft_group
+                        .raft
+                        .adjust_max_inflight_msgs(p.get_id(), raft_max_inflight_msgs);
+                }
+            }
+            self.raft_max_inflight_msgs = raft_max_inflight_msgs;
+        }
+        self.raft_group.raft.r.max_msg_size = ctx.cfg.raft_max_size_per_msg.0;
+        self.max_apply_unpersisted_log_limit = ctx.cfg.max_apply_unpersisted_log_limit;
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .max_apply_unpersisted_log_limit
+            != self.max_apply_unpersisted_log_limit
+        {
+            if self.max_apply_unpersisted_log_limit == 0 {
+                self.disable_apply_unpersisted_log(0);
+            } else if self.is_leader() {
+                // Currently only enable unpersisted apply on leader.
+                self.maybe_update_apply_unpersisted_log_state(
+                    self.raft_group.raft.raft_log.applied,
+                );
+            }
+        }
+    }
 }
 
 /// `RequestPolicy` decides how we handle a request.
@@ -4630,10 +4851,7 @@ pub struct PreprocessContext<'a> {
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
     pub destroying: &'a mut std::collections::HashSet<u64>,
-
-    // Following fields are `None` for restore scenario.
-    pub kv: Option<&'a kvengine::Engine>,
-    pub router: Option<&'a RaftRouter>,
+    pub scene: PreprocessScene<'a>,
 }
 
 impl<'a> PreprocessContext<'a> {
@@ -4646,8 +4864,27 @@ impl<'a> PreprocessContext<'a> {
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
             destroying: &mut raft_ctx.global.destroying,
-            kv: Some(&raft_ctx.global.engines.kv),
-            router: Some(&raft_ctx.global.router),
+            scene: PreprocessScene::Online {
+                kv: &raft_ctx.global.engines.kv,
+                router: &raft_ctx.global.router,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn kv(&self) -> Option<&'a kvengine::Engine> {
+        match &self.scene {
+            PreprocessScene::Online { kv, .. } => Some(*kv),
+            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn router(&self) -> Option<&'a RaftRouter> {
+        match &self.scene {
+            PreprocessScene::Online { router, .. } => Some(*router),
+            PreprocessScene::Restore => None,
+            PreprocessScene::MergedEngine { router } => *router,
         }
     }
 
@@ -4659,7 +4896,10 @@ impl<'a> PreprocessContext<'a> {
     }
 
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
-        let msg = ApplyMsg::Apply(MsgApply::new_for_replication(entries));
+        let msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply::new_for_replication(entries),
+        };
         self.apply_msgs.msgs.push(msg);
     }
 
@@ -4691,5 +4931,62 @@ impl<'a> PreprocessContext<'a> {
                 .push(ApplyMsg::ResumeTxnFile(entry_index)),
             _ => {}
         }
+    }
+}
+
+fn check_ingest_files_bounds<F>(
+    ingest_files: &kvenginepb::IngestFiles,
+    region: &Region,
+    mut encode_key: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Vec<u8>,
+{
+    for file in ingest_files.get_table_creates() {
+        check_key_in_region(&encode_key(file.get_smallest()), region)?;
+        check_key_in_region(&encode_key(file.get_biggest()), region)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use kvenginepb::{IngestFiles, TableCreate};
+    use kvproto::metapb::Region;
+
+    use super::*;
+
+    fn region_with_range(start: &[u8], end: &[u8]) -> Region {
+        let mut region = Region::default();
+        region.set_start_key(start.to_vec());
+        region.set_end_key(end.to_vec());
+        region
+    }
+
+    fn ingest_files_with_bounds(bounds: &[(&[u8], &[u8])]) -> IngestFiles {
+        let mut ingest_files = IngestFiles::default();
+        for (smallest, biggest) in bounds {
+            let mut table_create = TableCreate::new();
+            table_create.set_smallest(smallest.to_vec());
+            table_create.set_biggest(biggest.to_vec());
+            ingest_files.mut_table_creates().push(table_create);
+        }
+        ingest_files
+    }
+
+    #[test]
+    fn test_check_ingest_files_bounds_ok() {
+        let region = region_with_range(b"k10", b"k20");
+        let ingest_files = ingest_files_with_bounds(&[(b"k11", b"k19"), (b"k13", b"k14")]);
+        check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap();
+    }
+
+    #[test]
+    fn test_check_ingest_files_bounds_key_not_in_region() {
+        let region = region_with_range(b"k10", b"k20");
+        let ingest_files = ingest_files_with_bounds(&[(b"k09", b"k12")]);
+        let err =
+            check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap_err();
+        assert!(matches!(err, Error::KeyNotInRegion(_, _)));
     }
 }

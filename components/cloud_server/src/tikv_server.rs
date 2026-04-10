@@ -79,7 +79,7 @@ use sst_importer::SstImporter;
 use tikv::{
     config::{ConfigController, LogConfigManager, MemoryConfigManager, TikvConfig},
     coprocessor,
-    read_pool::{build_tokio_pool, build_yatp_read_pool},
+    read_pool::{ReadPoolConfigManager, build_tokio_pool, build_yatp_read_pool},
     server::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, MEMORY_LIMIT_GAUGE,
         config::{Config as ServerConfig, ServerConfigManager},
@@ -497,22 +497,12 @@ impl TikvServer {
             self.config.memory_profile_auto_dump.clone(),
             self.dfs.clone(),
         );
-        if self.config.gc.enable_safe_point_v2 {
-            self.run_watch_ks_gc_safepoint();
-        }
         if !self.config.server.push_metrics_addr.is_empty()
             && !self.config.server.push_metrics_interval.is_zero()
         {
             self.run_prometheus_push();
         }
         self.resource_controller.run();
-    }
-
-    fn run_watch_ks_gc_safepoint(&mut self) {
-        let pd_clone = self.pd_client.clone();
-        self.background_worker.remote().spawn(async move {
-            pd_clone.watch_gc_safepoint_v2().await;
-        });
     }
 
     fn run_prometheus_push(&mut self) {
@@ -696,11 +686,14 @@ impl TikvServer {
 
     fn init_raftkv(&mut self, store_meta: &Arc<Mutex<StoreMeta>>) {
         info!("init raftkv");
-        let raft_kv = RaftKv::new(LocalReader::new(
-            self.raw_engines.kv.clone(),
-            store_meta.lock().unwrap().readers.clone(),
-            self.router.clone(),
-        ));
+        let raft_kv = RaftKv::new(
+            LocalReader::new(
+                self.raw_engines.kv.clone(),
+                store_meta.lock().unwrap().readers.clone(),
+                self.router.clone(),
+            ),
+            Some(self.region_info_accessor.clone()),
+        );
         self.raft_kv = Some(raft_kv);
     }
 
@@ -730,6 +723,35 @@ impl TikvServer {
 
         let raft_kv = self.raft_kv.as_mut().unwrap();
 
+        // register txn_extra_scheduler before raft_kv is used.
+        // cdc_observer should be registered before raftstore start.
+        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
+        let cdc_comps = if self.config.cdc.enable {
+            // Create cdc.
+            let cdc_worker = Box::new(LazyWorker::new("cdc"));
+            let cdc_scheduler = cdc_worker.scheduler();
+            let txn_extra_scheduler =
+                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
+
+            // Register cdc.
+            let cdc_ob = cdc::CdcObserver::new(
+                cdc_scheduler.clone(),
+                cdc_memory_quota.clone(),
+                self.raw_engines.kv.clone(),
+            );
+            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+            // Register cdc config manager.
+            cfg_controller.register(
+                tikv::config::Module::Cdc,
+                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
+            );
+
+            Some((cdc_scheduler, cdc_ob, cdc_worker))
+        } else {
+            None
+        };
+
         // Bound pending tasks to avoid unbounded memory growth when a large number of
         // regions start (e.g. leader elections + PD heartbeats) or PD is
         // slow/unavailable.
@@ -758,6 +780,15 @@ impl TikvServer {
                 raft_kv.clone(),
             )
         };
+        cfg_controller.register(
+            tikv::config::Module::Readpool,
+            Box::new(ReadPoolConfigManager::new(
+                unified_read_pool.handle(),
+                &self.background_worker,
+                self.config.readpool.unified.max_thread_count,
+                self.config.readpool.unified.auto_adjust_pool_size,
+            )),
+        );
 
         // The `DebugService` and `DiagnosticsService` will share the same thread pool
         let props = tikv_util::thread_group::current_properties();
@@ -776,7 +807,10 @@ impl TikvServer {
         );
         // Start resource metering.
         let (recorder_notifier, collector_reg_handle, resource_tag_factory, recorder_worker) =
-            resource_metering::init_recorder(self.config.resource_metering.precision.as_millis());
+            resource_metering::init_recorder(
+                self.config.resource_metering.precision.as_millis(),
+                self.config.resource_metering.enable_network_io_collection,
+            );
         self.to_stop.push(recorder_worker);
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
@@ -878,6 +912,8 @@ impl TikvServer {
             Box::new(StorageConfigManger::new(
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
+                storage.get_scheduler(),
+                self.config.storage.use_separated_scheduler_pool,
             )),
         );
 
@@ -937,6 +973,7 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
+        coprocessor::register_keyspace_cpu_metric();
         copr.set_remote_url(
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
@@ -1021,38 +1058,8 @@ impl TikvServer {
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
-        // RfstoreConfigManager is only available after node started.
-        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
-        cfg_controller.register(
-            tikv::config::Module::Raftstore,
-            Box::new(rfstore_cfg_manager),
-        );
-
-        initial_metric(&self.config.metric);
-
-        // Start CDC.
-        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
-        let cdc_scheduler = if self.config.cdc.enable {
-            // Create cdc.
-            let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
-            let cdc_scheduler = cdc_worker.scheduler();
-            let txn_extra_scheduler =
-                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
-            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
-
-            // Register cdc.
-            let cdc_ob = cdc::CdcObserver::new(
-                cdc_scheduler.clone(),
-                cdc_memory_quota.clone(),
-                self.raw_engines.kv.clone(),
-            );
-            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-            // Register cdc config manager.
-            cfg_controller.register(
-                tikv::config::Module::Cdc,
-                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
-            );
-
+        // Start CDC. CDC must be started after node start.
+        let cdc_scheduler = if let Some((cdc_scheduler, cdc_ob, mut cdc_worker)) = cdc_comps {
             #[allow(unused_mut)]
             let mut cdc_endpoint = cdc::Endpoint::new(
                 self.config.server.cluster_id,
@@ -1081,11 +1088,19 @@ impl TikvServer {
 
             cdc_worker.start_with_timer(cdc_endpoint);
             self.to_stop.push(cdc_worker);
-
             Some(cdc_scheduler)
         } else {
             None
         };
+
+        // RfstoreConfigManager is only available after node started.
+        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
+        cfg_controller.register(
+            tikv::config::Module::Raftstore,
+            Box::new(rfstore_cfg_manager),
+        );
+
+        initial_metric(&self.config.metric);
 
         self.servers = Some(Servers {
             cdc_scheduler,
@@ -1326,6 +1341,12 @@ impl TikvServer {
 
     pub fn get_kv_engine(&self) -> kvengine::Engine {
         self.raw_engines.kv.clone()
+    }
+
+    pub fn get_raft_kv(&self) -> RaftKv {
+        self.raft_kv
+            .clone()
+            .expect("raft kv should be initialized before access")
     }
 
     pub fn get_raft_engine(&self) -> rfengine::RfEngine {

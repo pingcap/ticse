@@ -67,6 +67,7 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_ia_kv_size: Option<u64>,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub last_report_ts: UnixSecs,
@@ -517,6 +518,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         &self,
         _region: metapb::Region,
         _count: usize,
+        _reason: pdpb::SplitReason,
     ) -> PdFuture<pdpb::AskBatchSplitResponse> {
         unimplemented!();
     }
@@ -557,6 +559,30 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     fn get_gc_safe_point(&self) -> PdFuture<u64> {
+        unimplemented!();
+    }
+
+    /// Tries to advance the txn safe point of the specified keyspace to the
+    /// given target. Returns `(old_txn_safe_point, new_txn_safe_point)`.
+    fn advance_txn_safe_point(
+        &self,
+        _keyspace_id: u32,
+        _target: TimeStamp,
+    ) -> PdFuture<(TimeStamp, TimeStamp)> {
+        unimplemented!();
+    }
+
+    /// Tries to advance the gc safe point of the specified keyspace to the
+    /// given target. Returns `(old_gc_safe_point, new_gc_safe_point)`.
+    fn advance_gc_safe_point(
+        &self,
+        _keyspace_id: u32,
+        _target: TimeStamp,
+    ) -> PdFuture<(TimeStamp, TimeStamp)> {
+        unimplemented!();
+    }
+
+    fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
         unimplemented!();
     }
 

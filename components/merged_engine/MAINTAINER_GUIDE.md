@@ -121,6 +121,9 @@
 
 ### Applying entries to kvengine
 - The preprocessor builds a `PreprocessContext` and generates apply messages.
+- `sync_merged` uses `PreprocessScene::MergedEngine { .. }`, so merged_engine
+  still preprocesses committed `restore_shard` entries while native BR
+  keyspace restore rejects them in its `PreprocessScene::Restore`.
 - Each region has an `Applier` that uses rfstore logic in replication mode.
 - Apply is skipped when the shard is not loaded (region outside keyspace set).
 - The applier may pause; prepared messages are buffered and replayed later.
@@ -144,6 +147,9 @@
 - Truncation is allowed only when `synced_index` has passed the commit index
   that justified the upstream truncation.
 - Regions with dependents are not truncated to avoid breaking parent recovery.
+- If truncation is skipped because dependents still exist, the region is
+  re-queued so truncation is retried in later `sync_merged` rounds even
+  without new WAL for that region.
 - Truncation respects the persisted log index and never truncates beyond it.
 
 ### Why dependents block truncation
@@ -159,6 +165,12 @@
 ## Recovery flows
 ### Recovery from backup
 - Used when the manifest has no stored progress (fresh or wiped state).
+- Bootstrap treats the local merged rfengine as disposable input:
+  - If `<local_dir>/merged` exists, it is reset before opening rfengine to avoid
+    stale peers from previous runs (see issue #4818).
+  - The first observed stale directory is preserved as `<local_dir>/merged.stale`
+    for troubleshooting. If `merged.stale` already exists, we keep it and
+    remove the current `merged` directory.
 - The latest backup meta is fetched from object storage.
 - Per-store rfengine instances are restored from snapshot + WAL chunks.
 - For each region:

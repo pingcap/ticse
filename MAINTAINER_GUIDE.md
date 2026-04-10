@@ -741,6 +741,13 @@ Key reasons for the design:
 - Keyspace prefixing changes range boundaries and ordering.
 - Existing cluster topology must be reshaped to match restored ranges.
 - Lock resolution and consistency checks avoid silent data loss.
+- Backup-side preprocessing is intentionally stricter than online replay:
+  `restore_shard` raft entries are rejected during native BR keyspace-restore
+  preprocessing because that scene updates metadata only and does not
+  materialize snapshot tables locally.
+- If such an entry appears in the preprocessing range, restore fails fast and
+  the caller must retry with another backup rather than risking empty restore
+  snapshots.
 
 ### 13.5 Error tolerance and missing stores
 
@@ -912,6 +919,11 @@ Specific cautions:
 - merged_engine commit heuristics are CDC correctness boundaries.
 - native_br backup metadata format changes must preserve backward compatibility.
 - cloud_worker runtime changes can alter load-shedding behavior.
+- txn-file admission is split between a scheduler fast path and an authoritative
+  `TxnFileCommand::process_prewrite` check; preserve same-`start_ts` merge/update
+  semantics, keep txn-file prewrite flow-controlled, and keep rollback /
+  check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
+  unblocked for existing txn-file locks.
 
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.

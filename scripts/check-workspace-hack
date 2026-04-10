@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# This script checks that the hakari-managed workspace-hack crate is up to date.
+set -euo pipefail
+
+which cargo-hakari &> /dev/null || cargo install -q cargo-hakari --version 0.9.37 --locked
+cargo hakari generate --diff
+cargo hakari manage-deps --dry-run
+cargo hakari verify
+
+echo "Workspace hack check passed."

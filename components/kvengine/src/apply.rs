@@ -566,7 +566,7 @@ impl EngineCore {
             ENGINE_APPLY_CHANGE_SET_COUNTER.update_schema_meta.inc();
             self.apply_update_schema_meta(&shard, cs);
         } else if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
-            ENGINE_APPLY_CHANGE_SET_COUNTER.update_vector_index.inc();
+            ENGINE_APPLY_CHANGE_SET_COUNTER.clear_columnar.inc();
             self.apply_clear_columnar(&shard, cs);
         } else if cs.get_property_key() == STORAGE_CLASS_KEY {
             ENGINE_APPLY_CHANGE_SET_COUNTER.update_storage_class.inc();
@@ -627,10 +627,10 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(l0s.as_slice());
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
             let mut col_levels = old_data.col_levels.clone();
-            if old_data.schema_file.is_some()
-                && !old_data.columnar_table_ids.is_empty()
-                && !self.opts.ignore_columnar_table_load
-            {
+            if !old_data.columnar_table_ids.is_empty() && !self.opts.ignore_columnar_table_load {
+                // Schema file can be temporarily cleared before old columnar state is
+                // removed. Keep tracking newly flushed L0s until the columnar tables are
+                // fully cleared.
                 col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
             }
             let mut builder = ShardDataBuilder::new(old_data);

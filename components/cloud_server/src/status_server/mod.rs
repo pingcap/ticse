@@ -65,7 +65,7 @@ use rfstore::{
     },
 };
 use security::{self, SecurityConfig};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
@@ -750,7 +750,7 @@ impl StatusServer {
             .and_then(|s| u64::from_str(s).ok());
 
         let (cb, fut) = paired_future_callback();
-        let callback = Callback::Read(Box::new(move |res| {
+        let callback = Callback::read(Box::new(move |res| {
             cb(res);
         }));
         router.send_casual_msg(
@@ -2268,6 +2268,19 @@ impl StatusServer {
         })
     }
 
+    async fn flush_rfengine_wal(engine: &rfengine::RfEngine) -> hyper::Result<Response<Body>> {
+        engine.upload_wal_chunk().await;
+        let healthy = engine.is_dfs_worker_healthy();
+        if healthy {
+            Ok(make_response(StatusCode::OK, ""))
+        } else {
+            Ok(make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!("DFS worker isn't healthy, please check the log").to_string(),
+            ))
+        }
+    }
+
     fn get_covered_shards_by_range(
         range: Option<(Vec<u8>, Vec<u8>)>,
         engine: &kvengine::Engine,
@@ -3035,6 +3048,9 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 Self::rfengine_track_wal_progress(req, &ctx.rfengine).await
+                            }
+                            (Method::POST, path) if path.starts_with("/rfengine/flush") => {
+                                Self::flush_rfengine_wal(&ctx.rfengine).await
                             }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
                                 Self::restore_shard(req, &ctx).await

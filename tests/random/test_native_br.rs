@@ -17,7 +17,7 @@ use native_br::{
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     rfengine_cache::RfEngineCache,
 };
-use pd_client::PdClient;
+use pd_client::{PdClient, pd_control::PdControl};
 use rand::Rng;
 use test_cloud_server::{
     client::ClusterClient,
@@ -30,7 +30,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, RESTORE_COUNTER,
-    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace,
+    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
@@ -40,6 +40,7 @@ const RFENGINE_HTTP_ERROR_RETRY_TIMES: usize = 20;
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
+    pd_control: Option<PdControl>,
     runtime: &Runtime,
     config: RestoreConfig,
     keyspace: u32,
@@ -64,6 +65,7 @@ pub(crate) fn do_restore_keyspace(
         dfs,
         config,
         pd_client,
+        pd_control,
         runtime,
         Some(truncate_ts),
         reporter,
@@ -187,6 +189,7 @@ pub(crate) fn check_br() {
 
 pub(crate) fn spawn_restore_keyspace(
     pd_client: Arc<TestPdClient>,
+    pd_control: Option<PdControl>,
     mut client: ClusterKeyspaceClient,
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
@@ -210,11 +213,11 @@ pub(crate) fn spawn_restore_keyspace(
 
         let start_time = Instant::now();
         sleep(Duration::from_secs(3));
-        'next_restore: while start_time.saturating_elapsed() < timeout {
+        'next_restore: while let Some(remaining) = remaining_timeout(start_time, timeout) {
             let backup = match keyspace_manager.get_random_backup(&mut rng) {
                 Some(backup) => backup,
                 None => {
-                    sleep(Duration::from_millis(500));
+                    sleep(Duration::from_millis(500).min(remaining));
                     continue;
                 }
             };
@@ -257,6 +260,9 @@ pub(crate) fn spawn_restore_keyspace(
             // TODO: test without blocking write workloads.
             let mut restored_keyspace = None;
             'inner_retry: for _ in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
+                if remaining_timeout(start_time, timeout).is_none() {
+                    break 'next_restore;
+                }
                 let _guard = target_keyspace_lock_guard.is_none().then(|| {
                     let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                     runtime.block_on(lock.mutex_lock())
@@ -279,6 +285,7 @@ pub(crate) fn spawn_restore_keyspace(
                 // restore.
                 restored_keyspace = match do_restore_keyspace(
                     pd_client.clone(),
+                    pd_control.clone(),
                     &runtime,
                     config.clone(),
                     source_keyspace,
@@ -306,11 +313,22 @@ pub(crate) fn spawn_restore_keyspace(
                         BROKEN_BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
                         continue 'next_restore;
                     }
+                    Err(Error::RejectReplayRestore) => {
+                        warn!("{} backup is rejected for replay restore, retry", tag);
+                        continue 'next_restore;
+                    }
                     Err(Error::RfengineHttpRequestError(err)) => {
                         // We would still meet `RfengineHttpError` even thought `tolerate_err` > 0,
                         // as there are chances that restoration is performed across the restart of
                         // more than one store.
                         warn!("{} meet RfengineHttpError, retry", tag; "err" => ?err);
+                        continue 'inner_retry;
+                    }
+                    Err(Error::SpitRegionsError(err)) => {
+                        // `split_regions_with_retry` is not stable itself. Retry.
+                        // TODO: improve the stability of `split_regions_with_retry`, and remove
+                        // this retry.
+                        warn!("{} meet SpitRegionsError, retry", tag; "err" => ?err);
                         continue 'inner_retry;
                     }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
@@ -358,7 +376,10 @@ pub(crate) fn spawn_restore_keyspace(
                     .fetch_add(restored_keyspace.tolerated_err, Ordering::Relaxed);
             }
 
-            sleep(Duration::from_secs(rng.gen_range(0..10)));
+            let Some(remaining) = remaining_timeout(start_time, timeout) else {
+                break;
+            };
+            sleep(Duration::from_secs(rng.gen_range(0..10)).min(remaining));
         }
         info!("restore keyspace thread exit");
     })

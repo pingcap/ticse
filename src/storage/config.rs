@@ -25,6 +25,8 @@ const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
 const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
+// the minimal thread count of scheduler-worker-pool
+pub const SCHED_MIN_WORKER_POOL_SIZE: usize = 4;
 
 // According to "Little's law", assuming you can write 100MB per
 // second, and it takes about 100ms to process the write requests
@@ -48,6 +50,7 @@ pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 // This consumes at most around 300MB memory theoretically, but usually it's
 // much less as it's hard to see the capacity being used up.
 const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
+const DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION: usize = 32;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 
@@ -84,6 +87,7 @@ pub struct Config {
     pub low_space_threshold: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
+    pub max_txn_file_locks_per_region: usize,
     #[online_config(skip)]
     pub check_backup_ts: bool,
     #[online_config(skip)]
@@ -128,6 +132,7 @@ impl Default for Config {
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
             enable_async_apply_prewrite: false,
+            max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
             check_backup_ts: false,
             api_version: 1,
             enable_ttl: false,
@@ -165,7 +170,10 @@ impl Config {
             );
         };
         // max worker pool size should be at least 4.
-        let max_pool_size = std::cmp::max(4, SysQuota::cpu_cores_quota() as usize);
+        let max_pool_size = std::cmp::max(
+            SCHED_MIN_WORKER_POOL_SIZE,
+            SysQuota::cpu_cores_quota() as usize,
+        );
         if self.scheduler_worker_pool_size == 0 || self.scheduler_worker_pool_size > max_pool_size {
             return Err(
                 format!(

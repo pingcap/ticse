@@ -66,6 +66,7 @@ pub struct PrepareOpts<'a> {
 impl EngineCore {
     #[cfg(test)]
     #[allow(unused)]
+    #[allow(deprecated)]
     pub(crate) fn new_for_test(
         fs: Arc<dyn dfs::Dfs>,
         dfs_load_limiter: DfsLoadLimiter,
@@ -75,7 +76,8 @@ impl EngineCore {
 
         use collections::HashSet;
         use dashmap::DashMap;
-        use tikv_util::mpsc;
+        use tikv_util::{mpsc, rolling_retriever::RollingRetriever};
+        use txn_types::ClusterGcStates;
 
         // Simplest possible IdAllocator for testing
         struct TestIdAllocator;
@@ -154,10 +156,17 @@ impl EngineCore {
             rate_limiter: Arc::new(file_system::IoRateLimiter::new_for_test()),
             store_limiter: Arc::new(limiter::StoreLimiter::dummy()),
             free_tx,
-            loaded: AtomicBool::new(false),
+            loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,
-            shutting_down: AtomicBool::new(false),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            fallback_to_legacy_gc_api: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
+            cluster_gc_states: RollingRetriever::new_with(|| {
+                Arc::new(ClusterGcStates::new(
+                    HashMap::default(),
+                    Instant::now_coarse(),
+                ))
+            }),
             master_key: test_master_key,
             txn_chunk_mgr: txn_chunk_manager::TxnChunkManager::new(
                 local_dirs_clone.iter().map(|dir| dir.join("txn")).collect(),
@@ -328,20 +337,16 @@ impl EngineCore {
                 schema_meta = Some(snap.get_schema_meta());
             }
         }
-        let schema_file = if let Some(schema_meta) = schema_meta {
+        if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
-            if schema_file_id == 0 {
-                // Set schema_file to None if schema file id is 0, no need to mark tombstone.
-                None
-            } else {
-                Some(
-                    self.fs
-                        .get_runtime()
-                        .block_on(self.load_schema_file(schema_file_id))?,
-                )
+            if schema_file_id != 0 {
+                // schema file is already loaded.
+                if let Some(file) = self.schema_files.get(&schema_file_id) {
+                    cs.schema_file = Some(file.value().clone());
+                } else {
+                    ids.insert(schema_file_id, FileMeta::from_schema_meta());
+                }
             }
-        } else {
-            None
         };
 
         let tag = ShardTag::new(self.get_engine_id(), IdVer::from_change_set(&cs));
@@ -404,7 +409,6 @@ impl EngineCore {
                 "encryption_key" => ?encryption_key,
             );
         }
-        cs.schema_file = schema_file;
 
         (|| {
             fail_point!("after_load_local_files", cs.flush.is_some(), |_| {});
@@ -530,6 +534,12 @@ impl EngineCore {
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
                 )?;
+                if fm.file_type == FileType::Schema {
+                    if let Some(schema_file) = cs.schema_file.as_ref() {
+                        debug_assert_eq!(schema_file.get_file_id(), id);
+                        self.schema_files.insert(id, schema_file.clone());
+                    }
+                }
                 continue;
             }
 
@@ -671,6 +681,10 @@ impl EngineCore {
                     Arc::new(f) as _
                 })?,
         };
+        if fm.file_type == FileType::Schema {
+            let schema_file = SchemaFile::open(file.clone())?;
+            self.schema_files.insert(id, schema_file);
+        }
         cs.add_file(
             file.id(),
             file,

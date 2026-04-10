@@ -109,6 +109,11 @@ pub struct DfsGcArgs {
     /// Path of file that contains X509 key in PEM format
     #[clap(long, default_value = "")]
     pub key: PathBuf,
+
+    /// Move removed files to STANDARD_IA storage class.
+    /// If false, removed files will keep their current storage class.
+    #[clap(long, default_value = "false")]
+    pub removed_files_to_ia: bool,
 }
 
 fn convert_file_types(file_types: &[String]) -> StdResult<Vec<FileType>, String> {
@@ -122,6 +127,9 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let start_after = arg.start.unwrap_or_default();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs = new_dfs_from_config(config.dfs);
+    if let Some(s3fs) = (dfs.as_ref() as &dyn std::any::Any).downcast_ref::<kvengine::dfs::S3Fs>() {
+        s3fs.set_removed_files_to_ia(arg.removed_files_to_ia);
+    }
     let start_time_safe_interval =
         chrono::Duration::from_std(Duration::from(arg.start_time_safe_interval)).unwrap();
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
@@ -162,7 +170,8 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
             thread::sleep(Duration::from_secs(*interval));
         } else {
             if let Err(err) = gc() {
-                panic!("execute gc error: {:?}", err);
+                error!("execute gc error: {:?}", err);
+                std::process::exit(1);
             }
             break;
         }

@@ -32,7 +32,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
     client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
     oss::{ObjectStorageService, prepare_dfs},
-    util::Mutation,
+    util::{Mutation, request_major_compaction},
 };
 use test_coprocessor::{
     Column, ColumnBuilder, DagChunkSpliter, DagSelect, TYPE_LONG, TYPE_VAR_CHAR, Table,
@@ -52,8 +52,9 @@ use tikv_util::{
     quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
+use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
 
-use crate::{alloc_node_id, alloc_node_id_vec, request_major_compaction, wait_for_keyspace_stats};
+use crate::{alloc_node_id, alloc_node_id_vec, wait_for_keyspace_stats};
 
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
@@ -320,6 +321,26 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         Ok(resp) => resp,
         Err(e) => panic!("{}", e),
     };
+    let scan_detail_v2 = cop_resp.get_exec_details_v2().get_scan_detail_v2();
+    assert!(scan_detail_v2.get_processed_versions() > 0);
+    assert!(scan_detail_v2.get_total_versions() >= scan_detail_v2.get_processed_versions());
+    assert!(scan_detail_v2.get_processed_versions_size() > 0);
+    assert!(scan_detail_v2.get_total_versions_size() > 0);
+    if enable_ia {
+        assert!(scan_detail_v2.get_ia_remote_read_segment_count() > 0);
+        assert!(scan_detail_v2.get_ia_remote_read_segment_bytes() > 0);
+        assert!(scan_detail_v2.get_ia_remote_read_segment_nanos() > 0);
+        assert!(
+            scan_detail_v2.get_ia_remote_read_segment_count()
+                + scan_detail_v2.get_ia_cache_hit_count()
+                > 0
+        );
+    } else {
+        assert_eq!(scan_detail_v2.get_ia_remote_read_segment_count(), 0);
+        assert_eq!(scan_detail_v2.get_ia_remote_read_segment_bytes(), 0);
+        assert_eq!(scan_detail_v2.get_ia_remote_read_segment_nanos(), 0);
+        assert_eq!(scan_detail_v2.get_ia_cache_hit_count(), 0);
+    }
 
     let mut resp = tipb::SelectResponse::default();
     resp.merge_from_bytes(cop_resp.get_data()).unwrap();
@@ -2046,6 +2067,43 @@ fn test_memory_limiter() {
     dag_test.execute(snapshot, quota_limiter, req).unwrap();
 }
 
+#[test]
+fn test_deadline() {
+    test_util::init_log_for_test();
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert_rows(10000);
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
+
+    let mut req = {
+        DagSelect::from(&product)
+            .output_offsets(Some(vec![0, 1, 2]))
+            .key_ranges(vec![dag_test.get_key_range_all()])
+            .start_ts(dag_test.get_ts())
+            .build()
+    };
+    // set a long max execution duration to avoid being affected by other deadline
+    // mechanism.
+    req.mut_context().set_max_execution_duration_ms(60 * 1000);
+
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
+
+    dag_test.max_handle_duration = Duration::from_millis(1);
+    match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req.clone()) {
+        Err(CopError::DeadlineExceeded) => info!("got expected deadline exceeded error"),
+        Ok(_) | Err(_) => panic!("expected to fail due to deadline exceeded"),
+    }
+
+    dag_test.max_handle_duration = Duration::from_secs(1);
+    match dag_test.execute(snapshot, quota_limiter, req) {
+        Ok(_) => {}
+        Err(e) => panic!("unexpected error: {:?}", e),
+    }
+}
+
 pub(crate) struct RowCache<'a>(&'a Table, Vec<BTreeMap<i64, Datum>>);
 
 impl<'a> RowCache<'a> {
@@ -2432,6 +2490,7 @@ pub(crate) struct DagTest<'a> {
     pub ctx: DagTestContext,
     snap_ctx: SnapCtx,
     mem_limiter: MemoryLimiter,
+    pub max_handle_duration: Duration,
 }
 
 impl<'a> DagTest<'a> {
@@ -2496,6 +2555,7 @@ impl<'a> DagTest<'a> {
             ctx,
             snap_ctx,
             mem_limiter,
+            max_handle_duration: Duration::from_secs(1),
         }
     }
 
@@ -2685,41 +2745,52 @@ impl<'a> DagTest<'a> {
         req.mut_context().set_api_version(ApiVersion::V2);
         let tag = cloud_worker::get_cop_req_tag(&req);
         let f = tikv_util::init_task_local(async {
-            let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
-                &tag,
-                &self.snap_ctx,
-                &snapshot.memtable_rows,
-                &snapshot.cs,
-                self.mem_limiter.clone(),
-            )
-            .await
-            .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
-
-            if self.snap_ctx.ia_ctx.is_enabled() {
-                tikv::coprocessor::prefetch_ia_remote_segments(
+            let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
+                req.get_context(),
+                RequestType::Unknown,
+                req.start_ts,
+            )));
+            set_tls_tracker_token(tracker);
+            let res = TrackedFuture::new(async move {
+                let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
                     &tag,
                     &self.snap_ctx,
-                    &snap_access,
-                    req.get_ranges(),
-                    Deadline::from_now(Duration::from_secs(60)),
+                    &snapshot.memtable_rows,
+                    &snapshot.cs,
+                    self.mem_limiter.clone(),
                 )
                 .await
-                .unwrap();
-            }
+                .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
 
-            let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+                if self.snap_ctx.ia_ctx.is_enabled() {
+                    tikv::coprocessor::prefetch_ia_remote_segments(
+                        &tag,
+                        &self.snap_ctx,
+                        &snap_access,
+                        req.get_ranges(),
+                        Deadline::from_now(Duration::from_secs(60)),
+                    )
+                    .await
+                    .unwrap();
+                }
 
-            let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                req,
-                None,
-                std::time::Duration::new(1, 0),
-                u64::MAX,
-                quota_limiter,
-                snap,
-            )
+                let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+
+                let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                    req,
+                    None,
+                    self.max_handle_duration,
+                    u64::MAX,
+                    quota_limiter,
+                    snap,
+                )
+                .await;
+                drop(mem_limiter_guard);
+                res.map(|mut data| data.consume())
+            })
             .await;
-            drop(mem_limiter_guard);
-            res.map(|mut data| data.consume())
+            GLOBAL_TRACKERS.remove(tracker);
+            res
         });
         self.ctx.rt.block_on(f)
     }

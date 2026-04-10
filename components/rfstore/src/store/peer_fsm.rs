@@ -5,10 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem,
     ops::{Deref, DerefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
 use bytes::Buf;
@@ -25,7 +22,7 @@ use kvengine::{
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
         Request, StatusCmdType, StatusResponse,
@@ -36,20 +33,19 @@ use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::store::{fsm::ChangeObserver, util};
-use rand::{Rng, thread_rng};
 use tikv_util::{
-    box_err,
+    GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
     debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
-    time::duration_to_sec,
     trace, warn,
     worker::Scheduler,
 };
+use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{RequestInspector, SchemaTask, WorkerType};
+use super::{RequestInspector, SchemaTask, StartupPeerState, WorkerType};
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
@@ -61,7 +57,10 @@ use crate::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
-        metrics::STORE_INGEST_CONVERT_TASK_STATUS,
+        metrics::{
+            INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
+            INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
+        },
         msg::Callback,
         notify_req_region_removed,
         peer::{Peer, StaleState},
@@ -101,18 +100,8 @@ fn new_read_index_request(
 pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
-    // leader_apply_worker_idx and follower_apply_worker_idx are initialized randomly,
-    // and apply_worker_idx can use the corresponding worker index based on the role.
-    pub(crate) apply_worker_idx: usize,
-    leader_apply_worker_idx: usize,
-    // If follower_apply_worker_idx is non-zero,
-    // the follower's apply batch is sent to follower apply worker,
-    // otherwise follower and leader share the apply worker.
-    follower_apply_worker_idx: usize,
-    // applying_cnt is increased by raft worker and decreased by apply worker.
-    // When we need to change the worker idx, we need to make sure the applying_cnt is zero.
-    pub(crate) applying_cnt: Arc<AtomicU64>,
     pub(crate) ticker: Ticker,
+    pub(crate) startup_state: Arc<StartupPeerState>,
 }
 
 impl PeerFsm {
@@ -142,22 +131,11 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
-        let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
-            cfg.apply_batch_system.pool_size
-                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
-        } else {
-            0
-        };
         Ok(PeerFsm {
             peer,
             stopped: false,
-            apply_worker_idx,
-            leader_apply_worker_idx,
-            follower_apply_worker_idx,
-            applying_cnt: Arc::new(AtomicU64::new(0)),
             ticker: Ticker::new(cfg),
+            startup_state: Arc::new(StartupPeerState::default()),
         })
     }
 
@@ -186,38 +164,12 @@ impl PeerFsm {
             "region" => peer.tag(),
             "peer_id" => peer.peer_id(),
         );
-        let apply_worker_idx = thread_rng().gen_range(0..cfg.apply_batch_system.pool_size);
-        let leader_apply_worker_idx = apply_worker_idx;
-        let follower_apply_worker_idx = if cfg.apply_batch_system.low_priority_pool_size > 0 {
-            cfg.apply_batch_system.pool_size
-                + thread_rng().gen_range(0..cfg.apply_batch_system.low_priority_pool_size)
-        } else {
-            0
-        };
         Ok(PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
-            apply_worker_idx,
-            leader_apply_worker_idx,
-            follower_apply_worker_idx,
-            applying_cnt: Arc::new(AtomicU64::new(0)),
+            startup_state: Arc::new(StartupPeerState::default()),
         })
-    }
-
-    #[inline]
-    pub fn may_change_apply_worker(&mut self) {
-        if self.follower_apply_worker_idx == 0 {
-            return;
-        }
-        if self.applying_cnt.load(Ordering::SeqCst) > 0 {
-            return;
-        }
-        self.apply_worker_idx = if self.peer.is_leader() {
-            self.leader_apply_worker_idx
-        } else {
-            self.follower_apply_worker_idx
-        };
     }
 
     #[inline]
@@ -238,6 +190,20 @@ impl PeerFsm {
     #[inline]
     pub fn stop(&mut self) {
         self.stopped = true;
+    }
+
+    pub(crate) fn maybe_report_startup_connected(&self, ctx: &mut RaftContext) {
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .load(Ordering::Relaxed)
+            || !(self.peer.is_leader() || self.peer.leader_id() != raft::INVALID_ID)
+            || !self.startup_state.maybe_mark_connected()
+        {
+            return;
+        }
+        ctx.global
+            .router
+            .send_store(StoreMsg::PeerStartupConnected(self.region_id()));
     }
 }
 
@@ -283,10 +249,21 @@ impl<'a> PeerMsgHandler<'a> {
                     }
                 }
                 PeerMsg::RaftCommand(cmd) => {
+                    let propose_time = cmd.send_time.saturating_elapsed();
                     self.ctx
                         .raft_metrics
                         .propose_wait_time
-                        .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
+                        .observe(propose_time.as_secs_f64());
+                    // Waterfall metrics: record when this read-only raft command finishes waiting
+                    // and is ready to be proposed.
+                    if self.ctx.raft_metrics.waterfall_metrics {
+                        cmd.callback.read_tracker().map(|tracker| {
+                            GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                                t.metrics.read_index_propose_wait_nanos =
+                                    propose_time.as_nanos() as u64;
+                            })
+                        });
+                    }
                     self.propose_raft_command(cmd.request, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -391,6 +368,8 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "tag" => self.peer.tag(),
         );
+        self.fsm.peer.adjust_cfg_if_changed(self.ctx);
+        self.fsm.ticker.update_peer_ticker(&self.ctx.cfg);
         self.ticker.tick_clock();
         if self.ticker.is_on_tick(PEER_TICK_RAFT) {
             self.on_raft_base_tick();
@@ -419,6 +398,17 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .load(Ordering::Relaxed)
+            || !self.fsm.startup_state.is_managed()
+        {
+            return;
+        }
+        self.ctx
+            .global
+            .router
+            .send_store(StoreMsg::PeerStartupActivated(self.region_id()));
     }
 
     fn on_leader_callback(&mut self, cb: Callback) {
@@ -460,7 +450,7 @@ impl<'a> PeerMsgHandler<'a> {
         let raft_router = self.ctx.global.router.clone();
         self.propose_raft_command(
             msg,
-            Callback::Read(Box::new(move |resp| {
+            Callback::read(Box::new(move |resp| {
                 // Return the error
                 if resp.response.get_header().has_error() {
                     cb.invoke_read(resp);
@@ -761,7 +751,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.destroy_regions_for_snapshot(regions_to_destroy);
         }
         if self.fsm.peer.any_new_peer_catch_up(from_peer_id) {
-            self.fsm.peer.heartbeat_pd(self.ctx);
+            self.fsm.peer.heartbeat_pd(self.ctx, true);
         }
         result
     }
@@ -1273,6 +1263,17 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
+
+        // Waterfall metrics: record when this raft command finishes waiting and is
+        // ready to be proposed.
+        if self.ctx.raft_metrics.waterfall_metrics {
+            let now = std::time::Instant::now();
+            for tracker in cb.write_trackers() {
+                tracker.observe(now, &self.ctx.raft_metrics.wf_batch_wait, |t| {
+                    &mut t.metrics.wf_batch_wait_nanos
+                });
+            }
+        }
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
                 cb.invoke_with_response(resp);
@@ -1409,7 +1410,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "split_key" => log_wrappers::hex_encode(split_key.clone()),
             );
             // The split key comes from the bucket key, which is the encoded key.
-            self.schedule_ask_split(vec![split_key]);
+            self.schedule_ask_split(vec![split_key], SplitReason::Admin);
         } else {
             warn!(
                 "no need to schedule, split key not found";
@@ -1425,12 +1426,14 @@ impl<'a> PeerMsgHandler<'a> {
             let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
+            let estimated_ia_kv_size = shard.get_estimated_ia_kv_size();
             let estimated_columnar_size = shard.get_estimated_columnar_size();
             let estimated_columnar_kv_size = shard.get_estimated_columnar_kv_size();
             // use 1 for empty size as 0 is for unknown size in PD.
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
+            self.peer.peer_stat.approximate_ia_kv_size = Some(estimated_ia_kv_size);
             self.peer.peer_stat.approximate_columnar_size = estimated_columnar_size;
             self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
@@ -1462,7 +1465,11 @@ impl<'a> PeerMsgHandler<'a> {
             if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
                 // In case the region is under heavy write, we need to update the bucket more
                 // frequently than pd heartbeat.
-                self.fsm.peer.update_buckets(self.ctx);
+                // If the bucket is updated, we need to heartbeat pd to update region size in
+                // pd, otherwise.
+                if self.fsm.peer.update_buckets(self.ctx) {
+                    self.fsm.peer.heartbeat_pd(self.ctx, false);
+                }
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
@@ -1501,7 +1508,10 @@ impl<'a> PeerMsgHandler<'a> {
                         table_count,
                         region_max_size,
                     );
-                    self.schedule_ask_split(vec![Key::from_raw(k.chunk()).into_encoded()]);
+                    self.schedule_ask_split(
+                        vec![Key::from_raw(k.chunk()).into_encoded()],
+                        SplitReason::Size,
+                    );
                     return true;
                 }
             }
@@ -1524,11 +1534,19 @@ impl<'a> PeerMsgHandler<'a> {
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
 
-            peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
-                peer_stat.approximate_kv_size,
-                shard.get_estimated_ia_kv_size(),
-                ia_kv_size_discount,
-            );
+            // `ia_kv_size_discount == 0.0` means "do not discount IA", so we keep the
+            // IA split for downstream standard/IA reporting. Any non-zero discount
+            // keeps the legacy discounted kv size behavior and drops the IA split so
+            // downstream reporting stays on the old single-bucket accounting path.
+            if ia_kv_size_discount != 0.0 {
+                let approximate_ia_kv_size = peer_stat.approximate_ia_kv_size.unwrap_or_default();
+                peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
+                    peer_stat.approximate_kv_size,
+                    approximate_ia_kv_size,
+                    ia_kv_size_discount,
+                );
+                peer_stat.approximate_ia_kv_size = None;
+            }
         }
     }
 
@@ -1541,13 +1559,14 @@ impl<'a> PeerMsgHandler<'a> {
             + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
-    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>) {
+    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>, reason: SplitReason) {
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: Callback::None,
+            reason,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1578,7 +1597,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         info!("region {} split by iterate", self.peer.tag());
-        self.schedule_ask_split(keys);
+        self.schedule_ask_split(keys, SplitReason::Size);
     }
 
     // For idle regions, we need tick to trigger switch mem-table and shrink
@@ -1630,6 +1649,7 @@ impl<'a> PeerMsgHandler<'a> {
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
+            reason: SplitReason::Size,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -2048,7 +2068,8 @@ impl<'a> PeerMsgHandler<'a> {
 
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let ingest_files = cs.mut_ingest_files();
-        // Adjust the ingest level to make sure there is no overlap with existing files.
+
+        // Adjust the ingest level to avoid overlap with existing files.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
             let table_bound = DataBound::new(
@@ -2057,19 +2078,29 @@ impl<'a> PeerMsgHandler<'a> {
                 true,
             );
             let ingest_level = shard_meta.get_ingest_level(table_bound);
+
+            // L0 uses a different file format incompatible with regular SST ingestion.
+            // Trigger compaction to move data to L3, then client can retry.
+            //
+            // If any file would go to L0, trigger compaction and return early.
+            // Other files in the same ChangeSet are not processed in this request.
+            // The client will retry the entire batch after compaction completes.
             if ingest_level == 0 {
-                // Level 0 has a different format, so we can't ingest to level 0.
-                // TODO: maybe compact level 0 files to a bottom level.
-                let mut resp = RaftCmdResponse::default();
-                resp.mut_header().mut_error().set_message(format!(
-                    "ingest files {} overlap with existing files, can't ingest to level 0",
-                    table_create.get_id()
-                ));
-                callback.invoke_with_response(resp);
+                self.handle_l0_ingest_overlap(
+                    shard_meta.id,
+                    shard_meta.ver,
+                    table_create.get_id(),
+                    callback,
+                );
+                // Early return is ok because compaction changes the entire
+                // shard's file state. All files' ingest_levels need to be recalculated
+                // based on the new state after compaction completes, so we must let
+                // the client retry the entire batch rather than processing remaining
+                // files with stale state.
                 return;
-            } else {
-                table_create.set_level(ingest_level);
             }
+
+            table_create.set_level(ingest_level);
         }
 
         let mut cmd = self.new_raft_cmd_request();
@@ -2077,6 +2108,104 @@ impl<'a> PeerMsgHandler<'a> {
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, callback, None);
+    }
+
+    /// Handle ingest that would go to L0 by triggering manual major compaction.
+    ///
+    /// When ingest_level == 0, we cannot directly ingest because L0 uses a
+    /// different file format. Instead, we trigger compaction to move data to
+    /// L3, then return ServerIsBusy to allow client retry.
+    ///
+    /// Design decisions:
+    /// 1. We return ServerIsBusy immediately without waiting for proposal
+    ///    result to avoid blocking the ingest path
+    /// 2. Even if proposal fails, we still return ServerIsBusy because:
+    ///    - Transient Raft errors may resolve on retry
+    ///    - Client timeout will eventually stop retries if compaction never
+    ///      succeeds
+    ///    - Metrics (INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER) allow
+    ///      monitoring
+    /// 3. Race condition: Multiple concurrent requests may all propose
+    ///    compaction within the short time window between the first proposal
+    ///    and when the MANUAL_MAJOR_COMPACTION property becomes visible in
+    ///    shard_meta (typically milliseconds). This is acceptable because: (a)
+    ///    the compaction runner only runs one compaction per shard at a time
+    ///    (checked via shard.compacting flag), (b) duplicate proposals become
+    ///    no-op once compaction completes and clears the property, (c) if
+    ///    compaction is already in progress, later requests see
+    ///    already_compacting=true and return ServerIsBusy immediately. For
+    ///    sequential triggers after compaction completes, the second trigger
+    ///    will propose a new compaction (which is correct if L0 fills up
+    ///    again).
+    fn handle_l0_ingest_overlap(
+        &mut self,
+        shard_id: u64,
+        shard_ver: u64,
+        file_id: u64,
+        callback: Callback,
+    ) {
+        let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
+        let already_compacting = shard_meta
+            .get_property(MANUAL_MAJOR_COMPACTION)
+            .is_some_and(|v| !v.is_empty());
+
+        if already_compacting {
+            info!(
+                "ingest blocked by ongoing compaction";
+                "region_id" => self.region_id(),
+                "file_id" => file_id
+            );
+            INGEST_WAIT_COMPACTION_COUNTER.inc();
+
+            let mut resp = RaftCmdResponse::default();
+            resp.mut_header()
+                .mut_error()
+                .mut_server_is_busy()
+                .set_reason("compaction in progress for L0 ingest overlap".to_string());
+            callback.invoke_with_response(resp);
+            return;
+        }
+
+        info!(
+            "ingest triggered manual major compaction due to L0 overlap";
+            "region_id" => self.region_id(),
+            "file_id" => file_id
+        );
+
+        let mut compact_cs = kvengine::new_change_set(shard_id, shard_ver);
+        compact_cs.set_property_key(MANUAL_MAJOR_COMPACTION.to_string());
+        compact_cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE.to_vec());
+
+        let mut cmd = self.new_raft_cmd_request();
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&compact_cs);
+        cmd.set_custom_request(custom_builder.build());
+
+        let region_id = self.region_id();
+        let tag = self.peer.tag();
+        self.propose_raft_command(
+            cmd,
+            Callback::write(Box::new(move |resp| {
+                if resp.response.get_header().has_error() {
+                    warn!(
+                        "failed to propose manual major compaction for ingest";
+                        "tag" => %tag,
+                        "region_id" => region_id,
+                        "error" => ?resp.response.get_header().get_error()
+                    );
+                    INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER.inc();
+                }
+            })),
+            None,
+        );
+        INGEST_TRIGGER_COMPACTION_COUNTER.inc();
+
+        let mut resp = RaftCmdResponse::default();
+        resp.mut_header()
+            .mut_error()
+            .mut_server_is_busy()
+            .set_reason("compaction in progress for L0 ingest overlap".to_string());
+        callback.invoke_with_response(resp);
     }
 
     fn trigger_trim_over_bound(&mut self, shard_ver: u64, parameter: TrimOverBoundParameter) {
@@ -2126,7 +2255,7 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.is_leader() {
             return;
         }
-        self.fsm.peer.heartbeat_pd(self.ctx);
+        self.fsm.peer.heartbeat_pd(self.ctx, true);
     }
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -2980,8 +3109,8 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let kv = &self.ctx.global.engines.kv;
         if let Some(shard) = kv.get_shard(self.region_id()) {
-            let safe_ts = kv.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
-            if shard.check_need_gc_tombstones(safe_ts, kv.opts.gc_lock_extra_cf) {
+            let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
+            if shard.check_need_gc_tombstones(gc_safe_point, kv.opts.gc_lock_extra_cf) {
                 kv.trigger_compact(shard.id_ver());
             }
         }

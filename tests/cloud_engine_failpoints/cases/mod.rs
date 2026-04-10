@@ -4,6 +4,7 @@ use api_version::ApiV2;
 use rand::Rng;
 use security::SecurityConfig;
 
+mod gc;
 mod test_async_fetch;
 mod test_busy_apply_peers;
 mod test_cdc;
@@ -17,6 +18,7 @@ mod test_transaction;
 mod test_trim_over_bound;
 
 mod test_local_file_gc;
+mod test_sst_io_error;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use tidb_query_datatype::codec::table;
