@@ -528,15 +528,12 @@ impl Applier {
         self.mem_table_state.take();
     }
 
-    fn discard_prepared_txn_files_le(&mut self, engine: &Engine, watermark: u64) {
+    fn discard_prepared_txn_files_le(&mut self, watermark: u64) {
         self.prepared_txn_files.discard_le(watermark);
-        if let Some(shard) = engine.get_shard(self.region_id()) {
-            engine.cleanup_unapplied_pending_files(&shard, watermark, PendingFileType::TxnFile);
-        }
     }
 
-    fn take_prepared_txn_file(&mut self, engine: &Engine, log_index: u64) -> Option<TxnFile> {
-        self.discard_prepared_txn_files_le(engine, log_index.saturating_sub(1));
+    fn take_prepared_txn_file(&mut self, log_index: u64) -> Option<TxnFile> {
+        self.discard_prepared_txn_files_le(log_index.saturating_sub(1));
         self.prepared_txn_files.take(log_index)
     }
 
@@ -938,7 +935,7 @@ impl Applier {
             }
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                let prepared_txn_file = self.take_prepared_txn_file(engine, log_index);
+                let prepared_txn_file = self.take_prepared_txn_file(log_index);
                 self.exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file);
             }
         }
@@ -1627,7 +1624,7 @@ impl Applier {
                 // clear_caches to avoid memory leak.
                 self.clear_caches();
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
-                self.discard_prepared_txn_files_le(&ctx.engine, self.apply_state.applied_index);
+                self.discard_prepared_txn_files_le(self.apply_state.applied_index);
                 ctx.engine.ingest(cs, false)
             } else {
                 PEER_WRITE_CMD_COUNTER.change_set.inc();
@@ -2076,7 +2073,7 @@ impl Applier {
                 self.apply_state.applied_index,
                 commit_index
             );
-            self.discard_prepared_txn_files_le(&ctx.engine, commit_index);
+            self.discard_prepared_txn_files_le(commit_index);
             return;
         }
 
@@ -3322,16 +3319,6 @@ pub mod test_util {
         )
     }
 
-    pub(crate) fn assert_tracked_txn_chunks(engine: &Engine, region_id: u64, chunk_ids: &[u64]) {
-        let shard = engine.get_shard(region_id).unwrap();
-        let tracked = shard.get_unapplied_pending_files();
-        let expected = chunk_ids
-            .iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(tracked, expected);
-    }
-
     fn new_test_txn_file(start_ts: u64) -> TxnFile {
         TxnFile::new(
             kvengine::table::TxnFileId::new(1, 1, start_ts),
@@ -3360,58 +3347,6 @@ pub mod test_util {
         fn drop(&mut self) {
             fail::remove(self.0);
         }
-    }
-
-    fn assert_prepare_txn_file_pending_files_are_cleared(
-        entry_index: u64,
-        chunk_ids: Vec<u64>,
-        cleanup: impl FnOnce(&mut Applier, &mut ApplyContext),
-    ) {
-        let _guard = ScopedFailPoint::new("before_prepare_txn_file_worker", "return");
-
-        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
-        let engine = test_engine.engine.clone();
-        let mut ctx = new_test_apply_ctx(engine.clone());
-        let mut applier = Applier::new_for_test();
-
-        applier.handle_prepare_txn_file(
-            &mut ctx,
-            new_test_txn_file_ref(chunk_ids.clone()),
-            entry_index,
-            None,
-        );
-
-        assert_tracked_txn_chunks(&engine, applier.region_id(), &chunk_ids);
-        cleanup(&mut applier, &mut ctx);
-
-        let shard = engine.get_shard(1).unwrap();
-        assert!(shard.get_unapplied_pending_files().is_empty());
-    }
-
-    /// Test helper that verifies re-registration cleanup removes tracked
-    /// pending txn-file chunks even if async txn-file preparation exits
-    /// before the worker can send a resume result.
-    pub fn assert_prepare_txn_file_pending_files_are_cleared_on_registration_cleanup() {
-        assert_prepare_txn_file_pending_files_are_cleared(9, vec![11, 12], |applier, ctx| {
-            let reg = MsgRegistration {
-                peer: applier.peer.clone(),
-                term: applier.term + 1,
-                apply_generation: applier.apply_generation + 1,
-                apply_state: applier.apply_state,
-                region: applier.region.clone(),
-                encryption_key: None,
-            };
-            applier.handle_registration(reg);
-        });
-    }
-
-    /// Test helper that verifies unsafe-destroy cleanup removes tracked pending
-    /// txn-file chunks even if async txn-file preparation exits before the
-    /// worker can send a resume result.
-    pub fn assert_prepare_txn_file_pending_files_are_cleared_on_destroy_cleanup() {
-        assert_prepare_txn_file_pending_files_are_cleared(10, vec![21, 22], |applier, ctx| {
-            applier.handle_unsafe_destroy(ctx, applier.region_id());
-        });
     }
 
     /// Test helper that verifies a stale txn-file result from the old
@@ -3443,7 +3378,6 @@ pub mod test_util {
 
         assert!(applier.prepared_txn_files.entries.is_empty());
         assert_eq!(applier.paused_apply_queue.paused_sequences, vec![12]);
-        assert_tracked_txn_chunks(&engine, applier.region_id(), &[21, 22]);
     }
 }
 
