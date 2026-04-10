@@ -194,6 +194,7 @@ make_auto_flush_static_metric! {
         raw_atomic_store,
         raw_checksum,
         txn_file,
+        get_lock_wait_info,
         unknown,
     }
 
