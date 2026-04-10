@@ -53,7 +53,7 @@ use txn_types::{Key, TimeStamp, WriteBatchFlags};
 
 use super::{
     RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome, ResolveSource,
-    ResolveTxnFileLocksTask, SchemaTask, StartupPeerState, WorkerType,
+    ResolveTxnFileLocksTask, SchemaTask, WorkerType,
 };
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
@@ -67,9 +67,8 @@ use crate::{
         ingest::convert_sst,
         load_last_peer_state,
         metrics::{
-            INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
-            INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
-            TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
+            STORE_INGEST_CONVERT_TASK_STATUS, TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL,
+            record_txn_file_split_denied,
         },
         msg::Callback,
         notify_req_region_removed,
@@ -1553,11 +1552,7 @@ impl<'a> PeerMsgHandler<'a> {
             + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
-    fn schedule_ask_split(
-        &mut self,
-        split_keys: Vec<Vec<u8>>,
-        source: ResolveSource,
-    ) {
+    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>, source: ResolveSource) {
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
                 record_txn_file_split_denied(

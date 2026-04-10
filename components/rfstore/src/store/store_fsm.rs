@@ -386,11 +386,10 @@ impl RaftBatchSystem {
         &mut self,
         txn_file_limiter: TxnFileLockResolveLimiter,
     ) -> RfstoreConfigManager {
-        assert!(self.io_sender.is_some() && self.apply_pool.is_some());
+        assert!(self.io_sender.is_some());
         RfstoreConfigManager::new(
             self.conf.clone(),
             self.io_sender.take().unwrap(),
-            self.apply_pool.as_ref().unwrap().clone(),
             txn_file_limiter,
         )
     }

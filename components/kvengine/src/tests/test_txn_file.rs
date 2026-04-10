@@ -425,7 +425,7 @@ fn make_lock_prefix_with_ttl_and_for_update_ts(
     start_ts: u64,
     ttl: u64,
     min_commit_ts: u64,
-    for_update_ts: u64,
+    _for_update_ts: u64,
 ) -> Vec<u8> {
     let mut lock = txn_types::Lock::new(
         txn_types::LockType::Put,

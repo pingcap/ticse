@@ -2,11 +2,10 @@
 
 use std::sync::Arc;
 
-use online_config::{ConfigChange, ConfigManager, OnlineConfig};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack},
     mpsc::Sender,
-    yatp_pool::FuturePool,
 };
 
 use crate::store::{Config, IoWorkerTask, TxnFileLockResolveLimiter};
@@ -14,7 +13,6 @@ use crate::store::{Config, IoWorkerTask, TxnFileLockResolveLimiter};
 pub struct RfstoreConfigManager {
     config: Arc<VersionTrack<Config>>,
     io_worker_sender: Sender<Option<IoWorkerTask>>,
-    apply_pool: FuturePool,
     txn_file_limiter: TxnFileLockResolveLimiter,
 }
 
@@ -22,13 +20,11 @@ impl RfstoreConfigManager {
     pub(crate) fn new(
         config: Arc<VersionTrack<Config>>,
         io_worker_sender: Sender<Option<IoWorkerTask>>,
-        apply_pool: FuturePool,
         txn_file_limiter: TxnFileLockResolveLimiter,
     ) -> Self {
         Self {
             config,
             io_worker_sender,
-            apply_pool,
             txn_file_limiter,
         }
     }
@@ -78,41 +74,26 @@ impl ConfigManager for RfstoreConfigManager {
 #[cfg(test)]
 mod tests {
     use online_config::{ConfigChange, ConfigValue};
-    use tikv_util::{
-        mpsc,
-        yatp_pool::{Config as YatpPoolConfig, DefaultTicker, YatpPoolBuilder},
-    };
+    use tikv_util::mpsc;
 
     use super::*;
 
-    fn build_apply_pool(name: &str) -> FuturePool {
-        let mut builder = YatpPoolBuilder::new(DefaultTicker);
-        builder
-            .name_prefix(name)
-            .config(YatpPoolConfig::default_for_test());
-        builder.build_future_pool()
-    }
-
-    fn build_manager(
-        initial_limit: usize,
-    ) -> (RfstoreConfigManager, TxnFileLockResolveLimiter, FuturePool) {
+    fn build_manager(initial_limit: usize) -> (RfstoreConfigManager, TxnFileLockResolveLimiter) {
         let mut config = Config::default();
         config.txn_file_lock_active_resolve.concurrency = initial_limit;
         let (io_worker_sender, _io_worker_receiver) = mpsc::unbounded();
-        let apply_pool = build_apply_pool("rfstore-config-manager-test");
         let limiter = TxnFileLockResolveLimiter::new(initial_limit);
         let manager = RfstoreConfigManager::new(
             Arc::new(VersionTrack::new(config)),
             io_worker_sender,
-            apply_pool.clone(),
             limiter.clone(),
         );
-        (manager, limiter, apply_pool)
+        (manager, limiter)
     }
 
     #[test]
     fn test_dispatch_rejects_zero_active_resolve_concurrency() {
-        let (mut manager, limiter, apply_pool) = build_manager(1);
+        let (mut manager, limiter) = build_manager(1);
         let mut active_resolve_change = ConfigChange::new();
         active_resolve_change.insert("concurrency".to_owned(), ConfigValue::Usize(0));
         let mut change = ConfigChange::new();
@@ -125,19 +106,18 @@ mod tests {
         assert!(err.contains("txn-file-lock-active-resolve.concurrency"));
         assert_eq!(
             manager
-                .get_config()
+                .config
+                .value()
                 .txn_file_lock_active_resolve
                 .concurrency,
             1
         );
         assert_eq!(limiter.configured_limit(), 1);
-
-        apply_pool.shutdown();
     }
 
     #[test]
     fn test_dispatch_updates_config_and_limiter_on_success() {
-        let (mut manager, limiter, apply_pool) = build_manager(1);
+        let (mut manager, limiter) = build_manager(1);
         let mut active_resolve_change = ConfigChange::new();
         active_resolve_change.insert("concurrency".to_owned(), ConfigValue::Usize(4));
         let mut change = ConfigChange::new();
@@ -150,20 +130,19 @@ mod tests {
 
         assert_eq!(
             manager
-                .get_config()
+                .config
+                .value()
                 .txn_file_lock_active_resolve
                 .concurrency,
             4
         );
         assert_eq!(limiter.configured_limit(), 4);
         assert_eq!(limiter.available_permits(), 4);
-
-        apply_pool.shutdown();
     }
 
     #[test]
     fn test_dispatch_preserves_unrelated_apply_pool_updates() {
-        let (mut manager, limiter, apply_pool) = build_manager(3);
+        let (mut manager, limiter) = build_manager(3);
 
         let mut apply_change = ConfigChange::new();
         apply_change.insert("pool_size".to_owned(), ConfigValue::Usize(1));
@@ -175,16 +154,13 @@ mod tests {
 
         manager.dispatch(change).unwrap();
 
-        assert_eq!(manager.get_config().apply_batch_system.pool_size, 1);
-        assert_eq!(apply_pool.get_pool_size(), 1);
+        assert_eq!(manager.config.value().apply_batch_system.pool_size, 1);
         assert_eq!(limiter.configured_limit(), 3);
-
-        apply_pool.shutdown();
     }
 
     #[test]
     fn test_dispatch_updates_nested_active_resolve_rate_limit_without_touching_limiter() {
-        let (mut manager, limiter, apply_pool) = build_manager(3);
+        let (mut manager, limiter) = build_manager(3);
         let mut active_resolve_change = ConfigChange::new();
         active_resolve_change.insert(
             "rate_limit".to_owned(),
@@ -199,11 +175,13 @@ mod tests {
         manager.dispatch(change).unwrap();
 
         assert_eq!(
-            manager.get_config().txn_file_lock_active_resolve.rate_limit,
+            manager
+                .config
+                .value()
+                .txn_file_lock_active_resolve
+                .rate_limit,
             ReadableDuration::secs(15)
         );
         assert_eq!(limiter.configured_limit(), 3);
-
-        apply_pool.shutdown();
     }
 }

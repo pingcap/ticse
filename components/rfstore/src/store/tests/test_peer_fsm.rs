@@ -67,32 +67,6 @@ fn append_peer(region: &mut metapb::Region, store_id: u64, peer_id: u64) {
     region.mut_peers().push(new_peer(store_id, peer_id));
 }
 
-fn build_restore_shard_entry(
-    region: &metapb::Region,
-    shard_ver: u64,
-    index: u64,
-    term: u64,
-) -> Entry {
-    let mut change_set = kvengine::new_change_set(region.get_id(), shard_ver);
-    let snap = change_set.mut_restore_shard();
-    snap.set_outer_start(raw_start_key(region));
-    snap.set_outer_end(raw_end_key(region));
-
-    let mut builder = CustomBuilder::new();
-    builder.set_change_set(&change_set);
-
-    let mut req = RaftCmdRequest::default();
-    req.set_custom_request(builder.build());
-
-    let mut entry = Entry::default();
-    entry.set_entry_type(EntryType::EntryNormal);
-    entry.set_term(term);
-    entry.set_index(index);
-    entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
-    entry.set_data(req.write_to_bytes().unwrap().into());
-    entry
-}
-
 fn install_resolve_scheduler(
     raft_ctx: &mut RaftContext,
 ) -> (

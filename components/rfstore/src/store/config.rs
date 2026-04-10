@@ -1105,9 +1105,6 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
-        assert_eq!(cfg.startup_peer_per_batch, 16);
-        assert_eq!(cfg.startup_batch_region_threshold, 20_480);
-        assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
         assert_eq!(
             cfg.txn_file_lock_active_resolve.threshold,
             ReadableDuration::secs(45)
@@ -1134,8 +1131,8 @@ mod tests {
             ReadableSize::mb(96),
         )
         .unwrap();
-        assert_eq!(cfg.apply_batch_system.pool_size, 2);
-        assert_eq!(cfg.apply_batch_system.low_priority_pool_size, 0);
+        assert_eq!(cfg.apply_batch_system.pool_size, 1);
+        assert_eq!(cfg.apply_batch_system.low_priority_pool_size, 1);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
     }
 
@@ -1199,26 +1196,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_zero_raft_base_tick_interval() {
-        let mut cfg = Config::new();
-        cfg.raft_base_tick_interval = ReadableDuration::ZERO;
-
-        let err = cfg
-            .validate(
-                ReadableSize::mb(96),
-                Some(960_000),
-                false,
-                ReadableSize::mb(96),
-            )
-            .unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("raft base tick interval must greater than 0")
-        );
-    }
-
-    #[test]
     fn test_validate_rejects_zero_txn_file_lock_active_resolve_concurrency() {
         let mut cfg = Config::new();
         cfg.txn_file_lock_active_resolve.concurrency = 0;
@@ -1235,26 +1212,6 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("raftstore.txn-file-lock-active-resolve.concurrency should be >= 1")
-        );
-    }
-
-    #[test]
-    fn test_validate_rejects_invalid_startup_batch_connected_threshold_percent() {
-        let mut cfg = Config::new();
-        cfg.startup_batch_connected_threshold_percent = 101;
-
-        let err = cfg
-            .validate(
-                ReadableSize::mb(96),
-                Some(960_000),
-                false,
-                ReadableSize::mb(96),
-            )
-            .unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
         );
     }
 }
