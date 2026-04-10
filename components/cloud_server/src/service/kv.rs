@@ -1110,13 +1110,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn get_lock_wait_info(
         &mut self,
         ctx: RpcContext<'_>,
-        _request: GetLockWaitInfoRequest,
+        request: GetLockWaitInfoRequest,
         sink: UnarySink<GetLockWaitInfoResponse>,
     ) {
         let (cb, f) = paired_future_callback();
-        self.storage.dump_wait_for_entries(cb);
+        self.storage
+            .dump_wait_for_entries(request.get_context(), cb);
         let task = async move {
-            let res = f.await?;
+            let res = f.await??;
             let mut response = GetLockWaitInfoResponse::default();
             response.set_entries(RepeatedField::from_vec(res));
             sink.success(response).await?;

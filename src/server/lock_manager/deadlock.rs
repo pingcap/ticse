@@ -1059,7 +1059,7 @@ impl Deadlock for Service {
         sink: UnarySink<WaitForEntriesResponse>,
     ) {
         let (cb, f) = paired_future_callback();
-        if !self.waiter_mgr_scheduler.dump_wait_table(cb) {
+        if !self.waiter_mgr_scheduler.dump_wait_table(None, cb) {
             let status = RpcStatus::with_message(
                 RpcStatusCode::RESOURCE_EXHAUSTED,
                 "waiter manager has stopped".to_owned(),
