@@ -60,8 +60,8 @@ use prometheus::labels;
 use protobuf::Message;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
-    CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, TransferLeaderLimiter,
-    TransferLeaderSubscriber,
+    CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
+    TransferLeaderLimiter, TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -399,7 +399,6 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
-        let resource_controller = Self::init_resource_controller(&config);
 
         let mut causal_ts_provider = None;
         // Currently, casual ts is only used in cdc.
@@ -418,7 +417,7 @@ impl TikvServer {
             causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
             info!("Causal timestamp provider startup.");
         }
-
+        let mut resource_controller = Self::init_resource_controller(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
@@ -429,6 +428,36 @@ impl TikvServer {
             .unwrap();
 
         init_keyspace_manager(pd_client.clone(), &config.pd);
+        let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
+        if config.resource_control.get_cpu_throttle_enabled()
+            && config.resource_control.cpu_throttle.enable_pd_service_limit
+        {
+            if let Some(read_limiter) = resource_controller.get_read_limiter() {
+                if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
+                    let fetcher = resource_control::ServiceLimitFetcher::start(
+                        pd_client.clone(),
+                        manager,
+                        config.resource_control.to_cpu_throttle_config(),
+                        config.pd.endpoints.clone(),
+                    );
+                    read_limiter.set_service_limit_fetcher(fetcher.clone());
+                    to_stop.push(Box::new(fetcher));
+                    info!(
+                        "[CPU throttle] PD service_limit fetcher started";
+                        "fetch_interval_ms" => config
+                            .resource_control
+                            .cpu_throttle
+                            .pd_service_limit_fetch_interval
+                            .as_millis(),
+                        "override_config" => config.resource_control.cpu_throttle.pd_override_config,
+                    );
+                } else {
+                    warn!("[CPU throttle] PD service_limit fetcher skipped (manager unavailable)");
+                }
+            } else {
+                warn!("[CPU throttle] PD service_limit fetcher skipped (read limiter unavailable)");
+            }
+        }
         // Run check leader in a dedicate thread, because it is time sensitive
         // and crucial to TiCDC replication lag.
         let check_leader_worker = if config.cdc.enable {
@@ -452,7 +481,7 @@ impl TikvServer {
             servers: None,
             region_info_accessor,
             coprocessor_host,
-            to_stop: vec![],
+            to_stop,
             lock_files: vec![],
             concurrency_manager,
             env,
@@ -1751,7 +1780,59 @@ impl TikvServer {
         // Read
         let read_limiter = ReadLimiter::new(config.resource_control.clone());
         resource_controller.set_read_limiter(read_limiter.clone());
-        let read_subscriber = ReadSubscriber::new(read_limiter, config.resource_control.clone());
+        let mut read_subscriber =
+            ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
+
+        // Initialize CPU throttle manager if enabled
+        if config.resource_control.get_cpu_throttle_enabled() {
+            use std::collections::HashMap;
+
+            use resource_control::CpuThrottleConfig;
+
+            let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
+
+            // Calculate global CPU quota using the same formula as subscriber:
+            // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
+            // This ensures baseline alignment between ratio calculation and fair
+            // allocation.
+            let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+            let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
+            let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
+            let global_cpu_us =
+                (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
+
+            // Parse keyspace quotas from config string
+            // Note: parse_keyspace_quotas already converts millicores to us per interval
+            let keyspace_cpu_us: HashMap<u32, u64> = CpuThrottleConfig::parse_keyspace_quotas(
+                &cpu_throttle_config.keyspace_cpu_quotas,
+                cpu_throttle_config.refill_interval_ms,
+            );
+
+            let keyspace_count = keyspace_cpu_us.len();
+
+            // Create CpuThrottleManager with parsed config
+            let cpu_throttle_manager = Arc::new(CpuThrottleManager::new(
+                cpu_throttle_config,
+                global_cpu_us,
+                keyspace_cpu_us,
+            ));
+
+            // Inject into ReadLimiter
+            read_limiter.set_cpu_throttle_manager(cpu_throttle_manager.clone());
+
+            // Inject into ReadSubscriber
+            read_subscriber.set_cpu_throttle_manager(cpu_throttle_manager);
+
+            info!(
+                "[CPU throttle] CPU throttle manager initialized";
+                "global_cpu_us" => global_cpu_us,
+                "cpu_cores" => cpu_cores,
+                "max_read_cpu_ratio" => max_read_cpu_ratio,
+                "refill_interval_ms" => refill_interval_ms,
+                "keyspace_count" => keyspace_count,
+            );
+        }
+
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
@@ -2053,5 +2134,11 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
             .take()
             .unwrap()
             .shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+}
+
+impl Stop for Arc<resource_control::ServiceLimitFetcher> {
+    fn stop(self: Box<Self>) {
+        self.stop_and_join();
     }
 }
