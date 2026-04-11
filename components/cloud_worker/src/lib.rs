@@ -43,6 +43,9 @@ use kvengine::{
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
 };
 use kvproto::metapb::Store;
+use memory_profile::{
+    spawn_auto_dump_observer, MemoryProfileAutoDumpConfig, AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER,
+};
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
@@ -397,6 +400,12 @@ fn start_server(
 
     // try recover task from checkpoint
     load_manager.try_recover_or_clean_tasks_by_checkpoint();
+
+    spawn_auto_dump_observer(
+        AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER,
+        config.memory_profile_auto_dump.clone(),
+        s3fs.clone() as Arc<dyn kvengine::dfs::Dfs>,
+    );
 
     if config.register {
         let remote_compact_url = security_mgr
@@ -825,6 +834,7 @@ pub struct Config {
     pub read_columnar: bool,
 
     pub memory_upper_threshold: AbsoluteOrPercentSize,
+    pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
 
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
@@ -894,6 +904,7 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
+            memory_profile_auto_dump: Default::default(),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
         }
@@ -943,6 +954,7 @@ impl Config {
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
         self.native_br.validate()?;
+        self.memory_profile_auto_dump.validate()?;
         Ok(())
     }
 

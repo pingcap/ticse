@@ -1993,6 +1993,7 @@ dependencies = [
  "lazy_static",
  "load_data",
  "log_wrappers",
+ "memory_profile",
  "moka",
  "native_br",
  "pd_client",
@@ -5112,6 +5113,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59accc507f1338036a0477ef61afdae33cde60840f4dfe481319ce3ad116ddf9"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "memory_profile"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "kvengine",
+ "lazy_static",
+ "prometheus",
+ "serde",
+ "slog",
+ "slog-global",
+ "tempfile",
+ "tikv_alloc",
+ "tikv_util",
+ "tokio",
 ]
 
 [[package]]

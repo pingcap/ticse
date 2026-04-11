@@ -75,6 +75,14 @@ pub trait Dfs: Any + Sync + Send {
 
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
+
+    fn get_prefix(&self) -> String {
+        String::new()
+    }
+
+    async fn put_object(&self, _key: String, _data: Bytes, _file_name: String) -> Result<()> {
+        Err(Error::Other("put_object is unsupported".to_string()))
+    }
 }
 
 const REMOVE_DELAY: Duration = Duration::from_secs(90);

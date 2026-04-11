@@ -1531,6 +1531,20 @@ impl Dfs for S3Fs {
             }
         }
     }
+
+    fn get_prefix(&self) -> String {
+        self.prefix.clone()
+    }
+
+    async fn put_object(
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
+    ) -> crate::dfs::Result<()> {
+        self.put_object_with_options(key, data, file_name, None, None, None)
+            .await
+    }
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
