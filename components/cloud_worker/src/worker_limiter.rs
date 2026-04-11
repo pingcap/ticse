@@ -36,9 +36,6 @@ impl Default for CoprocessorLimiterConfig {
 
 impl CoprocessorLimiterConfig {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.global_concurrency_factor > 10.0 {
-            return Err("global concurrency factor must be less than 10".into());
-        }
         if self.keyspace_concurrency_factor < 0.0 {
             return Err("keyspace concurrency factor must be non-negative".into());
         }
@@ -75,9 +72,6 @@ impl Default for CompactionLimiterConfig {
 
 impl CompactionLimiterConfig {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.global_concurrency_factor > 10.0 {
-            return Err("global concurrency factor must be less than 10".into());
-        }
         if self.max_queue_size == 0 {
             return Err("max queue size must be greater than 0".into());
         }
@@ -107,9 +101,6 @@ impl Default for WriteSstLimiterConfig {
 
 impl WriteSstLimiterConfig {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.global_concurrency_factor > 10.0 {
-            return Err("global concurrency factor must be less than 10".into());
-        }
         if self.max_queue_size == 0 {
             return Err("max queue size must be greater than 0".into());
         }
