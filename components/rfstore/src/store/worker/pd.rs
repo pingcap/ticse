@@ -60,7 +60,7 @@ use tikv_util::{
     codec::bytes::decode_bytes,
     debug, defer, error, info,
     metrics::ThreadInfoStatistics,
-    store::{find_peer, QueryStats},
+    store::QueryStats,
     sys::{SysQuota, disk, thread::StdThreadBuildWrapper},
     thd_name,
     time::{Instant as TiInstant, UnixSecs},
@@ -1818,7 +1818,6 @@ impl PdRunner {
     fn handle_update_safe_ts(&mut self) {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
-        let update_gc_safe_point_in_progress_flag = self.update_gc_safe_point_in_progress.clone();
         let f = async move {
             match pd_client.get_gc_safe_point().await {
                 Ok(ts) => {

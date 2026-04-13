@@ -3,8 +3,8 @@
 use std::{
     iter::FromIterator,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -12,8 +12,10 @@ use std::{
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use futures::executor::block_on;
+use health_controller::HealthController;
 use kvproto::pdpb::RegionHeartbeatResponse;
 use pd_client::{Error, PdClient, PdFuture};
+use resource_control::TransferLeaderLimiter;
 use security::GetSecurityManager;
 use tempfile::TempDir;
 use tikv_util::{box_err, time::Instant};
@@ -22,8 +24,8 @@ use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
 use yatp::task::future;
 
 use crate::{
-    store::{tests::new_test_engines, CpuUtilCollector, Engines, PdRunner, PdTask},
     RaftRouter,
+    store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines},
 };
 
 struct TestPdRunnerSuite {
@@ -46,17 +48,22 @@ impl TestPdRunnerSuite {
             .build_future_pool();
 
         let (engine, temp_dir) = new_test_engines();
+        let rf_store_cfg = Config::default();
 
         let pd_runner = PdRunner::new(
+            &rf_store_cfg,
             1,
             pd_client,
             router,
             pd_worker.scheduler(),
-            Duration::from_secs(1),
             ConcurrencyManager::new(1.into()),
             yatp_pool.remote().clone(),
             engine.kv.clone(),
             CpuUtilCollector::new("test-pd-".into()),
+            TransferLeaderLimiter::new(resource_control::Config::default()),
+            rf_store_cfg.skip_storage_size_metrics_threshold.0,
+            false,
+            HealthController::new(),
         );
 
         pd_worker.start(pd_runner);
@@ -102,7 +109,7 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
             let rx = self.result_rx.clone();
             Box::pin(async move {
                 let mut rx = rx.try_lock().map_err(|e| {
-                    Error::Other(box_err!("failed to lock result rx, get_all_keyspaces_gc_states might be called concurrenty, which in unexpected. err: {:?}", e))
+                    Error::Other(box_err!("failed to lock result rx, get_all_keyspaces_gc_states might be called concurrently, which in unexpected. err: {:?}", e))
                 })?;
                 rx.recv().await.unwrap()
             })
