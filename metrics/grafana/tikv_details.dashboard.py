@@ -1162,6 +1162,60 @@ def gRPC() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title=r"gRPC batch commands duration" + OPTIONAL_QUANTILE_INPUT,
+                description=r"The "
+                + OPTIONAL_QUANTILE_INPUT
+                + r" of the receive_delay / post_send timings of batch commands",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_grpc_batch_commands_duration_seconds",
+                            by_labels=["type"],
+                            is_optional_quantile=True,
+                        ),
+                        legend_format="{{type}}-" + OPTIONAL_QUANTILE_INPUT,
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_grpc_batch_commands_duration_seconds",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}-avg",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="gRPC batch commands request count",
+                description="The incoming/outgoing logical request rate of gRPC batch commands",
+                yaxes=yaxes(left_format=UNITS.REQUESTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_grpc_batch_commands_incoming_request_total",
+                            by_labels=[],
+                        ),
+                        legend_format="incoming",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_grpc_batch_commands_outgoing_request_total",
+                            by_labels=[],
+                        ),
+                        legend_format="outgoing",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="gRPC batch size",
                 description=r"The "
                 + OPTIONAL_QUANTILE_INPUT
