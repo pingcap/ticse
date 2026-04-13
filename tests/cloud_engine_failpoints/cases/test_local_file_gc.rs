@@ -761,7 +761,6 @@ fn test_gc_txn_tmp_metadata_race() {
     let node_id = alloc_node_id();
     let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, cfg| {
         cfg.dfs = dfs_config.clone();
-        cfg.raft_store.enable_inner_key_offset = true;
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(100);
         cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(50);
     })
@@ -838,7 +837,6 @@ fn test_gc_txn_tmp_remove_race() {
     let node_id = alloc_node_id();
     let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, cfg| {
         cfg.dfs = dfs_config.clone();
-        cfg.raft_store.enable_inner_key_offset = true;
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(100);
         cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(50);
     })

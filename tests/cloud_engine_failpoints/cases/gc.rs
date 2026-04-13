@@ -21,10 +21,7 @@ fn test_gc_safe_point_passing_to_compaction() {
         "return",
     )
     .unwrap();
-    let cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
-        conf.raft_store.enable_inner_key_offset = true;
-    })
-    .build();
+    let cluster = ServerClusterBuilder::new(node_ids.clone(), |_, _| {}).build();
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();

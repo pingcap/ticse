@@ -37,8 +37,8 @@ impl Default for GcConfig {
             max_write_bytes_per_sec: ReadableSize(DEFAULT_GC_MAX_WRITE_BYTES_PER_SEC),
             enable_compaction_filter: true,
             compaction_filter_skip_version_check: false,
-            enable_safe_point_v2: false,
-            disable_safe_point_fallback_v1: false,
+            enable_safe_point_v2: true,
+            disable_safe_point_fallback_v1: true,
         }
     }
 }

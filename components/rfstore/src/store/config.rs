@@ -458,12 +458,6 @@ pub struct Config {
     /// next-gen engine.
     pub io_worker_min_write_duration: ReadableDuration,
 
-    /// Enable inner key offset optimization for next-gen engine.
-    /// Used for advanced key encoding and fast lookups.
-    #[doc(hidden)]
-    #[online_config(skip)]
-    pub enable_inner_key_offset: bool,
-
     /// Enable region bucket feature for fine-grained region management.
     /// When true, regions are split into buckets for parallelism and isolation.
     pub enable_region_bucket: bool,
@@ -655,7 +649,6 @@ impl Default for Config {
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
-            enable_inner_key_offset: false,
             enable_region_bucket: false,
             region_bucket_size: ReadableSize::mb(96),
             region_split_keys: SPLIT_SIZE_MB * SPLIT_KEYS_PER_MB,

@@ -42,7 +42,7 @@ pub struct Config {
 
     /// Whether to enable the lightweight backup.
     ///
-    /// Default: false
+    /// Default: true
     pub lightweight_backup: bool,
 
     /// Target file size for wal chunk files.
@@ -157,7 +157,7 @@ impl Default for Config {
             wal_sync_dir: "".to_owned(),
             wal_secondary_dir: "".to_owned(),
             wal_double_write_unhealthy_size: ReadableSize::mb(256),
-            lightweight_backup: false,
+            lightweight_backup: true,
             wal_chunk_target_file_size: ReadableSize::mb(64),
             cli_mode: false,
             disable_compaction: false,
