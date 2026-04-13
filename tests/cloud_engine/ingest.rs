@@ -21,16 +21,25 @@ use crate::{alloc_node_id, i_to_tidb_key, i_to_val};
 const NODES_SIZE: usize = 3;
 
 /// Test cluster context that owns all necessary resources.
-/// Fields are ordered to ensure correct destruction order - later fields drop
-/// first.
+///
+/// The cluster must stop before the mock OSS goes away, otherwise DFS uploads
+/// and tikv-worker background tasks can keep retrying against a closed
+/// endpoint during teardown.
 struct TestCluster {
     // Must be kept alive for the entire test
     _base_dir: TempDir,
-    _oss: ObjectStorageService,
 
     // Cluster and its metadata (public for direct access)
     pub cluster: ServerCluster,
+    _oss: ObjectStorageService,
     pub nodes: Vec<u16>,
+}
+
+impl Drop for TestCluster {
+    fn drop(&mut self) {
+        self.cluster.stop();
+        self._oss.shutdown();
+    }
 }
 
 /// Setup a basic test cluster
@@ -71,8 +80,8 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
 
     TestCluster {
         _base_dir: base_dir,
-        _oss: oss,
         cluster,
+        _oss: oss,
         nodes,
     }
 }

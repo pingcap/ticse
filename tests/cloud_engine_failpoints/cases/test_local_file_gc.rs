@@ -62,6 +62,14 @@ fn count_files_with_ext_in_dirs(dirs: &[PathBuf], ext: &str) -> usize {
     list_files_with_ext_in_dirs(dirs, ext).len()
 }
 
+fn shutdown_dfs_test_cluster(
+    cluster: &mut test_cloud_server::ServerCluster,
+    oss: &mut test_cloud_server::oss::ObjectStorageService,
+) {
+    cluster.stop();
+    oss.shutdown();
+}
+
 // To reproduce https://github.com/tidbcloud/cloud-storage-engine/issues/3281, where file gc
 // mistakenly deletes files that have already been loaded locally but haven't
 // been applied to the kvengine yet.
@@ -260,7 +268,7 @@ fn test_no_mistakenly_delete_txn_files() {
     );
     fail::remove("after_load_local_txn_files");
     write_handle.join().unwrap();
-    oss.shutdown();
+    shutdown_dfs_test_cluster(&mut cluster, &mut oss);
 }
 
 // This test verifies that local file GC takes a snapshot of the filesystem at
@@ -366,7 +374,7 @@ fn test_no_mistakenly_delete_txn_files_when_region_split() {
         "test failed: all txn files were deleted by GC!"
     );
     write_handle.join().unwrap();
-    oss.shutdown();
+    shutdown_dfs_test_cluster(&mut cluster, &mut oss);
 }
 
 // This test verifies that files are protected during node restart when shard
@@ -542,7 +550,7 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
     let txn_count = count_files_with_ext_in_dirs(&txn_dirs, "txn");
     assert_ne!(txn_count, 0, "the number of Txn files should not be 0");
 
-    oss.shutdown();
+    shutdown_dfs_test_cluster(&mut cluster, &mut oss);
 }
 
 // This test verifies that even if a previous change set apply is aborted
@@ -639,7 +647,7 @@ fn test_no_pending_files_leak_when_abort_txn_file_apply() {
         "pending files should be empty after cleanup"
     );
     fail::remove("before_cleanup_unapplied_pending_files");
-    oss.shutdown();
+    shutdown_dfs_test_cluster(&mut cluster, &mut oss);
 }
 
 // Verifies GC tolerates NotFound when tmp SST is renamed to SST during metadata
@@ -817,7 +825,7 @@ fn test_gc_txn_tmp_metadata_race() {
         .expect("writer thread should not panic");
     fail::remove("gc_kv_files_failed");
     assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
-    oss.shutdown();
+    shutdown_dfs_test_cluster(&mut cluster, &mut oss);
 }
 
 // Verifies GC tolerates NotFound when txn tmp files are deleted between
@@ -895,7 +903,7 @@ fn test_gc_txn_tmp_remove_race() {
         .expect("writer thread should not panic");
     fail::remove("gc_kv_files_failed");
     assert!(!gc_failed.load(Ordering::SeqCst), "GC should not fail");
-    oss.shutdown();
+    shutdown_dfs_test_cluster(&mut cluster, &mut oss);
 }
 
 // Verifies GC tolerates NotFound when importer file is deleted before metadata
