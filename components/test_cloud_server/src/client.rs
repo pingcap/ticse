@@ -2741,6 +2741,7 @@ impl ClusterClient {
             LockType::Lock => kvrpcpb::Op::Lock,
             LockType::Delete => kvrpcpb::Op::Del,
             LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
+            LockType::Shared => kvrpcpb::Op::SharedLock,
         };
 
         let mut mvcc_info = self

@@ -614,6 +614,7 @@ impl Applier {
             LockType::Delete => {
                 wb.put(mvcc::WRITE_CF, key, &[], 0, user_meta, commit_ts);
             }
+            LockType::Shared => unreachable!("shared lock apply integration is implemented later"),
         }
         wb.delete(mvcc::LOCK_CF, key, 0);
     }

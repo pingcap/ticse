@@ -371,6 +371,9 @@ impl From<txn_types::Error> for ErrorInner {
                 primary,
                 reason,
             },
+            txn_types::Error(box txn_types::ErrorInner::InvalidOperation(msg)) => {
+                ErrorInner::Other(box_err!("{}", msg))
+            }
         }
     }
 }

@@ -297,6 +297,7 @@ pub enum MutationType {
     Put,
     Delete,
     Lock,
+    SharedLock,
     Insert,
     Other,
 }
@@ -316,6 +317,8 @@ pub enum Mutation {
     Delete(Key, Assertion),
     /// Set a lock on `Key`.
     Lock(Key, Assertion),
+    /// Set a shared lock on `Key`.
+    SharedLock(Key, Assertion),
     /// Put `Value` into `Key` if `Key` does not yet exist.
     ///
     /// Returns `kvrpcpb::KeyError::AlreadyExists` if the key already exists.
@@ -348,6 +351,9 @@ impl Display for Mutation {
             Mutation::Lock(key, assertion) => {
                 write!(f, "Lock key:{:?} assertion:{:?}", key, assertion)
             }
+            Mutation::SharedLock(key, assertion) => {
+                write!(f, "SharedLock key:{:?} assertion:{:?}", key, assertion)
+            }
             Mutation::Insert((key, value), assertion) => write!(
                 f,
                 "Put key:{:?} value:{:?} assertion:{:?}",
@@ -368,6 +374,7 @@ impl Mutation {
             Mutation::Put((ref key, _), _) => key,
             Mutation::Delete(ref key, _) => key,
             Mutation::Lock(ref key, _) => key,
+            Mutation::SharedLock(ref key, _) => key,
             Mutation::Insert((ref key, _), _) => key,
             Mutation::CheckNotExists(ref key, _) => key,
         }
@@ -378,6 +385,7 @@ impl Mutation {
             Mutation::Put(..) => MutationType::Put,
             Mutation::Delete(..) => MutationType::Delete,
             Mutation::Lock(..) => MutationType::Lock,
+            Mutation::SharedLock(..) => MutationType::SharedLock,
             Mutation::Insert(..) => MutationType::Insert,
             _ => MutationType::Other,
         }
@@ -388,6 +396,7 @@ impl Mutation {
             Mutation::Put((key, value), _) => (key, Some(value)),
             Mutation::Delete(key, _) => (key, None),
             Mutation::Lock(key, _) => (key, None),
+            Mutation::SharedLock(key, _) => (key, None),
             Mutation::Insert((key, value), _) => (key, Some(value)),
             Mutation::CheckNotExists(key, _) => (key, None),
         }
@@ -409,6 +418,7 @@ impl Mutation {
             Mutation::Put(_, assertion) => assertion,
             Mutation::Delete(_, assertion) => assertion,
             Mutation::Lock(_, assertion) => assertion,
+            Mutation::SharedLock(_, assertion) => assertion,
             Mutation::Insert(_, assertion) => assertion,
             Mutation::CheckNotExists(_, assertion) => assertion,
         }
@@ -419,6 +429,7 @@ impl Mutation {
             Mutation::Put(_, ref mut assertion) => assertion,
             Mutation::Delete(_, ref mut assertion) => assertion,
             Mutation::Lock(_, ref mut assertion) => assertion,
+            Mutation::SharedLock(_, ref mut assertion) => assertion,
             Mutation::Insert(_, ref mut assertion) => assertion,
             Mutation::CheckNotExists(_, ref mut assertion) => assertion,
         } = assertion;
@@ -437,6 +448,11 @@ impl Mutation {
     /// Creates a Lock mutation with none assertion.
     pub fn make_lock(key: Key) -> Self {
         Mutation::Lock(key, Assertion::None)
+    }
+
+    /// Creates a SharedLock mutation with none assertion.
+    pub fn make_shared_lock(key: Key) -> Self {
+        Mutation::SharedLock(key, Assertion::None)
     }
 
     /// Creates a Insert mutation with none assertion.
@@ -459,6 +475,9 @@ impl From<kvrpcpb::Mutation> for Mutation {
             ),
             kvrpcpb::Op::Del => Mutation::Delete(Key::from_raw(m.get_key()), m.get_assertion()),
             kvrpcpb::Op::Lock => Mutation::Lock(Key::from_raw(m.get_key()), m.get_assertion()),
+            kvrpcpb::Op::SharedLock => {
+                Mutation::SharedLock(Key::from_raw(m.get_key()), m.get_assertion())
+            }
             kvrpcpb::Op::Insert => Mutation::Insert(
                 (Key::from_raw(m.get_key()), m.take_value()),
                 m.get_assertion(),

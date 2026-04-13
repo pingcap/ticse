@@ -17,7 +17,10 @@ use std::io;
 use error_code::{self, ErrorCode, ErrorCodeExt};
 pub use gc_states::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcBarrier, GcState, NULL_KEYSPACE_ID};
 use kvproto::kvrpcpb;
-pub use lock::{Lock, LockType, PessimisticLock};
+pub use lock::{
+    Lock, LockOrSharedLocks, LockType, PessimisticLock, SharedLocks, check_ts_conflict,
+    decode_lock_start_ts, decode_lock_type, parse_lock,
+};
 use thiserror::Error;
 pub use timestamp::{TSO_PHYSICAL_SHIFT_BITS, TimeStamp, TsSet};
 pub use types::{
@@ -52,6 +55,8 @@ pub enum ErrorInner {
         primary: Vec<u8>,
         reason: kvrpcpb::WriteConflictReason,
     },
+    #[error("invalid operation: {0}")]
+    InvalidOperation(String),
 }
 
 impl ErrorInner {
@@ -77,6 +82,7 @@ impl ErrorInner {
                 primary: primary.to_owned(),
                 reason: reason.to_owned(),
             }),
+            ErrorInner::InvalidOperation(msg) => Some(ErrorInner::InvalidOperation(msg.clone())),
         }
     }
 }
@@ -117,6 +123,7 @@ impl ErrorCodeExt for Error {
             ErrorInner::BadFormatWrite => error_code::storage::BAD_FORMAT_WRITE,
             ErrorInner::KeyIsLocked(_) => error_code::storage::KEY_IS_LOCKED,
             ErrorInner::WriteConflict { .. } => error_code::storage::WRITE_CONFLICT,
+            ErrorInner::InvalidOperation(_) => error_code::storage::UNKNOWN,
         }
     }
 }
