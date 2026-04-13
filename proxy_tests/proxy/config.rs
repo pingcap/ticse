@@ -2,8 +2,8 @@
 use clap::{App, Arg};
 use proxy_server::{
     config::{
-        address_proxy_config, memory_limit_for_cf, TIFLASH_DEFAULT_ADVERTISE_LISTENING_ADDR,
-        TIFLASH_DEFAULT_LISTENING_ADDR, TIFLASH_DEFAULT_STATUS_ADDR,
+        TIFLASH_DEFAULT_ADVERTISE_LISTENING_ADDR, TIFLASH_DEFAULT_LISTENING_ADDR,
+        TIFLASH_DEFAULT_STATUS_ADDR, address_proxy_config, memory_limit_for_cf,
     },
     proxy::{gen_proxy_config, gen_tikv_config},
     setup::overwrite_config_with_cmd_args,
@@ -124,6 +124,45 @@ fn test_default_no_config_item() {
     assert_eq!(config.raft_store.evict_cache_on_memory_ratio, 0.1);
     assert_eq!(config.memory_usage_high_water, 0.9);
     assert_eq!(config.server.reject_messages_on_memory_ratio, 0.05);
+    assert_eq!(
+        proxy_server::config::ProxyConfig::default()
+            .ia_meta
+            .gc_meta_interval,
+        ReadableDuration::hours(1)
+    );
+    assert_eq!(
+        proxy_server::config::ProxyConfig::default()
+            .ia_meta
+            .meta_cap,
+        tikv_util::config::AbsoluteOrPercentSize::Percent(10.0)
+    );
+}
+
+#[test]
+fn test_ia_meta_config_item() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    write!(
+        file,
+        "
+[ia-meta]
+gc-meta-interval = \"2d\"
+meta-cap = \"5%\"
+"
+    )
+    .unwrap();
+    let path = file.path();
+    let cpath = Some(path.as_os_str());
+
+    let mut v: Vec<String> = vec![];
+    let proxy_config = gen_proxy_config(&cpath, false, &mut v);
+    assert_eq!(
+        proxy_config.ia_meta.gc_meta_interval,
+        ReadableDuration::days(2)
+    );
+    assert_eq!(
+        proxy_config.ia_meta.meta_cap,
+        tikv_util::config::AbsoluteOrPercentSize::Percent(5.0)
+    );
 }
 
 #[test]
