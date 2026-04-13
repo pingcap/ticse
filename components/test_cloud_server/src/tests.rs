@@ -826,7 +826,6 @@ fn test_tikv_worker_shutdown_with_register_enabled() {
     oss.shutdown();
 }
 
-#[cfg(debug_assertions)]
 #[test]
 fn test_tikv_worker_shutdown_with_inflight_request() {
     test_util::init_log_for_test();
