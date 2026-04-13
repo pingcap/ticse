@@ -2053,11 +2053,13 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail_point!("on_store_pd_heartbeat_tick");
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
     }
 
     fn on_update_gc_safe_point(&mut self) {
+        fail_point!("on_update_gc_safe_point");
         if let Err(e) = self
             .ctx
             .global
@@ -2075,6 +2077,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_local_file_gc(&mut self) {
+        fail_point!("on_local_file_gc");
         if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
             error!("local file gc failed";
                 "store_id" => self.store.id,

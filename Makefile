@@ -510,7 +510,9 @@ test-cloud-engine: pre-test
 
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
-		--test cloud_engine --test cloud_engine_failpoints \
+		--test cloud_engine \
+		--test cloud_engine_failpoints \
+		--test cloud_integrations \
 		--test-threads=4
 
 coverage-report: pre-coverage-report test-with-coverage post-coverage-report
