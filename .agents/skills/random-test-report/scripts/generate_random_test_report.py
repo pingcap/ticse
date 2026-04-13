@@ -633,11 +633,13 @@ def collect_runs(logs_root: Path, since: dt.datetime | None, until: dt.datetime 
 
 
 def summarize_occurrence_paths(occ_paths: list[str]) -> tuple[str, list[str]]:
-    if len(occ_paths) <= 6:
-        return "all occurrences", occ_paths
+    total = len(occ_paths)
+    label = f"{total} occurrence" if total == 1 else f"{total} occurrences"
+    if total <= 6:
+        return label, occ_paths
     omitted_occurrences = len(occ_paths) - 6
     displayed_paths = occ_paths[:3] + [f"<omitted {omitted_occurrences} occurrences>"] + occ_paths[-3:]
-    return "first 3 and last 3 occurrences", displayed_paths
+    return label, displayed_paths
 
 
 def render_report(

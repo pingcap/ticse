@@ -425,7 +425,14 @@ class GenerateRandomTestReportTest(unittest.TestCase):
 
             content = output_path.read_text(encoding="utf-8")
 
+            self.assertIn("- Logs path of 7 occurrences:", content)
             self.assertIn("`<omitted 1 occurrences>`", content)
+
+    def test_summarize_occurrence_paths_uses_total_occurrence_label(self) -> None:
+        label, displayed_paths = report.summarize_occurrence_paths(["error.log:1", "error.log:2"])
+
+        self.assertEqual("2 occurrences", label)
+        self.assertEqual(["error.log:1", "error.log:2"], displayed_paths)
 
 
 if __name__ == "__main__":
