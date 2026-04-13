@@ -125,9 +125,10 @@ fn test_encryption_meta_gen_api() {
         serde_json::from_slice(&body_bytes).expect("Failed to parse API response");
 
     let file_id = response["file_id"].as_u64().expect("file_id should exist");
-    let data_key_id = response["data_key_id"]
-        .as_u64()
-        .expect("data_key_id should exist");
+    assert!(
+        response.get("data_key_id").is_none(),
+        "data_key_id should not be returned by gen-meta"
+    );
     let new_data_key_generated = response["new_data_key_generated"]
         .as_bool()
         .expect("new_data_key_generated should exist");
@@ -137,8 +138,8 @@ fn test_encryption_meta_gen_api() {
     );
 
     info!(
-        "API response: file_id={}, data_key_id={}, new_data_key_generated={}",
-        file_id, data_key_id, new_data_key_generated
+        "API response: file_id={}, new_data_key_generated={}",
+        file_id, new_data_key_generated
     );
 
     // Verify: read the meta from S3
@@ -174,15 +175,10 @@ fn test_encryption_meta_gen_api() {
         file_id,
         "current epoch file_id should match"
     );
-    assert_eq!(
-        loaded_meta.get_current().data_key_id as u64,
-        data_key_id,
-        "current epoch data_key_id should match"
-    );
     assert!(
         loaded_meta
             .get_data_keys()
-            .contains_key(&(data_key_id as u32)),
+            .contains_key(&loaded_meta.get_current().get_data_key_id()),
         "data_keys should contain the new key"
     );
     assert!(
@@ -324,9 +320,10 @@ fn test_sync_latest_encryption_meta_api() {
     let next_file_id = gen_response["file_id"]
         .as_u64()
         .expect("file_id should exist");
-    let next_data_key_id = gen_response["data_key_id"]
-        .as_u64()
-        .expect("data_key_id should exist");
+    assert!(
+        gen_response.get("data_key_id").is_none(),
+        "data_key_id should not be returned by gen-meta"
+    );
     let new_data_key_generated = gen_response["new_data_key_generated"]
         .as_bool()
         .expect("new_data_key_generated should exist");
@@ -337,10 +334,6 @@ fn test_sync_latest_encryption_meta_api() {
     assert!(
         next_file_id > current_file_id,
         "next_file_id should be newer than current_file_id"
-    );
-    assert_ne!(
-        next_data_key_id as u32, current_data_key_id,
-        "data key should be rotated"
     );
 
     // Read new encryption meta from S3 for later verification.
@@ -358,6 +351,20 @@ fn test_sync_latest_encryption_meta_api() {
         .get_runtime()
         .block_on(s3_fs.read_file(next_file_id, opts))
         .expect("Failed to read new encryption meta from S3");
+    let mut new_meta = EncryptionMeta::default();
+    new_meta
+        .merge_from_bytes(&new_meta_bytes)
+        .expect("Failed to parse new encryption meta");
+    let next_data_key_id = new_meta.get_current().get_data_key_id() as u64;
+    assert_eq!(
+        new_meta.get_current().get_file_id(),
+        next_file_id,
+        "new meta current file_id should match"
+    );
+    assert_ne!(
+        next_data_key_id as u32, current_data_key_id,
+        "data key should be rotated"
+    );
 
     // Step 2: Call `/encryption/sync-latest` to apply the new meta through
     // raftstore.
@@ -561,9 +568,10 @@ fn test_sync_latest_encryption_meta_initial_enable_cmek() {
     let next_file_id = gen_response["file_id"]
         .as_u64()
         .expect("file_id should exist");
-    let next_data_key_id = gen_response["data_key_id"]
-        .as_u64()
-        .expect("data_key_id should exist");
+    assert!(
+        gen_response.get("data_key_id").is_none(),
+        "data_key_id should not be returned by gen-meta"
+    );
 
     // Read new encryption meta from S3 for verification.
     let s3_fs = kvengine::dfs::S3Fs::new(
@@ -580,6 +588,16 @@ fn test_sync_latest_encryption_meta_initial_enable_cmek() {
         .get_runtime()
         .block_on(s3_fs.read_file(next_file_id, opts))
         .expect("Failed to read new encryption meta from S3");
+    let mut new_meta = EncryptionMeta::default();
+    new_meta
+        .merge_from_bytes(&new_meta_bytes)
+        .expect("Failed to parse new encryption meta");
+    let next_data_key_id = new_meta.get_current().get_data_key_id() as u64;
+    assert_eq!(
+        new_meta.get_current().get_file_id(),
+        next_file_id,
+        "new meta current file_id should match"
+    );
 
     // Step 2: Call `/encryption/sync-latest` to apply the new meta through
     // raftstore.
