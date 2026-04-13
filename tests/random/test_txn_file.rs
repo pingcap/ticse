@@ -106,7 +106,7 @@ pub(crate) fn spawn_txn_file_write(
                         .unwrap()
                 } else {
                     client
-                        .try_del_kv(
+                        .try_del_keys_with_txn(
                             i..(i + 10),
                             gen_key,
                             MutateOptions {
@@ -117,6 +117,7 @@ pub(crate) fn spawn_txn_file_write(
                                 write_method: TxnWriteMethod::FileBased,
                                 ..Default::default()
                             },
+                            is_pessimistic,
                         )
                         .unwrap()
                 }

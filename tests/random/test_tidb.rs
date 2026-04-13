@@ -1093,7 +1093,6 @@ pub(crate) struct Switches {
     pub unique_workload_switch_on: bool,
     pub unique_ddl_switch_on: bool,
     pub global_use_txn_file: bool,
-    pub _txn_file_pessimistic: bool,
     pub restart_tso_svc: bool,
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
@@ -1132,7 +1131,6 @@ impl Switches {
 
         let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
-        let txn_file_pessimistic = env_switch_opt("TXN_FILE_PESSIMISTIC", 0);
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
@@ -1164,7 +1162,6 @@ impl Switches {
             unique_workload_switch_on,
             unique_ddl_switch_on,
             global_use_txn_file,
-            _txn_file_pessimistic: txn_file_pessimistic,
             restart_tso_svc,
             async_commit_switch_on,
             ia_table_ratio,
