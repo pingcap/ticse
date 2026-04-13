@@ -85,7 +85,7 @@ pub(crate) fn new_test_engines() -> (Engines, TempDir) {
     let engines = Engines::new(kvengine, rf_engine, tikv_util::mpsc::unbounded(), None);
 
     let region = initial_region(1, 1, 1);
-    prepare_bootstrap_cluster(&engines, &region).unwrap();
+    prepare_bootstrap_cluster(&engines, &region, 1).unwrap();
 
     (engines, tmp_dir)
 }

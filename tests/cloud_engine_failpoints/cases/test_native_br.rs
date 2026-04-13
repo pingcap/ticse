@@ -786,7 +786,6 @@ fn test_backup_pessimistic_lock() {
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
-        conf.raft_store.allow_remove_leader = true;
     });
     cluster.wait_region_replicated_ext(&[], 2, true);
 
