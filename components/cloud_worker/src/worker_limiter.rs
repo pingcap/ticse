@@ -153,11 +153,21 @@ pub struct Permit {
     _keyspace_permit: OwnedSemaphorePermit,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(crate) struct WorkerLimiterStatusSnapshot {
+    pub pending_tasks: i64,
+    pub running_tasks: i64,
+    pub max_running_tasks: i64,
+    pub permit_wait_sum_us_total: u64,
+    pub permit_wait_count_total: u64,
+}
+
 #[derive(Clone)]
 pub(crate) struct WorkerLimiter {
     keyspace_concurrency_factor: f64,
     wait_timeout: Duration,
     max_queue_size: u64,
+    global_concurrency_limit: usize,
 
     global_semaphore: Arc<Semaphore>,
     keyspace_semaphores: Arc<DashMap<u32, Arc<Semaphore>>>,
@@ -188,6 +198,7 @@ impl WorkerLimiter {
             keyspace_concurrency_factor,
             wait_timeout,
             max_queue_size,
+            global_concurrency_limit: global_concurrency,
             global_semaphore,
             keyspace_semaphores: Arc::new(DashMap::new()),
             vector_index_semaphore,
@@ -246,9 +257,10 @@ impl WorkerLimiter {
         let _keyspace_permit = semaphore.acquire_owned().await.unwrap();
         let global_semaphore = self.global_semaphore.clone();
         let _global_permit = global_semaphore.acquire_owned().await.unwrap();
+        let wait_duration = wait_start.saturating_elapsed();
         WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM
             .with_label_values(&[self.worker_type.as_str()])
-            .observe(wait_start.saturating_elapsed().as_secs_f64());
+            .observe(wait_duration.as_secs_f64());
         Some(Permit {
             _global_permit,
             _keyspace_permit,
@@ -257,6 +269,34 @@ impl WorkerLimiter {
 
     pub fn wait_timeout(&self) -> Duration {
         self.wait_timeout
+    }
+
+    pub(crate) fn status_snapshot(&self) -> WorkerLimiterStatusSnapshot {
+        let available_global_permits = self.global_semaphore.available_permits() as i64;
+        let max_running_tasks = self.global_concurrency_limit as i64;
+        // `global_semaphore` is created with exactly `global_concurrency_limit` permits
+        // and we do not add permits dynamically.
+        debug_assert!(available_global_permits <= max_running_tasks);
+        let pending_tasks = self.waiting_count.load(Ordering::Relaxed).max(0);
+        let permit_wait_histogram =
+            WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM.with_label_values(&[self.worker_type.as_str()]);
+        let permit_wait_sum_secs_total = permit_wait_histogram.get_sample_sum();
+        let permit_wait_sum_us_total = if permit_wait_sum_secs_total.is_finite()
+            && permit_wait_sum_secs_total.is_sign_positive()
+        {
+            let sum_us_total = permit_wait_sum_secs_total * 1_000_000.0;
+            sum_us_total.min(u64::MAX as f64) as u64
+        } else {
+            0
+        };
+        let permit_wait_count_total = permit_wait_histogram.get_sample_count();
+        WorkerLimiterStatusSnapshot {
+            pending_tasks,
+            running_tasks: max_running_tasks.saturating_sub(available_global_permits),
+            max_running_tasks,
+            permit_wait_sum_us_total,
+            permit_wait_count_total,
+        }
     }
 
     pub(crate) fn try_acquire_vector_index_permit(
@@ -352,6 +392,45 @@ mod tests {
 
         // Test write_sst limiter
         test_limiter_concurrency(&write_sst_limiter, &runtime);
+    }
+
+    #[test]
+    fn test_coprocessor_limiter_status_snapshot() {
+        let limiter = WorkerLimiter::new(
+            6.0,
+            2.0,
+            1.0,
+            Duration::from_secs(u64::MAX),
+            i64::MAX as u64,
+            WorkerType::Coprocessor,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let initial = limiter.status_snapshot();
+        assert_eq!(initial.pending_tasks, 0);
+        assert_eq!(initial.running_tasks, 0);
+        let initial_permit_wait_count = initial.permit_wait_count_total;
+        assert_eq!(
+            initial.max_running_tasks,
+            limiter.global_concurrency_limit as i64
+        );
+
+        let permit = runtime.block_on(limiter.acquire_permit(7)).unwrap();
+        let in_flight = limiter.status_snapshot();
+        assert_eq!(in_flight.pending_tasks, 0);
+        assert_eq!(in_flight.running_tasks, 1);
+        assert!(in_flight.permit_wait_count_total > initial_permit_wait_count);
+        assert_eq!(
+            in_flight.max_running_tasks,
+            limiter.global_concurrency_limit as i64
+        );
+        drop(permit);
+
+        let drained = limiter.status_snapshot();
+        assert_eq!(drained.running_tasks, 0);
     }
 
     fn test_limiter_concurrency(worker_limiter: &WorkerLimiter, runtime: &tokio::runtime::Runtime) {
