@@ -2,6 +2,7 @@
 
 // #[PerformanceCriticalPath]
 use kvproto::kvrpcpb::ExtraOp;
+use resource_metering::record_network_out_bytes;
 use tikv_kv::Modify;
 use txn_types::{Key, OldValues, ReqType, TimeStamp, TxnExtra, insert_old_value_if_resolved};
 
@@ -73,10 +74,10 @@ impl CommandExt for AcquirePessimisticLock {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
-        if self.allow_lock_with_conflict && self.keys.len() > 1 {
-            // Currently multiple keys with `allow_lock_with_conflict` set is not supported.
+        if self.allow_lock_with_conflict {
+            // Fair locking (allow_lock_with_conflict) is not supported on cloud-engine.
             return Err(Error::from(ErrorInner::Other(box_err!(
-                "multiple keys in a single request with allowed_lock_with_conflict set is not allowed"
+                "allow_lock_with_conflict is not supported on cloud-engine"
             ))));
         }
 
@@ -171,6 +172,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
 
         let rows = if res.is_ok() { total_keys } else { 0 };
 
+        record_network_out_bytes(res.as_ref().map_or(0, |v| v.estimate_resp_size()));
         let pr = ProcessResult::PessimisticLockRes { res };
 
         // Probe hook for old_value testing (always compiled for test package)

@@ -358,6 +358,7 @@ mod tests {
             let raft_id = unified.get(InspectFactor::RaftDisk).get_last_tick_id();
             let raft_dur = InspectDuration {
                 wait_duration: None,
+                process_wait_duration: None,
                 process_duration: Some(Duration::from_secs(1)),
             };
             unified.record_disk(raft_id, InspectFactor::RaftDisk, &raft_dur, true);
@@ -366,6 +367,7 @@ mod tests {
             let kv_id = unified.get(InspectFactor::KvDisk).get_last_tick_id();
             let kv_dur = InspectDuration {
                 wait_duration: None,
+                process_wait_duration: None,
                 process_duration: Some(Duration::from_millis(100)),
             };
             unified.record_disk(kv_id, InspectFactor::KvDisk, &kv_dur, true);
@@ -394,6 +396,7 @@ mod tests {
             let kv_id = unified_b.get(InspectFactor::KvDisk).get_last_tick_id();
             let kv_dur = InspectDuration {
                 wait_duration: None,
+                process_wait_duration: None,
                 process_duration: Some(Duration::from_secs(1)),
             };
             unified_b.record_disk(kv_id, InspectFactor::KvDisk, &kv_dur, true);
@@ -402,6 +405,7 @@ mod tests {
             let raft_id = unified_b.get(InspectFactor::RaftDisk).get_last_tick_id();
             let raft_dur = InspectDuration {
                 wait_duration: None,
+                process_wait_duration: None,
                 process_duration: Some(Duration::from_millis(100)),
             };
             unified_b.record_disk(raft_id, InspectFactor::RaftDisk, &raft_dur, true);

@@ -263,6 +263,7 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_ia_kv_size: Option<u64>,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
 }
@@ -847,6 +848,7 @@ impl Peer {
         PdRunner::set_storage_size_metric(
             self.region().get_id(),
             ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+            None,
             None,
             None,
             self.get_store()
@@ -1598,7 +1600,7 @@ impl Peer {
                     // A more recent read may happen on the old leader. So max ts should
                     // be updated after a peer becomes leader.
                     self.require_updating_max_ts(&ctx.global.pd_scheduler);
-                    self.heartbeat_pd(ctx);
+                    self.heartbeat_pd(ctx, true);
                 }
                 StateRole::Follower => {
                     if self.busy_on_apply.is_none() {
@@ -1612,6 +1614,7 @@ impl Peer {
                     PdRunner::set_storage_size_metric(
                         self.region().get_id(),
                         ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+                        None,
                         None,
                         None,
                         self.get_store()
@@ -1704,12 +1707,12 @@ impl Peer {
         None
     }
 
-    pub fn update_buckets(&mut self, ctx: &RaftContext) {
+    pub fn update_buckets(&mut self, ctx: &RaftContext) -> bool {
         if !ctx.cfg.enable_region_bucket {
-            return;
+            return false;
         }
         if !self.has_applied_to_current_term() {
-            return;
+            return false;
         }
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
             // Update the buckets whenever the shard meta sequence change, so the bucket
@@ -1718,7 +1721,7 @@ impl Peer {
             if meta_sequence == self.last_bucket_update_meta_sequence {
                 debug!("{} update_buckets:skip", self.tag();
                     "last_bucket_update_meta_sequence" => self.last_bucket_update_meta_sequence);
-                return;
+                return false;
             }
             self.last_bucket_update_meta_sequence = meta_sequence;
             let origin_bucket_size = ctx.cfg.region_bucket_size.0;
@@ -1750,7 +1753,7 @@ impl Peer {
                 if old_buckets.meta.keys == bucket_keys {
                     // Skip update if the keys are same.
                     info!("{} skip update buckets for same keys", self.tag());
-                    return;
+                    return false;
                 }
             }
             let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
@@ -1781,11 +1784,15 @@ impl Peer {
                 RegionChangeEvent::UpdateBuckets(bucket_meta),
                 self.get_role(),
             );
+            return true;
         }
+        false
     }
 
-    pub fn heartbeat_pd(&mut self, ctx: &RaftContext) {
-        self.update_buckets(ctx);
+    pub fn heartbeat_pd(&mut self, ctx: &RaftContext, enable_update_buckets: bool) {
+        if enable_update_buckets {
+            self.update_buckets(ctx);
+        }
         let bucket_stat = self.buckets.as_mut().map(|buckets| {
             let stats =
                 std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));
@@ -1824,6 +1831,7 @@ impl Peer {
             approximate_size: self.peer_stat.approximate_size,
             approximate_keys,
             approximate_kv_size: self.peer_stat.approximate_kv_size,
+            approximate_ia_kv_size: self.peer_stat.approximate_ia_kv_size,
             approximate_columnar_size: self.peer_stat.approximate_columnar_size,
             approximate_columnar_kv_size: self.peer_stat.approximate_columnar_kv_size,
             replication_status: None,
@@ -2013,7 +2021,7 @@ impl Peer {
 
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
-                self.heartbeat_pd(ctx)
+                self.heartbeat_pd(ctx, true)
             }
         }
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
@@ -2244,6 +2252,28 @@ pub enum RejectedReason {
     PreprocessError,
 }
 
+#[derive(Clone, Copy)]
+pub enum PreprocessScene<'a> {
+    /// Normal online preprocessing in raftstore.
+    Online {
+        kv: &'a kvengine::Engine,
+        router: &'a RaftRouter,
+    },
+    /// Offline preprocessing for native BR keyspace restore.
+    ///
+    /// This scene replays committed raft logs only to rebuild metadata for the
+    /// backup-side restore flow. It must reject `restore_shard`, because that
+    /// log does not carry a timestamp and cannot be ordered safely across the
+    /// later `truncate_ts` boundary.
+    Restore,
+    /// Offline replay of committed raft logs inside merged-engine.
+    ///
+    /// This scene reuses rfstore preprocessing without running the full online
+    /// apply path. The optional router is used by merged-engine sync paths that
+    /// need peer-style routing for prepared messages.
+    MergedEngine { router: Option<&'a RaftRouter> },
+}
+
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
     /// `preprocess_committed_entry` would process entries from applied index
@@ -2424,14 +2454,39 @@ impl PreprocessRef<'_> {
                 );
             }
         }
-        if let Some(kv) = ctx.kv {
-            // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
+        if let Some(kv) = ctx.kv() {
+            // Offline replay does not need `meta_committed`.
             kv.meta_committed(&cs, rejected.is_some());
         }
         if let Some(rejected) = rejected {
             return rejected;
         }
         if cs.has_restore_shard() {
+            match ctx.scene {
+                PreprocessScene::Restore => {
+                    warn!(
+                        "{} preprocess_change_set: reject restore_shard", tag;
+                        "log_index" => entry.index, "log_term" => entry.term,
+                    );
+                    return PreprocessResult::Rejected {
+                        reason: RejectedReason::PreprocessError,
+                        report_err: Some(Error::PreprocessRestoreShardRejected {
+                            region_id,
+                            log_index: entry.index,
+                            log_term: entry.term,
+                        }),
+                    };
+                }
+                PreprocessScene::MergedEngine { .. } => {
+                    // Note for CDC: `restore_shard` can not be captured and replicated to
+                    // downstream. Upstream & downstream will be inconsistent.
+                    warn!("{} preprocess_change_set: merged-engine replay restore_shard", tag;
+                        "log_index" => entry.index,
+                        "log_term" => entry.term,
+                    );
+                }
+                PreprocessScene::Online { .. } => {}
+            }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
         let shard_meta = self.mut_shard_meta();
@@ -2515,7 +2570,7 @@ impl PreprocessRef<'_> {
 
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
-        if let Some(en) = ctx.kv {
+        if let Some(en) = ctx.kv() {
             let master_key = en.get_master_key();
             let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
@@ -2697,7 +2752,7 @@ impl PreprocessRef<'_> {
         *self.preprocessed_region = Some(new_region.clone());
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
-        if let Some(en) = ctx.kv {
+        if let Some(en) = ctx.kv() {
             let master_key = en.get_master_key();
             let encryption_key = new_meta
                 .get_property(ENCRYPTION_KEY)
@@ -2937,11 +2992,10 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        if ctx.kv.is_none() {
-            // kv is none in restore, we don't need to load txn file.
+        let Some(kv) = ctx.kv() else {
+            // kv is none, we don't need to load txn file.
             return Ok(());
-        }
-        let kv = ctx.kv.unwrap();
+        };
         let chunk_manager = kv.get_txn_chunk_manager();
         #[allow(unused_mut)] // Make clippy happy when failpoint disabled
         let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
@@ -4054,7 +4108,7 @@ impl Peer {
             req.write_to_vec(buf)?;
             let mut data =
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
-            data.put_u32(encryption_key.current_ver);
+            data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
             data
         } else {
@@ -4797,10 +4851,7 @@ pub struct PreprocessContext<'a> {
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
     pub destroying: &'a mut std::collections::HashSet<u64>,
-
-    // Following fields are `None` for restore scenario.
-    pub kv: Option<&'a kvengine::Engine>,
-    pub router: Option<&'a RaftRouter>,
+    pub scene: PreprocessScene<'a>,
 }
 
 impl<'a> PreprocessContext<'a> {
@@ -4813,8 +4864,27 @@ impl<'a> PreprocessContext<'a> {
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
             destroying: &mut raft_ctx.global.destroying,
-            kv: Some(&raft_ctx.global.engines.kv),
-            router: Some(&raft_ctx.global.router),
+            scene: PreprocessScene::Online {
+                kv: &raft_ctx.global.engines.kv,
+                router: &raft_ctx.global.router,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn kv(&self) -> Option<&'a kvengine::Engine> {
+        match &self.scene {
+            PreprocessScene::Online { kv, .. } => Some(*kv),
+            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn router(&self) -> Option<&'a RaftRouter> {
+        match &self.scene {
+            PreprocessScene::Online { router, .. } => Some(*router),
+            PreprocessScene::Restore => None,
+            PreprocessScene::MergedEngine { router } => *router,
         }
     }
 

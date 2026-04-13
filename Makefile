@@ -48,24 +48,11 @@ ROCKSDB_SYS_PORTABLE ?= 1
 # Frame pointer is enabled by default. The purpose is to provide stable and
 # reliable stack backtraces (for CPU Profiling).
 #
-# If you want to disable frame-pointer, please manually set the environment
-# variable `TIKV_FRAME_POINTER=0 make` (This will fallback to `libunwind`
-# based stack backtrace.).
-#
 # Note that enabling frame-pointer means that the Rust standard library will
 # be recompiled.
-ifndef TIKV_FRAME_POINTER
-	ifneq ($(shell uname -s),Darwin)
-		export TIKV_FRAME_POINTER=1
-	endif
-endif
-
-ifeq ($(TIKV_FRAME_POINTER),1)
 export RUSTFLAGS := $(RUSTFLAGS) -Cforce-frame-pointers=yes
 export CFLAGS := $(CFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 export CXXFLAGS := $(CXXFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
-ENABLE_FEATURES += pprof-fp
-endif
 
 # Pick an allocator
 ifeq ($(TCMALLOC),1)
@@ -279,9 +266,9 @@ fail_release:
 dist_release:
 	make build_dist_release
 	@mkdir -p ${BIN_PATH}
-	@cp -f ${CARGO_TARGET_DIR}/release/tikv-ctl ${CARGO_TARGET_DIR}/release/tikv-server ${BIN_PATH}/
+	@cp -f ${CARGO_TARGET_DIR}/release/cse-ctl ${CARGO_TARGET_DIR}/release/tikv-server ${BIN_PATH}/
 ifeq ($(shell uname),Linux) # Macs binary isn't elf format
-	@python scripts/check-bins.py --features "${ENABLE_FEATURES}" --check-release ${BIN_PATH}/tikv-ctl ${BIN_PATH}/tikv-server
+	@python scripts/check-bins.py --features "${ENABLE_FEATURES}" --check-release ${BIN_PATH}/cse-ctl ${BIN_PATH}/tikv-server
 endif
 
 # Build with release flag as if it were for distribution, but without
@@ -294,7 +281,7 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	# FIXME: Currently errors with `Couldn't find DIE referenced by DW_AT_abstract_origin`
 	# dwz ${CARGO_TARGET_DIR}/release/tikv-server
 	# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
-	# dwz ${CARGO_TARGET_DIR}/release/tikv-ctl
+	# dwz ${CARGO_TARGET_DIR}/release/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-server
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-worker
@@ -314,7 +301,7 @@ dist_tarballs: docker
 	docker create --name tikv-binary-extraction-dummy pingcap/tikv
 	mkdir -p dist bin
 	docker cp tikv-binary-extraction-dummy:/tikv-server bin/tikv-server
-	docker cp tikv-binary-extraction-dummy:/tikv-ctl bin/tikv-ctl
+	docker cp tikv-binary-extraction-dummy:/cse-ctl bin/cse-ctl
 	tar -czf dist/tikv.tar.gz bin/*
 	docker save pingcap/tikv | gzip > dist/tikv-docker.tar.gz
 	docker rm tikv-binary-extraction-dummy
@@ -400,6 +387,7 @@ clippy: pre-clippy
 	# @./scripts/check-dashboards
 	@./scripts/check-docker-build
 	@./scripts/check-license
+	@./scripts/check-workspace-hack
 	@./scripts/clippy-all
 
 pre-audit:
@@ -425,12 +413,12 @@ fuzz:
 ## Special targets
 ## ---------------
 
-# A special target for building just the tikv-ctl binary and release mode and copying it
+# A special target for building just the cse-ctl binary and release mode and copying it
 # into BIN_PATH. It's not clear who uses this for what. If you know please document it.
 ctl:
-	cargo build --release --no-default-features --features "${ENABLE_FEATURES}" --bin tikv-ctl
+	cargo build --release --no-default-features --features "${ENABLE_FEATURES}" --bin cse-ctl
 	@mkdir -p ${BIN_PATH}
-	@cp -f ${CARGO_TARGET_DIR}/release/tikv-ctl ${BIN_PATH}/
+	@cp -f ${CARGO_TARGET_DIR}/release/cse-ctl ${BIN_PATH}/
 
 # Actually use make to track dependencies! This saves half a second.
 error_code_files := $(shell find $(PROJECT_DIR)/components/error_code/ -type f )
@@ -473,7 +461,7 @@ x-build-dist: export X_CARGO_FEATURES=${ENABLE_FEATURES}
 x-build-dist: export X_CARGO_RELEASE=1
 x-build-dist: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
 x-build-dist: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
-x-build-dist: export X_PACKAGE=tikv-server tikv-ctl cse-ctl tikv-worker
+x-build-dist: export X_PACKAGE=tikv-server cse-ctl tikv-worker
 x-build-dist:
 	bash scripts/run-cargo.sh
 
@@ -487,22 +475,17 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	# FIXME: Currently errors with `Couldn't find DIE referenced by DW_AT_abstract_origin`
 	# dwz ${CARGO_TARGET_DIR}/debug/tikv-server
 	# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
-	# dwz ${CARGO_TARGET_DIR}/debug/tikv-ctl
+	# dwz ${CARGO_TARGET_DIR}/debug/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-server
-	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-ctl
+	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/cse-ctl
 endif
 
-ifeq ($(TIKV_FRAME_POINTER),1)
-x-build-dist-debug: ENABLE_FEATURES += pprof-fp
-else
-x-build-dist-debug: ENABLE_FEATURES += pprof-dwarf
-endif
 x-build-dist-debug: export X_CARGO_CMD=build
 x-build-dist-debug: export X_CARGO_FEATURES=${ENABLE_FEATURES}
 x-build-dist-debug: export X_CARGO_RELEASE=0
 x-build-dist-debug: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
 x-build-dist-debug: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
-x-build-dist-debug: export X_PACKAGE=tikv-server tikv-ctl cse-ctl tikv-worker
+x-build-dist-debug: export X_PACKAGE=tikv-server cse-ctl tikv-worker
 x-build-dist-debug:
 	bash scripts/run-cargo.sh
 
@@ -527,9 +510,10 @@ test-cloud-engine: pre-test
 
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
-		--test cloud_engine --test cloud_engine_failpoints \
-		--test-threads=4 \
-		--features jemalloc
+		--test cloud_engine \
+		--test cloud_engine_failpoints \
+		--test cloud_integrations \
+		--test-threads=4
 
 coverage-report: pre-coverage-report test-with-coverage post-coverage-report
 
@@ -545,12 +529,10 @@ test-with-coverage: pre-test
 	cargo llvm-cov nextest -P ci -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
 		--test-threads=4 \
-		--features jemalloc \
 		--no-report
 	LOG_FILE=$(CURDIR)/random_test.log \
 		cargo llvm-cov test -p tests \
 		--test random test_random_all \
-		--features jemalloc \
 		--no-report
 
 COVERAGE_OUTPUT_DIR ?= coverage

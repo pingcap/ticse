@@ -80,7 +80,7 @@ use crate::{
     load_data::LoadDataManager,
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
-    remote_cop::RemoteCopServer,
+    remote_cop::{BlackListConfigWithReqTypes, RemoteCopServer},
     txn_chunk::TxnChunkHandler,
     worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
@@ -909,6 +909,7 @@ pub struct Config {
     pub replication_worker: ReplicationWorkerConfig,
     pub memory: MemoryConfig,
     pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
+    pub black_list: BlackListConfigWithReqTypes,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -955,6 +956,7 @@ impl Default for Config {
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
             memory_profile_auto_dump: Default::default(),
+            black_list: BlackListConfigWithReqTypes::default(),
         }
     }
 }
@@ -1023,6 +1025,8 @@ struct ServiceHandles {
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::sys::SysQuota;
+
     use super::*;
 
     #[test]
@@ -1044,5 +1048,19 @@ mod tests {
 
         // Reset for other tests.
         log_wrappers::set_redact_info_log(false);
+    }
+
+    #[test]
+    fn test_cop_cache_size_default() {
+        let cfg = Config::default();
+        let total_mem = SysQuota::memory_limit_in_bytes();
+        assert_eq!(cfg.cop_block_cache_size, ReadableSize(total_mem * 2 / 10));
+    }
+
+    #[test]
+    fn test_cop_cache_size_override() {
+        let toml = r#"cop-block-cache-size = "1GiB""#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
     }
 }

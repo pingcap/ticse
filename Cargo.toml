@@ -12,7 +12,7 @@ edition = "2018"
 publish = false
 
 [features]
-default = []
+default = ["jemalloc", "portable", "mem-profiling", "failpoints"]
 tcmalloc = ["tikv_alloc/tcmalloc"]
 jemalloc = ["tikv_alloc/jemalloc", "engine_rocks/jemalloc"]
 mimalloc = ["tikv_alloc/mimalloc"]
@@ -32,7 +32,6 @@ cloud-azure = ["encryption_export/cloud-azure", "sst_importer/cloud-azure"]
 testexport = ["raftstore/testexport", "api_version/testexport"]
 cloud-storage-grpc = ["sst_importer/cloud-storage-grpc"]
 cloud-storage-dylib = ["sst_importer/cloud-storage-dylib"]
-pprof-fp = ["pprof/frame-pointer"]
 
 # Usage: set environment variable RUST_LOG (e.g, export RUST_LOG="info,raft=debug")
 # Ref: https://docs.rs/env_logger/latest/env_logger/#enabling-logging
@@ -50,120 +49,109 @@ debug-trace-txn-tasks = []
 name = "tikv"
 
 [dependencies]
-anyhow = "1.0"
+anyhow = { workspace = true }
 api_version = { workspace = true }
-async-stream = "0.2"
-async-trait = "0.1"
-backtrace = "0.3"
-bincode = "1.3"
-byteorder = "1.2"
-bytes = "1.1"
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+backtrace = { workspace = true }
+bincode = { workspace = true }
+byteorder = { workspace = true }
+bytes = { workspace = true }
 case_macros = { workspace = true }
-chrono = "0.4"
+causal_ts = { workspace = true }
+chrono = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
-crc32fast = "1.2"
-crc64fast = "0.1"
+crc32fast = { workspace = true }
+crc64fast = { workspace = true }
 crossbeam = { workspace = true }
-dashmap = "5"
+dashmap = { workspace = true }
 encryption_export = { workspace = true }
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
-fail = "0.5"
-farmhash = "1.1.5"
+fail = { workspace = true }
+farmhash = { workspace = true }
 file_system = { workspace = true }
-flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
-futures = { version = "0.3", features = ["thread-pool", "compat"] }
-futures-executor = "0.3.1"
-futures-timer = "3.0"
-futures-util = { version = "0.3.1", default-features = false, features = [
-    "io",
-    "async-await",
-] }
-fxhash = "0.2.1"
-getset = "0.1"
+flate2 = { workspace = true }
+futures = { workspace = true }
+futures-executor = { workspace = true }
+futures-timer = { workspace = true }
+futures-util = { workspace = true }
+fxhash = { workspace = true }
+getset = { workspace = true }
 grpcio = { workspace = true }
 grpcio-health = { workspace = true }
 health_controller = { workspace = true }
-hex = "0.4"
-http = "0"
-hyper = { version = "0.14", features = ["full"] }
-hyper-rustls = "0.24.2"
-hyper-tls = "0.5"
+hex = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-tls = { workspace = true }
 into_other = { workspace = true }
-itertools = "0.10"
-keyed_priority_queue = "0.4"
+itertools = { workspace = true }
+keyed_priority_queue = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
-lazy_static = "1.3"
-libc = "0.2"
-libloading = "0.7"
-log = { version = "0.4", features = [
-    "max_level_trace",
-    "release_max_level_debug",
-] }
+lazy_static = { workspace = true }
+libc = { workspace = true }
+libloading = { workspace = true }
+log = { workspace = true }
 log_wrappers = { workspace = true }
-match-template = "0.0.1"
-maybe-async = { workspace = true, features = ["is_sync", "is_async"] }
+match-template = { workspace = true }
+maybe-async = { workspace = true }
 memory_profile = { workspace = true }
 memory_trace_macros = { workspace = true }
-mime = "0.3.13"
-more-asserts = "0.2"
-mur3 = "0.1"
+mime = { workspace = true }
+more-asserts = { workspace = true }
+mur3 = { workspace = true }
 nom = { version = "5.1.0", default-features = false, features = ["std"] }
-notify = "4"
-num-traits = "0.2.14"
-num_cpus = "1"
+notify = { workspace = true }
+num-traits = { workspace = true }
+num_cpus = { workspace = true }
 online_config = { workspace = true }
-openssl = "0.10"
+openssl = { workspace = true }
 overload_protector = { workspace = true }
-papaya = "0.2.3"
-parking_lot = "0.12"
-paste = "1.0"
+papaya = { workspace = true }
+parking_lot = { workspace = true }
+paste = { workspace = true }
 pd_client = { workspace = true }
-pin-project = "1.0"
-pnet_datalink = "0.23"
-pprof = { version = "0.14", default-features = false, features = [
-    "flamegraph",
-    "protobuf-codec",
-] }
-prometheus = { version = "0.13", features = ["nightly", "push"] }
-prometheus-static-metric = "0.5"
-protobuf = { version = "2.8", features = ["bytes"] }
-quick_cache = "0.6.9"
-raft = { version = "0.7.0", default-features = false, features = [
-    "protobuf-codec",
-] }
-raftstore = { workspace = true, features = ["engine_rocks"] }
-rand = "0.7.3"
+pin-project = { workspace = true }
+pnet_datalink = { workspace = true }
+pprof = { workspace = true }
+prometheus = { workspace = true }
+prometheus-static-metric = { workspace = true }
+protobuf = { workspace = true }
+quick_cache = { workspace = true }
+raft = { workspace = true }
+raftstore = { workspace = true }
+rand = "0.8.3"
 recovery = { workspace = true }
-regex = "1.3"
+regex = { workspace = true }
 resource_control = { workspace = true }
 resource_metering = { workspace = true }
-rev_lines = "0.2.1"
-rfengine = { path = "components/rfengine" }
-rfstore = { path = "components/rfstore", default-features = false }
+rev_lines = { workspace = true }
+rfengine = { workspace = true }
+rfstore = { workspace = true }
 
-seahash = "4.1.0"
+seahash = { workspace = true }
 security = { workspace = true }
-semver = "0.11"
-serde = { version = "1.0", features = ["derive"] }
-serde_derive = "1.0"
-serde_ignored = "0.1"
-serde_json = { version = "1.0", features = ["preserve_order"] }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_derive = { workspace = true }
+serde_ignored = { workspace = true }
+serde_json = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
-smallvec = "1.4"
+smallvec = { workspace = true }
 sst_importer = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
-sync_wrapper = "0.1.1"
-sysinfo = "0.16"
-tempfile = "3.0"
-thiserror = "1.0"
+sync_wrapper = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
 tidb_query_aggr = { workspace = true }
 tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
@@ -172,32 +160,35 @@ tidb_query_expr = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
-time = "0.1"
+time = { workspace = true }
 tipb = { workspace = true }
-tokio = "=1.26.0"
-tokio-metrics = "0.2"
-tokio-openssl = "0.6"
+tokio = { workspace = true }
+tokio-metrics = { workspace = true }
+tokio-openssl = { workspace = true }
 tokio-timer = { workspace = true }
-toml = "0.5"
+toml = { workspace = true }
 trace_event = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
-url = "2"
-uuid = { version = "0.8.1", features = ["serde", "v4"] }
-walkdir = "2"
+url = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
+workspace-hack = { version = "0.1", path = "workspace-hack" }
 yatp = { workspace = true }
 
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
-hyper-openssl = "0.9"
+cloud_server = { workspace = true, features = ["testexport"] }
+hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }
-reqwest = { version = "0.11", features = ["blocking"] }
-rstest = "0.18"
+reqwest = { workspace = true }
+rstest = { workspace = true }
+test_coprocessor = { workspace = true }
 test_sst_importer = { workspace = true }
 test_util = { workspace = true }
-tokio = { version = "1.17", features = ["macros", "rt-multi-thread", "time"] }
-zipf = "6.1.0"
+tokio = { workspace = true }
+zipf = { workspace = true }
 
 [patch.crates-io]
 # TODO: remove this when new raft-rs is published.
@@ -291,6 +282,7 @@ members = [
     "components/test_pd",
     "components/test_pd_client",
     "components/test_raftstore",
+    "components/test_rfstore",
     "components/test_sst_importer",
     "components/test_storage",
     "components/test_util",
@@ -312,11 +304,12 @@ members = [
     "fuzz/fuzzer-honggfuzz",
     "fuzz/fuzzer-libfuzzer",
     "tests",
+    "workspace-hack",
 ]
 default-members = ["cmd/tikv-server", "cmd/cse-ctl", "cmd/tikv-worker"]
 
 [workspace.dependencies]
-api_version = { path = "components/api_version" }
+api_version = { path = "components/api_version", default-features = true }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
@@ -329,31 +322,34 @@ check_table = { path = "components/check_table" }
 cdc = { path = "components/cdc", default-features = false }
 cloud = { path = "components/cloud" }
 cloud_encryption = { path = "components/cloud_encryption" }
-cloud_server = { path = "components/cloud_server" }
+cloud_server = { path = "components/cloud_server", default-features = true }
 cloud_worker = { path = "components/cloud_worker" }
 codec = { path = "components/codec" }
 collections = { path = "components/collections" }
-concurrency_manager = { path = "components/concurrency_manager" }
-crc32c = "=0.6.8"
-crossbeam = "0.8"
-encryption = { path = "components/encryption" }
-encryption_export = { path = "components/encryption/export" }
-engine_rocks = { path = "components/engine_rocks" }
-engine_traits = { path = "components/engine_traits" }
-error_code = { path = "components/error_code" }
+concurrency_manager = { path = "components/concurrency_manager", default-features = false }
+crc32c = { version = "=0.6.8" }
+crossbeam = { version = "0.8", default-features = true }
+encryption = { path = "components/encryption", default-features = false }
+encryption_export = { path = "components/encryption/export", default-features = false }
+engine_rocks = { path = "components/engine_rocks", default-features = false }
+engine_traits = { path = "components/engine_traits", default-features = false }
+error_code = { path = "components/error_code", default-features = false }
 external_storage = { path = "components/external_storage" }
 external_storage_export = { path = "components/external_storage/export" }
-file_system = { path = "components/file_system" }
-resource_control = { path = "components/resource_control" }
+file_system = { path = "components/file_system", default-features = false }
+resource_control = { path = "components/resource_control", default-features = false }
 gcp = { path = "components/cloud/gcp" }
 health_controller = { path = "components/health_controller" }
 into_other = { path = "components/into_other" }
-keys = { path = "components/keys" }
-kvengine = { path = "components/kvengine" }
-kvenginepb = { path = "components/kvenginepb" }
+keys = { path = "components/keys", default-features = true }
+kvengine = { path = "components/kvengine", default-features = true }
+kvenginepb = { path = "components/kvenginepb", default-features = true }
 lazy_cell = "=1.3.0"
 log_wrappers = { path = "components/log_wrappers" }
-maybe-async = { git = "https://github.com/pingyu/maybe-async-rs", branch = "cse" }
+maybe-async = { git = "https://github.com/pingyu/maybe-async-rs", branch = "cse", features = [
+    "is_async",
+    "is_sync",
+] }
 memory_trace_macros = { path = "components/memory_trace_macros" }
 memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
@@ -361,68 +357,385 @@ native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
 overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
-pd_client = { path = "components/pd_client" }
+pd_client = { path = "components/pd_client", default-features = false }
 profiler = { path = "components/profiler" }
-raft = { version = "0.7.0", default-features = false, features = [
+raft = { version = "0.7.0", features = [
     "protobuf-codec",
-] }
+], default-features = false }
 raftstore = { path = "components/raftstore", default-features = false }
 recovery = { path = "components/recovery" }
 replication_worker = { path = "components/replication_worker" }
-resolved_ts = { path = "components/resolved_ts" }
+resolved_ts = { path = "components/resolved_ts", default-features = false }
 resource_metering = { path = "components/resource_metering" }
-rfengine = { path = "components/rfengine" }
+rfengine = { path = "components/rfengine", default-features = true }
 rfenginepb = { path = "components/rfenginepb" }
-rfstore = { path = "components/rfstore" }
+rfstore = { path = "components/rfstore", default-features = true }
 rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 rusoto_credential = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 schema = { path = "components/schema" }
-security = { path = "components/security" }
+security = { path = "components/security", default-features = false }
 sst_importer = { path = "components/sst_importer" }
 tencentcloud = { path = "components/cloud/tencentcloud" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }
 test_pd_client = { path = "components/test_pd_client" }
+test_rfstore = { path = "components/test_rfstore", default-features = false }
 test_raftstore = { path = "components/test_raftstore", default-features = false }
 test_sst_importer = { path = "components/test_sst_importer" }
 test_storage = { path = "components/test_storage", default-features = false }
 test_util = { path = "components/test_util" }
 tidb_query_aggr = { path = "components/tidb_query_aggr" }
 tidb_query_codegen = { path = "components/tidb_query_codegen" }
-tidb_query_common = { path = "components/tidb_query_common" }
-tidb_query_datatype = { path = "components/tidb_query_datatype" }
+tidb_query_common = { path = "components/tidb_query_common", default-features = true }
+tidb_query_datatype = { path = "components/tidb_query_datatype", default-features = true }
 tidb_query_executors = { path = "components/tidb_query_executors" }
 tidb_query_expr = { path = "components/tidb_query_expr" }
 tikv = { path = ".", default-features = false }
 tikv_alloc = { path = "components/tikv_alloc" }
-tikv_kv = { path = "components/tikv_kv", default-features = false }
-tikv_util = { path = "components/tikv_util" }
+tikv_kv = { path = "components/tikv_kv", default-features = true }
+tikv_util = { path = "components/tikv_util", default-features = true }
 tipb_helper = { path = "components/tipb_helper" }
 trace_event = { path = "components/trace_event" }
 tracker = { path = "components/tracker" }
-txn_types = { path = "components/txn_types" }
+txn_types = { path = "components/txn_types", default-features = false }
 # External libs
-grpcio = { version = "0.10.4", default-features = false, features = [
+grpcio = { version = "0.10.4", features = [
+    "nightly",
     "openssl-vendored",
     "protobuf-codec",
-    "nightly",
-] }
-grpcio-health = { version = "0.10.4", default-features = false, features = [
+], default-features = false }
+grpcio-health = { version = "0.10.4", features = [
     "protobuf-codec",
-] }
+], default-features = false }
 slog = { version = "2.3", features = [
     "max_level_trace",
     "release_max_level_debug",
-] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+], default-features = true }
+slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
-tikv-client = { version = "0.4.0", git = "https://github.com/tikv/client-rust.git", rev = "9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf", default-features = false }
+tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf", default-features = false }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
-yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
-tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
+yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
+tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
+aligned-vec = { version = "0.6.1", default-features = true }
+anyhow = { version = "1.0.26", default-features = true }
+arc-swap = { version = "1.7", default-features = true }
+arrow = { version = "13.0", default-features = true }
+arrow-buffer = { version = "53.1.0", default-features = true }
+async-channel = { version = "1.4", default-features = true }
+async-compression = { version = "0.3.14", features = [
+    "futures-io",
+    "zstd",
+], default-features = true }
+async-once-cell = { version = "0.5.4", default-features = true }
+async-recursion = { version = "1.1", default-features = true }
+async-speed-limit = { version = "0.4.0", default-features = true }
+async-stream = { version = "0.2", default-features = true }
+async-trait = { version = "0.1", default-features = true }
+atty = { version = "0.2", default-features = true }
+aws-config = { version = "1", default-features = false }
+aws-credential-types = { version = "1", features = [
+    "hardcoded-credentials",
+], default-features = true }
+aws-sdk-kms = { version = "=1.40.0", default-features = false }
+aws-sdk-s3 = { version = "=1.40.0", features = [
+    "rt-tokio",
+], default-features = false }
+aws-smithy-runtime = { version = "1.4.0", features = [
+    "client",
+    "connector-hyper-0-14-x",
+    "test-util",
+], default-features = true }
+aws-smithy-runtime-api = { version = "1", default-features = false }
+aws-smithy-types = { version = "1", features = [
+    "byte-stream-poll-next",
+], default-features = true }
+azure_core = { version = "0.18", features = [
+    "enable_reqwest",
+    "hmac_openssl",
+], default-features = false }
+azure_identity = { version = "0.18", default-features = true }
+azure_storage = { version = "0.18", features = [
+    "enable_reqwest",
+    "hmac_openssl",
+], default-features = false }
+azure_storage_blobs = { version = "0.18", features = [
+    "enable_reqwest",
+    "hmac_openssl",
+], default-features = false }
+backtrace = { version = "0.3.9", default-features = true }
+base64 = { version = "0.13.0", default-features = true }
+bincode = { version = "1.3", default-features = true }
+bitfield = { version = "0.13.2", default-features = true }
+bitflags = { version = "1.3.2", default-features = true }
+boolinator = { version = "2.4.0", default-features = true }
+bstr = { version = "0.2.17", default-features = true }
+bytemuck = { version = "1.14.3", default-features = true }
+byteorder = { version = "1.5.0", default-features = true }
+bytes = { version = "1.10.1", default-features = true }
+cargo_metadata = { version = "0.9", default-features = true }
+cc = { version = "1.0", default-features = true }
+charabia = { version = "0.9.6", features = [
+    "chinese-segmentation",
+    "german-segmentation",
+    "greek",
+    "hebrew",
+    "japanese",
+    "khmer",
+    "korean",
+    "swedish-recomposition",
+    "thai",
+    "turkish",
+    "vietnamese",
+], default-features = false }
+chrono = { version = "0.4", default-features = true }
+chrono-tz = { version = "0.5.1", default-features = true }
+clara_fts = { path = "components/clara_fts", default-features = true }
+colored = { version = "2.0", default-features = true }
+cpu-time = { version = "1.0.0", default-features = true }
+crc32fast = { version = "1.4.0", default-features = true }
+crc64fast = { version = "0.1", default-features = true }
+criterion-cpu-time = { version = "0.1", default-features = true }
+crossbeam-queue = { version = "0.3.12", default-features = true }
+crossbeam-skiplist = { version = "0.1.3", default-features = true }
+crossbeam-utils = { version = "0.8.0", default-features = true }
+darling = { version = "0.10", default-features = true }
+dashmap = { version = "5.0", default-features = true }
+derivative = { version = "2", default-features = true }
+derive_more = { version = "0.99.3", default-features = true }
+dyn-clone = { version = "1.0", default-features = true }
+encoding_rs = { git = "https://github.com/xiongjiwei/encoding_rs.git", rev = "68e0bc5a72a37a78228d80cd98047326559cf43c", default-features = true }
+enum_dispatch = { version = "0.3.8", default-features = true }
+etcd-client = { git = "https://github.com/pingcap/etcd-client", rev = "14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e", features = [
+    "pub-response-field",
+    "tls-openssl-vendored",
+], default-features = true }
+fail = { version = "0.5", default-features = true }
+farmhash = { version = "1.1.5", default-features = true }
+fastrand = { version = "2.3.0", default-features = true }
+ffi-support = { version = "0.4.2", default-features = true }
+filetime = { version = "0.2", default-features = true }
+flate2 = { version = "1.1.0", features = ["zlib"], default-features = false }
+fs2 = { version = "0.4", default-features = true }
+fslock = { version = "0.1.7", default-features = true }
+futures = { version = "0.3.15", features = [
+    "async-await",
+    "compat",
+    "thread-pool",
+], default-features = true }
+futures-executor = { version = "0.3.1", default-features = true }
+futures-io = { version = "0.3", default-features = true }
+futures-timer = { version = "3.0", default-features = true }
+futures-util = { version = "0.3.1", features = [
+    "async-await",
+    "io",
+    "std",
+], default-features = false }
+fuzz-targets = { path = "fuzz/targets", default-features = true }
+fxhash = { version = "0.2.1", default-features = true }
+gag = { version = "1.0", default-features = true }
+getset = { version = "0.1", default-features = true }
+glob = { version = "0.3", default-features = true }
+heck = { version = "0.3", default-features = true }
+hex = { version = "0.4.2", default-features = true }
+hexhex = { version = "1.1.1", default-features = true }
+http = { version = "0.2.9", default-features = true }
+hyper = { version = "0.14.26", features = [
+    "full",
+    "runtime",
+], default-features = true }
+hyper-openssl = { version = "0.9", default-features = true }
+hyper-rustls = { version = "0.24.2", default-features = true }
+hyper-tls = { version = "0.5.0", default-features = true }
+itertools = { version = "0.10", default-features = true }
+jemalloc_pprof = { version = "0.8.2", features = [
+    "flamegraph",
+], default-features = true }
+k8s-openapi = { version = "0.18.0", features = [
+    "v1_26",
+], default-features = true }
+keyed_priority_queue = { version = "0.4", default-features = true }
+kube = { version = "0.84.0", features = [
+    "derive",
+    "runtime",
+    "ws",
+], default-features = true }
+lazy_static = { version = "1.5.0", default-features = true }
+libc = { version = "0.2", default-features = true }
+libfuzzer-sys = { version = "0.3.1", default-features = true }
+libloading = { version = "0.7.0", default-features = true }
+load_data = { path = "components/load_data", default-features = true }
+log = { version = "0.4.19", features = [
+    "max_level_trace",
+    "release_max_level_debug",
+], default-features = true }
+lz4 = { version = "1.24", default-features = true }
+maligned = { version = "0.2.1", default-features = true }
+match-template = { version = "0.0.1", default-features = true }
+matches = { version = "0.1.8", default-features = true }
+md5 = { version = "0.7.0", default-features = true }
+memmap2 = { version = "0.9.5", default-features = true }
+mimalloc = { version = "0.1.39", default-features = true }
+mime = { version = "0.3.13", default-features = true }
+mnt = { version = "0.3.1", default-features = true }
+mockall = { version = "0.13", default-features = true }
+more-asserts = { version = "0.2", default-features = true }
+mur3 = { version = "0.1", default-features = true }
+nix = { version = "0.24", default-features = true }
+notify = { version = "4", default-features = true }
+num = { version = "0.3", default-features = false }
+num-derive = { version = "0.4", default-features = true }
+num-traits = { version = "0.2.14", default-features = true }
+num_cpus = { version = "1", default-features = true }
+oauth2 = { version = "4.4", default-features = false }
+once_cell = { version = "1.20.2", default-features = true }
+online_config_derive = { path = "components/online_config/online_config_derive", default-features = true }
+openssl = { version = "0.10", default-features = true }
+papaya = { version = "0.2.3", default-features = true }
+parking_lot = { version = "0.12.5", default-features = true }
+paste = { version = "1.0.15", default-features = true }
+pdqselect = { version = "0.1", default-features = true }
+pin-project = { version = "1.0", default-features = true }
+pnet_datalink = { version = "0.23", default-features = true }
+pprof = { version = "0.14", default-features = false, features = [
+    "flamegraph",
+    "frame-pointer",
+    "protobuf-codec",
+] }
+proc-macro2 = { version = "1", default-features = true }
+prometheus = { version = "0.13", features = [
+    "nightly",
+    "push",
+], default-features = true }
+prometheus-static-metric = { version = "0.5", default-features = true }
+promptly = { version = "0.3.0", default-features = true }
+proptest = { version = "1.4", default-features = true }
+prost = { version = "0.13", default-features = true }
+prost-build = { version = "0.13.4", default-features = true }
+protobuf = { version = "2.8", features = ["bytes"], default-features = true }
+protobuf-codegen-pure = { version = "2.8", default-features = true }
+quick-xml = { version = "0.23.1", features = [
+    "serialize",
+], default-features = true }
+quick_cache = { version = "0.6.14", default-features = true }
+quote = { version = "1", default-features = true }
+raft-proto = { version = "0.7.0", default-features = false }
+rand = { version = "0.8", default-features = true }
+rand_isaac = { version = "0.3", default-features = true }
+rand_xorshift = { version = "0.3", default-features = true }
+regex = { version = "1.9.5", default-features = true }
+reqwest = { version = "0.11", features = [
+    "blocking",
+    "json",
+], default-features = true }
+rev_lines = { version = "0.2.1", default-features = true }
+rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git", features = [
+    "encryption",
+], default-features = true }
+rstest = { version = "0.18", default-features = true }
+rust-crypto = { version = "^0.2", default-features = true }
+rust-ini = { version = "0.14.0", default-features = true }
+rustls = { version = "0.21.8", default-features = true }
+rustls-pemfile = { version = "1.0.3", default-features = true }
+safemem = { version = "0.3", default-features = false }
+seahash = { version = "4.1.0", default-features = true }
+semver = { version = "1.0", default-features = true }
+serde = { version = "1.0.194", features = ["derive"], default-features = true }
+serde_derive = { version = "1.0", default-features = true }
+serde_ignored = { version = "0.1", default-features = true }
+serde_json = { version = "1.0.140", features = [
+    "preserve_order",
+], default-features = true }
+serde_repr = { version = "0.1", default-features = true }
+serde_with = { version = "1.4", default-features = true }
+serial_test = { version = "3.0", default-features = true }
+simsimd = { version = "6.2.3", default-features = true }
+slab = { version = "0.4", default-features = true }
+slog-async = { version = "2.3", default-features = true }
+slog-envlogger = { version = "2.2.0", default-features = true }
+slog-json = { version = "2.3", default-features = true }
+slog-term = { version = "2.4", default-features = true }
+slog_derive = { version = "0.2", default-features = true }
+smallvec = { version = "1.4", default-features = true }
+snmalloc-rs = { version = "0.2", default-features = true }
+sqlx = { version = "0.5", features = [
+    "bigdecimal",
+    "chrono",
+    "mysql",
+    "runtime-tokio-rustls",
+], default-features = true }
+stable_deref_trait = { version = "1.2.0", default-features = true }
+static_assertions = { version = "1.0", features = [
+    "nightly",
+], default-features = true }
+structopt = { version = "0.3", default-features = true }
+strum_macros = { version = "0.27", default-features = true }
+syn = { version = "1", features = [
+    "extra-traits",
+    "full",
+], default-features = true }
+sync_wrapper = { version = "0.1.1", default-features = true }
+sysinfo = { version = "0.26", default-features = true }
+tame-gcs = { version = "0.10", features = [
+    "async-multipart",
+], default-features = true }
+tame-oauth = { version = "0.4.7", default-features = true }
+tantivy = { version = "0.22.1", default-features = true }
+tcmalloc = { version = "0.3.0", features = [
+    "bundled",
+], default-features = true }
+tempdir = { version = "0.3", default-features = true }
+tempfile = { version = "3.3.0", default-features = true }
+thiserror = { version = "1.0.44", default-features = true }
+tikv-jemalloc-ctl = { version = "0.6.0", features = [
+    "stats",
+], default-features = true }
+tikv-jemalloc-sys = { version = "0.6.0", features = [
+    "stats",
+], default-features = true }
+tikv-jemallocator = { version = "0.6.0", features = [
+    "stats",
+    "unprefixed_malloc_on_supported_platforms",
+], default-features = true }
+time = { version = "0.1", default-features = true }
+tokio = { version = "=1.26.0", features = [
+    "fs",
+    "full",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+], default-features = true }
+tokio-executor = { version = "0.1", default-features = true }
+tokio-metrics = { version = "0.2", default-features = true }
+tokio-openssl = { version = "0.6", default-features = true }
+tokio-stream = { version = "0.1", default-features = true }
+tokio-util = { version = "0.7.8", features = [
+    "compat",
+], default-features = true }
+toml = { version = "0.5", default-features = true }
+tonic = { version = "0.9.2", default-features = true }
+twoway = { version = "0.2.0", default-features = true }
+url = { version = "=2.5.0", default-features = true }
+usearch = { version = "2.15", default-features = true }
+utime = { version = "0.2", default-features = true }
+uuid = { version = "0.8.1", features = [
+    "serde",
+    "v4",
+], default-features = true }
+vlog = { version = "0.1.4", default-features = true }
+walkdir = { version = "2", default-features = true }
+xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = [
+    "serde",
+], default-features = true }
+zipf = { version = "7.0", default-features = true }
+zstd-sys = { version = "2.0.9", default-features = true }
 
 [profile.dev.package.grpcio-sys]
 debug = false

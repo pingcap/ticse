@@ -3,21 +3,37 @@ name = "tikv-worker"
 version = "0.1.0"
 edition = "2018"
 
+[features]
+default = ["cloud-aws", "cloud-gcp", "cloud-azure"]
+tcmalloc = ["tikv/tcmalloc"]
+jemalloc = ["tikv/jemalloc"]
+mimalloc = ["tikv/mimalloc"]
+portable = ["tikv/portable"]
+sse = ["tikv/sse"]
+mem-profiling = ["tikv/mem-profiling"]
+failpoints = ["tikv/failpoints"]
+cloud-aws = ["tikv/cloud-aws"]
+cloud-gcp = ["tikv/cloud-gcp"]
+cloud-azure = ["tikv/cloud-azure"]
+
 [dependencies]
-chrono = "0.4"
+chrono = { workspace = true }
 clap = "2.32"
 cloud_worker = { workspace = true }
-grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
-lazy_static = "1.3"
-pd_client = { path = "../../components/pd_client", default-features = false }
-prometheus = { version = "0.13", features = ["nightly"] }
-security = { path = "../../components/security", default-features = false }
-slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
-slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
-slog-term = "2.4"
-tikv = { workspace = true }
-tikv_util = { path = "../../components/tikv_util" }
-toml = "0.5"
+grpcio = { workspace = true }
+lazy_static = { workspace = true }
+pd_client = { workspace = true }
+prometheus = { workspace = true }
+security = { workspace = true }
+slog = { workspace = true }
+slog-global = { workspace = true }
+slog-term = { workspace = true }
+# TiKV default features include "jemalloc" and many others, we prefer disable
+# them here and enable these features explicitly.
+tikv = { workspace = true, default-features = false }
+tikv_util = { workspace = true }
+toml = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [build-dependencies]
-time = "0.1"
+time = { workspace = true }

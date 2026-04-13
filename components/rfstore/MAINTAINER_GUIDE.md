@@ -232,6 +232,17 @@ Tick segmentation.
 - Peer ticks are segmented by region id hash.
 - This spreads tick work over multiple loops.
 - Idle peers use a slower tick interval to reduce overhead.
+- Large stores can enable deterministic startup batching based on a stable hash
+  of `region_id`, then `mod startup_batch_count` (derived as
+  `ceil(local_peer_count / startup_peer_per_batch)`).
+- Startup batching only delays periodic tick activation for loaded peers.
+- Loaded peers are still registered immediately, so incoming Raft messages can
+  step them before their startup batch is activated.
+- A startup batch only begins its connectivity wait timeout after every peer in
+  the batch has consumed `PeerMsg::Start` and initialized its ticker.
+- Once the wait begins, the batch can advance after all peers connect, once the
+  connected peer ratio reaches `startup_batch_connected_threshold_percent`, or
+  when the wait timeout expires.
 
 Apply batching.
 - Apply work is queued per region as `ApplyTask` items (each holds a batch of `ApplyMsg`).
@@ -473,7 +484,9 @@ When preprocess is triggered.
 
 Preprocess data structures.
 - `PreprocessRef` borrows a peer but only exposes metadata and raft state.
-- `PreprocessContext` carries rfengine write batch and router hooks.
+- `PreprocessContext` carries rfengine write batch plus an explicit
+  `PreprocessScene` describing whether the caller is online raftstore,
+  backup-side restore preprocessing, or merged-engine replay.
 - `preprocessed_region` holds metadata after preprocess but before apply.
 - `preprocessed_index` prevents reprocessing already preprocessed entries.
 
@@ -482,6 +495,11 @@ Preprocess responsibilities.
 - Persist updated raft state and engine meta into rfengine write batch.
 - Schedule apply messages (`ApplyMsg`) for async apply threads.
 - Validate split and merge conditions that depend on up to date metadata.
+- Enforce scene-specific safety policy for engine-meta logs. In particular,
+  the `Restore` scene rejects `restore_shard` before any meta or
+  raft-state writes because `restore_shard` is not transactional and has no
+  timestamp, so backup-side preprocessing cannot decide whether it belongs before or
+  after a later `truncate_ts` boundary.
 
 Why preprocess is separate from apply.
 - Apply is async and can lag behind the raft loop.
@@ -595,7 +613,8 @@ Interaction with split and merge.
 - This prevents range changes while txn file data is incomplete.
 
 Recovery interaction.
-- In restore or recovery flows, `ctx.kv` may be `None`.
+- In `Restore` and `MergedEngine` scenes, `PreprocessScene` does not carry a
+  kvengine handle.
 - In that case, chunk preparation is skipped and only metadata is updated.
 
 ## Read path and read index logic

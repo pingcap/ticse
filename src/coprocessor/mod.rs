@@ -27,9 +27,12 @@ mod cache;
 mod checksum;
 mod config_manager;
 pub mod dag;
+pub mod db9;
 mod endpoint;
 mod error;
 mod interceptors;
+mod keyspace_cpu;
+pub use keyspace_cpu::register_keyspace_cpu_metric;
 pub(crate) mod metrics;
 pub mod readpool_impl;
 pub mod remote_dispatcher;
@@ -62,6 +65,7 @@ use crate::storage::{Statistics, mvcc::TimeStamp};
 pub const REQ_TYPE_DAG: i64 = 103;
 pub const REQ_TYPE_ANALYZE: i64 = 104;
 pub const REQ_TYPE_CHECKSUM: i64 = 105;
+pub const REQ_TYPE_DB9_DAG: i64 = 10001;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 
@@ -88,6 +92,26 @@ pub trait RequestHandler: Send {
     /// Collects scan executor time in this request handler so far.
     fn collect_scan_summary(&mut self, _dest: &mut ExecSummary) {
         // Do nothing by default
+    }
+
+    /// Collects executor inputs for RUV2 billing.
+    fn collect_executor_inputs(&self, _dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
+        // Do nothing by default
+    }
+
+    /// Collects total executor iterations for RUV2 billing.
+    fn collect_executor_iterations(&self) -> u64 {
+        0
+    }
+
+    /// Populates RUV2 metrics for the current response.
+    fn set_ru_v2_metrics(&mut self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
+        let iterations = self.collect_executor_iterations();
+        let mut inputs = kvrpcpb::ExecutorInputs::new();
+        self.collect_executor_inputs(&mut inputs);
+        ru_v2.set_coprocessor_response_bytes(resp_bytes);
+        ru_v2.set_coprocessor_executor_iterations(iterations);
+        ru_v2.set_executor_inputs(inputs);
     }
 
     fn into_boxed(self) -> Box<dyn RequestHandler>

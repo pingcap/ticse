@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
+use std::{cmp, convert::TryFrom, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
@@ -21,10 +21,17 @@ use crate::{
 
 const TXN_FILE_PROP_CHECK_NON_EXIST_COUNT: &str = "check_ne";
 const TXN_FILE_PROP_INSERT_COUNT: &str = "insert";
+// entry with pessimistic lock count.
+const TXN_FILE_PROP_PESSIMISTIC_LOCK_COUNT: &str = "pessimistic";
+const TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT: &str = "pessimistic_constraint";
 const TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS: &str = "check_blks";
 const TXN_FILE_PROP_ENCRYPTION_VER: &str = "encryption_ver";
 
-const TXN_FILE_FORMAT: u16 = 1;
+// This is the initail txn_file format.
+pub const TXN_FILE_FORMAT_V1: u16 = 1;
+// version 2, this version change add 1 byte "pessimistic_action" for each kv
+// entry after "op" field.
+pub const TXN_FILE_FORMAT_V2: u16 = 2;
 const TXN_FILE_MAGIC: u32 = 2785588940;
 const U32_SIZE: usize = std::mem::size_of::<u32>();
 
@@ -34,6 +41,36 @@ pub const OP_DELETE: u8 = 1;
 pub const OP_LOCK: u8 = 2;
 pub const OP_INSERT: u8 = 4;
 pub const OP_CHECK_NOT_EXIST: u8 = 6;
+
+/// What kind of checks need to be performed for keys in a pessimistic
+/// transaction.
+#[derive(Eq, PartialEq, Clone, Copy)]
+#[repr(u8)]
+pub enum PessimisticAction {
+    /// The key needn't be locked and no extra write conflict checks are needed.
+    SkipCheck = 0,
+    /// The key should have been locked at the time of prewrite.
+    DoCheck = 1,
+    /// The key doesn't need a pessimistic lock. But we need to do data
+    /// constraint checks.
+    /// In the current tidb txn protocol, the corresponding OP is `OP_INSERT`
+    /// or `OP_CHECK_NOT_EXIST`.
+    DoConstraintCheck = 2,
+}
+
+impl TryFrom<u8> for PessimisticAction {
+    type Error = String;
+
+    fn try_from(value: u8) -> std::result::Result<Self, Self::Error> {
+        use PessimisticAction::*;
+        match value {
+            0 => Ok(SkipCheck),
+            1 => Ok(DoCheck),
+            2 => Ok(DoConstraintCheck),
+            _ => Err(format!("invalid pessimistic action value '{}'", value)),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct TxnFileId {
@@ -309,11 +346,7 @@ impl TxnFile {
 
     /// `checker.check()`: Return false to stop iteration.
     #[maybe_async::both]
-    pub async fn iter_check_constraint_keys<C: ConstraintChecker>(
-        &self,
-        bound: DataBound<'_>,
-        checker: &mut C,
-    ) {
+    pub async fn iter_check_entries<C: EntryChecker>(&self, bound: DataBound<'_>, checker: &mut C) {
         if self.is_empty() {
             return;
         }
@@ -326,12 +359,20 @@ impl TxnFile {
                 continue;
             }
             if !chunk
-                .iter_check_constraint_keys(seek_key.take(), bound, checker)
+                .iter_check_entries(seek_key.take(), bound, checker)
                 .await
             {
                 return;
             }
         }
+    }
+
+    // `TXN_FILE_FORMAT_V1` only support optimistic txn as it does not include the
+    // pessimistic action field.
+    pub fn support_pessimistic_txn(&self) -> bool {
+        self.chunks
+            .iter()
+            .all(|chunk| chunk.footer.format_version >= TXN_FILE_FORMAT_V2)
     }
 }
 
@@ -355,10 +396,14 @@ impl Deref for TxnFile {
 }
 
 #[maybe_async::async_trait]
-pub trait ConstraintChecker {
-    /// Return false to indicate that constraint is violated and stop iteration.
+pub trait EntryChecker {
+    fn should_check(&self, _op: u8, _action: u8) -> bool {
+        true
+    }
+
+    /// Return false to indicate that the check failed and stop iteration.
     #[maybe_async]
-    async fn check(&mut self, key: InnerKey<'_>) -> bool;
+    async fn check(&mut self, op: u8, action: u8, key: InnerKey<'_>) -> bool;
 }
 
 pub struct TxnFileInner {
@@ -496,7 +541,7 @@ impl TxnChunk {
     ///
     /// `checker.check()`: Return false to stop iteration.
     #[maybe_async::both]
-    pub async fn iter_check_constraint_keys<C: ConstraintChecker>(
+    pub async fn iter_check_entries<C: EntryChecker>(
         &self,
         mut seek_key: Option<InnerKey<'_>>,
         bound: DataBound<'_>,
@@ -525,8 +570,9 @@ impl TxnChunk {
                     return false;
                 }
 
-                if (iter.block_iter.op == OP_INSERT || iter.block_iter.op == OP_CHECK_NOT_EXIST)
-                    && !checker.check(iter.key()).await
+                let op = iter.block_iter.op;
+                let action = iter.block_iter.pessimistic_action;
+                if checker.should_check(op, action) && !checker.check(op, action, iter.key()).await
                 {
                     return false;
                 }
@@ -564,6 +610,8 @@ pub struct TxnChunkInner {
     hash_index: TtlCache<TxnChunkHashIndex>,
     inserts: u32,
     check_non_exists: u32,
+    pessimistic_locks: u32,
+    pessimistic_constraints: u32,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
 
@@ -656,6 +704,8 @@ impl TxnChunkInner {
             Self::validate_and_trim_checksum(file.as_ref(), raw_properties, footer.checksum_type)?;
         let mut inserts = 0;
         let mut check_non_exists = 0;
+        let mut pessimistic_locks = 0;
+        let mut pessimistic_constraints = 0;
         let mut check_constraint_blocks = BlockBitmap::default();
         let mut encryption_ver = 0;
         let mut prop_slice = properties.chunk();
@@ -665,6 +715,10 @@ impl TxnChunkInner {
                 inserts = val.get_u32_le();
             } else if key == TXN_FILE_PROP_CHECK_NON_EXIST_COUNT.as_bytes() {
                 check_non_exists = val.get_u32_le();
+            } else if key == TXN_FILE_PROP_PESSIMISTIC_LOCK_COUNT.as_bytes() {
+                pessimistic_locks = val.get_u32_le();
+            } else if key == TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT.as_bytes() {
+                pessimistic_constraints = val.get_u32_le();
             } else if key == TXN_FILE_PROP_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = val.get_u32_le();
                 if encryption_key.is_none() {
@@ -687,6 +741,8 @@ impl TxnChunkInner {
             hash_index: TtlCache::default(),
             check_non_exists,
             inserts,
+            pessimistic_locks,
+            pessimistic_constraints,
             encryption_key,
             encryption_ver,
             check_constraint_blocks,
@@ -710,7 +766,10 @@ impl TxnChunkInner {
         let footer_buf = file.read_footer(TxnChunk::footer_size())?;
         footer.unmarshal(&footer_buf);
         assert_eq!(footer.magic, TXN_FILE_MAGIC);
-        assert_eq!(footer.format_version, TXN_FILE_FORMAT);
+        assert!(matches!(
+            footer.format_version,
+            TXN_FILE_FORMAT_V1 | TXN_FILE_FORMAT_V2
+        ));
         Ok(footer)
     }
 
@@ -735,7 +794,8 @@ impl TxnChunkInner {
     }
 
     fn has_constraint(&self) -> bool {
-        self.inserts + self.check_non_exists > 0
+        self.inserts + self.check_non_exists + self.pessimistic_locks + self.pessimistic_constraints
+            > 0
     }
 
     pub fn get_index(&self) -> &TxnChunkIndex {
@@ -1134,9 +1194,10 @@ impl fmt::Debug for TxnChunkIterator {
 impl TxnChunkIterator {
     pub fn new(chunk: TxnChunk, reverse: bool) -> Self {
         let num_blocks = chunk.index.num_blocks;
+        let block_iter = TxnChunkBlockIterator::new(chunk.footer.format_version);
         Self {
             chunk,
-            block_iter: TxnChunkBlockIterator::default(),
+            block_iter,
             num_blocks,
             block_pos: 0,
             reverse,
@@ -1263,8 +1324,8 @@ impl TxnChunkIterator {
     }
 }
 
-#[derive(Default)]
 struct TxnChunkBlockIterator {
+    format_version: u16,
     num_keys: usize,
     key_buf: Vec<u8>,
     common_prefix_len: usize,
@@ -1272,6 +1333,7 @@ struct TxnChunkBlockIterator {
     block_data: Bytes,
     entry_idx: i32,
     op: u8,
+    pessimistic_action: u8,
     val_start: usize,
     val_end: usize,
     err: Option<table::Error>,
@@ -1285,6 +1347,7 @@ impl fmt::Debug for TxnChunkBlockIterator {
             .field("common_prefix_len", &self.common_prefix_len)
             .field("entry_idx", &self.entry_idx)
             .field("op", &self.op)
+            .field("pessimistic_action", &self.pessimistic_action)
             .field("val_start", &self.val_start)
             .field("val_end", &self.val_end)
             .field("err", &self.err)
@@ -1293,6 +1356,23 @@ impl fmt::Debug for TxnChunkBlockIterator {
 }
 
 impl TxnChunkBlockIterator {
+    fn new(format_version: u16) -> Self {
+        Self {
+            format_version,
+            num_keys: 0,
+            key_buf: vec![],
+            common_prefix_len: 0,
+            entry_offs: Bytes::default(),
+            block_data: Bytes::default(),
+            entry_idx: 0,
+            op: 0,
+            pessimistic_action: 0,
+            val_start: 0,
+            val_end: 0,
+            err: None,
+        }
+    }
+
     fn set_block(&mut self, block_key: &[u8], mut block: Bytes) {
         self.num_keys = block.get_u32_le() as usize;
         let common_prefix_len = block.get_u16_le() as usize;
@@ -1359,7 +1439,12 @@ impl TxnChunkBlockIterator {
             self.key_buf.truncate(self.common_prefix_len);
             self.key_buf.extend_from_slice(diff_key);
             self.op = entry.get_u8();
-            self.val_start = entry_start + 2 + key_len + 1;
+            let mut pessimistic_action_len = 0;
+            if self.format_version >= TXN_FILE_FORMAT_V2 {
+                self.pessimistic_action = entry.get_u8();
+                pessimistic_action_len = 1;
+            }
+            self.val_start = entry_start + 2 + key_len + 1 + pessimistic_action_len;
             self.val_end = entry_end;
         }
     }
@@ -1398,9 +1483,15 @@ pub struct TxnChunkBuilder {
     hash_idx_builder: HashIndexBuilder,
     insert_count: u32,
     check_not_exist_count: u32,
-    check_constraint_blocks: BlockBitmap, // Bitmap of block_pos which has constraint op.
+    pessimistic_lock_count: u32,
+    pessimistic_check_constraint_count: u32,
+    // Bitmap of block_pos which has constraint op.
+    // for pessimistic txn, it means the block has entries that need to
+    // either check constraint or pessimistic lock.
+    check_constraint_blocks: BlockBitmap,
     checksum_type: ChecksumType,
     encryption_key: Option<EncryptionKey>,
+    file_format_version: u16,
 }
 
 impl TxnChunkBuilder {
@@ -1408,17 +1499,30 @@ impl TxnChunkBuilder {
         chunk_id: u64,
         target_block_size: usize,
         encryption_key: Option<EncryptionKey>,
+        file_format_version: u16,
     ) -> Self {
         Self {
             chunk_id,
             target_block_size,
             checksum_type: ChecksumType::Crc32,
             encryption_key,
+            file_format_version,
             ..Default::default()
         }
     }
 
-    pub fn add_entry(&mut self, inner_key: InnerKey<'_>, op: u8, val: &[u8]) {
+    #[inline]
+    fn store_pessimistic_action(&self) -> bool {
+        self.file_format_version >= TXN_FILE_FORMAT_V2
+    }
+
+    pub fn add_entry(
+        &mut self,
+        inner_key: InnerKey<'_>,
+        op: u8,
+        pessimistic_action: PessimisticAction,
+        val: &[u8],
+    ) {
         let key_hash = farmhash::fingerprint64(inner_key.deref());
 
         let key = inner_key.deref();
@@ -1427,8 +1531,18 @@ impl TxnChunkBuilder {
         let key_idx = self.block.tmp_keys.length() as u16;
         self.hash_idx_builder
             .add_key_hash(key_hash, KeyAddr::new(block_idx, key_idx));
-        let entry_size = U8_SIZE /* op */ + key.len() + val.len();
+        let entry_size = U8_SIZE /* op */
+            + if self.store_pessimistic_action() {
+                U8_SIZE /* pessimistic_action */
+            } else {
+                0
+            }
+            + key.len()
+            + val.len();
         self.block.tmp_ops.push(op);
+        self.block
+            .tmp_pessimistic_actions
+            .push(pessimistic_action as u8);
         self.block.tmp_keys.append(key);
         self.block.tmp_vals.append(val);
         self.block.kv_size += entry_size;
@@ -1453,6 +1567,20 @@ impl TxnChunkBuilder {
                 &self.insert_count.to_le_bytes(),
             );
         }
+        if self.pessimistic_lock_count > 0 {
+            Self::add_property(
+                buf,
+                TXN_FILE_PROP_PESSIMISTIC_LOCK_COUNT.as_bytes(),
+                &self.pessimistic_lock_count.to_le_bytes(),
+            );
+        }
+        if self.pessimistic_check_constraint_count > 0 {
+            Self::add_property(
+                buf,
+                TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT.as_bytes(),
+                &self.pessimistic_check_constraint_count.to_le_bytes(),
+            );
+        }
         Self::add_property(
             buf,
             TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS.as_bytes(),
@@ -1462,7 +1590,7 @@ impl TxnChunkBuilder {
             Self::add_property(
                 buf,
                 TXN_FILE_PROP_ENCRYPTION_VER.as_bytes(),
-                &encryption_key.current_ver.to_le_bytes(),
+                &encryption_key.encryption_header().to_le_bytes(),
             )
         }
         let checksum = self.checksum_type.checksum(buf);
@@ -1482,6 +1610,11 @@ impl TxnChunkBuilder {
         let common_prefix_len = self.block.common_prefix_len;
         let num_entries = self.block.tmp_keys.length();
         let block_offset = self.data_buf.len();
+        let entry_op_len = if self.store_pessimistic_action() {
+            2
+        } else {
+            1
+        };
         self.data_buf.put_u32_le(num_entries as u32);
         self.data_buf.put_u16_le(common_prefix_len as u16);
         let mut entry_offset = 0u32;
@@ -1490,7 +1623,7 @@ impl TxnChunkBuilder {
             self.data_buf.put_u32_le(entry_offset);
             let key = self.block.tmp_keys.get_entry(i);
             let val = self.block.tmp_vals.get_entry(i);
-            entry_offset += (2 + key.len() + 1 + val.len() - common_prefix_len) as u32;
+            entry_offset += (2 + key.len() + entry_op_len + val.len() - common_prefix_len) as u32;
         }
         self.data_buf.put_u32_le(entry_offset);
         for i in 0..num_entries {
@@ -1499,20 +1632,46 @@ impl TxnChunkBuilder {
                 .put_u16_le((key.len() - common_prefix_len) as u16);
             self.data_buf.extend_from_slice(&key[common_prefix_len..]);
             let op = self.block.tmp_ops[i];
-            match op {
-                OP_INSERT => {
-                    self.insert_count += 1;
-                    has_constraint = true;
+            let pessimistic_action = if self.store_pessimistic_action() {
+                PessimisticAction::try_from(self.block.tmp_pessimistic_actions[i]).unwrap()
+            } else {
+                PessimisticAction::SkipCheck
+            };
+            if pessimistic_action != PessimisticAction::SkipCheck {
+                match pessimistic_action {
+                    PessimisticAction::DoCheck => {
+                        self.pessimistic_lock_count += 1;
+                    }
+                    PessimisticAction::DoConstraintCheck => {
+                        self.pessimistic_check_constraint_count += 1;
+                    }
+                    _ => {}
                 }
-                OP_CHECK_NOT_EXIST => {
-                    self.check_not_exist_count += 1;
-                    has_constraint = true;
+                has_constraint = true;
+            } else {
+                match op {
+                    OP_INSERT => {
+                        self.insert_count += 1;
+                        has_constraint = true;
+                    }
+                    OP_CHECK_NOT_EXIST => {
+                        self.check_not_exist_count += 1;
+                        has_constraint = true;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             self.data_buf.push(op);
+            if self.store_pessimistic_action() {
+                self.data_buf.push(pessimistic_action as u8);
+            }
             let val = self.block.tmp_vals.get_entry(i);
             self.data_buf.extend_from_slice(val);
+        }
+        // if this is a pessimistic txn, then we only use pessimic related count.
+        if self.pessimistic_lock_count + self.pessimistic_check_constraint_count > 0 {
+            self.insert_count = 0;
+            self.check_not_exist_count = 0;
         }
         let checksum = self.checksum_type.checksum(&self.data_buf[block_offset..]);
         self.data_buf.put_u32_le(checksum);
@@ -1598,7 +1757,7 @@ impl TxnChunkBuilder {
             properties_offset,
             reserved: 0,
             checksum_type: self.checksum_type.value(),
-            format_version: TXN_FILE_FORMAT,
+            format_version: self.file_format_version,
             magic: TXN_FILE_MAGIC,
         };
         footer.marshal(data_buf);
@@ -1609,6 +1768,7 @@ impl TxnChunkBuilder {
 struct TxnChunkBlockBuffer {
     tmp_keys: EntrySlice,
     tmp_ops: Vec<u8>,
+    tmp_pessimistic_actions: Vec<u8>,
     tmp_vals: EntrySlice,
     kv_size: usize,
     common_prefix_len: usize,
@@ -1632,6 +1792,7 @@ impl TxnChunkBlockBuffer {
     fn reset(&mut self) {
         self.tmp_keys.reset();
         self.tmp_ops.truncate(0);
+        self.tmp_pessimistic_actions.truncate(0);
         self.tmp_vals.reset();
         self.kv_size = 0;
         self.common_prefix_len = 0;
@@ -1855,8 +2016,9 @@ mod tests {
     use crate::{
         GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
-            BlockBitmap, ConstraintChecker, DataBound, InnerKey, Iterator, OP_DELETE, OP_LOCK,
-            OwnedInnerKey, SkipOpTxnFileIterator, TxnCtx, TxnFile, TxnFileId, TxnFileIterator,
+            BlockBitmap, DataBound, EntryChecker, InnerKey, Iterator, OP_DELETE, OP_LOCK,
+            OwnedInnerKey, PessimisticAction, SkipOpTxnFileIterator, TXN_FILE_FORMAT_V2, TxnCtx,
+            TxnFile, TxnFileId, TxnFileIterator,
             file::InMemFile,
             sstable::{BlockCache, test_util::get_test_value},
             txn_file::{
@@ -2086,13 +2248,19 @@ mod tests {
     where
         F: Fn(usize) -> u8,
     {
-        let mut chunk_builder = TxnChunkBuilder::new(id, target_block_size, enc_key.cloned());
+        let mut chunk_builder =
+            TxnChunkBuilder::new(id, target_block_size, enc_key.cloned(), TXN_FILE_FORMAT_V2);
         let kb = new_key_builder();
         for i in (start..end).step_by(2) {
             let key = kb.i_to_key(i);
             let val = get_test_value(i);
             let op = op_fn(i);
-            chunk_builder.add_entry(InnerKey::from_outer_key(&key), op, val.as_bytes());
+            chunk_builder.add_entry(
+                InnerKey::from_outer_key(&key),
+                op,
+                PessimisticAction::SkipCheck,
+                val.as_bytes(),
+            );
         }
         let mut chunk_data = vec![];
         chunk_builder.finish(&mut chunk_data);
@@ -2382,14 +2550,14 @@ mod tests {
             (usize /* start */, usize /* end */), // range
             usize,                                // txn file size
         )> = vec![
-            ((50, 301), 2660),
-            ((75, 301), 2470),
-            ((75, 281), 2090),
-            ((100, 281), 1448),
-            ((100, 170), 905),
-            ((100, 149), 905),
-            ((119, 121), 181),
-            ((120, 121), 181),
+            ((50, 301), 2760),
+            ((75, 301), 2392),
+            ((75, 281), 2024),
+            ((100, 281), 1488),
+            ((100, 170), 930),
+            ((100, 149), 930),
+            ((119, 121), 186),
+            ((120, 121), 186),
             ((160, 170), 0),
         ];
         let chunks = vec![chunk_1, chunk_2, chunk_5];
@@ -2550,7 +2718,7 @@ mod tests {
                 // Test check_constraint
                 {
                     let mut checker = DummyConstraintChecker::default();
-                    txn_file.iter_check_constraint_keys(bound, &mut checker);
+                    txn_file.iter_check_entries(bound, &mut checker);
 
                     let chunk_ref = chunk_ref_check_constraint.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
                     let expected: Vec<_> = chunk_ref.iter(false).map(|r| r.key.to_vec()).collect();
@@ -2744,9 +2912,13 @@ mod tests {
     }
 
     #[maybe_async::async_trait]
-    impl ConstraintChecker for DummyConstraintChecker {
+    impl EntryChecker for DummyConstraintChecker {
+        fn should_check(&self, op: u8, _action: u8) -> bool {
+            op == OP_INSERT || op == OP_CHECK_NOT_EXIST
+        }
+
         #[maybe_async]
-        async fn check(&mut self, key: InnerKey<'_>) -> bool {
+        async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
             self.entries.push(key.to_vec());
             true
         }

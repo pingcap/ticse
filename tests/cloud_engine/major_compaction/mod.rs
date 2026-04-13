@@ -11,11 +11,11 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use rfstore::store::CustomBuilder;
-use test_cloud_server::ServerCluster;
+use test_cloud_server::{ServerCluster, util::request_major_compact_on_store};
 use test_pd_client::PdClientExt;
 use tikv_util::{codec::number::NumberEncoder, time::Instant};
 
-use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val, request_major_compact_on_store};
+use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val};
 
 #[test]
 fn test_major_compaction() {
