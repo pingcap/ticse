@@ -659,62 +659,14 @@ impl EncryptionConfChangeManager {
         req: GenMetaRequest,
     ) -> Result<GenMetaResult, EncryptionConfChangeError> {
         // Orchestrates a gen-meta operation:
-        // 1) reuse any compatible pending `next_file_id`
-        // 2) resolve a target TiKV store to generate meta on (anchor region leader)
-        // 3) request gen-meta from that store's status endpoint
-        // 4) update PD keyspace config (file IDs, owner store id, and optional
-        //    encryption config)
+        // 1) treat as a no-op if EnableCmek matches the CMEK config in PD
+        // 2) reject if PD has a pending `next_file_id` from a previous run
+        // 3) ask the anchor region's leader store to gen-meta
+        // 4) persist the result into PD keyspace config
         let GenMetaRequest { keyspace_id, mode } = req;
 
-        let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
         let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
         let pd_before = status.meta_state;
-        if pd_before.next_file_id != 0 {
-            if let EncryptionMetaGenMode::EnableCmek {
-                cmek_id,
-                vendor,
-                region,
-                endpoint,
-            } = &mode
-            {
-                if pd_before.current_file_id != 0 {
-                    return Err(EncryptionConfChangeError::failed(format!(
-                        "keyspace {} already has current_file_id={} while pending next_file_id={}; pending state is not compatible with enable-cmek",
-                        keyspace_id, pd_before.current_file_id, pd_before.next_file_id
-                    )));
-                }
-
-                let requested_cfg = build_enable_cmek_config(cmek_id, vendor, region, endpoint);
-                let actual_cfg = status.encryption_config.as_ref().ok_or_else(|| {
-                    EncryptionConfChangeError::failed(format!(
-                        "keyspace {} has pending next_file_id={} but PD is missing encryption config",
-                        keyspace_id, pd_before.next_file_id
-                    ))
-                })?;
-                if !cmek_configs_match(actual_cfg, &requested_cfg) {
-                    return Err(EncryptionConfChangeError::failed(format!(
-                        "keyspace {} pending enable-cmek config mismatch: request={:?}, pd={:?}",
-                        keyspace_id, requested_cfg, actual_cfg
-                    )));
-                }
-            }
-
-            let new_data_key_generated = match &mode {
-                EncryptionMetaGenMode::RotateDataKey { .. } => Some(true),
-                EncryptionMetaGenMode::EnableCmek { .. } => None,
-            };
-            return Ok(GenMetaResult {
-                keyspace_id,
-                pd_before,
-                pd_after: pd_before,
-                owner_store_id: status.encryption_meta_job_owner_store_id,
-                gen_meta: EncryptionMetaGenResponse {
-                    file_id: pd_before.next_file_id,
-                    new_data_key_generated,
-                },
-                pd_updated: false,
-            });
-        }
 
         if let EncryptionMetaGenMode::EnableCmek {
             cmek_id,
@@ -723,11 +675,14 @@ impl EncryptionConfChangeManager {
             endpoint,
         } = &mode
         {
-            let requested_cfg = build_enable_cmek_config(cmek_id, vendor, region, endpoint);
             if let Some(current_cfg) = status.encryption_config.as_ref() {
-                if pd_before.current_file_id != 0 && cmek_configs_match(current_cfg, &requested_cfg)
-                {
-                    let file_id = pd_before.current_file_id;
+                let requested_cfg = build_enable_cmek_config(cmek_id, vendor, region, endpoint);
+                if cmek_configs_match(current_cfg, &requested_cfg) {
+                    let file_id = if pd_before.next_file_id != 0 {
+                        pd_before.next_file_id
+                    } else {
+                        pd_before.current_file_id
+                    };
                     return Ok(GenMetaResult {
                         keyspace_id,
                         pd_before,
@@ -735,7 +690,7 @@ impl EncryptionConfChangeManager {
                         owner_store_id: status.encryption_meta_job_owner_store_id,
                         gen_meta: EncryptionMetaGenResponse {
                             file_id,
-                            new_data_key_generated: Some(false),
+                            new_data_key_generated: Some(pd_before.next_file_id != 0),
                         },
                         pd_updated: false,
                     });
@@ -743,6 +698,14 @@ impl EncryptionConfChangeManager {
             }
         }
 
+        if pd_before.next_file_id != 0 {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "keyspace {} already has pending next_file_id={}; finish or cancel the in-progress rollout before issuing another gen-meta",
+                keyspace_id, pd_before.next_file_id
+            )));
+        }
+
+        let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
         let first_region = self
             .resolve_first_region_of_keyspace(pd_client.as_ref(), keyspace_id)
             .await?;
@@ -1919,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_gen_meta_reuses_pending_rotate() {
+    fn test_handle_gen_meta_rejects_pending_rotate() {
         let rt = runtime();
         rt.block_on(async {
             let pd_client: Arc<dyn PdClient> = Arc::new(KeyspaceMetaPdClient {
@@ -1937,7 +1900,7 @@ mod tests {
             });
             let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
 
-            let result = mgr
+            let err = mgr
                 .handle_gen_meta(GenMetaRequest {
                     keyspace_id: 9,
                     mode: EncryptionMetaGenMode::RotateDataKey {
@@ -1945,20 +1908,14 @@ mod tests {
                     },
                 })
                 .await
-                .unwrap();
+                .unwrap_err();
 
-            assert_eq!(
-                result.pd_before,
-                PdEncryptionMetaState {
-                    current_file_id: 100,
-                    next_file_id: 200,
-                }
+            assert!(
+                err.to_string()
+                    .contains("already has pending next_file_id=200"),
+                "unexpected error: {}",
+                err
             );
-            assert_eq!(result.pd_after, result.pd_before);
-            assert_eq!(result.gen_meta.file_id, 200);
-            assert_eq!(result.gen_meta.new_data_key_generated, Some(true));
-            assert_eq!(result.owner_store_id, Some(7));
-            assert!(!result.pd_updated);
         });
     }
 
@@ -2003,7 +1960,7 @@ mod tests {
             );
             assert_eq!(result.pd_after, result.pd_before);
             assert_eq!(result.gen_meta.file_id, 300);
-            assert_eq!(result.gen_meta.new_data_key_generated, None);
+            assert_eq!(result.gen_meta.new_data_key_generated, Some(true));
             assert_eq!(result.owner_store_id, Some(5));
             assert!(!result.pd_updated);
 
@@ -2037,7 +1994,9 @@ mod tests {
 
             assert!(
                 err.to_string()
-                    .contains("pending enable-cmek config mismatch")
+                    .contains("already has pending next_file_id=400"),
+                "unexpected error: {}",
+                err
             );
         });
     }
