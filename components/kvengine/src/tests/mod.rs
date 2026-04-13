@@ -268,7 +268,9 @@ fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
         DEF_BLOCK_SIZE,
         "",
         ks_safe_point_v2_cache,
-        |_| {},
+        |opts| {
+            opts.disable_safe_point_fallback_v1 = false;
+        },
     );
 
     #[allow(deprecated)]
