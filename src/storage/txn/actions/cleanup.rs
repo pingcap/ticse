@@ -1,6 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
+use tikv_util::Either;
+
 use crate::storage::{
     Snapshot, TxnStatus,
     mvcc::{
@@ -33,7 +35,7 @@ pub async fn cleanup<S: Snapshot>(
     ));
 
     match reader.load_lock(&key)? {
-        Some(ref lock) if lock.ts == reader.start_ts => {
+        Some(Either::Left(ref lock)) if lock.ts == reader.start_ts => {
             // If current_ts is not 0, check the Lock's TTL.
             // If the lock is not expired, do not rollback it but report key is locked.
             // If current lock is from txn file, we also reject normal resolve_lock request.
@@ -54,11 +56,15 @@ pub async fn cleanup<S: Snapshot>(
             )
             .await
         }
+        Some(Either::Right(shared_locks)) => Err(ErrorInner::KeyIsLocked(
+            shared_locks.into_lock_info(key.clone().into_raw()?),
+        )
+        .into()),
         l => match check_txn_status_missing_lock(
             txn,
             reader,
             key.clone(),
-            l,
+            l.and_then(|lock_or_shared| lock_or_shared.left()),
             MissingLockAction::rollback_protect(protect_rollback),
             false,
         )

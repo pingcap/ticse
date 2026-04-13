@@ -14,7 +14,7 @@ use tikv::storage::{
     kv::{TxnFileWriteData, WriteData},
     mvcc::{CloudReader, Key, MvccTxn, TxnCommitRecord, WriteType},
 };
-use tikv_util::{box_err, debug, info, warn};
+use tikv_util::{Either, box_err, debug, info, warn};
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use txn_types::{Lock, LockType, ReqType, TimeStamp};
 
@@ -200,7 +200,16 @@ impl LockResolver {
                 start = Key::from_raw(&raw_last);
             }
 
-            for (key, lock) in kv_pairs {
+            for (key, lock_or_shared) in kv_pairs {
+                let lock = match lock_or_shared {
+                    Either::Left(lock) => lock,
+                    Either::Right(_) => {
+                        return Err(box_err!(
+                            "shared locks are not supported by native BR lock resolution: {:?}",
+                            key
+                        ));
+                    }
+                };
                 let commit_ts = if lock.ts.into_inner() < self.truncate_ts {
                     self.txn_status.check_txn_status(&self.tag, &lock).await?
                 } else {
@@ -506,14 +515,23 @@ impl TxnStatus {
             .load_cloud_reader_by_key(&lock.primary, lock, &mut reader_cache)
             .await?;
         let primary_key = Key::from_raw(&lock.primary);
-        if let Some(pk_lock) = cloud_reader.load_lock(&primary_key).unwrap() {
-            if lock.ts == pk_lock.ts {
-                return if pk_lock.use_async_commit {
-                    self.check_secondary_locks(&pk_lock, &mut reader_cache)
-                        .await
-                } else {
-                    Ok(0)
-                };
+        if let Some(lock_or_shared) = cloud_reader.load_lock(&primary_key).unwrap() {
+            match lock_or_shared {
+                Either::Left(pk_lock) if lock.ts == pk_lock.ts => {
+                    return if pk_lock.use_async_commit {
+                        self.check_secondary_locks(&pk_lock, &mut reader_cache)
+                            .await
+                    } else {
+                        Ok(0)
+                    };
+                }
+                Either::Right(_) => {
+                    return Err(box_err!(
+                        "shared locks are not supported by native BR txn-status check: {:?}",
+                        primary_key
+                    ));
+                }
+                Either::Left(_) => {}
             }
         }
         Self::get_txn_status_from_cloud_reader(cloud_reader, &primary_key, lock.ts).await
@@ -586,10 +604,18 @@ impl TxnStatus {
                 // Here check the lock type is necessary.
                 // Pessimistic locks may have the same `start_ts` with Put locks.
                 // Also See https://github.com/tidbcloud/cloud-storage-engine/issues/2596
-                Some(lock) if lock.ts == pk_lock.ts && lock.lock_type != LockType::Pessimistic => {
+                Some(Either::Left(lock))
+                    if lock.ts == pk_lock.ts && lock.lock_type != LockType::Pessimistic =>
+                {
                     if commit_ts < lock.min_commit_ts {
                         commit_ts = lock.min_commit_ts;
                     }
+                }
+                Some(Either::Right(_)) => {
+                    return Err(box_err!(
+                        "shared locks are not supported by native BR secondary-lock check: {:?}",
+                        key
+                    ));
                 }
                 _ => {
                     return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts)

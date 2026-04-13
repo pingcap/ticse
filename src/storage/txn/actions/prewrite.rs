@@ -9,6 +9,7 @@ use kvproto::kvrpcpb::{
     PrewriteRequestPessimisticAction::{self, *},
     WriteConflictReason,
 };
+use tikv_util::Either;
 use txn_types::{
     Key, Mutation, MutationType, OldValue, TimeStamp, Value, Write, WriteType, is_short_value,
 };
@@ -77,7 +78,13 @@ pub async fn prewrite<S: Snapshot>(
     let mut lock_amended = false;
 
     let lock_status = match reader.load_lock(&mutation.key)? {
-        Some(lock) => mutation.check_lock(lock, pessimistic_action)?,
+        Some(Either::Left(lock)) => mutation.check_lock(lock, pessimistic_action)?,
+        Some(Either::Right(shared_locks)) => {
+            return Err(ErrorInner::KeyIsLocked(
+                shared_locks.into_lock_info(mutation.key.to_raw()?),
+            )
+            .into());
+        }
         // DoPessimisticCheck keys expect pessimistic locks. If missing, amend the lock.
         None if matches!(pessimistic_action, DoPessimisticCheck) => {
             amend_pessimistic_lock(&mut mutation, reader).await?;

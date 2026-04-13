@@ -20,6 +20,7 @@ use kvproto::{
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
+use tikv_util::Either;
 use txn_types::{Key, LockType, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -907,14 +908,23 @@ impl TxnFileCommand {
             caller_start_ts,
         )?;
         let mut reader = CloudReader::new(snap_access.clone(), true);
-        if let Some(lock) = reader.load_lock(&primary_key).unwrap() {
-            if lock.ts == self.txn_file_ref.start_ts.into() {
-                return self.process_check_txn_status_lock_exists(
-                    primary_key,
-                    lock,
-                    current_ts,
-                    caller_start_ts,
-                );
+        if let Some(lock_or_shared) = reader.load_lock(&primary_key).unwrap() {
+            match lock_or_shared {
+                Either::Left(lock) if lock.ts == self.txn_file_ref.start_ts.into() => {
+                    return self.process_check_txn_status_lock_exists(
+                        primary_key,
+                        lock,
+                        current_ts,
+                        caller_start_ts,
+                    );
+                }
+                Either::Right(shared_locks) => {
+                    let raw_key = primary_key.clone().into_raw()?;
+                    return Err(
+                        ErrorInner::KeyIsLocked(shared_locks.into_lock_info(raw_key)).into(),
+                    );
+                }
+                Either::Left(_) => {}
             }
         }
         let txn_status = self
@@ -1575,8 +1585,15 @@ impl TxnFilePessimisticActionChecker {
         // We need to verify the action byte again in case the file is corrupted.
         let action = PessimisticAction::try_from(action)
             .map_err(|e| MvccError::from(ErrorInner::Other(e.into())))?;
-        if let Some(lock) = self.reader.load_lock_with_raw_key(&self.current_raw_key)? {
-            self.check_lock(lock, action)?;
+        if let Some(lock_or_shared) = self.reader.load_lock_with_raw_key(&self.current_raw_key)? {
+            match lock_or_shared {
+                Either::Left(lock) => self.check_lock(lock, action)?,
+                Either::Right(shared_locks) => {
+                    return Err(MvccError::from(ErrorInner::KeyIsLocked(
+                        shared_locks.into_lock_info(self.current_raw_key.clone()),
+                    )));
+                }
+            }
         } else if action == PessimisticAction::DoCheck {
             self.amend_pessimistic_lock().await?;
         }

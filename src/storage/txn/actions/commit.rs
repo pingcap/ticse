@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
+use tikv_util::Either;
 use txn_types::{Key, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -26,8 +27,8 @@ pub async fn commit<S: Snapshot>(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts,).into()
     ));
 
-    let mut lock = match reader.load_lock(&key)? {
-        Some(lock) if lock.ts == reader.start_ts => {
+    let (mut lock, should_commit) = match reader.load_lock(&key)? {
+        Some(Either::Left(lock)) if lock.ts == reader.start_ts => {
             let mut min_commit_ts = lock.min_commit_ts;
             let mut reject_by_backup_ts = false;
 
@@ -83,8 +84,15 @@ pub async fn commit<S: Snapshot>(
                     "lock" => ?lock,
                     "writes" => ?writes,
                 );
+                (lock, false)
+            } else {
+                (lock, true)
             }
-            lock
+        }
+        Some(Either::Right(shared_locks)) => {
+            return Err(
+                ErrorInner::KeyIsLocked(shared_locks.into_lock_info(key.into_raw()?)).into(),
+            );
         }
         _ => {
             return match reader.get_txn_commit_record(&key).await?.info() {
@@ -116,7 +124,7 @@ pub async fn commit<S: Snapshot>(
         }
     };
 
-    if lock.lock_type == LockType::Pessimistic {
+    if !should_commit {
         return Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), TimeStamp::zero()));
     }
 

@@ -95,6 +95,7 @@ use resource_metering::{
 };
 use tikv_kv::{OnAppliedCb, SnapshotExt};
 use tikv_util::{
+    Either,
     future::try_poll,
     quota_limiter::QuotaLimiter,
     time::{Instant, ThreadReadId, duration_to_sec},
@@ -1522,9 +1523,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     statistics.add(&reader.take_statistics());
                     let (kv_pairs, _) = result?;
                     let mut locks = Vec::with_capacity(kv_pairs.len());
-                    for (key, lock) in kv_pairs {
-                        let lock_info =
-                            lock.into_lock_info(key.into_raw().map_err(txn::Error::from)?);
+                    for (key, lock_or_shared_locks) in kv_pairs {
+                        let raw_key = key.into_raw().map_err(txn::Error::from)?;
+                        let lock_info = match lock_or_shared_locks {
+                            Either::Left(lock) => lock.into_lock_info(raw_key),
+                            Either::Right(shared_locks) => shared_locks.into_lock_info(raw_key),
+                        };
                         locks.push(lock_info);
                     }
 

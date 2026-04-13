@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
+use tikv_util::Either;
 use txn_types::{Key, ReqType, TimeStamp};
 
 use crate::storage::{
@@ -69,7 +70,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
         ));
 
         let lock = match reader.load_lock(&self.primary_key)? {
-            Some(mut lock) if lock.ts == self.start_ts => {
+            Some(Either::Left(mut lock)) if lock.ts == self.start_ts => {
                 if !lock.is_txn_file {
                     if lock.ttl < self.advise_ttl {
                         lock.ttl = self.advise_ttl;
@@ -83,6 +84,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
                 }
 
                 lock
+            }
+            Some(Either::Right(shared_locks)) => {
+                return Err(MvccError::from(MvccErrorInner::KeyIsLocked(
+                    shared_locks.into_lock_info(self.primary_key.into_raw()?),
+                ))
+                .into());
             }
             _ => {
                 return Err(MvccError::from(MvccErrorInner::TxnNotFound {

@@ -50,7 +50,7 @@ pub use resolve_lock::{RESOLVE_LOCK_BATCH_SIZE, ResolveLock};
 pub use resolve_lock_lite::ResolveLockLite;
 pub use resolve_lock_readphase::ResolveLockReadPhase;
 pub use rollback::Rollback;
-use tikv_util::deadline::Deadline;
+use tikv_util::{Either, deadline::Deadline};
 use tracker::RequestType;
 pub use txn_heart_beat::TxnHeartBeat;
 use txn_types::{Key, TimeStamp, Value, Write};
@@ -523,7 +523,16 @@ pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
 ) -> Result<LockWritesVals> {
     let mut writes = vec![];
     let mut values = vec![];
-    let lock = reader.load_lock(key)?;
+    let lock = reader
+        .load_lock(key)?
+        .and_then(|lock_or_shared| match lock_or_shared {
+            Either::Left(lock) => Some(lock),
+            // This debug surface returns one representative holder for shared locks.
+            Either::Right(mut shared_locks) => {
+                let first_ts = shared_locks.iter_ts().next().cloned();
+                first_ts.and_then(|ts| shared_locks.get_lock(&ts).ok().flatten().cloned())
+            }
+        });
     if let Some(reader) = reader.cloud_reader.as_mut() {
         writes = reader.scan_write_for_key(key, ts)?;
         writes.extend(reader.get_extras(key));

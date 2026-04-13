@@ -2,6 +2,7 @@
 
 // #[PerformanceCriticalPath]
 use concurrency_manager::{ConcurrencyManager, InvalidMaxTsUpdate};
+use tikv_util::Either;
 use txn_types::{Key, ReqType, TimeStamp};
 
 use crate::storage::{
@@ -107,7 +108,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
         ));
 
         let (txn_status, released) = match reader.load_lock(&self.primary_key)? {
-            Some(lock) if lock.ts == self.lock_ts => {
+            Some(Either::Left(lock)) if lock.ts == self.lock_ts => {
                 // Capture lock info for logging before consuming it
                 let lock_type = lock.lock_type;
                 let ttl = lock.ttl;
@@ -167,12 +168,20 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
 
                 result
             }
+            Some(Either::Right(shared_locks)) => {
+                return Err(crate::storage::mvcc::Error::from(
+                    crate::storage::mvcc::ErrorInner::KeyIsLocked(
+                        shared_locks.into_lock_info(self.primary_key.clone().into_raw()?),
+                    ),
+                )
+                .into());
+            }
             l => {
                 let result = check_txn_status_missing_lock(
                     &mut txn,
                     &mut reader,
                     self.primary_key.clone(),
-                    l,
+                    l.and_then(|lock_or_shared| lock_or_shared.left()),
                     MissingLockAction::rollback(self.rollback_if_not_exist),
                     self.resolving_pessimistic_lock,
                 )

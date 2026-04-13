@@ -3,6 +3,7 @@
 // #[PerformanceCriticalPath]
 use std::mem;
 
+use tikv_util::Either;
 use txn_types::{Key, LockType, ReqType, TimeStamp};
 
 use crate::storage::{
@@ -76,18 +77,26 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                 ))
                 .into()
             ));
-            let released_lock: MvccResult<_> = if let Some(lock) = reader.load_lock(&key)? {
-                if lock.lock_type == LockType::Pessimistic
-                    && lock.ts == self.start_ts
-                    && lock.for_update_ts <= self.for_update_ts
-                {
-                    Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+            let released_lock: MvccResult<_> =
+                if let Some(lock_or_shared) = reader.load_lock(&key)? {
+                    match lock_or_shared {
+                        Either::Left(lock)
+                            if lock.lock_type == LockType::Pessimistic
+                                && lock.ts == self.start_ts
+                                && lock.for_update_ts <= self.for_update_ts =>
+                        {
+                            Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+                        }
+                        Either::Left(_) => Ok(None),
+                        Either::Right(shared_locks) => Err(crate::storage::mvcc::Error::from(
+                            crate::storage::mvcc::ErrorInner::KeyIsLocked(
+                                shared_locks.into_lock_info(key.into_raw()?),
+                            ),
+                        )),
+                    }
                 } else {
                     Ok(None)
-                }
-            } else {
-                Ok(None)
-            };
+                };
             released_locks.push(released_lock?);
         }
 

@@ -3,6 +3,7 @@
 // #[PerformanceCriticalPath]
 use protobuf::Message;
 use resource_metering::record_network_out_bytes;
+use tikv_util::Either;
 use txn_types::{Key, Lock, ReqType, WriteType};
 
 use crate::storage::{
@@ -82,7 +83,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             // Checks whether the given secondary lock exists.
             let (status, need_rollback, rollback_overlapped_write) = match reader.load_lock(&key)? {
                 // The lock exists, the lock information is returned.
-                Some(lock) if lock.ts == self.start_ts => {
+                Some(Either::Left(lock)) if lock.ts == self.start_ts => {
                     if lock.lock_type == LockType::Pessimistic {
                         let for_update_ts = lock.for_update_ts;
                         let ttl = lock.ttl;
@@ -106,10 +107,28 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                         (SecondaryLockStatus::Locked(lock), false, None)
                     }
                 }
+                // Async commit transactions don't write shared locks, so if we get
+                // SharedLocks, check the write CF for the commit record directly.
+                Some(Either::Right(_)) => match reader.get_txn_commit_record(&key).await? {
+                    TxnCommitRecord::SingleRecord { commit_ts, write } => {
+                        let status = if write.write_type != WriteType::Rollback {
+                            SecondaryLockStatus::Committed(commit_ts)
+                        } else {
+                            SecondaryLockStatus::RolledBack
+                        };
+                        (status, false, None)
+                    }
+                    TxnCommitRecord::OverlappedRollback { .. } => {
+                        (SecondaryLockStatus::RolledBack, false, None)
+                    }
+                    TxnCommitRecord::None { overlapped_write } => {
+                        (SecondaryLockStatus::RolledBack, true, overlapped_write)
+                    }
+                },
                 // Searches the write CF for the commit record of the lock and returns the commit
                 // timestamp (0 if the lock is not committed).
                 l => {
-                    mismatch_lock = l;
+                    mismatch_lock = l.and_then(|lock_or_shared| lock_or_shared.left());
                     match reader.get_txn_commit_record(&key).await? {
                         TxnCommitRecord::SingleRecord { commit_ts, write } => {
                             let status = if write.write_type != WriteType::Rollback {

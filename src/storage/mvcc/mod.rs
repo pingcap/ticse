@@ -15,8 +15,8 @@ use kvproto::kvrpcpb::{self, Assertion, IsolationLevel};
 use thiserror::Error;
 use tikv_util::{metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data, set_panic_mark};
 pub use txn_types::{
-    Key, Lock, LockType, Mutation, SHORT_VALUE_MAX_LEN, TimeStamp, Value, Write, WriteRef,
-    WriteType,
+    Key, Lock, LockOrSharedLocks, LockType, Mutation, SHORT_VALUE_MAX_LEN, SharedLocks, TimeStamp,
+    Value, Write, WriteRef, WriteType,
 };
 
 pub use self::{
@@ -521,7 +521,7 @@ pub mod tests {
         ts: TimeStamp,
     ) -> Result<()> {
         if let Some(lock) = reader.load_lock(key)? {
-            if let Err(e) = Lock::check_ts_conflict(
+            if let Err(e) = txn_types::check_ts_conflict(
                 Cow::Owned(lock),
                 key,
                 ts,
@@ -588,7 +588,12 @@ pub mod tests {
     ) -> Lock {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = MvccReader::new(snapshot, None, true);
-        let lock = reader.load_lock(&Key::from_raw(key)).unwrap().unwrap();
+        let lock = reader
+            .load_lock(&Key::from_raw(key))
+            .unwrap()
+            .unwrap()
+            .left()
+            .expect("expected non-shared lock");
         assert_eq!(lock.ts, start_ts.into());
         assert_ne!(lock.lock_type, LockType::Pessimistic);
         lock
@@ -602,7 +607,12 @@ pub mod tests {
     ) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = MvccReader::new(snapshot, None, true);
-        let lock = reader.load_lock(&Key::from_raw(key)).unwrap().unwrap();
+        let lock = reader
+            .load_lock(&Key::from_raw(key))
+            .unwrap()
+            .unwrap()
+            .left()
+            .expect("expected non-shared lock");
         assert_eq!(lock.ts, start_ts.into());
         assert_ne!(lock.lock_type, LockType::Pessimistic);
         assert_eq!(lock.ttl, ttl);
@@ -618,7 +628,12 @@ pub mod tests {
     ) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = MvccReader::new(snapshot, None, true);
-        let lock = reader.load_lock(&Key::from_raw(key)).unwrap().unwrap();
+        let lock = reader
+            .load_lock(&Key::from_raw(key))
+            .unwrap()
+            .unwrap()
+            .left()
+            .expect("expected non-shared lock");
         assert_eq!(lock.ts, start_ts.into());
         assert_eq!(lock.ttl, ttl);
         assert_eq!(lock.min_commit_ts, min_commit_ts.into());
