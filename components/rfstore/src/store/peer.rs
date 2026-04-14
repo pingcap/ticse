@@ -2617,9 +2617,9 @@ impl PreprocessRef<'_> {
             return Ok(());
         }
         if shard_meta.has_txn_file_locks() {
-            // Keep this path side-effect free. Leader-local split paths can
-            // opportunistically schedule background active resolve, but
-            // preprocess is replay-sensitive and remains the final safety gate.
+            // Keep this path side-effect free. Periodic split-check ticks may
+            // schedule background active resolve, but preprocess is
+            // replay-sensitive and remains the final safety gate.
             record_txn_file_split_denied(
                 "preprocess_pending_splits",
                 shard_meta.txn_file_locks().len(),

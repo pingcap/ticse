@@ -580,7 +580,7 @@ Design note.
 - The custom request carries a `TxnFileRef`, not the file content.
 - The actual file data is stored in DFS and loaded by kvengine.
 - cloud_server also starts a dedicated `txn-file-lock-resolve-worker` for
-  split-triggered active resolution of old txn-file locks.
+  split-check-tick-triggered active resolution of old txn-file locks.
 - That worker owns a small multi-thread tokio runtime plus a single shared
   `tikv_client::TransactionClient` cache built lazily in `api_v2_no_prefix`
   mode from PD endpoints plus `SecurityConfig`.

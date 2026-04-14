@@ -510,7 +510,8 @@ impl TxnFileLocks {
     where
         I: IntoIterator<Item = u64>,
     {
-        let mut lock_infos = Vec::new();
+        let mut start_tss = start_tss.into_iter();
+        let mut lock_infos = Vec::with_capacity(start_tss.size_hint().0);
         for start_ts in start_tss {
             let lock_val_prefix = self.inner.get(&start_ts).ok_or_else(|| {
                 crate::Error::Other(box_err!("missing txn file lock for start_ts {}", start_ts))

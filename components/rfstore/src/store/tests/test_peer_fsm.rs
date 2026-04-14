@@ -106,13 +106,19 @@ fn install_resolve_scheduler(
     (resolve_scheduler, receiver)
 }
 
-fn set_txn_file_lock(fsm: &mut PeerFsm, meta: &ShardMeta, start_ts: TimeStamp, lock_val: Vec<u8>) {
+fn set_txn_file_locks(fsm: &mut PeerFsm, meta: &ShardMeta, locks: &[(TimeStamp, Vec<u8>)]) {
     let mut shard_meta = meta.clone();
-    let mut txn_file = TxnFileRef::new();
-    txn_file.set_start_ts(start_ts.into_inner());
-    txn_file.set_lock_val_prefix(lock_val);
-    shard_meta.merge_txn_file_ref(&txn_file, shard_meta.txn_file_locks().seq() + 1);
+    for (start_ts, lock_val) in locks {
+        let mut txn_file = TxnFileRef::new();
+        txn_file.set_start_ts(start_ts.into_inner());
+        txn_file.set_lock_val_prefix(lock_val.clone());
+        shard_meta.merge_txn_file_ref(&txn_file, shard_meta.txn_file_locks().seq() + 1);
+    }
     fsm.peer.mut_store().shard_meta = Some(shard_meta);
+}
+
+fn set_txn_file_lock(fsm: &mut PeerFsm, meta: &ShardMeta, start_ts: TimeStamp, lock_val: Vec<u8>) {
+    set_txn_file_locks(fsm, meta, &[(start_ts, lock_val)]);
 }
 
 fn make_txn_file_lock(start_ts: TimeStamp) -> Vec<u8> {
@@ -129,6 +135,20 @@ fn make_txn_file_lock(start_ts: TimeStamp) -> Vec<u8> {
     .to_bytes()
 }
 
+fn handle_peer_msgs(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext, msgs: Vec<PeerMsg>) {
+    let mut msgs = msgs.into_iter().map(Box::new).collect::<Vec<_>>();
+    let mut handler = PeerMsgHandler::new(fsm, raft_ctx);
+    handler.handle_msgs(&mut msgs);
+}
+
+fn start_peer(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext) {
+    handle_peer_msgs(fsm, raft_ctx, vec![PeerMsg::Start]);
+}
+
+fn tick_peer(fsm: &mut PeerFsm, raft_ctx: &mut RaftContext) {
+    handle_peer_msgs(fsm, raft_ctx, vec![PeerMsg::Tick]);
+}
+
 #[test]
 fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     let (scheduler, mut receiver) = tikv_util::worker::dummy_scheduler();
@@ -138,7 +158,7 @@ fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     let empty_task = ResolveTxnFileLocksTask {
         tag: PeerTag::default(),
         region_id,
-        source: ResolveSource::HalfSplit,
+        source: ResolveSource::SplitCheckTick,
         locks: Vec::new(),
     };
     assert_eq!(
@@ -159,7 +179,7 @@ fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     let non_empty_task = ResolveTxnFileLocksTask {
         tag: PeerTag::default(),
         region_id,
-        source: ResolveSource::HalfSplit,
+        source: ResolveSource::SplitCheckTick,
         locks: vec![lock],
     };
     assert_eq!(
@@ -631,7 +651,7 @@ fn test_half_split_region() {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Old txn file lock => PD split skipped and resolve task scheduled
+    // SCENARIO: Old txn file lock => PD split skipped and no resolve task
     // ─────────────────────────────────────────────────────────────────────────────
     {
         let mut bucket_stats = pd_client::BucketStat::default();
@@ -662,23 +682,14 @@ fn test_half_split_region() {
 
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected PD split to be skipped");
-        let task = resolve_receiver
-            .recv_timeout(TASK_RECV_TIMEOUT)
-            .unwrap()
-            .unwrap();
-        assert_eq!(task.region_id, region.get_id());
-        assert_eq!(task.source, ResolveSource::HalfSplit);
-        assert_eq!(task.locks.len(), 1);
-        assert_eq!(task.locks[0].get_key(), b"k2");
-        assert_eq!(task.locks[0].get_lock_version(), old_start_ts.into_inner());
-        raft_ctx
-            .global
-            .txn_file_lock_resolve_scheduler
-            .cancel(region.get_id());
+        assert!(matches!(
+            resolve_receiver.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Threshold 0 disables active resolve even for old txn file locks
+    // SCENARIO: Threshold 0 still skips PD split and schedules nothing
     // ─────────────────────────────────────────────────────────────────────────────
     {
         raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(0);
@@ -733,26 +744,151 @@ fn test_half_split_region() {
 }
 
 #[test]
-fn test_half_split_region_active_resolve_respects_cooldown() {
+fn test_split_check_tick_active_resolve_schedules_only_old_locks_and_uses_region_start_key() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
+    let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
+    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(b"tick-start"));
+    fsm.peer.mut_store().set_region(region.clone());
+    let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
+    let young_start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
+    set_txn_file_locks(
+        &mut fsm,
+        &base_meta,
+        &[
+            (old_start_ts, make_txn_file_lock(old_start_ts)),
+            (young_start_ts, make_txn_file_lock(young_start_ts)),
+        ],
+    );
+
+    start_peer(&mut fsm, &mut raft_ctx);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    let task = resolve_receiver
+        .recv_timeout(TASK_RECV_TIMEOUT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.region_id, region.get_id());
+    assert_eq!(task.source, ResolveSource::SplitCheckTick);
+    assert_eq!(task.locks.len(), 1);
+    assert_eq!(task.locks[0].get_key(), b"tick-start");
+    assert_eq!(task.locks[0].get_lock_version(), old_start_ts.into_inner());
+    resolve_scheduler.cancel(region.get_id());
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_split_check_tick_active_resolve_runs_before_import_mode_and_supports_empty_start_key() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
+    let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
+    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+
+    fsm.peer.raft_group.raft.state = Leader;
+    let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
+    set_txn_file_lock(
+        &mut fsm,
+        &base_meta,
+        old_start_ts,
+        make_txn_file_lock(old_start_ts),
+    );
+    raft_ctx.global.importer.enter_import_mode().unwrap();
+
+    start_peer(&mut fsm, &mut raft_ctx);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    let task = resolve_receiver
+        .recv_timeout(TASK_RECV_TIMEOUT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.region_id, fsm.peer.region().get_id());
+    assert_eq!(task.source, ResolveSource::SplitCheckTick);
+    assert_eq!(task.locks.len(), 1);
+    assert!(task.locks[0].get_key().is_empty());
+    resolve_scheduler.cancel(fsm.peer.region().get_id());
+    raft_ctx.global.importer.enter_normal_mode().unwrap();
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_split_check_tick_active_resolve_skips_without_eligible_work() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (_resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
+    let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
+    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+
+    fsm.peer.raft_group.raft.state = Leader;
+    start_peer(&mut fsm, &mut raft_ctx);
+
+    tick_peer(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        resolve_receiver.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    let young_start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
+    set_txn_file_lock(
+        &mut fsm,
+        &base_meta,
+        young_start_ts,
+        make_txn_file_lock(young_start_ts),
+    );
+    tick_peer(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        resolve_receiver.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
+    set_txn_file_lock(
+        &mut fsm,
+        &base_meta,
+        old_start_ts,
+        make_txn_file_lock(old_start_ts),
+    );
+    raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(0);
+    tick_peer(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        resolve_receiver.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
+    fsm.peer.raft_group.raft.state = Follower;
+    tick_peer(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        resolve_receiver.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_split_check_tick_active_resolve_respects_cooldown() {
     test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
     raft_ctx.cfg.txn_file_lock_active_resolve.rate_limit = ReadableDuration::millis(100);
-
-    let mut bucket_stats = pd_client::BucketStat::default();
-    let mut meta = pd_client::BucketMeta::default();
-    meta.keys = vec![
-        encode_bytes(b"k0"),
-        encode_bytes(b"k1"),
-        encode_bytes(b"k2"),
-        encode_bytes(b"k3"),
-    ];
-    bucket_stats.meta = Arc::new(meta);
+    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
 
     fsm.peer.raft_group.raft.state = Leader;
-    fsm.peer.buckets = Some(bucket_stats);
     let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
     set_txn_file_lock(
         &mut fsm,
@@ -762,18 +898,14 @@ fn test_half_split_region_active_resolve_respects_cooldown() {
     );
 
     let region = fsm.peer.region().clone();
-    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_schedule_half_split_region(
-        region.get_region_epoch().clone(),
-        CheckPolicy::Usekey,
-        "pd",
-    );
-
+    start_peer(&mut fsm, &mut raft_ctx);
+    tick_peer(&mut fsm, &mut raft_ctx);
     let first_task = resolve_receiver
         .recv_timeout(TASK_RECV_TIMEOUT)
         .unwrap()
         .unwrap();
     assert_eq!(first_task.region_id, region.get_id());
+    assert_eq!(first_task.source, ResolveSource::SplitCheckTick);
 
     let mut guard = resolve_scheduler.attempt_guard(region.get_id());
     guard.mark_started();
@@ -783,29 +915,20 @@ fn test_half_split_region_active_resolve_respects_cooldown() {
         ResolveScheduleCheck::RateLimited { remaining } if remaining > Duration::ZERO
     ));
 
-    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_schedule_half_split_region(
-        region.get_region_epoch().clone(),
-        CheckPolicy::Usekey,
-        "pd",
-    );
+    tick_peer(&mut fsm, &mut raft_ctx);
     assert!(matches!(
         resolve_receiver.recv_timeout(Duration::from_millis(50)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     ));
 
     thread::sleep(Duration::from_millis(120));
-    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_schedule_half_split_region(
-        region.get_region_epoch().clone(),
-        CheckPolicy::Usekey,
-        "pd",
-    );
+    tick_peer(&mut fsm, &mut raft_ctx);
     let second_task = resolve_receiver
         .recv_timeout(TASK_RECV_TIMEOUT)
         .unwrap()
         .unwrap();
     assert_eq!(second_task.region_id, region.get_id());
+    assert_eq!(second_task.source, ResolveSource::SplitCheckTick);
     resolve_scheduler.cancel(region.get_id());
 
     set_properties(Some(GroupProperties::default()));
@@ -878,8 +1001,8 @@ fn test_validate_split_region() {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Old transaction file lock => returns `Error::KeyErrors` and
-    // schedules resolve
+    // SCENARIO: Old transaction file lock => returns `Error::KeyErrors` without
+    // scheduling
     // ─────────────────────────────────────────────────────────────────────────────
     {
         let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
@@ -911,19 +1034,10 @@ fn test_validate_split_region() {
             "unexpected result: {:?}",
             res
         );
-        let task = resolve_receiver
-            .recv_timeout(TASK_RECV_TIMEOUT)
-            .unwrap()
-            .unwrap();
-        assert_eq!(task.region_id, fsm.peer.region().get_id());
-        assert_eq!(task.source, ResolveSource::UseKeySplit);
-        assert_eq!(task.locks.len(), 1);
-        assert_eq!(task.locks[0].get_key(), b"valid_key");
-        assert_eq!(task.locks[0].get_lock_version(), old_start_ts.into_inner());
-        raft_ctx
-            .global
-            .txn_file_lock_resolve_scheduler
-            .cancel(fsm.peer.region().get_id());
+        assert!(matches!(
+            resolve_receiver.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
 
         raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(0);
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);

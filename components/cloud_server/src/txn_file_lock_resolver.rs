@@ -535,7 +535,7 @@ mod tests {
         ResolveTxnFileLocksTask {
             tag: Default::default(),
             region_id,
-            source: ResolveSource::AutoSplit,
+            source: ResolveSource::SplitCheckTick,
             locks: vec![lock],
         }
     }

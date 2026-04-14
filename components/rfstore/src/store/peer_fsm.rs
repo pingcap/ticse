@@ -1416,11 +1416,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "split_key" => log_wrappers::hex_encode(split_key.clone()),
             );
             // The split key comes from the bucket key, which is the encoded key.
-            self.schedule_ask_split(
-                vec![split_key],
-                ResolveSource::HalfSplit,
-                SplitReason::Admin,
-            );
+            self.schedule_ask_split(vec![split_key], "half_split", SplitReason::Admin);
         } else {
             warn!(
                 "no need to schedule, split key not found";
@@ -1461,6 +1457,9 @@ impl<'a> PeerMsgHandler<'a> {
 
             if !is_leader {
                 return false;
+            }
+            if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
+                self.maybe_schedule_txn_file_lock_active_resolve_on_split_check_tick(shard_meta);
             }
             // When Lightning or BR is importing data to TiKV, their ingest-request may fail
             // because of region-epoch not matched. So we hope TiKV do not check
@@ -1523,7 +1522,7 @@ impl<'a> PeerMsgHandler<'a> {
                     );
                     self.schedule_ask_split(
                         vec![Key::from_raw(k.chunk()).into_encoded()],
-                        ResolveSource::AutoSplit,
+                        "auto_split",
                         SplitReason::Size,
                     );
                     return true;
@@ -1576,7 +1575,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn schedule_ask_split(
         &mut self,
         split_keys: Vec<Vec<u8>>,
-        source: ResolveSource,
+        split_source: &'static str,
         reason: SplitReason,
     ) {
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
@@ -1586,12 +1585,9 @@ impl<'a> PeerMsgHandler<'a> {
                     shard_meta.txn_file_locks().len(),
                 );
                 warn!("{} skip ask split because txn file locks exist", self.peer.tag();
-                    "source" => source.as_str(),
+                    "source" => split_source,
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
-                if let Some(split_key) = split_keys.first() {
-                    self.maybe_schedule_txn_file_lock_active_resolve(source, split_key, shard_meta);
-                }
                 return;
             }
         }
@@ -1632,7 +1628,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         info!("region {} split by iterate", self.peer.tag());
-        self.schedule_ask_split(keys, ResolveSource::AutoSplit, SplitReason::Size);
+        self.schedule_ask_split(keys, "auto_split", SplitReason::Size);
     }
 
     // For idle regions, we need tick to trigger switch mem-table and shrink
@@ -1797,19 +1793,11 @@ impl<'a> PeerMsgHandler<'a> {
                     .txn_file_locks()
                     .get_lock_infos(&raw_key)
                     .map_err(|err| {
-                        Self::record_txn_file_active_resolve_schedule(
-                            ResolveSource::UseKeySplit,
-                            "parse_error",
-                        );
                         error!("{} validate_split_region: get txn file key errors failed", tag;
                             "txn_file_locks" => ?shard_meta.txn_file_locks(),
                             "err" => ?err);
                         Error::Other(box_err!("get txn file key errors failed"))
                     })?;
-                self.schedule_txn_file_lock_active_resolve_from_lock_infos(
-                    ResolveSource::UseKeySplit,
-                    &lock_infos,
-                );
                 return Err(Error::KeyErrors(lock_infos_to_key_errors(lock_infos)));
             }
         }
@@ -3408,6 +3396,37 @@ impl PeerMsgHandler<'_> {
         (threshold_ms != 0).then_some((threshold_ms, cfg.rate_limit.0))
     }
 
+    fn txn_file_lock_active_resolve_tick_gate(
+        &self,
+        txn_file_locks: &kvengine::TxnFileLocks,
+    ) -> Option<(u64 /* threshold_ms */, Duration /* rate_limit */)> {
+        let source = ResolveSource::SplitCheckTick;
+        let Some((threshold_ms, rate_limit)) = self.txn_file_lock_active_resolve_settings() else {
+            return None;
+        };
+        if txn_file_locks.is_empty() {
+            return None;
+        }
+
+        let physical_now = TimeStamp::physical_now();
+        if txn_file_locks
+            .get_locks()
+            .keys()
+            .any(|start_ts| Self::txn_file_lock_age_ms(*start_ts, physical_now) >= threshold_ms)
+        {
+            return Some((threshold_ms, rate_limit));
+        }
+
+        Self::record_txn_file_active_resolve_schedule(source, "no_eligible_lock");
+        debug!("{} active resolve txn file locks found no eligible locks", self.peer.tag();
+            "source" => source.as_str(),
+            "region_id" => self.region_id(),
+            "threshold_ms" => threshold_ms,
+            "current_locks" => txn_file_locks.len(),
+        );
+        None
+    }
+
     fn txn_file_lock_active_resolve_ready(&self, source: ResolveSource) -> bool {
         let tag = self.peer.tag();
         let region_id = self.region_id();
@@ -3512,50 +3531,15 @@ impl PeerMsgHandler<'_> {
         }
     }
 
-    fn schedule_txn_file_lock_active_resolve_from_lock_infos(
+    fn maybe_schedule_txn_file_lock_active_resolve_on_split_check_tick(
         &self,
-        source: ResolveSource,
-        lock_infos: &[kvrpcpb::LockInfo],
-    ) {
-        let Some((threshold_ms, rate_limit)) = self.txn_file_lock_active_resolve_settings() else {
-            return;
-        };
-        let tag = self.peer.tag();
-        let region_id = self.region_id();
-        if !self.txn_file_lock_active_resolve_ready(source) {
-            return;
-        }
-
-        let physical_now = TimeStamp::physical_now();
-        let eligible_locks = lock_infos
-            .iter()
-            .filter(|lock_info| {
-                Self::txn_file_lock_age_ms(lock_info.get_lock_version(), physical_now)
-                    >= threshold_ms
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if eligible_locks.is_empty() {
-            Self::record_txn_file_active_resolve_schedule(source, "no_eligible_lock");
-            debug!("{} active resolve txn file locks found no eligible locks", tag;
-                "source" => source.as_str(),
-                "region_id" => region_id,
-                "threshold_ms" => threshold_ms,
-                "current_locks" => lock_infos.len(),
-            );
-            return;
-        }
-
-        self.schedule_txn_file_lock_resolve_task(source, eligible_locks, rate_limit);
-    }
-
-    fn maybe_schedule_txn_file_lock_active_resolve(
-        &self,
-        source: ResolveSource,
-        encoded_probe_key: &[u8],
         shard_meta: &kvengine::ShardMeta,
     ) {
-        let Some((threshold_ms, rate_limit)) = self.txn_file_lock_active_resolve_settings() else {
+        let source = ResolveSource::SplitCheckTick;
+        let txn_file_locks = shard_meta.txn_file_locks();
+        let Some((threshold_ms, rate_limit)) =
+            self.txn_file_lock_active_resolve_tick_gate(txn_file_locks)
+        else {
             return;
         };
         let tag = self.peer.tag();
@@ -3564,43 +3548,18 @@ impl PeerMsgHandler<'_> {
             return;
         }
 
-        let mut encoded_probe_key = encoded_probe_key;
-        let raw_key = match decode_bytes(&mut encoded_probe_key, false) {
-            Ok(raw_key) => raw_key,
-            Err(err) => {
-                Self::record_txn_file_active_resolve_schedule(source, "parse_error");
-                error!("{} active resolve txn file locks failed to decode split key", tag;
-                    "source" => source.as_str(),
-                    "region_id" => region_id,
-                    "err" => ?err,
-                );
-                return;
-            }
-        };
-
-        let txn_file_locks = shard_meta.txn_file_locks();
         let physical_now = TimeStamp::physical_now();
-        let eligible_start_tss = txn_file_locks
-            .get_locks()
-            .keys()
-            .filter_map(|start_ts| {
-                (Self::txn_file_lock_age_ms(*start_ts, physical_now) >= threshold_ms)
-                    .then_some(*start_ts)
-            })
-            .collect::<Vec<_>>();
-        if eligible_start_tss.is_empty() {
-            Self::record_txn_file_active_resolve_schedule(source, "no_eligible_lock");
-            debug!("{} active resolve txn file locks found no eligible locks", tag;
-                "source" => source.as_str(),
-                "region_id" => region_id,
-                "threshold_ms" => threshold_ms,
-                "current_locks" => txn_file_locks.len(),
-            );
-            return;
+        let mut eligible_start_tss = Vec::with_capacity(txn_file_locks.len());
+        for start_ts in txn_file_locks.get_locks().keys() {
+            if Self::txn_file_lock_age_ms(*start_ts, physical_now) >= threshold_ms {
+                eligible_start_tss.push(*start_ts);
+            }
         }
+        debug_assert!(!eligible_start_tss.is_empty());
 
+        let raw_probe_key = util::raw_start_key(self.peer.get_preprocessed_region());
         let eligible_locks =
-            match txn_file_locks.get_lock_infos_by_start_tss(&raw_key, eligible_start_tss) {
+            match txn_file_locks.get_lock_infos_by_start_tss(&raw_probe_key, eligible_start_tss) {
                 Ok(lock_infos) => lock_infos,
                 Err(err) => {
                     Self::record_txn_file_active_resolve_schedule(source, "parse_error");

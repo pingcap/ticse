@@ -19,21 +19,16 @@ use crate::store::{PeerTag, metrics::TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT};
 
 const SCHEDULER_GC_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The leader-local split entry point that triggered active txn-file lock
-/// resolution.
+/// The scheduler source for active txn-file lock resolution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResolveSource {
-    AutoSplit,
-    HalfSplit,
-    UseKeySplit,
+    SplitCheckTick,
 }
 
 impl ResolveSource {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::AutoSplit => "auto_split",
-            Self::HalfSplit => "half_split",
-            Self::UseKeySplit => "use_key_split",
+            Self::SplitCheckTick => "split_check_tick",
         }
     }
 }
@@ -44,8 +39,8 @@ impl fmt::Display for ResolveSource {
     }
 }
 
-/// A best-effort background resolve request for old txn-file locks seen by the
-/// split path.
+/// A best-effort background resolve request for old txn-file locks scheduled by
+/// the split-check tick.
 #[derive(Debug)]
 pub struct ResolveTxnFileLocksTask {
     pub tag: PeerTag,
@@ -469,7 +464,7 @@ mod tests {
         ResolveTxnFileLocksTask {
             tag: PeerTag::default(),
             region_id,
-            source: ResolveSource::HalfSplit,
+            source: ResolveSource::SplitCheckTick,
             locks: vec![lock],
         }
     }
