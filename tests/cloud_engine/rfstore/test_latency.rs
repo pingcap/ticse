@@ -13,6 +13,7 @@ use tikv_util::{
 };
 
 #[test]
+#[ignore = "It is mainly used for manual inspection"]
 fn test_rfstore_latency() {
     let nodes = vec![1, 2, 3];
     let cluster = ServerCluster::new(nodes, |_, config| {
