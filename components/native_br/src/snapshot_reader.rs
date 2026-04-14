@@ -1,0 +1,282 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use bytes::Buf;
+use cloud_encryption::MasterKey;
+use kvengine::{
+    Engine, ShardMeta, SnapAccess, UserMeta,
+    context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
+    dfs::Dfs,
+    table::{
+        columnar::ColumnarMetaCache,
+        fts::{FtsCache, FtsDeltaCache},
+        sstable::BlockCache,
+    },
+    txn_chunk_manager::TxnChunkManager,
+};
+use schema::KvScanner;
+use txn_types::{KvPair, TimeStamp};
+
+/// Build the default snapshot read context for offline shard scans.
+///
+/// This context disables optional caches that are irrelevant to row/meta scans,
+/// while still allowing `SnapAccess::from_change_set` to fetch on-demand files
+/// from DFS when a shard is not already materialized in the local engine.
+pub fn new_default_snapshot_read_ctx(
+    dfs: Arc<dyn Dfs>,
+    master_key: MasterKey,
+    txn_chunk_manager: TxnChunkManager,
+) -> SnapCtx {
+    SnapCtx {
+        dfs,
+        master_key,
+        block_cache: BlockCache::None,
+        vector_index_cache: None,
+        columnar_file_cache: None,
+        fts_cache: FtsCache::disabled(),
+        fts_delta_cache: FtsDeltaCache::disabled(),
+        schema_files: None,
+        txn_chunk_manager,
+        ia_ctx: IaCtx::Disabled,
+        prepare_type: PrepareType::All,
+        read_columnar: true,
+        meta_file_cache: new_meta_file_cache(1024),
+        columnar_meta_cache: ColumnarMetaCache::default(),
+    }
+}
+
+/// Scan a fixed offline snapshot view backed by shard metas plus a kvengine.
+///
+/// The scanner is pinned to a single `read_ts`. Callers may iterate visible KVs
+/// across arbitrary key ranges, and `schema::load_schema` can use it directly
+/// by passing the same `read_ts` back into `scan`.
+#[derive(Clone)]
+pub struct SnapshotKvScanner {
+    read_ts: TimeStamp,
+    kv: Engine,
+    snap_ctx: SnapCtx,
+    metas: Arc<Vec<ShardMeta>>,
+    snap_cache: Arc<Mutex<Option<SnapAccess>>>,
+}
+
+impl SnapshotKvScanner {
+    pub fn new(
+        read_ts: TimeStamp,
+        kv: Engine,
+        mut metas: Vec<ShardMeta>,
+        snap_ctx: SnapCtx,
+    ) -> Self {
+        metas.sort_by(|lhs, rhs| lhs.range.outer_end.chunk().cmp(rhs.range.outer_end.chunk()));
+        Self {
+            read_ts,
+            kv,
+            snap_ctx,
+            metas: Arc::new(metas),
+            snap_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn read_ts(&self) -> TimeStamp {
+        self.read_ts
+    }
+
+    pub fn for_each_visible_kv_in_range<F>(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        mut f: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&[u8], UserMeta, &[u8]) -> bool,
+    {
+        let mut key_buf = vec![];
+        let mut seek_key = start;
+        let idx = self
+            .metas
+            .binary_search_by(|meta| meta.range.outer_end.chunk().cmp(start))
+            .unwrap_or_else(|e| e);
+        for meta in &self.metas[idx..] {
+            if meta.range.outer_end.chunk() == start {
+                continue;
+            }
+            if meta.range.outer_start.chunk() >= end {
+                return Ok(());
+            }
+            let snap = self.get_snap(meta)?;
+            let mut it = snap.new_iterator(0, false, false, Some(self.read_ts.into_inner()), false);
+            it.seek(seek_key);
+            while it.valid() {
+                if it.key() >= end {
+                    return Ok(());
+                }
+                key_buf.clear();
+                key_buf.extend_from_slice(it.key());
+                let user_meta = UserMeta::from_slice(it.user_meta());
+                let val = it.val();
+                if !val.is_empty() && !f(&key_buf, user_meta, val) {
+                    return Ok(());
+                }
+                it.next();
+            }
+            seek_key = meta.range.outer_end.chunk();
+        }
+        Ok(())
+    }
+
+    pub fn shard_count(&self, start: &[u8], end: &[u8]) -> usize {
+        let idx = self
+            .metas
+            .binary_search_by(|meta| meta.range.outer_end.chunk().cmp(start))
+            .unwrap_or_else(|e| e);
+        let mut count = 0;
+        for meta in &self.metas[idx..] {
+            if meta.range.outer_end.chunk() == start {
+                continue;
+            }
+            if meta.range.outer_start.chunk() >= end {
+                break;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    fn get_snap(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
+        if let Some(shard) = self.kv.get_shard(meta.id) {
+            let mut snap = shard.new_snap_access();
+            if snap.has_unloaded_tables() {
+                self.kv
+                    .load_unloaded_tables(snap.get_id(), snap.get_version(), false)
+                    .map_err(|e| {
+                        format!("failed to load deferred tables for shard {}: {e}", meta.id)
+                    })?;
+                snap = self
+                    .kv
+                    .get_snap_access(meta.id)
+                    .ok_or_else(|| format!("shard {} disappeared after loading tables", meta.id))?;
+            }
+            return Ok(snap);
+        }
+        let cached = self.snap_cache.lock().unwrap().clone();
+        if let Some(snap) = cached {
+            if snap.get_id() == meta.id {
+                return Ok(snap);
+            }
+        }
+        let runtime = self.snap_ctx.dfs.get_runtime();
+        let tag = format!("snapshot_kv_scanner_{}", meta.tag());
+        let snap = runtime
+            .block_on(SnapAccess::from_change_set(
+                &tag,
+                &self.snap_ctx,
+                meta.to_change_set(),
+                true,
+            ))
+            .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))?;
+        let mut guard = self.snap_cache.lock().unwrap();
+        *guard = Some(snap.clone());
+        Ok(snap)
+    }
+}
+
+#[async_trait]
+impl KvScanner for SnapshotKvScanner {
+    async fn scan(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        start_ts: TimeStamp,
+    ) -> Result<Vec<KvPair>, String> {
+        if start_ts != self.read_ts {
+            return Err(format!(
+                "snapshot scanner fixed at read_ts {}, got {}",
+                self.read_ts.into_inner(),
+                start_ts.into_inner()
+            ));
+        }
+        let mut pairs = vec![];
+        self.for_each_visible_kv_in_range(start, end, |key, _, val| {
+            pairs.push((key.to_vec(), val.to_vec()));
+            true
+        })?;
+        Ok(pairs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cloud_encryption::MasterKey;
+    use futures::executor::block_on;
+    use kvengine::{
+        ShardMeta, UserMeta, WRITE_CF, WriteBatch,
+        dfs::{Dfs, InMemFs},
+        table::sstable::BlockCache,
+        test_engine::{ApplyTask, new_test_engine_api_v2},
+        txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
+    };
+    use tikv_util::mpsc;
+
+    use super::*;
+
+    fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) {
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        applier_tx.send(ApplyTask::new_wb(wb, result_tx)).unwrap();
+        result_rx.recv().unwrap().unwrap();
+    }
+
+    #[test]
+    fn scan_returns_visible_pairs_in_range() {
+        let (engine, applier_tx) = new_test_engine_api_v2();
+        let key1 = engine.key_builder().i_to_outer_key(1);
+        let key2 = engine.key_builder().i_to_outer_key(2);
+        let key3 = engine.key_builder().i_to_outer_key(3);
+        let key4 = engine.key_builder().i_to_outer_key(4);
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        let user_meta = UserMeta::new(1, 1).to_array();
+        wb.put(WRITE_CF, &key1, b"v1", 0, &user_meta, 1);
+        wb.put(WRITE_CF, &key2, b"v2", 0, &user_meta, 1);
+        wb.put(WRITE_CF, &key3, b"v3", 0, &user_meta, 1);
+        write_data(wb, &applier_tx);
+
+        let shard = engine.get_shard(1).unwrap();
+        let meta = ShardMeta::new(1, &shard.new_snap_access().display());
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let scanner = SnapshotKvScanner::new(
+            TimeStamp::new(1),
+            engine.clone(),
+            vec![meta],
+            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
+        );
+
+        let pairs = block_on(<SnapshotKvScanner as KvScanner>::scan(
+            &scanner,
+            &key1,
+            &key4,
+            TimeStamp::new(1),
+        ))
+        .unwrap();
+
+        assert_eq!(scanner.shard_count(&key1, &key4), 1);
+        assert_eq!(
+            pairs,
+            vec![
+                (key1, b"v1".to_vec()),
+                (key2, b"v2".to_vec()),
+                (key3, b"v3".to_vec()),
+            ]
+        );
+    }
+}

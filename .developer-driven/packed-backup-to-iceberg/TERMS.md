@@ -19,5 +19,11 @@ Iceberg 表之根目录；其下含 data files 与 metadata files。本题终局
 Export Library Seam
 供 CLI、后台任务、或他种调用方共用之导出入口。此题终局之表面，应是 library seam，而非仅 `cse-ctl` 下一条命令。
 
+SnapshotKvScanner
+离线 snapshot 之 KV 扫描口。给定 `read_ts`、若干 `ShardMeta`、与 `SnapCtx`，即可跨 shard 按 key range 读可见 KV，并可作 `schema::KvScanner` 之用。
+
+Deferred Tables
+kvengine 中尚未实装入 shard data 之表文件，仅以 metadata 记其所在。欲作完整离线扫描，须于 `SnapAccess` 见之时，先行 `load_unloaded_tables`，然后再取新 snapshot。
+
 TiDB Meta Key
 置于 keyspace prefix 之后之 TiDB 元数据键。库信息在 `mDBs...` 之下；表信息在 `m + encode(DB:<id>) + 'h' + encode(Table:<id>)` 之下。`schema::load_schema` 便是循此而扫公开库表。
