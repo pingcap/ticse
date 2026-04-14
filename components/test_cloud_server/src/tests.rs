@@ -13,6 +13,7 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use futures::executor::block_on;
+use hyper::Method;
 use kvengine::dfs;
 use kvproto::{metapb, pdpb};
 use pd_client::{

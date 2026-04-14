@@ -19,7 +19,7 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{AsyncSafeRuntime, defer, info, time::Instant, warn};
+use tikv_util::AsyncSafeRuntime;
 use zeroize::Zeroize;
 
 type Hmac256 = Hmac<sha2::Sha256>;
@@ -1197,7 +1197,29 @@ mod tests {
 
     #[test]
     fn test_drop_encryption_key_manager_with_cached_entry_in_async_context() {
-        let (meta, _) = build_test_encryption_meta(888);
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let (master_key, master_key_ciphertext) = new_test_runtime()
+            .block_on(config.generate_new_master_key())
+            .unwrap();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap();
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(888);
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor.clone();
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        meta.set_master_key(mk);
+
+        meta.mut_current().data_key_id = data_key.get_key_id().unwrap();
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys()
+            .insert(data_key.get_key_id().unwrap(), dk);
+
         let meta_bytes = meta.write_to_bytes().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
