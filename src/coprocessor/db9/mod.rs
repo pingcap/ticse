@@ -3815,6 +3815,46 @@ fn abs_saturates_min_signed_values() {
 
 #[cfg(test)]
 #[test]
+fn unary_minus_errors_on_min_signed_values() {
+    let row = StoredRow { values: vec![] };
+    let table = test_db9_table(&[]);
+
+    let mut int32_expr = Db9Expr::default();
+    int32_expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
+    let mut int32_unary = kvproto::db9_coprocessor::Db9UnaryExpr::default();
+    int32_unary.set_op(Db9UnaryOp::Db9UnaryOpNeg);
+    int32_unary.set_operand(test_db9_int32_const_expr(i32::MIN));
+    int32_expr.set_unary(int32_unary);
+    assert_eq!(
+        eval_expr(&int32_expr, &table, &row)
+            .unwrap_err()
+            .to_string(),
+        "integer out of range"
+    );
+
+    let mut int64_expr = Db9Expr::default();
+    int64_expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
+    let mut int64_unary = kvproto::db9_coprocessor::Db9UnaryExpr::default();
+    int64_unary.set_op(Db9UnaryOp::Db9UnaryOpNeg);
+    let mut int64_operand = Db9Expr::default();
+    int64_operand.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut value = Db9Value::default();
+    value.set_int64_value(i64::MIN);
+    constant.set_value(value);
+    int64_operand.set_constant(constant);
+    int64_unary.set_operand(int64_operand);
+    int64_expr.set_unary(int64_unary);
+    assert_eq!(
+        eval_expr(&int64_expr, &table, &row)
+            .unwrap_err()
+            .to_string(),
+        "bigint out of range"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn int_float_comparisons_remain_exact_above_f64_precision_limit() {
     let large = 9_007_199_254_740_993_i64;
     let rounded = 9_007_199_254_740_992_f64;
@@ -4505,8 +4545,14 @@ fn eval_expr(expr: &Db9Expr, table: &Db9TableInfo, row: &StoredRow) -> Result<St
             match unary.get_op() {
                 Db9UnaryOp::Db9UnaryOpNot => Ok(sql_bool(value.as_sql_bool()?.map(|value| !value))),
                 Db9UnaryOp::Db9UnaryOpNeg => match value {
-                    StoredValue::Int32(value) => Ok(StoredValue::Int32(value.saturating_neg())),
-                    StoredValue::Int64(value) => Ok(StoredValue::Int64(value.saturating_neg())),
+                    StoredValue::Int32(value) => value
+                        .checked_neg()
+                        .map(StoredValue::Int32)
+                        .ok_or_else(|| Error::Other("integer out of range".to_owned())),
+                    StoredValue::Int64(value) => value
+                        .checked_neg()
+                        .map(StoredValue::Int64)
+                        .ok_or_else(|| Error::Other("bigint out of range".to_owned())),
                     StoredValue::Float64(value) => Ok(StoredValue::Float64(-value)),
                     StoredValue::Null => Ok(StoredValue::Null),
                     other => Err(Error::Other(format!(
