@@ -9,11 +9,10 @@ on:
       - labeled
       - unlabeled
       - ready_for_review
-  pull_request_review:
-    types:
-      - submitted
-      - dismissed
-      - edited
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   pull-requests: read
