@@ -291,7 +291,7 @@ async fn patch_target_keyspace_encryption_from_exported_meta(
         Some(serde_json::to_string(&encryption_config).unwrap()),
     );
     pd_client
-        .patch_keyspace_config(target_keyspace_id, config)
+        .patch_keyspace_config(target_keyspace_id, config, None)
         .await?;
     info!(
         "patched target keyspace encryption config from exported ENCRYPTION_META_KEY";
