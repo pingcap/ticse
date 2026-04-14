@@ -15,20 +15,26 @@ EOF
 chmod +x "$tmpdir/cargo"
 
 run_wrapper() {
+    local package_list="${1-}"
+    local features="${2-}"
+
     : > "$capture_file"
-    if [[ $# -eq 0 ]]; then
-        env -u X_PACKAGE \
-            PATH="$tmpdir:$PATH" \
-            CAPTURE_FILE="$capture_file" \
-            X_CARGO_CMD=build \
-            bash scripts/run-cargo.sh >/dev/null 2>&1
+    if [[ -n "$package_list" ]]; then
+        export X_PACKAGE="$package_list"
     else
-        PATH="$tmpdir:$PATH" \
-        CAPTURE_FILE="$capture_file" \
-        X_CARGO_CMD=build \
-        X_PACKAGE="$1" \
-        bash scripts/run-cargo.sh >/dev/null 2>&1
+        unset X_PACKAGE
     fi
+
+    if [[ -n "$features" ]]; then
+        export X_CARGO_FEATURES="$features"
+    else
+        unset X_CARGO_FEATURES
+    fi
+
+    PATH="$tmpdir:$PATH" \
+    CAPTURE_FILE="$capture_file" \
+    X_CARGO_CMD=build \
+    bash scripts/run-cargo.sh >/dev/null 2>&1
 
     cat "$capture_file"
 }
@@ -48,5 +54,6 @@ assert_args() {
 
 assert_args $'build\n--no-default-features\n--package=tikv\n--features=default'
 assert_args $'build\n--no-default-features\n--package=tikv-server\n--package=cse-ctl\n--features=default' 'tikv-server cse-ctl'
+assert_args $'build\n--no-default-features\n--package=tikv\n--features=cloud-aws,cloud-gcp' '' 'cloud-aws,cloud-gcp'
 
-printf 'run-cargo.sh package selection checks passed\n'
+printf 'run-cargo.sh package and feature forwarding checks passed\n'
