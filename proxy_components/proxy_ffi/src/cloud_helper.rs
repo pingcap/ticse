@@ -32,7 +32,7 @@ use kvengine::{
         vector_index::{VectorIndexCache, VectorIndexConfig},
     },
     table_id::encode_table_prefix_key,
-    txn_chunk_manager::TxnChunkManager,
+    txn_chunk_manager::{TxnChunkManager, parse_txn_chunk_id},
 };
 use kvproto::{
     coprocessor::DelegateResponse,
@@ -191,6 +191,7 @@ pub struct CloudHelper {
     fts_delta_cache: FtsDeltaCache,
     block_cache: BlockCache,
     snapshot_cache: SnapCache,
+    txn_chunk_path: PathBuf,
     meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -239,6 +240,7 @@ impl CloudHelper {
             64 * 1024,
         );
         let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
+        let txn_chunk_path = data_dir.join("txn");
 
         // Create a long-lived HTTP client for connection reuse
         let http_client = {
@@ -257,6 +259,7 @@ impl CloudHelper {
             fts_delta_cache,
             block_cache,
             snapshot_cache,
+            txn_chunk_path,
             meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
@@ -337,6 +340,46 @@ impl CloudHelper {
                 "removed_bytes" => removed_bytes,
                 "size_before" => total_size,
                 "size_after" => current_size,
+            );
+        }
+    }
+
+    pub fn gc_txn_files(&self, timeout: Duration) {
+        if !self.txn_chunk_path.is_dir() {
+            return;
+        }
+
+        let read_dir = match fs::read_dir(&self.txn_chunk_path) {
+            Ok(read_dir) => read_dir,
+            Err(err) => {
+                error!(
+                    "txn file gc scan failed";
+                    "path" => ?self.txn_chunk_path,
+                    "err" => ?err,
+                );
+                return;
+            }
+        };
+
+        let mut scanned_files = 0;
+        let mut removed_files = 0;
+        for entry in read_dir.flatten() {
+            let file_name = entry.file_name();
+            let Some(chunk_id) = file_name.to_str().and_then(parse_txn_chunk_id) else {
+                continue;
+            };
+            scanned_files += 1;
+            if self.txn_chunk_mgr.gc_chunk_file(chunk_id, timeout, 0) {
+                removed_files += 1;
+            }
+        }
+
+        if removed_files > 0 {
+            info!(
+                "txn file gc reclaimed local files";
+                "timeout_secs" => timeout.as_secs(),
+                "scanned_files" => scanned_files,
+                "removed_files" => removed_files,
             );
         }
     }

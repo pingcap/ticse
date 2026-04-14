@@ -125,6 +125,10 @@ use crate::{
     util::ffi_server_info,
 };
 
+fn proxy_txn_chunk_local_paths(store_path: &Path) -> Vec<PathBuf> {
+    vec![store_path.join("txn")]
+}
+
 #[inline]
 pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     config: TikvConfig,
@@ -149,14 +153,15 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     let runtime = tikv.dfs.get_runtime();
 
     let master_key = runtime.block_on(security_config.new_master_key());
+    let txn_chunk_mgr_config = TxnChunkManagerConfig::default();
 
     let txn_chunk_mgr = TxnChunkManager::new(
-        vec![],
+        proxy_txn_chunk_local_paths(&tikv.store_path),
         tikv.dfs.clone(),
         BlockCache::None,
         None,
         with_pool_size(tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8)),
-        TxnChunkManagerConfig::default(),
+        txn_chunk_mgr_config.clone(),
     );
 
     let proxy_config_str = serde_json::to_string(&tikv.proxy_config).unwrap_or_default();
@@ -231,12 +236,13 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         tikv.register_services();
         tikv.init_metrics_flusher(fetcher, engines_info);
         tikv.init_storage_stats_task(engines);
-        tikv.init_ia_meta_gc_task(proxy.cloud_helper.clone());
         tikv.run_server(server_config);
-        tikv.run_status_server();
     } else {
         info!("init only, skip running server");
     }
+    tikv.init_txn_file_gc_task(proxy.cloud_helper.clone(), txn_chunk_mgr_config.clone());
+    tikv.init_ia_meta_gc_task(proxy.cloud_helper.clone());
+    tikv.run_status_server();
 
     proxy.set_status(RaftProxyStatus::Running);
 
@@ -1769,6 +1775,22 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                     }
                 };
                 cloud_helper.gc_ia_meta_files(meta_cap_bytes);
+            });
+    }
+
+    fn init_txn_file_gc_task(
+        &self,
+        cloud_helper: proxy_ffi::CloudHelper,
+        config: TxnChunkManagerConfig,
+    ) {
+        if config.gc_interval.is_zero() {
+            info!("txn file gc task disabled: gc-interval is zero");
+            return;
+        }
+
+        self.background_worker
+            .spawn_interval_task(config.gc_interval.0, move || {
+                cloud_helper.gc_txn_files(config.gc_ttl.0);
             });
     }
 
