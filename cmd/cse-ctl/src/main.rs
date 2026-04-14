@@ -15,6 +15,7 @@ mod fts;
 mod http;
 mod mvcc;
 mod pack_backup;
+mod packed_to_iceberg;
 mod recovery;
 mod region;
 mod resolve_lock;
