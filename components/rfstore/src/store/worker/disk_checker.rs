@@ -50,8 +50,6 @@ pub struct Runner {
     _targets: Arc<Cleanup>,
     notifier: Sender<Task>,
     receiver: Receiver<Task>,
-    /// Foreground worker for sending / scheduling tasks.
-    fg_worker: Worker,
     /// Background worker for executing disk inspections.
     bg_worker: Option<Worker>,
     /// Internal thread pool used to execute per-target inspections. Shared
@@ -157,9 +155,6 @@ impl Runner {
             }),
             notifier,
             receiver,
-            fg_worker: Builder::new("disk_check_task_sender")
-                .thread_count(1)
-                .create(),
             // Use individual background thread for inspecting latencies to prevent mutual
             // interference between tasks.
             bg_worker: Some(Builder::new("disk_checker").thread_count(1).create()),
@@ -198,17 +193,13 @@ impl Runner {
         Self::new_multi(vec![PathBuf::from("./")])
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn bind_background_worker(&mut self, bg_worker: Worker) {
         if let Some(bg_worker) = self.bg_worker.take() {
             bg_worker.stop();
         }
         self.bg_worker = Some(bg_worker);
-    }
-
-    #[inline]
-    pub fn get_foreground_worker(&self) -> Worker {
-        self.fg_worker.clone()
     }
 
     /// Inspect all configured targets (each target corresponds to a specific
@@ -292,7 +283,6 @@ impl Runnable for Runner {
 
 impl Drop for Runner {
     fn drop(&mut self) {
-        self.fg_worker.stop();
         if let Some(bg_worker) = self.bg_worker.take() {
             bg_worker.stop();
         }
@@ -450,19 +440,20 @@ mod tests {
     }
 
     #[test]
-    fn test_dedicated_foreground_worker_isolates_process_wait() {
+    fn test_shared_dispatch_worker_isolates_process_wait() {
         // Validate the new topology: even if the shared background worker is
         // blocked, the disk-check outer runnable should still make progress on
-        // its dedicated foreground worker and keep process_wait low.
+        // a dedicated foreground worker and keep process_wait low.
         let shared_background = Builder::new("shared-background-worker")
             .thread_count(1)
             .create();
         let release_blocker = block_worker(&shared_background);
+        let shared_dispatch_worker = Builder::new("disk-check-dispatcher")
+            .thread_count(1)
+            .create();
 
         let (runner, _dir) = new_test_runner();
-        let scheduler = runner
-            .get_foreground_worker()
-            .start("dedicated-raft-disk-check-worker", runner);
+        let scheduler = shared_dispatch_worker.start("dedicated-raft-disk-check-worker", runner);
 
         let (tx, rx) = mpsc::sync_channel(1);
         scheduler
@@ -475,7 +466,7 @@ mod tests {
         let duration = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(
             duration.process_wait_duration.unwrap_or_default() < Duration::from_millis(100),
-            "dedicated foreground worker should keep process_wait off the shared background path: {:?}",
+            "shared dispatch worker should keep process_wait off the shared background path: {:?}",
             duration
         );
 
