@@ -50,6 +50,9 @@ pub struct Runner {
     _targets: Arc<Cleanup>,
     notifier: Sender<Task>,
     receiver: Receiver<Task>,
+    /// Foreground worker for sending / scheduling tasks.
+    fg_worker: Worker,
+    /// Background worker for executing disk inspections.
     bg_worker: Option<Worker>,
     /// Internal thread pool used to execute per-target inspections. Shared
     /// through an Arc so `Runner` remains cheap to clone.
@@ -154,6 +157,9 @@ impl Runner {
             }),
             notifier,
             receiver,
+            fg_worker: Builder::new("disk_check_task_sender")
+                .thread_count(1)
+                .create(),
             // Use individual background thread for inspecting latencies to prevent mutual
             // interference between tasks.
             bg_worker: Some(Builder::new("disk_checker").thread_count(1).create()),
@@ -198,6 +204,11 @@ impl Runner {
             bg_worker.stop();
         }
         self.bg_worker = Some(bg_worker);
+    }
+
+    #[inline]
+    pub fn get_foreground_worker(&self) -> Worker {
+        self.fg_worker.clone()
     }
 
     /// Inspect all configured targets (each target corresponds to a specific
@@ -281,11 +292,47 @@ impl Runnable for Runner {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::{
+            mpsc::{self, RecvTimeoutError, SyncSender},
+            Arc,
+        },
+        time::Duration,
+    };
 
+    use health_controller::types::InspectDuration;
+    use tempfile::Builder as TempDirBuilder;
     use tikv_util::worker::Builder;
 
     use super::*;
+
+    fn new_test_runner() -> (Runner, tempfile::TempDir) {
+        let dir = TempDirBuilder::new()
+            .prefix("disk-check-runner")
+            .tempdir()
+            .unwrap();
+        (Runner::new(dir.path().to_path_buf()), dir)
+    }
+
+    fn new_inspector(tx: SyncSender<InspectDuration>) -> LatencyInspector {
+        LatencyInspector::new(
+            1,
+            Box::new(move |_, duration| {
+                tx.send(duration).unwrap();
+            }),
+        )
+    }
+
+    fn block_worker(worker: &Worker) -> SyncSender<()> {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        worker.spawn_async_task(async move {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        release_tx
+    }
 
     #[test]
     fn test_disk_check_runner() {
@@ -356,5 +403,74 @@ mod tests {
 
         assert_eq!(runner.receiver.len(), 16);
         assert_eq!(callback_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_shared_background_worker_delay_inflates_process_wait() {
+        // Reproduce the original production topology: the outer disk-check
+        // runnable shares the global background worker. If that worker is
+        // blocked by unrelated work, the inspect callback is delayed before it
+        // can even enter DiskChecker's dedicated background worker.
+        let shared_background = Builder::new("shared-background-worker")
+            .thread_count(1)
+            .create();
+        let (runner, _dir) = new_test_runner();
+        let scheduler =
+            shared_background.start("legacy-raft-disk-check-worker", runner);
+        let release_blocker = block_worker(&shared_background);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        scheduler
+            .schedule(Task::InspectLatency {
+                start_ts: Instant::now(),
+                inspector: new_inspector(tx),
+            })
+            .unwrap();
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(100)).unwrap_err(),
+            RecvTimeoutError::Timeout
+        );
+
+        release_blocker.send(()).unwrap();
+        let duration = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            duration.process_wait_duration.unwrap_or_default() >= Duration::from_millis(100),
+            "shared background worker delay should be visible in process_wait: {:?}",
+            duration
+        );
+    }
+
+    #[test]
+    fn test_dedicated_foreground_worker_isolates_process_wait() {
+        // Validate the new topology: even if the shared background worker is
+        // blocked, the disk-check outer runnable should still make progress on
+        // its dedicated foreground worker and keep process_wait low.
+        let shared_background = Builder::new("shared-background-worker")
+            .thread_count(1)
+            .create();
+        let release_blocker = block_worker(&shared_background);
+
+        let (runner, _dir) = new_test_runner();
+        let scheduler = runner
+            .get_foreground_worker()
+            .start("dedicated-raft-disk-check-worker", runner);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        scheduler
+            .schedule(Task::InspectLatency {
+                start_ts: Instant::now(),
+                inspector: new_inspector(tx),
+            })
+            .unwrap();
+
+        let duration = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            duration.process_wait_duration.unwrap_or_default() < Duration::from_millis(100),
+            "dedicated foreground worker should keep process_wait off the shared background path: {:?}",
+            duration
+        );
+
+        release_blocker.send(()).unwrap();
     }
 }
