@@ -66,7 +66,7 @@ for pkg in $X_PACKAGE; do
 done
 
 # Default package is tikv
-if [[ -n "$X_RUSTFLAGS" ]]; then
+if [[ -z "$packages" ]]; then
     packages="--package=tikv"
 fi
 
