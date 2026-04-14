@@ -83,7 +83,7 @@ const WORKER_STATUS_PATH: &str = "/status/worker";
 #[derive(Serialize)]
 struct WorkerStatusResponse {
     coprocessor: WorkerLimiterStatusSnapshot,
-    compact: WorkerLimiterStatusSnapshot,
+    compaction: WorkerLimiterStatusSnapshot,
     write_sst: WorkerLimiterStatusSnapshot,
 }
 
@@ -815,7 +815,7 @@ async fn handle_worker_status(
                 REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
                 REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.wait_timeout.get(),
             ),
-        compact: ctx
+        compaction: ctx
             .compaction_limiter
             .status_snapshot()
             .with_failure_totals(
