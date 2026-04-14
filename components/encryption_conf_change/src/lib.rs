@@ -372,9 +372,17 @@ impl EncryptionConfChangeManager {
             next_file_id,
         })?;
 
-        let encryption_config = config
-            .get(KEYSPACE_CONFIG_ENCRYPTION)
-            .and_then(|value| KeyspaceEncryptionConfig::from_pd_config_value(value).ok());
+        let encryption_config = match config.get(KEYSPACE_CONFIG_ENCRYPTION) {
+            None => None,
+            Some(value) => Some(
+                KeyspaceEncryptionConfig::from_pd_config_value(value).map_err(|err| {
+                    EncryptionConfChangeError::failed(format!(
+                        "invalid PD keyspace encryption config JSON for keyspace {}: {}",
+                        keyspace_id, err
+                    ))
+                })?,
+            ),
+        };
 
         let encryption_meta_job_owner_store_id =
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID)?

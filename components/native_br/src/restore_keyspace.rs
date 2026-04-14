@@ -291,7 +291,12 @@ async fn patch_target_keyspace_encryption_from_exported_meta(
     let mut config = std::collections::HashMap::new();
     config.insert(
         KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(),
-        Some(encryption_config.to_pd_config_value().unwrap()),
+        Some(encryption_config.to_pd_config_value().map_err(|err| {
+            Error::Other(box_err!(
+                "failed to serialize keyspace encryption config: {}",
+                err
+            ))
+        })?),
     );
     pd_client
         .patch_keyspace_config(target_keyspace_id, config)
