@@ -422,7 +422,6 @@ fn test_restart_in_joint_state() {
 /// old configuration can become the new leader
 #[test]
 fn test_leader_down_in_joint_state() {
-    test_util::init_log_for_test();
     let mut cluster = new_node_cluster(0, 5);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();

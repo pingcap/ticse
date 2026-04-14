@@ -153,7 +153,6 @@ fn test_major_compaction_with_table_id() {
 }
 
 fn prepare_cluster() -> (ServerCluster, Vec<u16>) {
-    test_util::init_log_for_test();
     let mut nodes = vec![];
     let node_cnt = 3;
     for _ in 0..node_cnt {

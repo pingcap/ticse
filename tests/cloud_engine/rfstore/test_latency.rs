@@ -14,7 +14,6 @@ use tikv_util::{
 
 #[test]
 fn test_rfstore_latency() {
-    test_util::init_log_for_test();
     let nodes = vec![1, 2, 3];
     let cluster = ServerCluster::new(nodes, |_, config| {
         config.server.grpc_keepalive_time = ReadableDuration::secs(5);

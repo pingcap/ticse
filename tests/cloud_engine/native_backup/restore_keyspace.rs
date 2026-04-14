@@ -94,7 +94,6 @@ const FINAL_DATA_LEN: usize = 90;
 
 #[test]
 fn test_restore_keyspace() {
-    test_util::init_log_for_test();
     let loop_count = std::env::var("LOOP")
         .unwrap_or_default()
         .parse::<usize>()
@@ -115,7 +114,6 @@ fn test_restore_keyspace() {
 #[case::disable_encrytion(false)]
 #[case::encrytion(true)]
 fn test_restore_keyspace_with_archive(#[case] enable_encryption: bool) {
-    test_util::init_log_for_test();
     test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
         enable_encryption,
         ..Default::default()
@@ -124,7 +122,6 @@ fn test_restore_keyspace_with_archive(#[case] enable_encryption: bool) {
 
 #[test]
 fn test_restore_archived_keyspace_with_expiration() {
-    test_util::init_log_for_test();
     test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
         expire_store_backup: true,
         nodes_count: 3,
@@ -949,7 +946,6 @@ fn test_restore_archived_keyspace_impl(
 #[case::sync(false)]
 #[case::async_commit(true)]
 fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
     let reporter = Arc::new(DummyStepReporter::default());
@@ -1182,7 +1178,6 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
     const KEYSPACE_1: u32 = 1;
     const KEYSPACE_2: u32 = 2;
 
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_rfengine_cache_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
     let reporter = Arc::new(DummyStepReporter::default());
@@ -1357,7 +1352,6 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
 fn test_restore_keyspace_with_no_chunk() {
     const KEYSPACE_ID: u32 = 1;
 
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
     let reporter = Arc::new(DummyStepReporter::default());
@@ -1440,7 +1434,6 @@ fn test_restore_keyspace_with_no_chunk() {
 fn test_restore_keyspace_with_slow_dfs() {
     const KEYSPACE_ID: u32 = 1;
 
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
     let reporter = Arc::new(DummyStepReporter::default());
@@ -1555,7 +1548,6 @@ fn test_restore_keyspace_with_slow_dfs() {
 fn test_restore_keyspace_with_schema() {
     const KEYSPACE_ID: u32 = 1;
 
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
     let reporter = Arc::new(DummyStepReporter::default());
@@ -1749,7 +1741,6 @@ fn test_restore_keyspace_with_failed_store(
     #[case] fail_on_same_node: bool,
     #[case] expected: RestoreResult,
 ) {
-    test_util::init_log_for_test();
     info!("test_restore_keyspace_with_failed_store";
         "fail_on_backup" => fail_on_backup,
         "fail_on_restore" => fail_on_restore,
@@ -2029,10 +2020,10 @@ fn test_restore_packed_backup(
         "copied_to_elsewhere" => copy_to_elsewhere,
     );
     const KEYSPACE_ID: u32 = 1;
-    test_util::init_log_for_test();
+
     let _g = runtime.enter();
 
-    // test_util::init_log_for_test();
+    //
     let mut s3fs = Arc::new(dfs.s3fs());
     let tmpfs =
         Arc::new(dfs.prefixed_s3fs(&format!("/packed-backup/flush_temp/{}", Uuid::new_v4())));
