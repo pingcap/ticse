@@ -293,6 +293,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                     ..Default::default()
                 }),
                 keyspace_manager.clone(),
+                switches.txn_file_pessimistic,
                 TIMEOUT,
             ));
         }
@@ -699,6 +700,7 @@ pub(crate) struct Switches {
     pub enable_rfengine_cache: bool,
     pub enable_blob: bool,
     pub restore_lower_memory: bool,
+    pub txn_file_pessimistic: bool,
 }
 
 impl Switches {
@@ -711,6 +713,7 @@ impl Switches {
         let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let lower_memory = rng.gen_bool(0.5);
+        let txn_file_pessimistic = env_switch_opt("TXN_FILE_PESSIMISTIC", 0);
 
         Self {
             ia_table_ratio,
@@ -720,6 +723,7 @@ impl Switches {
             enable_rfengine_cache,
             enable_blob,
             restore_lower_memory: lower_memory,
+            txn_file_pessimistic,
         }
     }
 }

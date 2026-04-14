@@ -310,6 +310,7 @@ impl RaftBatchSystem {
             workers.pd_worker.scheduler(),
             concurrency_manager,
             workers.pd_worker.remote(),
+            background_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
             resource_controller.get_transfer_leader_limiter().unwrap(),
