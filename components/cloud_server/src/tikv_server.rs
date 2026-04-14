@@ -497,22 +497,12 @@ impl TikvServer {
             self.config.memory_profile_auto_dump.clone(),
             self.dfs.clone(),
         );
-        if self.config.gc.enable_safe_point_v2 {
-            self.run_watch_ks_gc_safepoint();
-        }
         if !self.config.server.push_metrics_addr.is_empty()
             && !self.config.server.push_metrics_interval.is_zero()
         {
             self.run_prometheus_push();
         }
         self.resource_controller.run();
-    }
-
-    fn run_watch_ks_gc_safepoint(&mut self) {
-        let pd_clone = self.pd_client.clone();
-        self.background_worker.remote().spawn(async move {
-            pd_clone.watch_gc_safepoint_v2().await;
-        });
     }
 
     fn run_prometheus_push(&mut self) {
