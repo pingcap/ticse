@@ -290,6 +290,15 @@ impl Runnable for Runner {
     }
 }
 
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.fg_worker.stop();
+        if let Some(bg_worker) = self.bg_worker.take() {
+            bg_worker.stop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
