@@ -84,6 +84,7 @@ const WORKER_STATUS_PATH: &str = "/status/worker";
 struct WorkerStatusResponse {
     coprocessor: WorkerLimiterStatusSnapshot,
     compact: WorkerLimiterStatusSnapshot,
+    write_sst: WorkerLimiterStatusSnapshot,
 }
 
 pub(crate) struct Context {
@@ -804,9 +805,26 @@ async fn handle_worker_status(
         return http_response!(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
 
+    // Operational endpoint intended for internal control-plane use (similar to
+    // `/metrics`). Do not expose it publicly.
     let response = WorkerStatusResponse {
-        coprocessor: ctx.coprocessor_limiter.status_snapshot(),
-        compact: ctx.compaction_limiter.status_snapshot(),
+        coprocessor: ctx
+            .coprocessor_limiter
+            .status_snapshot()
+            .with_failure_totals(
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.wait_timeout.get(),
+            ),
+        compact: ctx
+            .compaction_limiter
+            .status_snapshot()
+            .with_failure_totals(
+                REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
+                REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC
+                    .wait_timeout
+                    .get(),
+            ),
+        write_sst: ctx.write_sst_manager.limiter.status_snapshot(),
     };
     Ok(make_json_response(StatusCode::OK, &response))
 }

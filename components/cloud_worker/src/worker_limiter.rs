@@ -10,6 +10,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+use prometheus::{Histogram, IntGauge};
 use tikv_util::{config::ReadableDuration, defer, sys::SysQuota, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -160,6 +161,20 @@ pub(crate) struct WorkerLimiterStatusSnapshot {
     pub max_running_tasks: i64,
     pub permit_wait_sum_us_total: u64,
     pub permit_wait_count_total: u64,
+    pub queue_full_total: u64,
+    pub wait_timeout_total: u64,
+}
+
+impl WorkerLimiterStatusSnapshot {
+    pub(crate) fn with_failure_totals(
+        mut self,
+        queue_full_total: u64,
+        wait_timeout_total: u64,
+    ) -> Self {
+        self.queue_full_total = queue_full_total;
+        self.wait_timeout_total = wait_timeout_total;
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -172,7 +187,8 @@ pub(crate) struct WorkerLimiter {
     global_semaphore: Arc<Semaphore>,
     keyspace_semaphores: Arc<DashMap<u32, Arc<Semaphore>>>,
     vector_index_semaphore: Arc<Semaphore>,
-    worker_type: WorkerType,
+    permit_wait_histogram: Histogram,
+    waiting_requests_gauge: IntGauge,
     waiting_count: Arc<AtomicI64>,
 }
 
@@ -194,6 +210,10 @@ impl WorkerLimiter {
         let vector_index_concurrency =
             MIN_CONCURRENCY.max((cpu_cores * vector_index_concurrency_factor) as usize);
         let vector_index_semaphore = Arc::new(Semaphore::new(vector_index_concurrency));
+        let permit_wait_histogram =
+            WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM.with_label_values(&[worker_type.as_str()]);
+        let waiting_requests_gauge =
+            WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC.with_label_values(&[worker_type.as_str()]);
         Self {
             keyspace_concurrency_factor,
             wait_timeout,
@@ -202,7 +222,8 @@ impl WorkerLimiter {
             global_semaphore,
             keyspace_semaphores: Arc::new(DashMap::new()),
             vector_index_semaphore,
-            worker_type,
+            permit_wait_histogram,
+            waiting_requests_gauge,
             waiting_count: Arc::new(AtomicI64::new(0)),
         }
     }
@@ -236,13 +257,9 @@ impl WorkerLimiter {
         });
 
         // Update metrics
-        WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC
-            .with_label_values(&[self.worker_type.as_str()])
-            .inc();
+        self.waiting_requests_gauge.inc();
         defer!({
-            WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC
-                .with_label_values(&[self.worker_type.as_str()])
-                .dec();
+            self.waiting_requests_gauge.dec();
         });
 
         let semaphore = self
@@ -258,8 +275,7 @@ impl WorkerLimiter {
         let global_semaphore = self.global_semaphore.clone();
         let _global_permit = global_semaphore.acquire_owned().await.unwrap();
         let wait_duration = wait_start.saturating_elapsed();
-        WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM
-            .with_label_values(&[self.worker_type.as_str()])
+        self.permit_wait_histogram
             .observe(wait_duration.as_secs_f64());
         Some(Permit {
             _global_permit,
@@ -278,9 +294,8 @@ impl WorkerLimiter {
         // and we do not add permits dynamically.
         debug_assert!(available_global_permits <= max_running_tasks);
         let pending_tasks = self.waiting_count.load(Ordering::Relaxed).max(0);
-        let permit_wait_histogram =
-            WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM.with_label_values(&[self.worker_type.as_str()]);
-        let permit_wait_sum_secs_total = permit_wait_histogram.get_sample_sum();
+        let running_tasks = (max_running_tasks - available_global_permits).max(0);
+        let permit_wait_sum_secs_total = self.permit_wait_histogram.get_sample_sum();
         let permit_wait_sum_us_total = if permit_wait_sum_secs_total.is_finite()
             && permit_wait_sum_secs_total.is_sign_positive()
         {
@@ -289,13 +304,15 @@ impl WorkerLimiter {
         } else {
             0
         };
-        let permit_wait_count_total = permit_wait_histogram.get_sample_count();
+        let permit_wait_count_total = self.permit_wait_histogram.get_sample_count();
         WorkerLimiterStatusSnapshot {
             pending_tasks,
-            running_tasks: max_running_tasks.saturating_sub(available_global_permits),
+            running_tasks,
             max_running_tasks,
             permit_wait_sum_us_total,
             permit_wait_count_total,
+            queue_full_total: 0,
+            wait_timeout_total: 0,
         }
     }
 
