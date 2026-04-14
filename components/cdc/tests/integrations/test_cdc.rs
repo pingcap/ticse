@@ -916,18 +916,40 @@ fn test_region_split() {
     // brief window. Wait until CDC can resolve the region again before
     // re-subscribing, otherwise the request can race into `region_not_found`.
     suite.cluster.wait_region_info_ready(region);
-    req.set_region_epoch(region.get_region_epoch().clone());
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+    let mut subscribe_until_initialized = |req: ChangeDataRequest| {
+        let region_id = req.get_region_id();
+        let timer = Instant::now();
+        loop {
+            block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+            let mut events = receive_event(false).events.to_vec();
+            assert_eq!(events.len(), 1);
+            match events.pop().unwrap().event.unwrap() {
+                Event_oneof_event::Entries(es) => {
+                    assert!(es.entries.len() == 1, "{:?}", es);
+                    let e = &es.entries[0];
+                    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                    return;
+                }
+                Event_oneof_event::Error(err) if err.has_region_not_found() => {
+                    assert!(
+                        timer.elapsed() <= Duration::from_secs(5),
+                        "timed out waiting for region {} to initialize after split; last error = {:?}",
+                        region_id,
+                        err
+                    );
+                    // RegionInfoAccessor can publish the new split region before
+                    // that region has applied an entry in its current term. CDC
+                    // initialization uses a read-index request and may see a
+                    // transient stale command mapped to region_not_found.
+                    sleep_ms(20);
+                }
+                other => panic!("unknown event {:?}", other),
+            }
         }
-        other => panic!("unknown event {:?}", other),
-    }
+    };
+
+    req.set_region_epoch(region.get_region_epoch().clone());
+    subscribe_until_initialized(req.clone());
 
     // Try to subscribe region again.
     let region1 = split_regions
@@ -935,19 +957,10 @@ fn test_region_split() {
         .find(|region| region.get_id() != req.get_region_id())
         .unwrap();
     suite.cluster.wait_region_info_ready(region1);
-    req.region_id = region1.get_id();
-    req.set_region_epoch(region1.get_region_epoch().clone());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    let mut req1 = req;
+    req1.region_id = region1.get_id();
+    req1.set_region_epoch(region1.get_region_epoch().clone());
+    subscribe_until_initialized(req1);
 
     // Make sure resolved ts can be advanced normally.
     let mut counter = 0;
