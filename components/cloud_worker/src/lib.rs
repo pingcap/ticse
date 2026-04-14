@@ -1030,6 +1030,8 @@ struct ServiceHandles {
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::sys::SysQuota;
+
     use super::*;
 
     #[test]
@@ -1051,5 +1053,19 @@ mod tests {
 
         // Reset for other tests.
         log_wrappers::set_redact_info_log(false);
+    }
+
+    #[test]
+    fn test_cop_cache_size_default() {
+        let cfg = Config::default();
+        let total_mem = SysQuota::memory_limit_in_bytes();
+        assert_eq!(cfg.cop_block_cache_size, ReadableSize(total_mem * 2 / 10));
+    }
+
+    #[test]
+    fn test_cop_cache_size_override() {
+        let toml = r#"cop-block-cache-size = "1GiB""#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
     }
 }
