@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use api_version::ApiV2;
+use api_version::{ApiV2, KvFormat};
 use collections::HashSet;
 use schema::{
     KvScanner, load_schema,
@@ -52,6 +52,13 @@ pub struct ResolvedExportTable {
     pub table_info: TableInfo,
 }
 
+/// One table's decoded rows, kept in export column order in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportTableRows {
+    pub column_names: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
 /// Resolve user-selected tables by scanning TiDB meta inside one snapshot.
 pub async fn load_resolved_export_tables(
     kv_scanner: Arc<dyn KvScanner>,
@@ -62,6 +69,36 @@ pub async fn load_resolved_export_tables(
     let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     let dbs = load_schema(kv_scanner, &keyspace_prefix, read_ts).await?;
     resolve_export_tables(&dbs, targets)
+}
+
+/// Scan one resolved table's record KVs and decode them into in-memory rows.
+///
+/// `SnapshotKvScanner` yields ApiV2 keys with the keyspace prefix still
+/// attached, so this helper strips that outer prefix before delegating each KV
+/// to `ExportRowSchema`.
+pub async fn scan_export_table_rows(
+    kv_scanner: Arc<dyn KvScanner>,
+    keyspace_id: u32,
+    read_ts: TimeStamp,
+    table: &ResolvedExportTable,
+) -> Result<ExportTableRows, String> {
+    let row_schema = ExportRowSchema::new(&table.table_info)?;
+    let (start, end) = table_row_key_range(keyspace_id, table.table_info.id);
+    let pairs = kv_scanner.scan(&start, &end, read_ts).await?;
+    let mut rows = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        let (_, inner_key) = ApiV2::strip_keyspace(&key)
+            .map_err(|e| format!("failed to strip keyspace prefix from row key: {e}"))?;
+        rows.push(row_schema.decode_record_key_value_as_strings(inner_key, &value)?);
+    }
+    Ok(ExportTableRows {
+        column_names: row_schema
+            .columns
+            .iter()
+            .map(|column| column.name.o.clone())
+            .collect(),
+        rows,
+    })
 }
 
 /// Build the half-open key range that covers one table's TiDB record keys.
@@ -676,6 +713,123 @@ mod tests {
             ]
         );
         assert_eq!(pairs, vec![(common_handle_row_key, b"row-42".to_vec())]);
+    }
+
+    #[test]
+    fn playground_scan_export_table_rows_from_snapshot() {
+        let read_ts = TimeStamp::new(1);
+        let table_id = 42;
+        let other_table_id = 43;
+        let export_table = TableInfo {
+            id: table_id,
+            pk_is_handle: true,
+            ..test_named_table(
+                table_id,
+                "Orders",
+                vec![
+                    test_column(
+                        1,
+                        0,
+                        "id",
+                        FieldTypeTp::LongLong,
+                        (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+                    ),
+                    test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                ],
+            )
+        };
+        let other_table = TableInfo {
+            id: other_table_id,
+            pk_is_handle: true,
+            ..test_named_table(
+                other_table_id,
+                "Payments",
+                vec![
+                    test_column(
+                        1,
+                        0,
+                        "id",
+                        FieldTypeTp::LongLong,
+                        (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+                    ),
+                    test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                ],
+            )
+        };
+        let db = test_db(7, "Analytics", vec![export_table.clone(), other_table]);
+        let (engine, applier_tx) = new_test_engine_api_v2();
+        let mut export_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        append_row_key(&mut export_row_key, table_id, 7).unwrap();
+        let export_row_value = encode_row(
+            &mut EvalContext::default(),
+            vec![Datum::Bytes(b"alice".to_vec())],
+            &[2],
+        )
+        .unwrap();
+        let mut other_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        append_row_key(&mut other_row_key, other_table_id, 9).unwrap();
+        let other_row_value = encode_row(
+            &mut EvalContext::default(),
+            vec![Datum::Bytes(b"bob".to_vec())],
+            &[2],
+        )
+        .unwrap();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        let user_meta = UserMeta::new(read_ts.into_inner(), 1).to_array();
+        for (key, value) in schema_pairs(KEYSPACE_ID, &[db]) {
+            wb.put(WRITE_CF, &key, &value, 0, &user_meta, 1);
+        }
+        wb.put(
+            WRITE_CF,
+            &export_row_key,
+            &export_row_value,
+            0,
+            &user_meta,
+            1,
+        );
+        wb.put(WRITE_CF, &other_row_key, &other_row_value, 0, &user_meta, 1);
+        write_data(wb, &applier_tx);
+
+        let shard = engine.get_shard(1).unwrap();
+        let meta = ShardMeta::new(1, &shard.new_snap_access().display());
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let scanner = SnapshotKvScanner::new(
+            read_ts,
+            engine.clone(),
+            vec![meta],
+            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
+        );
+
+        let resolved = block_on(load_resolved_export_tables(
+            Arc::new(scanner.clone()),
+            KEYSPACE_ID,
+            read_ts,
+            &[ExportTableTarget::new("analytics", "orders")],
+        ))
+        .unwrap();
+        let rows = block_on(scan_export_table_rows(
+            Arc::new(scanner),
+            KEYSPACE_ID,
+            read_ts,
+            &resolved[0],
+        ))
+        .unwrap();
+
+        assert_eq!(rows.column_names, vec!["id".to_owned(), "name".to_owned()]);
+        assert_eq!(
+            rows.rows,
+            vec![vec![Some("7".to_owned()), Some("alice".to_owned())]],
+        );
     }
 
     #[test]
