@@ -41,9 +41,8 @@ use tikv_util::{
     info,
     sys::SysQuota,
     time::{Instant, Limiter},
-    warn, HandyRwLock,
+    warn, AsyncSafeRuntime, HandyRwLock,
 };
-use tokio::runtime::Runtime;
 
 use crate::{
     common::{get_param, make_json_response, make_response},
@@ -682,7 +681,10 @@ pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
     pub s3fs: Arc<S3Fs>,
-    pub runtime: Arc<Runtime>,
+    // Native BR restore tasks run on detached std::threads. Keep an owned
+    // runtime ref so the worker thread pool is not shut down while they still
+    // call `block_on` / `spawn` through this context.
+    pub runtime: Arc<AsyncSafeRuntime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
@@ -1204,7 +1206,7 @@ pub(crate) struct NativeBrManager {
 
 impl NativeBrManager {
     pub(crate) fn new(
-        runtime: Arc<Runtime>,
+        runtime: Arc<AsyncSafeRuntime>,
         pd_client: Arc<dyn PdClient>,
         s3fs: Arc<S3Fs>,
         data_dir: PathBuf,
@@ -3238,14 +3240,14 @@ mod tests {
     }
 
     fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
-        let thread_pool = Arc::new(
+        let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(1)
                 .thread_name("br_manager_test")
                 .build()
                 .unwrap(),
-        );
+        ));
 
         let file_data = "abcdefgh".to_string().into_bytes();
         let s3fs = Arc::new(new_test_s3fs(&file_data));
