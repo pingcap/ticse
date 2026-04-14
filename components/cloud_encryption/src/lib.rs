@@ -23,7 +23,7 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{defer, info, time::Instant, warn};
+use tikv_util::{defer, info, time::Instant, warn, AsyncSafeRuntime};
 use zeroize::Zeroize;
 
 use crate::metrics::*;
@@ -616,7 +616,7 @@ pub fn current_data_key_from_encryption_meta_bytes(
 /// A singleton that manages encryption keys across all keyspaces.
 pub struct EncryptionKeyManager {
     // Tokio runtime for handling KMS operations (master key decryption).
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<AsyncSafeRuntime>,
 
     // shard_id -> (keyspace_id, data_key_id)
     shard_to_current_key: DashMap<u64, EncryptionKeyRef>,
@@ -634,16 +634,27 @@ impl Default for EncryptionKeyManager {
     }
 }
 
+impl Drop for EncryptionKeyManager {
+    fn drop(&mut self) {
+        // Release cached keyspace entries before the owning runtime field is
+        // dropped, so the runtime can usually become uniquely owned and enter
+        // its shutdown path immediately when the manager is torn down.
+        self.keyspace_to_encryption_entry.clear();
+        self.shard_to_current_key.clear();
+        self.unencrypted_keyspaces.clear();
+    }
+}
+
 impl EncryptionKeyManager {
     pub fn new() -> Self {
-        let runtime = Arc::new(
+        let runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .thread_name("encryption-manager")
                 .enable_all()
                 .build()
                 .unwrap(),
-        );
+        ));
 
         Self {
             runtime,
@@ -807,8 +818,8 @@ impl EncryptionKeyManager {
     }
 
     /// Returns a reference to the internal runtime used for KMS operations.
-    pub fn get_runtime(&self) -> &Arc<tokio::runtime::Runtime> {
-        &self.runtime
+    pub fn get_runtime(&self) -> &tokio::runtime::Runtime {
+        self.runtime.as_ref()
     }
 
     /// Retrieves the data key for a given keyspace and encryption header.
@@ -848,7 +859,7 @@ struct KeyspaceEncryptionEntry {
     keyspace_id: u32,
 
     // Tokio runtime for handling KMS operations (master key decryption).
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<AsyncSafeRuntime>,
 
     // meta is read-often, updated on rotation
     meta: RwLock<Arc<EncryptionMeta>>,
@@ -864,7 +875,7 @@ impl KeyspaceEncryptionEntry {
     pub fn new(
         keyspace_id: u32,
         encryption_meta: &EncryptionMeta,
-        rt: Arc<tokio::runtime::Runtime>,
+        rt: Arc<AsyncSafeRuntime>,
     ) -> Self {
         Self {
             keyspace_id,
@@ -1366,6 +1377,29 @@ mod tests {
         let err = current_data_key_from_encryption_meta_bytes(mgr, b"not-a-valid-meta", None)
             .expect_err("invalid bytes should return error");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_drop_unused_encryption_key_manager_in_async_context() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mgr = EncryptionKeyManager::new();
+            drop(mgr);
+        });
+    }
+
+    #[test]
+    fn test_drop_encryption_key_manager_with_cached_entry_in_async_context() {
+        let (meta, _) = build_test_encryption_meta(888);
+        let meta_bytes = meta.write_to_bytes().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mgr = Arc::new(EncryptionKeyManager::new());
+            let key = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
+                .expect("should register encryption meta");
+            drop(key);
+            drop(mgr);
+        });
     }
 
     #[test]
