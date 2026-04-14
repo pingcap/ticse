@@ -22,6 +22,9 @@ Export Library Seam
 SnapshotKvScanner
 离线 snapshot 之 KV 扫描口。给定 `read_ts`、若干 `ShardMeta`、与 `SnapCtx`，即可跨 shard 按 key range 读可见 KV，并可作 `schema::KvScanner` 之用。
 
+Table Row Key Range
+某表 record key 之半开区间：起点为 `keyspace prefix + encode_row_key_prefix(table_id)`，终点为此前缀之下一字典序键。此法可直接交给 `SnapshotKvScanner`，既能容 int handle 与 common handle 之 row key，亦免 end key 过宽而扫入后表。
+
 Deferred Tables
 kvengine 中尚未实装入 shard data 之表文件，仅以 metadata 记其所在。欲作完整离线扫描，须于 `SnapAccess` 见之时，先行 `load_unloaded_tables`，然后再取新 snapshot。
 

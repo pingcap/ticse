@@ -16,6 +16,7 @@ use tidb_query_datatype::{
         Datum, datum,
         table::{
             check_record_key, cut_row, decode_col_value, decode_common_handle, decode_int_handle,
+            encode_row_key_prefix,
         },
     },
     expr::EvalContext,
@@ -61,6 +62,27 @@ pub async fn load_resolved_export_tables(
     let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     let dbs = load_schema(kv_scanner, &keyspace_prefix, read_ts).await?;
     resolve_export_tables(&dbs, targets)
+}
+
+/// Build the half-open key range that covers one table's TiDB record keys.
+///
+/// The returned `start` is the table's record prefix inside the chosen
+/// keyspace. The returned `end` is the next lexicographic key after that
+/// prefix, so the range covers both int-handle and common-handle row keys.
+pub fn table_row_key_range(keyspace_id: u32, table_id: i64) -> (Vec<u8>, Vec<u8>) {
+    let mut start = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    start.extend_from_slice(&encode_row_key_prefix(table_id));
+    let end = next_prefix_key(&start);
+    (start, end)
+}
+
+fn next_prefix_key(key: &[u8]) -> Vec<u8> {
+    let Some(last_non_ff) = key.iter().rposition(|byte| *byte != u8::MAX) else {
+        return Vec::new();
+    };
+    let mut next = key[..last_non_ff].to_vec();
+    next.push(key[last_non_ff] + 1);
+    next
 }
 
 fn resolve_export_tables(
@@ -305,15 +327,27 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use cloud_encryption::MasterKey;
     use futures::executor::block_on;
+    use kvengine::{
+        ShardMeta, UserMeta, WRITE_CF, WriteBatch,
+        dfs::{Dfs, InMemFs},
+        table::sstable::BlockCache,
+        test_engine::{ApplyTask, KEYSPACE_ID, new_test_engine_api_v2},
+        txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
+    };
     use schema::schema::{CiStr, FieldType, IndexColumn, IndexInfo, TableInfo};
     use tidb_query_datatype::codec::{
         Datum, datum,
-        table::{append_common_handle_row_key, append_row_key, encode_row},
+        table::{append_common_handle_row_key, append_row_key, encode_row, encode_row_key},
     };
-    use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
+    use tikv_util::{
+        codec::{bytes::encode_bytes, number::NumberEncoder},
+        mpsc,
+    };
 
     use super::*;
+    use crate::snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx};
 
     fn test_column(id: i64, offset: i64, name: &str, tp: FieldTypeTp, flag: u32) -> ColumnInfo {
         ColumnInfo {
@@ -390,6 +424,12 @@ mod tests {
                 .cloned()
                 .collect())
         }
+    }
+
+    fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) {
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        applier_tx.send(ApplyTask::new_wb(wb, result_tx)).unwrap();
+        result_rx.recv().unwrap().unwrap();
     }
 
     fn db_info_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
@@ -560,6 +600,82 @@ mod tests {
         assert_eq!(resolved[0].database_name, "Analytics");
         assert_eq!(resolved[0].table_info.id, 19);
         assert_eq!(resolved[0].table_info.name.o, "Orders");
+    }
+
+    #[test]
+    fn playground_scan_table_row_key_range_from_snapshot() {
+        let table_id = 42;
+        let other_table_id = 43;
+        let (engine, applier_tx) = new_test_engine_api_v2();
+        let mut common_handle_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        let common_handle = datum::encode_key(
+            &mut EvalContext::default(),
+            &[Datum::Bytes(b"tenant-a".to_vec())],
+        )
+        .unwrap();
+        append_common_handle_row_key(&mut common_handle_row_key, table_id, &common_handle).unwrap();
+        let mut other_table_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        append_row_key(&mut other_table_row_key, other_table_id, 7).unwrap();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        let user_meta = UserMeta::new(1, 1).to_array();
+        wb.put(
+            WRITE_CF,
+            &common_handle_row_key,
+            b"row-42",
+            0,
+            &user_meta,
+            1,
+        );
+        wb.put(WRITE_CF, &other_table_row_key, b"row-43", 0, &user_meta, 1);
+        write_data(wb, &applier_tx);
+
+        let shard = engine.get_shard(1).unwrap();
+        let meta = ShardMeta::new(1, &shard.new_snap_access().display());
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let scanner = SnapshotKvScanner::new(
+            TimeStamp::new(1),
+            engine.clone(),
+            vec![meta],
+            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
+        );
+
+        let mut broad_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        broad_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
+        let broad_pairs = block_on(<SnapshotKvScanner as KvScanner>::scan(
+            &scanner,
+            &broad_start,
+            &ApiV2::get_keyspace_end_by_id(KEYSPACE_ID),
+            TimeStamp::new(1),
+        ))
+        .unwrap();
+
+        let (start, end) = table_row_key_range(KEYSPACE_ID, table_id);
+        let pairs = block_on(<SnapshotKvScanner as KvScanner>::scan(
+            &scanner,
+            &start,
+            &end,
+            TimeStamp::new(1),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            broad_pairs,
+            vec![
+                (common_handle_row_key.clone(), b"row-42".to_vec()),
+                (other_table_row_key, b"row-43".to_vec()),
+            ]
+        );
+        assert_eq!(pairs, vec![(common_handle_row_key, b"row-42".to_vec())]);
     }
 
     #[test]
