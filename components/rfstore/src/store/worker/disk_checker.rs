@@ -373,6 +373,28 @@ mod tests {
     }
 
     #[test]
+    fn test_cloned_runner_drop_keeps_internal_bg_worker_alive() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (mut runner, _dir) = new_test_runner();
+
+        let new_task = |inspector| Task::InspectLatency {
+            start_ts: Instant::now(),
+            inspector,
+        };
+
+        runner.run(new_task(new_inspector(tx.clone())));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !runner.bg_worker.as_ref().unwrap().is_busy(),
+            "internal bg_worker should stay runnable after the cloned runner is dropped",
+        );
+
+        runner.run(new_task(new_inspector(tx)));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
     fn test_disk_check_runner_queue_capacity() {
         let callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut runner = Runner::dummy();
