@@ -801,7 +801,7 @@ fn parse_encryption_context(value: &str) -> Result<BTreeMap<String, String>, Str
 
     let parsed = serde_json::from_str::<BTreeMap<String, String>>(trimmed).map_err(|err| {
         format!(
-            "--encryption-context must be a JSON object of string->string (e.g. '{{\"k1\":\"v1\",\"k2\":\"v2\"}}') and total length <= {} chars: {}",
+            "--encryption-context must be a JSON object with string keys and string values (for example, 'k1' maps to 'v1' and 'k2' maps to 'v2'); total length must be <= {} chars: {}",
             KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN,
             err
         )
@@ -1230,8 +1230,10 @@ mod tests {
     fn test_parse_encryption_context_rejects_invalid_input() {
         let err = parse_encryption_context(r#"{"k1":"v1""#).unwrap_err();
         assert!(err.contains("JSON object"));
+        assert!(!err.contains("\\\""));
         let err = parse_encryption_context(r#"{"k1":1}"#).unwrap_err();
         assert!(err.contains("JSON object"));
+        assert!(!err.contains("\\\""));
     }
 
     #[test]
