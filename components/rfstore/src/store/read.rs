@@ -258,12 +258,14 @@ impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
         if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
             if snap.get_version() == region_ver {
-                let extra_op = self
-                    .get_delegate(region_id)
+                let delegate = self.get_delegate(region_id);
+                let extra_op = delegate
+                    .as_ref()
                     .map(|d| d.txn_extra_op.load())
                     .unwrap_or(TxnExtraOp::Noop);
                 let mut snapshot =
                     RegionSnapshot::from_snapshot(snap, self.kv_engine.get_value_cache(), None);
+                snapshot.term = delegate.and_then(|d| std::num::NonZeroU64::new(d.term));
                 snapshot.txn_extra_op = extra_op;
                 return Ok(snapshot);
             }
@@ -444,6 +446,44 @@ impl Clone for LocalReader {
             kv_engine: self.kv_engine.clone(),
             router: self.router.clone(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "testexport"))]
+mod tests {
+    use std::{num::NonZeroU64, sync::Arc};
+
+    use tikv_util::mpsc;
+
+    use super::{LocalReader, ReadDelegate, ReadExecutor};
+    use crate::RaftRouter;
+
+    #[test]
+    fn test_localreader_direct_snapshot_sets_term() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+
+        let region_id = 1;
+        let region_ver = test_engine
+            .engine
+            .get_snap_access(region_id)
+            .expect("test shard must exist")
+            .get_version();
+
+        let store_readers = Arc::new(papaya::HashMap::new());
+        let mut delegate = ReadDelegate::mock(region_id);
+        delegate.term = 7;
+        store_readers.pin().insert(region_id, Arc::new(delegate));
+
+        let (peer_sender, _peer_receiver) = mpsc::unbounded();
+        let (store_sender, _store_receiver) = mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+
+        let reader = LocalReader::new(test_engine.engine.clone(), store_readers, router);
+
+        let snap = reader
+            .get_snapshot(region_id, region_ver)
+            .expect("snapshot should be available");
+        assert_eq!(snap.term, NonZeroU64::new(7));
     }
 }
 

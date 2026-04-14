@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::mem;
+use std::{fmt::Formatter, mem};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
@@ -229,6 +229,191 @@ impl<'a> CustomRaftLog<'a> {
         Ok(txn_file_ref)
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn fmt_inner(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self.get_type() {
+            CustomRaftLogType::Prewrite => {
+                f.write_str("Prewrite { kv_pairs: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_lock(|k, v| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "({}, {})",
+                            log_wrappers::Value::key(k),
+                            log_wrappers::Value::value(v)
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::Commit => {
+                f.write_str("Commit { items: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_commit(|k, commit_ts| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "Item {{ key: {}, commit_ts: {} }}",
+                            log_wrappers::Value::key(k),
+                            commit_ts
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::Rollback => {
+                f.write_str("Rollback { items: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_rollback(|k, start_ts, del| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "Item {{ key: {}, start_ts: {}, del_lock: {} }}",
+                            log_wrappers::Value::key(k),
+                            start_ts,
+                            del
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::PessimisticLock => {
+                f.write_str("PessimisticLock { kv_pairs: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_lock(|k, v| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "({}, {})",
+                            log_wrappers::Value::key(k),
+                            log_wrappers::Value::value(v)
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::PessimisticRollback => {
+                f.write_str("PessimisticRollback { keys: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_del_lock(|k| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(f, "{}", log_wrappers::Value::key(k))
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::OnePc => {
+                f.write_str("OnePc { items: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        write!(
+                            f,
+                            "Item {{ key: {}, value: {}, is_extra: {}, del_lock: {}, start_ts: {}, commit_ts: {} }}",
+                            log_wrappers::Value::key(k),
+                            log_wrappers::Value::value(v),
+                            is_extra,
+                            del_lock,
+                            start_ts,
+                            commit_ts
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::EngineMeta => f.write_str("EngineMeta"),
+            CustomRaftLogType::ResolveLock => {
+                f.write_str("ResolveLock { items: [")?;
+                let mut first = true;
+                let mut result = Ok(());
+                self.iterate_resolve_lock(|tp, k, ts, del| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        first = false;
+                        let name = match tp {
+                            CustomRaftLogType::Commit => "Commit",
+                            CustomRaftLogType::Rollback => "Rollback",
+                            _ => unreachable!(),
+                        };
+                        write!(
+                            f,
+                            "{} {{ key: {}, ts: {}, del_lock: {} }}",
+                            name,
+                            log_wrappers::Value::key(k),
+                            ts,
+                            del
+                        )
+                    })();
+                });
+                result?;
+                f.write_str("] }")
+            }
+            CustomRaftLogType::SwitchMemTable => f.write_str("SwitchMemTable"),
+            CustomRaftLogType::TriggerTrimOverBound => f.write_str("TriggerTrimOverBound"),
+            CustomRaftLogType::TxnFileRef => f.write_str("TxnFileRef"),
+        }
+    }
+
     pub fn is_affect_memtable(
         &self,
         tag: PeerTag,
@@ -260,6 +445,12 @@ impl<'a> CustomRaftLog<'a> {
             }
             _ => AffectMemtable::Write,
         }
+    }
+}
+
+impl std::fmt::Display for CustomRaftLog<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        self.fmt_inner(f)
     }
 }
 
@@ -558,6 +749,31 @@ mod tests {
             });
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn test_custom_raft_log_display() {
+        let mut b = CustomBuilder::new();
+        b.set_type(CustomRaftLogType::Prewrite);
+        b.append_lock(b"k1", b"v1");
+        b.append_lock(b"k2", b"v2");
+        let req = b.build();
+        let cl = CustomRaftLog::new_from_data(req.get_data());
+        assert_eq!(
+            format!("{}", cl),
+            "Prewrite { kv_pairs: [(6B31, 7631), (6B32, 7632)] }"
+        );
+
+        let mut b = CustomBuilder::new();
+        b.set_type(CustomRaftLogType::Commit);
+        b.append_commit(b"k3", 100);
+        b.append_commit(b"k4", 100);
+        let req = b.build();
+        let cl = CustomRaftLog::new_from_data(req.get_data());
+        assert_eq!(
+            format!("{}", cl),
+            "Commit { items: [Item { key: 6B33, commit_ts: 100 }, Item { key: 6B34, commit_ts: 100 }] }"
+        );
     }
 
     #[test]
