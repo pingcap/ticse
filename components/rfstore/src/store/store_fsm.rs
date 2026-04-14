@@ -96,6 +96,7 @@ struct Workers {
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost<kvengine::Engine>,
 }
 
@@ -174,6 +175,9 @@ impl RaftBatchSystem {
                 .unwrap();
         }
         // Create schedulers for inspecting latency jitters of disk I/O operations.
+        let disk_check_dispatch_worker = Builder::new("disk_check_dispatcher")
+            .thread_count(1)
+            .create();
         let mut disk_check_schedulers = HashMap::new();
         {
             // Inspect disks of rfengine.
@@ -185,9 +189,8 @@ impl RaftBatchSystem {
             } else {
                 DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
             };
-            let disk_check_scheduler = disk_check_runner
-                .get_foreground_worker()
-                .start("raft-disk-check-worker", disk_check_runner);
+            let disk_check_scheduler =
+                disk_check_dispatch_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
             // Inspect disk of kvengine if necessary.
             let kvengine_independent_with_rfengine =
@@ -195,9 +198,8 @@ impl RaftBatchSystem {
                     && path_in_diff_mount_point(rf_wal_dir_str, kvdb_dir_str);
             if kvengine_independent_with_rfengine {
                 let disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
-                let disk_check_scheduler = disk_check_runner
-                    .get_foreground_worker()
-                    .start("kvdb-disk-check-worker", disk_check_runner);
+                let disk_check_scheduler =
+                    disk_check_dispatch_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
             }
         }
@@ -238,6 +240,7 @@ impl RaftBatchSystem {
             gc_worker,
             schema_worker,
             read_worker,
+            disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -413,6 +416,7 @@ impl RaftBatchSystem {
         workers.pd_worker.stop();
         workers.schema_worker.stop();
         workers.read_worker.stop();
+        workers.disk_check_dispatch_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
