@@ -740,7 +740,6 @@ fn build_gen_meta_output(
         "mode": gen_meta_mode_name(mode),
         "generated": {
             "file_id": result.gen_meta.file_id,
-            "data_key_id": result.gen_meta.data_key_id,
             "new_data_key_generated": result.gen_meta.new_data_key_generated,
         },
         "pd_updated": result.pd_updated,

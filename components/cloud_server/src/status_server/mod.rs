@@ -1838,8 +1838,8 @@ impl StatusServer {
             DeriveResult::NewMeta {
                 meta,
                 file_id,
-                data_key_id,
                 new_data_key_generated,
+                ..
             } => {
                 let mut opts = kvengine::dfs::Options::default();
                 opts.file_type = kvengine::dfs::FileType::EncryptionDict;
@@ -1854,7 +1854,6 @@ impl StatusServer {
 
                 let response = EncryptionMetaGenResponse {
                     file_id,
-                    data_key_id,
                     new_data_key_generated,
                 };
                 Ok(Response::builder()
@@ -1863,13 +1862,9 @@ impl StatusServer {
                     .body(Body::from(serde_json::to_string(&response).unwrap()))
                     .unwrap())
             }
-            DeriveResult::Skipped {
-                file_id,
-                data_key_id,
-            } => {
+            DeriveResult::Skipped { file_id, .. } => {
                 let response = EncryptionMetaGenResponse {
                     file_id,
-                    data_key_id,
                     new_data_key_generated: Some(false),
                 };
                 Ok(Response::builder()

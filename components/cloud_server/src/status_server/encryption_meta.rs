@@ -45,7 +45,6 @@ impl Default for EncryptionMetaGenMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptionMetaGenResponse {
     pub file_id: u64,
-    pub data_key_id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_data_key_generated: Option<bool>,
 }
