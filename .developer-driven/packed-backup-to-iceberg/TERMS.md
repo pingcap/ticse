@@ -30,3 +30,6 @@ kvengine 中尚未实装入 shard data 之表文件，仅以 metadata 记其所�
 
 TiDB Meta Key
 置于 keyspace prefix 之后之 TiDB 元数据键。库信息在 `mDBs...` 之下；表信息在 `m + encode(DB:<id>) + 'h' + encode(Table:<id>)` 之下。`schema::load_schema` 便是循此而扫公开库表。
+
+Iceberg Table Batch
+介于 TiDB row 解码与 Iceberg file writer 之间的一段小小内存形：含 field 列表与 typed rows。今轮只纳 `Long` 与 `String` 两类 primitive，意在先定 writer 所见之批次外观，而未遽涉 DFS 与落盘。

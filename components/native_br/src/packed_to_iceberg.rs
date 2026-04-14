@@ -59,6 +59,37 @@ pub struct ExportTableRows {
     pub rows: Vec<Vec<Option<String>>>,
 }
 
+/// A minimal Iceberg-facing primitive type for the first in-memory batch seam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IcebergPrimitiveType {
+    Long,
+    String,
+}
+
+/// One Iceberg-facing column field derived from a TiDB table column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergField {
+    pub name: String,
+    pub nullable: bool,
+    pub data_type: IcebergPrimitiveType,
+}
+
+/// One typed cell in the in-memory Iceberg-facing batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IcebergValue {
+    Long(i64),
+    String(String),
+}
+
+/// One resolved table, re-expressed as an Iceberg-facing in-memory batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergTableBatch {
+    pub database_name: String,
+    pub table_name: String,
+    pub fields: Vec<IcebergField>,
+    pub rows: Vec<Vec<Option<IcebergValue>>>,
+}
+
 /// Resolve user-selected tables by scanning TiDB meta inside one snapshot.
 pub async fn load_resolved_export_tables(
     kv_scanner: Arc<dyn KvScanner>,
@@ -98,6 +129,43 @@ pub async fn scan_export_table_rows(
             .map(|column| column.name.o.clone())
             .collect(),
         rows,
+    })
+}
+
+/// Turn one resolved table plus decoded export rows into a typed in-memory
+/// batch that already looks like the future Iceberg writer input.
+pub fn build_iceberg_table_batch(
+    table: &ResolvedExportTable,
+    rows: ExportTableRows,
+) -> Result<IcebergTableBatch, String> {
+    let row_schema = ExportRowSchema::new(&table.table_info)?;
+    let fields = row_schema
+        .columns
+        .iter()
+        .map(iceberg_field_from_column)
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected_column_names = fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect::<Vec<_>>();
+    if rows.column_names != expected_column_names {
+        return Err(format!(
+            "row columns {:?} do not match resolved table columns {:?}",
+            rows.column_names, expected_column_names
+        ));
+    }
+
+    let typed_rows = rows
+        .rows
+        .into_iter()
+        .enumerate()
+        .map(|(row_idx, row)| convert_iceberg_row(&fields, row_idx, row))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(IcebergTableBatch {
+        database_name: table.database_name.clone(),
+        table_name: table.table_info.name.o.clone(),
+        fields,
+        rows: typed_rows,
     })
 }
 
@@ -153,6 +221,75 @@ fn resolve_export_tables(
         });
     }
     Ok(resolved)
+}
+
+fn iceberg_field_from_column(column: &ColumnInfo) -> Result<IcebergField, String> {
+    Ok(IcebergField {
+        name: column.name.o.clone(),
+        nullable: (column.field_type.flag as u32 & FieldTypeFlag::NOT_NULL.bits()) == 0,
+        data_type: iceberg_primitive_type(column)?,
+    })
+}
+
+fn iceberg_primitive_type(column: &ColumnInfo) -> Result<IcebergPrimitiveType, String> {
+    match FieldTypeTp::from_i32(column.field_type.tp) {
+        Some(
+            FieldTypeTp::Tiny
+            | FieldTypeTp::Short
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Long
+            | FieldTypeTp::LongLong
+            | FieldTypeTp::Year,
+        ) => Ok(IcebergPrimitiveType::Long),
+        Some(FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String)
+            if column.field_type.collate != "binary" =>
+        {
+            Ok(IcebergPrimitiveType::String)
+        }
+        other => Err(format!(
+            "column {} type {:?} is not yet supported by the Iceberg batch seam",
+            column.name.o, other
+        )),
+    }
+}
+
+fn convert_iceberg_row(
+    fields: &[IcebergField],
+    row_idx: usize,
+    row: Vec<Option<String>>,
+) -> Result<Vec<Option<IcebergValue>>, String> {
+    if row.len() != fields.len() {
+        return Err(format!(
+            "row {} has {} values but schema expects {}",
+            row_idx,
+            row.len(),
+            fields.len()
+        ));
+    }
+
+    fields
+        .iter()
+        .zip(row)
+        .map(|(field, value)| convert_iceberg_value(field, value))
+        .collect()
+}
+
+fn convert_iceberg_value(
+    field: &IcebergField,
+    value: Option<String>,
+) -> Result<Option<IcebergValue>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+
+    match field.data_type {
+        IcebergPrimitiveType::Long => value
+            .parse::<i64>()
+            .map(IcebergValue::Long)
+            .map(Some)
+            .map_err(|e| format!("column {} expected i64-compatible text: {e}", field.name)),
+        IcebergPrimitiveType::String => Ok(Some(IcebergValue::String(value))),
+    }
 }
 
 /// Decode TiDB record KV pairs into ordered column values for export.
@@ -829,6 +966,97 @@ mod tests {
         assert_eq!(
             rows.rows,
             vec![vec![Some("7".to_owned()), Some("alice".to_owned())]],
+        );
+    }
+
+    #[test]
+    fn playground_build_iceberg_table_batch_from_export_rows() {
+        let resolved = ResolvedExportTable {
+            database_id: 7,
+            database_name: "Analytics".to_owned(),
+            table_info: TableInfo {
+                pk_is_handle: true,
+                ..test_named_table(
+                    19,
+                    "Orders",
+                    vec![
+                        test_column(
+                            1,
+                            0,
+                            "id",
+                            FieldTypeTp::LongLong,
+                            (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+                        ),
+                        test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                    ],
+                )
+            },
+        };
+        let batch = build_iceberg_table_batch(
+            &resolved,
+            ExportTableRows {
+                column_names: vec!["id".to_owned(), "name".to_owned()],
+                rows: vec![vec![Some("7".to_owned()), Some("alice".to_owned())]],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(batch.database_name, "Analytics");
+        assert_eq!(batch.table_name, "Orders");
+        assert_eq!(
+            batch.fields,
+            vec![
+                IcebergField {
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ]
+        );
+        assert_eq!(
+            batch.rows,
+            vec![vec![
+                Some(IcebergValue::Long(7)),
+                Some(IcebergValue::String("alice".to_owned())),
+            ]],
+        );
+    }
+
+    #[test]
+    fn build_iceberg_table_batch_rejects_reordered_columns() {
+        let resolved = ResolvedExportTable {
+            database_id: 7,
+            database_name: "Analytics".to_owned(),
+            table_info: TableInfo {
+                pk_is_handle: true,
+                ..test_named_table(
+                    19,
+                    "Orders",
+                    vec![
+                        test_column(1, 0, "id", FieldTypeTp::LongLong, 0),
+                        test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                    ],
+                )
+            },
+        };
+
+        let err = build_iceberg_table_batch(
+            &resolved,
+            ExportTableRows {
+                column_names: vec!["name".to_owned(), "id".to_owned()],
+                rows: vec![vec![Some("alice".to_owned()), Some("7".to_owned())]],
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            "row columns [\"name\", \"id\"] do not match resolved table columns [\"id\", \"name\"]"
         );
     }
 
