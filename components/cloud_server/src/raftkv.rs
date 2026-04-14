@@ -67,7 +67,7 @@ use tikv_util::{
 use trace_event::types::TraceContext;
 use tracker::{GLOBAL_TRACKERS, TrackerToken, get_tls_tracker_token, set_tls_trace_ctx};
 use txn_types::{
-    Key, Lock, LockType, ReqType, TxnExtra, TxnExtraScheduler, WriteBatchFlags, WriteRef, WriteType,
+    Key, LockType, ReqType, TxnExtra, TxnExtraScheduler, WriteBatchFlags, WriteRef, WriteType,
 };
 
 #[derive(Debug, Error)]
@@ -818,6 +818,7 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomRequest {
     let builder = &mut rlog::CustomBuilder::new();
     let modifies = std::mem::take(&mut data.modifies);
+    let shared_lock_lifecycle = data.extra.shared_lock_lifecycle;
     if let Some(txn_file) = data.txn_file.take() {
         builder.set_txn_file(&txn_file.txn_file_ref);
         return builder.build();
@@ -828,16 +829,61 @@ pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomReque
         match data.extra.req_type {
             ReqType::PessimisticLock => build_pessimistic_lock(builder, modifies),
             ReqType::Prewrite => build_prewrite(builder, modifies),
-            ReqType::Commit => build_commit(builder, modifies),
-            ReqType::PessimisticRollback => build_pessimistic_rollback(builder, modifies),
-            ReqType::CheckTxnStatus => build_check_txn_status(builder, modifies),
-            ReqType::CheckSecondaryLocks | ReqType::Rollback => build_rollback(builder, modifies),
-            ReqType::ResolveLock => build_resolve_lock(builder, modifies),
-            ReqType::Heartbeat => build_heartbeat(builder, modifies),
+            ReqType::Commit => build_commit(builder, modifies, shared_lock_lifecycle),
+            ReqType::PessimisticRollback => {
+                build_pessimistic_rollback(builder, modifies, shared_lock_lifecycle)
+            }
+            ReqType::CheckTxnStatus => {
+                build_check_txn_status(builder, modifies, shared_lock_lifecycle)
+            }
+            ReqType::CheckSecondaryLocks | ReqType::Rollback => {
+                build_rollback(builder, modifies, shared_lock_lifecycle)
+            }
+            ReqType::ResolveLock => build_resolve_lock(builder, modifies, shared_lock_lifecycle),
+            ReqType::Heartbeat => build_heartbeat(builder, modifies, shared_lock_lifecycle),
             ReqType::Noop => unreachable!("modifies: {:?}", modifies),
         }
     }
     builder.build()
+}
+
+fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
+    match modify {
+        Modify::Put(CF_WRITE, key, value) => {
+            let commit_ts = key.decode_ts().unwrap().into_inner();
+            let raw_key = key.into_raw().unwrap();
+            builder.append_shared_lock_modify_write_put(&raw_key, commit_ts, &value);
+        }
+        Modify::Put(CF_LOCK, key, value) => {
+            let raw_key = key.into_raw().unwrap();
+            builder.append_shared_lock_modify_lock_put(&raw_key, &value);
+        }
+        Modify::Delete(CF_LOCK, key) => {
+            let raw_key = key.into_raw().unwrap();
+            builder.append_shared_lock_modify_lock_delete(&raw_key);
+        }
+        Modify::Delete(CF_WRITE, key) => {
+            debug_assert!(
+                false,
+                "shared-lock modifies should not contain Delete(CF_WRITE): {:?}",
+                key
+            );
+            error!(
+                "unexpected shared-lock modify contains Delete(CF_WRITE); cloud engine ignores it because rollback metadata lives in EXTRA_CF";
+                "key" => %key
+            );
+            // Cloud engine keeps rollback metadata in EXTRA_CF, so even if a
+            // stray Write CF delete appears here, ignoring it is still safe.
+        }
+        _ => unreachable!("unexpected shared-lock modify: {:?}", modify),
+    }
+}
+
+fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    builder.set_type(rlog::CustomRaftLogType::SharedLockModifies);
+    for modify in modifies {
+        append_shared_lock_modify(builder, modify);
+    }
 }
 
 fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
@@ -877,7 +923,15 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
             Modify::Put(CF_LOCK, key, mut val) => {
                 let raw_key = key.into_raw().unwrap();
                 if let Some(default_val) = default_vals.remove(&raw_key) {
-                    let mut lock = Lock::parse(&val).unwrap();
+                    let mut lock = match txn_types::parse_lock(&val).unwrap() {
+                        tikv_util::Either::Left(lock) => lock,
+                        tikv_util::Either::Right(_) => {
+                            panic!(
+                                "unexpected shared-lock wrapper in prewrite lock value for key {:?}; shared-lock prewrite should not carry default CF payload",
+                                raw_key
+                            );
+                        }
+                    };
                     lock.short_value = Some(default_val);
                     val = lock.to_bytes();
                 }
@@ -910,7 +964,12 @@ fn append_compact_commit_entries(builder: &mut CustomBuilder, modifies: &[Modify
     }
 }
 
-fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_lock_lifecycle: bool) {
+    if shared_lock_lifecycle {
+        build_shared_lock_modifies(builder, modifies);
+        return;
+    }
+
     // In the legacy compact `Commit` format, only `Put(CF_WRITE)` is persisted.
     // The matching `Delete(CF_LOCK)` is implicit because apply replays the entry
     // through `commit_lock()`, which writes CF_WRITE and deletes CF_LOCK as one
@@ -968,67 +1027,85 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     }
 }
 
-fn build_pessimistic_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
-    builder.set_type(rlog::CustomRaftLogType::PessimisticRollback);
-    for m in modifies {
-        match m {
-            Modify::Delete(CF_LOCK, key) => {
-                let raw_key = key.into_raw().unwrap();
-                builder.append_del_lock(&raw_key);
+fn build_pessimistic_rollback(
+    builder: &mut CustomBuilder,
+    modifies: Vec<Modify>,
+    shared_lock_lifecycle: bool,
+) {
+    if !shared_lock_lifecycle {
+        builder.set_type(rlog::CustomRaftLogType::PessimisticRollback);
+        for modify in modifies {
+            match modify {
+                Modify::Delete(CF_LOCK, key) => {
+                    let raw_key = key.into_raw().unwrap();
+                    builder.append_del_lock(&raw_key);
+                }
+                _ => unreachable!("unexpected modify: {:?}", modify),
             }
-            _ => unreachable!("unexpected modify: {:?}", m),
         }
+        return;
     }
+    build_shared_lock_modifies(builder, modifies);
 }
 
-fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
-    builder.set_type(rlog::CustomRaftLogType::Rollback);
+fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_lock_lifecycle: bool) {
+    if !shared_lock_lifecycle {
+        builder.set_type(rlog::CustomRaftLogType::Rollback);
+        let mut modifies = modifies;
+        let mut deleted_locks = modifies
+            .iter_mut()
+            .filter_map(|modify| {
+                if let Modify::Delete(CF_LOCK, key) = modify {
+                    Some(mem::replace(key, Key::from_encoded(vec![])))
+                } else {
+                    None
+                }
+            })
+            .collect::<HashSet<_>>();
 
-    let mut deleted_locks = modifies
-        .iter_mut()
-        .filter_map(|m| {
-            if let Modify::Delete(CF_LOCK, k) = m {
-                Some(mem::replace(k, Key::from_encoded(vec![])))
-            } else {
-                None
+        for modify in modifies {
+            match modify {
+                Modify::Put(CF_WRITE, key, _) => {
+                    let start_ts = key.decode_ts().unwrap().into_inner();
+                    let key = key.truncate_ts().unwrap();
+                    let del_lock = deleted_locks.remove(&key);
+                    let raw_key = key.into_raw().unwrap();
+                    builder.append_rollback(&raw_key, start_ts, del_lock);
+                }
+                Modify::Delete(CF_LOCK, _) => {
+                    // Lock deletion is carried on putting write.
+                }
+                Modify::Put(CF_LOCK, ..) => {
+                    // The EXTRA_CF ensures no overlapped rollback and commit
+                    // record, so we ignore them.
+                }
+                Modify::Delete(CF_WRITE, _) => {
+                    // No need to collapse rollback write due to the EXTRA_CF.
+                }
+                _ => unreachable!("unexpected modify: {:?}", modify),
             }
-        })
-        .collect::<HashSet<_>>();
-
-    for m in modifies {
-        match m {
-            Modify::Put(CF_WRITE, key, _) => {
-                let start_ts = key.decode_ts().unwrap().into_inner();
-                let key = key.truncate_ts().unwrap();
-                let del_lock = deleted_locks.remove(&key);
-                let raw_key = key.into_raw().unwrap();
-                builder.append_rollback(&raw_key, start_ts, del_lock);
-            }
-            Modify::Delete(CF_LOCK, _) => {
-                // Lock deletion is carried on putting write.
-            }
-            Modify::Put(CF_LOCK, ..) => {
-                // The EXTRA_CF ensures no overlapped rollback and commit
-                // record, so we ignore them.
-            }
-            Modify::Delete(CF_WRITE, _) => {
-                // No need to collapse rollback write due to the EXTRA_CF.
-            }
-            _ => unreachable!("unexpected modify: {:?}", m),
         }
+        for delete_only in deleted_locks {
+            let raw_key = delete_only.into_raw().unwrap();
+            builder.append_rollback(&raw_key, 0, true);
+        }
+        return;
     }
-    // Non-pessimistic lock in a pessimistic transaction doesn't check write and
-    // rollback record during prewrite, so rollback record and lock may both
-    // exist. In this case, we delete the lock only.
-    for delete_only in deleted_locks {
-        let raw_key = delete_only.into_raw().unwrap();
-        builder.append_rollback(&raw_key, 0, true);
-    }
+    build_shared_lock_modifies(builder, modifies);
 }
 
-fn build_check_txn_status(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+fn build_check_txn_status(
+    builder: &mut CustomBuilder,
+    modifies: Vec<Modify>,
+    shared_lock_lifecycle: bool,
+) {
+    if shared_lock_lifecycle {
+        build_shared_lock_modifies(builder, modifies);
+        return;
+    }
+
     let tp = match &modifies[0] {
-        Modify::Put(CF_LOCK, _, v) => match Lock::parse(v).unwrap().lock_type {
+        Modify::Put(CF_LOCK, _, v) => match non_shared_lock_type(v, "CheckTxnStatus") {
             LockType::Pessimistic => rlog::CustomRaftLogType::PessimisticLock,
             _ => rlog::CustomRaftLogType::Prewrite,
         },
@@ -1048,47 +1125,55 @@ fn build_check_txn_status(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
         rlog::CustomRaftLogType::PessimisticLock => build_pessimistic_lock(builder, modifies),
         rlog::CustomRaftLogType::Prewrite => build_prewrite(builder, modifies),
         rlog::CustomRaftLogType::PessimisticRollback => {
-            build_pessimistic_rollback(builder, modifies)
+            build_pessimistic_rollback(builder, modifies, false)
         }
-        rlog::CustomRaftLogType::Rollback => build_rollback(builder, modifies),
+        rlog::CustomRaftLogType::Rollback => build_rollback(builder, modifies, false),
         _ => unreachable!(),
     };
 }
 
-fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
-    // Group modifies by key.
-    let mut grouped = HashMap::<Vec<_>, Vec<_>>::default();
-    for m in modifies {
-        let k = m.key().to_raw().unwrap();
-        grouped.entry(k).or_default().push(m);
+fn build_resolve_lock(
+    builder: &mut CustomBuilder,
+    modifies: Vec<Modify>,
+    shared_lock_lifecycle: bool,
+) {
+    if shared_lock_lifecycle {
+        build_shared_lock_modifies(builder, modifies);
+        return;
     }
-    for (_, modifies) in grouped {
+
+    let mut grouped = HashMap::<Vec<_>, Vec<_>>::default();
+    for modify in modifies {
+        let raw_key = modify.key().to_raw().unwrap();
+        grouped.entry(raw_key).or_default().push(modify);
+    }
+    for (_, key_modifies) in grouped {
         debug_assert!(
-            modifies.len() <= 2,
+            key_modifies.len() <= 2,
             "unexpected ResolveLock modifies for one key: {:?}",
-            modifies
+            key_modifies
         );
         debug_assert!(
-            !is_reversed_resolve_lock_commit_group(&modifies),
+            !is_reversed_resolve_lock_commit_group(&key_modifies),
             "unexpected reversed ResolveLock commit group: {:?}",
-            modifies
+            key_modifies
         );
-        if modifies.len() == 2 {
-            if let Modify::Put(CF_WRITE, _, v) = &modifies[0] {
-                let write = WriteRef::parse(v).unwrap();
+        if key_modifies.len() == 2 {
+            if let Modify::Put(CF_WRITE, _, value) = &key_modifies[0] {
+                let write = WriteRef::parse(value).unwrap();
                 if write.write_type != WriteType::Rollback {
-                    assert!(matches!(&modifies[1], Modify::Delete(CF_LOCK, _)));
+                    assert!(matches!(&key_modifies[1], Modify::Delete(CF_LOCK, _)));
                     builder.append_type(rlog::CustomRaftLogType::Commit);
                     // Reuse the compact Commit sub-entry inside ResolveLock so mixed
                     // commit and stale-lock cleanup batches do not need a new persisted
                     // log format.
-                    append_compact_commit_entries(builder, &modifies);
+                    append_compact_commit_entries(builder, &key_modifies);
                     continue;
                 }
             }
         }
         builder.append_type(rlog::CustomRaftLogType::Rollback);
-        build_rollback(builder, modifies);
+        build_rollback(builder, key_modifies, false);
     }
     builder.set_type(rlog::CustomRaftLogType::ResolveLock);
 }
@@ -1105,9 +1190,18 @@ fn is_reversed_resolve_lock_commit_group(modifies: &[Modify]) -> bool {
     }
 }
 
-fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+fn build_heartbeat(
+    builder: &mut CustomBuilder,
+    modifies: Vec<Modify>,
+    shared_lock_lifecycle: bool,
+) {
+    if shared_lock_lifecycle {
+        build_shared_lock_modifies(builder, modifies);
+        return;
+    }
+
     let tp = match &modifies[0] {
-        Modify::Put(CF_LOCK, _, v) => match Lock::parse(v).unwrap().lock_type {
+        Modify::Put(CF_LOCK, _, v) => match non_shared_lock_type(v, "Heartbeat") {
             LockType::Pessimistic => rlog::CustomRaftLogType::PessimisticLock,
             _ => rlog::CustomRaftLogType::Prewrite,
         },
@@ -1120,6 +1214,23 @@ fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     };
 }
 
+fn non_shared_lock_type(value: &[u8], req_name: &str) -> LockType {
+    match txn_types::parse_lock(value).unwrap_or_else(|err| {
+        panic!(
+            "failed to parse {} lock bytes for cloud custom log: {:?}",
+            req_name, err
+        )
+    }) {
+        tikv_util::Either::Left(lock) => lock.lock_type,
+        tikv_util::Either::Right(_) => {
+            panic!(
+                "shared-lock bytes without shared-lock provenance in {} builder",
+                req_name
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1130,7 +1241,7 @@ mod tests {
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv_kv::RocksEngine;
     use tracker::TrackerToken;
-    use txn_types::SHORT_VALUE_MAX_LEN;
+    use txn_types::{SHORT_VALUE_MAX_LEN, Write};
     use uuid::Uuid;
 
     use super::*;
@@ -1287,7 +1398,7 @@ mod tests {
                 .sched_txn_command(
                     commands::AcquirePessimisticLock::new(
                         keys.into_iter()
-                            .map(|k| (Key::from_raw(k), false))
+                            .map(|k| (Key::from_raw(k), false, false))
                             .collect(),
                         primary.to_vec(),
                         ts.into(),
@@ -1334,7 +1445,8 @@ mod tests {
             b"k2" => {
                 assert_eq!(k, modifies[2].key().to_raw().unwrap());
                 let default_val = get_modify_value(&modifies[1]);
-                let mut lock = Lock::parse(&get_modify_value(&modifies[2])).unwrap();
+                let mut lock =
+                    txn_types::parse_non_shared_lock(&get_modify_value(&modifies[2])).unwrap();
                 lock.short_value = Some(default_val);
                 assert_eq!(v, lock.to_bytes());
             }
@@ -1886,7 +1998,7 @@ mod tests {
             Modify::Put(
                 CF_WRITE,
                 Key::from_raw(b"pk").append_ts(30.into()),
-                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
@@ -1926,7 +2038,7 @@ mod tests {
             Modify::Put(
                 CF_WRITE,
                 Key::from_raw(b"pk").append_ts(30.into()),
-                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
@@ -1944,7 +2056,7 @@ mod tests {
             Modify::Put(
                 CF_WRITE,
                 Key::from_raw(b"pk").append_ts(30.into()),
-                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
@@ -1952,7 +2064,7 @@ mod tests {
             Modify::Put(
                 CF_WRITE,
                 Key::from_raw(b"pk").append_ts(31.into()),
-                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
@@ -1960,5 +2072,243 @@ mod tests {
         data.set_req_type(ReqType::ResolveLock);
 
         let _ = modifies_to_requests(&Context::default(), &mut data);
+    }
+
+    #[test]
+    fn test_shared_lock_commit_uses_shared_lock_replay_log() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"k1").append_ts(20.into()),
+                Write::new(WriteType::Lock, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"k1")),
+        ]);
+        data.set_req_type(ReqType::Commit);
+        data.set_shared_lock_lifecycle(true);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::SharedLockModifies
+        );
+
+        let mut seen_write_put = false;
+        let mut seen_lock_delete = false;
+        custom_log.iterate_shared_lock_modifies(|modify| match modify {
+            rlog::SharedLockModifyRef::WritePut {
+                key,
+                commit_ts,
+                value,
+            } => {
+                seen_write_put = true;
+                assert_eq!(key, b"k1");
+                assert_eq!(commit_ts, 20);
+                let write = WriteRef::parse(value).unwrap();
+                assert_eq!(write.write_type, WriteType::Lock);
+                assert_eq!(write.start_ts, 10.into());
+            }
+            rlog::SharedLockModifyRef::LockDelete { key } => {
+                seen_lock_delete = true;
+                assert_eq!(key, b"k1");
+            }
+            rlog::SharedLockModifyRef::LockPut { .. } => {
+                unreachable!("final shared-lock holder removal should not rewrite CF_LOCK")
+            }
+        });
+        assert!(seen_write_put);
+        assert!(seen_lock_delete);
+    }
+
+    #[test]
+    fn test_mixed_commit_uses_shared_lock_replay_log() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(30.into()),
+                Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"sk").append_ts(30.into()),
+                Write::new(WriteType::Lock, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"sk")),
+        ]);
+        data.set_req_type(ReqType::Commit);
+        data.set_shared_lock_lifecycle(true);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::SharedLockModifies
+        );
+
+        let mut saw_non_shared_commit = false;
+        let mut saw_shared_commit = false;
+        let mut saw_non_shared_lock_delete = false;
+        let mut saw_shared_lock_delete = false;
+        custom_log.iterate_shared_lock_modifies(|modify| match modify {
+            rlog::SharedLockModifyRef::WritePut {
+                key,
+                commit_ts,
+                value,
+            } => {
+                let write = WriteRef::parse(value).unwrap();
+                if key == b"pk" {
+                    saw_non_shared_commit = true;
+                    assert_eq!(commit_ts, 30);
+                    assert_eq!(write.write_type, WriteType::Put);
+                    assert_eq!(write.start_ts, 10.into());
+                } else if key == b"sk" {
+                    saw_shared_commit = true;
+                    assert_eq!(commit_ts, 30);
+                    assert_eq!(write.write_type, WriteType::Lock);
+                    assert_eq!(write.start_ts, 10.into());
+                } else {
+                    unreachable!("unexpected mixed commit key")
+                }
+            }
+            rlog::SharedLockModifyRef::LockDelete { key } if key == b"pk" => {
+                saw_non_shared_lock_delete = true;
+            }
+            rlog::SharedLockModifyRef::LockDelete { key } if key == b"sk" => {
+                saw_shared_lock_delete = true;
+            }
+            rlog::SharedLockModifyRef::LockDelete { .. } => unreachable!("unexpected delete key"),
+            rlog::SharedLockModifyRef::LockPut { .. } => unreachable!("unexpected lock put"),
+        });
+        assert!(saw_non_shared_commit);
+        assert!(saw_shared_commit);
+        assert!(saw_non_shared_lock_delete);
+        assert!(saw_shared_lock_delete);
+    }
+
+    #[test]
+    fn test_shared_lock_resolve_lock_uses_shared_lock_entries() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"k1").append_ts(20.into()),
+                Write::new(WriteType::Lock, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"k1")),
+        ]);
+        data.set_req_type(ReqType::ResolveLock);
+        data.set_shared_lock_lifecycle(true);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::SharedLockModifies
+        );
+
+        let mut seen_write_put = false;
+        let mut seen_lock_delete = false;
+        custom_log.iterate_shared_lock_modifies(|modify| match modify {
+            rlog::SharedLockModifyRef::WritePut {
+                key,
+                commit_ts,
+                value,
+            } => {
+                seen_write_put = true;
+                assert_eq!(key, b"k1");
+                assert_eq!(commit_ts, 20);
+                let write = WriteRef::parse(value).unwrap();
+                assert_eq!(write.write_type, WriteType::Lock);
+                assert_eq!(write.start_ts, 10.into());
+            }
+            rlog::SharedLockModifyRef::LockDelete { key } => {
+                seen_lock_delete = true;
+                assert_eq!(key, b"k1");
+            }
+            rlog::SharedLockModifyRef::LockPut { .. } => {
+                unreachable!("final shared-lock holder removal should not rewrite CF_LOCK")
+            }
+        });
+        assert!(seen_write_put);
+        assert!(seen_lock_delete);
+    }
+
+    #[test]
+    fn test_mixed_resolve_lock_uses_shared_lock_replay_log() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(30.into()),
+                Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"sk").append_ts(30.into()),
+                Write::new(WriteType::Lock, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"sk")),
+        ]);
+        data.set_req_type(ReqType::ResolveLock);
+        data.set_shared_lock_lifecycle(true);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::SharedLockModifies
+        );
+
+        let mut saw_non_shared_commit = false;
+        let mut saw_shared_commit = false;
+        let mut saw_non_shared_lock_delete = false;
+        let mut saw_shared_lock_delete = false;
+        custom_log.iterate_shared_lock_modifies(|modify| match modify {
+            rlog::SharedLockModifyRef::WritePut {
+                key,
+                commit_ts,
+                value,
+            } => {
+                let write = WriteRef::parse(value).unwrap();
+                if key == b"pk" {
+                    saw_non_shared_commit = true;
+                    assert_eq!(commit_ts, 30);
+                    assert_eq!(write.write_type, WriteType::Put);
+                    assert_eq!(write.start_ts, 10.into());
+                } else if key == b"sk" {
+                    saw_shared_commit = true;
+                    assert_eq!(commit_ts, 30);
+                    assert_eq!(write.write_type, WriteType::Lock);
+                    assert_eq!(write.start_ts, 10.into());
+                } else {
+                    unreachable!("unexpected mixed resolve-lock key")
+                }
+            }
+            rlog::SharedLockModifyRef::LockDelete { key } if key == b"pk" => {
+                saw_non_shared_lock_delete = true;
+            }
+            rlog::SharedLockModifyRef::LockDelete { key } if key == b"sk" => {
+                saw_shared_lock_delete = true;
+            }
+            rlog::SharedLockModifyRef::LockDelete { .. } => unreachable!("unexpected delete key"),
+            rlog::SharedLockModifyRef::LockPut { .. } => unreachable!("unexpected lock put"),
+        });
+        assert!(saw_non_shared_commit);
+        assert!(saw_shared_commit);
+        assert!(saw_non_shared_lock_delete);
+        assert!(saw_shared_lock_delete);
     }
 }

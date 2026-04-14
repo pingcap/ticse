@@ -70,7 +70,7 @@ use tikv_util::{
 };
 use time::Timespec;
 use tracker::GLOBAL_TRACKERS;
-use txn_types::{Key, LockType, Write, WriteType};
+use txn_types::{Key, LockType, Write, WriteRef, WriteType};
 
 use self::memory::MEMTRACE_APPLYS;
 use super::*;
@@ -714,6 +714,96 @@ impl Applier {
         }
     }
 
+    fn put_lock_value(&mut self, wb: &mut kvengine::WriteBatch, key: &[u8], value: &[u8]) {
+        wb.put(mvcc::LOCK_CF, key, value, 0, &[], 0);
+        self.lock_cache.insert(key.to_vec(), value.to_vec());
+    }
+
+    fn delete_lock_value(&mut self, wb: &mut kvengine::WriteBatch, key: &[u8]) {
+        wb.delete(mvcc::LOCK_CF, key, 0);
+        self.lock_cache.remove(key);
+    }
+
+    fn apply_txn_write(
+        &mut self,
+        kv: &kvengine::Engine,
+        wb: &mut kvengine::WriteBatch,
+        key: &[u8],
+        commit_ts: u64,
+        value: &[u8],
+        log_index: u64,
+    ) {
+        let write = WriteRef::parse(value).unwrap_or_else(|err| {
+            panic!(
+                "{} failed to parse txn modify write for key {:?}, commit_ts {}, err {:?}",
+                self.tag(),
+                key,
+                commit_ts,
+                err
+            )
+        });
+        let start_ts = write.start_ts.into_inner();
+        match write.write_type {
+            WriteType::Lock => {
+                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+                let op_lock_key = mvcc::encode_extra_txn_status_key(key, start_ts);
+                wb.put(
+                    mvcc::EXTRA_CF,
+                    op_lock_key.chunk(),
+                    &[0],
+                    0,
+                    &user_meta,
+                    commit_ts,
+                );
+            }
+            WriteType::Rollback => {
+                if commit_ts != start_ts {
+                    panic!(
+                        "{} rollback write has mismatched commit_ts {} and start_ts {} for key {:?}",
+                        self.tag(),
+                        commit_ts,
+                        start_ts,
+                        key
+                    );
+                }
+                self.rollback(wb, key, start_ts, false);
+            }
+            WriteType::Delete => {
+                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+                wb.put(mvcc::WRITE_CF, key, &[], 0, &user_meta, commit_ts);
+            }
+            WriteType::Put => {
+                let Some(short_value) = write.short_value else {
+                    // Shared-lock replay can carry a normal commit entry from a mixed
+                    // transaction batch. Reuse the compact commit path so ordinary Put
+                    // commits keep their existing lock-based apply behavior.
+                    self.commit_lock(kv, wb, key, commit_ts, log_index);
+                    return;
+                };
+                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+                wb.put(mvcc::WRITE_CF, key, short_value, 0, &user_meta, commit_ts);
+            }
+        }
+    }
+
+    fn apply_shared_lock_modify(
+        &mut self,
+        kv: &kvengine::Engine,
+        wb: &mut kvengine::WriteBatch,
+        modify: SharedLockModifyRef<'_>,
+        log_index: u64,
+    ) {
+        match modify {
+            SharedLockModifyRef::WritePut {
+                key,
+                commit_ts,
+                value,
+            } => self.apply_txn_write(kv, wb, key, commit_ts, value, log_index),
+            SharedLockModifyRef::LockPut { key, value } => self.put_lock_value(wb, key, value),
+            SharedLockModifyRef::LockDelete { key } => self.delete_lock_value(wb, key),
+        }
+    }
+
     fn delete_pessimistic_locks_from_txn_file(
         &self,
         snap: &SnapAccess,
@@ -920,6 +1010,9 @@ impl Applier {
             CustomRaftLogType::Commit => cl.iterate_commit(|k, commit_ts| {
                 self.commit_lock(engine, wb, k, commit_ts, log_index);
             }),
+            CustomRaftLogType::SharedLockModifies => cl.iterate_shared_lock_modifies(|modify| {
+                self.apply_shared_lock_modify(engine, wb, modify, log_index);
+            }),
             CustomRaftLogType::OnePc => {
                 cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
                     self.record_write_stat(k, v);
@@ -940,7 +1033,7 @@ impl Applier {
             }),
             CustomRaftLogType::PessimisticRollback => {
                 cl.iterate_del_lock(|k| {
-                    wb.delete(mvcc::LOCK_CF, k, 0);
+                    self.delete_lock_value(wb, k);
                 });
             }
             CustomRaftLogType::EngineMeta => {
@@ -962,10 +1055,18 @@ impl Applier {
                 }
             }
             CustomRaftLogType::ResolveLock => {
-                cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                    CustomRaftLogType::Commit => self.commit_lock(engine, wb, k, ts, log_index),
-                    CustomRaftLogType::Rollback => self.rollback(wb, k, ts, del_lock),
-                    _ => unreachable!("unexpected custom log type: {:?}", tp),
+                cl.iterate_resolve_lock_entries(|entry| match entry {
+                    ResolveLockLogEntry::Commit { key, commit_ts } => {
+                        self.commit_lock(engine, wb, key, commit_ts, log_index)
+                    }
+                    ResolveLockLogEntry::Rollback {
+                        key,
+                        start_ts,
+                        delete_lock,
+                    } => self.rollback(wb, key, start_ts, delete_lock),
+                    ResolveLockLogEntry::SharedLockModify(modify) => {
+                        self.apply_shared_lock_modify(engine, wb, modify, log_index)
+                    }
                 })
             }
             CustomRaftLogType::SwitchMemTable => {
@@ -982,6 +1083,11 @@ impl Applier {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 let prepared_txn_file = self.take_prepared_txn_file(log_index);
                 self.exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file);
+            }
+            CustomRaftLogType::SharedLockWritePut
+            | CustomRaftLogType::SharedLockLockPut
+            | CustomRaftLogType::SharedLockLockDelete => {
+                unreachable!("shared-lock replay entry types are only valid inside ResolveLock")
             }
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
@@ -3201,6 +3307,10 @@ fn inc_apply_custom_log_metric(tp: CustomRaftLogType) {
         CustomRaftLogType::TriggerTrimOverBound => {
             PEER_WRITE_CMD_COUNTER.trigger_trim_over_bound.inc();
         }
+        CustomRaftLogType::SharedLockModifies
+        | CustomRaftLogType::SharedLockWritePut
+        | CustomRaftLogType::SharedLockLockPut
+        | CustomRaftLogType::SharedLockLockDelete => {}
         CustomRaftLogType::TxnFileRef => {
             PEER_WRITE_CMD_COUNTER.txn_file_ref.inc();
         }

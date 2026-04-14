@@ -299,8 +299,10 @@ impl LockResolver {
             )?;
 
         let mut write_data = if let Some(txn) = txn {
+            let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
             let mut write_data = WriteData::from_modifies(txn.into_modifies());
             write_data.set_req_type(ReqType::ResolveLock);
+            write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
             write_data
         } else if let Some(txn_file_ref) = txn_file_ref {
             let mut write_data = WriteData::default();

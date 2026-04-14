@@ -309,6 +309,253 @@ fn test_pes_acquire_lock_key_locked_wait_and_timeout() {
 }
 
 #[test]
+fn test_shared_lock_lifecycle_with_multiple_holders() {
+    test_util::init_log_for_test();
+    for pipelined in [true, false] {
+        let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+            cfg.pessimistic_txn.pipelined = pipelined;
+        });
+        cluster.wait_region_replicated(&[], 1);
+        let mut client = cluster.new_client();
+        let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+        client.split_keyspace(keyspace_id);
+
+        let key = i_to_key(20);
+        let pk1 = i_to_key(21);
+        let pk2 = i_to_key(22);
+
+        let start_ts_1 = client.get_ts();
+        let for_update_ts_1 = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                pk1.clone().into(),
+                vec![pk1.clone().into()],
+                start_ts_1,
+                3000,
+                for_update_ts_1,
+                None,
+            )
+            .unwrap();
+        client
+            .kv_shared_pessimistic_lock(
+                pk1.clone().into(),
+                vec![key.clone().into()],
+                start_ts_1,
+                3000,
+                for_update_ts_1,
+                None,
+            )
+            .unwrap();
+
+        let start_ts_2 = client.get_ts();
+        let for_update_ts_2 = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                pk2.clone().into(),
+                vec![pk2.clone().into()],
+                start_ts_2,
+                3000,
+                for_update_ts_2,
+                None,
+            )
+            .unwrap();
+        client
+            .kv_shared_pessimistic_lock(
+                pk2.clone().into(),
+                vec![key.clone().into()],
+                start_ts_2,
+                3000,
+                for_update_ts_2,
+                None,
+            )
+            .unwrap();
+
+        if pipelined {
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let mut txn_1 = client.begin_transaction(Some(start_ts_1));
+        client
+            .kv_prewrite_ext(
+                pk1.clone().into(),
+                Some(&vec![key.clone().into()]),
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(pk1.clone()),
+                    new_shared_lock_mutation(key.clone()),
+                ]),
+                &mut txn_1,
+                PrewriteExt {
+                    for_update_ts: for_update_ts_1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut txn_2 = client.begin_transaction(Some(start_ts_2));
+        client
+            .kv_prewrite_ext(
+                pk2.clone().into(),
+                Some(&vec![key.clone().into()]),
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(pk2.clone()),
+                    new_shared_lock_mutation(key.clone()),
+                ]),
+                &mut txn_2,
+                PrewriteExt {
+                    for_update_ts: for_update_ts_2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let commit_ts_1 = client.get_ts();
+        client
+            .kv_commit(
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(pk1.clone()),
+                    new_shared_lock_mutation(key.clone()),
+                ]),
+                start_ts_1,
+                commit_ts_1,
+                false,
+            )
+            .unwrap();
+
+        let start_ts_3 = client.get_ts();
+        let for_update_ts_3 = client.get_ts();
+        let (_results, key_errors) = client
+            .kv_pessimistic_lock(
+                key.clone().into(),
+                vec![key.clone().into()],
+                start_ts_3,
+                3000,
+                for_update_ts_3,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(key_errors.len(), 1);
+        assert!(key_errors[0].has_locked(), "expected shared lock conflict");
+
+        let commit_ts_2 = client.get_ts();
+        client
+            .kv_commit(
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(pk2.clone()),
+                    new_shared_lock_mutation(key.clone()),
+                ]),
+                start_ts_2,
+                commit_ts_2,
+                false,
+            )
+            .unwrap();
+
+        let start_ts_4 = client.get_ts();
+        let for_update_ts_4 = client.get_ts();
+        let (_results, key_errors) = client
+            .kv_pessimistic_lock(
+                key.clone().into(),
+                vec![key.clone().into()],
+                start_ts_4,
+                3000,
+                for_update_ts_4,
+                None,
+            )
+            .unwrap();
+        assert!(
+            key_errors.is_empty(),
+            "key should be lockable after both shared holders commit"
+        );
+
+        must_written_with_properties(&mut client, &key, start_ts_1, commit_ts_1, WriteType::Lock);
+        must_written_with_properties(&mut client, &key, start_ts_2, commit_ts_2, WriteType::Lock);
+        cluster.stop();
+    }
+}
+
+#[test]
+fn test_shared_and_exclusive_pessimistic_locks_conflict() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(30);
+    let pk = i_to_key(31);
+
+    let start_ts_1 = client.get_ts();
+    let for_update_ts_1 = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            pk.clone().into(),
+            vec![key.clone().into()],
+            start_ts_1,
+            3000,
+            for_update_ts_1,
+            None,
+        )
+        .unwrap();
+
+    let start_ts_2 = client.get_ts();
+    let for_update_ts_2 = client.get_ts();
+    let (_results, key_errors) = client
+        .kv_shared_pessimistic_lock(
+            pk.clone().into(),
+            vec![key.clone().into()],
+            start_ts_2,
+            3000,
+            for_update_ts_2,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(key_errors.len(), 1);
+    assert!(
+        key_errors[0].has_locked(),
+        "shared request should be blocked by exclusive lock"
+    );
+
+    client
+        .kv_rollback(
+            TxnMutations::from_normal(vec![new_pessimistic_lock_mutation(key.clone())]),
+            start_ts_1,
+        )
+        .unwrap();
+
+    let start_ts_2 = client.get_ts();
+    let for_update_ts_2 = client.get_ts();
+    client
+        .kv_shared_pessimistic_lock(
+            pk.clone().into(),
+            vec![key.clone().into()],
+            start_ts_2,
+            3000,
+            for_update_ts_2,
+            None,
+        )
+        .unwrap();
+
+    let start_ts_3 = client.get_ts();
+    let for_update_ts_3 = client.get_ts();
+    let (_results, key_errors) = client
+        .kv_pessimistic_lock(
+            key.clone().into(),
+            vec![key.clone().into()],
+            start_ts_3,
+            3000,
+            for_update_ts_3,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(key_errors.len(), 1);
+    assert!(
+        key_errors[0].has_locked(),
+        "exclusive request should be blocked by shared lock"
+    );
+
+    cluster.stop();
+}
+
+#[test]
 fn test_pes_rollback_after_lock_and_prewrite() {
     for pipelined in [true, false] {
         let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {

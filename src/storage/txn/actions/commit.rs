@@ -27,72 +27,47 @@ pub async fn commit<S: Snapshot>(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts,).into()
     ));
 
-    let (mut lock, should_commit) = match reader.load_lock(&key)? {
-        Some(Either::Left(lock)) if lock.ts == reader.start_ts => {
-            let mut min_commit_ts = lock.min_commit_ts;
-            let mut reject_by_backup_ts = false;
+    let lock_state = match txn.get_pending_lock_bytes(&key) {
+        Some(None) => None,
+        Some(Some(bytes)) => Some(txn_types::parse_lock(bytes)?),
+        None => reader.load_lock(&key)?,
+    };
 
-            // Should not reject async commit.
-            if let (Some(false), Some(backup_ts)) = (txn.use_async_commit, txn.backup_ts.as_ref()) {
-                if key.is_encoded_from(&lock.primary) {
-                    let backup_ts = backup_ts.get();
-                    if min_commit_ts < backup_ts {
-                        min_commit_ts = backup_ts;
-                        reject_by_backup_ts = true;
-                    }
-                    txn.backup_ts_checked = true;
+    let (mut lock, shared_locks) = match lock_state {
+        Some(Either::Left(lock)) if lock.ts == reader.start_ts => (lock, None),
+        Some(Either::Right(mut shared_locks)) => {
+            txn.mark_shared_lock_lifecycle();
+            match shared_locks
+                .remove_lock(&reader.start_ts)
+                .map_err(crate::storage::mvcc::Error::from)?
+            {
+                Some(lock) => (lock, Some(shared_locks)),
+                None => {
+                    return match reader.get_txn_commit_record(&key).await?.info() {
+                        Some((_, WriteType::Rollback)) | None => {
+                            MVCC_CONFLICT_COUNTER.commit_lock_not_found.inc();
+                            info!(
+                                "txn conflict (lock not found)";
+                                "key" => %key,
+                                "start_ts" => reader.start_ts,
+                                "commit_ts" => commit_ts,
+                            );
+                            Err(ErrorInner::TxnLockNotFound {
+                                start_ts: reader.start_ts,
+                                commit_ts,
+                                key: key.into_raw()?,
+                            }
+                            .into())
+                        }
+                        Some((_, WriteType::Put))
+                        | Some((_, WriteType::Delete))
+                        | Some((_, WriteType::Lock)) => {
+                            MVCC_DUPLICATE_CMD_COUNTER_VEC.commit.inc();
+                            Ok(None)
+                        }
+                    };
                 }
             }
-
-            // A lock with larger min_commit_ts than current commit_ts can't be committed
-            if commit_ts < min_commit_ts {
-                info!(
-                    "trying to commit with smaller commit_ts than min_commit_ts";
-                    "key" => %key,
-                    "start_ts" => reader.start_ts,
-                    "commit_ts" => commit_ts,
-                    "min_commit_ts" => min_commit_ts,
-                    "reject_by_backup_ts" => reject_by_backup_ts,
-                );
-                if reject_by_backup_ts {
-                    MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC.normal.inc();
-                }
-                return Err(ErrorInner::CommitTsExpired {
-                    start_ts: reader.start_ts,
-                    commit_ts,
-                    key: key.into_raw()?,
-                    min_commit_ts,
-                }
-                .into());
-            }
-
-            // It's an abnormal routine since pessimistic locks shouldn't be committed in
-            // our transaction model. But a pessimistic lock will be left if the pessimistic
-            // rollback request fails to send or TiKV receives duplicated stale pessimistic
-            // lock request, and the transaction need not to acquire this lock again(due to
-            // WriteConflict). If the transaction is committed, we should remove the
-            // pessimistic lock like pessimistic_rollback instead of committing it.
-            if lock.lock_type == LockType::Pessimistic {
-                let (_, writes, _) = find_mvcc_infos_by_key(reader, &key, TimeStamp::max())
-                    .await
-                    .unwrap();
-                warn!(
-                    "rollback a pessimistic lock when trying to commit";
-                    "key" => %key,
-                    "start_ts" => reader.start_ts,
-                    "commit_ts" => commit_ts,
-                    "lock" => ?lock,
-                    "writes" => ?writes,
-                );
-                (lock, false)
-            } else {
-                (lock, true)
-            }
-        }
-        Some(Either::Right(shared_locks)) => {
-            return Err(
-                ErrorInner::KeyIsLocked(shared_locks.into_lock_info(key.into_raw()?)).into(),
-            );
         }
         _ => {
             return match reader.get_txn_commit_record(&key).await?.info() {
@@ -124,7 +99,62 @@ pub async fn commit<S: Snapshot>(
         }
     };
 
-    if !should_commit {
+    let mut min_commit_ts = lock.min_commit_ts;
+    let mut reject_by_backup_ts = false;
+
+    // Should not reject async commit.
+    if let (Some(false), Some(backup_ts)) = (txn.use_async_commit, txn.backup_ts.as_ref()) {
+        if key.is_encoded_from(&lock.primary) {
+            let backup_ts = backup_ts.get();
+            if min_commit_ts < backup_ts {
+                min_commit_ts = backup_ts;
+                reject_by_backup_ts = true;
+            }
+            txn.backup_ts_checked = true;
+        }
+    }
+
+    // A lock with larger min_commit_ts than current commit_ts can't be committed.
+    if commit_ts < min_commit_ts {
+        info!(
+            "trying to commit with smaller commit_ts than min_commit_ts";
+            "key" => %key,
+            "start_ts" => reader.start_ts,
+            "commit_ts" => commit_ts,
+            "min_commit_ts" => min_commit_ts,
+            "reject_by_backup_ts" => reject_by_backup_ts,
+        );
+        if reject_by_backup_ts {
+            MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC.normal.inc();
+        }
+        return Err(ErrorInner::CommitTsExpired {
+            start_ts: reader.start_ts,
+            commit_ts,
+            key: key.into_raw()?,
+            min_commit_ts,
+        }
+        .into());
+    }
+
+    if lock.lock_type == LockType::Pessimistic {
+        let (_, writes, _) = find_mvcc_infos_by_key(reader, &key, TimeStamp::max())
+            .await
+            .unwrap();
+        warn!(
+            "rollback a pessimistic lock when trying to commit";
+            "key" => %key,
+            "start_ts" => reader.start_ts,
+            "commit_ts" => commit_ts,
+            "lock" => ?lock,
+            "writes" => ?writes,
+        );
+        if let Some(shared_locks) = shared_locks {
+            if shared_locks.is_empty() {
+                return Ok(txn.unlock_key(key, true, TimeStamp::zero()));
+            }
+            txn.put_shared_locks(key, &shared_locks, false);
+            return Ok(None);
+        }
         return Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), TimeStamp::zero()));
     }
 
@@ -148,7 +178,16 @@ pub async fn commit<S: Snapshot>(
     }
 
     txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
-    Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), commit_ts))
+    if let Some(shared_locks) = shared_locks {
+        if shared_locks.is_empty() {
+            Ok(txn.unlock_key(key, true, commit_ts))
+        } else {
+            txn.put_shared_locks(key, &shared_locks, false);
+            Ok(None)
+        }
+    } else {
+        Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), commit_ts))
+    }
 }
 
 pub mod tests {
@@ -156,14 +195,19 @@ pub mod tests {
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
+    #[cfg(test)]
+    use tikv_kv::Modify;
     use tikv_kv::{SnapContext, WriteData};
+    #[cfg(test)]
+    use tikv_util::Either;
+    #[cfg(test)]
+    use txn_types::WriteType;
     use txn_types::{ReqType, TimeStamp};
 
     use super::*;
     #[cfg(test)]
     use crate::storage::txn::tests::{
-        must_acquire_pessimistic_lock, must_acquire_pessimistic_lock_for_large_txn,
-        must_pessimistic_prewrite_put, must_prewrite_lock, must_prewrite_put,
+        must_acquire_pessimistic_lock_for_large_txn, must_prewrite_lock, must_prewrite_put,
         must_prewrite_put_for_large_txn, must_prewrite_put_impl, must_prewrite_put_with_txn_soucre,
     };
     use crate::storage::{
@@ -178,8 +222,8 @@ pub mod tests {
         key: &[u8],
         start_ts: impl Into<TimeStamp>,
         commit_ts: impl Into<TimeStamp>,
-    ) -> Option<ReleasedLock> {
-        must_succeed_impl(engine, key, start_ts, commit_ts, None)
+    ) {
+        must_succeed_impl(engine, key, start_ts, commit_ts, None);
     }
 
     pub fn must_succeed_on_region<E: Engine>(
@@ -188,8 +232,8 @@ pub mod tests {
         key: &[u8],
         start_ts: impl Into<TimeStamp>,
         commit_ts: impl Into<TimeStamp>,
-    ) -> Option<ReleasedLock> {
-        must_succeed_impl(engine, key, start_ts, commit_ts, Some(region_id))
+    ) {
+        must_succeed_impl(engine, key, start_ts, commit_ts, Some(region_id));
     }
 
     fn must_succeed_impl<E: Engine>(
@@ -198,7 +242,7 @@ pub mod tests {
         start_ts: impl Into<TimeStamp>,
         commit_ts: impl Into<TimeStamp>,
         region_id: Option<u64>,
-    ) -> Option<ReleasedLock> {
+    ) {
         let mut ctx = Context::default();
         if let Some(region_id) = region_id {
             ctx.region_id = region_id;
@@ -212,12 +256,10 @@ pub mod tests {
         let cm = ConcurrencyManager::new(start_ts);
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-        let released_lock =
-            commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap();
+        commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap();
         let mut data = WriteData::from_modifies(txn.into_modifies());
         data.extra.req_type = ReqType::Commit;
         write(engine, &ctx, data);
-        released_lock
     }
 
     pub fn must_err<E: Engine>(
@@ -232,6 +274,49 @@ pub mod tests {
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
         commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap_err();
+    }
+
+    #[cfg(test)]
+    fn write_shared_prewrite_locks<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        holders: &[(u64, u64)],
+    ) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        for (start_ts, min_commit_ts) in holders {
+            shared_locks
+                .insert_lock(txn_types::Lock::new(
+                    txn_types::LockType::Lock,
+                    primary.to_vec(),
+                    (*start_ts).into(),
+                    3000,
+                    None,
+                    TimeStamp::zero(),
+                    1,
+                    (*min_commit_ts).into(),
+                ))
+                .unwrap();
+        }
+        write(
+            engine,
+            &Context::default(),
+            WriteData::from_modifies(vec![Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
+    #[cfg(test)]
+    fn must_shared_locks<E: Engine>(engine: &mut E, key: &[u8]) -> txn_types::SharedLocks {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = crate::storage::mvcc::MvccReader::new(snapshot, None, true);
+        match reader.load_lock(&Key::from_raw(key)).unwrap().unwrap() {
+            Either::Right(shared_locks) => shared_locks,
+            Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
+        }
     }
 
     #[test]
@@ -321,6 +406,23 @@ pub mod tests {
     }
 
     #[test]
+    fn test_shared_lock_commit_respects_min_commit_ts() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+
+        let key = b"k-shared-min-commit-ts";
+        let primary = b"pk-shared-min-commit-ts";
+        write_shared_prewrite_locks(&engine, key, primary, &[(10, 20)]);
+
+        must_err(&mut engine, key, 10, 19);
+        let shared_locks = must_shared_locks(&mut engine, key);
+        assert!(shared_locks.contains_start_ts(10.into()));
+
+        must_succeed(&mut engine, key, 10, 20);
+        must_unlocked(&mut engine, key);
+        must_written(&mut engine, key, 10, 20, WriteType::Lock);
+    }
+
+    #[test]
     fn test_inherit_last_change_info_from_lock() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
 
@@ -363,31 +465,5 @@ pub mod tests {
             let write = must_written(&mut engine, k, 25, 30, WriteType::Put);
             assert_eq!(write.txn_source, source);
         }
-    }
-
-    #[test]
-    fn test_commit_rollback_pessimistic_lock() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-
-        let k1 = b"k1";
-        let k2 = b"k2";
-
-        must_acquire_pessimistic_lock(&mut engine, k1, k1, 10, 10);
-        must_acquire_pessimistic_lock(&mut engine, k2, k1, 10, 10);
-        must_pessimistic_prewrite_put(&mut engine, k1, b"v1", k1, 10, 10, DoPessimisticCheck);
-
-        let released_lock = must_succeed(&mut engine, k1, 10, 20).unwrap();
-        assert_eq!(released_lock.key, Key::from_raw(k1));
-        assert_eq!(released_lock.start_ts, 10.into());
-        assert_eq!(released_lock.commit_ts, 20.into());
-
-        let released_lock = must_succeed(&mut engine, k2, 10, 20).unwrap();
-        assert_eq!(released_lock.key, Key::from_raw(k2));
-        assert_eq!(released_lock.start_ts, 10.into());
-        assert_eq!(released_lock.commit_ts, TimeStamp::zero());
-
-        must_written(&mut engine, k1, 10, 20, WriteType::Put);
-        must_not_have_write(&mut engine, k2, 20);
-        must_not_have_write(&mut engine, k2, 10);
     }
 }

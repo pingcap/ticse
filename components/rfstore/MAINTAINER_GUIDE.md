@@ -580,6 +580,10 @@ They avoid extra lookups and minimize apply overhead.
 - OnePc combines prewrite and commit semantics.
 - EngineMeta carries kvengine change sets.
 - ResolveLock applies commit or rollback for a batch.
+- SharedLockModifies / SharedLockWritePut / SharedLockLockPut /
+  SharedLockLockDelete encode direct write-CF and lock-CF updates for
+  shared-lock lifecycle requests whose holder-level lock changes cannot be
+  represented by the older compact commit/rollback shortcuts.
 - SwitchMemTable forces memtable switching by size.
 - TriggerTrimOverBound triggers range trimming based on shard bounds.
 - TxnFileRef applies transaction file references.
@@ -588,6 +592,17 @@ Why custom logs exist.
 - MVCC operations are hot and need minimal overhead in apply.
 - The log format is compact and avoids repeated parsing of RaftCmdRequest.
 - It allows per entry direct iteration over payload data.
+- Shared-lock support extends this scheme without abandoning the fast path:
+  normal exclusive commit/rollback still use the existing compact encodings,
+  while shared-lock holder updates fall back to explicit replay records that
+  let apply rewrite a lock blob in place instead of assuming delete-only lock
+  changes.
+- The cloud builder intentionally keeps this provenance batch-level only. If a
+  request is marked `shared_lock_lifecycle`, the whole batch is emitted as
+  `SharedLockModifies`; otherwise the older compact encodings remain untouched.
+- Apply therefore has to preserve normal MVCC behavior even when a mixed batch
+  replays an ordinary commit entry through `SharedLockModifies`, especially for
+  long-value `WriteType::Put` records whose default-CF payload already exists.
 
 ## Transaction file flow and locks
 Transaction files are handled through the `TxnFileRef` custom log type.

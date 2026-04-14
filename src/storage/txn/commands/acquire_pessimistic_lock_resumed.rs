@@ -141,6 +141,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 need_old_value,
                 params.lock_only_if_exists,
                 true,
+                false,
             )
             .await
             {

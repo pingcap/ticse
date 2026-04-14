@@ -594,6 +594,10 @@ pub struct TxnExtra {
     // in the raft command request.
     pub one_pc: bool,
     pub req_type: ReqType,
+    // Marks that this write batch comes from shared-lock lifecycle handling on
+    // the cloud-engine path. RaftKv uses this provenance to keep the existing
+    // compact custom-log formats unchanged for non-shared transactions.
+    pub shared_lock_lifecycle: bool,
     // Marks that this transaction is a flashback transaction.
     pub for_flashback: bool,
 }

@@ -3,7 +3,9 @@
 use kvproto::kvrpcpb::WriteConflictReason;
 // #[PerformanceCriticalPath]
 use tikv_util::Either;
-use txn_types::{Key, LockType, OldValue, PessimisticLock, TimeStamp, Value, Write, WriteType};
+use txn_types::{
+    Key, LockType, OldValue, PessimisticLock, SharedLocks, TimeStamp, Value, Write, WriteType,
+};
 
 use crate::storage::{
     Snapshot,
@@ -53,6 +55,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     need_old_value: bool,
     lock_only_if_exists: bool,
     allow_lock_with_conflict: bool,
+    is_shared_lock_req: bool,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
     fail_point!("acquire_pessimistic_lock", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
@@ -84,138 +87,60 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     // `load_old_value` doing repeated work.
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
 
-    #[maybe_async]
-    async fn load_old_value<S: Snapshot>(
-        need_old_value: bool,
-        value_loaded: bool,
-        val: Option<&Value>,
-        reader: &mut SnapshotReader<S>,
-        key: &Key,
-        for_update_ts: TimeStamp,
-        prev_write_loaded: bool,
-        prev_write: Option<Write>,
-    ) -> MvccResult<OldValue> {
-        if !need_old_value {
-            return Ok(OldValue::Unspecified);
-        }
-        if value_loaded {
-            // The old value must be loaded to `val` when `need_value` is set.
-            Ok(match val {
-                Some(val) => OldValue::Value { value: val.clone() },
-                None => OldValue::None,
-            })
-        } else {
-            reader
-                .get_old_value(key, for_update_ts, prev_write_loaded, prev_write)
-                .await
-        }
-    }
-
     let mut val = None;
+    let mut current_shared_locks = None;
     if let Some(lock_or_shared) = reader.load_lock(&key)? {
-        let lock = match lock_or_shared {
-            Either::Left(lock) => lock,
+        match lock_or_shared {
+            Either::Left(lock) => {
+                if is_shared_lock_req {
+                    return Err(
+                        ErrorInner::KeyIsLocked(lock.into_lock_info(key.into_raw()?)).into(),
+                    );
+                }
+                return handle_existing_exclusive_lock(
+                    txn,
+                    reader,
+                    key,
+                    primary,
+                    should_not_exist,
+                    lock_ttl,
+                    for_update_ts,
+                    need_value,
+                    need_check_existence,
+                    min_commit_ts,
+                    need_old_value,
+                    allow_lock_with_conflict,
+                    lock,
+                )
+                .await;
+            }
             Either::Right(shared_locks) => {
-                return Err(
-                    ErrorInner::KeyIsLocked(shared_locks.into_lock_info(key.into_raw()?)).into(),
-                );
-            }
-        };
-        if lock.ts != reader.start_ts {
-            return Err(ErrorInner::KeyIsLocked(lock.into_lock_info(key.into_raw()?)).into());
-        }
-        if lock.lock_type != LockType::Pessimistic {
-            return Err(ErrorInner::LockTypeNotMatch {
-                start_ts: reader.start_ts,
-                key: key.into_raw()?,
-                pessimistic: false,
-            }
-            .into());
-        }
-
-        let locked_with_conflict_ts =
-            if allow_lock_with_conflict && for_update_ts < lock.for_update_ts {
-                // If the key is already locked by the same transaction with larger
-                // for_update_ts, and the current request has
-                // `allow_lock_with_conflict` set, we must consider
-                // these possibilities:
-                // * If a previous request successfully locked the key with conflict, but the
-                //   response is lost due to some errors such as RPC failures. In this case, we
-                //   return like the current request's result is locked_with_conflict, for
-                //   idempotency concern.
-                // * The key is locked by a newer request with larger for_update_ts, and the
-                //   current request is stale. We can't distinguish this case with the above
-                //   one, but we don't need to handle this case since no one would need the
-                //   current request's result anymore.
-
-                // Load value if locked_with_conflict, so that when the client (TiDB) need to
-                // read the value during statement retry, it will be possible to read the value
-                // from cache instead of RPC.
-                need_load_value = true;
-                for_update_ts = lock.for_update_ts;
-                Some(lock.for_update_ts)
-            } else {
-                None
-            };
-
-        if need_load_value || need_check_existence || should_not_exist {
-            let write = reader.get_write_with_commit_ts(&key, for_update_ts).await?;
-            if let Some((write, commit_ts)) = write {
-                // Here `get_write_with_commit_ts` returns only the latest PUT if it exists and
-                // is not deleted. It's still ok to pass it into `check_data_constraint`.
-                // In case we are going to lock it with write conflict, we do not check it since
-                // the statement will then retry.
-                if locked_with_conflict_ts.is_none() {
-                    check_data_constraint(reader, should_not_exist, &write, commit_ts, &key)
-                        .await?;
+                if !is_shared_lock_req {
+                    return Err(ErrorInner::KeyIsLocked(
+                        shared_locks.into_lock_info(key.into_raw()?),
+                    )
+                    .into());
                 }
-                if need_load_value {
-                    val = Some(reader.load_data(&key, write)?);
-                } else if need_check_existence {
-                    val = Some(vec![]);
+                if shared_locks.contains_start_ts(reader.start_ts) {
+                    return handle_existing_shared_lock(
+                        txn,
+                        reader,
+                        key,
+                        primary,
+                        lock_ttl,
+                        min_commit_ts,
+                        for_update_ts,
+                        need_value,
+                        need_check_existence,
+                        need_old_value,
+                        allow_lock_with_conflict,
+                        shared_locks,
+                    )
+                    .await;
                 }
+                current_shared_locks = Some(shared_locks);
             }
         }
-        // Previous write is not loaded.
-        let (prev_write_loaded, prev_write) = (false, None);
-        let old_value = load_old_value(
-            need_old_value,
-            need_load_value,
-            val.as_ref(),
-            reader,
-            &key,
-            for_update_ts,
-            prev_write_loaded,
-            prev_write,
-        )
-        .await?;
-
-        // Overwrite the lock with small for_update_ts
-        if for_update_ts > lock.for_update_ts {
-            let lock = PessimisticLock {
-                primary: primary.into(),
-                start_ts: reader.start_ts,
-                ttl: lock_ttl,
-                for_update_ts,
-                min_commit_ts,
-                last_change_ts: lock.last_change_ts,
-                versions_to_last_change: lock.versions_to_last_change,
-            };
-            txn.put_pessimistic_lock(key, lock);
-        } else {
-            MVCC_DUPLICATE_CMD_COUNTER_VEC
-                .acquire_pessimistic_lock
-                .inc();
-        }
-        return Ok((
-            PessimisticLockKeyResult::new_success(
-                need_value,
-                need_check_existence,
-                locked_with_conflict_ts,
-                val,
-            ),
-            old_value,
-        ));
     }
 
     let mut locked_with_conflict_ts = None;
@@ -398,7 +323,15 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     // When lock_only_if_exists is false, always acquire pessimistic lock, otherwise
     // do it when val exists
     if !lock_only_if_exists || val.is_some() {
-        txn.put_pessimistic_lock(key, lock);
+        if is_shared_lock_req {
+            let mut shared_locks = current_shared_locks.unwrap_or_else(SharedLocks::new);
+            shared_locks
+                .insert_lock(lock.into_lock())
+                .map_err(crate::storage::mvcc::Error::from)?;
+            txn.put_shared_locks(key, &shared_locks);
+        } else {
+            txn.put_pessimistic_lock(key, lock);
+        }
     }
     // TODO don't we need to commit the modifies in txn?
 
@@ -409,6 +342,195 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
             locked_with_conflict_ts,
             val,
         ),
+        old_value,
+    ))
+}
+
+#[maybe_async::both]
+async fn load_old_value<S: Snapshot>(
+    need_old_value: bool,
+    value_loaded: bool,
+    val: Option<&Value>,
+    reader: &mut SnapshotReader<S>,
+    key: &Key,
+    for_update_ts: TimeStamp,
+    prev_write_loaded: bool,
+    prev_write: Option<Write>,
+) -> MvccResult<OldValue> {
+    if !need_old_value {
+        return Ok(OldValue::Unspecified);
+    }
+    if value_loaded {
+        Ok(match val {
+            Some(val) => OldValue::Value { value: val.clone() },
+            None => OldValue::None,
+        })
+    } else {
+        reader
+            .get_old_value(key, for_update_ts, prev_write_loaded, prev_write)
+            .await
+    }
+}
+
+#[maybe_async::both]
+async fn handle_existing_exclusive_lock<S: Snapshot>(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<S>,
+    key: Key,
+    primary: &[u8],
+    should_not_exist: bool,
+    lock_ttl: u64,
+    mut for_update_ts: TimeStamp,
+    need_value: bool,
+    need_check_existence: bool,
+    min_commit_ts: TimeStamp,
+    need_old_value: bool,
+    allow_lock_with_conflict: bool,
+    lock: txn_types::Lock,
+) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
+    if lock.ts != reader.start_ts {
+        return Err(ErrorInner::KeyIsLocked(lock.into_lock_info(key.into_raw()?)).into());
+    }
+    if lock.lock_type != LockType::Pessimistic {
+        return Err(ErrorInner::LockTypeNotMatch {
+            start_ts: reader.start_ts,
+            key: key.into_raw()?,
+            pessimistic: false,
+        }
+        .into());
+    }
+
+    let mut val = None;
+    let mut need_load_value = need_value || (need_check_existence && need_old_value);
+    let locked_with_conflict_ts = if allow_lock_with_conflict && for_update_ts < lock.for_update_ts
+    {
+        need_load_value = true;
+        for_update_ts = lock.for_update_ts;
+        Some(lock.for_update_ts)
+    } else {
+        None
+    };
+
+    if need_load_value || need_check_existence || should_not_exist {
+        let write = reader.get_write_with_commit_ts(&key, for_update_ts).await?;
+        if let Some((write, commit_ts)) = write {
+            if locked_with_conflict_ts.is_none() {
+                check_data_constraint(reader, should_not_exist, &write, commit_ts, &key).await?;
+            }
+            if need_load_value {
+                val = Some(reader.load_data(&key, write)?);
+            } else if need_check_existence {
+                val = Some(vec![]);
+            }
+        }
+    }
+
+    let old_value = load_old_value(
+        need_old_value,
+        need_load_value,
+        val.as_ref(),
+        reader,
+        &key,
+        for_update_ts,
+        false,
+        None,
+    )
+    .await?;
+
+    if for_update_ts > lock.for_update_ts {
+        let lock = PessimisticLock {
+            primary: primary.into(),
+            start_ts: reader.start_ts,
+            ttl: lock_ttl,
+            for_update_ts,
+            min_commit_ts,
+            last_change_ts: lock.last_change_ts,
+            versions_to_last_change: lock.versions_to_last_change,
+        };
+        txn.put_pessimistic_lock(key, lock);
+    } else {
+        MVCC_DUPLICATE_CMD_COUNTER_VEC
+            .acquire_pessimistic_lock
+            .inc();
+    }
+
+    Ok((
+        PessimisticLockKeyResult::new_success(
+            need_value,
+            need_check_existence,
+            locked_with_conflict_ts,
+            val,
+        ),
+        old_value,
+    ))
+}
+
+#[maybe_async::both]
+async fn handle_existing_shared_lock<S: Snapshot>(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<S>,
+    key: Key,
+    primary: &[u8],
+    lock_ttl: u64,
+    min_commit_ts: TimeStamp,
+    for_update_ts: TimeStamp,
+    need_value: bool,
+    need_check_existence: bool,
+    need_old_value: bool,
+    allow_lock_with_conflict: bool,
+    mut shared_locks: SharedLocks,
+) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
+    debug_assert!(!allow_lock_with_conflict);
+
+    let need_load_value = need_value || (need_check_existence && need_old_value);
+    let val = None;
+
+    let (existing_for_update_ts, last_change_ts, versions_to_last_change) = {
+        let sub_lock = shared_locks
+            .get_lock(&reader.start_ts)
+            .map_err(crate::storage::mvcc::Error::from)?
+            .expect("shared lock entry must exist for the current transaction");
+        (
+            sub_lock.for_update_ts,
+            sub_lock.last_change_ts,
+            sub_lock.versions_to_last_change,
+        )
+    };
+
+    let old_value = load_old_value(
+        need_old_value,
+        need_load_value,
+        val.as_ref(),
+        reader,
+        &key,
+        for_update_ts,
+        false,
+        None,
+    )
+    .await?;
+
+    if for_update_ts > existing_for_update_ts {
+        let lock = PessimisticLock {
+            primary: primary.into(),
+            start_ts: reader.start_ts,
+            ttl: lock_ttl,
+            for_update_ts,
+            min_commit_ts,
+            last_change_ts,
+            versions_to_last_change,
+        };
+        shared_locks
+            .update_lock(lock.into_lock())
+            .map_err(crate::storage::mvcc::Error::from)?;
+        txn.put_shared_locks(key, &shared_locks);
+    } else {
+        MVCC_DUPLICATE_CMD_COUNTER_VEC
+            .acquire_pessimistic_lock
+            .inc();
+    }
+
+    Ok((
+        PessimisticLockKeyResult::new_success(need_value, need_check_existence, None, val),
         old_value,
     ))
 }
@@ -467,6 +589,7 @@ pub mod tests {
             false,
             false,
             true,
+            false,
         );
         if res.is_ok() {
             let mut data = WriteData::from_modifies(txn.into_modifies());
@@ -533,6 +656,7 @@ pub mod tests {
             min_commit_ts,
             false,
             lock_only_if_exists,
+            false,
             false,
         )
         .unwrap();
@@ -715,6 +839,7 @@ pub mod tests {
             min_commit_ts,
             false,
             lock_only_if_exists,
+            false,
             false,
         )
         .unwrap_err()
@@ -1329,6 +1454,7 @@ pub mod tests {
                         need_old_value,
                         false,
                         false,
+                        false,
                     )
                     .unwrap();
                     assert_eq!(old_value, OldValue::None);
@@ -1381,6 +1507,7 @@ pub mod tests {
             need_old_value,
             false,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1414,6 +1541,7 @@ pub mod tests {
             false,
             min_commit_ts,
             true,
+            false,
             false,
             false,
         )
@@ -1458,6 +1586,7 @@ pub mod tests {
                             *need_check_existence,
                             min_commit_ts,
                             need_old_value,
+                            false,
                             false,
                             false,
                         )?;
@@ -1514,6 +1643,7 @@ pub mod tests {
             need_old_value,
             false,
             false,
+            false,
         )
         .unwrap_err();
 
@@ -1547,6 +1677,7 @@ pub mod tests {
             check_existence,
             min_commit_ts,
             need_old_value,
+            false,
             false,
             false,
         )

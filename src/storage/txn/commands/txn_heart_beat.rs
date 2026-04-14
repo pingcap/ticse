@@ -85,8 +85,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
 
                 lock
             }
-            Some(Either::Right(shared_locks)) => {
-                return Err(MvccError::from(MvccErrorInner::KeyIsLocked(
+            Some(Either::Right(shared_locks)) if shared_locks.contains_start_ts(self.start_ts) => {
+                return Err(MvccError::from(MvccErrorInner::PrimaryMismatch(
                     shared_locks.into_lock_info(self.primary_key.into_raw()?),
                 ))
                 .into());
@@ -104,8 +104,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
             txn_status: TxnStatus::uncommitted(lock, false),
         };
 
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Heartbeat);
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx: self.ctx,
@@ -175,8 +177,10 @@ pub mod tests {
             txn_status: TxnStatus::Uncommitted { lock, .. },
         } = result.pr
         {
+            let shared_lock_lifecycle = result.to_be_write.extra.shared_lock_lifecycle;
             let mut data = WriteData::from_modifies(result.to_be_write.modifies);
             data.extra.req_type = ReqType::Heartbeat;
+            data.set_shared_lock_lifecycle(shared_lock_lifecycle);
             write(engine, &ctx, data);
             assert_eq!(lock.ttl, expect_ttl);
         } else {

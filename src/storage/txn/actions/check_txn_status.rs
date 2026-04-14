@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use txn_types::{Key, Lock, TimeStamp, Write, WriteType};
+use txn_types::{Key, Lock, SharedLocks, TimeStamp, Write, WriteType};
 
 use crate::storage::{
     Snapshot, TxnStatus,
@@ -189,6 +189,64 @@ pub async fn rollback_lock(
     }
 
     Ok(txn.unlock_key(key, is_pessimistic_txn, TimeStamp::zero()))
+}
+
+#[maybe_async::both]
+pub async fn rollback_shared_lock(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<impl Snapshot>,
+    key: Key,
+    mut shared_locks: SharedLocks,
+    lock_ts: TimeStamp,
+    collapse_rollback: bool,
+) -> Result<Option<ReleasedLock>> {
+    txn.mark_shared_lock_lifecycle();
+    let lock = match shared_locks
+        .remove_lock(&lock_ts)
+        .map_err(crate::storage::mvcc::Error::from)?
+    {
+        Some(lock) => lock,
+        None => return Ok(None),
+    };
+
+    let overlapped_write = match reader.get_txn_commit_record(&key).await? {
+        TxnCommitRecord::None { overlapped_write } => overlapped_write,
+        TxnCommitRecord::SingleRecord { write, .. } if write.write_type != WriteType::Rollback => {
+            let (_, writes, _) = find_mvcc_infos_by_key(reader, &key, TimeStamp::max())
+                .await
+                .unwrap();
+            panic!(
+                "txn record found but not expected: {:?}, key: {:?}, record: {:?}, lock: {:?}, writes: {:?}",
+                txn, key, write, lock, writes
+            );
+        }
+        _ => {
+            return if shared_locks.is_empty() {
+                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+            } else {
+                txn.put_shared_locks(key.clone(), &shared_locks);
+                Ok(None)
+            };
+        }
+    };
+
+    // Shared locks are secondary-only, so rolling one back should never target
+    // the transaction primary key.
+    assert!(!key.is_encoded_from(&lock.primary));
+    if let Some(write) = make_rollback(reader.start_ts, false, overlapped_write) {
+        txn.put_write(key.clone(), reader.start_ts, write.as_ref().to_bytes());
+    }
+
+    if collapse_rollback {
+        collapse_prev_rollback(txn, reader, &key)?;
+    }
+
+    if shared_locks.is_empty() {
+        Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+    } else {
+        txn.put_shared_locks(key.clone(), &shared_locks);
+        Ok(None)
+    }
 }
 
 pub fn collapse_prev_rollback(

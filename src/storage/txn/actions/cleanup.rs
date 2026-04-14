@@ -11,7 +11,7 @@ use crate::storage::{
     },
     txn::actions::check_txn_status::{
         MissingLockAction, check_txn_status_missing_lock, check_txn_status_missing_lock_async,
-        rollback_lock, rollback_lock_async,
+        rollback_lock, rollback_lock_async, rollback_shared_lock, rollback_shared_lock_async,
     },
 };
 
@@ -34,7 +34,13 @@ pub async fn cleanup<S: Snapshot>(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
     ));
 
-    match reader.load_lock(&key)? {
+    let lock_state = match txn.get_pending_lock_bytes(&key) {
+        Some(None) => None,
+        Some(Some(bytes)) => Some(txn_types::parse_lock(bytes)?),
+        None => reader.load_lock(&key)?,
+    };
+
+    match lock_state {
         Some(Either::Left(ref lock)) if lock.ts == reader.start_ts => {
             // If current_ts is not 0, check the Lock's TTL.
             // If the lock is not expired, do not rollback it but report key is locked.
@@ -56,10 +62,32 @@ pub async fn cleanup<S: Snapshot>(
             )
             .await
         }
-        Some(Either::Right(shared_locks)) => Err(ErrorInner::KeyIsLocked(
-            shared_locks.into_lock_info(key.clone().into_raw()?),
-        )
-        .into()),
+        Some(Either::Right(mut shared_locks))
+            if shared_locks.contains_start_ts(reader.start_ts) =>
+        {
+            if !current_ts.is_zero() {
+                let lock = shared_locks
+                    .get_lock(&reader.start_ts)
+                    .map_err(crate::storage::mvcc::Error::from)?
+                    .expect("shared lock entry must exist for current txn");
+                let expire_time = lock.ts.physical() + lock.ttl;
+                if expire_time >= current_ts.physical() {
+                    return Err(ErrorInner::KeyIsLocked(
+                        shared_locks.into_lock_info(key.into_raw()?),
+                    )
+                    .into());
+                }
+            }
+            rollback_shared_lock(
+                txn,
+                reader,
+                key,
+                shared_locks,
+                reader.start_ts,
+                !protect_rollback,
+            )
+            .await
+        }
         l => match check_txn_status_missing_lock(
             txn,
             reader,

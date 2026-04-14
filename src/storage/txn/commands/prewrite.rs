@@ -747,6 +747,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 // Set one_pc flag in TxnExtra to let CDC skip handling the resolver.
                 one_pc: self.try_one_pc,
                 req_type: ReqType::Prewrite,
+                shared_lock_lifecycle: txn.has_shared_lock_lifecycle(),
                 for_flashback: false,
             };
             // Here the lock guards are taken and will be released after the write finishes.

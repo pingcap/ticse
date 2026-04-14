@@ -88,11 +88,31 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                             Ok(txn.unlock_key(key, true, TimeStamp::zero()))
                         }
                         Either::Left(_) => Ok(None),
-                        Either::Right(shared_locks) => Err(crate::storage::mvcc::Error::from(
-                            crate::storage::mvcc::ErrorInner::KeyIsLocked(
-                                shared_locks.into_lock_info(key.into_raw()?),
-                            ),
-                        )),
+                        Either::Right(mut shared_locks) => {
+                            txn.mark_shared_lock_lifecycle();
+                            let should_rollback = shared_locks
+                                .get_lock(&self.start_ts)
+                                .map_err(crate::storage::mvcc::Error::from)?
+                                .map(|lock| {
+                                    lock.lock_type == LockType::Pessimistic
+                                        && lock.for_update_ts <= self.for_update_ts
+                                })
+                                .unwrap_or(false);
+
+                            if should_rollback {
+                                shared_locks
+                                    .remove_lock(&self.start_ts)
+                                    .map_err(crate::storage::mvcc::Error::from)?;
+                                if shared_locks.is_empty() {
+                                    Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+                                } else {
+                                    txn.put_shared_locks(key, &shared_locks);
+                                    Ok(None)
+                                }
+                            } else {
+                                Ok(None)
+                            }
+                        }
                     }
                 } else {
                     Ok(None)
@@ -115,8 +135,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
             }
         };
 
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::PessimisticRollback);
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx,
@@ -182,8 +204,10 @@ pub mod tests {
             txn_status_cache: &TxnStatusCache::new_for_test(),
         };
         let result = command.process_write(snapshot, write_context).unwrap();
+        let shared_lock_lifecycle = result.to_be_write.extra.shared_lock_lifecycle;
         let mut data = tikv_kv::WriteData::from_modifies(result.to_be_write.modifies);
         data.extra.req_type = txn_types::ReqType::PessimisticRollback;
+        data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write(engine, &ctx, data);
     }
 

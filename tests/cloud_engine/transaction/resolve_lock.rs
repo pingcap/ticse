@@ -4,9 +4,15 @@ use std::{thread, time::Duration};
 
 use bytes::Bytes;
 use kvproto::kvrpcpb;
-use test_cloud_server::{ServerCluster, client::TxnMutations, util::Mutation};
+use test_cloud_server::{
+    ServerCluster,
+    client::{PrewriteExt, TxnMutations},
+    util::Mutation,
+};
 use tikv_util::time::Instant;
+use txn_types::WriteType;
 
+use super::helper::*;
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 #[test]
@@ -81,6 +87,197 @@ fn test_resolve_lock() {
         handle.join().unwrap();
         client.verify_data_with_ref_store();
     }
+
+    cluster.stop();
+}
+
+#[test]
+fn test_resolve_lock_batch_handles_multiple_shared_holders_on_same_key() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(40);
+    let pk1 = i_to_key(41);
+    let pk2 = i_to_key(42);
+
+    let start_ts_1 = client.get_ts();
+    let for_update_ts_1 = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            pk1.clone().into(),
+            vec![pk1.clone().into()],
+            start_ts_1,
+            3000,
+            for_update_ts_1,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            pk1.clone().into(),
+            vec![key.clone().into()],
+            start_ts_1,
+            3000,
+            for_update_ts_1,
+            None,
+        )
+        .unwrap();
+    let mut txn_1 = client.begin_transaction(Some(start_ts_1));
+    client
+        .kv_prewrite_ext(
+            pk1.clone().into(),
+            Some(&vec![key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(pk1.clone()),
+                new_shared_lock_mutation(key.clone()),
+            ]),
+            &mut txn_1,
+            PrewriteExt {
+                for_update_ts: for_update_ts_1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let start_ts_2 = client.get_ts();
+    let for_update_ts_2 = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            pk2.clone().into(),
+            vec![pk2.clone().into()],
+            start_ts_2,
+            3000,
+            for_update_ts_2,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            pk2.clone().into(),
+            vec![key.clone().into()],
+            start_ts_2,
+            3000,
+            for_update_ts_2,
+            None,
+        )
+        .unwrap();
+    let mut txn_2 = client.begin_transaction(Some(start_ts_2));
+    client
+        .kv_prewrite_ext(
+            pk2.clone().into(),
+            Some(&vec![key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(pk2.clone()),
+                new_shared_lock_mutation(key.clone()),
+            ]),
+            &mut txn_2,
+            PrewriteExt {
+                for_update_ts: for_update_ts_2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let commit_ts_1 = client.get_ts();
+    let rollback_ts_2 = txn_types::TimeStamp::zero();
+    client
+        .kv_resolve_lock_batch(
+            &key,
+            &[(start_ts_1, commit_ts_1), (start_ts_2, rollback_ts_2)],
+        )
+        .unwrap();
+
+    must_unlocked(&mut client, &key);
+    must_written_with_properties(&mut client, &key, start_ts_1, commit_ts_1, WriteType::Lock);
+    must_written_with_properties(
+        &mut client,
+        &key,
+        start_ts_2,
+        start_ts_2,
+        WriteType::Rollback,
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_resolve_lock_mixed_put_primary_and_shared_secondary() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let primary_key = i_to_key(50);
+    let shared_key = i_to_key(51);
+    let value = vec![b'v'; 512];
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![shared_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary_key.clone().into(),
+            Some(&vec![shared_key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_put_mutation(primary_key.clone(), value),
+                new_shared_lock_mutation(shared_key.clone()),
+            ]),
+            &mut txn,
+            PrewriteExt {
+                for_update_ts,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let commit_ts = client.get_ts();
+    client
+        .kv_resolve_lock_batch(&primary_key, &[(start_ts, commit_ts)])
+        .unwrap();
+
+    must_unlocked(&mut client, &primary_key);
+    must_unlocked(&mut client, &shared_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+    must_written_with_properties(
+        &mut client,
+        &shared_key,
+        start_ts,
+        commit_ts,
+        WriteType::Lock,
+    );
 
     cluster.stop();
 }

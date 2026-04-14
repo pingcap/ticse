@@ -170,7 +170,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
             }
             Some(Either::Right(shared_locks)) => {
                 return Err(crate::storage::mvcc::Error::from(
-                    crate::storage::mvcc::ErrorInner::KeyIsLocked(
+                    crate::storage::mvcc::ErrorInner::PrimaryMismatch(
                         shared_locks.into_lock_info(self.primary_key.clone().into_raw()?),
                     ),
                 )
@@ -211,8 +211,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
             vec![]
         };
         let pr = ProcessResult::TxnStatus { txn_status };
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::CheckTxnStatus);
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx: self.ctx,
@@ -328,8 +330,10 @@ pub mod tests {
         } else {
             unreachable!();
         }
+        let shared_lock_lifecycle = result.to_be_write.extra.shared_lock_lifecycle;
         let mut data = tikv_kv::WriteData::from_modifies(result.to_be_write.modifies);
         data.extra.req_type = txn_types::ReqType::CheckTxnStatus;
+        data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write(engine, &ctx, data);
     }
 

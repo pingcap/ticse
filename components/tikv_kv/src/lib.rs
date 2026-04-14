@@ -324,6 +324,10 @@ impl WriteData {
     pub fn set_req_type(&mut self, tp: ReqType) {
         self.extra.req_type = tp;
     }
+
+    pub fn set_shared_lock_lifecycle(&mut self, enabled: bool) {
+        self.extra.shared_lock_lifecycle = enabled;
+    }
 }
 
 /// Events that can subscribed from the `WriteSubscriber`.

@@ -227,32 +227,132 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
                         ));
                     }
                 }),
+                rlog::CustomRaftLogType::SharedLockModifies => {
+                    cl.iterate_shared_lock_modifies(|modify| match modify {
+                        rlog::SharedLockModifyRef::WritePut {
+                            key,
+                            commit_ts,
+                            value,
+                        } => {
+                            if filter.filter(key, commit_ts) {
+                                txn_logs.push(format!(
+                                    "{} shared_lock_modify write_put log_idx:{} key:{} ts:{} value_len:{}",
+                                    tag,
+                                    e.index,
+                                    log_wrappers::hex_encode_upper(key),
+                                    commit_ts,
+                                    value.len()
+                                ));
+                            }
+                        }
+                        rlog::SharedLockModifyRef::LockPut { key, value } => {
+                            let lock_or_shared = txn_types::parse_lock(value).unwrap();
+                            let start_ts = lock_or_shared
+                                .right()
+                                .and_then(|shared_locks| shared_locks.iter_ts().next().copied())
+                                .map(|ts| ts.into_inner())
+                                .unwrap_or_default();
+                            if filter.filter(key, start_ts) {
+                                txn_logs.push(format!(
+                                    "{} shared_lock_modify lock_put log_idx:{} key:{} value_len:{}",
+                                    tag,
+                                    e.index,
+                                    log_wrappers::hex_encode_upper(key),
+                                    value.len()
+                                ));
+                            }
+                        }
+                        rlog::SharedLockModifyRef::LockDelete { key } => {
+                            if filter.filter(key, 0) {
+                                txn_logs.push(format!(
+                                    "{} shared_lock_modify lock_delete log_idx:{} key:{}",
+                                    tag,
+                                    e.index,
+                                    log_wrappers::hex_encode_upper(key)
+                                ));
+                            }
+                        }
+                    })
+                }
                 rlog::CustomRaftLogType::ResolveLock => {
-                    cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                        rlog::CustomRaftLogType::Commit => {
-                            if filter.filter(k, ts) {
+                    cl.iterate_resolve_lock_entries(|entry| match entry {
+                        rlog::ResolveLockLogEntry::Commit { key, commit_ts } => {
+                            if filter.filter(key, commit_ts) {
                                 txn_logs.push(format!(
                                     "{} resolve_lock commit log_idx:{} key:{} _del_lock:{}, ts:{}",
                                     tag,
                                     e.index,
-                                    log_wrappers::hex_encode_upper(k),
-                                    del_lock,
-                                    ts
+                                    log_wrappers::hex_encode_upper(key),
+                                    true,
+                                    commit_ts
                                 ));
                             }
                         }
-                        rlog::CustomRaftLogType::Rollback => {
-                            if filter.filter(k, ts) {
+                        rlog::ResolveLockLogEntry::Rollback {
+                            key,
+                            start_ts,
+                            delete_lock,
+                        } => {
+                            if filter.filter(key, start_ts) {
                                 txn_logs.push(format!(
-                                    "{} resolve_lock rollback log_idx:{} key:{}, ts:{}",
+                                    "{} resolve_lock rollback log_idx:{} key:{}, ts:{} del_lock:{}",
                                     tag,
                                     e.index,
-                                    log_wrappers::hex_encode_upper(k),
-                                    ts
+                                    log_wrappers::hex_encode_upper(key),
+                                    start_ts,
+                                    delete_lock
                                 ));
                             }
                         }
-                        _ => {}
+                        rlog::ResolveLockLogEntry::SharedLockModify(
+                            rlog::SharedLockModifyRef::WritePut {
+                                key,
+                                commit_ts,
+                                value,
+                            },
+                        ) => {
+                            if filter.filter(key, commit_ts) {
+                                txn_logs.push(format!(
+                                    "{} resolve_lock shared_lock_write_put log_idx:{} key:{} ts:{} value_len:{}",
+                                    tag,
+                                    e.index,
+                                    log_wrappers::hex_encode_upper(key),
+                                    commit_ts,
+                                    value.len()
+                                ));
+                            }
+                        }
+                        rlog::ResolveLockLogEntry::SharedLockModify(
+                            rlog::SharedLockModifyRef::LockPut { key, value },
+                        ) => {
+                            let lock_or_shared = txn_types::parse_lock(value).unwrap();
+                            let start_ts = lock_or_shared
+                                .right()
+                                .and_then(|shared_locks| shared_locks.iter_ts().next().copied())
+                                .map(|ts| ts.into_inner())
+                                .unwrap_or_default();
+                            if filter.filter(key, start_ts) {
+                                txn_logs.push(format!(
+                                    "{} resolve_lock shared_lock_lock_put log_idx:{} key:{} value_len:{}",
+                                    tag,
+                                    e.index,
+                                    log_wrappers::hex_encode_upper(key),
+                                    value.len()
+                                ));
+                            }
+                        }
+                        rlog::ResolveLockLogEntry::SharedLockModify(
+                            rlog::SharedLockModifyRef::LockDelete { key },
+                        ) => {
+                            if filter.filter(key, 0) {
+                                txn_logs.push(format!(
+                                    "{} resolve_lock shared_lock_lock_delete log_idx:{} key:{}",
+                                    tag,
+                                    e.index,
+                                    log_wrappers::hex_encode_upper(key)
+                                ));
+                            }
+                        }
                     })
                 }
                 rlog::CustomRaftLogType::TxnFileRef => {

@@ -208,8 +208,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             rows = 1;
         }
         let pr = ProcessResult::SecondaryLocksStatus { status: result };
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::CheckSecondaryLocks);
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx: self.ctx,
@@ -274,8 +276,10 @@ pub mod tests {
             .unwrap();
         if let ProcessResult::SecondaryLocksStatus { status } = result.pr {
             assert_eq!(status, expect_status);
+            let shared_lock_lifecycle = result.to_be_write.extra.shared_lock_lifecycle;
             let mut data = tikv_kv::WriteData::from_modifies(result.to_be_write.modifies);
             data.extra.req_type = txn_types::ReqType::CheckSecondaryLocks;
+            data.set_shared_lock_lifecycle(shared_lock_lifecycle);
             write(engine, &ctx, data);
         } else {
             unreachable!();
