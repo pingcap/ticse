@@ -415,8 +415,7 @@ mod tests {
             .thread_count(1)
             .create();
         let (runner, _dir) = new_test_runner();
-        let scheduler =
-            shared_background.start("legacy-raft-disk-check-worker", runner);
+        let scheduler = shared_background.start("legacy-raft-disk-check-worker", runner);
         let release_blocker = block_worker(&shared_background);
 
         let (tx, rx) = mpsc::sync_channel(1);
