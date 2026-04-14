@@ -349,18 +349,6 @@ impl EncryptionConfChangeManager {
         let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
         let config = meta.get_config();
 
-        if let Some(invalid_key) = config.keys().find(|k| {
-            k.starts_with("encryption_meta_")
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID
-        }) {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "invalid legacy key in PD keyspace config: {}",
-                invalid_key
-            )));
-        }
-
         let current_file_id =
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)?
                 .unwrap_or(0);
