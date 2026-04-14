@@ -6,10 +6,6 @@ on:
       - submitted
       - dismissed
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 permissions:
   actions: write
   pull-requests: read
@@ -31,6 +27,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
+            const settleDelayMs = 15000;
             const pr = context.payload.pull_request;
             if (!pr) {
               core.setFailed("No pull request found in event payload.");
@@ -48,6 +45,13 @@ jobs:
             const workflow_id = "risk-approval-policy.yaml";
             const headSha = pr.head.sha;
             const pullNumber = pr.number;
+            const reviewSubmittedAt =
+              context.payload.review?.submitted_at || new Date().toISOString();
+
+            core.info(
+              `Waiting ${settleDelayMs / 1000}s for any PR-triggered policy run to appear before rerunning.`
+            );
+            await new Promise(resolve => setTimeout(resolve, settleDelayMs));
 
             const { data } = await github.rest.actions.listWorkflowRuns({
               owner,
@@ -72,6 +76,16 @@ jobs:
             if (!latestRun) {
               core.warning(
                 `No pull_request workflow run found for PR #${pullNumber} at ${headSha}.`
+              );
+              return;
+            }
+
+            const latestRunCreatedAt = new Date(latestRun.created_at).getTime();
+            const reviewTimestamp = new Date(reviewSubmittedAt).getTime();
+
+            if (latestRunCreatedAt >= reviewTimestamp) {
+              core.notice(
+                `A newer pull_request workflow run ${latestRun.id} already exists for PR #${pullNumber}; skipping rerun.`
               );
               return;
             }
