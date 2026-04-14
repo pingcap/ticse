@@ -86,6 +86,10 @@ while [[ $# -gt 0 ]]; do
 	--no-txn-file)
 		RUN_ARGS+=("--no-txn-file")
 		;;
+	--txn-file-pessimistic)
+		RUN_ARGS+=("--txn-file-pessimistic" "$2")
+		shift
+		;;
 	--no-remote-cop)
 		RUN_ARGS+=("--no-remote-cop")
 		;;
