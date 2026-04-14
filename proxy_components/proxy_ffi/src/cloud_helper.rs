@@ -539,6 +539,7 @@ impl CloudHelper {
                 fts_delta_cache,
                 shard_id,
                 shard_ver,
+                start_ts,
                 &tables_clone,
                 &master_key_clone.unwrap(),
                 fts_query_info_clone,
@@ -672,6 +673,7 @@ async fn request_snapshot_from_leader(
     fts_delta_cache: FtsDeltaCache,
     shard_id: u64,
     shard_ver: u64,
+    start_ts: u64,
     tables: &[TableCtx],
     master_key: &MasterKey,
     fts_query_info: tipb::FtsQueryInfo,
@@ -726,35 +728,24 @@ async fn request_snapshot_from_leader(
         }
 
         // Try to get snapshot from local cache first.
-        let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id);
-        let snap_entry = snap_cache.get(&snap_cache_key);
+        // let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, start_table_id,
+        // end_table_id); let snap_entry = snap_cache.get(&snap_cache_key);
         let mut uri_str = format!(
             "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
             store.as_ref().unwrap().status_address,
             shard_id,
-            u64::MAX, // use u64::MAX to avoid snapshot cache data loss
+            start_ts,
             shard_ver,
             start_key,
             end_key
         );
-        let cache_resp = if let Some(SnapCacheEntry {
-            snap,
-            meta_seq,
-            write_seq,
-        }) = snap_entry
-        {
-            uri_str = format!("{}&meta_seq={}&write_seq={}", uri_str, meta_seq, write_seq);
-            snap
-        } else {
-            Bytes::new()
-        };
 
         let security_mgr = pd_client.get_security_mgr();
         let uri = security_mgr.build_uri(&uri_str).unwrap();
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(&http_client, req).await {
             Ok((resp, cache_valid)) => {
-                let snap_data = if cache_valid { cache_resp } else { resp };
+                let snap_data = resp;
                 let mut delegate_resp = DelegateResponse::default();
                 delegate_resp.merge_from_bytes(&snap_data).unwrap();
                 if delegate_resp.get_region_error().has_not_leader() {
@@ -828,16 +819,16 @@ async fn request_snapshot_from_leader(
                 )
                 .await?;
                 // Fill cache if not hit.
-                if !cache_valid {
-                    snap_cache.insert(
-                        SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
-                        SnapCacheEntry {
-                            snap: snap_data,
-                            meta_seq: cs.get_sequence(),
-                            write_seq: delegate_resp.get_mem_table_sequence(),
-                        },
-                    );
-                }
+                // if !cache_valid {
+                //     snap_cache.insert(
+                //         SnapCacheKey::new(shard_id, shard_ver, start_table_id, end_table_id),
+                //         SnapCacheEntry {
+                //             snap: snap_data,
+                //             meta_seq: cs.get_sequence(),
+                //             write_seq: delegate_resp.get_mem_table_sequence(),
+                //         },
+                //     );
+                // }
                 return Ok(snap);
             }
             Err(err) => {
