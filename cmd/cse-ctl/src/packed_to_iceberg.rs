@@ -2,8 +2,14 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::sync::Arc;
+
+use api_version::ApiV2;
 use collections::HashSet;
-use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
+use schema::{
+    KvScanner, load_schema,
+    schema::{ColumnInfo, DbInfo, TableInfo, convert_column_infos_to_tipb},
+};
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -15,6 +21,77 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv_util::codec::BytesSlice;
+use txn_types::TimeStamp;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExportTableTarget {
+    pub database: String,
+    pub table: String,
+}
+
+impl ExportTableTarget {
+    pub(crate) fn new(database: impl Into<String>, table: impl Into<String>) -> Self {
+        Self {
+            database: database.into(),
+            table: table.into(),
+        }
+    }
+
+    fn normalized(&self) -> (String, String) {
+        (self.database.to_lowercase(), self.table.to_lowercase())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedExportTable {
+    pub database_id: i64,
+    pub database_name: String,
+    pub table_info: TableInfo,
+}
+
+pub(crate) async fn load_resolved_export_tables(
+    kv_scanner: Arc<dyn KvScanner>,
+    keyspace_id: u32,
+    read_ts: TimeStamp,
+    targets: &[ExportTableTarget],
+) -> Result<Vec<ResolvedExportTable>, String> {
+    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let dbs = load_schema(kv_scanner, &keyspace_prefix, read_ts).await?;
+    resolve_export_tables(&dbs, targets)
+}
+
+fn resolve_export_tables(
+    dbs: &[DbInfo],
+    targets: &[ExportTableTarget],
+) -> Result<Vec<ResolvedExportTable>, String> {
+    let mut seen_targets = HashSet::default();
+    let mut resolved = Vec::with_capacity(targets.len());
+    for target in targets {
+        let normalized = target.normalized();
+        if !seen_targets.insert(normalized.clone()) {
+            return Err(format!(
+                "duplicate export target {}.{}",
+                target.database, target.table
+            ));
+        }
+
+        let database = dbs
+            .iter()
+            .find(|db| db.name.l == normalized.0)
+            .ok_or_else(|| format!("database {} not found", target.database))?;
+        let table_info = database
+            .tables
+            .iter()
+            .find(|table| table.name.l == normalized.1)
+            .ok_or_else(|| format!("table {}.{} not found", target.database, target.table))?;
+        resolved.push(ResolvedExportTable {
+            database_id: database.id,
+            database_name: database.name.o.clone(),
+            table_info: table_info.clone(),
+        });
+    }
+    Ok(resolved)
+}
 
 #[derive(Clone)]
 pub(crate) struct ExportRowSchema {
@@ -221,11 +298,17 @@ fn is_textual_column(column: &ColumnInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use futures::executor::block_on;
     use schema::schema::{CiStr, FieldType, IndexColumn, IndexInfo, TableInfo};
     use tidb_query_datatype::codec::{
         Datum, datum,
         table::{append_common_handle_row_key, append_row_key, encode_row},
     };
+    use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
+    use txn_types::TimeStamp;
 
     use super::*;
 
@@ -257,6 +340,86 @@ mod tests {
             cols: Some(columns),
             ..Default::default()
         }
+    }
+
+    fn test_db(id: i64, name: &str, tables: Vec<TableInfo>) -> DbInfo {
+        DbInfo {
+            id,
+            name: CiStr {
+                o: name.to_owned(),
+                l: name.to_lowercase(),
+            },
+            tables,
+            state: schema::schema::STATE_PUBLIC,
+            ..Default::default()
+        }
+    }
+
+    fn test_named_table(id: i64, name: &str, columns: Vec<ColumnInfo>) -> TableInfo {
+        TableInfo {
+            id,
+            name: CiStr {
+                o: name.to_owned(),
+                l: name.to_lowercase(),
+            },
+            cols: Some(columns),
+            state: schema::schema::STATE_PUBLIC,
+            ..Default::default()
+        }
+    }
+
+    struct MockKvScanner {
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    }
+
+    #[async_trait]
+    impl KvScanner for MockKvScanner {
+        async fn scan(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            _start_ts: TimeStamp,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            Ok(self
+                .pairs
+                .iter()
+                .filter(|(key, _)| key.as_slice() >= start && key.as_slice() < end)
+                .cloned()
+                .collect())
+        }
+    }
+
+    fn db_info_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
+        let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        key.extend_from_slice(b"mDBs");
+        key.extend_from_slice(&encode_bytes(format!("DB:{db_id}").as_bytes()));
+        key
+    }
+
+    fn table_info_key(keyspace_id: u32, db_id: i64, table_id: i64) -> Vec<u8> {
+        let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        key.push(b'm');
+        key.extend_from_slice(&encode_bytes(format!("DB:{db_id}").as_bytes()));
+        key.encode_u64(b'h' as u64).unwrap();
+        key.extend_from_slice(&encode_bytes(format!("Table:{table_id}").as_bytes()));
+        key
+    }
+
+    fn schema_pairs(keyspace_id: u32, dbs: &[DbInfo]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pairs = Vec::new();
+        for db in dbs {
+            pairs.push((
+                db_info_key(keyspace_id, db.id),
+                serde_json::to_vec(db).unwrap(),
+            ));
+            for table in &db.tables {
+                pairs.push((
+                    table_info_key(keyspace_id, db.id, table.id),
+                    serde_json::to_vec(table).unwrap(),
+                ));
+            }
+        }
+        pairs
     }
 
     fn test_index_column(offset: isize, name: &str) -> IndexColumn {
@@ -365,5 +528,53 @@ mod tests {
                 Some("bob".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn playground_load_resolved_export_tables_from_tidb_meta() {
+        let keyspace_id = 42;
+        let dbs = vec![test_db(
+            7,
+            "Analytics",
+            vec![test_named_table(
+                19,
+                "Orders",
+                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
+            )],
+        )];
+        let resolved = block_on(load_resolved_export_tables(
+            Arc::new(MockKvScanner {
+                pairs: schema_pairs(keyspace_id, &dbs),
+            }),
+            keyspace_id,
+            TimeStamp::new(123),
+            &[ExportTableTarget::new("analytics", "orders")],
+        ))
+        .unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].database_id, 7);
+        assert_eq!(resolved[0].database_name, "Analytics");
+        assert_eq!(resolved[0].table_info.id, 19);
+        assert_eq!(resolved[0].table_info.name.o, "Orders");
+    }
+
+    #[test]
+    fn resolve_export_tables_rejects_missing_table() {
+        let err = resolve_export_tables(
+            &[test_db(
+                7,
+                "Analytics",
+                vec![test_named_table(
+                    19,
+                    "Orders",
+                    vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
+                )],
+            )],
+            &[ExportTableTarget::new("analytics", "payments")],
+        )
+        .unwrap_err();
+
+        assert_eq!(err, "table analytics.payments not found");
     }
 }
