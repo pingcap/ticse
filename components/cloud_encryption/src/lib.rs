@@ -92,6 +92,31 @@ pub struct KeyspaceEncryptionConfig {
 }
 
 impl KeyspaceEncryptionConfig {
+    /// KMS encryption context is provided to cloud KMS APIs as a map, but our
+    /// control-plane wiring often represents it as a JSON object string.
+    ///
+    /// For operational safety, we cap the total JSON string length.
+    pub const MAX_ENCRYPTION_CONTEXT_JSON_LEN: usize = 8192;
+
+    pub fn validate_encryption_context(
+        encryption_context: &BTreeMap<String, String>,
+    ) -> std::result::Result<(), String> {
+        if encryption_context.is_empty() {
+            return Ok(());
+        }
+
+        let json = serde_json::to_string(encryption_context)
+            .map_err(|err| format!("failed to serialize encryption_context as JSON: {}", err))?;
+        if json.len() > Self::MAX_ENCRYPTION_CONTEXT_JSON_LEN {
+            return Err(format!(
+                "encryption_context JSON length must be <= {} chars, got {}",
+                Self::MAX_ENCRYPTION_CONTEXT_JSON_LEN,
+                json.len()
+            ));
+        }
+        Ok(())
+    }
+
     /// Builds an enabled keyspace encryption config with the provided KMS
     /// fields.
     pub fn enabled(
@@ -114,12 +139,21 @@ impl KeyspaceEncryptionConfig {
     /// Parses the JSON payload stored in PD keyspace config under the
     /// `encryption` key.
     pub fn from_pd_config_value(value: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(value)
+        use serde::de::Error as _;
+
+        let config: Self = serde_json::from_str(value)?;
+        Self::validate_encryption_context(&config.encryption_context)
+            .map_err(serde_json::Error::custom)?;
+        Ok(config)
     }
 
     /// Serializes the config into the JSON payload stored in PD keyspace config
     /// under the `encryption` key.
     pub fn to_pd_config_value(&self) -> serde_json::Result<String> {
+        use serde::ser::Error as _;
+
+        Self::validate_encryption_context(&self.encryption_context)
+            .map_err(serde_json::Error::custom)?;
         serde_json::to_string(self)
     }
 }

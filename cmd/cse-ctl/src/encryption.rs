@@ -8,6 +8,7 @@ use std::{
 use api_version::ApiV2;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
+use cloud_encryption::KeyspaceEncryptionConfig;
 use encryption_conf_change::{
     EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest, OwnerCheckMode,
     PdKeyspaceEncryptionStatus, StartRolloutJobRequest,
@@ -132,9 +133,19 @@ pub struct GenMetaArgs {
     /// KMS endpoint. Optional for `enable-cmek` mode.
     #[clap(long)]
     endpoint: Option<String>,
-    /// KMS encryption context as a JSON object, for example:
-    /// `{\"ExternalId\":\"customer-42\",\"tenant\":\"acme\"}`.
-    /// Optional for `enable-cmek` mode.
+    /// KMS encryption context as a JSON object of string->string, for example:
+    /// `{"ExternalId":"customer-42","tenant":"acme"}`.
+    ///
+    /// The JSON string length limit is 8192 characters.
+    ///
+    /// Note: the CLI flag value itself is a string. In bash/zsh, the easiest
+    /// way to pass a JSON object is to wrap it with single quotes, e.g.
+    /// `--encryption-context '{"ExternalId":"customer-42","tenant":"acme"}'`.
+    ///
+    /// If you are embedding the encryption config JSON inside another JSON
+    /// payload (e.g. PD create-keyspace API where `config["encryption"]` is a
+    /// JSON string), the inner quotes will be escaped by the outer JSON
+    /// encoder. Optional for `enable-cmek` mode.
     #[clap(long)]
     encryption_context: Option<String>,
 }
@@ -781,12 +792,26 @@ fn parse_encryption_context(value: &str) -> Result<BTreeMap<String, String>, Str
         return Err("--encryption-context must not be empty".to_owned());
     }
 
-    serde_json::from_str::<BTreeMap<String, String>>(trimmed).map_err(|err| {
+    if trimmed.len() > KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN {
+        return Err(format!(
+            "--encryption-context JSON length must be <= {} chars, got {}",
+            KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN,
+            trimmed.len()
+        ));
+    }
+
+    let parsed = serde_json::from_str::<BTreeMap<String, String>>(trimmed).map_err(|err| {
         format!(
-            "--encryption-context must be a JSON object like '{{\"k1\":\"v1\",\"k2\":\"v2\"}}': {}",
+            "--encryption-context must be a JSON object of string->string (e.g. '{{\"k1\":\"v1\",\"k2\":\"v2\"}}') and total length <= {} chars: {}",
+            KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN,
             err
         )
-    })
+    })?;
+
+    KeyspaceEncryptionConfig::validate_encryption_context(&parsed)
+        .map_err(|err| format!("--encryption-context invalid: {}", err))?;
+
+    Ok(parsed)
 }
 
 fn parse_encryption_context_arg(
@@ -1208,5 +1233,13 @@ mod tests {
         assert!(err.contains("JSON object"));
         let err = parse_encryption_context(r#"{"k1":1}"#).unwrap_err();
         assert!(err.contains("JSON object"));
+    }
+
+    #[test]
+    fn test_parse_encryption_context_rejects_too_long_value() {
+        let too_long = "a".repeat(KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN + 1);
+        let err = parse_encryption_context(&too_long).unwrap_err();
+        assert!(err.contains("length"));
+        assert!(err.contains("8192"));
     }
 }
