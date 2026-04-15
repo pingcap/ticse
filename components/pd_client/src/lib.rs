@@ -344,6 +344,15 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    async fn watch_gc_states(
+        &self,
+        _skip_loading_initial: bool,
+        _exclude_gc_barriers: bool,
+        _on_update: Arc<dyn Fn(Vec<txn_types::GcState>) + Send + Sync>,
+    ) -> Result<()> {
+        unimplemented!();
+    }
+
     fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {
         Arc::new(DashMap::default())
     }

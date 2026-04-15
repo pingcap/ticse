@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 api_version = { workspace = true }
+async-trait = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 fail = { workspace = true }

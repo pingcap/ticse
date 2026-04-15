@@ -504,7 +504,7 @@ fn test_fts_full_l2_compact_drops_tombstone_below_safe_ts() {
             true,
             safe_ts.into(),
             safe_ts.into(),
-            vec![],
+            Some(vec![]),
             now,
         ),
     );

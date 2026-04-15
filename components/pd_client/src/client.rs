@@ -27,7 +27,10 @@ use kvproto::{
     keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
     metapb,
-    pdpb::{self, EventType, LoadGlobalConfigRequest, Member, WatchGcSafePointV2Response},
+    pdpb::{
+        self, EventType, LoadGlobalConfigRequest, Member, WatchGcSafePointV2Response,
+        WatchGcStatesRequest, WatchGcStatesResponse,
+    },
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
 use security::{GetSecurityManager, SecurityManager};
@@ -354,6 +357,25 @@ impl RpcClient {
         })
     }
 
+    fn watch_gc_states_from_pd(
+        &self,
+        skip_loading_initial: bool,
+        exclude_gc_barriers: bool,
+    ) -> Result<ClientSStreamReceiver<WatchGcStatesResponse>> {
+        let mut req = WatchGcStatesRequest::default();
+        req.set_header(self.header());
+        req.set_skip_loading_initial(skip_loading_initial);
+        req.set_exclude_gc_barriers(exclude_gc_barriers);
+        info!(
+            "[gc states watch] start watch gc states";
+            "skip_loading_initial" => skip_loading_initial,
+            "exclude_gc_barriers" => exclude_gc_barriers,
+        );
+        sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            client.watch_gc_states_opt(&req, option)
+        })
+    }
+
     // handle_watch_gc_safepoint_v2_stream is used to handle
     // ClientSStreamReceiver<WatchGcSafePointV2Response>.
     async fn handle_watch_gc_safepoint_v2_stream(
@@ -376,6 +398,34 @@ impl RpcClient {
                 }
             }
         }
+    }
+
+    async fn handle_watch_gc_states_stream(
+        &self,
+        mut stream: ClientSStreamReceiver<WatchGcStatesResponse>,
+        exclude_gc_barriers: bool,
+        on_update: Arc<dyn Fn(Vec<txn_types::GcState>) + Send + Sync>,
+    ) -> Result<()> {
+        while let Some(result) = stream.next().await {
+            let mut resp = result?;
+            check_resp_header(resp.get_header())?;
+            let fetch_time = Instant::now_coarse();
+            let gc_states = resp
+                .take_gc_states()
+                .into_iter()
+                .map(|gc_state| {
+                    if exclude_gc_barriers {
+                        txn_types::GcState::from_pb_no_gc_barrier(gc_state, fetch_time)
+                    } else {
+                        txn_types::GcState::from_pb(gc_state, fetch_time)
+                    }
+                })
+                .collect::<Vec<_>>();
+            if !gc_states.is_empty() {
+                on_update(gc_states);
+            }
+        }
+        Ok(())
     }
 
     // handle_watch_gc_safepoint_v2_response is used to handle
@@ -525,6 +575,17 @@ impl PdClient for RpcClient {
                 }
             }
         }
+    }
+
+    async fn watch_gc_states(
+        &self,
+        skip_loading_initial: bool,
+        exclude_gc_barriers: bool,
+        on_update: Arc<dyn Fn(Vec<txn_types::GcState>) + Send + Sync>,
+    ) -> Result<()> {
+        let stream = self.watch_gc_states_from_pd(skip_loading_initial, exclude_gc_barriers)?;
+        self.handle_watch_gc_states_stream(stream, exclude_gc_barriers, on_update)
+            .await
     }
 
     fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {

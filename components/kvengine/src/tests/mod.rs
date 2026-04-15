@@ -235,15 +235,22 @@ fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
     let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
     cluster_gc_states.keyspace_gc_states.insert(
         NULL_KEYSPACE_ID,
-        GcState::new(NULL_KEYSPACE_ID, false, 100.into(), 100.into(), vec![], now),
+        GcState::new(
+            NULL_KEYSPACE_ID,
+            false,
+            100.into(),
+            100.into(),
+            Some(vec![]),
+            now,
+        ),
     );
     cluster_gc_states.keyspace_gc_states.insert(
         1,
-        GcState::new(1, true, 101.into(), 101.into(), vec![], now),
+        GcState::new(1, true, 101.into(), 101.into(), Some(vec![]), now),
     );
     cluster_gc_states.keyspace_gc_states.insert(
         2,
-        GcState::new(2, false, 102.into(), 102.into(), vec![], now),
+        GcState::new(2, false, 102.into(), 102.into(), Some(vec![]), now),
     );
     engine.update_cluster_gc_states_cache(cluster_gc_states);
 
@@ -302,17 +309,17 @@ fn test_get_gc_safe_point_handles_missing_null_keyspace_state() {
             false,
             101.into(),
             101.into(),
-            vec![],
+            Some(vec![]),
             now,
         ),
     );
     cluster_gc_states.keyspace_gc_states.insert(
         2,
-        GcState::new(2, false, 102.into(), 102.into(), vec![], now),
+        GcState::new(2, false, 102.into(), 102.into(), Some(vec![]), now),
     );
     cluster_gc_states.keyspace_gc_states.insert(
         3,
-        GcState::new(3, true, 103.into(), 103.into(), vec![], now),
+        GcState::new(3, true, 103.into(), 103.into(), Some(vec![]), now),
     );
     engine.update_cluster_gc_states_cache(cluster_gc_states);
 
@@ -368,7 +375,14 @@ fn test_lost_tombstone_issue() {
     let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
     cluster_gc_states.keyspace_gc_states.insert(
         NULL_KEYSPACE_ID,
-        GcState::new(NULL_KEYSPACE_ID, false, 104.into(), 104.into(), vec![], now),
+        GcState::new(
+            NULL_KEYSPACE_ID,
+            false,
+            104.into(),
+            104.into(),
+            Some(vec![]),
+            now,
+        ),
     );
     engine.update_cluster_gc_states_cache(cluster_gc_states);
     engine.trigger_compact(IdVer::new(1, 1));

@@ -57,6 +57,7 @@ use super::*;
 
 pub const INIT_EPOCH_CONF_VER: u64 = 1;
 pub const INIT_EPOCH_VER: u64 = 1;
+const GC_STATE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn pd_test_wait_retry_count() -> usize {
     if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
@@ -66,6 +67,67 @@ fn pd_test_wait_retry_count() -> usize {
     } else {
         500
     }
+}
+
+fn normalize_gc_states_for_watch(
+    mut gc_states: HashMap<u32, GcState>,
+    exclude_gc_barriers: bool,
+) -> HashMap<u32, GcState> {
+    if exclude_gc_barriers {
+        for gc_state in gc_states.values_mut() {
+            gc_state.gc_barriers = None;
+        }
+    }
+    gc_states
+}
+
+fn load_initial_gc_states_for_watch(
+    cluster: &PdCluster,
+    exclude_gc_barriers: bool,
+) -> HashMap<u32, GcState> {
+    normalize_gc_states_for_watch(cluster.get_all_keyspace_gc_states(), exclude_gc_barriers)
+}
+
+fn collect_current_gc_states_for_watch(
+    cluster: &PdCluster,
+    exclude_gc_barriers: bool,
+) -> HashMap<u32, GcState> {
+    let mut gc_states = cluster.keyspace_gc_states.clone();
+    for (id, keyspace_info) in cluster.get_all_keyspaces() {
+        if keyspace_info.is_active && !gc_states.contains_key(&id) {
+            gc_states.insert(id, GcState::default(id));
+        }
+    }
+    normalize_gc_states_for_watch(gc_states, exclude_gc_barriers)
+}
+
+fn gc_barriers_equal(
+    lhs: &Option<Vec<txn_types::GcBarrier>>,
+    rhs: &Option<Vec<txn_types::GcBarrier>>,
+) -> bool {
+    match (lhs, rhs) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.len() == rhs.len()
+                && lhs
+                    .iter()
+                    .zip(rhs.iter())
+                    .all(|(lhs_barrier, rhs_barrier)| {
+                        lhs_barrier.barrier_id == rhs_barrier.barrier_id
+                            && lhs_barrier.barrier_ts == rhs_barrier.barrier_ts
+                            && lhs_barrier.ttl == rhs_barrier.ttl
+                    })
+        }
+        _ => false,
+    }
+}
+
+fn gc_states_equal(lhs: &GcState, rhs: &GcState) -> bool {
+    lhs.keyspace_id == rhs.keyspace_id
+        && lhs.is_keyspace_level_gc == rhs.is_keyspace_level_gc
+        && lhs.gc_safe_point == rhs.gc_safe_point
+        && lhs.txn_safe_point == rhs.txn_safe_point
+        && gc_barriers_equal(&lhs.gc_barriers, &rhs.gc_barriers)
 }
 
 struct Store {
@@ -1667,6 +1729,7 @@ impl TestPdClient {
 
 impl GetSecurityManager for TestPdClient {}
 
+#[async_trait::async_trait]
 impl PdClient for TestPdClient {
     fn load_global_config_by_path(
         &self,
@@ -2151,6 +2214,49 @@ impl PdClient for TestPdClient {
             keyspace_gc_states,
             req_start_time,
         )))
+    }
+
+    async fn watch_gc_states(
+        &self,
+        skip_loading_initial: bool,
+        exclude_gc_barriers: bool,
+        on_update: Arc<dyn Fn(Vec<txn_types::GcState>) + Send + Sync>,
+    ) -> Result<()> {
+        self.check_bootstrap()?;
+
+        let mut last_gc_states = {
+            let cluster = self.cluster.rl();
+            let initial_gc_states = load_initial_gc_states_for_watch(&cluster, exclude_gc_barriers);
+            if !skip_loading_initial && !initial_gc_states.is_empty() {
+                on_update(initial_gc_states.values().cloned().collect());
+            }
+            collect_current_gc_states_for_watch(&cluster, exclude_gc_barriers)
+        };
+
+        loop {
+            let _ = GLOBAL_TIMER_HANDLE
+                .delay(std::time::Instant::now() + GC_STATE_WATCH_POLL_INTERVAL)
+                .compat()
+                .await;
+
+            let current_gc_states = {
+                let cluster = self.cluster.rl();
+                collect_current_gc_states_for_watch(&cluster, exclude_gc_barriers)
+            };
+            let changed_gc_states = current_gc_states
+                .iter()
+                .filter(|&(keyspace_id, gc_state)| {
+                    last_gc_states
+                        .get(keyspace_id)
+                        .is_none_or(|last_gc_state| !gc_states_equal(last_gc_state, gc_state))
+                })
+                .map(|(_, gc_state)| gc_state.clone())
+                .collect::<Vec<_>>();
+            if !changed_gc_states.is_empty() {
+                on_update(changed_gc_states);
+            }
+            last_gc_states = current_gc_states;
+        }
     }
 
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {

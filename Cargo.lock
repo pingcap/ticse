@@ -5119,7 +5119,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#02dc8a9dc01827367f9d91ff2d88c447d3a838ab"
+source = "git+https://github.com/MyonKeminta/kvproto?branch=m%2Fwatch-gc-states#f0984fde32729bc4d75061556ef3b8a40bb8aad4"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -10099,6 +10099,7 @@ name = "test_pd_client"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "async-trait",
  "cloud_encryption",
  "collections",
  "fail 0.5.0",

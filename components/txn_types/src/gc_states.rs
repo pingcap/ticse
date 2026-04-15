@@ -63,7 +63,10 @@ pub struct GcState {
     pub is_keyspace_level_gc: bool,
     pub gc_safe_point: TimeStamp,
     pub txn_safe_point: TimeStamp,
-    pub gc_barriers: Vec<GcBarrier>,
+    // Note that when `gc_barriers` is none, it means that this `GcState` object doesn't carry GC
+    // barrier info, rather than that there's no GC barriers for this keyspace. The latter case
+    // is represented by `Some(vec![])`.
+    pub gc_barriers: Option<Vec<GcBarrier>>,
     #[allow(dead_code)]
     fetched_start_time: Instant,
 }
@@ -75,17 +78,22 @@ impl GcState {
             is_keyspace_level_gc: keyspace_id != NULL_KEYSPACE_ID,
             gc_safe_point: TimeStamp::zero(),
             txn_safe_point: TimeStamp::zero(),
-            gc_barriers: vec![],
+            gc_barriers: Some(vec![]),
             fetched_start_time: Instant::now_coarse(),
         }
     }
 
+    /// Creates a new `GcState`.
+    ///
+    /// Note that when `gc_barriers` is none, it represents that the `GcState`
+    /// doesn't carry GC barrier info. To represent the case that there's no
+    /// GC barriers, `gc_barriers` should be `Some(vec![])`.
     pub fn new(
         keyspace_id: u32,
         is_keyspace_level_gc: bool,
         gc_safe_point: TimeStamp,
         txn_safe_point: TimeStamp,
-        gc_barriers: Vec<GcBarrier>,
+        gc_barriers: Option<Vec<GcBarrier>>,
         fetched_start_time: Instant,
     ) -> Self {
         Self {
@@ -98,17 +106,23 @@ impl GcState {
         }
     }
 
-    pub fn from_pb(pb: pdpb::GcState, fetch_time: Instant) -> Self {
+    pub fn from_pb(mut pb: pdpb::GcState, fetch_time: Instant) -> Self {
+        let gc_barriers = std::mem::replace(&mut pb.gc_barriers, vec![].into())
+            .into_iter()
+            .map(|b| GcBarrier::from_pb(b, fetch_time))
+            .collect();
+        let mut res = Self::from_pb_no_gc_barrier(pb, fetch_time);
+        res.gc_barriers = Some(gc_barriers);
+        res
+    }
+
+    pub fn from_pb_no_gc_barrier(pb: pdpb::GcState, fetch_time: Instant) -> Self {
         Self {
             keyspace_id: keyspace_id_from_keyspace_scope_pb(pb.keyspace_scope.as_ref()),
             is_keyspace_level_gc: pb.is_keyspace_level_gc,
             gc_safe_point: pb.gc_safe_point.into(),
             txn_safe_point: pb.txn_safe_point.into(),
-            gc_barriers: pb
-                .gc_barriers
-                .into_iter()
-                .map(|b| GcBarrier::from_pb(b, fetch_time))
-                .collect(),
+            gc_barriers: None,
             fetched_start_time: fetch_time,
         }
     }

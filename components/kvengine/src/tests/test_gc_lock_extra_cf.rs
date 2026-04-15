@@ -80,7 +80,7 @@ fn test_gc_lock_extra_cf() {
             true,
             gc_safepoint,
             gc_safepoint,
-            vec![],
+            Some(vec![]),
             now,
         ),
     );
