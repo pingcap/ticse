@@ -6,17 +6,43 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
+use api_version::ApiV2;
+use kvproto::kvrpcpb::Op;
 use rfengine::RFENGINE_DFS_WORKER_HEALTHY_GAUGE;
 use test_cloud_server::{
-    ServerCluster, alloc_node_id_vec, client::MutateOptions, must_wait, oss::prepare_dfs,
+    ServerCluster, alloc_node_id_vec,
+    client::{MutateOptions, PrewriteExt, TxnMutations},
+    must_wait,
+    oss::prepare_dfs,
+    util::Mutation,
 };
 use test_pd_client::PdClientExt;
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableSize, info};
 
-use crate::cases::{i_to_keyspace_key, random_value_1kb};
+use crate::cases::{i_to_key, i_to_keyspace_key, random_value_1kb};
+
+fn new_lock_mutation(key: Vec<u8>) -> Mutation {
+    Mutation {
+        key: key.into(),
+        value: vec![].into(),
+        op: Op::Lock,
+        ..Default::default()
+    }
+}
+
+fn new_shared_lock_mutation(key: Vec<u8>) -> Mutation {
+    Mutation {
+        key: key.into(),
+        value: vec![].into(),
+        op: Op::SharedLock,
+        ..Default::default()
+    }
+}
 
 #[test]
 fn test_rfengine_recover_from_unhealthy() {
@@ -259,5 +285,211 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
     cluster.stop_node(target_node_id);
     cluster.start_node(target_node_id, |_, _| {});
     client.verify_data_with_ref_store();
+    cluster.stop();
+}
+
+#[test]
+fn test_shared_lock_logs_survive_compaction_and_restart() {
+    const COMPACT_BEFORE_SYNC_DIR_FP: &str = "rfengine::compact_before_sync_dir";
+
+    test_util::init_log_for_test();
+
+    let compact_count = Arc::new(AtomicUsize::new(0));
+    let compact_count_clone = compact_count.clone();
+    fail::cfg_callback(COMPACT_BEFORE_SYNC_DIR_FP, move || {
+        compact_count_clone.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+
+    let nodes = alloc_node_id_vec(1);
+    let node_id = nodes[0];
+    let mut cluster = ServerCluster::new(nodes, |_, conf: &mut TikvConfig| {
+        conf.pessimistic_txn.pipelined = false;
+        conf.raft_store.raft_log_gc_count_limit = Some(1_000_000);
+        conf.raft_store.raft_log_gc_threshold = 100_000;
+        conf.raft_store.raft_log_reserve_max_ticks = 1_000_000;
+        conf.rfengine.target_file_size = ReadableSize::kb(2);
+        conf.rfengine.rlog_soft_memory_limit = ReadableSize::kb(8);
+    });
+    cluster.wait_region_replicated(&[], 1);
+
+    let mut client = cluster.new_client();
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let key = i_to_key(240);
+    let pk1 = i_to_key(241);
+    let pk2 = i_to_key(242);
+
+    let start_ts_1 = client.get_ts();
+    let for_update_ts_1 = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            pk1.clone().into(),
+            vec![pk1.clone().into()],
+            start_ts_1,
+            3000,
+            for_update_ts_1,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            pk1.clone().into(),
+            vec![key.clone().into()],
+            start_ts_1,
+            3000,
+            for_update_ts_1,
+            None,
+        )
+        .unwrap();
+
+    let start_ts_2 = client.get_ts();
+    let for_update_ts_2 = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            pk2.clone().into(),
+            vec![pk2.clone().into()],
+            start_ts_2,
+            3000,
+            for_update_ts_2,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            pk2.clone().into(),
+            vec![key.clone().into()],
+            start_ts_2,
+            3000,
+            for_update_ts_2,
+            None,
+        )
+        .unwrap();
+
+    let mut txn_1 = client.begin_transaction(Some(start_ts_1));
+    client
+        .kv_prewrite_ext(
+            pk1.clone().into(),
+            Some(&vec![key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(pk1.clone()),
+                new_shared_lock_mutation(key.clone()),
+            ]),
+            &mut txn_1,
+            PrewriteExt {
+                for_update_ts: for_update_ts_1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut txn_2 = client.begin_transaction(Some(start_ts_2));
+    client
+        .kv_prewrite_ext(
+            pk2.clone().into(),
+            Some(&vec![key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(pk2.clone()),
+                new_shared_lock_mutation(key.clone()),
+            ]),
+            &mut txn_2,
+            PrewriteExt {
+                for_update_ts: for_update_ts_2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let commit_ts_1 = client.get_ts();
+    client
+        .kv_commit(
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(pk1.clone()),
+                new_shared_lock_mutation(key.clone()),
+            ]),
+            start_ts_1,
+            commit_ts_1,
+            false,
+        )
+        .unwrap();
+
+    let compact_count_before_noise = compact_count.load(Ordering::SeqCst);
+    let large_value = vec![b'x'; 1024];
+    client.put_kv(1000..3000, i_to_key, |_| large_value.clone());
+    must_wait(
+        || compact_count.load(Ordering::SeqCst) > compact_count_before_noise,
+        30,
+        || "wait for rfengine compaction after shared-lock traffic timeout".to_string(),
+    );
+
+    cluster.restart_node(node_id, Duration::from_secs(0), false, |_, _| {});
+    thread::sleep(Duration::from_secs(1));
+    cluster.wait_region_replicated(&key, 1);
+
+    let mut restarted_client = cluster.new_client();
+    let start_ts_3 = restarted_client.get_ts();
+    let for_update_ts_3 = restarted_client.get_ts();
+    let (_results, key_errors) = restarted_client
+        .kv_pessimistic_lock(
+            key.clone().into(),
+            vec![key.clone().into()],
+            start_ts_3,
+            3000,
+            for_update_ts_3,
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(key_errors.len(), 1);
+    assert!(
+        key_errors[0].has_locked(),
+        "expected persisted shared lock after compaction and restart"
+    );
+
+    let commit_ts_2 = restarted_client.get_ts();
+    restarted_client
+        .kv_commit(
+            TxnMutations::from_normal(vec![
+                new_lock_mutation(pk2.clone()),
+                new_shared_lock_mutation(key.clone()),
+            ]),
+            start_ts_2,
+            commit_ts_2,
+            false,
+        )
+        .unwrap();
+
+    let start_ts_4 = restarted_client.get_ts();
+    let for_update_ts_4 = restarted_client.get_ts();
+    let (_results, key_errors) = restarted_client
+        .kv_pessimistic_lock(
+            key.clone().into(),
+            vec![key.clone().into()],
+            start_ts_4,
+            3000,
+            for_update_ts_4,
+            None,
+        )
+        .unwrap();
+    assert!(key_errors.is_empty());
+
+    let mvcc_info = restarted_client
+        .kv_get_mvcc_by_key(&key)
+        .expect("kv_get_mvcc_by_key failed")
+        .expect("mvcc info missing");
+    let writes = mvcc_info.get_writes();
+    assert!(
+        writes
+            .iter()
+            .any(|w| { w.get_start_ts() == start_ts_1.into_inner() && w.get_type() == Op::Lock }),
+        "missing first shared-lock write after restart"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|w| { w.get_start_ts() == start_ts_2.into_inner() && w.get_type() == Op::Lock }),
+        "missing second shared-lock write after restart"
+    );
+
+    fail::remove(COMPACT_BEFORE_SYNC_DIR_FP);
     cluster.stop();
 }

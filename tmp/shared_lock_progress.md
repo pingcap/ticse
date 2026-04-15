@@ -36,13 +36,20 @@ Last updated: 2026-04-15
 - A minimal cloud apply/custom-log fallback was implemented together with Phase
   3 because cloud-engine shared-lock commits and rollbacks cannot work without
   updating `rfstore` apply semantics for holder-level lock-CF mutations.
-- Phase 5 / 6 status:
-  - `rfstore` apply/preprocess audit is in progress
-  - no new apply-side bug has been found so far beyond the already-fixed
-    versioned compact `Commit` path
-  - a restart smoke test for persisted shared-lock state has been added locally
-- Still not started:
-  - broader failpoint coverage for shared-lock waits and recovery
+- Phase 5 / 6 are now finished on this branch:
+  - Phase 5: finished the remaining `rfstore` apply/preprocess audit
+  - Phase 5: hardened legacy compact-commit replay so unexpected shared-lock
+    bytes return explicit apply errors instead of panicking
+  - Phase 5: added a targeted `rfstore` unit test for that legacy replay
+    invariant
+  - Phase 6: added restart coverage for persisted shared-lock state
+  - Phase 6: added rfengine compaction/restart failpoint coverage proving the
+    shared-lock-related custom-log payloads survive WAL rotation and replay
+  - Phase 6 audit conclusion: no direct `rfengine` code changes are needed for
+    this backport
+- Not started yet:
+  - Phase 7 secondary-consumer follow-up, if we continue beyond the core
+    shared-lock TiDB-kernel work
 
 ## Fresh Session TL;DR
 
@@ -59,6 +66,8 @@ Last updated: 2026-04-15
 - `rfstore::apply` was hardened so mixed batches are still safe:
   - an ordinary long-value `WriteType::Put` replayed through
     `SharedLockModifies` falls back to normal `commit_lock(...)` behavior
+  - legacy compact `Commit` replay now returns an explicit apply error if
+    shared-lock bytes ever leak into the non-shared path
 - Non-shared compact `Commit` now has one cloud-specific extension:
   - when a `Commit` batch contains a delete-only stale pessimistic unlock, it
     emits a versioned compact commit payload so apply can replay the lock
@@ -72,8 +81,8 @@ Last updated: 2026-04-15
     upgraded
 - Fair-locking / `allow_lock_with_conflict` / resumed pessimistic-lock handling
   remains out of scope on cloud engine.
-- Current targeted tests, `make format`, and `make clippy` all pass on the
-  current worktree state.
+- Current targeted tests, restart/recovery coverage, `make format`, and
+  `make clippy` all pass on the current worktree state.
 
 ## Current Checkpoint
 
@@ -88,15 +97,13 @@ Last updated: 2026-04-15
   - `9e6639699` (`storage: backport shared-lock phase 2 read path`)
 - Phase 1 commit in history: `15724ed51`
 - Phase 2 commit in history: `9e6639699`
-- The local worktree may be dirty with post-Phase-4 validation/docs or the next
-  Phase 5 / 6 follow-up work.
 - The local worktree may still be dirty because `tmp/` handoff notes are kept
   locally and are not part of the backup commit.
 - `tmp/shared_lock_handoff.md` records the important discussion conclusions and
   the reasoning behind the cloud-specific Phase 3 design.
-- The next substantive work is Phase 5 / Phase 6 follow-up:
-  - finish the `rfstore` apply/preprocess audit
-  - extend restart / recovery coverage if needed
+- Phase 5 / Phase 6 are complete on this branch.
+- If we continue the backport, the next substantive work is Phase 7 / secondary
+  consumers.
 
 ## Next Agent Start Here
 
@@ -114,37 +121,31 @@ Before continuing after the Phase 4 commit:
 - do not restart from `dev` unless you intentionally want the pre-Phase-3
   baseline
 
-The next work should start from the Phase 5 / Phase 6 section in
-`tmp/shared_lock.md`, with the following concrete entry points:
+Phase 5 / Phase 6 are now closed. Only reopen them if a new apply/recovery bug
+is found.
+
+If Phase 5 / Phase 6 need to be revisited, use these entry points:
 
 - `components/rfstore/src/store/apply.rs`
 - `components/rfstore/src/store/rlog/mod.rs`
 - `tests/cloud_engine/transaction/pessimistic.rs`
 - `tests/cloud_engine_failpoints/cases/test_rfengine.rs`
 
-Immediate Phase 5 / 6 goals after the Phase 4 checkpoint:
+Phase 5 / 6 completion notes:
 
-- verify every remaining `Lock::parse(...)` in `rfstore` apply/preprocess is on
-  a non-shared-only path
-- keep txn-file-specific shared-lock support out of scope while doing that
-- add recovery coverage proving shared-lock state still behaves correctly after
-  restart
-- only add rfstore/apply code if the audit finds a real remaining parse or
-  replay gap
+- `components/rfstore/src/store/apply.rs::commit_lock(...)` now uses
+  shared-lock-aware parsing and returns explicit errors if shared-lock bytes or
+  `LockType::Shared` reach the legacy compact `Commit` replay path
+- top-level shared-lock lifecycle batches still replay through
+  `SharedLockModifies`
+- `tests/cloud_engine/transaction/pessimistic.rs` covers restart persistence
+- `tests/cloud_engine_failpoints/cases/test_rfengine.rs` covers compaction +
+  restart recovery
 
-Recommended first validation targets for the current Phase 5 / 6 follow-up:
+Recommended validation if Phase 5 / 6 are revisited:
 
 - `cargo test --package tests --test cloud_engine --features testexport test_shared_lock_survives_restart -- --nocapture`
-- extend `tests/cloud_engine_failpoints/cases/test_rfengine.rs` if restart or
-  WAL replay coverage needs to become stronger
-
-Suggested first missing tests after the current restart smoke:
-
-- failpoint coverage for restart between shared-lock raft-log persistence and
-  apply
-- WAL compaction / offload coverage for shared-lock-related custom-log payloads
-- deadlock between an exclusive waiter and shared holders
-- shrink-only conversion / retry behavior for x-lock requests
+- `cargo test --package tests --test cloud_engine_failpoints test_shared_lock_logs_survive_compaction_and_restart -- --nocapture`
 
 ## Recent Validation
 
@@ -157,8 +158,50 @@ Suggested first missing tests after the current restart smoke:
 - `cargo test --package tests --test cloud_engine --features testexport test_deadlock_detection -- --nocapture`
 - `cargo test --package tests --test cloud_engine --features testexport test_commit_mixed_put_and_stale_pessimistic_lock -- --nocapture`
 - `cargo test --package tests --test cloud_engine --features testexport test_shared_lock_survives_restart -- --nocapture`
+- `cargo test --package tests --test cloud_engine_failpoints test_shared_lock_logs_survive_compaction_and_restart -- --nocapture`
 - `make format`
 - `make clippy`
+
+## Phase 5 / 6 Completed
+
+### 1. `rfstore` apply hardening
+
+Implemented in:
+
+- `components/rfstore/src/store/apply.rs`
+
+Changed:
+
+- `commit_lock(...)` now uses shared-lock-aware parsing on legacy compact
+  `Commit` replay and returns explicit apply errors instead of panicking if
+  shared-lock bytes reach that non-shared path
+- `apply_txn_write(...)`, `apply_shared_lock_modify(...)`, and the relevant
+  `exec_custom_log(...)` branches now propagate apply errors instead of relying
+  on panics
+- added `test_legacy_commit_replay_rejects_shared_lock_bytes` so the legacy
+  compact-commit invariant stays covered
+
+Phase 5 exit criteria status:
+
+- `rfstore` no longer panics if shared-lock bytes accidentally reach the legacy
+  compact-commit apply path
+
+### 2. `rfengine` recovery verification
+
+Implemented in:
+
+- `tests/cloud_engine/transaction/pessimistic.rs`
+- `tests/cloud_engine_failpoints/cases/test_rfengine.rs`
+
+Added / verified:
+
+- `test_shared_lock_survives_restart`
+- `test_shared_lock_logs_survive_compaction_and_restart`
+
+Phase 6 audit conclusion:
+
+- no direct `rfengine` code changes are needed for shared-lock support in this
+  backport
 
 ## Phase 1 Completed
 
