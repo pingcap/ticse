@@ -41,7 +41,6 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn test_load_data() {
-    test_util::init_log_for_test();
     let base_dir = tempfile::Builder::new()
         .prefix("test_load_data")
         .tempdir()
@@ -208,7 +207,6 @@ fn test_load_data() {
 
 #[test]
 fn test_ingest_files_key_not_in_region() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(1);
     let mut cluster = ServerCluster::new(node_ids, |_, _conf: &mut TikvConfig| {});
     cluster.wait_region_replicated(&[], 1);

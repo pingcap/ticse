@@ -32,7 +32,7 @@ use crate::{alloc_node_id_vec, i_to_key};
 fn test_merged_engine() {
     let mut count = 1;
     env_or_default("TEST_MERGED_ENGINE_COUNT", &mut count);
-    test_util::init_log_for_test();
+
     for _ in 0..count {
         test_merged_engine_once();
     }

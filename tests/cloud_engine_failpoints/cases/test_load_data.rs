@@ -29,8 +29,6 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn test_load_data() {
-    test_util::init_log_for_test();
-
     let low_space_fp = if rand::thread_rng().gen_bool(0.5) {
         "engine_is_low_space" // leader is low space.
     } else {

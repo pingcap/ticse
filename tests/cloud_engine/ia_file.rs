@@ -28,7 +28,6 @@ use proptest::prelude::*;
 use rand::prelude::*;
 use rstest::rstest;
 use test_cloud_server::oss::prepare_dfs;
-use test_util::init_log_for_test;
 use tikv_util::{config::ReadableDuration, debug, info};
 
 const BLOCK_SIZE: usize = 32;
@@ -67,8 +66,6 @@ fn make_file_meta(file_type: FileType) -> FileMeta {
 #[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()))]
 #[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()))]
 fn test_read(#[case] mut ia_cap: IaCapacity) {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -161,8 +158,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
 
 #[test]
 fn test_init() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -280,8 +275,6 @@ fn test_init() {
 
 #[test]
 fn test_abnormal_local_file() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
     let local_path = temp_dir.join("ia");
@@ -384,8 +377,6 @@ fn test_abnormal_local_file() {
 
 #[test]
 fn test_local_gc() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -573,8 +564,6 @@ fn test_local_gc() {
 
 #[test]
 fn test_blob_ia() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -741,8 +730,6 @@ fn make_sstable(
     (20 * 1024 * 1024).into(), // 20MB disk
 ))]
 fn test_mmap_range(#[case] ia_capacity: IaCapacity) {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test_mmap_range");
     let temp_dir = temp_dir.path();
     let local_path = temp_dir.join("ia");
@@ -916,8 +903,6 @@ async fn test_mmap_cross_segments(ia_file: &IaFile) {
 
 #[test]
 fn test_mmap_source_validity() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test_mmap_source_validity");
     let temp_dir = temp_dir.path();
     let local_path = temp_dir.join("ia");
