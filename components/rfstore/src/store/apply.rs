@@ -932,10 +932,10 @@ impl Applier {
                 })
             }
             CustomRaftLogType::SwitchMemTable => {
-                let switch_mem_table_size = cl.get_switch_mem_table();
-                if self.mut_mem_table_state(engine).mem_table_size >= switch_mem_table_size {
-                    wb.set_switch_mem_table();
-                }
+                // The encoded size is only a proposal-time hint. It is not stable
+                // across recovery or version upgrades, so committed switch logs
+                // must still be replayed. kvengine ignores empty memtables.
+                wb.set_switch_mem_table();
             }
             CustomRaftLogType::TriggerTrimOverBound => {
                 let parameter = cl.get_trigger_trim_over_bound();
@@ -3232,10 +3232,13 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
 mod tests {
     use kvengine::{
         GLOBAL_SHARD_END_KEY,
-        dfs::FileType,
-        table::{InnerKey, OP_LOCK, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder},
+        dfs::{FileType, Options as DfsOptions},
+        table::{
+            ChecksumType, InnerKey, OP_LOCK, PessimisticAction, SnapVersion, TXN_FILE_FORMAT_V2,
+            TxnChunkBuilder, Value as KvValue, sstable::L0Builder,
+        },
     };
-    use kvenginepb::TxnFileRef;
+    use kvenginepb::{L0Create, TxnFileRef};
     use raft_proto::eraftpb::Entry;
 
     use super::*;
@@ -3264,6 +3267,41 @@ mod tests {
             .get_txn_chunk_manager()
             .prepare(chunk_id, None)
             .unwrap();
+    }
+
+    fn build_and_persist_l0(
+        engine: &kvengine::Engine,
+        file_id: u64,
+        cf: usize,
+        key: &[u8],
+        val: &[u8],
+        snap_version: SnapVersion,
+    ) -> L0Create {
+        let mut builder = L0Builder::new(
+            file_id,
+            engine.opts.table_builder_options.block_size,
+            snap_version,
+            ChecksumType::Crc32,
+            None,
+        );
+        let value_buf = KvValue::encode_buf(0, &[], snap_version.into_inner(), val);
+        let value = KvValue::decode(&value_buf);
+        builder
+            .add(cf, InnerKey::from_outer_key(key), &value, None)
+            .unwrap();
+        let (l0_create, data) = builder.finish().unwrap();
+
+        engine
+            .fs
+            .get_runtime()
+            .block_on(engine.fs.create(
+                l0_create.get_id(),
+                data,
+                DfsOptions::default().with_shard(1, 1),
+            ))
+            .unwrap();
+
+        l0_create
     }
 
     fn make_txn_file_lock_prefix(primary: Vec<u8>, start_ts: u64, for_update_ts: u64) -> Vec<u8> {
@@ -3434,6 +3472,53 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn test_switch_mem_table_ignores_replayed_size_hint() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.set_sequence(10);
+        wb.put(LOCK_CF, b"k", b"v", 0, &[], 0);
+        assert!(engine.write(&mut wb, &[]).is_some());
+        assert_eq!(engine.get_shard_stat(1).mem_table_count, 1);
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        ctx.exec_log_index = 11;
+        ctx.exec_log_term = 1;
+
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(u64::MAX);
+        let req = builder.build();
+        let custom = CustomRaftLog::new_from_data(req.get_data());
+        applier.exec_custom_log(&mut ctx, &custom, None).unwrap();
+
+        let shard = engine.get_shard(1).unwrap();
+        let flush_version = SnapVersion::new(shard.get_base_version(), ctx.exec_log_index);
+        let l0_create = build_and_persist_l0(&engine, 10_000, LOCK_CF, b"k", b"v", flush_version);
+
+        let mut cs = kvengine::new_change_set(1, 1);
+        cs.set_sequence(12);
+        let flush = cs.mut_flush();
+        flush.set_version(flush_version.into_inner());
+        flush.set_l0_create(l0_create);
+
+        // The old replay path skipped the switch because the encoded size hint
+        // was too large. Applying this flush then popped a version-0 memtable
+        // and panicked on the L0 version check.
+        let prepared = engine
+            .prepare_change_set(cs, PrepareOpts::default())
+            .unwrap();
+        engine.apply_change_set(&prepared).unwrap();
+
+        let stat = engine.get_shard_stat(1);
+        assert_eq!(stat.mem_table_count, 1);
+        assert_eq!(stat.l0_table_count, 1);
     }
 
     #[test]

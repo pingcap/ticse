@@ -580,7 +580,9 @@ They avoid extra lookups and minimize apply overhead.
 - OnePc combines prewrite and commit semantics.
 - EngineMeta carries kvengine change sets.
 - ResolveLock applies commit or rollback for a batch.
-- SwitchMemTable forces memtable switching by size.
+- SwitchMemTable forces memtable switching. Its encoded size is only a
+  proposal-time hint and must not gate replay, because recovered in-memory size
+  is not stable across restarts or version upgrades.
 - TriggerTrimOverBound triggers range trimming based on shard bounds.
 - TxnFileRef applies transaction file references.
 

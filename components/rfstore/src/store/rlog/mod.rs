@@ -209,6 +209,7 @@ impl<'a> CustomRaftLog<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn get_switch_mem_table(&self) -> u64 {
         let mut bin = &self.data[HEADER_SIZE..];
         bin.get_u64_le()
