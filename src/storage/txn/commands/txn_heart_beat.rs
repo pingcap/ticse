@@ -142,6 +142,67 @@ pub mod tests {
         },
     };
 
+    #[cfg(test)]
+    fn write_shared_locks<E: Engine>(engine: &E, key: &[u8], start_ts: impl Into<TimeStamp>) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        let start_ts = start_ts.into();
+        shared_locks
+            .insert_lock(txn_types::Lock::new(
+                txn_types::LockType::Lock,
+                b"primary".to_vec(),
+                start_ts,
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        write(
+            engine,
+            &Context::default(),
+            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
+    #[cfg(test)]
+    fn txn_heart_beat_err<E: Engine>(
+        engine: &mut E,
+        primary_key: &[u8],
+        start_ts: impl Into<TimeStamp>,
+        advise_ttl: u64,
+    ) -> crate::storage::txn::Error {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let start_ts = start_ts.into();
+        let cm = ConcurrencyManager::new(start_ts);
+        let command = crate::storage::txn::commands::TxnHeartBeat {
+            ctx: Context::default(),
+            primary_key: Key::from_raw(primary_key),
+            start_ts,
+            advise_ttl,
+            is_txn_file: false,
+            deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
+        };
+        match command.process_write(
+            snapshot,
+            WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm,
+                extra_op: Default::default(),
+                statistics: &mut Default::default(),
+                async_apply_prewrite: false,
+                txn_status_cache: &TxnStatusCache::new_for_test(),
+            },
+        ) {
+            Ok(_) => panic!("expected txn heartbeat to fail"),
+            Err(err) => err,
+        }
+    }
+
     pub fn must_success<E: Engine>(
         engine: &mut E,
         primary_key: &[u8],
@@ -222,6 +283,26 @@ pub mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_txn_heart_beat_rejects_shared_secondary_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-heartbeat";
+        write_shared_locks(&engine, key, 5);
+
+        let err = txn_heart_beat_err(&mut engine, key, 5, 5000);
+        match err {
+            crate::storage::txn::Error(box crate::storage::txn::ErrorInner::Mvcc(
+                crate::storage::mvcc::Error(box crate::storage::mvcc::ErrorInner::PrimaryMismatch(
+                    lock_info,
+                )),
+            )) => {
+                assert_eq!(lock_info.get_lock_type(), kvproto::kvrpcpb::Op::SharedLock);
+                assert_eq!(lock_info.get_shared_lock_infos().len(), 1);
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 
     #[test]

@@ -93,6 +93,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let mut old_values = OldValues::default();
 
         let mut new_locked_keys = Vec::with_capacity(total_keys);
+        let mut shared_lock_lifecycle = false;
 
         for item in self.items.into_iter() {
             let ResumedPessimisticLockItem {
@@ -112,6 +113,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     params.start_ts,
                     context.concurrency_manager.clone(),
                 )) {
+                    shared_lock_lifecycle |= prev_txn.has_shared_lock_lifecycle();
                     modifies.extend(prev_txn.into_modifies());
                 }
                 // TODO: Is it possible to reuse the same reader but change the start_ts stored
@@ -176,6 +178,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let mut new_acquired_locks = vec![];
         if let Some(mut txn) = txn {
             new_acquired_locks = txn.take_new_locks();
+            shared_lock_lifecycle |= txn.has_shared_lock_lifecycle();
             if !txn.is_empty() {
                 modifies.extend(txn.into_modifies());
             }
@@ -185,7 +188,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         }
 
         let pr = ProcessResult::PessimisticLockRes { res: Ok(res) };
-        let to_be_write = make_write_data(modifies, old_values, ReqType::PessimisticLock);
+        let mut to_be_write = make_write_data(modifies, old_values, ReqType::PessimisticLock);
+        to_be_write.set_shared_lock_lifecycle(shared_lock_lifecycle);
 
         Ok(WriteResult {
             ctx: self.ctx,

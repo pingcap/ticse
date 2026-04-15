@@ -39,7 +39,8 @@ Last updated: 2026-04-15
 - Phase 5 / 6 are now finished on this branch:
   - Phase 5: finished the remaining `rfstore` apply/preprocess audit
   - Phase 5: hardened legacy compact-commit replay so unexpected shared-lock
-    bytes return explicit apply errors instead of panicking
+    bytes panic with an explicit invariant message instead of being parsed as a
+    normal lock
   - Phase 5: added a targeted `rfstore` unit test for that legacy replay
     invariant
   - Phase 6: added restart coverage for persisted shared-lock state
@@ -47,6 +48,29 @@ Last updated: 2026-04-15
     shared-lock-related custom-log payloads survive WAL rotation and replay
   - Phase 6 audit conclusion: no direct `rfengine` code changes are needed for
     this backport
+- Post-Phase-6 defensive follow-up is now applied on the worktree:
+  - shared-lock prewrite now has explicit command-level rejection for
+    async-commit and 1PC
+  - valid shared-lock pessimistic prewrite is covered to ensure it sets
+    `shared_lock_lifecycle`
+  - `allow_lock_with_conflict` rejection is covered for shared-lock acquire on
+    cloud engine
+  - `CheckSecondaryLocks`, `TxnHeartBeat`, cleanup, pessimistic rollback,
+    shared-lock custom-log replay, and mixed delete-primary + shared-secondary
+    cloud paths all have targeted regression coverage
+- Added a cloud-vs-upstream reference matrix in
+  `tmp/shared_lock_behavior_matrix.md`:
+  - confirms the logical MVCC behavior still matches upstream for the supported
+    cloud-engine surface
+  - documents the intentional physical-layout differences (`EXTRA_CF` for
+    rollback / committed `LOCK` status, no default CF in normal cloud flow)
+  - records that cloud reader is the only supported status/commit-record lookup
+    path for cloud engine; non-cloud reader paths are deprecated here
+  - records that `generation`-specific upstream behavior stays out of scope
+    until pipelined DML is supported on cloud engine
+  - records the current policy for unexpected
+    `SharedLockModifies::Delete(CF_WRITE)`: keep `debug_assert!`, add release
+    `error!`, do not upgrade to `assert!` yet
 - Not started yet:
   - Phase 7 secondary-consumer follow-up, if we continue beyond the core
     shared-lock TiDB-kernel work
@@ -66,8 +90,9 @@ Last updated: 2026-04-15
 - `rfstore::apply` was hardened so mixed batches are still safe:
   - an ordinary long-value `WriteType::Put` replayed through
     `SharedLockModifies` falls back to normal `commit_lock(...)` behavior
-  - legacy compact `Commit` replay now returns an explicit apply error if
-    shared-lock bytes ever leak into the non-shared path
+  - legacy compact `Commit` replay now preserves the existing fatal apply
+    invariant handling and panics if shared-lock bytes ever leak into the
+    non-shared path
 - Non-shared compact `Commit` now has one cloud-specific extension:
   - when a `Commit` batch contains a delete-only stale pessimistic unlock, it
     emits a versioned compact commit payload so apply can replay the lock
@@ -81,8 +106,12 @@ Last updated: 2026-04-15
     upgraded
 - Fair-locking / `allow_lock_with_conflict` / resumed pessimistic-lock handling
   remains out of scope on cloud engine.
+- For cloud engine, treat `src/storage/mvcc/reader/cloud_reader.rs` as the
+  only supported transaction-status / commit-record lookup path. The non-cloud
+  reader / overlapped-write path is deprecated code for this fork.
 - Current targeted tests, restart/recovery coverage, `make format`, and
-  `make clippy` all pass on the current worktree state.
+  `make clippy` all pass on the current worktree state, including the latest
+  shared-lock defensive-follow-up tests.
 
 ## Current Checkpoint
 
@@ -97,10 +126,10 @@ Last updated: 2026-04-15
   - `9e6639699` (`storage: backport shared-lock phase 2 read path`)
 - Phase 1 commit in history: `15724ed51`
 - Phase 2 commit in history: `9e6639699`
-- The local worktree may still be dirty because `tmp/` handoff notes are kept
-  locally and are not part of the backup commit.
 - `tmp/shared_lock_handoff.md` records the important discussion conclusions and
   the reasoning behind the cloud-specific Phase 3 design.
+- `tmp/shared_lock_behavior_matrix.md` records the current upstream-vs-cloud
+  behavior matrix and the remaining future-risk boundaries.
 - Phase 5 / Phase 6 are complete on this branch.
 - If we continue the backport, the next substantive work is Phase 7 / secondary
   consumers.
@@ -114,6 +143,10 @@ Before changing code, keep these boundaries in mind:
 - Do not migrate upstream RocksDB/raftstore/raftstore-v2-only tests.
 - Do not redo the cloud apply/custom-log fallback from Phase 3. That part is
   already implemented in the current worktree.
+- Do not route cloud-engine status checks back through the non-cloud reader
+  path; cloud reader is the supported source of truth for this fork.
+- Do not treat upstream `generation`-specific rollback behavior as missing work
+  unless pipelined DML is first enabled on cloud engine.
 
 Before continuing after the Phase 4 commit:
 
@@ -134,8 +167,8 @@ If Phase 5 / Phase 6 need to be revisited, use these entry points:
 Phase 5 / 6 completion notes:
 
 - `components/rfstore/src/store/apply.rs::commit_lock(...)` now uses
-  shared-lock-aware parsing and returns explicit errors if shared-lock bytes or
-  `LockType::Shared` reach the legacy compact `Commit` replay path
+  shared-lock-aware parsing and panics with explicit messages if shared-lock
+  bytes or `LockType::Shared` reach the legacy compact `Commit` replay path
 - top-level shared-lock lifecycle batches still replay through
   `SharedLockModifies`
 - `tests/cloud_engine/transaction/pessimistic.rs` covers restart persistence
@@ -173,18 +206,20 @@ Implemented in:
 Changed:
 
 - `commit_lock(...)` now uses shared-lock-aware parsing on legacy compact
-  `Commit` replay and returns explicit apply errors instead of panicking if
-  shared-lock bytes reach that non-shared path
+  `Commit` replay and panics with an explicit invariant message if shared-lock
+  bytes reach that non-shared path
 - `apply_txn_write(...)`, `apply_shared_lock_modify(...)`, and the relevant
-  `exec_custom_log(...)` branches now propagate apply errors instead of relying
-  on panics
+  `exec_custom_log(...)` branches keep the existing panic-style committed-log
+  replay error handling instead of turning invariant violations into recoverable
+  apply errors
 - added `test_legacy_commit_replay_rejects_shared_lock_bytes` so the legacy
   compact-commit invariant stays covered
 
 Phase 5 exit criteria status:
 
-- `rfstore` no longer panics if shared-lock bytes accidentally reach the legacy
-  compact-commit apply path
+- `rfstore` keeps the existing fatal behavior for committed-log replay
+  invariant violations, with clearer messages if shared-lock bytes
+  accidentally reach the legacy compact-commit apply path
 
 ### 2. `rfengine` recovery verification
 
@@ -498,6 +533,27 @@ All of the above passed after the Phase 3 changes.
 - Added mixed-batch regression coverage to prove a long-value `Put` primary and
   shared secondary can commit or resolve-lock in one request while still
   applying correctly through `SharedLockModifies`.
+
+### 6. Scheduler shared-lock fast-path cleanup
+
+- Replaced the scheduler-side `CF_LOCK` value scan / `parse_lock` decode with
+  the existing `WriteData.extra.shared_lock_lifecycle` provenance bit.
+- Propagated `MvccTxn::has_shared_lock_lifecycle()` through
+  `AcquirePessimisticLock` and `AcquirePessimisticLockResumed` write results so
+  shared-lock acquires and shrink-only shared-lock updates bypass the
+  in-memory pessimistic-lock fast path without re-iterating modifies.
+- Added focused unit coverage for:
+  - shared-lock acquire marking `shared_lock_lifecycle`
+  - exclusive acquire converting an existing shared-lock blob to shrink-only and
+    marking `shared_lock_lifecycle`
+- Updated maintainer docs to clarify that pessimistic-lock acquire uses the
+  provenance bit for scheduler fast-path selection while still replaying through
+  the normal pessimistic-lock custom log.
+- Validation:
+  - `cargo test -p tikv test_shared_lock_acquire_marks_lifecycle --lib -- --nocapture`
+  - `cargo test -p tikv shared_lock_lifecycle --lib -- --nocapture`
+  - `make format`
+  - `make clippy`
 
 ## Operational Notes For Future Sessions
 

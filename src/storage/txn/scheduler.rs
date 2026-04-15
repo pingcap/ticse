@@ -59,7 +59,6 @@ use resource_metering::{
 use smallvec::{SmallVec, smallvec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
-    Either,
     deadline::Deadline,
     quota_limiter::QuotaLimiter,
     sys::thread::ThreadBuildWrapper,
@@ -72,7 +71,7 @@ use tracker::{
     GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
     set_tls_trace_ctx, set_tls_tracker_token,
 };
-use txn_types::{Key, LockInfoExt, TimeStamp, parse_lock};
+use txn_types::{Key, LockInfoExt, TimeStamp};
 
 use crate::{
     command_process_read, command_process_write,
@@ -1723,11 +1722,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
 
-        let update_shared_lock = Self::has_shared_lock_cf_update(&to_be_write.modifies);
         if (tag == CommandKind::acquire_pessimistic_lock
             || tag == CommandKind::acquire_pessimistic_lock_resumed)
             && pessimistic_lock_mode == PessimisticLockMode::InMemory
-            && !update_shared_lock
+            && !to_be_write.extra.shared_lock_lifecycle
             && self.try_write_in_memory_pessimistic_locks(
                 txn_ext.as_deref(),
                 &mut to_be_write,
@@ -2063,15 +2061,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 false
             }
         }
-    }
-
-    fn has_shared_lock_cf_update(modifies: &[Modify]) -> bool {
-        modifies.iter().any(|modify| match modify {
-            kv::Modify::Put(cf, _, value) if *cf == CF_LOCK => {
-                matches!(parse_lock(value), Ok(Either::Right(_)))
-            }
-            _ => false,
-        })
     }
 
     /// If the task has expired, return `true` and call the callback of
@@ -2417,7 +2406,7 @@ mod tests {
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
-    use txn_types::{Key, LockType, SharedLocks, TimeStamp};
+    use txn_types::{Key, TimeStamp};
 
     use super::*;
     use crate::{
@@ -2831,48 +2820,6 @@ mod tests {
         let (cb, f) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
         block_on(f).unwrap().unwrap();
-    }
-
-    #[test]
-    fn test_has_shared_lock_cf_update() {
-        let key = Key::from_raw(b"shared-lock");
-        let mut shared_locks = SharedLocks::new();
-        shared_locks
-            .insert_lock(mvcc::Lock::new(
-                LockType::Pessimistic,
-                b"pk".to_vec(),
-                5.into(),
-                1000,
-                None,
-                5.into(),
-                0,
-                TimeStamp::zero(),
-            ))
-            .unwrap();
-        assert!(
-            Scheduler::<RocksEngine, MockLockManager>::has_shared_lock_cf_update(&[Modify::Put(
-                CF_LOCK,
-                key.clone(),
-                shared_locks.to_bytes()
-            ),])
-        );
-
-        assert!(
-            !Scheduler::<RocksEngine, MockLockManager>::has_shared_lock_cf_update(&[
-                Modify::PessimisticLock(
-                    key,
-                    txn_types::PessimisticLock {
-                        primary: b"pk".to_vec().into_boxed_slice(),
-                        start_ts: 5.into(),
-                        ttl: 1000,
-                        for_update_ts: 5.into(),
-                        min_commit_ts: TimeStamp::zero(),
-                        last_change_ts: TimeStamp::zero(),
-                        versions_to_last_change: 0,
-                    },
-                ),
-            ])
-        );
     }
 
     #[test]

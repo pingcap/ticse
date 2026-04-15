@@ -597,9 +597,12 @@ Why custom logs exist.
   while shared-lock holder updates fall back to explicit replay records that
   let apply rewrite a lock blob in place instead of assuming delete-only lock
   changes.
-- The cloud builder intentionally keeps this provenance batch-level only. If a
-  request is marked `shared_lock_lifecycle`, the whole batch is emitted as
+- The cloud builder intentionally keeps this provenance batch-level only. For
+  request types whose compact encodings cannot represent shared-lock holder
+  updates, a request marked `shared_lock_lifecycle` is emitted as
   `SharedLockModifies`; otherwise the older compact encodings remain untouched.
+  Pessimistic-lock acquire uses the same flag to bypass in-memory lock writes,
+  but still replays through the normal pessimistic-lock custom log.
 - Apply therefore has to preserve normal MVCC behavior even when a mixed batch
   replays an ordinary commit entry through `SharedLockModifies`, especially for
   long-value `WriteType::Put` records whose default-CF payload already exists.

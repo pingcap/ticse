@@ -176,6 +176,49 @@ pub mod tests {
         },
     };
 
+    #[cfg(test)]
+    fn write_shared_pessimistic_locks<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        holders: &[(u64, u64)],
+    ) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        for (start_ts, for_update_ts) in holders {
+            shared_locks
+                .insert_lock(txn_types::Lock::new(
+                    LockType::Pessimistic,
+                    primary.to_vec(),
+                    (*start_ts).into(),
+                    3000,
+                    None,
+                    (*for_update_ts).into(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+        write(
+            engine,
+            &Context::default(),
+            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
+    #[cfg(test)]
+    fn must_shared_locks<E: Engine>(engine: &mut E, key: &[u8]) -> txn_types::SharedLocks {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = crate::storage::mvcc::MvccReader::new(snapshot, None, true);
+        match reader.load_lock(&Key::from_raw(key)).unwrap().unwrap() {
+            Either::Right(shared_locks) => shared_locks,
+            Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
+        }
+    }
+
     pub fn must_success<E: Engine>(
         engine: &mut E,
         key: &[u8],
@@ -269,5 +312,28 @@ pub mod tests {
         must_success(&mut engine, k, 3, 3);
         must_success(&mut engine, k, 3, 4);
         must_success(&mut engine, k, 3, 5);
+    }
+
+    #[test]
+    fn test_pessimistic_rollback_shared_lock_removes_only_matching_holder() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-pessimistic-rollback";
+        let primary = b"primary";
+        write_shared_pessimistic_locks(&engine, key, primary, &[(10, 15), (20, 25)]);
+
+        must_success(&mut engine, key, 10, 14);
+        let shared_locks = must_shared_locks(&mut engine, key);
+        assert!(shared_locks.contains_start_ts(10.into()));
+        assert!(shared_locks.contains_start_ts(20.into()));
+
+        must_success(&mut engine, key, 10, 15);
+        let shared_locks = must_shared_locks(&mut engine, key);
+        assert!(!shared_locks.contains_start_ts(10.into()));
+        assert!(shared_locks.contains_start_ts(20.into()));
+        must_get_commit_ts_none(&mut engine, key, 10);
+
+        must_success(&mut engine, key, 20, 25);
+        must_unlocked(&mut engine, key);
+        must_get_commit_ts_none(&mut engine, key, 20);
     }
 }

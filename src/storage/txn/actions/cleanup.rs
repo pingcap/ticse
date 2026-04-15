@@ -147,6 +147,49 @@ pub mod tests {
         txn::tests::{must_acquire_pessimistic_lock, must_pessimistic_prewrite_put},
     };
 
+    #[cfg(test)]
+    fn write_shared_prewrite_locks<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        holders: &[u64],
+    ) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        for start_ts in holders {
+            shared_locks
+                .insert_lock(txn_types::Lock::new(
+                    txn_types::LockType::Lock,
+                    primary.to_vec(),
+                    (*start_ts).into(),
+                    3000,
+                    None,
+                    TimeStamp::zero(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+        write(
+            engine,
+            &Context::default(),
+            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
+    #[cfg(test)]
+    fn must_shared_locks<E: Engine>(engine: &mut E, key: &[u8]) -> txn_types::SharedLocks {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = crate::storage::mvcc::MvccReader::new(snapshot, None, true);
+        match reader.load_lock(&Key::from_raw(key)).unwrap().unwrap() {
+            Either::Right(shared_locks) => shared_locks,
+            Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
+        }
+    }
+
     pub fn must_succeed<E: Engine>(
         engine: &mut E,
         key: &[u8],
@@ -297,5 +340,23 @@ pub mod tests {
         );
         must_succeed(&mut engine, k, ts(13, 1), ts(120, 0));
         must_get_rollback_protected(&mut engine, k, ts(13, 1), true);
+    }
+
+    #[test]
+    fn test_cleanup_shared_lock_removes_only_matching_holder() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-cleanup";
+        let primary = b"primary";
+        write_shared_prewrite_locks(&engine, key, primary, &[10, 20]);
+
+        must_succeed(&mut engine, key, 10, 0);
+        let shared_locks = must_shared_locks(&mut engine, key);
+        assert!(!shared_locks.contains_start_ts(10.into()));
+        assert!(shared_locks.contains_start_ts(20.into()));
+        must_get_rollback_ts(&mut engine, key, 10);
+
+        must_succeed(&mut engine, key, 20, 0);
+        must_unlocked(&mut engine, key);
+        must_get_rollback_ts(&mut engine, key, 20);
     }
 }

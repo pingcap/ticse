@@ -281,3 +281,80 @@ fn test_resolve_lock_mixed_put_primary_and_shared_secondary() {
 
     cluster.stop();
 }
+
+#[test]
+fn test_resolve_lock_mixed_delete_primary_and_shared_secondary() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let primary_key = i_to_key(52);
+    let shared_key = i_to_key(53);
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    client
+        .kv_shared_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![shared_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary_key.clone().into(),
+            Some(&vec![shared_key.clone().into()]),
+            TxnMutations::from_normal(vec![
+                new_delete_mutation(primary_key.clone()),
+                new_shared_lock_mutation(shared_key.clone()),
+            ]),
+            &mut txn,
+            PrewriteExt {
+                for_update_ts,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let commit_ts = client.get_ts();
+    client
+        .kv_resolve_lock_batch(&primary_key, &[(start_ts, commit_ts)])
+        .unwrap();
+
+    must_unlocked(&mut client, &primary_key);
+    must_unlocked(&mut client, &shared_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Delete,
+    );
+    must_written_with_properties(
+        &mut client,
+        &shared_key,
+        start_ts,
+        commit_ts,
+        WriteType::Lock,
+    );
+
+    cluster.stop();
+}

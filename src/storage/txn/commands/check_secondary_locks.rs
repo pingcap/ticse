@@ -3,7 +3,7 @@
 // #[PerformanceCriticalPath]
 use protobuf::Message;
 use resource_metering::record_network_out_bytes;
-use tikv_util::Either;
+use tikv_util::{Either, box_err};
 use txn_types::{Key, Lock, ReqType, WriteType};
 
 use crate::storage::{
@@ -107,8 +107,19 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                         (SecondaryLockStatus::Locked(lock), false, None)
                     }
                 }
-                // Async commit transactions don't write shared locks, so if we get
-                // SharedLocks, check the write CF for the commit record directly.
+                // Async commit transactions don't write shared locks. If the
+                // target transaction is found inside SharedLocks, reject it
+                // explicitly instead of turning it into a protected rollback.
+                Some(Either::Right(shared_locks))
+                    if shared_locks.contains_start_ts(self.start_ts) =>
+                {
+                    return Err(crate::storage::txn::ErrorInner::Other(box_err!(
+                        "unexpected check-secondary-locks on shared lock: shared lock transactions cannot use async-commit"
+                    ))
+                    .into());
+                }
+                // SharedLocks owned by other transactions don't decide this
+                // async-commit transaction's status, so check write CF directly.
                 Some(Either::Right(_)) => match reader.get_txn_commit_record(&key).await? {
                     TxnCommitRecord::SingleRecord { commit_ts, write } => {
                         let status = if write.write_type != WriteType::Rollback {
@@ -246,6 +257,64 @@ pub mod tests {
         },
     };
 
+    #[cfg(test)]
+    fn write_shared_locks<E: Engine>(engine: &E, key: &[u8], start_ts: impl Into<TimeStamp>) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        let start_ts = start_ts.into();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Lock,
+                b"primary".to_vec(),
+                start_ts,
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        write(
+            engine,
+            &Context::default(),
+            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
+    #[cfg(test)]
+    fn check_secondary_err<E: Engine>(
+        engine: &mut E,
+        key: &[u8],
+        lock_ts: impl Into<TimeStamp>,
+    ) -> crate::storage::txn::Error {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let lock_ts = lock_ts.into();
+        let cm = ConcurrencyManager::new(lock_ts);
+        let command = crate::storage::txn::commands::CheckSecondaryLocks {
+            ctx: Context::default(),
+            keys: vec![Key::from_raw(key)],
+            start_ts: lock_ts,
+            deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
+        };
+        match command.process_write(
+            snapshot,
+            WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm,
+                extra_op: Default::default(),
+                statistics: &mut Default::default(),
+                async_apply_prewrite: false,
+                txn_status_cache: &TxnStatusCache::new_for_test(),
+            },
+        ) {
+            Ok(_) => panic!("expected check secondary locks to fail"),
+            Err(err) => err,
+        }
+    }
+
     pub fn must_success<E: Engine>(
         engine: &mut E,
         key: &[u8],
@@ -285,6 +354,27 @@ pub mod tests {
         } else {
             unreachable!();
         }
+    }
+
+    #[test]
+    fn test_check_secondary_locks_rejects_target_shared_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-secondary";
+        write_shared_locks(&engine, key, 10);
+
+        let err = check_secondary_err(&mut engine, key, 10);
+        match err {
+            crate::storage::txn::Error(box crate::storage::txn::ErrorInner::Other(err)) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("unexpected check-secondary-locks on shared lock"),
+                    "unexpected error: {:?}",
+                    message
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+        must_not_have_write(&mut engine, key, 10);
     }
 
     #[test]

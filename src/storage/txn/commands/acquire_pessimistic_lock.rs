@@ -163,6 +163,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         }
 
         let new_acquired_locks = txn.take_new_locks();
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let modifies = txn.into_modifies();
 
         let mut res = Ok(res);
@@ -200,7 +201,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             tikv_kv::populate_old_values_probe_cache(&old_values, &[]);
         }
 
-        let to_be_write = make_write_data(modifies, old_values, ReqType::PessimisticLock);
+        let mut to_be_write = make_write_data(modifies, old_values, ReqType::PessimisticLock);
+        to_be_write.set_shared_lock_lifecycle(shared_lock_lifecycle);
 
         Ok(WriteResult {
             ctx,
@@ -234,5 +236,103 @@ pub(super) fn make_write_data(
         WriteData::new(modifies, extra, None)
     } else {
         WriteData::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use concurrency_manager::ConcurrencyManager;
+    use kvproto::kvrpcpb::{Context, ExtraOp};
+    use txn_types::TimeStamp;
+
+    use super::*;
+    use crate::storage::{
+        TestEngineBuilder,
+        kv::{Engine, Statistics},
+        lock_manager::MockLockManager,
+        txn::{commands::WriteContext, txn_status_cache::TxnStatusCache},
+    };
+
+    fn process_acquire_pessimistic_lock(
+        engine: &mut impl Engine,
+        key: &[u8],
+        start_ts: u64,
+        allow_lock_with_conflict: bool,
+        is_shared_lock: bool,
+    ) -> Result<WriteResult> {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let lock_mgr = MockLockManager::new();
+        let txn_status_cache = TxnStatusCache::new_for_test();
+        let mut statistics = Statistics::default();
+        AcquirePessimisticLock::new(
+            vec![(Key::from_raw(key), false, is_shared_lock)],
+            b"pk".to_vec(),
+            start_ts.into(),
+            1000,
+            false,
+            start_ts.into(),
+            None,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            allow_lock_with_conflict,
+            Context::default(),
+        )
+        .cmd
+        .process_write(
+            snapshot,
+            WriteContext {
+                lock_mgr: &lock_mgr,
+                concurrency_manager: ConcurrencyManager::new(TimeStamp::zero()),
+                extra_op: ExtraOp::Noop,
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                txn_status_cache: &txn_status_cache,
+            },
+        )
+    }
+
+    #[test]
+    fn test_shared_lock_acquire_marks_lifecycle() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
+        assert!(result.to_be_write.extra.shared_lock_lifecycle);
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k2", 6, false, false).unwrap();
+        assert!(!result.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_shrink_only_update_marks_shared_lock_lifecycle() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
+        engine
+            .write(&Context::default(), result.to_be_write)
+            .unwrap();
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 6, false, false).unwrap();
+        assert!(result.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_shared_lock_acquire_rejects_allow_lock_with_conflict() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let err = match process_acquire_pessimistic_lock(&mut engine, b"k", 5, true, true) {
+            Ok(_) => panic!("expected allow_lock_with_conflict to be rejected"),
+            Err(err) => err,
+        };
+        match err {
+            Error(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("allow_lock_with_conflict is not supported on cloud-engine"),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 }

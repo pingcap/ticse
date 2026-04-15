@@ -569,6 +569,8 @@ Key cases (conceptual).
   path unchanged. For request types whose compact encoding cannot represent
   shared-lock holder updates, a request containing shared-lock lifecycle work is
   emitted as `SharedLockModifies` instead of trying to split the batch per key.
+  Pessimistic-lock acquire can use the same bit to avoid in-memory lock writes
+  while still using the normal pessimistic-lock custom log.
 
 Why this is complex.
 - The same set of Modify operations can represent different txn stages.

@@ -300,6 +300,9 @@ fn test_shared_lock_logs_survive_compaction_and_restart() {
         compact_count_clone.fetch_add(1, Ordering::SeqCst);
     })
     .unwrap();
+    tikv_util::defer!({
+        fail::remove(COMPACT_BEFORE_SYNC_DIR_FP);
+    });
 
     let nodes = alloc_node_id_vec(1);
     let node_id = nodes[0];
@@ -489,7 +492,5 @@ fn test_shared_lock_logs_survive_compaction_and_restart() {
             .any(|w| { w.get_start_ts() == start_ts_2.into_inner() && w.get_type() == Op::Lock }),
         "missing second shared-lock write after restart"
     );
-
-    fail::remove(COMPACT_BEFORE_SYNC_DIR_FP);
     cluster.stop();
 }
