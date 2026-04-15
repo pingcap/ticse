@@ -271,6 +271,14 @@ impl PackedExportContext {
         load_resolved_export_tables(self.kv_scanner(), self.keyspace_id, self.read_ts, targets)
             .await
     }
+
+    /// Scan and decode one already-resolved table inside this packed snapshot.
+    pub async fn scan_export_table_rows(
+        &self,
+        table: &ResolvedExportTable,
+    ) -> Result<ExportTableRows, String> {
+        scan_export_table_rows(self.kv_scanner(), self.keyspace_id, self.read_ts, table).await
+    }
 }
 
 /// Resolve user-selected tables by scanning TiDB meta inside one snapshot.
@@ -1348,6 +1356,62 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].database_name, db.name.o);
         assert_eq!(resolved[0].table_info.name.o, table.name.o);
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_scan_export_table_rows_from_real_packed_export_context() {
+        test_util::init_log_for_test();
+
+        let object_key = env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
+            "tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
+        });
+        let dfs = new_dfs_from_config(DFSConfig {
+            prefix: env::var("NATIVE_BR_REAL_PACKED_META_PREFIX").unwrap_or_default(),
+            s3_endpoint: env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
+                .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
+            s3_key_id: env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_secret_key: env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_bucket: env::var("NATIVE_BR_REAL_PACKED_META_BUCKET")
+                .unwrap_or_else(|_| "backups".to_owned()),
+            s3_region: env::var("NATIVE_BR_REAL_PACKED_META_REGION")
+                .unwrap_or_else(|_| "local".to_owned()),
+            ..Default::default()
+        });
+        let packed = get_packed_backup_meta_by_object_key(dfs.as_ref(), &object_key).unwrap();
+        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter()
+                    .find_map(|db| db.tables.first().map(|table| (&db.name.o, &table.name.o)))
+            })
+            .unwrap();
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let rows = block_on(ctx.scan_export_table_rows(&resolved[0])).unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].database_name, *database_name);
+        assert_eq!(resolved[0].table_info.name.o, *table_name);
+        assert!(!rows.column_names.is_empty());
     }
 
     #[test]
