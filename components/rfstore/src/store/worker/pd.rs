@@ -807,6 +807,7 @@ pub struct PdRunner {
 
     concurrency_manager: ConcurrencyManager,
     remote: Remote<yatp::task::future::TaskCell>,
+    background_worker_remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
     raft_cpu_collector: CpuUtilCollector,
     transfer_leader_limiter: TransferLeaderLimiter,
@@ -864,6 +865,7 @@ impl PdRunner {
         scheduler: Scheduler<PdTask>,
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
+        background_worker_remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
         raft_cpu_collector: CpuUtilCollector,
         transfer_leader_limiter: TransferLeaderLimiter,
@@ -912,6 +914,7 @@ impl PdRunner {
             region_cpu_records: HashMap::default(),
             concurrency_manager,
             remote,
+            background_worker_remote,
             kv,
             raft_cpu_collector,
             transfer_leader_limiter,
@@ -1883,7 +1886,7 @@ impl PdRunner {
         let fallback_to_legacy_gc_api_start_time =
             self.fallback_to_legacy_gc_api_start_time.clone();
         let legacy_gc_api_watch_started = self.legacy_gc_api_watch_started.clone();
-        let remote = self.remote.clone();
+        let background_remote = self.background_worker_remote.clone();
         let enable_safe_point_v2 = self.enable_safe_point_v2;
         let f = async move {
             defer!(update_gc_safe_point_in_progress_flag.store(false, Ordering::SeqCst));
@@ -1924,7 +1927,7 @@ impl PdRunner {
                             // Start the watching loop if not started yet. For simplicity, never
                             // stop it until restarting the node.
                             let pd_client = pd_client.clone();
-                            remote.spawn(async move {
+                            background_remote.spawn(async move {
                                 pd_client.watch_gc_safepoint_v2().await;
                             });
                         }
