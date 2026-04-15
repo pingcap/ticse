@@ -120,11 +120,35 @@ pub struct IcebergParquetBytes {
     pub bytes: Bytes,
 }
 
+/// Minimal persisted-file facts returned after writing one parquet payload to a
+/// DFS/object-store key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergDataFileFacts {
+    pub object_key: String,
+    pub file_size_bytes: u64,
+    pub row_count: usize,
+}
+
 impl IcebergTableBatch {
     /// Encode this batch into one parquet data file payload, ready for a later
     /// DFS/object-store write seam.
     pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes, String> {
         encode_iceberg_parquet_bytes(self)
+    }
+}
+
+impl IcebergParquetBytes {
+    /// Write this parquet payload to one DFS/object-store key and return the
+    /// minimal facts the later Iceberg metadata layer will need.
+    ///
+    /// Callers already inside async code can `.await` this directly.
+    /// Synchronous callers can reuse `dfs.get_runtime().block_on(...)`.
+    pub async fn write_to_object_key(
+        &self,
+        dfs: &dyn Dfs,
+        object_key: impl Into<String>,
+    ) -> Result<IcebergDataFileFacts, String> {
+        write_iceberg_parquet_bytes_to_object_key(self, dfs, object_key.into()).await
     }
 }
 
@@ -593,6 +617,28 @@ fn encode_iceberg_parquet_bytes(batch: &IcebergTableBatch) -> Result<IcebergParq
     Ok(IcebergParquetBytes {
         row_count: batch.rows.len(),
         bytes: Bytes::from(buffer.into_inner()),
+    })
+}
+
+async fn write_iceberg_parquet_bytes_to_object_key(
+    parquet: &IcebergParquetBytes,
+    dfs: &dyn Dfs,
+    object_key: String,
+) -> Result<IcebergDataFileFacts, String> {
+    let file_size_bytes = u64::try_from(parquet.bytes.len()).map_err(|e| {
+        format!("failed to report size for iceberg parquet object {object_key}: {e}")
+    })?;
+    dfs.put_object(
+        object_key.clone(),
+        parquet.bytes.clone(),
+        object_key.clone(),
+    )
+    .await
+    .map_err(|e| format!("failed to write iceberg parquet object {object_key}: {e}"))?;
+    Ok(IcebergDataFileFacts {
+        object_key,
+        file_size_bytes,
+        row_count: parquet.row_count,
     })
 }
 
@@ -1160,6 +1206,16 @@ mod tests {
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| dfs::Error::NoSuchKey(format!("file {key} not exist,")))
+        }
+
+        async fn put_object(
+            &self,
+            key: String,
+            data: Bytes,
+            _file_name: String,
+        ) -> dfs::Result<()> {
+            self.objects.lock().unwrap().insert(key, data);
+            Ok(())
         }
 
         async fn exist(&self, key: String, _file_name: String) -> dfs::Result<bool> {
@@ -1926,6 +1982,74 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_write_iceberg_parquet_bytes_to_object_key_from_real_packed_backup() {
+        test_util::init_log_for_test();
+
+        let dfs = real_packed_meta_dfs();
+        let packed =
+            get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key())
+                .unwrap();
+        let ctx = PackedExportContext::from_packed_backup(
+            &packed,
+            dfs.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter().find_map(|db| {
+                    db.tables
+                        .iter()
+                        .find(|table| table_supports_iceberg_batch(table))
+                        .map(|table| (&db.name.o, &table.name.o))
+                })
+            })
+            .unwrap();
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let object_key = format!(
+            "tmp/packed-to-iceberg/{}/{}/{}.parquet",
+            packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        );
+        let facts = dfs
+            .get_runtime()
+            .block_on(parquet.write_to_object_key(dfs.as_ref(), object_key.clone()))
+            .unwrap();
+        let stored = dfs
+            .get_runtime()
+            .block_on(dfs.get_object(
+                object_key.clone(),
+                object_key.clone(),
+                GetObjectOptions::default(),
+            ))
+            .unwrap();
+
+        assert_eq!(facts.object_key, object_key);
+        assert_eq!(facts.file_size_bytes, parquet.bytes.len() as u64);
+        assert_eq!(facts.row_count, parquet.row_count);
+        assert_eq!(stored, parquet.bytes);
+    }
+
+    #[test]
     fn playground_build_iceberg_table_batch_from_export_rows() {
         let resolved = ResolvedExportTable {
             database_id: 7,
@@ -2031,6 +2155,50 @@ mod tests {
             Field::Null
         ));
         assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn playground_write_iceberg_parquet_bytes_to_object_key() {
+        let batch = IcebergTableBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            fields: vec![
+                IcebergField {
+                    field_id: 1,
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    field_id: 2,
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ],
+            rows: vec![
+                vec![
+                    Some(IcebergValue::Long(7)),
+                    Some(IcebergValue::String("alice".to_owned())),
+                ],
+                vec![Some(IcebergValue::Long(8)), None],
+            ],
+        };
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let dfs = MockObjectDfs::new();
+        let object_key = "tmp/packed-to-iceberg/analytics/orders.parquet".to_owned();
+        let facts = block_on(parquet.write_to_object_key(&dfs, object_key.clone())).unwrap();
+        let stored = block_on(dfs.get_object(
+            object_key.clone(),
+            object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+
+        assert_eq!(facts.object_key, object_key);
+        assert_eq!(facts.file_size_bytes, parquet.bytes.len() as u64);
+        assert_eq!(facts.row_count, parquet.row_count);
+        assert_eq!(stored, parquet.bytes);
     }
 
     #[test]

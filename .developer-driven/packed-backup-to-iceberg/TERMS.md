@@ -38,4 +38,7 @@ Iceberg Table Batch
 介于 TiDB row 解码与 Iceberg file writer 之间的一段小小内存形：含 field 列表与 typed rows。今轮只纳 `Long` 与 `String` 两类 primitive，意在先定 writer 所见之批次外观，而未遽涉 DFS 与落盘。
 
 Iceberg Parquet Bytes
-由一份 `Iceberg Table Batch` 即席编码而成之单个 parquet data file 载荷；今只在内存中持其 bytes 与 row_count，后可续接 DFS/object-store 写入。 
+由一份 `Iceberg Table Batch` 即席编码而成之单个 parquet data file 载荷；今只在内存中持其 bytes 与 row_count，后可续接 DFS/object-store 写入。
+
+Iceberg Data File Facts
+`Iceberg Parquet Bytes` 落至某 `Object Key` 之后所回之最少事实：object_key、file_size_bytes、row_count。此物尚非 Iceberg manifest entry，然后者可据此续成。
