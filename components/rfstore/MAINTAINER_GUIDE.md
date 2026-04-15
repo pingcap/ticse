@@ -609,8 +609,8 @@ Apply phase.
 Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.
 - Split validation can return key errors derived from txn file locks.
-- Leader split-check ticks can schedule best-effort active resolve for old txn
-  file locks before import-mode and split-size heuristics run.
+- Leader maintenance ticks can schedule best-effort active resolve for old txn
+  file locks independently of split-size heuristics and import mode.
 - Tick-triggered active resolve reconstructs `LockInfo` from `TxnFileLocks` by
   using the preprocessed region start key only for region routing; it does not
   need an original txn-file key.
@@ -623,20 +623,20 @@ Interaction with split and merge.
   active resolve is enabled online without restarting the worker.
 - Execution concurrency is controlled by
   `txn_file_lock_active_resolve.concurrency`; region-level scheduling still
-  tracks state per region so only one attempt or cooldown entry exists at a
+  tracks state per region so only one attempt may be pending or running at a
   time.
-- A started attempt enters cooldown for
-  `txn_file_lock_active_resolve.rate_limit` after it finishes, regardless of
-  whether locks were resolved, remained live, returned an error, or panicked.
-- A rate limit value of `0` disables cooldown only; it does not disable active
-  resolve.
+- There is no post-attempt cooldown. Once an attempt exits, the region returns
+  to `Ready` immediately and may be retried on the next maintenance tick if the
+  lock is still present and still old enough.
+- `txn_file_lock_active_resolve.rate_limit` is kept only as a deprecated,
+  ignored compatibility field for static and online config.
 - Concurrency decreases do not cancel already running tasks. A shared semaphore
   retires idle permits immediately and records shrink debt for permits that must
   be retired when current tasks finish.
 - Lock age is always derived from `LockInfo.lock_version`, not from
   `duration_to_last_update_ms`.
-- Scheduling is deduplicated and cooldown-limited per region so repeated split
-  checks do not flood the resolver worker.
+- Scheduling is deduplicated per region so repeated maintenance ticks do not
+  flood the resolver worker.
 - Merge preparation is rejected when txn file locks exist.
 - This prevents range changes while txn file data is incomplete.
 
@@ -732,10 +732,11 @@ Split flow (high level).
   without scheduling background work.
 - `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
   longer enqueues active resolve from the split request path.
-- `on_split_region_check_tick` is the only scheduling path for active resolve.
-  It scans preprocessed `ShardMeta::txn_file_locks`, checks lock age before
-  consulting scheduler cooldown state, and reconstructs only the eligible old
-  locks with the preprocessed region start key as routing metadata.
+- `on_maintenance_tick` is the only periodic scheduling path for active
+  resolve. It keeps follower maintenance intact, checks the live shard's
+  `initial_flushed` state, deduplicates in-flight work before lock
+  reconstruction, and reconstructs only the eligible old locks with the
+  preprocessed region start key as routing metadata.
 - Split-denied metrics are phase labeled:
   `schedule_ask_split` and `validate_split_region` are leader-local checks,
   while `preprocess_pending_splits` is replay/apply-side and can run on
@@ -998,14 +999,16 @@ Split and merge behavior.
 - `split_region_check_tick_interval` controls periodic split checks.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
-- `txn_file_lock_active_resolve.threshold` gates when split-check-tick
+- `maintenance_tick_interval` is the retry cadence for best-effort active
+  resolve once `txn_file_lock_active_resolve.threshold` is enabled.
+- `txn_file_lock_active_resolve.threshold` gates when maintenance-tick
   txn-file locks are old enough for best-effort active resolve; `0` disables it
   and the default is `30s`.
 - `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
-- `txn_file_lock_active_resolve.rate_limit` controls the post-attempt cooldown
-  per region; the default is `10s` and `0` disables only the cooldown.
+- `txn_file_lock_active_resolve.rate_limit` is deprecated and ignored. It is
+  kept only for compatibility with existing config snapshots and online updates.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.

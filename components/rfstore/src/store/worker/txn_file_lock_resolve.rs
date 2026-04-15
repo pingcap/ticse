@@ -4,48 +4,21 @@ use std::{
     cmp::Ordering,
     fmt,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
-use collections::HashMap;
+use collections::HashSet;
 use kvproto::kvrpcpb;
-use tikv_util::{
-    time::Instant,
-    worker::{ScheduleError, Scheduler},
-};
+use tikv_util::worker::{ScheduleError, Scheduler};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::store::{PeerTag, metrics::TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT};
 
-const SCHEDULER_GC_INTERVAL: Duration = Duration::from_secs(1);
-
-/// The scheduler source for active txn-file lock resolution.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResolveSource {
-    SplitCheckTick,
-}
-
-impl ResolveSource {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SplitCheckTick => "split_check_tick",
-        }
-    }
-}
-
-impl fmt::Display for ResolveSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// A best-effort background resolve request for old txn-file locks scheduled by
-/// the split-check tick.
+/// the maintenance tick.
 #[derive(Debug)]
 pub struct ResolveTxnFileLocksTask {
     pub tag: PeerTag,
     pub region_id: u64,
-    pub source: ResolveSource,
     pub locks: Vec<kvrpcpb::LockInfo>,
 }
 
@@ -53,10 +26,9 @@ impl fmt::Display for ResolveTxnFileLocksTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "resolve txn file locks [tag={}, region={}, source={}, locks={}]",
+            "resolve txn file locks [tag={}, region={}, locks={}]",
             self.tag,
             self.region_id,
-            self.source,
             self.locks.len()
         )
     }
@@ -73,7 +45,6 @@ pub struct TxnFileLockResolveScheduler {
 pub struct TxnFileLockResolveGuard {
     scheduler: TxnFileLockResolveScheduler,
     region_id: u64,
-    status: GuardStatus,
 }
 
 /// Advisory schedule state for one region.
@@ -81,7 +52,6 @@ pub struct TxnFileLockResolveGuard {
 pub enum ResolveScheduleCheck {
     Ready,
     Inflight,
-    RateLimited { remaining: Duration },
 }
 
 /// Authoritative scheduling outcome for one region.
@@ -90,31 +60,17 @@ pub enum ResolveScheduleOutcome {
     Scheduled,
     Empty,
     Deduped,
-    RateLimited { remaining: Duration },
+}
+
+#[derive(Debug)]
+struct SchedulerState {
+    regions: HashSet<u64>,
 }
 
 #[derive(Debug)]
 struct LimiterState {
     configured_limit: usize,
     shrink_debt: usize,
-}
-
-#[derive(Debug)]
-enum RegionResolveState {
-    Inflight { rate_limit: Duration },
-    CoolingDown { until: Instant },
-}
-
-#[derive(Debug)]
-struct SchedulerState {
-    regions: HashMap<u64, RegionResolveState>,
-    next_gc_at: Instant,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GuardStatus {
-    Pending,
-    Started,
 }
 
 /// A shared concurrency limiter for active txn-file lock resolve tasks.
@@ -133,10 +89,7 @@ pub struct TxnFileLockResolvePermit {
 
 impl Drop for TxnFileLockResolveGuard {
     fn drop(&mut self) {
-        match self.status {
-            GuardStatus::Pending => self.scheduler.cancel(self.region_id),
-            GuardStatus::Started => self.scheduler.finish_started(self.region_id),
-        }
+        self.scheduler.clear(self.region_id);
     }
 }
 
@@ -173,27 +126,21 @@ impl TxnFileLockResolveScheduler {
     }
 
     pub fn check(&self, region_id: u64) -> ResolveScheduleCheck {
-        let now = Instant::now_coarse();
-        let mut state = self.state.lock().unwrap();
-        state.maybe_gc(now);
-        state.check(region_id, now)
+        self.state.lock().unwrap().check(region_id)
     }
 
     /// Schedules a best-effort resolve attempt if the region is ready.
     pub fn schedule(
         &self,
         task: ResolveTxnFileLocksTask,
-        rate_limit: Duration,
     ) -> Result<ResolveScheduleOutcome, ScheduleError<ResolveTxnFileLocksTask>> {
         if task.locks.is_empty() {
             return Ok(ResolveScheduleOutcome::Empty);
         }
 
-        let now = Instant::now_coarse();
         {
             let mut state = self.state.lock().unwrap();
-            state.maybe_gc(now);
-            match state.try_schedule(task.region_id, rate_limit, now) {
+            match state.try_schedule(task.region_id) {
                 ResolveScheduleOutcome::Scheduled => {}
                 outcome => return Ok(outcome),
             }
@@ -202,11 +149,11 @@ impl TxnFileLockResolveScheduler {
         if let Err(err) = self.scheduler.schedule(task) {
             match err {
                 ScheduleError::Stopped(task) => {
-                    self.cancel(task.region_id);
+                    self.clear(task.region_id);
                     return Err(ScheduleError::Stopped(task));
                 }
                 ScheduleError::Full(task) => {
-                    self.cancel(task.region_id);
+                    self.clear(task.region_id);
                     return Err(ScheduleError::Full(task));
                 }
             }
@@ -214,26 +161,15 @@ impl TxnFileLockResolveScheduler {
         Ok(ResolveScheduleOutcome::Scheduled)
     }
 
-    pub fn cancel(&self, region_id: u64) {
-        let now = Instant::now_coarse();
-        let mut state = self.state.lock().unwrap();
-        state.maybe_gc(now);
-        state.cancel(region_id);
+    pub fn clear(&self, region_id: u64) {
+        self.state.lock().unwrap().clear(region_id);
     }
 
     pub fn attempt_guard(&self, region_id: u64) -> TxnFileLockResolveGuard {
         TxnFileLockResolveGuard {
             scheduler: self.clone(),
             region_id,
-            status: GuardStatus::Pending,
         }
-    }
-
-    fn finish_started(&self, region_id: u64) {
-        let now = Instant::now_coarse();
-        let mut state = self.state.lock().unwrap();
-        state.maybe_gc(now);
-        state.finish_started(region_id, now);
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -242,117 +178,32 @@ impl TxnFileLockResolveScheduler {
     }
 }
 
-impl TxnFileLockResolveGuard {
-    /// Marks that the spawned resolve future has started real work.
-    pub fn mark_started(&mut self) {
-        debug_assert_eq!(self.status, GuardStatus::Pending);
-        self.status = GuardStatus::Started;
-    }
-}
-
 impl SchedulerState {
     fn new() -> Self {
-        let now = Instant::now_coarse();
         Self {
-            regions: HashMap::default(),
-            next_gc_at: now + SCHEDULER_GC_INTERVAL,
+            regions: HashSet::default(),
         }
     }
 
-    fn maybe_gc(&mut self, now: Instant) {
-        if now < self.next_gc_at {
-            return;
-        }
-        self.regions.retain(|_, state| {
-            !matches!(
-                state,
-                RegionResolveState::CoolingDown { until } if *until <= now
-            )
-        });
-        self.next_gc_at = now + SCHEDULER_GC_INTERVAL;
-    }
-
-    fn check(&mut self, region_id: u64, now: Instant) -> ResolveScheduleCheck {
-        match self.region_status(region_id, now) {
-            RegionStatus::Missing => ResolveScheduleCheck::Ready,
-            RegionStatus::Inflight => ResolveScheduleCheck::Inflight,
-            RegionStatus::CoolingDown { remaining } => {
-                ResolveScheduleCheck::RateLimited { remaining }
-            }
-            RegionStatus::Expired => {
-                self.regions.remove(&region_id);
-                ResolveScheduleCheck::Ready
-            }
+    fn check(&self, region_id: u64) -> ResolveScheduleCheck {
+        if self.regions.contains(&region_id) {
+            ResolveScheduleCheck::Inflight
+        } else {
+            ResolveScheduleCheck::Ready
         }
     }
 
-    fn try_schedule(
-        &mut self,
-        region_id: u64,
-        rate_limit: Duration,
-        now: Instant,
-    ) -> ResolveScheduleOutcome {
-        match self.region_status(region_id, now) {
-            RegionStatus::Missing | RegionStatus::Expired => {
-                self.regions
-                    .insert(region_id, RegionResolveState::Inflight { rate_limit });
-                ResolveScheduleOutcome::Scheduled
-            }
-            RegionStatus::Inflight => ResolveScheduleOutcome::Deduped,
-            RegionStatus::CoolingDown { remaining } => {
-                ResolveScheduleOutcome::RateLimited { remaining }
-            }
+    fn try_schedule(&mut self, region_id: u64) -> ResolveScheduleOutcome {
+        if self.regions.insert(region_id) {
+            ResolveScheduleOutcome::Scheduled
+        } else {
+            ResolveScheduleOutcome::Deduped
         }
     }
 
-    fn cancel(&mut self, region_id: u64) {
-        if matches!(
-            self.regions.get(&region_id),
-            Some(RegionResolveState::Inflight { .. })
-        ) {
-            self.regions.remove(&region_id);
-        }
+    fn clear(&mut self, region_id: u64) {
+        self.regions.remove(&region_id);
     }
-
-    fn finish_started(&mut self, region_id: u64, now: Instant) {
-        let Some(RegionResolveState::Inflight { rate_limit }) = self.regions.remove(&region_id)
-        else {
-            debug_assert!(
-                false,
-                "txn file lock resolve finished without an in-flight region state"
-            );
-            return;
-        };
-
-        if rate_limit != Duration::ZERO {
-            let until = now + rate_limit;
-            self.regions
-                .insert(region_id, RegionResolveState::CoolingDown { until });
-        }
-    }
-
-    fn region_status(&self, region_id: u64, now: Instant) -> RegionStatus {
-        match self.regions.get(&region_id) {
-            None => RegionStatus::Missing,
-            Some(RegionResolveState::Inflight { .. }) => RegionStatus::Inflight,
-            Some(RegionResolveState::CoolingDown { until }) => {
-                if *until <= now {
-                    RegionStatus::Expired
-                } else {
-                    RegionStatus::CoolingDown {
-                        remaining: until.saturating_duration_since(now),
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum RegionStatus {
-    Missing,
-    Inflight,
-    CoolingDown { remaining: Duration },
-    Expired,
 }
 
 impl TxnFileLockResolveLimiter {
@@ -427,7 +278,7 @@ impl TxnFileLockResolveLimiter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::RecvTimeoutError;
+    use std::{sync::mpsc::RecvTimeoutError, time::Duration};
 
     use tokio::runtime::Builder;
 
@@ -464,7 +315,6 @@ mod tests {
         ResolveTxnFileLocksTask {
             tag: PeerTag::default(),
             region_id,
-            source: ResolveSource::SplitCheckTick,
             locks: vec![lock],
         }
     }
@@ -480,9 +330,7 @@ mod tests {
             ResolveScheduleCheck::Ready
         );
         assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), Duration::from_millis(10))
-                .unwrap(),
+            resolve_scheduler.schedule(build_task(region_id)).unwrap(),
             ResolveScheduleOutcome::Scheduled
         );
         assert_eq!(
@@ -490,9 +338,7 @@ mod tests {
             ResolveScheduleCheck::Inflight
         );
         assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), Duration::from_millis(10))
-                .unwrap(),
+            resolve_scheduler.schedule(build_task(region_id)).unwrap(),
             ResolveScheduleOutcome::Deduped
         );
 
@@ -506,61 +352,17 @@ mod tests {
             Err(RecvTimeoutError::Timeout)
         ));
 
-        resolve_scheduler.cancel(region_id);
+        resolve_scheduler.clear(region_id);
     }
 
     #[test]
-    fn test_scheduler_completion_enters_cooldown() {
+    fn test_scheduler_drop_guard_returns_region_to_ready() {
         let (scheduler, _receiver) = tikv_util::worker::dummy_scheduler();
         let resolve_scheduler = TxnFileLockResolveScheduler::new(scheduler);
         let region_id = 7;
-        let rate_limit = Duration::from_millis(20);
 
         assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), rate_limit)
-                .unwrap(),
-            ResolveScheduleOutcome::Scheduled
-        );
-        let mut guard = resolve_scheduler.attempt_guard(region_id);
-        guard.mark_started();
-        drop(guard);
-
-        assert!(matches!(
-            resolve_scheduler.check(region_id),
-            ResolveScheduleCheck::RateLimited { remaining } if remaining > Duration::ZERO
-        ));
-        assert!(matches!(
-            resolve_scheduler
-                .schedule(build_task(region_id), rate_limit)
-                .unwrap(),
-            ResolveScheduleOutcome::RateLimited { remaining } if remaining > Duration::ZERO
-        ));
-
-        std::thread::sleep(rate_limit + Duration::from_millis(10));
-        assert_eq!(
-            resolve_scheduler.check(region_id),
-            ResolveScheduleCheck::Ready
-        );
-        assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), rate_limit)
-                .unwrap(),
-            ResolveScheduleOutcome::Scheduled
-        );
-        resolve_scheduler.cancel(region_id);
-    }
-
-    #[test]
-    fn test_scheduler_cancel_skips_cooldown() {
-        let (scheduler, _receiver) = tikv_util::worker::dummy_scheduler();
-        let resolve_scheduler = TxnFileLockResolveScheduler::new(scheduler);
-        let region_id = 8;
-
-        assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), Duration::from_millis(20))
-                .unwrap(),
+            resolve_scheduler.schedule(build_task(region_id)).unwrap(),
             ResolveScheduleOutcome::Scheduled
         );
         let guard = resolve_scheduler.attempt_guard(region_id);
@@ -571,72 +373,100 @@ mod tests {
             ResolveScheduleCheck::Ready
         );
         assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), Duration::from_millis(20))
-                .unwrap(),
+            resolve_scheduler.schedule(build_task(region_id)).unwrap(),
             ResolveScheduleOutcome::Scheduled
         );
-        resolve_scheduler.cancel(region_id);
+        resolve_scheduler.clear(region_id);
     }
 
     #[test]
-    fn test_scheduler_expired_cooldown_is_ready_before_global_gc() {
+    fn test_scheduler_clear_returns_region_to_ready() {
         let (scheduler, _receiver) = tikv_util::worker::dummy_scheduler();
         let resolve_scheduler = TxnFileLockResolveScheduler::new(scheduler);
-        let region_id = 9;
-        let rate_limit = Duration::from_millis(10);
+        let region_id = 8;
 
         assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), rate_limit)
-                .unwrap(),
+            resolve_scheduler.schedule(build_task(region_id)).unwrap(),
             ResolveScheduleOutcome::Scheduled
         );
-        let mut guard = resolve_scheduler.attempt_guard(region_id);
-        guard.mark_started();
-        drop(guard);
+        resolve_scheduler.clear(region_id);
 
-        std::thread::sleep(rate_limit + Duration::from_millis(5));
         assert_eq!(
             resolve_scheduler.check(region_id),
             ResolveScheduleCheck::Ready
         );
         assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), rate_limit)
-                .unwrap(),
+            resolve_scheduler.schedule(build_task(region_id)).unwrap(),
             ResolveScheduleOutcome::Scheduled
         );
-        resolve_scheduler.cancel(region_id);
+        resolve_scheduler.clear(region_id);
     }
 
     #[test]
-    fn test_scheduler_zero_rate_limit_has_no_cooldown() {
-        let (scheduler, _receiver) = tikv_util::worker::dummy_scheduler();
+    fn test_scheduler_full_error_rolls_region_back_to_ready() {
+        let worker =
+            tikv_util::worker::LazyWorker::<ResolveTxnFileLocksTask>::new_with_pending_capacity(
+                "txn-file-lock-resolve-full-test",
+                1,
+            );
+        let resolve_scheduler = TxnFileLockResolveScheduler::new(worker.scheduler());
+        let region_id = 9;
+
+        assert_eq!(
+            resolve_scheduler.schedule(build_task(region_id)).unwrap(),
+            ResolveScheduleOutcome::Scheduled
+        );
+        match resolve_scheduler.schedule(build_task(region_id + 1)) {
+            Err(ScheduleError::Full(task)) => assert_eq!(task.region_id, region_id + 1),
+            other => panic!("unexpected schedule result: {:?}", other),
+        }
+        assert_eq!(
+            resolve_scheduler.check(region_id + 1),
+            ResolveScheduleCheck::Ready
+        );
+        resolve_scheduler.clear(region_id);
+    }
+
+    #[test]
+    fn test_scheduler_stopped_error_rolls_region_back_to_ready() {
+        let (scheduler, receiver) = tikv_util::worker::dummy_scheduler();
         let resolve_scheduler = TxnFileLockResolveScheduler::new(scheduler);
         let region_id = 10;
 
-        assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), Duration::ZERO)
-                .unwrap(),
-            ResolveScheduleOutcome::Scheduled
-        );
-        let mut guard = resolve_scheduler.attempt_guard(region_id);
-        guard.mark_started();
-        drop(guard);
-
+        drop(receiver);
+        match resolve_scheduler.schedule(build_task(region_id)) {
+            Err(ScheduleError::Stopped(task)) => assert_eq!(task.region_id, region_id),
+            other => panic!("unexpected schedule result: {:?}", other),
+        }
         assert_eq!(
             resolve_scheduler.check(region_id),
             ResolveScheduleCheck::Ready
         );
+    }
+
+    #[test]
+    fn test_scheduler_empty_task_is_rejected() {
+        let (scheduler, mut receiver) = tikv_util::worker::dummy_scheduler();
+        let resolve_scheduler = TxnFileLockResolveScheduler::new(scheduler);
+        let region_id = 11;
+
+        let empty_task = ResolveTxnFileLocksTask {
+            tag: PeerTag::default(),
+            region_id,
+            locks: Vec::new(),
+        };
         assert_eq!(
-            resolve_scheduler
-                .schedule(build_task(region_id), Duration::ZERO)
-                .unwrap(),
-            ResolveScheduleOutcome::Scheduled
+            resolve_scheduler.schedule(empty_task).unwrap(),
+            ResolveScheduleOutcome::Empty
         );
-        resolve_scheduler.cancel(region_id);
+        assert_eq!(
+            resolve_scheduler.check(region_id),
+            ResolveScheduleCheck::Ready
+        );
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        ));
     }
 
     #[test]

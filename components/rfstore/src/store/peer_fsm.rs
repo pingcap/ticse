@@ -48,8 +48,8 @@ use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, TimeStamp, WriteBatchFlags};
 
 use super::{
-    RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome, ResolveSource,
-    ResolveTxnFileLocksTask, SchemaTask, StartupPeerState, WorkerType,
+    RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome, ResolveTxnFileLocksTask,
+    SchemaTask, StartupPeerState, WorkerType,
 };
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
@@ -1458,9 +1458,6 @@ impl<'a> PeerMsgHandler<'a> {
             if !is_leader {
                 return false;
             }
-            if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
-                self.maybe_schedule_txn_file_lock_active_resolve_on_split_check_tick(shard_meta);
-            }
             // When Lightning or BR is importing data to TiKV, their ingest-request may fail
             // because of region-epoch not matched. So we hope TiKV do not check
             // region size and split region during importing.
@@ -1638,6 +1635,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_maintenance_tick(&mut self) {
         fail_point!("on_maintenance_tick");
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
+        self.maybe_schedule_txn_file_lock_active_resolve();
         // We also send the message to follower to let follower do periodic maintenance
         // task.
         let region_id = self.region_id();
@@ -3376,9 +3374,9 @@ impl std::fmt::Display for MsgDebug<'_> {
 // For active resolve txn file locks.
 impl PeerMsgHandler<'_> {
     #[inline]
-    fn record_txn_file_active_resolve_schedule(source: ResolveSource, result: &'static str) {
+    fn record_txn_file_active_resolve_schedule(result: &'static str) {
         TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL
-            .with_label_values(&[source.as_str(), result])
+            .with_label_values(&[result])
             .inc();
     }
 
@@ -3388,46 +3386,13 @@ impl PeerMsgHandler<'_> {
     }
 
     #[inline]
-    fn txn_file_lock_active_resolve_settings(
-        &self,
-    ) -> Option<(u64 /* threshold_ms */, Duration /* rate_limit */)> {
+    fn txn_file_lock_active_resolve_threshold_ms(&self) -> Option<u64> {
         let cfg = &self.ctx.cfg.txn_file_lock_active_resolve;
         let threshold_ms = cfg.threshold.as_millis();
-        (threshold_ms != 0).then_some((threshold_ms, cfg.rate_limit.0))
+        (threshold_ms != 0).then_some(threshold_ms)
     }
 
-    fn txn_file_lock_active_resolve_tick_gate(
-        &self,
-        txn_file_locks: &kvengine::TxnFileLocks,
-    ) -> Option<(u64 /* threshold_ms */, Duration /* rate_limit */)> {
-        let source = ResolveSource::SplitCheckTick;
-        let Some((threshold_ms, rate_limit)) = self.txn_file_lock_active_resolve_settings() else {
-            return None;
-        };
-        if txn_file_locks.is_empty() {
-            return None;
-        }
-
-        let physical_now = TimeStamp::physical_now();
-        if txn_file_locks
-            .get_locks()
-            .keys()
-            .any(|start_ts| Self::txn_file_lock_age_ms(*start_ts, physical_now) >= threshold_ms)
-        {
-            return Some((threshold_ms, rate_limit));
-        }
-
-        Self::record_txn_file_active_resolve_schedule(source, "no_eligible_lock");
-        debug!("{} active resolve txn file locks found no eligible locks", self.peer.tag();
-            "source" => source.as_str(),
-            "region_id" => self.region_id(),
-            "threshold_ms" => threshold_ms,
-            "current_locks" => txn_file_locks.len(),
-        );
-        None
-    }
-
-    fn txn_file_lock_active_resolve_ready(&self, source: ResolveSource) -> bool {
+    fn txn_file_lock_active_resolve_ready(&self) -> bool {
         let tag = self.peer.tag();
         let region_id = self.region_id();
         match self
@@ -3438,31 +3403,14 @@ impl PeerMsgHandler<'_> {
         {
             ResolveScheduleCheck::Ready => true,
             ResolveScheduleCheck::Inflight => {
-                Self::record_txn_file_active_resolve_schedule(source, "deduped");
-                debug!("{} active resolve txn file locks already in flight", tag;
-                    "source" => source.as_str(),
-                    "region_id" => region_id,
-                );
-                false
-            }
-            ResolveScheduleCheck::RateLimited { remaining } => {
-                Self::record_txn_file_active_resolve_schedule(source, "rate_limited");
-                debug!("{} active resolve txn file locks rate limited", tag;
-                    "source" => source.as_str(),
-                    "region_id" => region_id,
-                    "remaining_ms" => remaining.as_millis(),
-                );
+                Self::record_txn_file_active_resolve_schedule("deduped");
+                debug!("{} active resolve txn file locks already in flight", tag);
                 false
             }
         }
     }
 
-    fn schedule_txn_file_lock_resolve_task(
-        &self,
-        source: ResolveSource,
-        locks: Vec<kvrpcpb::LockInfo>,
-        rate_limit: Duration,
-    ) {
+    fn schedule_txn_file_lock_resolve_task(&self, locks: Vec<kvrpcpb::LockInfo>) {
         debug_assert!(!locks.is_empty());
         let tag = self.peer.tag();
         let region_id = self.region_id();
@@ -3478,73 +3426,69 @@ impl PeerMsgHandler<'_> {
         let task = ResolveTxnFileLocksTask {
             tag,
             region_id,
-            source,
             locks,
         };
         match self
             .ctx
             .global
             .txn_file_lock_resolve_scheduler
-            .schedule(task, rate_limit)
+            .schedule(task)
         {
             Ok(ResolveScheduleOutcome::Scheduled) => {
-                Self::record_txn_file_active_resolve_schedule(source, "scheduled");
+                Self::record_txn_file_active_resolve_schedule("scheduled");
                 info!("{} active resolve txn file locks scheduled", tag;
-                    "source" => source.as_str(),
                     "eligible_locks" => lock_count,
                     "min_age_ms" => min_age_ms,
                     "max_age_ms" => max_age_ms,
                 );
             }
             Ok(ResolveScheduleOutcome::Deduped) => {
-                Self::record_txn_file_active_resolve_schedule(source, "deduped");
+                Self::record_txn_file_active_resolve_schedule("deduped");
                 debug!("{} active resolve txn file locks deduped", tag;
-                    "source" => source.as_str(),
                     "eligible_locks" => lock_count,
-                );
-            }
-            Ok(ResolveScheduleOutcome::RateLimited { remaining }) => {
-                Self::record_txn_file_active_resolve_schedule(source, "rate_limited");
-                debug!("{} active resolve txn file locks rate limited", tag;
-                    "source" => source.as_str(),
-                    "eligible_locks" => lock_count,
-                    "remaining_ms" => remaining.as_millis(),
                 );
             }
             Ok(ResolveScheduleOutcome::Empty) => {
                 debug_assert!(false, "txn file active resolve scheduled with empty locks");
             }
             Err(ScheduleError::Full(_task)) => {
-                Self::record_txn_file_active_resolve_schedule(source, "full");
+                Self::record_txn_file_active_resolve_schedule("full");
                 warn!("{} active resolve txn file locks worker is full", tag;
-                    "source" => source.as_str(),
                     "eligible_locks" => lock_count,
                 );
             }
             Err(ScheduleError::Stopped(_task)) => {
-                Self::record_txn_file_active_resolve_schedule(source, "stopped");
+                Self::record_txn_file_active_resolve_schedule("stopped");
                 warn!("{} active resolve txn file locks worker is stopped", tag;
-                    "source" => source.as_str(),
                     "eligible_locks" => lock_count,
                 );
             }
         }
     }
 
-    fn maybe_schedule_txn_file_lock_active_resolve_on_split_check_tick(
-        &self,
-        shard_meta: &kvengine::ShardMeta,
-    ) {
-        let source = ResolveSource::SplitCheckTick;
-        let txn_file_locks = shard_meta.txn_file_locks();
-        let Some((threshold_ms, rate_limit)) =
-            self.txn_file_lock_active_resolve_tick_gate(txn_file_locks)
-        else {
+    fn maybe_schedule_txn_file_lock_active_resolve(&self) {
+        if !self.fsm.peer.is_leader() {
+            return;
+        }
+        let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) else {
             return;
         };
+        if !shard.get_initial_flushed() {
+            return;
+        }
+        let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() else {
+            return;
+        };
+        let Some(threshold_ms) = self.txn_file_lock_active_resolve_threshold_ms() else {
+            return;
+        };
+        let txn_file_locks = shard_meta.txn_file_locks();
+        if txn_file_locks.is_empty() {
+            return;
+        }
         let tag = self.peer.tag();
         let region_id = self.region_id();
-        if !self.txn_file_lock_active_resolve_ready(source) {
+        if !self.txn_file_lock_active_resolve_ready() {
             return;
         }
 
@@ -3555,16 +3499,23 @@ impl PeerMsgHandler<'_> {
                 eligible_start_tss.push(*start_ts);
             }
         }
-        debug_assert!(!eligible_start_tss.is_empty());
+        if eligible_start_tss.is_empty() {
+            Self::record_txn_file_active_resolve_schedule("no_eligible_lock");
+            debug!("{} active resolve txn file locks found no eligible locks", tag;
+                "region_id" => region_id,
+                "threshold_ms" => threshold_ms,
+                "current_locks" => txn_file_locks.len(),
+            );
+            return;
+        }
 
         let raw_probe_key = util::raw_start_key(self.peer.get_preprocessed_region());
         let eligible_locks =
             match txn_file_locks.get_lock_infos_by_start_tss(&raw_probe_key, eligible_start_tss) {
                 Ok(lock_infos) => lock_infos,
                 Err(err) => {
-                    Self::record_txn_file_active_resolve_schedule(source, "parse_error");
+                    Self::record_txn_file_active_resolve_schedule("parse_error");
                     error!("{} active resolve txn file locks failed to reconstruct lock infos", tag;
-                        "source" => source.as_str(),
                         "region_id" => region_id,
                         "txn_file_locks" => ?txn_file_locks,
                         "err" => ?err,
@@ -3573,7 +3524,7 @@ impl PeerMsgHandler<'_> {
                 }
             };
 
-        self.schedule_txn_file_lock_resolve_task(source, eligible_locks, rate_limit);
+        self.schedule_txn_file_lock_resolve_task(eligible_locks);
     }
 }
 

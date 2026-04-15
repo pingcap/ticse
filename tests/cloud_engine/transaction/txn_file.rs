@@ -52,11 +52,20 @@ use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val, i
 const NODES_COUNT: usize = 3;
 const KEYSPACE_ID: u32 = 10;
 
-fn update_active_resolve_threshold(cluster: &ServerCluster, node_ids: &[u16], threshold: &str) {
+fn update_active_resolve_settings(
+    cluster: &ServerCluster,
+    node_ids: &[u16],
+    threshold: &str,
+    maintenance_tick_interval: &str,
+) {
     let mut change = HashMap::new();
     change.insert(
         "raftstore.txn-file-lock-active-resolve.threshold".to_owned(),
         threshold.to_owned(),
+    );
+    change.insert(
+        "raftstore.maintenance-tick-interval".to_owned(),
+        maintenance_tick_interval.to_owned(),
     );
     let body = serde_json::to_vec(&change).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -826,7 +835,7 @@ fn test_txn_file_split_active_resolve_old_lock(#[case] split_method: ActiveResol
         "active resolve disabled",
     );
 
-    update_active_resolve_threshold(&cluster, &cluster.get_nodes(), "100ms");
+    update_active_resolve_settings(&cluster, &cluster.get_nodes(), "100ms", "100ms");
     assert_txn_file_lock_allows_split(
         split_method,
         &cluster,

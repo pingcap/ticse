@@ -5,7 +5,7 @@ use std::{any::Any, fmt, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use futures::FutureExt;
 use kvproto::kvrpcpb;
 use rfstore::store::{
-    ResolveSource, ResolveTxnFileLocksTask, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
+    ResolveTxnFileLocksTask, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
     metrics::{
         TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL, TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS,
         TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM,
@@ -32,7 +32,6 @@ const RESOLVER_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone, Copy)]
 struct ResolveTaskMetadata {
     tag: rfstore::store::PeerTag,
-    source: ResolveSource,
     total_locks: usize,
     min_age_ms: u64,
     max_age_ms: u64,
@@ -52,7 +51,6 @@ impl ResolveTaskMetadata {
         );
         Self {
             tag: task.tag,
-            source: task.source,
             total_locks: task.locks.len(),
             min_age_ms,
             max_age_ms,
@@ -93,7 +91,7 @@ struct TxnFileLockResolverTestHooks {
     init_client: Option<Arc<dyn Fn() -> InitTaskFuture + Send + Sync>>,
     resolve_task: Option<Arc<dyn Fn(ResolveTxnFileLocksTask) -> ResolveTaskFuture + Send + Sync>>,
     on_wait_for_limiter: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    before_mark_started: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    before_task_start: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 struct ResolverShared {
@@ -187,7 +185,7 @@ impl Runnable for TxnFileLockResolverRunner {
 
     fn run(&mut self, task: Self::Task) {
         if task.locks.is_empty() {
-            self.shared.scheduler.cancel(task.region_id);
+            self.shared.scheduler.clear(task.region_id);
             return;
         }
 
@@ -195,7 +193,7 @@ impl Runnable for TxnFileLockResolverRunner {
         let region_id = task.region_id;
 
         if let Err(err) = self.ensure_runtime() {
-            self.shared.scheduler.cancel(region_id);
+            self.shared.scheduler.clear(region_id);
             record_resolve_error(ResolveTaskMetadata::from_task(&task), start, err);
             return;
         }
@@ -205,7 +203,7 @@ impl Runnable for TxnFileLockResolverRunner {
         let admission_permit = match self.shared.admission.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
-                self.shared.scheduler.cancel(region_id);
+                self.shared.scheduler.clear(region_id);
                 record_resolve_dropped(ResolveTaskMetadata::from_task(&task), start);
                 return;
             }
@@ -239,14 +237,13 @@ impl ResolverShared {
         self: Arc<Self>,
         task: ResolveTxnFileLocksTask,
         admission_permit: OwnedSemaphorePermit,
-        mut attempt_guard: rfstore::store::TxnFileLockResolveGuard,
+        attempt_guard: rfstore::store::TxnFileLockResolveGuard,
     ) -> Result<usize> {
         let region_id = task.region_id;
         let executor = self.resolve_executor().await?;
         self.on_wait_for_limiter(region_id);
         let permit = self.limiter.acquire().await?;
-        self.before_mark_started(region_id);
-        attempt_guard.mark_started();
+        self.before_task_start(region_id);
 
         let _attempt_guard = attempt_guard;
         let _admission_permit = admission_permit;
@@ -301,14 +298,14 @@ impl ResolverShared {
     fn on_wait_for_limiter(&self, _region_id: u64) {}
 
     #[cfg(test)]
-    fn before_mark_started(&self, region_id: u64) {
-        if let Some(before_mark_started) = self.test_hooks.before_mark_started.clone() {
-            before_mark_started(region_id);
+    fn before_task_start(&self, region_id: u64) {
+        if let Some(before_task_start) = self.test_hooks.before_task_start.clone() {
+            before_task_start(region_id);
         }
     }
 
     #[cfg(not(test))]
-    fn before_mark_started(&self, _region_id: u64) {}
+    fn before_task_start(&self, _region_id: u64) {}
 }
 
 impl ResolveExecutor {
@@ -360,7 +357,6 @@ fn record_resolve_completion(metadata: ResolveTaskMetadata, start: Instant, live
         warn!(
             "{} active resolve txn file locks completed with live locks",
             metadata.tag;
-            "source" => metadata.source.as_str(),
             "total_locks" => metadata.total_locks,
             "resolved_locks" => resolved_locks,
             "live_locks" => live_locks,
@@ -369,7 +365,6 @@ fn record_resolve_completion(metadata: ResolveTaskMetadata, start: Instant, live
         );
     } else {
         info!("{} active resolve txn file locks completed", metadata.tag;
-            "source" => metadata.source.as_str(),
             "total_locks" => metadata.total_locks,
             "resolved_locks" => resolved_locks,
             "live_locks" => live_locks,
@@ -388,7 +383,6 @@ where
         .with_label_values(&["error"])
         .inc_by(metadata.total_locks as u64);
     error!("{} active resolve txn file locks failed", metadata.tag;
-        "source" => metadata.source.as_str(),
         "total_locks" => metadata.total_locks,
         "min_age_ms" => metadata.min_age_ms,
         "max_age_ms" => metadata.max_age_ms,
@@ -404,7 +398,6 @@ fn record_resolve_dropped(metadata: ResolveTaskMetadata, start: Instant) {
     warn!(
         "{} active resolve txn file locks dropped before start because admission is full",
         metadata.tag;
-        "source" => metadata.source.as_str(),
         "total_locks" => metadata.total_locks,
         "min_age_ms" => metadata.min_age_ms,
         "max_age_ms" => metadata.max_age_ms,
@@ -421,7 +414,6 @@ fn record_resolve_panic(
         .with_label_values(&["panic"])
         .inc_by(metadata.total_locks as u64);
     error!("{} active resolve txn file locks panicked", metadata.tag;
-        "source" => metadata.source.as_str(),
         "total_locks" => metadata.total_locks,
         "min_age_ms" => metadata.min_age_ms,
         "max_age_ms" => metadata.max_age_ms,
@@ -535,7 +527,6 @@ mod tests {
         ResolveTxnFileLocksTask {
             tag: Default::default(),
             region_id,
-            source: ResolveSource::SplitCheckTick,
             locks: vec![lock],
         }
     }
@@ -561,15 +552,9 @@ mod tests {
         )
     }
 
-    fn schedule_task(
-        scheduler: &TxnFileLockResolveScheduler,
-        region_id: u64,
-        rate_limit: StdDuration,
-    ) {
+    fn schedule_task(scheduler: &TxnFileLockResolveScheduler, region_id: u64) {
         assert_eq!(
-            scheduler
-                .schedule(build_task(region_id), rate_limit)
-                .unwrap(),
+            scheduler.schedule(build_task(region_id)).unwrap(),
             rfstore::store::ResolveScheduleOutcome::Scheduled
         );
     }
@@ -591,7 +576,7 @@ mod tests {
         }));
 
         let task = build_task(1);
-        schedule_task(&scheduler, task.region_id, StdDuration::from_millis(50));
+        schedule_task(&scheduler, task.region_id);
         let error_before = TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
             .with_label_values(&["error"])
             .get();
@@ -610,13 +595,12 @@ mod tests {
     }
 
     #[test]
-    fn test_cooldown_starts_after_spawned_future_completes() {
+    fn test_successful_completion_returns_region_to_ready() {
         let _guard = test_guard();
         let (raw_scheduler, _receiver) = dummy_scheduler();
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
         let limiter = TxnFileLockResolveLimiter::new(1);
         let mut runner = build_runner(scheduler.clone(), limiter);
-        let rate_limit = StdDuration::from_millis(50);
 
         let (started_tx, started_rx) = mpsc::channel::<u64>();
         let (finish_tx, finish_rx) = oneshot::channel::<()>();
@@ -634,17 +618,14 @@ mod tests {
         }));
 
         let task = build_task(2);
-        schedule_task(&scheduler, task.region_id, rate_limit);
+        schedule_task(&scheduler, task.region_id);
         runner.run(task);
         wait_for_region_signal(&started_rx, 2, StdDuration::from_secs(1));
         assert_eq!(scheduler.check(2), ResolveScheduleCheck::Inflight);
 
         finish_tx.send(()).unwrap();
         wait_until(StdDuration::from_secs(1), || {
-            matches!(
-                scheduler.check(2),
-                ResolveScheduleCheck::RateLimited { remaining } if remaining > StdDuration::ZERO
-            )
+            scheduler.check(2) == ResolveScheduleCheck::Ready
         });
     }
 
@@ -660,7 +641,6 @@ mod tests {
         let limiter = TxnFileLockResolveLimiter::new(1);
         let mut runner =
             build_runner_with_admission(scheduler.clone(), limiter, admission_capacity);
-        let rate_limit = StdDuration::from_secs(5);
 
         let (started_tx, started_rx) = mpsc::channel::<u64>();
         let (waiting_tx, waiting_rx) = mpsc::channel::<u64>();
@@ -686,9 +666,9 @@ mod tests {
         }));
         assert!(worker.start(runner));
 
-        schedule_task(&scheduler, 3, rate_limit);
+        schedule_task(&scheduler, 3);
         wait_for_region_signal(&started_rx, 3, StdDuration::from_secs(1));
-        schedule_task(&scheduler, 4, rate_limit);
+        schedule_task(&scheduler, 4);
         wait_for_region_signal(&waiting_rx, 4, StdDuration::from_secs(1));
 
         let (stopped_tx, stopped_rx) = mpsc::channel();
@@ -702,10 +682,7 @@ mod tests {
         assert!(stop_elapsed <= max_stop_time);
 
         wait_until(StdDuration::from_secs(1), || {
-            matches!(
-                scheduler.check(3),
-                ResolveScheduleCheck::RateLimited { remaining } if remaining > StdDuration::ZERO
-            )
+            scheduler.check(3) == ResolveScheduleCheck::Ready
         });
         wait_until(StdDuration::from_secs(1), || {
             scheduler.check(4) == ResolveScheduleCheck::Ready
@@ -715,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn test_shutdown_before_mark_started_returns_region_to_ready() {
+    fn test_shutdown_before_task_start_returns_region_to_ready() {
         let _guard = test_guard();
         let (raw_scheduler, _receiver) = dummy_scheduler();
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
@@ -737,7 +714,7 @@ mod tests {
             })
         }));
 
-        schedule_task(&scheduler, 5, StdDuration::from_secs(5));
+        schedule_task(&scheduler, 5);
         runner.run(build_task(5));
         wait_for_region_signal(&init_started_rx, 5, StdDuration::from_secs(1));
         <TxnFileLockResolverRunner as Runnable>::shutdown(&mut runner);
@@ -750,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn test_started_task_shutdown_enters_cooldown() {
+    fn test_started_task_shutdown_returns_region_to_ready() {
         let _guard = test_guard();
         let (raw_scheduler, _receiver) = dummy_scheduler();
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
@@ -772,16 +749,13 @@ mod tests {
             })
         }));
 
-        schedule_task(&scheduler, 6, StdDuration::from_secs(5));
+        schedule_task(&scheduler, 6);
         runner.run(build_task(6));
         wait_for_region_signal(&started_rx, 6, StdDuration::from_secs(1));
         <TxnFileLockResolverRunner as Runnable>::shutdown(&mut runner);
 
         wait_until(StdDuration::from_secs(1), || {
-            matches!(
-                scheduler.check(6),
-                ResolveScheduleCheck::RateLimited { remaining } if remaining > StdDuration::ZERO
-            )
+            scheduler.check(6) == ResolveScheduleCheck::Ready
         });
 
         drop(finish_tx);
@@ -819,10 +793,10 @@ mod tests {
             }
         }));
 
-        schedule_task(&scheduler, 7, StdDuration::from_secs(5));
+        schedule_task(&scheduler, 7);
         runner.run(build_task(7));
         wait_for_region_signal(&started_rx, 7, StdDuration::from_secs(1));
-        schedule_task(&scheduler, 8, StdDuration::from_secs(5));
+        schedule_task(&scheduler, 8);
         runner.run(build_task(8));
         wait_for_region_signal(&waiting_rx, 8, StdDuration::from_secs(1));
         assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), baseline + 1);
@@ -832,10 +806,7 @@ mod tests {
             TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get() == baseline
         });
         wait_until(StdDuration::from_secs(1), || {
-            matches!(
-                scheduler.check(7),
-                ResolveScheduleCheck::RateLimited { remaining } if remaining > StdDuration::ZERO
-            )
+            scheduler.check(7) == ResolveScheduleCheck::Ready
         });
         wait_until(StdDuration::from_secs(1), || {
             scheduler.check(8) == ResolveScheduleCheck::Ready
@@ -880,7 +851,7 @@ mod tests {
             })
         }));
 
-        schedule_task(&scheduler, 9, StdDuration::from_secs(5));
+        schedule_task(&scheduler, 9);
         runner.run(build_task(9));
         wait_until(StdDuration::from_secs(1), || {
             scheduler.check(9) == ResolveScheduleCheck::Ready
@@ -892,7 +863,7 @@ mod tests {
             error_before + 1
         );
 
-        schedule_task(&scheduler, 10, StdDuration::ZERO);
+        schedule_task(&scheduler, 10);
         runner.run(build_task(10));
         wait_for_region_signal(&started_rx, 10, StdDuration::from_secs(1));
         wait_until(StdDuration::from_secs(1), || {
@@ -930,12 +901,12 @@ mod tests {
             })
         }));
 
-        schedule_task(&scheduler, 11, StdDuration::from_secs(5));
+        schedule_task(&scheduler, 11);
         runner.run(build_task(11));
         wait_for_region_signal(&started_rx, 11, StdDuration::from_secs(1));
         assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), baseline + 1);
 
-        schedule_task(&scheduler, 12, StdDuration::from_secs(5));
+        schedule_task(&scheduler, 12);
         let run_start = std::time::Instant::now();
         runner.run(build_task(12));
         assert!(run_start.elapsed() < StdDuration::from_millis(500));
@@ -956,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn test_panic_in_spawned_task_counts_panic_and_enters_cooldown() {
+    fn test_panic_in_spawned_task_counts_panic_and_returns_region_to_ready() {
         let _guard = test_guard();
         let (raw_scheduler, _receiver) = dummy_scheduler();
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
@@ -974,14 +945,11 @@ mod tests {
             })
         }));
 
-        schedule_task(&scheduler, 13, StdDuration::from_millis(50));
+        schedule_task(&scheduler, 13);
         runner.run(build_task(13));
 
         wait_until(StdDuration::from_secs(1), || {
-            matches!(
-                scheduler.check(13),
-                ResolveScheduleCheck::RateLimited { remaining } if remaining > StdDuration::ZERO
-            )
+            scheduler.check(13) == ResolveScheduleCheck::Ready
         });
         assert_eq!(
             TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
@@ -1000,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn test_panic_before_mark_started_counts_panic_and_skips_cooldown() {
+    fn test_panic_before_task_start_counts_panic_and_returns_region_to_ready() {
         let _guard = test_guard();
         let (raw_scheduler, _receiver) = dummy_scheduler();
         let scheduler = TxnFileLockResolveScheduler::new(raw_scheduler);
@@ -1011,12 +979,12 @@ mod tests {
             .get();
 
         runner.test_hooks_mut().resolve_task = Some(Arc::new(|_task| Box::pin(async { Ok(0) })));
-        runner.test_hooks_mut().before_mark_started = Some(Arc::new(|region_id| {
+        runner.test_hooks_mut().before_task_start = Some(Arc::new(|region_id| {
             let _ = region_id;
             panic!("resolve task panic before start");
         }));
 
-        schedule_task(&scheduler, 14, StdDuration::from_secs(5));
+        schedule_task(&scheduler, 14);
         runner.run(build_task(14));
 
         wait_until(StdDuration::from_secs(1), || {

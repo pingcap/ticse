@@ -199,29 +199,4 @@ mod tests {
 
         apply_pool.shutdown();
     }
-
-    #[test]
-    fn test_dispatch_updates_nested_active_resolve_rate_limit_without_touching_limiter() {
-        let (mut manager, limiter, apply_pool) = build_manager(3);
-        let mut active_resolve_change = ConfigChange::new();
-        active_resolve_change.insert(
-            "rate_limit".to_owned(),
-            ConfigValue::Duration(ReadableDuration::secs(15).as_millis()),
-        );
-        let mut change = ConfigChange::new();
-        change.insert(
-            "txn_file_lock_active_resolve".to_owned(),
-            ConfigValue::Module(active_resolve_change),
-        );
-
-        manager.dispatch(change).unwrap();
-
-        assert_eq!(
-            manager.get_config().txn_file_lock_active_resolve.rate_limit,
-            ReadableDuration::secs(15)
-        );
-        assert_eq!(limiter.configured_limit(), 3);
-
-        apply_pool.shutdown();
-    }
 }

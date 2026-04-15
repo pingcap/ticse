@@ -19,7 +19,7 @@ pub use self::{
     schema::{SchemaRunner, SchemaTask},
     split_validator::SplitValidator,
     txn_file_lock_resolve::{
-        ResolveScheduleCheck, ResolveScheduleOutcome, ResolveSource, ResolveTxnFileLocksTask,
+        ResolveScheduleCheck, ResolveScheduleOutcome, ResolveTxnFileLocksTask,
         TxnFileLockResolveGuard, TxnFileLockResolveLimiter, TxnFileLockResolvePermit,
         TxnFileLockResolveScheduler,
     },

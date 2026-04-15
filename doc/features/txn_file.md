@@ -39,10 +39,12 @@ During preprocess, `ShardMeta` will trace alive transactions (neither committed 
 
 Alive transactions are kept in [`ShardMeta::txn_file_locks`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/kvengine/src/meta.rs#L42), and persisted by property [`TXN_FILE_LOCKS`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/kvengine/src/shard.rs#L119).
 For every live txn-file lock keyed by `start_ts`, `ShardMeta::txn_file_locks` must keep the latest applied `lock_val_prefix`. Heartbeat and `check_txn_status` updates therefore overwrite the previous prefix so split checks and active resolve reconstruct the current TTL and `min_commit_ts`.
-Leader split-check ticks proactively schedule active resolve for old-enough
+Leader maintenance ticks proactively schedule active resolve for old-enough
 txn-file locks from this metadata, using the preprocessed region start key only
 for region routing. Split request paths themselves still reject immediately and
-do not enqueue background resolve work.
+do not enqueue background resolve work. There is no per-region cooldown after a
+finished attempt; retries are paced by `maintenance_tick_interval` plus the
+existing worker/admission/concurrency limits.
 
 After preprocessed, the `TxnFileRef` will be prepared (see [`Applier::handle_prepare_txn_file`](https://github.com/tidbcloud/cloud-storage-engine/blob/32a1e0037a7da11604ec4dfeba5f434f58d902bb/components/rfstore/src/store/apply.rs#L1623)) and ready for applying.
 

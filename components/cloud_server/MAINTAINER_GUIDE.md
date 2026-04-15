@@ -580,7 +580,7 @@ Design note.
 - The custom request carries a `TxnFileRef`, not the file content.
 - The actual file data is stored in DFS and loaded by kvengine.
 - cloud_server also starts a dedicated `txn-file-lock-resolve-worker` for
-  split-check-tick-triggered active resolution of old txn-file locks.
+  maintenance-tick-triggered active resolution of old txn-file locks.
 - That worker owns a small multi-thread tokio runtime plus a single shared
   `tikv_client::TransactionClient` cache built lazily in `api_v2_no_prefix`
   mode from PD endpoints plus `SecurityConfig`.
@@ -590,18 +590,16 @@ Design note.
   capacity, bounds how many spawned attempts may live in the runtime at once.
   If admission is full, the task is dropped before start, the region returns to
   `Ready`, and a distinct load-shedding metric is recorded.
-- rfstore now keeps per-region scheduler state with both `Inflight` and
-  `CoolingDown` entries. cloud_server receives tasks only after rfstore has
-  already done the authoritative per-region schedule decision.
-- The resolver creates an attempt guard before `runtime.spawn`. The spawned
-  future marks that guard as started only after async client initialization and
-  limiter acquisition both succeed.
+- rfstore now keeps only per-region `Inflight` scheduler state. cloud_server
+  receives tasks only after rfstore has already done the authoritative
+  per-region schedule decision.
+- The resolver creates an attempt guard before `runtime.spawn` and keeps that
+  guard alive for the entire async attempt.
 - If startup, admission overflow, client initialization, limiter acquisition,
-  or runtime shutdown prevents the future from reaching `mark_started`, the
-  pending guard cancels the region immediately and no cooldown is recorded.
-- If the future started, dropping the guard completes the region and lets
-  rfstore enter cooldown using the rate limit captured when the task was
-  scheduled.
+  or runtime shutdown prevents the future from completing normally, dropping the
+  guard returns the region to `Ready` immediately.
+- There is no post-attempt cooldown; retries are paced by later maintenance
+  ticks plus the existing worker/admission/concurrency bounds.
 - It resolves locks through the normal online `resolve_locks` path, so region
   routing comes from each lock key instead of the original region id.
 

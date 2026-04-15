@@ -227,7 +227,7 @@ lazy_static! {
         register_int_counter_vec!(
             "tikv_rfstore_txn_file_active_resolve_schedule_total",
             "Total number of active txn-file lock resolve scheduling outcomes",
-            &["source", "result"]
+            &["result"]
         )
         .unwrap();
 

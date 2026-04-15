@@ -43,9 +43,6 @@ pub struct TxnFileLockActiveResolveConfig {
     /// Maximum concurrent active-resolve tasks on this store.
     /// Must be `>= 1`.
     pub concurrency: usize,
-    /// Minimum interval between completed resolve attempts for the same region.
-    /// `0` disables cooldown.
-    pub rate_limit: ReadableDuration,
 }
 
 impl Default for TxnFileLockActiveResolveConfig {
@@ -53,7 +50,6 @@ impl Default for TxnFileLockActiveResolveConfig {
         Self {
             threshold: ReadableDuration::secs(30),
             concurrency: 4,
-            rate_limit: ReadableDuration::secs(10),
         }
     }
 }

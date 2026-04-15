@@ -158,13 +158,10 @@ fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     let empty_task = ResolveTxnFileLocksTask {
         tag: PeerTag::default(),
         region_id,
-        source: ResolveSource::SplitCheckTick,
         locks: Vec::new(),
     };
     assert_eq!(
-        resolve_scheduler
-            .schedule(empty_task, Duration::from_secs(1))
-            .unwrap(),
+        resolve_scheduler.schedule(empty_task).unwrap(),
         ResolveScheduleOutcome::Empty
     );
     assert!(!resolve_scheduler.is_inflight(region_id));
@@ -179,13 +176,10 @@ fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     let non_empty_task = ResolveTxnFileLocksTask {
         tag: PeerTag::default(),
         region_id,
-        source: ResolveSource::SplitCheckTick,
         locks: vec![lock],
     };
     assert_eq!(
-        resolve_scheduler
-            .schedule(non_empty_task, Duration::from_secs(1))
-            .unwrap(),
+        resolve_scheduler.schedule(non_empty_task).unwrap(),
         ResolveScheduleOutcome::Scheduled
     );
     assert!(resolve_scheduler.is_inflight(region_id));
@@ -194,7 +188,7 @@ fn test_txn_file_lock_resolve_scheduler_rejects_empty_task() {
     assert_eq!(task.region_id, region_id);
     assert_eq!(task.locks.len(), 1);
 
-    resolve_scheduler.cancel(region_id);
+    resolve_scheduler.clear(region_id);
 }
 
 #[test]
@@ -744,13 +738,13 @@ fn test_half_split_region() {
 }
 
 #[test]
-fn test_split_check_tick_active_resolve_schedules_only_old_locks_and_uses_region_start_key() {
+fn test_maintenance_tick_active_resolve_schedules_only_old_locks_and_uses_region_start_key() {
     test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
-    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+    raft_ctx.cfg.maintenance_tick_interval = ReadableDuration::secs(1);
     fsm.peer.raft_group.raft.state = Leader;
     let mut region = fsm.peer.region().clone();
     region.set_start_key(encode_bytes(b"tick-start"));
@@ -774,24 +768,23 @@ fn test_split_check_tick_active_resolve_schedules_only_old_locks_and_uses_region
         .unwrap()
         .unwrap();
     assert_eq!(task.region_id, region.get_id());
-    assert_eq!(task.source, ResolveSource::SplitCheckTick);
     assert_eq!(task.locks.len(), 1);
     assert_eq!(task.locks[0].get_key(), b"tick-start");
     assert_eq!(task.locks[0].get_lock_version(), old_start_ts.into_inner());
-    resolve_scheduler.cancel(region.get_id());
+    resolve_scheduler.clear(region.get_id());
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
 
 #[test]
-fn test_split_check_tick_active_resolve_runs_before_import_mode_and_supports_empty_start_key() {
+fn test_maintenance_tick_active_resolve_runs_in_import_mode_and_supports_empty_start_key() {
     test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
-    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+    raft_ctx.cfg.maintenance_tick_interval = ReadableDuration::secs(1);
 
     fsm.peer.raft_group.raft.state = Leader;
     let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
@@ -811,10 +804,9 @@ fn test_split_check_tick_active_resolve_runs_before_import_mode_and_supports_emp
         .unwrap()
         .unwrap();
     assert_eq!(task.region_id, fsm.peer.region().get_id());
-    assert_eq!(task.source, ResolveSource::SplitCheckTick);
     assert_eq!(task.locks.len(), 1);
     assert!(task.locks[0].get_key().is_empty());
-    resolve_scheduler.cancel(fsm.peer.region().get_id());
+    resolve_scheduler.clear(fsm.peer.region().get_id());
     raft_ctx.global.importer.enter_normal_mode().unwrap();
 
     set_properties(Some(GroupProperties::default()));
@@ -822,13 +814,13 @@ fn test_split_check_tick_active_resolve_runs_before_import_mode_and_supports_emp
 }
 
 #[test]
-fn test_split_check_tick_active_resolve_skips_without_eligible_work() {
+fn test_maintenance_tick_active_resolve_skips_without_eligible_work() {
     test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (_resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
-    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+    raft_ctx.cfg.maintenance_tick_interval = ReadableDuration::secs(1);
 
     fsm.peer.raft_group.raft.state = Leader;
     start_peer(&mut fsm, &mut raft_ctx);
@@ -879,14 +871,13 @@ fn test_split_check_tick_active_resolve_skips_without_eligible_work() {
 }
 
 #[test]
-fn test_split_check_tick_active_resolve_respects_cooldown() {
+fn test_maintenance_tick_active_resolve_retries_after_region_returns_to_ready() {
     test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
-    raft_ctx.cfg.txn_file_lock_active_resolve.rate_limit = ReadableDuration::millis(100);
-    raft_ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+    raft_ctx.cfg.maintenance_tick_interval = ReadableDuration::secs(1);
 
     fsm.peer.raft_group.raft.state = Leader;
     let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
@@ -905,31 +896,62 @@ fn test_split_check_tick_active_resolve_respects_cooldown() {
         .unwrap()
         .unwrap();
     assert_eq!(first_task.region_id, region.get_id());
-    assert_eq!(first_task.source, ResolveSource::SplitCheckTick);
 
-    let mut guard = resolve_scheduler.attempt_guard(region.get_id());
-    guard.mark_started();
-    drop(guard);
-    assert!(matches!(
-        resolve_scheduler.check(region.get_id()),
-        ResolveScheduleCheck::RateLimited { remaining } if remaining > Duration::ZERO
-    ));
-
+    let guard = resolve_scheduler.attempt_guard(region.get_id());
     tick_peer(&mut fsm, &mut raft_ctx);
     assert!(matches!(
         resolve_receiver.recv_timeout(Duration::from_millis(50)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     ));
 
-    thread::sleep(Duration::from_millis(120));
+    drop(guard);
+    assert_eq!(
+        resolve_scheduler.check(region.get_id()),
+        ResolveScheduleCheck::Ready
+    );
+
     tick_peer(&mut fsm, &mut raft_ctx);
     let second_task = resolve_receiver
         .recv_timeout(TASK_RECV_TIMEOUT)
         .unwrap()
         .unwrap();
     assert_eq!(second_task.region_id, region.get_id());
-    assert_eq!(second_task.source, ResolveSource::SplitCheckTick);
-    resolve_scheduler.cancel(region.get_id());
+    resolve_scheduler.clear(region.get_id());
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_follower_maintenance_tick_still_emits_apply_maintenance_without_active_resolve() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (_resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
+    let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
+    raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(1);
+    raft_ctx.cfg.maintenance_tick_interval = ReadableDuration::secs(1);
+
+    fsm.peer.raft_group.raft.state = Follower;
+    let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
+    set_txn_file_lock(
+        &mut fsm,
+        &base_meta,
+        old_start_ts,
+        make_txn_file_lock(old_start_ts),
+    );
+
+    start_peer(&mut fsm, &mut raft_ctx);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    assert!(matches!(
+        resolve_receiver.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert_eq!(raft_ctx.apply_msgs.msgs.len(), 1);
+    assert!(matches!(
+        raft_ctx.apply_msgs.msgs.pop(),
+        Some(ApplyMsg::Maintenance { region_id }) if region_id == fsm.peer.region().get_id()
+    ));
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
