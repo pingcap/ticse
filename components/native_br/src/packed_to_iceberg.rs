@@ -2,7 +2,7 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io::Cursor, sync::Arc};
 
 use api_version::{ApiV2, KvFormat};
 use async_trait::async_trait;
@@ -15,6 +15,15 @@ use kvengine::{
     dfs::{self, Dfs, FileType, Options},
 };
 use kvenginepb::PackedBackup;
+use parquet::{
+    basic::{
+        ConvertedType as ParquetConvertedType, LogicalType as ParquetLogicalType,
+        Repetition as ParquetRepetition, Type as ParquetPhysicalType,
+    },
+    data_type::{ByteArray, ByteArrayType, Int64Type},
+    file::writer::{SerializedColumnWriter, SerializedFileWriter},
+    schema::types::Type as ParquetSchemaType,
+};
 use schema::{
     KvScanner, load_schema,
     schema::{ColumnInfo, DbInfo, TableInfo, convert_column_infos_to_tipb},
@@ -82,6 +91,7 @@ pub enum IcebergPrimitiveType {
 /// One Iceberg-facing column field derived from a TiDB table column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IcebergField {
+    pub field_id: i32,
     pub name: String,
     pub nullable: bool,
     pub data_type: IcebergPrimitiveType,
@@ -101,6 +111,21 @@ pub struct IcebergTableBatch {
     pub table_name: String,
     pub fields: Vec<IcebergField>,
     pub rows: Vec<Vec<Option<IcebergValue>>>,
+}
+
+/// One in-memory parquet data file payload built from one `IcebergTableBatch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergParquetBytes {
+    pub row_count: usize,
+    pub bytes: Bytes,
+}
+
+impl IcebergTableBatch {
+    /// Encode this batch into one parquet data file payload, ready for a later
+    /// DFS/object-store write seam.
+    pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes, String> {
+        encode_iceberg_parquet_bytes(self)
+    }
 }
 
 /// The export-facing offline snapshot context built directly from one packed
@@ -426,6 +451,12 @@ fn resolve_export_tables(
 
 fn iceberg_field_from_column(column: &ColumnInfo) -> Result<IcebergField, String> {
     Ok(IcebergField {
+        field_id: i32::try_from(column.id).map_err(|_| {
+            format!(
+                "column {} id {} does not fit in i32-backed Iceberg/Parquet field ids",
+                column.name.o, column.id
+            )
+        })?,
         name: column.name.o.clone(),
         nullable: (column.field_type.flag as u32 & FieldTypeFlag::NOT_NULL.bits()) == 0,
         data_type: iceberg_primitive_type(column)?,
@@ -491,6 +522,261 @@ fn convert_iceberg_value(
             .map_err(|e| format!("column {} expected i64-compatible text: {e}", field.name)),
         IcebergPrimitiveType::String => Ok(Some(IcebergValue::String(value))),
     }
+}
+
+fn encode_iceberg_parquet_bytes(batch: &IcebergTableBatch) -> Result<IcebergParquetBytes, String> {
+    let schema = parquet_schema_from_iceberg_fields(&batch.fields)?;
+    let mut writer = SerializedFileWriter::new(Cursor::new(Vec::new()), schema, Default::default())
+        .map_err(|e| {
+            format!(
+                "failed to create parquet writer for {}.{}: {e}",
+                batch.database_name, batch.table_name
+            )
+        })?;
+    let mut row_group_writer = writer.next_row_group().map_err(|e| {
+        format!(
+            "failed to open parquet row group for {}.{}: {e}",
+            batch.database_name, batch.table_name
+        )
+    })?;
+
+    for (field_idx, field) in batch.fields.iter().enumerate() {
+        let Some(mut column_writer) = row_group_writer
+            .next_column()
+            .map_err(|e| format!("failed to open parquet column {}: {e}", field.name))?
+        else {
+            return Err(format!(
+                "parquet schema ended before field {} at index {}",
+                field.name, field_idx
+            ));
+        };
+
+        match field.data_type {
+            IcebergPrimitiveType::Long => write_iceberg_long_parquet_column(
+                field,
+                field_idx,
+                &batch.rows,
+                &mut column_writer,
+            )?,
+            IcebergPrimitiveType::String => write_iceberg_string_parquet_column(
+                field,
+                field_idx,
+                &batch.rows,
+                &mut column_writer,
+            )?,
+        }
+        column_writer
+            .close()
+            .map_err(|e| format!("failed to close parquet column {}: {e}", field.name))?;
+    }
+
+    if row_group_writer
+        .next_column()
+        .map_err(|e| format!("failed to finish parquet row group columns: {e}"))?
+        .is_some()
+    {
+        return Err("parquet schema has more columns than the Iceberg batch".to_owned());
+    }
+    row_group_writer.close().map_err(|e| {
+        format!(
+            "failed to close parquet row group for {}.{}: {e}",
+            batch.database_name, batch.table_name
+        )
+    })?;
+
+    let buffer = writer.into_inner().map_err(|e| {
+        format!(
+            "failed to finish parquet bytes for {}.{}: {e}",
+            batch.database_name, batch.table_name
+        )
+    })?;
+    Ok(IcebergParquetBytes {
+        row_count: batch.rows.len(),
+        bytes: Bytes::from(buffer.into_inner()),
+    })
+}
+
+fn parquet_schema_from_iceberg_fields(
+    fields: &[IcebergField],
+) -> Result<Arc<ParquetSchemaType>, String> {
+    let parquet_fields = fields
+        .iter()
+        .map(parquet_type_from_iceberg_field)
+        .collect::<Result<Vec<_>, _>>()?;
+    ParquetSchemaType::group_type_builder("schema")
+        .with_fields(parquet_fields)
+        .build()
+        .map(Arc::new)
+        .map_err(|e| format!("failed to build parquet schema: {e}"))
+}
+
+fn parquet_type_from_iceberg_field(field: &IcebergField) -> Result<Arc<ParquetSchemaType>, String> {
+    let parquet_type = match field.data_type {
+        IcebergPrimitiveType::Long => {
+            ParquetSchemaType::primitive_type_builder(&field.name, ParquetPhysicalType::INT64)
+                .with_repetition(parquet_repetition(field))
+                .with_id(Some(field.field_id))
+                .build()
+        }
+        IcebergPrimitiveType::String => {
+            ParquetSchemaType::primitive_type_builder(&field.name, ParquetPhysicalType::BYTE_ARRAY)
+                .with_repetition(parquet_repetition(field))
+                .with_logical_type(Some(ParquetLogicalType::String))
+                .with_converted_type(ParquetConvertedType::UTF8)
+                .with_id(Some(field.field_id))
+                .build()
+        }
+    };
+    parquet_type.map(Arc::new).map_err(|e| {
+        format!(
+            "failed to build parquet column {} (field id {}): {e}",
+            field.name, field.field_id
+        )
+    })
+}
+
+fn parquet_repetition(field: &IcebergField) -> ParquetRepetition {
+    if field.nullable {
+        ParquetRepetition::OPTIONAL
+    } else {
+        ParquetRepetition::REQUIRED
+    }
+}
+
+fn write_iceberg_long_parquet_column(
+    field: &IcebergField,
+    field_idx: usize,
+    rows: &[Vec<Option<IcebergValue>>],
+    column_writer: &mut SerializedColumnWriter<'_>,
+) -> Result<(), String> {
+    let (values, def_levels) = collect_iceberg_long_column_values(field, field_idx, rows)?;
+    let written = column_writer
+        .typed::<Int64Type>()
+        .write_batch(&values, def_levels.as_deref(), None)
+        .map_err(|e| format!("failed to write parquet long column {}: {e}", field.name))?;
+    if written != values.len() {
+        return Err(format!(
+            "parquet writer only wrote {written} of {} long values for column {}",
+            values.len(),
+            field.name
+        ));
+    }
+    Ok(())
+}
+
+fn collect_iceberg_long_column_values(
+    field: &IcebergField,
+    field_idx: usize,
+    rows: &[Vec<Option<IcebergValue>>],
+) -> Result<(Vec<i64>, Option<Vec<i16>>), String> {
+    let mut values = Vec::with_capacity(rows.len());
+    let mut def_levels = field.nullable.then(|| Vec::with_capacity(rows.len()));
+    for (row_idx, row) in rows.iter().enumerate() {
+        match iceberg_row_value(field, field_idx, row_idx, row)? {
+            Some(IcebergValue::Long(value)) => {
+                values.push(*value);
+                if let Some(def_levels) = def_levels.as_mut() {
+                    def_levels.push(1);
+                }
+            }
+            Some(IcebergValue::String(_)) => {
+                return Err(format!(
+                    "row {row_idx} column {} expected long value for parquet encoding",
+                    field.name
+                ));
+            }
+            None if field.nullable => {
+                def_levels
+                    .as_mut()
+                    .expect("nullable column has def levels")
+                    .push(0);
+            }
+            None => {
+                return Err(format!(
+                    "row {row_idx} column {} is null but the Iceberg field is required",
+                    field.name
+                ));
+            }
+        }
+    }
+    Ok((values, def_levels))
+}
+
+fn write_iceberg_string_parquet_column(
+    field: &IcebergField,
+    field_idx: usize,
+    rows: &[Vec<Option<IcebergValue>>],
+    column_writer: &mut SerializedColumnWriter<'_>,
+) -> Result<(), String> {
+    let (values, def_levels) = collect_iceberg_string_column_values(field, field_idx, rows)?;
+    let written = column_writer
+        .typed::<ByteArrayType>()
+        .write_batch(&values, def_levels.as_deref(), None)
+        .map_err(|e| format!("failed to write parquet string column {}: {e}", field.name))?;
+    if written != values.len() {
+        return Err(format!(
+            "parquet writer only wrote {written} of {} string values for column {}",
+            values.len(),
+            field.name
+        ));
+    }
+    Ok(())
+}
+
+fn collect_iceberg_string_column_values(
+    field: &IcebergField,
+    field_idx: usize,
+    rows: &[Vec<Option<IcebergValue>>],
+) -> Result<(Vec<ByteArray>, Option<Vec<i16>>), String> {
+    let mut values = Vec::with_capacity(rows.len());
+    let mut def_levels = field.nullable.then(|| Vec::with_capacity(rows.len()));
+    for (row_idx, row) in rows.iter().enumerate() {
+        match iceberg_row_value(field, field_idx, row_idx, row)? {
+            Some(IcebergValue::String(value)) => {
+                values.push(ByteArray::from(value.as_str()));
+                if let Some(def_levels) = def_levels.as_mut() {
+                    def_levels.push(1);
+                }
+            }
+            Some(IcebergValue::Long(_)) => {
+                return Err(format!(
+                    "row {row_idx} column {} expected string value for parquet encoding",
+                    field.name
+                ));
+            }
+            None if field.nullable => {
+                def_levels
+                    .as_mut()
+                    .expect("nullable column has def levels")
+                    .push(0);
+            }
+            None => {
+                return Err(format!(
+                    "row {row_idx} column {} is null but the Iceberg field is required",
+                    field.name
+                ));
+            }
+        }
+    }
+    Ok((values, def_levels))
+}
+
+fn iceberg_row_value<'a>(
+    field: &IcebergField,
+    field_idx: usize,
+    row_idx: usize,
+    row: &'a [Option<IcebergValue>],
+) -> Result<Option<&'a IcebergValue>, String> {
+    row.get(field_idx)
+        .ok_or_else(|| {
+            format!(
+                "row {row_idx} has {} columns but parquet writer needs field {} at index {}",
+                row.len(),
+                field.name,
+                field_idx
+            )
+        })
+        .map(|value| value.as_ref())
 }
 
 /// Decode TiDB record KV pairs into ordered column values for export.
@@ -716,6 +1002,10 @@ mod tests {
         txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
     };
     use kvenginepb::ChangeSet;
+    use parquet::{
+        file::reader::{FileReader, SerializedFileReader},
+        record::{Field, RowAccessor},
+    };
     use schema::schema::{CiStr, FieldType, IndexColumn, IndexInfo, TableInfo};
     use tidb_query_datatype::codec::{
         Datum, datum,
@@ -953,6 +1243,37 @@ mod tests {
                     .map(|_| ())
             })
             .is_ok()
+    }
+
+    fn real_packed_meta_object_key() -> String {
+        env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
+            "backup/tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
+        })
+    }
+
+    fn real_packed_meta_dfs() -> Arc<dyn Dfs> {
+        new_dfs_from_config(DFSConfig {
+            prefix: env::var("NATIVE_BR_REAL_PACKED_META_PREFIX").unwrap_or_default(),
+            s3_endpoint: env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
+                .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
+            s3_key_id: env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_secret_key: env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_bucket: env::var("NATIVE_BR_REAL_PACKED_META_BUCKET")
+                .unwrap_or_else(|_| "juncen-native-br".to_owned()),
+            s3_region: env::var("NATIVE_BR_REAL_PACKED_META_REGION")
+                .unwrap_or_else(|_| "local".to_owned()),
+            ..Default::default()
+        })
+    }
+
+    fn real_packed_export_context() -> PackedExportContext {
+        let dfs = real_packed_meta_dfs();
+        let packed =
+            get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key())
+                .unwrap();
+        PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]))
     }
 
     fn test_index_column(offset: isize, name: &str) -> IndexColumn {
@@ -1421,11 +1742,13 @@ mod tests {
             batch.fields,
             vec![
                 IcebergField {
+                    field_id: 1,
                     name: "id".to_owned(),
                     nullable: false,
                     data_type: IcebergPrimitiveType::Long,
                 },
                 IcebergField {
+                    field_id: 2,
                     name: "name".to_owned(),
                     nullable: true,
                     data_type: IcebergPrimitiveType::String,
@@ -1446,26 +1769,7 @@ mod tests {
     fn playground_load_resolved_export_tables_from_real_packed_export_context() {
         test_util::init_log_for_test();
 
-        let object_key = env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
-            "tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
-        });
-        let dfs = new_dfs_from_config(DFSConfig {
-            prefix: env::var("NATIVE_BR_REAL_PACKED_META_PREFIX").unwrap_or_default(),
-            s3_endpoint: env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
-                .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
-            s3_key_id: env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
-                .unwrap_or_else(|_| "minioadmin".to_owned()),
-            s3_secret_key: env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
-                .unwrap_or_else(|_| "minioadmin".to_owned()),
-            s3_bucket: env::var("NATIVE_BR_REAL_PACKED_META_BUCKET")
-                .unwrap_or_else(|_| "backups".to_owned()),
-            s3_region: env::var("NATIVE_BR_REAL_PACKED_META_REGION")
-                .unwrap_or_else(|_| "local".to_owned()),
-            ..Default::default()
-        });
-        let packed = get_packed_backup_meta_by_object_key(dfs.as_ref(), &object_key).unwrap();
-        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
-
+        let ctx = real_packed_export_context();
         let dbs = block_on(load_schema(
             ctx.kv_scanner(),
             &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
@@ -1490,25 +1794,7 @@ mod tests {
     fn playground_scan_export_table_rows_from_real_packed_export_context() {
         test_util::init_log_for_test();
 
-        let object_key = env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
-            "tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
-        });
-        let dfs = new_dfs_from_config(DFSConfig {
-            prefix: env::var("NATIVE_BR_REAL_PACKED_META_PREFIX").unwrap_or_default(),
-            s3_endpoint: env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
-                .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
-            s3_key_id: env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
-                .unwrap_or_else(|_| "minioadmin".to_owned()),
-            s3_secret_key: env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
-                .unwrap_or_else(|_| "minioadmin".to_owned()),
-            s3_bucket: env::var("NATIVE_BR_REAL_PACKED_META_BUCKET")
-                .unwrap_or_else(|_| "backups".to_owned()),
-            s3_region: env::var("NATIVE_BR_REAL_PACKED_META_REGION")
-                .unwrap_or_else(|_| "local".to_owned()),
-            ..Default::default()
-        });
-        let packed = get_packed_backup_meta_by_object_key(dfs.as_ref(), &object_key).unwrap();
-        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
+        let ctx = real_packed_export_context();
         let dbs = block_on(load_schema(
             ctx.kv_scanner(),
             &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
@@ -1546,25 +1832,7 @@ mod tests {
     fn playground_build_iceberg_table_batch_from_real_packed_export_context() {
         test_util::init_log_for_test();
 
-        let object_key = env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
-            "tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
-        });
-        let dfs = new_dfs_from_config(DFSConfig {
-            prefix: env::var("NATIVE_BR_REAL_PACKED_META_PREFIX").unwrap_or_default(),
-            s3_endpoint: env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
-                .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
-            s3_key_id: env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
-                .unwrap_or_else(|_| "minioadmin".to_owned()),
-            s3_secret_key: env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
-                .unwrap_or_else(|_| "minioadmin".to_owned()),
-            s3_bucket: env::var("NATIVE_BR_REAL_PACKED_META_BUCKET")
-                .unwrap_or_else(|_| "backups".to_owned()),
-            s3_region: env::var("NATIVE_BR_REAL_PACKED_META_REGION")
-                .unwrap_or_else(|_| "local".to_owned()),
-            ..Default::default()
-        });
-        let packed = get_packed_backup_meta_by_object_key(dfs.as_ref(), &object_key).unwrap();
-        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
+        let ctx = real_packed_export_context();
         let dbs = block_on(load_schema(
             ctx.kv_scanner(),
             &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
@@ -1601,6 +1869,60 @@ mod tests {
         assert_eq!(batch.table_name, *table_name);
         assert!(!batch.fields.is_empty());
         assert!(batch.rows.iter().all(|row| row.len() == batch.fields.len()));
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_encode_iceberg_table_batch_as_parquet_bytes_from_real_packed_export_context() {
+        test_util::init_log_for_test();
+
+        let ctx = real_packed_export_context();
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter().find_map(|db| {
+                    db.tables
+                        .iter()
+                        .find(|table| table_supports_iceberg_batch(table))
+                        .map(|table| (&db.name.o, &table.name.o))
+                })
+            })
+            .unwrap();
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
+        let schema_fields = reader.metadata().file_metadata().schema().get_fields();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(batch.database_name, *database_name);
+        assert_eq!(batch.table_name, *table_name);
+        assert_eq!(
+            reader.metadata().file_metadata().num_rows(),
+            i64::try_from(parquet.row_count).unwrap()
+        );
+        assert_eq!(schema_fields.len(), batch.fields.len());
+        assert_eq!(
+            schema_fields[0].get_basic_info().id(),
+            batch.fields[0].field_id
+        );
     }
 
     #[test]
@@ -1641,11 +1963,13 @@ mod tests {
             batch.fields,
             vec![
                 IcebergField {
+                    field_id: 1,
                     name: "id".to_owned(),
                     nullable: false,
                     data_type: IcebergPrimitiveType::Long,
                 },
                 IcebergField {
+                    field_id: 2,
                     name: "name".to_owned(),
                     nullable: true,
                     data_type: IcebergPrimitiveType::String,
@@ -1659,6 +1983,54 @@ mod tests {
                 Some(IcebergValue::String("alice".to_owned())),
             ]],
         );
+    }
+
+    #[test]
+    fn playground_encode_iceberg_table_batch_as_parquet_bytes() {
+        let batch = IcebergTableBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            fields: vec![
+                IcebergField {
+                    field_id: 1,
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    field_id: 2,
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ],
+            rows: vec![
+                vec![
+                    Some(IcebergValue::Long(7)),
+                    Some(IcebergValue::String("alice".to_owned())),
+                ],
+                vec![Some(IcebergValue::Long(8)), None],
+            ],
+        };
+
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
+        let schema_fields = reader.metadata().file_metadata().schema().get_fields();
+        let mut rows = reader.get_row_iter(None).unwrap();
+        let first = rows.next().unwrap().unwrap();
+        let second = rows.next().unwrap().unwrap();
+
+        assert_eq!(parquet.row_count, 2);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
+        assert_eq!(schema_fields[0].get_basic_info().id(), 1);
+        assert_eq!(schema_fields[1].get_basic_info().id(), 2);
+        assert_eq!(first.get_long(0).unwrap(), 7);
+        assert_eq!(first.get_string(1).unwrap(), "alice");
+        assert!(matches!(
+            second.get_column_iter().nth(1).unwrap().1,
+            Field::Null
+        ));
+        assert!(rows.next().is_none());
     }
 
     #[test]
