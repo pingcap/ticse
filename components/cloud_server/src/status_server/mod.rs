@@ -122,6 +122,7 @@ const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
 // Maximum TTL when fail to get stores info from PD.
 const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
+const SNAPSHOT_CACHE_CAPABILITY_HEADER: &str = "x-cse-snapshot-cache-version";
 
 // When doing unsafe recover, add this delta to term and last_index.
 const UNSAFE_RECOVER_DELTA: u64 = 64;
@@ -708,9 +709,12 @@ impl StatusServer {
     // dump kvengine shard snapshot with start_ts
     // `start_key` and `end_key` are in the upper hex string format, e.g.
     // `7800000174800000000000007F5F`
-    // `meta_seq` and `write_seq` are used for cache validation - if they match
-    // the server's current values, a cache hit response is returned instead of
-    // snapshot data
+    // For requests with real `start_ts` (`start_ts != u64::MAX`), the response
+    // always contains all MVCC versions in memtable data and carries a capability
+    // header so the client can safely reuse it across `start_ts`. In this mode,
+    // the server still checks locks with the real `start_ts` before returning a
+    // cache hit. Legacy requests with `start_ts == u64::MAX` keep the old behavior
+    // for rolling upgrade compatibility.
     async fn dump_kvengine_snapshot(
         req: Request<Body>,
         engine: &kvengine::Engine,
@@ -736,6 +740,12 @@ impl StatusServer {
             Ok(ver) => ver,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
+        let start_ts = match u64::from_str(query_pairs.get("start_ts").unwrap()) {
+            Ok(ts) => ts,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        // TODO: this can be removed after columnar snapshot upgrade is done.
+        let for_new_snapshot_cache = start_ts != u64::MAX;
         let shard_id = match u64::from_str(last) {
             Ok(id) => id,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
@@ -774,8 +784,17 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
             }
         };
+        let make_snapshot_response =
+            |builder: hyper::http::response::Builder, body: Body| -> Response<Body> {
+                let builder = if for_new_snapshot_cache {
+                    builder.header(SNAPSHOT_CACHE_CAPABILITY_HEADER, "1")
+                } else {
+                    builder
+                };
+                builder.body(body).unwrap()
+            };
         let make_ok_response = |body: Vec<u8>| -> Response<Body> {
-            Response::builder().body(Body::from(body)).unwrap()
+            make_snapshot_response(Response::builder(), Body::from(body))
         };
         let mut delegate_resp = DelegateResponse::default();
         let mut err = res.response.take_header().take_error();
@@ -794,26 +813,27 @@ impl StatusServer {
         }
         Ok(match engine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
-                // Check cache validity if both meta_seq and write_seq are provided
-                if let (Some(client_meta_seq), Some(client_write_seq)) =
-                    (client_meta_seq, client_write_seq)
-                {
-                    let server_meta_seq = shard.get_meta_sequence();
-                    let server_write_seq = shard.get_write_sequence();
+                if !for_new_snapshot_cache {
+                    if let (Some(client_meta_seq), Some(client_write_seq)) =
+                        (client_meta_seq, client_write_seq)
+                    {
+                        let server_meta_seq = shard.get_meta_sequence();
+                        let server_write_seq = shard.get_write_sequence();
 
-                    if client_meta_seq == server_meta_seq && client_write_seq == server_write_seq {
-                        // Cache is valid, return empty response to indicate cache hit
-                        debug!(
-                            "cache hit for shard {} with meta_seq={}, write_seq={}",
-                            shard_id, server_meta_seq, server_write_seq
-                        );
-                        return Ok(Response::builder()
-                            .status(StatusCode::NOT_MODIFIED)
-                            .body(Body::empty())
-                            .unwrap());
+                        if client_meta_seq == server_meta_seq
+                            && client_write_seq == server_write_seq
+                        {
+                            debug!(
+                                "legacy cache hit for shard {} with meta_seq={}, write_seq={}",
+                                shard_id, server_meta_seq, server_write_seq
+                            );
+                            return Ok(Response::builder()
+                                .status(StatusCode::NOT_MODIFIED)
+                                .body(Body::empty())
+                                .unwrap());
+                        }
                     }
                 }
-
                 let start = Instant::now_coarse();
                 let snap_access = shard.new_snap_access();
                 let outer_start = if query_pairs.contains_key("start_key") {
@@ -842,7 +862,6 @@ impl StatusServer {
                 } else {
                     shard.outer_end.clone()
                 };
-                let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
                 let cloud_store =
@@ -857,8 +876,30 @@ impl StatusServer {
                     let body = delegate_resp.write_to_bytes().unwrap();
                     return Ok(make_ok_response(body));
                 }
+                if for_new_snapshot_cache {
+                    if let (Some(client_meta_seq), Some(client_write_seq)) =
+                        (client_meta_seq, client_write_seq)
+                    {
+                        let server_meta_seq = snap_access.get_meta_seq();
+                        let server_write_seq = snap_access.get_write_sequence();
+
+                        if client_meta_seq == server_meta_seq
+                            && client_write_seq == server_write_seq
+                        {
+                            debug!(
+                                "cache hit for shard {} with meta_seq={}, write_seq={}",
+                                shard_id, server_meta_seq, server_write_seq
+                            );
+                            return Ok(make_snapshot_response(
+                                Response::builder().status(StatusCode::NOT_MODIFIED),
+                                Body::empty(),
+                            ));
+                        }
+                    }
+                }
                 let outer_ranges = vec![(outer_start, outer_end)];
-                let mem_data = snap_access.build_mem_data(&outer_ranges, start_ts);
+                // Always build memtable data for all versions.
+                let mem_data = snap_access.build_mem_data(&outer_ranges, u64::MAX);
                 let (_, snap_data) = snap_access.marshal(&outer_ranges, false, false);
                 let mem_data_len = mem_data.len();
                 let snap_data_len = snap_data.len();
