@@ -1423,6 +1423,9 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
+        // Tests use this hook to observe ticker rescheduling independent of region
+        // state.
+        fail_point!("on_split_region_check_tick");
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
             let estimated_size = shard.get_estimated_size();
@@ -1607,6 +1610,7 @@ impl<'a> PeerMsgHandler<'a> {
     // the mem-table is and when the mem-table has been switched, so we don't
     // need to check anything, just send a message.
     fn on_maintenance_tick(&mut self) {
+        fail_point!("on_maintenance_tick");
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         // We also send the message to follower to let follower do periodic maintenance
         // task.
@@ -2250,6 +2254,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail_point!("on_pd_heartbeat_tick");
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.fsm.peer.check_peers();
         self.update_max_lag_metrics();
@@ -2504,6 +2509,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_raft_log_gc_tick(&mut self) {
+        fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         let region_id = self.region_id();
         let engines = &self.ctx.global.engines;
@@ -2695,6 +2701,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_check_long_tick(&mut self) {
+        fail_point!("on_check_long_tick");
         if self.fsm.peer.pending_remove {
             return;
         }

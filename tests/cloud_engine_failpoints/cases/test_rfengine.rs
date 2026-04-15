@@ -23,7 +23,6 @@ fn test_rfengine_recover_from_unhealthy() {
     const KEYSPACE_ID: u32 = 1;
     let s3fs_put_wal_chunks_error_fp = "s3fs_put_wal_chunks_error";
 
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t");
 
     // Create a cluster with a single store. As we use the metric
@@ -136,8 +135,6 @@ fn test_rlog_loss_from_ignored_sync_dir_error() {
     const COMPACT_BEFORE_SYNC_DIR_FP: &str = "rfengine::compact_before_sync_dir";
     const COMPACT_AFTER_MANIFEST_PERSIST_FP: &str = "rfengine::compact_after_manifest_persist";
     const SYNC_DIR_ERROR_FP: &str = "file_system::sync_dir_error";
-
-    test_util::init_log_for_test();
 
     let nodes = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {

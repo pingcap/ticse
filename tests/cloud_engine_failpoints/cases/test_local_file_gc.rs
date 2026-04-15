@@ -19,7 +19,6 @@ use test_cloud_server::{
     oss::prepare_dfs,
 };
 use test_pd_client::PdWrapper;
-use test_util::*;
 use tikv::config::TikvConfig;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 use uuid::Uuid;
@@ -67,8 +66,6 @@ fn count_files_with_ext_in_dirs(dirs: &[PathBuf], ext: &str) -> usize {
 // been applied to the kvengine yet.
 #[test]
 fn test_no_mistakenly_delete_pending_flushed_files() {
-    init_log_for_test();
-
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         // Set a short GC timeout and tick interval to trigger the GC procedure faster
@@ -106,8 +103,6 @@ fn test_no_mistakenly_delete_pending_flushed_files() {
 // files.
 #[test]
 fn test_no_mistakenly_delete_files_when_region_split() {
-    init_log_for_test();
-
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         // Set a short GC timeout and tick interval to trigger the GC procedure faster
@@ -154,8 +149,6 @@ fn test_no_mistakenly_delete_files_when_region_split() {
 
 #[test]
 fn test_gc_collects_leaked_blob_file() {
-    init_log_for_test();
-
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
@@ -192,8 +185,6 @@ fn test_gc_collects_leaked_blob_file() {
 // but not yet applied.
 #[test]
 fn test_no_mistakenly_delete_txn_files() {
-    init_log_for_test();
-
     const KEYSPACE_ID: u32 = 10;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
@@ -268,8 +259,6 @@ fn test_no_mistakenly_delete_txn_files() {
 // files.
 #[test]
 fn test_no_mistakenly_delete_txn_files_when_region_split() {
-    init_log_for_test();
-
     const KEYSPACE_ID: u32 = 10;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
@@ -375,8 +364,6 @@ fn test_no_mistakenly_delete_txn_files_when_region_split() {
 // kvengine's metadata through successful shard meta persistence and apply.
 #[test]
 fn test_no_mistakenly_delete_files_when_node_restart() {
-    init_log_for_test();
-
     let node_id = alloc_node_id();
     let mut cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         // Set a short GC timeout and tick interval to trigger the GC procedure faster
@@ -434,8 +421,6 @@ fn test_no_mistakenly_delete_files_when_node_restart() {
 // re-downloading the files during preprocess.
 #[test]
 fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard_meta() {
-    init_log_for_test();
-
     const KEYSPACE_ID: u32 = 10;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
@@ -546,8 +531,6 @@ fn test_no_mistakenly_delete_files_when_node_restart_and_failed_to_persist_shard
 // memory leaks in unapplied_pending_files.
 #[test]
 fn test_no_pending_files_leak_when_abort_change_set_apply() {
-    init_log_for_test();
-
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         // Set a small write buffer size to trigger flush faster
@@ -581,8 +564,6 @@ fn test_no_pending_files_leak_when_abort_change_set_apply() {
 // apply process, thus preventing memory leaks in unapplied_pending_files.
 #[test]
 fn test_no_pending_files_leak_when_abort_txn_file_apply() {
-    init_log_for_test();
-
     const KEYSPACE_ID: u32 = 10;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
@@ -645,7 +626,6 @@ fn test_no_pending_files_leak_when_abort_txn_file_apply() {
 // T3: resume GC; it should handle NotFound and continue processing.
 #[test]
 fn test_gc_tmp_file_metadata_race() {
-    init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(50);
@@ -696,7 +676,6 @@ fn test_gc_tmp_file_metadata_race() {
 // T3: resume GC; it should handle NotFound and continue processing.
 #[test]
 fn test_gc_tmp_file_remove_race() {
-    init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(50);
@@ -747,7 +726,6 @@ fn test_gc_tmp_file_remove_race() {
 // T3: resume GC; it should handle NotFound and continue processing.
 #[test]
 fn test_gc_txn_tmp_metadata_race() {
-    init_log_for_test();
     const KEYSPACE_ID: u32 = 10;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
@@ -824,7 +802,6 @@ fn test_gc_txn_tmp_metadata_race() {
 // T3: resume GC; it should handle NotFound and continue processing.
 #[test]
 fn test_gc_txn_tmp_remove_race() {
-    init_log_for_test();
     const KEYSPACE_ID: u32 = 10;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
@@ -903,7 +880,6 @@ fn test_gc_txn_tmp_remove_race() {
 // T3: resume GC; it should handle NotFound and continue processing.
 #[test]
 fn test_gc_importer_file_metadata_race() {
-    init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
@@ -959,7 +935,6 @@ fn test_gc_importer_file_metadata_race() {
 // T3: resume GC; delete_file should handle NotFound and continue processing.
 #[test]
 fn test_gc_importer_file_remove_race() {
-    init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = test_cloud_server::ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
