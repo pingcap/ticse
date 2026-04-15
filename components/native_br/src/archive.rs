@@ -723,22 +723,39 @@ pub fn get_cluster_backup_file_and_meta(
     Ok((data, cluster_backup))
 }
 
-pub fn get_packed_backup_meta(dfs: &dyn Dfs, name: String) -> dfs::Result<PackedBackup> {
-    let key = packed_backup_prefixed(&dfs.get_prefix(), &name);
-    let runtime = dfs.get_runtime();
-    let data = runtime.block_on(dfs.get_object(
-        key.clone(),
-        name,
-        engine_traits::GetObjectOptions::default(),
-    ))?;
+fn decode_packed_backup_meta(data: &[u8], source: &str) -> dfs::Result<PackedBackup> {
     let mut packed_backup = PackedBackup::default();
-    packed_backup.merge_from_bytes(&data).map_err(|e| {
+    packed_backup.merge_from_bytes(data).map_err(|e| {
         dfs::Error::Other(format!(
             "Incorrect packed backup data from s3 {}, err {}",
-            key, e
+            source, e
         ))
     })?;
     Ok(packed_backup)
+}
+
+/// Load a packed backup proto from one exact object key inside the configured
+/// DFS bucket.
+///
+/// Unlike [`get_packed_backup_meta`], this helper does not rewrite the key
+/// under `packed_backup/`; callers pass the object key exactly as stored in the
+/// bucket.
+pub fn get_packed_backup_meta_by_object_key(
+    dfs: &dyn Dfs,
+    object_key: &str,
+) -> dfs::Result<PackedBackup> {
+    let runtime = dfs.get_runtime();
+    let data = runtime.block_on(dfs.get_object(
+        object_key.to_owned(),
+        object_key.to_owned(),
+        GetObjectOptions::default(),
+    ))?;
+    decode_packed_backup_meta(&data, object_key)
+}
+
+pub fn get_packed_backup_meta(dfs: &dyn Dfs, name: String) -> dfs::Result<PackedBackup> {
+    let key = packed_backup_prefixed(&dfs.get_prefix(), &name);
+    get_packed_backup_meta_by_object_key(dfs, &key)
 }
 
 pub async fn get_all_archive_index_paths(
@@ -1784,7 +1801,7 @@ pub fn parse_index_date(index_key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Read};
+    use std::{env, fs, io::Read};
 
     use bytes::Bytes;
     use protobuf::Message;
@@ -1792,6 +1809,68 @@ mod tests {
     use test_cloud_server::oss::prepare_dfs;
 
     use super::*;
+
+    #[test]
+    fn get_packed_backup_meta_by_object_key_reads_exact_key() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_exact_packed_meta_key_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let object_key = "tpcc300/7628844331459966093/_meta/20261504/070237.meta";
+        let mut packed = PackedBackup::new();
+        packed.set_cluster_id(42);
+        packed.set_backup_ts(99);
+        packed.set_keyspace_id(7);
+        packed.set_keyspace_name("tpcc300".to_owned());
+
+        dfs.get_runtime()
+            .block_on(dfs.put_object(
+                object_key.to_owned(),
+                Bytes::from(packed.write_to_bytes().unwrap()),
+                object_key.to_owned(),
+            ))
+            .unwrap();
+
+        let loaded = get_packed_backup_meta_by_object_key(dfs.as_ref(), object_key).unwrap();
+
+        assert_eq!(loaded.cluster_id, 42);
+        assert_eq!(loaded.backup_ts, 99);
+        assert_eq!(loaded.keyspace_id, 7);
+        assert_eq!(loaded.keyspace_name, "tpcc300");
+        oss.shutdown();
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_load_real_packed_backup_from_object_key() {
+        test_util::init_log_for_test();
+
+        let object_key = env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
+            "tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
+        });
+        let dfs = new_dfs_from_config(DFSConfig {
+            prefix: env::var("NATIVE_BR_REAL_PACKED_META_PREFIX").unwrap_or_default(),
+            s3_endpoint: env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
+                .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
+            s3_key_id: env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_secret_key: env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_bucket: env::var("NATIVE_BR_REAL_PACKED_META_BUCKET")
+                .unwrap_or_else(|_| "backups".to_owned()),
+            s3_region: env::var("NATIVE_BR_REAL_PACKED_META_REGION")
+                .unwrap_or_else(|_| "local".to_owned()),
+            ..Default::default()
+        });
+
+        let packed = get_packed_backup_meta_by_object_key(dfs.as_ref(), &object_key).unwrap();
+
+        assert!(packed.cluster_id > 0);
+        assert!(packed.backup_ts > 0);
+        assert!(packed.keyspace_id > 0);
+        assert!(!packed.keyspace_name.is_empty());
+        assert!(!packed.shards.is_empty());
+    }
 
     #[test]
     fn test_archive_writer() {

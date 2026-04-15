@@ -16,6 +16,9 @@ TiDB 复合主键之 handle；其 datum 序列并不在 row value 中，而编�
 Iceberg Warehouse
 Iceberg 表之根目录；其下含 data files 与 metadata files。本题终局须以 `kvengine::dfs` 所代表之 DFS 为其承载，而非止于本地 filesystem。
 
+Object Key
+S3/MinIO bucket 内对象之相对路径。若 DFS 已定 bucket，则可以此 key 直取 packed meta，而不必再经过 `packed_backup/` 之命名约定。
+
 Export Library Seam
 供 CLI、后台任务、或他种调用方共用之导出入口。此题终局之表面，应是 library seam，而非仅 `cse-ctl` 下一条命令。
 
