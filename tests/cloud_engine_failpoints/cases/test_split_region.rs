@@ -71,7 +71,6 @@ fn recv_or_panic<T>(rx: &mpsc::Receiver<T>, timeout: Duration, context: &str) ->
 
 #[test]
 fn test_rfstore_follower_slow_split() {
-    test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 3);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();

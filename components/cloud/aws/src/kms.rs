@@ -321,8 +321,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(FALSE)]
-    // FIXME: enable this (or move this to an integration test)
+    #[ignore = "FIXME: enable this (or move this to an integration test)"]
     async fn test_aws_kms_localstack() {
         let config = Config {
             key_id: KeyId::new("cbf4ef24-982d-4fd3-a75b-b95aaec84860".to_string()).unwrap(),
@@ -331,8 +330,6 @@ mod tests {
                 region: "us-east-1".to_string(),
                 endpoint: "http://localhost:4566".to_string(),
             },
-            azure: None,
-            gcp: None,
         };
 
         let creds =
