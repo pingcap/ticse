@@ -584,7 +584,7 @@ fn test_validate_split_region() {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Transaction file lock => returns `Error::KeyErrors`
+    // SCENARIO: Transaction file lock => split is still allowed
     // ─────────────────────────────────────────────────────────────────────────────
     {
         let mut new_meta = kvengine::ShardMeta::default();
@@ -602,45 +602,6 @@ fn test_validate_split_region() {
             )
             .to_bytes(),
         );
-        new_meta.merge_txn_file_ref(&txn_file, 1);
-        fsm.peer.mut_store().shard_meta = Some(new_meta);
-
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
-        assert!(
-            matches!(res, Err(Error::KeyErrors(_))),
-            "unexpected result: {:?}",
-            res
-        );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Exact chunk metadata => split is allowed
-    // ─────────────────────────────────────────────────────────────────────────────
-    {
-        let mut new_meta = kvengine::ShardMeta::default();
-        let mut txn_file = TxnFileRef::new();
-        txn_file.set_lock_val_prefix(
-            txn_types::Lock::new(
-                txn_types::LockType::Pessimistic,
-                b"primary".to_vec(),
-                txn_types::TimeStamp::zero(),
-                0,
-                None,
-                txn_types::TimeStamp::zero(),
-                0,
-                txn_types::TimeStamp::zero(),
-            )
-            .to_bytes(),
-        );
-        txn_file.set_chunk_ids(vec![1]);
-        txn_file.set_inner_lower_bound(b"a".to_vec());
-        txn_file.set_inner_upper_bound(b"z".to_vec());
-        let mut chunk_ref = kvenginepb::TxnFileChunkRef::new();
-        chunk_ref.set_chunk_id(1);
-        chunk_ref.set_inner_lower_bound(b"a".to_vec());
-        chunk_ref.set_inner_upper_bound(b"z".to_vec());
-        txn_file.set_chunk_refs(vec![chunk_ref].into());
         new_meta.merge_txn_file_ref(&txn_file, 1);
         fsm.peer.mut_store().shard_meta = Some(new_meta);
 

@@ -283,8 +283,9 @@ Side effects of switching:
 - Write path loads txn files via TxnChunkManager.
 - `ShardMeta` keeps a deterministic `current_txn_file_refs` map and derives the
   live lock cache from it.
-- Lock refs only become split-safe when exact per-chunk bounds are present in
-  `chunk_refs`; loading an old lock txn file does not silently upgrade it.
+- Split preprocess only carries coarse txn-file bounds plus `chunk_ids`; kvengine
+  apply/recovery must load runtime txn files and rewrite child `TXN_FILE_REF`
+  after filtering empty or out-of-range chunks.
 - Locks are merged into shard state; commit entries go into memtables.
 
 Why:
@@ -967,8 +968,8 @@ Key steps:
 1. Switch memtables and clear pending background tasks.
 2. Build new shard ranges and inherit relevant properties.
 3. Freeze child `TXN_FILE_REF` from the deterministic current txn-file ref map.
-   Live locks require exact `chunk_refs`; old locks without exact chunk bounds
-   remain unsplittable and must be rejected by rfstore before split.
+   Child refs only keep coarse range metadata and inherited `chunk_ids`; exact
+   child filtering is deferred to kvengine apply/recovery.
 4. Split memtables, L0s, L1+ tables, blobs, columnar files, vector indexes.
    Split/retain FTS levels and files by range overlap.
    Runtime lock txn files are sliced to the child range instead of cloned

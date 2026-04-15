@@ -996,11 +996,6 @@ impl Shard {
         self.get_data().has_txn_file_locks()
     }
 
-    #[inline]
-    pub fn has_unsplittable_txn_file_locks(&self) -> bool {
-        self.get_data().has_unsplittable_txn_file_locks()
-    }
-
     /// Returns the current runtime lock txn files for split metadata rewrite.
     pub fn get_lock_txn_files(&self) -> Vec<TxnFile> {
         self.get_data().lock_txn_files.clone()
@@ -2900,13 +2895,6 @@ impl ShardDataCore {
     #[inline]
     pub(crate) fn has_txn_file_locks(&self) -> bool {
         !self.lock_txn_files.is_empty()
-    }
-
-    #[inline]
-    pub(crate) fn has_unsplittable_txn_file_locks(&self) -> bool {
-        self.lock_txn_files
-            .iter()
-            .any(|txn_file| !txn_file.has_exact_chunk_refs())
     }
 
     pub(crate) fn for_each_level<F>(&self, mut f: F)

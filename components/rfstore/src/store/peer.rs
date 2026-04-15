@@ -61,9 +61,7 @@ use raftstore::{
 };
 use rfengine::KV_ENGINE_META_KEY;
 use tikv_util::{
-    Either, box_err,
-    codec::bytes::decode_bytes,
-    debug, error, info,
+    Either, box_err, debug, error, info,
     time::{Instant, duration_to_sec, monotonic_raw_now},
     warn,
     worker::Scheduler,
@@ -2612,38 +2610,6 @@ impl PreprocessRef<'_> {
             );
             return Ok(());
         }
-        if shard_meta.has_unsplittable_txn_file_locks() {
-            warn!("{} preprocess_pending_splits denied, shard has unsplittable txn file locks", tag;
-                "txn_file_locks" => %self.shard_meta().txn_file_locks(),
-            );
-            let mut first_split_key = req
-                .get_admin_request()
-                .get_splits()
-                .get_requests()
-                .first()
-                .map(|r| r.get_split_key())
-                .unwrap_or_default();
-            if first_split_key.is_empty() {
-                return Err(box_err!("missing split key"));
-            }
-            let raw_split_key = decode_bytes(&mut first_split_key, false).map_err(|err| {
-                Error::Other(box_err!(
-                    "failed to decode split key: {:?}, req {:?}",
-                    err,
-                    req
-                ))
-            })?;
-            let key_errs = shard_meta
-                .unsplittable_txn_file_lock_errors(&raw_split_key)
-                .map_err(|err| {
-                    error!("{} preprocess_pending_splits: get txn file key errors failed", tag;
-                        "txn_file_locks" => ?shard_meta.txn_file_locks(),
-                        "err" => ?err);
-                    Error::Other(box_err!("get txn file key errors failed"))
-                })?;
-            return Err(Error::KeyErrors(key_errs));
-        }
-
         let regions = split_gen_new_region_metas(
             self.store_id(),
             self.get_preprocessed_region(),

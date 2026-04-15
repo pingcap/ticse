@@ -18,7 +18,6 @@ use kvproto::{
     kvrpcpb::{CommandPri, WriteConflictReason},
 };
 use log_wrappers::Value as LogValue;
-use pd_client::Feature;
 use protobuf::Message;
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
 use txn_types::{Key, LockType, TimeStamp, WriteType};
@@ -78,8 +77,6 @@ enum TxnFileLockMergeResult {
     FoundEqual,
     FoundUpdated,
 }
-
-const TXN_FILE_EXACT_CHUNK_REFS: Feature = Feature::require(8, 5, 4);
 
 pub struct TxnFileCommand {
     pub txn_file_ref: TxnFileRef,
@@ -254,15 +251,10 @@ impl TxnFileCommand {
         max_txn_file_locks_per_region: usize,
     ) -> Result<Command> {
         let snap = snapshot.get_kvengine_snap().unwrap();
-        let mut txn_file_ref = Self::try_build_txn_file_ref(&cmd, snap)?;
+        let txn_file_ref = Self::try_build_txn_file_ref(&cmd, snap)?;
         let mut txn_chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         let start_ts = txn_file_ref.start_ts;
-        let mut txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
-        if matches!(cmd, Command::Prewrite(_))
-            && crate::storage::txn::sched_pool::tls_can_enable(TXN_FILE_EXACT_CHUNK_REFS)
-        {
-            txn_ctx.set_has_exact_chunk_refs(true);
-        }
+        let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
         for &chunk_id in &txn_file_ref.chunk_ids {
             let txn_chunk = txn_chunk_manager
                 .get(chunk_id)
@@ -271,9 +263,6 @@ impl TxnFileCommand {
         }
         let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
         let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx).unwrap();
-        if txn_file.has_exact_chunk_refs() {
-            txn_file_ref.set_chunk_refs(txn_file.to_txn_file_ref(None).unwrap().take_chunk_refs());
-        }
         Ok(Self::new(
             cmd,
             txn_file_ref,
@@ -291,10 +280,6 @@ impl TxnFileCommand {
             txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
             txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
             txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
-            if txn_file.has_exact_chunk_refs() {
-                txn_file_ref
-                    .set_chunk_refs(txn_file.to_txn_file_ref(None).unwrap().take_chunk_refs());
-            }
         } else {
             txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
             txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
@@ -417,9 +402,6 @@ impl TxnFileCommand {
             // Use existed `lock_val_prefix` as it would be updated, e.g, by
             // check_txn_status.
             txn_ctx.set_lock_val_prefix(existed.lock_val_prefix());
-            txn_ctx.set_has_exact_chunk_refs(
-                self.txn_file.has_exact_chunk_refs() && existed.has_exact_chunk_refs(),
-            );
             let new_txn_file = TxnFile::new(self.txn_file.id(), merged_chunks, txn_ctx)?;
             new_txn_file.validate()?;
 
@@ -428,14 +410,6 @@ impl TxnFileCommand {
             self.txn_file_ref.set_chunk_ids(self.txn_file.chunk_ids());
             self.txn_file_ref
                 .set_lock_val_prefix(self.txn_file.get_lock_val_prefix().to_vec());
-            if self.txn_file.has_exact_chunk_refs() {
-                self.txn_file_ref.set_chunk_refs(
-                    self.txn_file
-                        .to_txn_file_ref(None)
-                        .unwrap()
-                        .take_chunk_refs(),
-                );
-            }
             return Ok(TxnFileLockMergeResult::FoundUpdated);
         }
         Ok(TxnFileLockMergeResult::NotFound)

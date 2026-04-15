@@ -608,13 +608,11 @@ Apply phase.
 - It also sets `TXN_FILE_REF` property in the write batch for kvengine.
 
 Interaction with split and merge.
-- Splits are rejected only when `ShardMeta` reports unsplittable live txn file
-  locks, meaning locks without exact per-chunk bounds in `chunk_refs`.
-- Split validation returns key errors derived only from those unsplittable
-  locks.
 - `build_split_pb` freezes each child shard's `TXN_FILE_REF` exactly once from
-  the current txn-file ref map, and later apply/recovery consume that frozen
-  property directly.
+  the current txn-file ref map with coarse bounds and inherited `chunk_ids`;
+  later kvengine apply/recovery rewrites child `TXN_FILE_REF` from filtered
+  runtime txn files and uses split cleanup tombstones to drop empty inherited
+  lock refs.
 - Merge preparation is rejected when txn file locks exist.
 - This prevents range changes while txn file data is incomplete.
 
@@ -1090,8 +1088,7 @@ Merge stuck or rolling back.
 Split rejected or delayed.
 - Confirm the split keys are encoded and within the region range.
 - Ensure leader role and epoch match.
-- Ensure initial flush is complete and there are no unsplittable txn file
-  locks.
+- Ensure initial flush is complete.
 
 Write latency spikes.
 - Inspect IO worker batch size and write duration logs.

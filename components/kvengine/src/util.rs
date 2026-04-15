@@ -346,52 +346,6 @@ fn split_txn_file_ref_for_child(
     child_ref.set_shard_ver(new_ver);
     child_ref.set_inner_lower_bound(new_lower.to_vec());
     child_ref.set_inner_upper_bound(new_upper.to_vec());
-
-    if txn_file_ref.is_locked() {
-        assert!(
-            txn_file_ref.has_exact_chunk_refs(),
-            "split lock txn file ref without exact chunk refs: {:?}",
-            txn_file_ref
-        );
-        let mut child_chunk_ids = Vec::new();
-        let mut child_chunk_refs = Vec::new();
-        for chunk_ref in txn_file_ref.get_chunk_refs() {
-            let chunk_lower = std::cmp::max(chunk_ref.get_inner_lower_bound(), new_lower);
-            let chunk_upper = std::cmp::min(chunk_ref.get_inner_upper_bound(), new_upper);
-            if chunk_lower >= chunk_upper {
-                continue;
-            }
-
-            child_chunk_ids.push(chunk_ref.get_chunk_id());
-            let mut new_chunk_ref = chunk_ref.clone();
-            new_chunk_ref.set_inner_lower_bound(chunk_lower.to_vec());
-            new_chunk_ref.set_inner_upper_bound(chunk_upper.to_vec());
-            child_chunk_refs.push(new_chunk_ref);
-        }
-        if child_chunk_ids.is_empty() {
-            return None;
-        }
-        child_ref.set_chunk_ids(child_chunk_ids);
-        child_ref.set_chunk_refs(child_chunk_refs.into());
-    } else if txn_file_ref.has_exact_chunk_refs() {
-        let mut child_chunk_refs = Vec::new();
-        for chunk_ref in txn_file_ref.get_chunk_refs() {
-            let chunk_lower = std::cmp::max(chunk_ref.get_inner_lower_bound(), new_lower);
-            let chunk_upper = std::cmp::min(chunk_ref.get_inner_upper_bound(), new_upper);
-            if chunk_lower >= chunk_upper {
-                continue;
-            }
-
-            let mut new_chunk_ref = chunk_ref.clone();
-            new_chunk_ref.set_inner_lower_bound(chunk_lower.to_vec());
-            new_chunk_ref.set_inner_upper_bound(chunk_upper.to_vec());
-            child_chunk_refs.push(new_chunk_ref);
-        }
-        if !child_chunk_refs.is_empty() {
-            child_ref.set_chunk_refs(child_chunk_refs.into());
-        }
-    }
-
     Some(child_ref)
 }
 
@@ -402,7 +356,6 @@ pub trait TxnFileRefExt {
         !self.is_locked() && !self.is_split_cleanup_tombstone()
     }
     fn get_commit_or_rollback(&self) -> (bool /* is_commit */, bool /* is_rollback */);
-    fn has_exact_chunk_refs(&self) -> bool;
 }
 
 impl TxnFileRefExt for kvenginepb::TxnFileRef {
@@ -424,32 +377,6 @@ impl TxnFileRefExt for kvenginepb::TxnFileRef {
             let is_rollback = user_meta.is_rollback();
             (!is_rollback, is_rollback)
         }
-    }
-
-    fn has_exact_chunk_refs(&self) -> bool {
-        let chunk_refs = self.get_chunk_refs();
-        if self.get_chunk_ids().len() != chunk_refs.len() || chunk_refs.is_empty() {
-            return false;
-        }
-
-        let mut prev_upper: Option<&[u8]> = None;
-        for (chunk_id, chunk_ref) in self.get_chunk_ids().iter().zip(chunk_refs.iter()) {
-            if chunk_ref.get_chunk_id() != *chunk_id {
-                return false;
-            }
-            let lower_bound = chunk_ref.get_inner_lower_bound();
-            let upper_bound = chunk_ref.get_inner_upper_bound();
-            if !upper_bound.is_empty() && lower_bound >= upper_bound {
-                return false;
-            }
-            if let Some(prev_upper) = prev_upper {
-                if prev_upper.is_empty() || prev_upper > lower_bound {
-                    return false;
-                }
-            }
-            prev_upper = Some(upper_bound);
-        }
-        true
     }
 }
 
@@ -831,11 +758,6 @@ mod tests {
         lock_ref.set_chunk_ids(vec![start_ts]);
         lock_ref.set_inner_lower_bound(lower.as_ref().to_vec());
         lock_ref.set_inner_upper_bound(upper.as_ref().to_vec());
-        let mut chunk_ref = kvenginepb::TxnFileChunkRef::new();
-        chunk_ref.set_chunk_id(start_ts);
-        chunk_ref.set_inner_lower_bound(lower.as_ref().to_vec());
-        chunk_ref.set_inner_upper_bound(upper.as_ref().to_vec());
-        lock_ref.set_chunk_refs(vec![chunk_ref].into());
         lock_ref
     }
 
@@ -927,15 +849,6 @@ mod tests {
         lock_ref.set_chunk_ids(vec![11, 12]);
         lock_ref.set_inner_lower_bound(b"b".to_vec());
         lock_ref.set_inner_upper_bound(b"z".to_vec());
-        let mut lock_chunk_1 = kvenginepb::TxnFileChunkRef::new();
-        lock_chunk_1.set_chunk_id(11);
-        lock_chunk_1.set_inner_lower_bound(b"b".to_vec());
-        lock_chunk_1.set_inner_upper_bound(b"m".to_vec());
-        let mut lock_chunk_2 = kvenginepb::TxnFileChunkRef::new();
-        lock_chunk_2.set_chunk_id(12);
-        lock_chunk_2.set_inner_lower_bound(b"m".to_vec());
-        lock_chunk_2.set_inner_upper_bound(b"z".to_vec());
-        lock_ref.set_chunk_refs(vec![lock_chunk_1, lock_chunk_2].into());
 
         let mut commit_ref = TxnFileRef::new();
         commit_ref.set_start_ts(20);
@@ -965,26 +878,15 @@ mod tests {
 
         let split_lock_ref = &txn_file_refs.get_txn_file_refs()[0];
         assert_eq!(split_lock_ref.get_shard_ver(), 8);
-        assert_eq!(split_lock_ref.get_chunk_ids(), &[12]);
+        assert_eq!(split_lock_ref.get_chunk_ids(), &[11, 12]);
         assert_eq!(split_lock_ref.get_inner_lower_bound(), b"n");
         assert_eq!(split_lock_ref.get_inner_upper_bound(), b"x");
-        assert_eq!(split_lock_ref.get_chunk_refs().len(), 1);
-        assert_eq!(split_lock_ref.get_chunk_refs()[0].get_chunk_id(), 12);
-        assert_eq!(
-            split_lock_ref.get_chunk_refs()[0].get_inner_lower_bound(),
-            b"n"
-        );
-        assert_eq!(
-            split_lock_ref.get_chunk_refs()[0].get_inner_upper_bound(),
-            b"x"
-        );
 
         let split_commit_ref = &txn_file_refs.get_txn_file_refs()[1];
         assert_eq!(split_commit_ref.get_shard_ver(), 8);
         assert_eq!(split_commit_ref.get_chunk_ids(), &[21, 22]);
         assert_eq!(split_commit_ref.get_inner_lower_bound(), b"n");
         assert_eq!(split_commit_ref.get_inner_upper_bound(), b"x");
-        assert!(split_commit_ref.get_chunk_refs().is_empty());
     }
 
     #[test]
@@ -1044,7 +946,6 @@ mod tests {
         assert_eq!(refs[0].get_start_ts(), 10);
         assert!(refs[0].is_split_cleanup_tombstone());
         assert!(refs[0].get_chunk_ids().is_empty());
-        assert!(refs[0].get_chunk_refs().is_empty());
         assert!(refs[0].get_lock_val_prefix().is_empty());
         assert_eq!(refs[1].get_start_ts(), 20);
         assert!(refs[1].is_commit_or_rollback());

@@ -219,12 +219,6 @@ message TableChange {
 
 message TxnFileRefs { repeated TxnFileRef txn_file_refs = 1; }
 
-message TxnFileChunkRef {
-  uint64 chunk_id = 1;
-  bytes inner_lower_bound = 2;
-  bytes inner_upper_bound = 3;
-}
-
 message TxnFileRef {
   uint64 start_ts = 1;
   repeated uint64 chunk_ids = 2;
@@ -241,11 +235,10 @@ message TxnFileRef {
   bytes inner_lower_bound = 7;
   // Upper bound (exclusive) without keyspace prefix.
   bytes inner_upper_bound = 8;
-  repeated TxnFileChunkRef chunk_refs = 9;
   // Split-only metadata marker. It means split preprocess inherited this txn
   // file ref, but split apply proved the child has no real KV for this start_ts.
   // It must not be treated as a live lock or a commit/rollback ref.
-  bool split_cleanup_tombstone = 10;
+  bool split_cleanup_tombstone = 9;
 }
 
 message Schema {

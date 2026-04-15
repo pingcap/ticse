@@ -2026,30 +2026,8 @@ impl ShardMeta {
         !self.txn_file_locks.is_empty()
     }
 
-    pub fn has_unsplittable_txn_file_locks(&self) -> bool {
-        self.current_txn_file_refs
-            .values()
-            .any(|txn_file_ref| txn_file_ref.is_locked() && !txn_file_ref.has_exact_chunk_refs())
-    }
-
     pub fn txn_file_locks(&self) -> &TxnFileLocks {
         &self.txn_file_locks
-    }
-
-    pub fn unsplittable_txn_file_lock_errors(
-        &self,
-        raw_key: &[u8],
-    ) -> crate::Result<Vec<kvproto::kvrpcpb::KeyError>> {
-        let mut locks = collections::HashMap::default();
-        for txn_file_ref in self.current_txn_file_refs.values() {
-            if txn_file_ref.is_locked() && !txn_file_ref.has_exact_chunk_refs() {
-                locks.insert(
-                    txn_file_ref.start_ts,
-                    Bytes::from(txn_file_ref.lock_val_prefix.clone()),
-                );
-            }
-        }
-        TxnFileLocks::new(locks).get_key_errors(raw_key)
     }
 
     pub fn recover_current_txn_file_refs_from_shard(&mut self, shard: &Shard) {
