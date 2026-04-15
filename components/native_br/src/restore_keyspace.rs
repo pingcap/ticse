@@ -534,6 +534,7 @@ pub fn restore_keyspace_with_cfg(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
@@ -576,6 +577,7 @@ pub fn restore_keyspace_with_cfg(
         Some(pd_control),
         runtime,
         truncate_ts,
+        master_key,
         reporter,
         object_cache,
         limiter,
@@ -793,6 +795,7 @@ pub fn restore_keyspace(
     pd_control: Option<PdControl>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
@@ -840,6 +843,7 @@ pub fn restore_keyspace(
             restore_config: config.clone(),
             data_dir: &working_path,
             truncate_ts,
+            master_key,
         };
         let restored = env.execute(packed)?;
         return Ok(restored);
@@ -889,6 +893,7 @@ pub fn restore_keyspace(
         load_all_tables: false,
         override_dfs: None,
         offline_packing: false,
+        master_key,
         object_cache,
         rfengine_cache,
     };
@@ -2255,6 +2260,11 @@ pub struct BackupClusterOptions {
     pub load_all_tables: bool, // `true` for "check_table" ONLY.
     pub override_dfs: Option<Arc<dyn Dfs>>,
     pub offline_packing: bool,
+    /// A runtime-resolved master key to reuse for restore setup.
+    ///
+    /// When this is `Some`, `BackupCluster` must use it directly instead of
+    /// resolving a new key from `restore_conf.security`.
+    pub master_key: Option<MasterKey>,
 }
 
 pub struct BackupCluster {
@@ -2442,6 +2452,7 @@ impl BackupCluster {
             load_all_tables,
             override_dfs: None,
             offline_packing: false,
+            master_key: None,
         })
     }
 
@@ -2463,6 +2474,7 @@ impl BackupCluster {
             load_all_tables,
             override_dfs,
             offline_packing,
+            master_key: injected_master_key,
         } = options;
 
         let (keyspace_start, keyspace_end) = if archiving {
@@ -2471,7 +2483,11 @@ impl BackupCluster {
             ApiV2::get_keyspace_range_by_id(keyspace_id)
         };
         let security_conf = restore_conf.security.clone();
+<<<<<<< HEAD
         let master_key = box_try!(dfs.get_runtime().block_on(security_conf.new_master_key()));
+=======
+        let master_key = resolve_master_key(&dfs, &security_conf, injected_master_key)?;
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
         let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let mut cluster = Self {
             tag: tag.clone(),
@@ -2678,8 +2694,13 @@ impl BackupCluster {
         let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, master_key)?;
+<<<<<<< HEAD
         Ok(Self {
             tag,
+=======
+        let mut cluster = Self {
+            tag: tag.clone(),
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
             path,
             pd_client: pd_client.clone(),
             pd_control,
@@ -4068,6 +4089,11 @@ impl BackupCluster {
         self.raft_engines.get(&store_id).cloned()
     }
 
+    /// Returns the master key decrypted during cluster construction.
+    pub fn get_master_key(&self) -> MasterKey {
+        self.master_key.clone()
+    }
+
     pub fn get_shard_meta_getter(&self) -> RegionMetaGetter {
         RegionMetaGetter {
             shard_store_map: self.shards_store_map.as_ref().unwrap().clone(),
@@ -5375,12 +5401,16 @@ impl BackupCluster {
     fn collect_txn_chunks_in_wal(&mut self) -> Result<()> {
         let mut total_chunk_ids = Vec::new();
 
+<<<<<<< HEAD
         let master_key = self
             .dfs
             .get_runtime()
             .block_on(self.security_conf.new_master_key());
         let master_key = box_try!(master_key);
         let encryption_manager = Arc::new(EncryptionKeyManager::new());
+=======
+        let master_key = self.get_master_key();
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
         let mut decryption_buf = Vec::new();
 
         for store_id in self.get_all_stores_id() {
@@ -6378,6 +6408,7 @@ mod tests {
     };
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+<<<<<<< HEAD
     use hyper::{
         Response, Server,
         service::{make_service_fn, service_fn},
@@ -6394,6 +6425,11 @@ mod tests {
     use security::GetSecurityManager;
     use tempfile::Builder as TempDirBuilder;
     use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
+=======
+    use kvengine::dfs::test_util::new_test_s3fs;
+    use security::{GetSecurityManager, SecurityConfig};
+    use tempdir::TempDir;
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
 
     use super::*;
 
@@ -6403,6 +6439,7 @@ mod tests {
 
     impl GetSecurityManager for MockPdClient {}
 
+<<<<<<< HEAD
     struct SlowSplitPdClient {
         calls: Arc<AtomicUsize>,
     }
@@ -7152,6 +7189,8 @@ mod tests {
         assert_eq!(dbs[0].id, LIVE_DB_ID);
     }
 
+=======
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
     fn new_test_packed_backup(keyspace_id: u32) -> PackedBackup {
         let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
         let mut snapshot = pb::Snapshot::new();
@@ -7172,6 +7211,7 @@ mod tests {
         packed
     }
 
+<<<<<<< HEAD
     fn new_test_encryption_meta(
         keyspace_id: u32,
         file_id: u64,
@@ -7375,6 +7415,8 @@ mod tests {
         assert_eq!(unaligned, 1);
     }
 
+=======
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
     #[test]
     fn test_resolve_master_key_prefers_injected_key() {
         let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
@@ -7433,10 +7475,14 @@ mod tests {
             ..Default::default()
         };
         let packed = new_test_packed_backup(KEYSPACE_ID);
+<<<<<<< HEAD
         let dir = TempDirBuilder::new()
             .prefix("packed-master-key")
             .tempdir()
             .unwrap();
+=======
+        let dir = TempDir::new("packed-master-key").unwrap();
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
 
         let cluster = BackupCluster::of_packed(
             &packed,
@@ -7451,6 +7497,7 @@ mod tests {
         )
         .unwrap();
 
+<<<<<<< HEAD
         assert_eq!(cluster.master_key.export(), injected.export());
     }
 
@@ -7811,6 +7858,9 @@ mod tests {
         field.set_col_id(col_id);
         field.set_index_field_option(option);
         field
+=======
+        assert_eq!(cluster.get_master_key().export(), injected.export());
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
     }
 
     #[test]

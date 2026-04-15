@@ -88,10 +88,13 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_cfg);
+<<<<<<< HEAD
     let master_key = dfs
         .get_runtime()
         .block_on(config.security.new_master_key())
         .unwrap_or_else(|err| panic!("failed to decrypt master key: {}", err));
+=======
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         dfs.clone(),
@@ -150,6 +153,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         None,
     )
     .unwrap();
+    let master_key = cluster.get_master_key();
     let check_table_ts = if config.timestamp > 0 {
         config.timestamp
     } else {

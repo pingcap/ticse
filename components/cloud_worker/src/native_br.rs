@@ -785,10 +785,15 @@ pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
     pub dfs: Arc<dyn Dfs>,
+<<<<<<< HEAD
     pub runtime: Arc<AsyncSafeRuntime>,
     // Keep the worker-owned master key tied to the BR context lifetime even
     // though the current restore flow does not read it directly yet.
     _master_key: MasterKey,
+=======
+    pub runtime: Arc<Runtime>,
+    pub master_key: MasterKey,
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
@@ -1102,6 +1107,7 @@ impl BrContext {
             self.pd_client.clone(),
             &self.runtime,
             truncate_ts,
+            Some(self.master_key.clone()),
             progress_reporter,
             self.object_cache.clone(),
             limiter,
@@ -1527,7 +1533,11 @@ impl NativeBrManager {
             dfs,
             data_dir,
             runtime,
+<<<<<<< HEAD
             _master_key: master_key,
+=======
+            master_key,
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
@@ -2323,6 +2333,7 @@ pub mod v1x {
                         Some(pd_control),
                         &br_cx.runtime,
                         truncate_ts.map(|v| v.into_inner()),
+                        Some(br_cx.master_key.clone()),
                         reporter,
                         br_cx.object_cache.clone(),
                         limiter,
@@ -4451,6 +4462,7 @@ mod tests {
         RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks1", "ks1").unwrap_err();
     }
 
+<<<<<<< HEAD
     #[tokio::test]
     async fn test_parse_online_snapshot_restore_source() {
         async fn parse(manager: &NativeBrManager, query: &str) -> Result<RestoreSource> {
@@ -4478,6 +4490,37 @@ mod tests {
     #[test]
     fn test_native_br_manager_stores_master_key_in_context() {
         let thread_pool = Arc::new(AsyncSafeRuntime::new(
+=======
+    #[test]
+    fn test_native_br_manager_stores_master_key_in_context() {
+        let thread_pool = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(1)
+                .thread_name("br_manager_test")
+                .build()
+                .unwrap(),
+        );
+        let file_data = "abcdefgh".to_string().into_bytes();
+        let dfs = Arc::new(new_test_s3fs(&file_data));
+        let temp_dir = tempfile::tempdir().unwrap();
+        let master_key = MasterKey::new(&[9; 32]);
+
+        let manager = NativeBrManager::new(
+            thread_pool,
+            Arc::new(MockPdClient {}),
+            dfs,
+            temp_dir.path().to_path_buf(),
+            master_key.clone(),
+            Config::default(),
+        );
+
+        assert_eq!(manager.context.master_key.export(), master_key.export());
+    }
+
+    fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
+        let thread_pool = Arc::new(
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(1)

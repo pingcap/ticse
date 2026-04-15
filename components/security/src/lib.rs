@@ -155,7 +155,11 @@ impl SecurityConfig {
 
     /// Decrypts and returns the configured master key.
     pub async fn new_master_key(&self) -> Result<MasterKey, EncryptionKeyError> {
+<<<<<<< HEAD
         self.master_key.decrypt(true).await
+=======
+        self.master_key.decrypt().await
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
     }
 
     pub fn override_from_env(&mut self) {
@@ -405,6 +409,10 @@ mod tests {
         assert!(cfg.is_modified(&mut last).unwrap());
         assert!(!cfg.is_modified(&mut last).unwrap());
     }
+<<<<<<< HEAD
+=======
+
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
     #[test]
     fn test_new_master_key_returns_decrypt_error() {
         let cfg = SecurityConfig {
@@ -430,6 +438,7 @@ mod tests {
             cloud_encryption::EncryptionKeyError::InvalidEncryptionMeta(_)
         ));
     }
+<<<<<<< HEAD
 
     #[test]
     fn test_new_master_key_preserves_empty_vendor_legacy_sentinel() {
@@ -442,4 +451,6 @@ mod tests {
         let master_key = rt.block_on(cfg.new_master_key()).unwrap();
         assert!(!master_key.is_valid());
     }
+=======
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
 }

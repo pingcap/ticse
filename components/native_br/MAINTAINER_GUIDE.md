@@ -396,6 +396,12 @@ Important invariants:
   parent data they need. See `BackupCluster::setup_kv_engine_with`.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
+- The master key is resolved once for a restore path when `BackupCluster` is
+  built. If the caller already has a resolved key, `BackupCluster` reuses it;
+  otherwise it decrypts from `restore_conf.security`.
+- After `BackupCluster` is built, the cached key is reused for WAL scanning
+  and kvengine setup. Do not issue a second KMS decrypt from later helper
+  paths.
 
 ### Shard selection and leader choice
 

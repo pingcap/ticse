@@ -111,7 +111,9 @@ Main steps (rough order):
 4. Initialize caches and helpers.
    - block cache, columnar meta cache, meta file cache.
    - transaction chunk manager.
-5. Initialize security manager and master key.
+5. Initialize security manager and decrypt one startup master key.
+   - The same `MasterKey` is cloned into `LoadDataManager`,
+     `NativeBrManager` / `BrContext`, and `server::Context`.
 6. Optionally start worker scaler.
 7. Create data directories (if configured).
 8. Create `LoadDataManager` and possibly recover checkpointed tasks.
@@ -177,6 +179,7 @@ Key categories and why they exist:
 
 Dynamic reloading:
 - Only native BR configuration is reloaded by the background worker.
+- Security config and the startup-resolved master key are not hot-reloaded.
 - Other config fields require restart to take effect.
 
 IA enablement (conceptual):
@@ -941,8 +944,14 @@ Main steps (simplified):
 2. Query each TiKV's DFS-worker status and run instant backup unless every
    worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
+<<<<<<< HEAD
 4. Resolve source and target keyspace names through the PD HTTP control
    endpoint, build restore config, and start restore core.
+=======
+4. Build restore config and start restore core.
+   - `BrContext` injects the startup-resolved master key into the restore
+     path, so `BackupCluster` does not perform a second KMS decrypt.
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
 5. Update progress reporter at key steps.
 6. Mark task as Succeed or Error.
 7. Clean working directory on success.

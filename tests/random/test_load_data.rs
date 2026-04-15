@@ -49,7 +49,11 @@ pub(crate) fn spawn_load_data(
         ));
         let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
         let master_key = runtime.block_on(security_config.new_master_key()).unwrap();
+<<<<<<< HEAD
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
+=======
+
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
         let start_time = Instant::now();
         let mut last_time = start_time;
         while let Some(remaining) = remaining_timeout(start_time, timeout) {

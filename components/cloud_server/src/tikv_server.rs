@@ -427,8 +427,12 @@ impl TikvServer {
             .get_runtime()
             .block_on(config.security.new_master_key())
             .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
+<<<<<<< HEAD
         let engine_init_instant = std::time::Instant::now();
         let (raw_engines, meta_packer) = Self::init_raw_engines(
+=======
+        let raw_engines = Self::init_raw_engines(
+>>>>>>> f980f2040a (security/native-br: reuse startup master key after KMS timeout (#4915))
             pd_client.clone(),
             &config,
             dfs.clone(),
