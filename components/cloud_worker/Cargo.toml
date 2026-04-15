@@ -18,6 +18,7 @@ cloud_server = { path = "../../components/cloud_server" }
 crc32c = { workspace = true }
 crc32fast = "1.4.0"
 dashmap = "4.0"
+encryption_conf_change = { workspace = true }
 file_system = { path = "../../components/file_system" }
 flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
 futures = "0.3"

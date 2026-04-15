@@ -15,7 +15,6 @@ use std::{
 use crossbeam::channel::{bounded, Receiver, Sender};
 use health_controller::types::LatencyInspector;
 use tikv_util::{
-    debug,
     time::Instant,
     warn,
     worker::{Builder, Runnable, Worker},
@@ -23,7 +22,12 @@ use tikv_util::{
 
 #[derive(Debug)]
 pub enum Task {
-    InspectLatency { inspector: LatencyInspector },
+    InspectLatency {
+        start_ts: Instant,
+        // Maximum allowed queueing delay before the inspect task becomes stale.
+        ttl: Duration,
+        inspector: LatencyInspector,
+    },
 }
 
 impl Display for Task {
@@ -48,6 +52,7 @@ pub struct Runner {
     _targets: Arc<Cleanup>,
     notifier: Sender<Task>,
     receiver: Receiver<Task>,
+    /// Background worker for executing disk inspections.
     bg_worker: Option<Worker>,
     /// Internal thread pool used to execute per-target inspections. Shared
     /// through an Arc so `Runner` remains cheap to clone.
@@ -100,7 +105,11 @@ impl Runner {
         // recent request; older requests become stale and irrelevant. To avoid
         // unnecessary accumulation of multiple requests, we set a small
         // `capacity` for the disk check worker.
-        let (notifier, receiver) = bounded(3);
+        // The queue capacity is set to 16. This provides a reasonable buffer for
+        // inspection tasks, which are generated at up to 10 per second by default
+        // (100ms interval). This is especially useful under high load where
+        // processing may be delayed.
+        let (notifier, receiver) = bounded(16);
         // Create an inner pool with one worker thread per target. Each
         // worker listens for a oneshot Sender<Option<Duration>> which it
         // uses to return the measurement result.
@@ -186,6 +195,7 @@ impl Runner {
         Self::new_multi(vec![PathBuf::from("./")])
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn bind_background_worker(&mut self, bg_worker: Worker) {
         if let Some(bg_worker) = self.bg_worker.take() {
@@ -235,7 +245,20 @@ impl Runner {
     fn execute(&self) {
         if let Ok(task) = self.receiver.try_recv() {
             match task {
-                Task::InspectLatency { mut inspector } => {
+                Task::InspectLatency {
+                    start_ts,
+                    ttl,
+                    mut inspector,
+                } => {
+                    let elapsed = start_ts.saturating_elapsed();
+                    inspector.record_process_wait_duration(elapsed);
+                    // Drop stale inspections instead of reporting a late callback.
+                    // The next tick will observe the unfinished previous tick and
+                    // account it through `record_timeout()`.
+                    if elapsed > ttl {
+                        warn!("disk inspection timeout"; "start_ts" => ?start_ts, "ttl" => ?ttl);
+                        return;
+                    }
                     if let Some(latency) = self.inspect() {
                         inspector.record_process_duration(latency);
                         inspector.finish();
@@ -254,7 +277,10 @@ impl Runnable for Runner {
     fn run(&mut self, task: Task) {
         // Send the task to the limited capacity channel.
         if let Err(e) = self.notifier.try_send(task) {
-            debug!("failed to send task to disk check bg_worker: {:?}", e);
+            warn!(
+                "failed to send task to disk check bg_worker: {:?}, maybe the queue is full",
+                e
+            );
         } else {
             let runner = self.clone();
             if let Some(bg_worker) = self.bg_worker.as_ref() {
@@ -268,9 +294,47 @@ impl Runnable for Runner {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            mpsc::{self, RecvTimeoutError, SyncSender},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use health_controller::types::InspectDuration;
+    use tempfile::Builder as TempDirBuilder;
     use tikv_util::worker::Builder;
 
     use super::*;
+
+    fn new_test_runner() -> (Runner, tempfile::TempDir) {
+        let dir = TempDirBuilder::new()
+            .prefix("disk-check-runner")
+            .tempdir()
+            .unwrap();
+        (Runner::new(dir.path().to_path_buf()), dir)
+    }
+
+    fn new_inspector(tx: SyncSender<InspectDuration>) -> LatencyInspector {
+        LatencyInspector::new(
+            1,
+            Box::new(move |_, duration| {
+                tx.send(duration).unwrap();
+            }),
+        )
+    }
+
+    fn block_worker(worker: &Worker) -> SyncSender<()> {
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        worker.spawn_async_task(async move {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        release_tx
+    }
 
     #[test]
     fn test_disk_check_runner() {
@@ -290,7 +354,11 @@ mod tests {
                     tx_1.send(dur).unwrap();
                 }),
             );
-            runner.run(Task::InspectLatency { inspector });
+            runner.run(Task::InspectLatency {
+                start_ts: Instant::now(),
+                ttl: Duration::from_secs(5),
+                inspector,
+            });
             let latency = rx.recv().unwrap();
             assert!(latency > Duration::from_secs(0));
         }
@@ -306,10 +374,166 @@ mod tests {
                         tx_2.send(dur).unwrap();
                     }),
                 );
-                runner.run(Task::InspectLatency { inspector });
+                runner.run(Task::InspectLatency {
+                    start_ts: Instant::now(),
+                    ttl: Duration::from_secs(5),
+                    inspector,
+                });
                 rx.recv_timeout(Duration::from_secs(1)).unwrap_err();
             }
         }
         drop(runner);
+    }
+
+    #[test]
+    fn test_cloned_runner_drop_keeps_internal_bg_worker_alive() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (mut runner, _dir) = new_test_runner();
+
+        let new_task = |inspector| Task::InspectLatency {
+            start_ts: Instant::now(),
+            ttl: Duration::from_secs(5),
+            inspector,
+        };
+
+        runner.run(new_task(new_inspector(tx.clone())));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !runner.bg_worker.as_ref().unwrap().is_busy(),
+            "internal bg_worker should stay runnable after the cloned runner is dropped",
+        );
+
+        runner.run(new_task(new_inspector(tx)));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn test_disk_check_runner_queue_capacity() {
+        let callback_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut runner = Runner::dummy();
+        runner.bg_worker = None;
+
+        for i in 0..20 {
+            let callback_count = callback_count.clone();
+            let inspector = LatencyInspector::new(
+                i,
+                Box::new(move |_, _| {
+                    callback_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+            );
+            runner.run(Task::InspectLatency {
+                start_ts: Instant::now(),
+                ttl: Duration::from_secs(5),
+                inspector,
+            });
+        }
+
+        assert_eq!(runner.receiver.len(), 16);
+        assert_eq!(callback_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_shared_background_worker_delay_inflates_process_wait() {
+        // Reproduce the original production topology: the outer disk-check
+        // runnable shares the global background worker. If that worker is
+        // blocked by unrelated work, the inspect callback is delayed before it
+        // can even enter DiskChecker's dedicated background worker.
+        let shared_background = Builder::new("shared-background-worker")
+            .thread_count(1)
+            .create();
+        let (runner, _dir) = new_test_runner();
+        let scheduler = shared_background.start("legacy-raft-disk-check-worker", runner);
+        let release_blocker = block_worker(&shared_background);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        scheduler
+            .schedule(Task::InspectLatency {
+                start_ts: Instant::now(),
+                ttl: Duration::from_secs(5),
+                inspector: new_inspector(tx),
+            })
+            .unwrap();
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(100)).unwrap_err(),
+            RecvTimeoutError::Timeout
+        );
+
+        release_blocker.send(()).unwrap();
+        let duration = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            duration.process_wait_duration.unwrap_or_default() >= Duration::from_millis(100),
+            "shared background worker delay should be visible in process_wait: {:?}",
+            duration
+        );
+    }
+
+    #[test]
+    fn test_dedicated_dispatch_worker_isolates_process_wait() {
+        // Validate the new topology: even if the shared background worker is
+        // blocked, the disk-check outer runnable should still make progress on
+        // a dedicated foreground worker and keep process_wait low.
+        let shared_background = Builder::new("shared-background-worker")
+            .thread_count(1)
+            .create();
+        let release_blocker = block_worker(&shared_background);
+        let dedicated_dispatch_worker = Builder::new("disk-check-dispatcher")
+            .thread_count(1)
+            .create();
+
+        let (runner, _dir) = new_test_runner();
+        let scheduler = dedicated_dispatch_worker.start("dedicated-raft-disk-check-worker", runner);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        scheduler
+            .schedule(Task::InspectLatency {
+                start_ts: Instant::now(),
+                ttl: Duration::from_secs(5),
+                inspector: new_inspector(tx),
+            })
+            .unwrap();
+
+        let duration = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            duration.process_wait_duration.unwrap_or_default() < Duration::from_millis(100),
+            "dedicated dispatch worker should keep process_wait off the shared background path: {:?}",
+            duration
+        );
+
+        release_blocker.send(()).unwrap();
+    }
+
+    #[test]
+    fn test_expired_latency_inspect_is_dropped_without_blocking_following_tasks() {
+        let (mut runner, _dir) = new_test_runner();
+        let release_blocker = block_worker(runner.bg_worker.as_ref().unwrap());
+
+        let (stale_tx, stale_rx) = mpsc::sync_channel(1);
+        runner.run(Task::InspectLatency {
+            start_ts: Instant::now(),
+            ttl: Duration::from_millis(50),
+            inspector: new_inspector(stale_tx),
+        });
+
+        std::thread::sleep(Duration::from_millis(100));
+        release_blocker.send(()).unwrap();
+
+        assert_eq!(
+            stale_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_err(),
+            RecvTimeoutError::Disconnected,
+            "expired inspections should drop the inspector without finishing a stale callback",
+        );
+
+        let (fresh_tx, fresh_rx) = mpsc::sync_channel(1);
+        runner.run(Task::InspectLatency {
+            start_ts: Instant::now(),
+            ttl: Duration::from_secs(5),
+            inspector: new_inspector(fresh_tx),
+        });
+
+        fresh_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }

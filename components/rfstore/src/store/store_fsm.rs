@@ -52,7 +52,7 @@ use raftstore::{
         local_metrics::{RaftMetrics, TimeTracker},
         metrics::RaftEventDurationType,
         util::{self, is_initial_msg, is_region_initialized},
-        RegionReadProgressRegistry,
+        LocksStatus, RegionReadProgressRegistry,
     },
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
@@ -96,6 +96,7 @@ struct Workers {
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost<kvengine::Engine>,
 }
 
@@ -174,6 +175,9 @@ impl RaftBatchSystem {
                 .unwrap();
         }
         // Create schedulers for inspecting latency jitters of disk I/O operations.
+        let disk_check_dispatch_worker = Builder::new("disk_check_dispatcher")
+            .thread_count(1)
+            .create();
         let mut disk_check_schedulers = HashMap::new();
         {
             // Inspect disks of rfengine.
@@ -186,7 +190,7 @@ impl RaftBatchSystem {
                 DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
             };
             let disk_check_scheduler =
-                background_worker.start("raft-disk-check-worker", disk_check_runner);
+                disk_check_dispatch_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
             // Inspect disk of kvengine if necessary.
             let kvengine_independent_with_rfengine =
@@ -195,7 +199,7 @@ impl RaftBatchSystem {
             if kvengine_independent_with_rfengine {
                 let disk_check_runner = DiskCheckRunner::new(kvdb_dir.unwrap().to_path_buf());
                 let disk_check_scheduler =
-                    background_worker.start("kvdb-disk-check-worker", disk_check_runner);
+                    disk_check_dispatch_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
             }
         }
@@ -236,6 +240,7 @@ impl RaftBatchSystem {
             gc_worker,
             schema_worker,
             read_worker,
+            disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -412,6 +417,7 @@ impl RaftBatchSystem {
         workers.pd_worker.stop();
         workers.schema_worker.stop();
         workers.read_worker.stop();
+        workers.disk_check_dispatch_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
@@ -1162,10 +1168,11 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::ProposeEngineChangeSet {
                 region_id,
                 cs,
+                expected_region_epoch,
                 callback,
             } => {
                 tikv_util::set_current_region_thread_local(region_id);
-                self.on_propose_engine_change_set(region_id, cs, callback);
+                self.on_propose_engine_change_set(region_id, cs, expected_region_epoch, callback);
             }
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
@@ -1220,14 +1227,19 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::LatencyInspect {
                 factor,
                 send_time,
+                ttl,
                 mut inspector,
             } => {
-                inspector.record_wait_duration(send_time.saturating_elapsed());
+                let elapsed = send_time.saturating_elapsed();
+                inspector.record_wait_duration(elapsed);
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
-                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency { inspector })
-                    {
+                    if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
+                        start_ts: TiInstant::now(),
+                        ttl: ttl.saturating_sub(elapsed),
+                        inspector,
+                    }) {
                         warn!(
                             "failed to schedule disk check task";
                             "error" => ?e,
@@ -1743,6 +1755,7 @@ impl<'a> StoreMsgHandler<'a> {
         &mut self,
         region_id: u64,
         change_set: kvenginepb::ChangeSet,
+        expected_region_epoch: Option<RegionEpoch>,
         callback: Callback,
     ) {
         if change_set.get_property_key() == kvengine::ENCRYPTION_META_KEY
@@ -1759,19 +1772,17 @@ impl<'a> StoreMsgHandler<'a> {
         let peer = match self.ctx.try_get_peer(region_id) {
             Some(peer) => peer,
             None => {
-                let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
-                resp.mut_header().mut_error().set_message(format!(
-                    "region {} not found when proposing engine change set",
-                    region_id
+                callback.invoke_with_response(crate::store::cmd_resp::new_error(
+                    crate::Error::RegionNotFound(region_id, None),
                 ));
-                callback.invoke_with_response(resp);
                 return;
             }
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
         let peer_meta = peer_fsm.peer.peer.clone();
-        let region_epoch = peer_fsm.peer.region().get_region_epoch().clone();
+        let region_epoch = expected_region_epoch
+            .unwrap_or_else(|| peer_fsm.peer.region().get_region_epoch().clone());
         let term = peer_fsm.peer.term();
 
         let mut req = RaftCmdRequest::default();
@@ -1904,6 +1915,23 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
+
+        // Distribute in-memory pessimistic locks to new split regions.
+        // This must happen before creating new peers so the locks are properly
+        // distributed. The derived region keeps locks in its key range, while
+        // new regions get their respective locks.
+        let region_locks = {
+            let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+            // Update version for the derived region to ensure readers using old epoch
+            // will fail with EpochNotMatch.
+            pessimistic_locks.version = derived.get_region_epoch().get_version();
+            // Group locks by their key ranges and distribute to new regions.
+            // Locks that belong to the derived region stay in the original map.
+            pessimistic_locks.group_by_regions(&regions, &derived)
+        };
+
+        fail_point!("on_split_invalidate_locks");
+
         self.ctx.store_meta.lock().unwrap().set_region(
             derived,
             &mut peer_fsm.peer,
@@ -1918,7 +1946,7 @@ impl<'a> StoreMsgHandler<'a> {
             .set_shard_active(region_id, is_leader);
         let tag = peer_fsm.peer.tag();
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             // Notify pd immediately to let it update the region meta.
             info!(
                 "notify pd with split";
@@ -1942,8 +1970,8 @@ impl<'a> StoreMsgHandler<'a> {
         }
 
         let mut new_peers = vec![];
-        for new_region in regions {
-            let new_peer_id = get_peer_id_by_store_id(&new_region, self.store.id).unwrap();
+        for (new_region, locks) in regions.iter().zip(region_locks) {
+            let new_peer_id = get_peer_id_by_store_id(new_region, self.store.id).unwrap();
             let new_region_id = new_region.get_id();
 
             if new_region_id == region_id {
@@ -1955,7 +1983,7 @@ impl<'a> StoreMsgHandler<'a> {
                 let pending_snap = peer_fsm.peer.has_pending_snapshot();
                 let initialized = peer_fsm.peer.is_initialized();
                 let pending_remove = peer_fsm.peer.pending_remove;
-                let peer_id_changed = !region_has_peer(&new_region, peer_fsm.peer_id());
+                let peer_id_changed = !region_has_peer(new_region, peer_fsm.peer_id());
                 if pending_snap || initialized || pending_remove || peer_id_changed {
                     // We already received the snapshot, the snapshot must be newer than the newly
                     // split one, we should keep the newer peer.
@@ -1990,7 +2018,7 @@ impl<'a> StoreMsgHandler<'a> {
                 self.ctx.store_id(),
                 &self.ctx.cfg,
                 self.ctx.global.engines.clone(),
-                &new_region,
+                new_region,
                 self.ctx.global.read_scheduler.clone(),
             ) {
                 Ok(new_peer) => new_peer,
@@ -2014,12 +2042,15 @@ impl<'a> StoreMsgHandler<'a> {
             new_peer.peer.need_campaign = is_leader;
 
             if is_leader {
+                // Transfer in-memory pessimistic locks to the new peer.
+                // The locks were grouped by `group_by_regions` earlier.
+                *new_peer.peer.txn_ext.pessimistic_locks.write() = locks;
                 // The new peer is likely to become leader, send a heartbeat immediately to
                 // reduce client query miss.
-                new_peer.peer.heartbeat_pd(self.ctx);
+                new_peer.peer.heartbeat_pd(self.ctx, true);
             }
             self.ctx.global.coprocessor_host.on_region_changed(
-                &new_region,
+                new_region,
                 RegionChangeEvent::Create,
                 new_peer.peer.get_role(),
             );
@@ -2134,7 +2165,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "region" => ?peer_fsm.peer.region(),
             );
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
 
             // Remove or demote leader will cause this raft group unavailable
             // until new leader elected, but we can't revert this operation
@@ -2431,6 +2462,17 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::RestoreShard { cs } => {
                         self.on_restore_shard_result(cs);
                     }
+                    ExecResult::TransferLeader { term } => {
+                        // The new leader has applied the TransferLeader command.
+                        // Send ack message back to the old leader with the context
+                        // to signal that it's safe to proceed with the transfer.
+                        // The message will be sent when handle_raft_ready is called below.
+                        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+                        // Verify term hasn't changed since the command was proposed
+                        if term == peer_fsm.peer.term() {
+                            peer_fsm.peer.ack_transfer_leader_msg();
+                        }
+                    }
                     ExecResult::SyncEncryptionMeta { region_id } => {
                         self.on_sync_encryption_meta_result(region_id);
                     }
@@ -2483,6 +2525,15 @@ impl<'a> StoreMsgHandler<'a> {
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
         handler.propose_raft_command(req, TraceContext::default(), cb, Some(&mut *store_meta));
+        // If the fence is satisfied, clear it after we attempt PrepareMerge.
+        // Even if prechecks fail, don't leave the region stuck rejecting proposals.
+        let applied_index = peer_fsm.peer.get_store().applied_index();
+        if peer_fsm.peer.prepare_merge_fence > 0
+            && applied_index >= peer_fsm.peer.prepare_merge_fence
+        {
+            peer_fsm.peer.prepare_merge_fence = 0;
+            peer_fsm.peer.pending_prepare_merge = None;
+        }
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {
@@ -2504,7 +2555,7 @@ impl<'a> StoreMsgHandler<'a> {
             RegionChangeReason::PrepareMerge,
         );
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             info!(
                 "notify pd with prepare merge";
                 "tag" => peer_fsm.peer.tag(),
@@ -2580,7 +2631,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let tag = peer_fsm.peer.tag();
         if is_leader {
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             // Notify pd immediately to let it update the region meta.
             info!(
                 "notify pd with commit merge";
@@ -2626,7 +2677,21 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "commit_index" => commit,
             );
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            // Clear merge fence on rollback - this is critical to avoid liveness issues.
+            // The fence was set when PrepareMerge started but now the merge is being
+            // rolled back, so we must clear it to allow new proposals.
+            peer_fsm.peer.prepare_merge_fence = 0;
+            peer_fsm.peer.pending_prepare_merge = None;
+
+            // Reset in-memory pessimistic lock status after rollback merge.
+            // The locks were set to MergingRegion status before PrepareMerge.
+            {
+                let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+                if pessimistic_locks.status == LocksStatus::MergingRegion {
+                    pessimistic_locks.status = LocksStatus::Normal;
+                }
+            }
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
         }
     }
 
@@ -2660,6 +2725,15 @@ impl<'a> StoreMsgHandler<'a> {
             tag, region
         );
 
+        {
+            let mut pessimistic_locks = peer_fsm.peer.txn_ext.pessimistic_locks.write();
+            pessimistic_locks.clear();
+            info!(
+                "clear in-memory pessimistic locks in on_restore_shard_result, region {:?}",
+                region
+            );
+        }
+
         let is_leader = peer_fsm.peer.is_leader();
         self.ctx.store_meta.lock().unwrap().set_region(
             region,
@@ -2669,7 +2743,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         if is_leader {
             let tag = peer_fsm.peer.tag();
-            peer_fsm.peer.heartbeat_pd(self.ctx);
+            peer_fsm.peer.heartbeat_pd(self.ctx, true);
             info!(
                 "{} store_fsm::on_restore_shard_result: notify pd, peer_id: {}",
                 tag,

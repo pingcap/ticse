@@ -91,6 +91,26 @@ pub trait RequestHandler: Send {
         // Do nothing by default
     }
 
+    /// Collects executor inputs for RUV2 billing.
+    fn collect_executor_inputs(&self, _dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
+        // Do nothing by default
+    }
+
+    /// Collects total executor iterations for RUV2 billing.
+    fn collect_executor_iterations(&self) -> u64 {
+        0
+    }
+
+    /// Populates RUV2 metrics for the current response.
+    fn set_ru_v2_metrics(&mut self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
+        let iterations = self.collect_executor_iterations();
+        let mut inputs = kvrpcpb::ExecutorInputs::new();
+        self.collect_executor_inputs(&mut inputs);
+        ru_v2.set_coprocessor_response_bytes(resp_bytes);
+        ru_v2.set_coprocessor_executor_iterations(iterations);
+        ru_v2.set_executor_inputs(inputs);
+    }
+
     fn into_boxed(self) -> Box<dyn RequestHandler>
     where
         Self: 'static + Sized,
@@ -152,6 +172,9 @@ pub struct ReqContextInner {
 
     /// Perf level
     pub perf_level: PerfLevel,
+
+    /// Pattern for lazy remote execution based on actual execution cost.
+    pub lazy_remote_pattern: Option<String>,
 }
 
 impl ReqContextInner {
@@ -166,6 +189,7 @@ impl ReqContextInner {
         txn_start_ts: TimeStamp,
         cache_match_version: Option<u64>,
         perf_level: PerfLevel,
+        lazy_remote_pattern: Option<String>,
     ) -> Self {
         let mut deadline_duration = max_handle_duration;
         if context.max_execution_duration_ms > 0 {
@@ -197,6 +221,7 @@ impl ReqContextInner {
             lower_bound,
             upper_bound,
             perf_level,
+            lazy_remote_pattern,
         }
     }
 
@@ -212,6 +237,7 @@ impl ReqContextInner {
             TimeStamp::max(),
             None,
             PerfLevel::EnableCount,
+            None,
         )
     }
 
@@ -268,6 +294,7 @@ impl ReqContext {
         txn_start_ts: TimeStamp,
         cache_match_version: Option<u64>,
         perf_level: PerfLevel,
+        lazy_remote_pattern: Option<String>,
     ) -> Self {
         ReqContextInner::new(
             tag,
@@ -279,6 +306,7 @@ impl ReqContext {
             txn_start_ts,
             cache_match_version,
             perf_level,
+            lazy_remote_pattern,
         )
         .into()
     }
@@ -334,6 +362,7 @@ mod tests {
             TimeStamp::max(),
             None,
             PerfLevel::EnableCount,
+            None,
         )
     }
 
@@ -402,6 +431,7 @@ mod tests {
             txn_start_ts,
             cache_match_version,
             perf_level,
+            None,
         );
 
         let ctx = ReqContext::new(
@@ -414,6 +444,7 @@ mod tests {
             txn_start_ts,
             cache_match_version,
             perf_level,
+            None,
         );
 
         // deadlines are not exactly equal, just compare the delta

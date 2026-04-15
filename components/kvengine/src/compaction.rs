@@ -243,8 +243,9 @@ impl CompactionClient {
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
+                    Some(req.keyspace_id()),
                 )
-                .unwrap(),
+                .map_err(|e| -> Error { box_err!("invalid exported encryption meta: {}", e) })?,
             )
         } else if !req.exported_encryption_key.is_empty() {
             Some(
@@ -2444,13 +2445,25 @@ pub async fn handle_remote_compaction(
     };
 
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
-        Some(
-            current_data_key_from_encryption_meta_bytes(
-                encryption_key_manager,
-                &comp_req.exported_encryption_meta,
-            )
-            .unwrap(),
-        )
+        match current_data_key_from_encryption_meta_bytes(
+            encryption_key_manager,
+            &comp_req.exported_encryption_meta,
+            Some(comp_req.keyspace_id()),
+        ) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                warn!(
+                    "failed to parse exported encryption meta in remote compaction request";
+                    "tag" => comp_req.get_tag(),
+                    "keyspace_id" => comp_req.keyspace_id(),
+                    "err" => %e,
+                );
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(format!("invalid exported encryption meta: {}", e).into())
+                    .unwrap());
+            }
+        }
     } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
@@ -2536,21 +2549,18 @@ impl LocalIdAllocator {
         }
     }
 
-    async fn alloc_id(&mut self) -> u64 {
+    async fn alloc_id(&mut self) -> Result<u64> {
         if self.file_ids.is_empty() && self.num_files_quota > 0 {
             let allocated = self
                 .id_allocator
                 .alloc_id_async(std::cmp::min(64, self.num_files_quota))
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("failed to allocate id: {:?}", e);
-                });
+                .await?;
             self.file_ids.extend_from_slice(&allocated);
             self.num_files_quota -= allocated.len();
         }
-        self.file_ids.pop().unwrap_or_else(|| {
-            panic!("compaction runs out of file ids");
-        })
+        self.file_ids
+            .pop()
+            .ok_or_else(|| Error::ErrAllocId("compaction runs out of file ids".to_string()))
     }
 }
 
@@ -2761,7 +2771,7 @@ async fn compact_destroy_range(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -2790,7 +2800,7 @@ async fn compact_destroy_range(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         let dfs_clone = dfs.clone();
@@ -2899,7 +2909,7 @@ async fn compact_destroy_range_for_columnar(
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_l0_version(),
             ctx.encryption_key.clone(),
         );
@@ -3032,7 +3042,7 @@ async fn compact_truncate_ts(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -3061,7 +3071,7 @@ async fn compact_truncate_ts(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
 
@@ -3159,7 +3169,7 @@ async fn compact_truncate_ts_for_columnar(
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_l0_version(),
             ctx.encryption_key.clone(),
         );
@@ -3285,7 +3295,7 @@ async fn compact_trim_over_bound(
             if builder.is_empty() {
                 continue;
             }
-            let (mut l0_create, data) = builder.finish();
+            let (mut l0_create, data) = builder.finish()?;
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
@@ -3312,7 +3322,7 @@ async fn compact_trim_over_bound(
                 continue;
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
-            let res = builder.finish(0, &mut buf);
+            let res = builder.finish(0, &mut buf)?;
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
         let dfs_clone = dfs.clone();
@@ -3423,7 +3433,7 @@ async fn compact_trim_over_bound_for_columnar(
             &req.outer_end
         };
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_l0_version(),
             ctx.encryption_key.clone(),
         );
@@ -3535,7 +3545,22 @@ fn persist_sst(
     opts: dfs::Options,
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
-    let res = builder.finish(0, &mut buf);
+    let res = match builder.finish(0, &mut buf) {
+        Ok(res) => res,
+        Err(err) => {
+            let err_msg = format!(
+                "persist_sst build failed: id={}, cf={}, level={}: {}",
+                id, cf, target_lvl, err
+            );
+            fs.get_runtime().spawn(async move {
+                let _ = tx
+                    .send(Err(dfs::Error::Other(err_msg)))
+                    .await
+                    .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
+            });
+            return;
+        }
+    };
     let tbl_create = new_table_create_pb(
         id,
         target_lvl,
@@ -3634,7 +3659,7 @@ async fn compact_for_cf(
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
-    let mut cur_sst_id = id_allocator.alloc_id().await;
+    let mut cur_sst_id = id_allocator.alloc_id().await?;
 
     let mut sst_builder = sstable::Builder::new(
         cur_sst_id,
@@ -3650,7 +3675,7 @@ async fn compact_for_cf(
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
     let mut blob_table_builder = if let Some(config) = bt_config {
-        cur_blob_table_id = id_allocator.alloc_id().await;
+        cur_blob_table_id = id_allocator.alloc_id().await?;
         Some((
             config,
             BlobTableBuilder::new(
@@ -3697,7 +3722,7 @@ async fn compact_for_cf(
                         fs.clone(),
                         opts,
                     );
-                    cur_sst_id = id_allocator.alloc_id().await;
+                    cur_sst_id = id_allocator.alloc_id().await?;
                     sst_builder.reset(cur_sst_id);
                 }
                 if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
@@ -3710,7 +3735,7 @@ async fn compact_for_cf(
                             fs.clone(),
                             opts,
                         );
-                        cur_blob_table_id = id_allocator.alloc_id().await;
+                        cur_blob_table_id = id_allocator.alloc_id().await?;
                         bt_builder.reset(cur_blob_table_id);
                     }
                 }
@@ -4131,7 +4156,7 @@ async fn compact_table_for_columnar(
                 file_builder.add_table(tbl_builder);
                 *cnt += 1;
                 persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
-                file_builder.reset(id_allocator.alloc_id().await);
+                file_builder.reset(id_allocator.alloc_id().await?);
                 tbl_builder = ColumnarTableBuilder::new(
                     schema.clone(),
                     *columnar_config,
@@ -4171,7 +4196,7 @@ async fn transform_for_columnar(
         .with_type(FileType::Columnar);
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         snap_version,
         ctx.encryption_key.clone(),
     );
@@ -4372,7 +4397,7 @@ async fn columnar_major_compact_for_clear_tables(
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_table.get_l0_version(),
             ctx.encryption_key.clone(),
         );
@@ -4579,7 +4604,7 @@ async fn convert_row_file_to_columnar_file(
     let columnar_table_ids = ret.mut_columnar_table_ids();
     columnar_table_ids.extend_from_slice(&overlap_tables);
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         Some(columnar_compaction.snap_version),
         ctx.encryption_key.clone(),
     );
@@ -4726,7 +4751,7 @@ async fn compact_columnar_l0_files(
     let columnar_table_ids = ret.mut_columnar_table_ids();
     columnar_table_ids.extend_from_slice(&overlap_tables);
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         Some(snap_version),
         ctx.encryption_key.clone(),
     );
@@ -4876,7 +4901,7 @@ async fn compact_columnar_l1_files(
     let columnar_table_ids = ret.mut_columnar_table_ids();
     columnar_table_ids.extend_from_slice(&overlap_tables);
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         None,
         ctx.encryption_key.clone(),
     );
@@ -5036,7 +5061,7 @@ async fn update_vector_index(
         res = merge_reader.read(&mut block, 1024).await?;
     }
     let buf = vec_builder.build()?;
-    let file_id = id_allocator.alloc_id().await;
+    let file_id = id_allocator.alloc_id().await?;
     // Dfs create must be called in the tokio runtime.
     let _enter = fs.get_runtime().enter();
     fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
@@ -5397,7 +5422,39 @@ fn is_compaction_blocked(keyspace_id: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
     use super::*;
+
+    struct FailingIdAllocator;
+
+    #[async_trait]
+    impl IdAllocator for FailingIdAllocator {
+        fn alloc_id(&self, _count: usize) -> Result<Vec<u64>> {
+            Err(Error::ErrAllocId("test: alloc id timeout".to_string()))
+        }
+        async fn alloc_id_async(&self, _count: usize) -> Result<Vec<u64>> {
+            Err(Error::ErrAllocId("test: alloc id timeout".to_string()))
+        }
+    }
+
+    // Verify LocalIdAllocator::alloc_id returns an error (not panic) when
+    // alloc_id_async fails. This is the same class of bug as issue #3370 /
+    // PR #3433, but in the compaction execution path.
+    #[tokio::test]
+    async fn test_local_id_allocator_returns_error_on_alloc_failure() {
+        let allocator = Arc::new(FailingIdAllocator);
+        // Empty initial file_ids forces alloc_id to call alloc_id_async.
+        let mut local = LocalIdAllocator::new(allocator, vec![]);
+        let result = local.alloc_id().await;
+        assert!(result.is_err());
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(
+            err_msg.contains("alloc id"),
+            "unexpected error: {}",
+            err_msg
+        );
+    }
 
     #[test]
     fn test_compaction_request_gc_safe_point_serde_compatibility() {

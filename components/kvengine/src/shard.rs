@@ -242,13 +242,16 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key =
-            encryption_key_from_shard_properties(props, encryption_key_manager.clone(), master_key)
-                .map(|ek| {
-                    encryption_key_manager
-                        .register_current_key_for_shard(props.shard_id, ek.clone());
-                    ek
-                });
+        let encryption_key = encryption_key_from_shard_properties(
+            props,
+            encryption_key_manager.clone(),
+            master_key,
+            Some(range.keyspace_id),
+        )
+        .map(|ek| {
+            encryption_key_manager.register_current_key_for_shard(props.shard_id, ek.clone());
+            ek
+        });
         let limiter = RegionLimiter::new((&opt.flow_control).into());
         let shard = Self {
             engine_id,
@@ -421,6 +424,7 @@ impl Shard {
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             )
         } else {
             None
@@ -2189,7 +2193,7 @@ impl ShardDataCore {
         self.limiter.update_usage(
             tag,
             mem_table_size,
-            tikv_util::sys::memory_usage_reaches_throttling_level,
+            tikv_util::sys::memory_usage_over_throttling_level,
         );
     }
 
@@ -2603,10 +2607,11 @@ pub fn encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
+    keyspace_id: Option<u32>,
 ) -> Option<EncryptionKey> {
     get_shard_property(ENCRYPTION_META_KEY, props)
         .map(|v| {
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v)
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &v, keyspace_id)
                 .expect("failed to get key from ENCRYPTION_META_KEY")
         })
         .or_else(|| {

@@ -356,6 +356,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Returns PD leader client URLs for HTTP APIs.
+    fn get_leader_client_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Creates the cluster with cluster ID, node, stores and first Region.
     /// If the cluster is already bootstrapped, return ClusterBootstrapped
     /// error. When a node starts, if it finds nothing in the node and
@@ -503,6 +508,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         &self,
         _region: metapb::Region,
         _count: usize,
+        _reason: pdpb::SplitReason,
     ) -> PdFuture<pdpb::AskBatchSplitResponse> {
         unimplemented!();
     }
@@ -809,6 +815,25 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         _start_id: Option<u32>,
         _limit: Option<u32>,
     ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
+        unimplemented!();
+    }
+
+    /// Patch keyspace config in PD.
+    ///
+    /// The config is a string map stored in PD keyspace meta.
+    ///
+    /// This uses PD's JSON Merge Patch semantics:
+    /// - `Some(value)` sets / overwrites the config entry.
+    /// - `None` deletes the config entry.
+    ///
+    /// Note: In real PD, updating config is done via PD HTTP API. The default
+    /// `RpcClient` implementation uses HTTP, while mock/test PD may implement
+    /// this method in-memory.
+    fn patch_keyspace_config(
+        &self,
+        _keyspace_id: u32,
+        _config: HashMap<String, Option<String>>,
+    ) -> PdFuture<()> {
         unimplemented!();
     }
 

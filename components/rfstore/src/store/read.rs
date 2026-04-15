@@ -1,8 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+use std::{
+    num::NonZeroU64,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use crossbeam::atomic::AtomicCell;
@@ -276,13 +279,17 @@ impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
         if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
             if snap.get_version() == region_ver {
-                let extra_op = self
+                // LocalReader bypasses raftstore and returns the snapshot directly.
+                // Populate `term` from the cached delegate so storage can do term-based checks
+                // (e.g. in-memory pessimistic lock table) deterministically.
+                let (extra_op, term) = self
                     .delegates
                     .get_no_promote(&region_id)
-                    .map(|d| d.txn_extra_op.load())
-                    .unwrap_or(TxnExtraOp::Noop);
+                    .map(|d| (d.txn_extra_op.load(), NonZeroU64::new(d.term)))
+                    .unwrap_or((TxnExtraOp::Noop, None));
                 let mut snapshot = RegionSnapshot::from_snapshot(snap, None);
                 snapshot.txn_extra_op = extra_op;
+                snapshot.term = term;
                 return Ok(snapshot);
             }
         }
@@ -443,6 +450,7 @@ impl LocalReader {
                 cmd_resp::bind_term(&mut response.response, delegate.term);
                 if let Some(snap) = response.snapshot.as_mut() {
                     snap.txn_ext = Some(delegate.txn_ext.clone());
+                    snap.term = NonZeroU64::new(delegate.term);
                     snap.txn_extra_op = response.txn_extra_op;
                     snap.bucket_meta = delegate.bucket_meta.clone();
                 }
@@ -476,6 +484,55 @@ impl LocalReader {
         // TODO: Pass a proper trace context here.
         self.propose_raft_command(read_id, req, TraceContext::default(), cb);
         maybe_tls_local_read_metrics_flush();
+    }
+}
+
+#[cfg(all(test, feature = "testexport"))]
+mod tests {
+    use std::{num::NonZeroU64, sync::Arc};
+
+    use dashmap::DashMap;
+    use tikv_util::mpsc;
+
+    use super::{LocalReader, ReadDelegate, ReadExecutor};
+    use crate::RaftRouter;
+
+    #[test]
+    fn test_localreader_direct_snapshot_sets_term() {
+        // This exercises `LocalReader::get_snapshot`'s fast-path, which bypasses
+        // raftstore and returns a kvengine snapshot directly.
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+
+        let region_id = 1;
+        let region_ver = test_engine
+            .engine
+            .get_snap_access(region_id)
+            .expect("test shard must exist")
+            .get_version();
+
+        let store_readers: Arc<DashMap<u64, ReadDelegate>> = Arc::new(DashMap::new());
+        let mut delegate = ReadDelegate::mock(region_id);
+        delegate.term = 7;
+        store_readers.insert(region_id, delegate);
+
+        let (peer_sender, _peer_receiver) = mpsc::unbounded();
+        let (store_sender, _store_receiver) = mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+
+        let mut reader = LocalReader::new(test_engine.engine.clone(), store_readers, router);
+
+        // Prime LocalReader's delegate cache. `get_snapshot` reads
+        // `term`/`txn_extra_op` from `self.delegates` (not `store_readers`) on
+        // the fast-path.
+        let cached_delegate = reader
+            .get_delegate(region_id)
+            .expect("delegate should exist");
+        assert_eq!(cached_delegate.term, 7);
+
+        let snap = reader
+            .get_snapshot(region_id, region_ver)
+            .expect("snapshot should be available");
+        assert_eq!(snap.term, NonZeroU64::new(7));
     }
 }
 

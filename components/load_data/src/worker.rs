@@ -1469,7 +1469,17 @@ impl BuildingWorker {
                 entries += 1;
             }
             batch.clear();
-            let res = builder.finish(0, &mut batch);
+            let res = match builder.finish(0, &mut batch) {
+                Ok(res) => res,
+                Err(e) => {
+                    info!(
+                        "{} worker-{} failed to finish sst file {}, error: {:?}",
+                        task_id, worker_id, file_id, e
+                    );
+                    sender.send(Err(Error::Other(Box::new(e)))).unwrap();
+                    return;
+                }
+            };
             let data: Bytes = batch.into();
             let sst_meta = SstMeta {
                 id: file_id,

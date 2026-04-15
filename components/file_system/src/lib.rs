@@ -332,6 +332,23 @@ pub fn create_dir_if_not_exist<P: AsRef<Path>>(dir: P) -> io::Result<bool> {
 
 /// Call fsync on directory by its path
 pub fn sync_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    // Simulate sync_dir error for specified path
+    {
+        let path = path.as_ref();
+        if fail::eval("file_system::sync_dir_error", |v| {
+            v.map_or(true, |m| {
+                m.is_empty() || path.to_string_lossy().contains(m.as_str())
+            })
+        })
+        .unwrap_or(false)
+        {
+            return Err(io::Error::new(
+                ErrorKind::Other,
+                "injected: file_system::sync_dir_error",
+            ));
+        }
+    }
+
     // File::open will not error when opening a directory
     // because it just call libc::open and do not do the file or dir check
     File::open(path)?.sync_all()

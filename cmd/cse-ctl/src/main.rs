@@ -29,6 +29,7 @@ use std::{env, fs::OpenOptions, io, sync::LazyLock};
 
 use backup::{execute_show_backup_list, ShowBackupListArgs};
 use clap::{Args, Parser, Subcommand};
+use encryption::{execute_encryption_command, EncryptionCommand};
 use native_br::common::step_to_stdout;
 use region::{execute_region_command, RegionCommand};
 use slog::Drain;
@@ -38,7 +39,6 @@ use crate::{
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
-    encryption::{execute_encryption, EncryptionArgs},
     http::HttpArgs,
     mvcc::{execute_mvcc, MvccArgs},
     pack_backup::{execute_pack_backup, PackBackupArgs},
@@ -62,8 +62,9 @@ fn main() {
     }
     init_logger();
     step_to_stdout();
-    let x: Cli = Cli::parse();
-    match x.command {
+    let cli: Cli = Cli::parse();
+    cli.apply_tls_env_overrides();
+    match cli.command {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
         }
@@ -110,9 +111,36 @@ fn main() {
         Region(region_cmd) => {
             execute_region_command(region_cmd);
         }
-        Encryption(args) => {
-            execute_encryption(args);
+        Encryption(encryption_cmd) => {
+            execute_encryption_command(encryption_cmd);
         }
+    }
+}
+
+impl Cli {
+    fn tls_override_values(&self) -> Result<Option<(&str, &str, &str)>, &'static str> {
+        match (
+            self.ca_path.as_deref(),
+            self.cert_path.as_deref(),
+            self.key_path.as_deref(),
+        ) {
+            (Some(ca), Some(cert), Some(key)) => Ok(Some((ca, cert, key))),
+            (None, None, None) => Ok(None),
+            _ => Err("--ca-path, --cert-path, and --key-path must be set together"),
+        }
+    }
+
+    fn apply_tls_env_overrides(&self) {
+        let Some((ca, cert, key)) = self.tls_override_values().unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }) else {
+            return;
+        };
+
+        env::set_var("CA_PATH", ca);
+        env::set_var("CERT_PATH", cert);
+        env::set_var("KEY_PATH", key);
     }
 }
 
@@ -155,6 +183,18 @@ static VERSION_INFO: LazyLock<String> = LazyLock::new(|| {
 #[derive(Parser)]
 #[clap(author, version = &**VERSION_INFO, about, long_about = None)]
 pub struct Cli {
+    #[clap(long, global = true)]
+    /// Set the CA certificate path (overrides env `CA_PATH`).
+    pub ca_path: Option<String>,
+
+    #[clap(long, global = true)]
+    /// Set the certificate path (overrides env `CERT_PATH`).
+    pub cert_path: Option<String>,
+
+    #[clap(long, global = true)]
+    /// Set the private key path (overrides env `KEY_PATH`).
+    pub key_path: Option<String>,
+
     #[clap(subcommand)]
     command: Commands,
 }
@@ -194,8 +234,8 @@ pub enum Commands {
     Test(TestArgs),
     /// Region related commands.
     Region(RegionCommand),
-    /// Show encryption status for regions or keyspaces.
-    Encryption(EncryptionArgs),
+    /// Encryption key management commands.
+    Encryption(EncryptionCommand),
 }
 
 #[derive(Args)]
@@ -237,5 +277,74 @@ fn execute_show(args: ShowArgs) {
             execute_show_txn_chunk(args);
         }
         ShowCommands::TxnLog(args) => execute_show_txn_log(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Commands};
+
+    #[test]
+    fn test_cli_parses_global_tls_args() {
+        let cli = Cli::parse_from([
+            "cse-ctl",
+            "--ca-path",
+            "/tmp/ca.pem",
+            "--cert-path",
+            "/tmp/cert.pem",
+            "--key-path",
+            "/tmp/key.pem",
+            "encryption",
+            "status",
+            "--keyspace-name",
+            "test_keyspace",
+        ]);
+
+        assert_eq!(cli.ca_path.as_deref(), Some("/tmp/ca.pem"));
+        assert_eq!(cli.cert_path.as_deref(), Some("/tmp/cert.pem"));
+        assert_eq!(cli.key_path.as_deref(), Some("/tmp/key.pem"));
+        assert!(matches!(cli.command, Commands::Encryption(_)));
+    }
+
+    #[test]
+    fn test_tls_override_values_require_all_paths() {
+        let cli = Cli::parse_from([
+            "cse-ctl",
+            "--ca-path",
+            "/tmp/ca.pem",
+            "encryption",
+            "status",
+            "--keyspace-name",
+            "test_keyspace",
+        ]);
+
+        assert_eq!(
+            cli.tls_override_values().unwrap_err(),
+            "--ca-path, --cert-path, and --key-path must be set together"
+        );
+    }
+
+    #[test]
+    fn test_cli_parses_global_tls_args_with_keyspace_id() {
+        let cli = Cli::parse_from([
+            "cse-ctl",
+            "--ca-path",
+            "/tmp/ca.pem",
+            "--cert-path",
+            "/tmp/cert.pem",
+            "--key-path",
+            "/tmp/key.pem",
+            "encryption",
+            "status",
+            "--keyspace-id",
+            "42",
+        ]);
+
+        assert_eq!(cli.ca_path.as_deref(), Some("/tmp/ca.pem"));
+        assert_eq!(cli.cert_path.as_deref(), Some("/tmp/cert.pem"));
+        assert_eq!(cli.key_path.as_deref(), Some("/tmp/key.pem"));
+        assert!(matches!(cli.command, Commands::Encryption(_)));
     }
 }

@@ -401,7 +401,7 @@ impl Engine {
                     // We can not ensure the order of l0 files with the same version, so we must
                     // ensure a single key's multiple versions are stored
                     // in a single file.
-                    l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder));
+                    l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder)?);
                     let next_fid = match fids.pop() {
                         Some(fid) => fid,
                         None => self.id_allocator.alloc_id_async(1).await?.pop().unwrap(),
@@ -413,7 +413,7 @@ impl Engine {
                 it.next_all_version();
             }
             if !write_cf_builder.is_empty() {
-                l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder));
+                l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder)?);
             }
         }
         let mut l0_builder = sstable::L0Builder::new(
@@ -453,7 +453,7 @@ impl Engine {
             }
         }
         if !l0_builder.is_empty() {
-            l0s.push(l0_builder.finish());
+            l0s.push(l0_builder.finish()?);
         }
         if l0s.len() > 1 {
             let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
@@ -462,16 +462,16 @@ impl Engine {
         Ok(l0s)
     }
 
-    fn finish_builder_for_l0(builder: &mut Builder) -> (L0Create, Bytes) {
+    fn finish_builder_for_l0(builder: &mut Builder) -> Result<(L0Create, Bytes)> {
         let mut data_buf = Vec::with_capacity(builder.estimated_size());
-        let mut res = builder.finish(0, &mut data_buf);
+        let mut res = builder.finish(0, &mut data_buf)?;
         let l0_create = new_l0_create_pb(
             res.id,
             mem::take(&mut res.smallest),
             mem::take(&mut res.biggest),
             data_buf.len() as u32,
         );
-        (l0_create, data_buf.into())
+        Ok((l0_create, data_buf.into()))
     }
 
     pub(crate) fn persist_table(

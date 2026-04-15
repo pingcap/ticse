@@ -66,8 +66,8 @@ use tikv_util::{
         SysQuota,
     },
     time::Instant,
+    AsyncSafeRuntime,
 };
-use tokio::runtime::Runtime;
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
@@ -117,7 +117,7 @@ impl Future for ServerFuture {
 
 // Entry for `tikv_worker` binary.
 pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: Arc<dyn PdClient>) {
-    let thread_pool = Arc::new(
+    let thread_pool = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(SysQuota::cpu_cores_quota() as usize)
@@ -125,17 +125,17 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .with_sys_hooks()
             .build()
             .unwrap(),
-    );
-    let hyper_runtime = Arc::new(
+    ));
+    let hyper_runtime = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("hyper-server")
             .build()
             .unwrap(),
-    );
+    ));
     let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let running_ctl = RunningController::default();
-    let (server, _) = start_server(
+    let (server, ctx) = start_server(
         config,
         config_file_path,
         thread_pool.clone(),
@@ -159,6 +159,18 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             _ = close_rx => {}
         }
     });
+    // Keep one synchronous owner of `Context` until the Hyper server future has
+    // fully exited. `Context` owns managers that in turn own Tokio runtimes.
+    // `shutdown_runtimes!` only closes the top-level worker runtimes if their
+    // `Arc` ownership has already become unique; it cannot prevent a later
+    // async-held `Arc<Context>` from becoming the last owner of a nested
+    // runtime. If that happened on a Hyper task, Tokio would panic with
+    // "Cannot drop a runtime in a context where blocking is not allowed".
+    // Drop `ctx` here, on the caller thread, before shutting down the top-level
+    // worker runtimes.
+    drop(running_ctl);
+    stop_services(&ctx);
+    drop(ctx);
     // Final shutdown sequence for all background tasks (centralized macro)
     shutdown_runtimes!(hyper_runtime, thread_pool);
 }
@@ -168,8 +180,8 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
 fn start_server(
     config: Config,
     config_file_path: Option<PathBuf>,
-    thread_pool: Arc<Runtime>,
-    hyper_runtime: Arc<Runtime>,
+    thread_pool: Arc<AsyncSafeRuntime>,
+    hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
@@ -268,7 +280,7 @@ fn start_server(
         native_br_data_dir,
         config.clone(),
     ));
-    spawn_br_background_worker(br_manager.clone(), config_file_path);
+    spawn_br_background_worker(br_manager.clone(), config_file_path, running_ctl.handle());
 
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_entries));
 
@@ -404,17 +416,21 @@ fn start_server(
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
+        // Keep the detached register thread under the worker running state so
+        // shutdown can stop it promptly instead of letting it outlive the
+        // synchronous shutdown path with its captured DFS state.
+        let running = running_ctl.handle();
         std::thread::Builder::new()
             .name("upd-remote-compact-worker".into())
             .spawn_wrapper(move || {
-                loop {
+                while running.get() {
                     register_compactor_to_all_stores(
                         pd.clone(),
                         s3fs.clone(),
                         remote_compact_url.clone(),
                         security_mgr.clone(),
                     );
-                    std::thread::sleep(duration);
+                    sleep_with_running(&running, duration);
                 }
             })
             .unwrap();
@@ -446,6 +462,22 @@ fn start_server(
     }
 
     (ServerFuture::new(server, cop_server_opt), ctx)
+}
+
+fn stop_services(ctx: &Arc<server::Context>) {
+    if let Some(rep_scheduler) = &ctx.replication_scheduler {
+        rep_scheduler.schedule(CdcMsg::Stop);
+    }
+}
+
+fn sleep_with_running(running: &Running, duration: Duration) {
+    let mut remaining = duration;
+    let tick = Duration::from_secs(1);
+    while running.get() && !remaining.is_zero() {
+        let sleep_dur = remaining.min(tick);
+        std::thread::sleep(sleep_dur);
+        remaining = remaining.saturating_sub(sleep_dur);
+    }
 }
 
 fn apply_redact_info_log(security: &SecurityConfig) {
@@ -523,8 +555,8 @@ fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
 pub struct CloudWorker {
     config: Config,
     config_file_path: Option<PathBuf>,
-    thread_pool: Arc<Runtime>,
-    hyper_runtime: Arc<Runtime>,
+    thread_pool: Arc<AsyncSafeRuntime>,
+    hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
 
     svc_handle: Option<thread::JoinHandle<()>>,
@@ -541,7 +573,7 @@ impl CloudWorker {
         threads_cnt: usize,
         pd: Arc<dyn PdClient>,
     ) -> Self {
-        let thread_pool = Arc::new(
+        let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(threads_cnt)
@@ -549,14 +581,14 @@ impl CloudWorker {
                 .with_sys_hooks()
                 .build()
                 .unwrap(),
-        );
-        let hyper_runtime = Arc::new(
+        ));
+        let hyper_runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_name("hyper-server")
                 .build()
                 .unwrap(),
-        );
+        ));
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         CloudWorker {
             config,
@@ -612,33 +644,46 @@ impl CloudWorker {
     }
 
     pub fn shutdown(mut self) {
-        if let Some(ctx) = self.ctx.take() {
-            if let Some(rep_scheduler) = &ctx.replication_scheduler {
-                rep_scheduler.schedule(CdcMsg::Stop);
-            }
-        }
+        self.running_ctl.stop();
         if let Some(handle) = self.svc_handle.take() {
             self.notify.notify_waiters();
             handle.join().unwrap();
         }
+        // Keep one synchronous owner of `Context` until the Hyper service
+        // thread has fully exited. `Context` owns managers such as
+        // `EncryptionKeyManager`, `LoadDataManager`, and `NativeBrManager`,
+        // which in turn own Tokio runtimes. `shutdown_runtimes!` only handles
+        // the top-level runtimes when their `Arc`s are unique; it does not fix
+        // a later async-held `Arc<Context>` becoming the last owner of a nested
+        // runtime. Drop `ctx` here so the final release happens on this
+        // synchronous shutdown path rather than inside a Hyper task.
+        let ctx = self.ctx.take();
+        if let Some(ctx) = ctx.as_ref() {
+            stop_services(ctx);
+        }
+        drop(ctx);
         // Final shutdown sequence for all background tasks (centralized macro)
         shutdown_runtimes!(self.hyper_runtime, self.thread_pool);
     }
 }
 
-fn spawn_br_background_worker(br_manager: Arc<NativeBrManager>, path: Option<PathBuf>) {
+fn spawn_br_background_worker(
+    br_manager: Arc<NativeBrManager>,
+    path: Option<PathBuf>,
+    running: Running,
+) {
     std::thread::Builder::new()
         .name("br-bg-worker".into())
         .spawn_wrapper(move || {
             info!("start br background worker");
-            loop {
+            while running.get() {
                 if let Some(path) = path.as_ref() {
                     update_native_br_config(br_manager.clone(), path.as_path());
                 }
 
                 br_manager.cleanup_expired_restores();
 
-                std::thread::sleep(BACKGROUND_WORKER_INTERVAL);
+                sleep_with_running(&running, BACKGROUND_WORKER_INTERVAL);
             }
         })
         .unwrap();
@@ -656,7 +701,7 @@ fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
 
 fn get_rg_config_from_pd(
     pd_client: &Arc<dyn PdClient>,
-    runtime: &Arc<tokio::runtime::Runtime>,
+    runtime: &tokio::runtime::Runtime,
 ) -> Result<ResourceGroupConfig, error::Error> {
     let configs =
         runtime.block_on(pd_client.load_global_config_by_path(RG_CONFIG_PATH.to_string()))?;
@@ -673,7 +718,7 @@ fn get_rg_config_from_pd(
 fn init_load_data_config(
     config: &Config,
     pd_client: &Arc<dyn PdClient>,
-    runtime: &Arc<tokio::runtime::Runtime>,
+    runtime: &tokio::runtime::Runtime,
 ) -> LoadDataConfig {
     let mut load_data_config = LoadDataConfig::default();
     load_data_config.enable_checkpoint = config.enable_load_data_check_point;
@@ -866,7 +911,14 @@ impl Default for Config {
             register: false,
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
-            cop_cache_size: ReadableSize::gb(1),
+            // CacheFs is the only large resident memory consumer on cop worker.
+            // Default to 50% system memory since there is no disk I/O (no page
+            // cache needed), leaving the rest for runtime and safety margin.
+            // Note: moka cache can temporarily exceed this limit because
+            // evicted entries may still be referenced (held by Arc) until
+            // in-flight requests finish. The 50% headroom covers this
+            // overshoot plus tokio/gRPC runtime overhead.
+            cop_cache_size: ReadableSize(SysQuota::memory_limit_in_bytes() / 2),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
@@ -973,5 +1025,19 @@ mod tests {
 
         // Reset for other tests.
         log_wrappers::set_redact_info_log(false);
+    }
+
+    #[test]
+    fn test_cop_cache_size_default() {
+        let cfg = Config::default();
+        let total_mem = SysQuota::memory_limit_in_bytes();
+        assert_eq!(cfg.cop_cache_size, ReadableSize(total_mem / 2));
+    }
+
+    #[test]
+    fn test_cop_cache_size_override() {
+        let toml = r#"cop-cache-size = "1GiB""#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.cop_cache_size, ReadableSize::gb(1));
     }
 }

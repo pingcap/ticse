@@ -87,6 +87,10 @@ impl Tracker {
         detail.set_apply_write_wal_nanos(self.metrics.apply_write_wal_nanos);
         detail.set_apply_write_memtable_nanos(self.metrics.apply_write_memtable_nanos);
     }
+
+    pub fn write_ru_v2(&self, ru_v2: &mut pb::Ruv2) {
+        ru_v2.set_kv_engine_cache_miss(self.metrics.kv_engine_cache_miss);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +100,7 @@ pub struct RequestInfo {
     pub task_id: u64,
     pub resource_group_tag: Vec<u8>,
     pub request_type: RequestType,
+    pub is_remote: bool,
 }
 
 impl RequestInfo {
@@ -106,6 +111,7 @@ impl RequestInfo {
             task_id: ctx.get_task_id(),
             resource_group_tag: ctx.get_resource_group_tag().to_vec(),
             request_type,
+            is_remote: false,
         }
     }
 }
@@ -175,4 +181,8 @@ pub struct RequestMetrics {
     pub apply_thread_wait_nanos: u64,
     pub apply_write_wal_nanos: u64,
     pub apply_write_memtable_nanos: u64,
+    pub kv_engine_cache_miss: u64,
+
+    // recorded outside the read_pool thread, accessed inside the read_pool thread for topsql usage
+    pub grpc_req_size: u64,
 }

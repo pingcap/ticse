@@ -12,7 +12,7 @@ use security::GetSecurityManager;
 use txn_types::TimeStamp;
 
 use super::{
-    encryption_meta::{self, parse_and_validate_meta, DeriveResult, EncryptionMetaGenMode},
+    encryption_meta::{self, parse_existing_meta, DeriveResult, EncryptionMetaGenMode},
     EncryptionMetaGenRequest, EncryptionMetaGenResponse,
 };
 
@@ -65,6 +65,7 @@ fn test_rotate_data_key_meta_missing_does_not_allocate_tso() {
 
     let err = match block_on(encryption_meta::derive_rotate_data_key(
         None,
+        1,
         None,
         &encryption_key_manager,
         &pd_client_dyn,
@@ -78,20 +79,14 @@ fn test_rotate_data_key_meta_missing_does_not_allocate_tso() {
 }
 
 #[test]
-fn test_rotate_data_key_keyspace_mismatch_does_not_allocate_tso() {
-    let pd_client = Arc::new(TestPdClient::new(1000));
-
+fn test_parse_existing_meta() {
     let mut meta = kvenginepb::EncryptionMeta::default();
     meta.keyspace_id = 1;
 
-    // keyspace_id validation now happens in parse_and_validate_meta
-    let err = match parse_and_validate_meta(Some(meta_bytes(&meta)), 2) {
-        Ok(_) => panic!("expected bad_request error"),
-        Err(err) => err,
-    };
-
-    assert_eq!(err.status_code(), hyper::StatusCode::BAD_REQUEST);
-    assert_eq!(pd_client.calls(), 0);
+    let parsed = parse_existing_meta(Some(meta_bytes(&meta)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.keyspace_id, 1);
 }
 
 #[test]
@@ -109,6 +104,7 @@ fn test_rotate_data_key_skip_does_not_allocate_tso() {
 
     let res = match block_on(encryption_meta::derive_rotate_data_key(
         Some(meta),
+        1,
         Some(u64::MAX),
         &encryption_key_manager,
         &pd_client_dyn,
@@ -143,7 +139,7 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
         keyspace_id,
         base_file_id,
         &sample_encryption_cfg("random"),
-        encryption_key_manager.get_runtime().as_ref(),
+        encryption_key_manager.get_runtime(),
     ))
     .unwrap();
     let old_epoch = base_meta.get_current().clone();
@@ -152,6 +148,7 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
 
     let res = match block_on(encryption_meta::derive_rotate_data_key(
         Some(base_meta),
+        keyspace_id,
         Some(0),
         &encryption_key_manager,
         &pd_client_dyn,
@@ -178,6 +175,56 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
             let history_epoch = meta.get_history().first().unwrap();
             assert_eq!(history_epoch.get_file_id(), old_file_id);
             assert_eq!(history_epoch.get_data_key_id(), old_epoch.get_data_key_id());
+        }
+        DeriveResult::Skipped { .. } => panic!("expected rotation to happen"),
+    }
+
+    assert_eq!(pd_client.calls(), 1);
+}
+
+#[test]
+fn test_rotate_data_key_rewrites_keyspace_id_for_restored_meta() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(1000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let source_keyspace_id = 42;
+    let target_keyspace_id = 84;
+    let base_meta = block_on(rfstore::store::worker::build_encryption_meta(
+        source_keyspace_id,
+        100,
+        &sample_encryption_cfg("random"),
+        encryption_key_manager.get_runtime(),
+    ))
+    .unwrap();
+    let old_data_key_id = base_meta.get_current().get_data_key_id();
+
+    let res = match block_on(encryption_meta::derive_rotate_data_key(
+        Some(base_meta),
+        target_keyspace_id,
+        Some(0),
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(res) => res,
+        Err(err) => panic!("expected Ok, got {}", err),
+    };
+
+    match res {
+        DeriveResult::NewMeta {
+            meta,
+            file_id,
+            data_key_id,
+            new_data_key_generated,
+        } => {
+            assert_eq!(new_data_key_generated, Some(true));
+            assert_eq!(file_id, 1000);
+            assert_eq!(meta.get_keyspace_id(), target_keyspace_id);
+            assert_eq!(meta.get_current().get_file_id(), file_id);
+            assert_eq!(meta.get_current().get_data_key_id(), data_key_id);
+            assert_ne!(data_key_id, old_data_key_id);
+            assert!(meta.get_data_keys().contains_key(&old_data_key_id));
+            assert_eq!(meta.get_history().len(), 1);
         }
         DeriveResult::Skipped { .. } => panic!("expected rotation to happen"),
     }
@@ -262,11 +309,11 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
 fn test_response_serialization_omits_new_data_key_generated_when_none() {
     let response = EncryptionMetaGenResponse {
         file_id: 1,
-        data_key_id: 2,
         new_data_key_generated: None,
     };
     let value: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+    assert!(value.get("data_key_id").is_none());
     assert!(value.get("new_data_key_generated").is_none());
 }
 

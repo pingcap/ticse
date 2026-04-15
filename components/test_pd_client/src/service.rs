@@ -276,10 +276,11 @@ impl PdMocker for Service {
     }
 
     fn ask_batch_split(&self, req: &AskBatchSplitRequest) -> Option<Result<AskBatchSplitResponse>> {
-        let resp = match block_on(
-            self.inner
-                .ask_batch_split(req.get_region().clone(), req.get_split_count() as usize),
-        ) {
+        let resp = match block_on(self.inner.ask_batch_split(
+            req.get_region().clone(),
+            req.get_split_count() as usize,
+            req.get_reason(),
+        )) {
             Ok(mut resp) => {
                 resp.set_header(self.header());
                 resp

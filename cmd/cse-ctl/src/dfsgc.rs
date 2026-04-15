@@ -118,7 +118,8 @@ fn convert_file_types(file_types: &[String]) -> StdResult<Vec<FileType>, String>
     file_types.iter().map(|s| s.as_str().try_into()).collect()
 }
 
-pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
+/// Execute DFS GC. Exposed for stress test integration.
+pub fn execute_dfsgc(arg: DfsGcArgs) {
     let config = DfsGcConfig::from_args(&arg);
     validate_config(&config);
 

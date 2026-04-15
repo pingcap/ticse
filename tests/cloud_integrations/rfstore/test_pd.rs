@@ -30,6 +30,7 @@ fn test_latency_inspect() {
         let msg = StoreMsg::LatencyInspect {
             factor,
             send_time: Instant::now(),
+            ttl: std::time::Duration::from_millis(500),
             inspector,
         };
         match factor {
@@ -38,9 +39,10 @@ fn test_latency_inspect() {
                 rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
             }
             InspectFactor::KvDisk | InspectFactor::Network => {
-                // Since kvengine and rfengine use the same mount path in test
-                // env, it should timeout. And as for InspectFactor::Network, it should not be
-                // handled by StoreFsm.
+                // Since kvengine and rfengine use the same mount path in the
+                // test environment, KvDisk inspection is disabled. Network
+                // inspection is not sent to rfstore in production. Both cases
+                // should not be handled by StoreFsm.
                 router.send_store_msg(msg);
                 rx.recv_timeout(std::time::Duration::from_secs(1))
                     .unwrap_err();
