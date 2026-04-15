@@ -974,7 +974,11 @@ Key steps:
    Runtime lock txn files are sliced to the child range instead of cloned
    wholesale. The range metadata is an overlap filter only; after slicing or
    loading from refs, kvengine must still drop child txn files that have no
-   actual key in the child bounds.
+   actual key in the child bounds, rewrite child `TXN_FILE_REF` from the
+   filtered txn files, and keep split-only tombstones for inherited version-0
+   lock refs that were proved empty in the child so initial-flush reconciliation
+   can safely drop stale preprocess metadata without racing unapplied txn-file
+   logs.
 5. Trigger initial flush to make each shard independent.
 6. Filter columnar table ids by table id range derived from the shard bounds.
 7. Keep only columnar and vector index files that overlap the new range.

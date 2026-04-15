@@ -138,7 +138,6 @@ impl Engine {
                 .copied()
                 .collect();
             let new_mem_tbls = new_shard.split_mem_tables(&old_data.mem_tbls);
-            new_shard.rewrite_split_mem_table_properties(&new_mem_tbls);
             let lock_txn_files = old_data
                 .lock_txn_files
                 .iter()
@@ -151,6 +150,8 @@ impl Engine {
                     )
                 })
                 .collect::<Vec<_>>();
+            new_shard.rewrite_lock_txn_file_refs(&lock_txn_files);
+            new_shard.rewrite_split_mem_table_properties(&new_mem_tbls);
             let mut new_l0s = vec![];
             let mut new_unconverted_l0s = vec![];
             for l0 in &old_data.l0_tbls {

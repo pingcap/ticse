@@ -1001,6 +1001,11 @@ impl Shard {
         self.get_data().has_unsplittable_txn_file_locks()
     }
 
+    /// Returns the current runtime lock txn files for split metadata rewrite.
+    pub fn get_lock_txn_files(&self) -> Vec<TxnFile> {
+        self.get_data().lock_txn_files.clone()
+    }
+
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![CfTable::new()];
         for old_mem_tbl in parent_mem_tbls {
@@ -2269,6 +2274,14 @@ impl Shard {
         let parent_data = parent.get_data();
 
         let mem_tbls = self.split_mem_tables(&parent_data.mem_tbls);
+        let lock_txn_files = parent_data
+            .lock_txn_files
+            .iter()
+            .filter_map(|txn_file| {
+                txn_file.slice_for_child(self.id, self.ver, self.inner_start(), self.inner_end())
+            })
+            .collect::<Vec<_>>();
+        self.rewrite_lock_txn_file_refs(&lock_txn_files);
         self.rewrite_split_mem_table_properties(&mem_tbls);
         let mem_tbl_vers: Vec<SnapVersion> =
             mem_tbls.iter().map(|tbl| tbl.get_snap_version()).collect();
@@ -2278,14 +2291,6 @@ impl Shard {
                 self.set_property(prop_key, &val);
             }
         }
-
-        let lock_txn_files = parent_data
-            .lock_txn_files
-            .iter()
-            .filter_map(|txn_file| {
-                txn_file.slice_for_child(self.id, self.ver, self.inner_start(), self.inner_end())
-            })
-            .collect::<Vec<_>>();
 
         info!("{} add parent data", self.tag();
             "mem-tables" => ?mem_tbl_vers,
@@ -2323,6 +2328,18 @@ impl Shard {
             prop.clear_finished_txn_file_lock(version);
             self.set_property(TXN_FILE_REF, &prop.marshall());
             debug!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
+        }
+    }
+
+    pub(crate) fn rewrite_lock_txn_file_refs(&self, lock_txn_files: &[TxnFile]) {
+        let prop = self.get_property(TXN_FILE_REF);
+        let had_prop = prop.is_some();
+        let mut prop = TxnFileRefPropertyHelper::from_property(prop).unwrap();
+        prop.add_split_cleanup_tombstones(lock_txn_files);
+        prop.rewrite_lock_txn_file_refs(lock_txn_files);
+        let prop = prop.marshall();
+        if had_prop || !prop.is_empty() {
+            self.set_property(TXN_FILE_REF, &prop);
         }
     }
 
