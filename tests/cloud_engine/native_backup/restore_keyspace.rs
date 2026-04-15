@@ -71,7 +71,10 @@ use crate::{
     TestEncryptionMode, alloc_node_id_vec,
     native_backup::DummyStepReporter,
     new_security_config,
-    transaction::helper::{must_unlocked, must_written_with_properties},
+    transaction::helper::{
+        must_unlocked, must_written_with_properties, new_lock_mutation,
+        new_shared_lock_mutation,
+    },
     wait_for_keyspace_stats,
 };
 
@@ -976,14 +979,58 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         txn_file_max_chunk_size: Some(1024),
         ..Default::default()
     });
-    if async_commit {
-        client.set_async_commit();
-    }
     client.split_keyspace(keyspace_id);
 
     // Import data
     let i_to_key = gen_keyspace_key(keyspace_id);
     client.put_kv(0..200, &i_to_key, i_to_val(BASIC_DATA_LEN));
+    // Leave one shared-lock transaction in prewrite state. Native BR restore
+    // should drop the shared-lock wrapper instead of failing on it.
+    {
+        let shared_primary = i_to_key(350);
+        let shared_key = i_to_key(351);
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                shared_primary.clone().into(),
+                vec![shared_primary.clone().into()],
+                start_ts,
+                3000,
+                for_update_ts,
+                None,
+            )
+            .unwrap();
+        client
+            .kv_shared_pessimistic_lock(
+                shared_primary.clone().into(),
+                vec![shared_key.clone().into()],
+                start_ts,
+                3000,
+                for_update_ts,
+                None,
+            )
+            .unwrap();
+        let mut txn = client.begin_transaction(Some(start_ts));
+        client
+            .kv_prewrite_ext(
+                shared_primary.clone().into(),
+                None,
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(shared_primary),
+                    new_shared_lock_mutation(shared_key),
+                ]),
+                &mut txn,
+                PrewriteExt {
+                    for_update_ts,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    if async_commit {
+        client.set_async_commit();
+    }
     // Delete data without committing secondary keys, to simulate the case that if
     // we don't resolve locks during restoration, the secondary keys will be rolled
     // back unexpectedly after deletion of primary key is compacted.

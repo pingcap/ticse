@@ -251,8 +251,16 @@ impl Initializer {
             for (key, lock_or_shared) in key_locks {
                 let lock = match lock_or_shared {
                     Either::Left(lock) => lock,
-                    // Shared locks do not participate in CDC resolver tracking.
-                    Either::Right(_) => continue,
+                    Either::Right(_) => {
+                        // Resolver bootstrap only tracks locks that can delay
+                        // visibility of row-level data changes. Shared-lock
+                        // wrappers are intentionally ignored as a whole:
+                        // neither shared pessimistic nor shared prewrite
+                        // holders carry row values, and shared-lock
+                        // transactions do not use async-commit / 1PC to gate
+                        // CDC commit visibility.
+                        continue;
+                    }
                 };
                 // When `decode_lock`, only consider `Put` and `Delete`
                 if matches!(lock.lock_type, LockType::Put | LockType::Delete) {

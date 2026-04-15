@@ -71,9 +71,22 @@ Last updated: 2026-04-15
   - records the current policy for unexpected
     `SharedLockModifies::Delete(CF_WRITE)`: keep `debug_assert!`, add release
     `error!`, do not upgrade to `assert!` yet
-- Not started yet:
-  - Phase 7 secondary-consumer follow-up, if we continue beyond the core
-    shared-lock TiDB-kernel work
+- Phase 7 secondary-consumer follow-up is finished on this branch:
+  - `resolved_ts` / `cdc` now match upstream shared-lock filtering semantics
+  - cloud-only `native_br` now drops stale shared-lock wrappers during restore
+    lock resolution instead of erroring
+  - the Phase 7 review / polish follow-ups are also applied:
+    - comprehensive comments for all intentional cloud-engine
+      shared-lock/non-shared non-distinction paths
+    - native-BR note documenting why `shared_lock_lifecycle` remains sticky for
+      the whole in-memory batch after seeing shared-lock work
+    - native-BR note documenting that `locks_cnt` counts shared holders, not
+      just physical `LOCK_CF` keys
+    - explicit txn-file note that shared-lock txn-file parsing stays out of
+      scope unless the raw `Lock::parse(...)` site is upgraded to
+      `parse_lock(...)` + `Either` dispatch
+- The next substantive work, if any, is Phase 8 / additional cloud-only test
+  coverage and cleanup.
 
 ## Fresh Session TL;DR
 
@@ -367,6 +380,13 @@ Current boundary:
   when they are irrelevant (`resolved_ts`, CDC resolver, replication worker
   scan-lock) or fail conservatively (`native_br` lock resolver).
 
+Later update:
+
+- Phase 7 revisits the cloud-only `native_br` path and changes it from "fail
+  conservatively" to "drop shared-lock wrappers during restore lock
+  resolution", because shared locks carry no user data and native BR only needs
+  to remove invalid in-flight lock-CF state from the restored keyspace.
+
 ### 3. Phase 2 tests
 
 Added:
@@ -552,8 +572,74 @@ All of the above passed after the Phase 3 changes.
 - Validation:
   - `cargo test -p tikv test_shared_lock_acquire_marks_lifecycle --lib -- --nocapture`
   - `cargo test -p tikv shared_lock_lifecycle --lib -- --nocapture`
-  - `make format`
-  - `make clippy`
+- `make format`
+- `make clippy`
+
+### 7. Phase 7 secondary consumers
+
+Implemented in:
+
+- `components/resolved_ts/src/cmd.rs`
+- `components/cdc/src/delegate.rs`
+- `components/native_br/src/lock.rs`
+- `tests/cloud_engine/native_backup/restore_keyspace.rs`
+
+Upstream references used:
+
+- `~/src/tikv_master/components/resolved_ts/src/cmd.rs`
+- `~/src/tikv_master/components/resolved_ts/src/scanner.rs`
+- `~/src/tikv_master/components/cdc/src/delegate.rs`
+- `~/src/tikv_master/components/cdc/src/initializer.rs`
+- `~/src/tikv_master/components/backup/src/endpoint.rs`
+
+Changed:
+
+- `resolved_ts::cmd::decode_lock(...)` now follows upstream's
+  `decode_lock_type(...)` + `parse_lock(...)` shape instead of assuming every
+  lock-CF value parses as a plain `Lock`.
+- `resolved_ts` change-log encoding now skips shared-lock prewrite wrappers
+  instead of panicking on them; added a focused unit test for that path.
+- `cdc::delegate` now follows upstream's typed lock filtering in both
+  incremental scan event conversion and apply-side sink handling:
+  - only `Put` / `Delete` prewrite locks are converted into CDC rows
+  - shared-lock wrappers and other non-data lock types are skipped
+  - added focused unit coverage for both code paths
+- `components/cdc/src/initializer.rs` and `components/resolved_ts/src/scanner.rs`
+  already matched the intended "ignore shared locks for resolver tracking"
+  behavior, so no semantic change was needed there.
+- `components/backup/src/endpoint.rs` did not need a code change in this cloud
+  fork; the shared-lock-sensitive parsing is already handled by the cloud scan /
+  reader path instead of direct `Lock::parse(...)` call sites inside the
+  endpoint.
+- Cloud-only `native_br` lock resolution now tolerates shared-lock wrappers:
+  - during restore lock resolution, shared-lock wrappers are deleted from
+    `LOCK_CF` instead of erroring
+  - txn-status reconstruction ignores unrelated shared-lock wrappers
+  - it still errors if a shared-lock wrapper appears to be the target txn's
+    primary or async-commit secondary, because those shapes remain invalid
+    under current shared-lock invariants
+- Important cloud-specific nuance found during validation:
+  - deleting a shared-lock wrapper from native BR must force
+    `WriteData.extra.shared_lock_lifecycle = true`
+  - otherwise the batch goes through the legacy compact rollback replay path and
+    hits the old "delete_lock-only" invariant in `rfstore::apply`
+  - the final implementation keeps the old replay rules unchanged and only
+    marks native-BR batches that actually delete shared-lock wrappers
+- Extended the native-BR restore integration test to leave one shared-lock
+  transaction in prewrite state during backup and verify restore still
+  succeeds. The injected shared-lock keys live outside the existing delete
+  ranges so the test covers restore semantics instead of unrelated write
+  conflicts.
+
+Validation:
+
+- `cargo test -p resolved_ts shared_lock --lib -- --nocapture`
+- `cargo test -p cdc shared_lock --lib -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_restore_keyspace_with_resolve_locks -- --nocapture`
+- `make format`
+- `make clippy`
+
+All of the above passed after the Phase 7 changes.
 
 ## Operational Notes For Future Sessions
 
@@ -568,11 +654,15 @@ All of the above passed after the Phase 3 changes.
 
 ## Next Recommended Step
 
-Start Phase 4 from `tmp/shared_lock.md`:
+Phase 7 secondary-consumer work is now complete and ready on
+`cfzjywxk/shared_lock`.
 
-- implement shared-lock-aware lock wait grouping / wakeup / deadlock edges
-- keep txn-file-specific shared-lock behavior deferred unless requirements
-  change
+If work continues, move to the Phase 8 cloud-only test-plan / cleanup stage:
+
+- extend the shared-lock test matrix where coverage is still thin
+- consider a targeted cleanup for the harmless duplicate `LOCK_CF` delete on
+  mixed shared/non-shared replay batches
+- keep txn-file shared-lock behavior out of scope unless requirements change
 
 ## PR / Cleanup Reminder
 
