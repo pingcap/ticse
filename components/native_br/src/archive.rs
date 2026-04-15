@@ -1448,10 +1448,19 @@ impl ArchiveWriter {
             self.recv_table_file_data(&result_rx)?;
         }
         for f in vec_files {
-            let file_data = self.dfs.get_runtime().block_on(
+            if let Some(ref limiter) = &self.limiter {
+                self.dfs.get_runtime().block_on(limiter.consume(f.size));
+            }
+            let res = self.dfs.get_runtime().block_on(
                 self.dfs
                     .read_file(f.id, Options::default().with_type(f.ftype)),
-            )?;
+            );
+            if res.is_err() {
+                if let Some(ref limiter) = &self.limiter {
+                    limiter.unconsume(f.size);
+                }
+            }
+            let file_data = res?;
             self.append_table_file(f, file_data);
         }
         Ok(())

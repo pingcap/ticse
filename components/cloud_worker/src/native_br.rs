@@ -305,8 +305,18 @@ pub(crate) async fn handle_restore_keyspace(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace_tag, restore_id, backup
             );
-            let max_throughput = get_param::<ReadableSize>(&query_pairs, "max_throughput")
-                .unwrap_or(ReadableSize(0));
+            let max_throughput = match query_pairs.get("max_throughput") {
+                Some(v) => match v.parse::<ReadableSize>() {
+                    Ok(size) => size,
+                    Err(_) => {
+                        return Ok(make_response(
+                            StatusCode::BAD_REQUEST,
+                            format!("Invalid max_throughput value: {}", v),
+                        ));
+                    }
+                },
+                None => ReadableSize(0),
+            };
             match manager.restore_keyspace(
                 restore_id,
                 source_keyspace,

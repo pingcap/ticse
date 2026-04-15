@@ -79,12 +79,21 @@ fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
                 sizes.insert(col.id, size);
             }
         }
+        for vec_idx in snap.get_vector_indexes() {
+            for vfile in vec_idx.get_files() {
+                let size = (vfile.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+                if size > 0 {
+                    sizes.insert(vfile.id, size);
+                }
+            }
+        }
 
-        // TODO: Schema and TxnChunk files are not rate-limited because their
-        // actual size is unknown here (txn_chunk_max_size is a
-        // TiDB-side config, and querying S3 for the size requires a
-        // size-by-key API that DFS doesn't support yet). To fix, either
-        // add a DFS::size_by_key() method, or store chunk size in
+        // TODO: Schema and TxnChunk files are not in the size map, so they
+        // fall back to DEFAULT_UNKNOWN_FILE_SIZE_BYTES (1 MiB) at rate-limit
+        // time. Schema files are typically ~360 KB so the default is
+        // conservative enough; TxnChunk files may be larger depending on
+        // TiDB-side txn_chunk_max_size config. To get accurate sizes,
+        // either add a DFS::size_by_key() method, or store chunk size in
         // the backup metadata.
     }
     sizes
@@ -705,6 +714,11 @@ impl CopyPackedRun {
             let mut new_file = file.clone();
             let file_size = self.menv.estimate_file_size(file);
             let limiter = self.menv.limiter();
+            // NOTE: No unconsume on failure. raw_copy_object is a server-side
+            // S3 copy — data never flows through this process, so we cannot
+            // know how many bytes were actually transferred before the error.
+            // Consuming the budget upfront and not rolling back is intentional:
+            // it keeps the limiter conservative under transient S3 errors.
             futures.push(async move {
                 if let Some(limiter) = limiter.as_ref() {
                     limiter.consume(file_size).await;
@@ -895,6 +909,7 @@ impl UnpackRun {
             );
             let dfs = self.menv.dfs.as_ref();
             let limiter = self.menv.limiter();
+            // NOTE: Same as copy — no unconsume on failure; see comment above.
             futures.push(async move {
                 if let Some(limiter) = limiter.as_ref() {
                     limiter.consume(file_size).await;

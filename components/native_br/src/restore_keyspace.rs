@@ -1786,11 +1786,14 @@ impl BackupCluster {
             }
             for vec_idx in &shard.meta.vector_indexes {
                 for idx_file in vec_idx.get_files() {
+                    let size = (idx_file.get_meta_offset() as f64
+                        * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                        as u64;
                     files.push(TableFile {
                         id: idx_file.get_id(),
                         ftype: FileType::VectorIndex,
                         shard_id: shard.region_id,
-                        size: 0,
+                        size,
                     });
                 }
             }
