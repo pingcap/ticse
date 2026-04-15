@@ -1161,7 +1161,6 @@ mod tests {
         [txn-file-lock-active-resolve]
         threshold = "45s"
         concurrency = 6
-        rate-limit = "15s"
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1181,10 +1180,6 @@ mod tests {
             ReadableDuration::secs(45)
         );
         assert_eq!(cfg.txn_file_lock_active_resolve.concurrency, 6);
-        assert_eq!(
-            cfg.txn_file_lock_active_resolve.rate_limit,
-            ReadableDuration::secs(15)
-        );
     }
 
     #[test]

@@ -6,7 +6,6 @@ use std::{
     mem,
     ops::{Deref, DerefMut},
     sync::{Arc, atomic::Ordering},
-    time::Duration,
 };
 
 use bytes::Buf;
@@ -3509,7 +3508,7 @@ impl PeerMsgHandler<'_> {
             return;
         }
 
-        let raw_probe_key = util::raw_start_key(self.peer.get_preprocessed_region());
+        let raw_probe_key = _util::raw_start_key(self.peer.get_preprocessed_region());
         let eligible_locks =
             match txn_file_locks.get_lock_infos_by_start_tss(&raw_probe_key, eligible_start_tss) {
                 Ok(lock_infos) => lock_infos,
