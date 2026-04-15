@@ -3954,14 +3954,14 @@ mod tests {
 
     #[test]
     fn test_native_br_manager_stores_master_key_in_context() {
-        let thread_pool = Arc::new(
+        let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(1)
                 .thread_name("br_manager_test")
                 .build()
                 .unwrap(),
-        );
+        ));
         let file_data = "abcdefgh".to_string().into_bytes();
         let dfs = Arc::new(new_test_s3fs(&file_data));
         let temp_dir = tempfile::tempdir().unwrap();
