@@ -1230,13 +1230,14 @@ impl<'a> StoreMsgHandler<'a> {
                 ttl,
                 mut inspector,
             } => {
-                inspector.record_wait_duration(send_time.saturating_elapsed());
+                let elapsed = send_time.saturating_elapsed();
+                inspector.record_wait_duration(elapsed);
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
                     if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
                         start_ts: TiInstant::now(),
-                        ttl,
+                        ttl: ttl.saturating_sub(elapsed),
                         inspector,
                     }) {
                         warn!(
