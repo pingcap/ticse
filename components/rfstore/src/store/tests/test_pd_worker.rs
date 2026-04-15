@@ -30,6 +30,7 @@ use crate::{
 
 struct TestPdRunnerSuite {
     pd_worker: tikv_util::worker::LazyWorker<PdTask>,
+    background_worker: tikv_util::worker::Worker,
     engines: Engines,
     _pool: yatp::ThreadPool<future::TaskCell>,
     _temp_dir: TempDir,
@@ -42,6 +43,7 @@ impl TestPdRunnerSuite {
         let router = RaftRouter::new(peer_sender, store_sender);
 
         let mut pd_worker = tikv_util::worker::LazyWorker::new("pd-worker");
+        let background_worker = tikv_util::worker::Worker::new("test-background-worker");
 
         let yatp_pool = yatp::Builder::new("test-pool")
             .max_thread_count(2)
@@ -58,6 +60,7 @@ impl TestPdRunnerSuite {
             pd_worker.scheduler(),
             ConcurrencyManager::new(1.into()),
             yatp_pool.remote().clone(),
+            background_worker.remote(),
             engine.kv.clone(),
             CpuUtilCollector::new("test-pd-".into()),
             TransferLeaderLimiter::new(resource_control::Config::default()),
@@ -72,6 +75,7 @@ impl TestPdRunnerSuite {
             _temp_dir: temp_dir,
             engines: engine,
             _pool: yatp_pool,
+            background_worker,
             pd_worker,
         }
     }
@@ -80,6 +84,7 @@ impl TestPdRunnerSuite {
 impl Drop for TestPdRunnerSuite {
     fn drop(&mut self) {
         self.pd_worker.stop();
+        self.background_worker.stop();
     }
 }
 
