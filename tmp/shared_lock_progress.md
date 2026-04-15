@@ -19,12 +19,12 @@ Last updated: 2026-04-15
 - Plan document is recorded in `tmp/shared_lock.md`.
 - Phase 1 is completed and committed.
 - Phase 2 is completed and committed.
-- Phase 3 implementation is now committed locally and pushed to a remote backup
-  branch.
-- The Phase 3 commit includes the normal lock-CF lifecycle, the cloud
-  apply/custom-log fallback, related tests, and the small review follow-ups.
-- The local worktree also includes post-review follow-ups after the Phase 3 and
-  Phase 4 re-reviews:
+- Phase 3 is committed locally and on the remote backup branch.
+- Phase 4 is now committed locally:
+  - commit: `7f73a6f30`
+  - message: `storage: backport shared lock phase 4 wait semantics`
+- The Phase 4 commit also carries the Phase 3 follow-ups from the later
+  reviews:
   - versioned compact `Commit` log support for delete-only stale pessimistic
     unlocks
   - mixed-batch cloud-engine test coverage for that stale-pessimistic commit
@@ -36,9 +36,12 @@ Last updated: 2026-04-15
 - A minimal cloud apply/custom-log fallback was implemented together with Phase
   3 because cloud-engine shared-lock commits and rollbacks cannot work without
   updating `rfstore` apply semantics for holder-level lock-CF mutations.
+- Phase 5 / 6 status:
+  - `rfstore` apply/preprocess audit is in progress
+  - no new apply-side bug has been found so far beyond the already-fixed
+    versioned compact `Commit` path
+  - a restart smoke test for persisted shared-lock state has been added locally
 - Still not started:
-  - lock wait / deadlock / scheduler semantics
-  - standalone `rfengine` verification phase
   - broader failpoint coverage for shared-lock waits and recovery
 
 ## Fresh Session TL;DR
@@ -75,7 +78,9 @@ Last updated: 2026-04-15
 ## Current Checkpoint
 
 - Current working branch: `cfzjywxk/shared_lock`
-- Current Phase 3 commit: `1b39e4d81`
+- Current Phase 4 commit: `7f73a6f30`
+  - message: `storage: backport shared lock phase 4 wait semantics`
+- Previous Phase 3 commit: `1b39e4d81`
   - message: `storage: backport shared lock phase 3 cloud lifecycle`
 - Remote backup branch:
   - `origin/cfzjywxk/shared_lock`
@@ -83,11 +88,15 @@ Last updated: 2026-04-15
   - `9e6639699` (`storage: backport shared-lock phase 2 read path`)
 - Phase 1 commit in history: `15724ed51`
 - Phase 2 commit in history: `9e6639699`
+- The local worktree may be dirty with post-Phase-4 validation/docs or the next
+  Phase 5 / 6 follow-up work.
 - The local worktree may still be dirty because `tmp/` handoff notes are kept
   locally and are not part of the backup commit.
 - `tmp/shared_lock_handoff.md` records the important discussion conclusions and
   the reasoning behind the cloud-specific Phase 3 design.
-- The next substantive feature phase is still Phase 4.
+- The next substantive work is Phase 5 / Phase 6 follow-up:
+  - finish the `rfstore` apply/preprocess audit
+  - extend restart / recovery coverage if needed
 
 ## Next Agent Start Here
 
@@ -99,56 +108,55 @@ Before changing code, keep these boundaries in mind:
 - Do not redo the cloud apply/custom-log fallback from Phase 3. That part is
   already implemented in the current worktree.
 
-Before starting Phase 4 logic:
+Before continuing after the Phase 4 commit:
 
 - start from `cfzjywxk/shared_lock` / `origin/cfzjywxk/shared_lock`
 - do not restart from `dev` unless you intentionally want the pre-Phase-3
   baseline
 
-The next work should start from the Phase 4 section in `tmp/shared_lock.md`,
-with the following concrete entry points:
+The next work should start from the Phase 5 / Phase 6 section in
+`tmp/shared_lock.md`, with the following concrete entry points:
 
-- `src/storage/lock_manager/lock_waiting_queue.rs`
-- `src/storage/lock_manager/lock_wait_context.rs`
-- `src/server/lock_manager/waiter_manager.rs`
-- `src/server/lock_manager/deadlock.rs`
-- `src/server/lock_manager/mod.rs`
-- `src/storage/txn/scheduler.rs`
-- `src/storage/txn/commands/acquire_pessimistic_lock.rs`
+- `components/rfstore/src/store/apply.rs`
+- `components/rfstore/src/store/rlog/mod.rs`
+- `tests/cloud_engine/transaction/pessimistic.rs`
+- `tests/cloud_engine_failpoints/cases/test_rfengine.rs`
 
-Immediate Phase 4 goals after the current Phase 3 state is stabilized:
+Immediate Phase 5 / 6 goals after the Phase 4 checkpoint:
 
-- make lock wait queues distinguish shared vs exclusive waiters
-- wake a consecutive shared waiter group together when it reaches queue head
-- expand deadlock / wait-for edges for shared-lock holders instead of only one
-  `lock_digest.ts`
-- port the upstream shrink-only starvation fix into the cloud scheduler path
-- align `MvccTxn::put_shared_locks` with upstream-style `is_new` /
-  `new_locks` plumbing when the lock-manager wake/update path is ported
-- keep fair-locking / `allow_lock_with_conflict` / resumed pessimistic-lock
-  support out of scope unless cloud engine explicitly starts supporting that
-  feature family
+- verify every remaining `Lock::parse(...)` in `rfstore` apply/preprocess is on
+  a non-shared-only path
+- keep txn-file-specific shared-lock support out of scope while doing that
+- add recovery coverage proving shared-lock state still behaves correctly after
+  restart
+- only add rfstore/apply code if the audit finds a real remaining parse or
+  replay gap
 
-Recommended first validation targets for Phase 4:
+Recommended first validation targets for the current Phase 5 / 6 follow-up:
 
-- extend `tests/cloud_engine/transaction/pessimistic.rs`
-- add lock-wait wakeup coverage under `tests/cloud_engine_failpoints` if needed
+- `cargo test --package tests --test cloud_engine --features testexport test_shared_lock_survives_restart -- --nocapture`
+- extend `tests/cloud_engine_failpoints/cases/test_rfengine.rs` if restart or
+  WAL replay coverage needs to become stronger
 
-Suggested first missing tests after Phase 4 logic lands:
+Suggested first missing tests after the current restart smoke:
 
+- failpoint coverage for restart between shared-lock raft-log persistence and
+  apply
+- WAL compaction / offload coverage for shared-lock-related custom-log payloads
 - deadlock between an exclusive waiter and shared holders
-- shared-head wakeup ordering in the lock-wait queue
 - shrink-only conversion / retry behavior for x-lock requests
-- pessimistic rollback of one shared holder while others remain
-- heartbeat rejection on shared secondary locks
-- cleanup on an expired shared holder while others remain
 
 ## Recent Validation
 
 - `cargo test -p cloud_server test_non_shared_commit_keeps_compact_commit_log -- --nocapture`
 - `cargo test -p cloud_server test_stale_pessimistic_commit_uses_versioned_commit_log -- --nocapture`
 - `cargo test -p cloud_server test_mixed_commit_with_stale_pessimistic_lock_uses_versioned_commit_log -- --nocapture`
+- `cargo test -p tikv test_pop_shared_group --lib -- --nocapture`
+- `cargo test -p tikv test_has_shared_lock_cf_update --lib -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_lock_waiting -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_deadlock_detection -- --nocapture`
 - `cargo test --package tests --test cloud_engine --features testexport test_commit_mixed_put_and_stale_pessimistic_lock -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_shared_lock_survives_restart -- --nocapture`
 - `make format`
 - `make clippy`
 

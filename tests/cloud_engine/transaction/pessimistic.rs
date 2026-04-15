@@ -472,6 +472,188 @@ fn test_shared_lock_lifecycle_with_multiple_holders() {
 }
 
 #[test]
+fn test_shared_lock_survives_restart() {
+    test_util::init_log_for_test();
+    for pipelined in [true, false] {
+        let node_ids = alloc_node_id_vec(1);
+        let node_id = node_ids[0];
+        let mut cluster = ServerCluster::new(node_ids, |_, cfg| {
+            cfg.pessimistic_txn.pipelined = pipelined;
+        });
+        cluster.wait_region_replicated(&[], 1);
+        let mut client = cluster.new_client();
+        let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+        client.split_keyspace(keyspace_id);
+
+        let key = i_to_key(24);
+        let pk1 = i_to_key(25);
+        let pk2 = i_to_key(26);
+
+        let start_ts_1 = client.get_ts();
+        let for_update_ts_1 = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                pk1.clone().into(),
+                vec![pk1.clone().into()],
+                start_ts_1,
+                3000,
+                for_update_ts_1,
+                None,
+            )
+            .unwrap();
+        client
+            .kv_shared_pessimistic_lock(
+                pk1.clone().into(),
+                vec![key.clone().into()],
+                start_ts_1,
+                3000,
+                for_update_ts_1,
+                None,
+            )
+            .unwrap();
+
+        let start_ts_2 = client.get_ts();
+        let for_update_ts_2 = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                pk2.clone().into(),
+                vec![pk2.clone().into()],
+                start_ts_2,
+                3000,
+                for_update_ts_2,
+                None,
+            )
+            .unwrap();
+        client
+            .kv_shared_pessimistic_lock(
+                pk2.clone().into(),
+                vec![key.clone().into()],
+                start_ts_2,
+                3000,
+                for_update_ts_2,
+                None,
+            )
+            .unwrap();
+
+        if pipelined {
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let mut txn_1 = client.begin_transaction(Some(start_ts_1));
+        client
+            .kv_prewrite_ext(
+                pk1.clone().into(),
+                Some(&vec![key.clone().into()]),
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(pk1.clone()),
+                    new_shared_lock_mutation(key.clone()),
+                ]),
+                &mut txn_1,
+                PrewriteExt {
+                    for_update_ts: for_update_ts_1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut txn_2 = client.begin_transaction(Some(start_ts_2));
+        client
+            .kv_prewrite_ext(
+                pk2.clone().into(),
+                Some(&vec![key.clone().into()]),
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(pk2.clone()),
+                    new_shared_lock_mutation(key.clone()),
+                ]),
+                &mut txn_2,
+                PrewriteExt {
+                    for_update_ts: for_update_ts_2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let commit_ts_1 = client.get_ts();
+        client
+            .kv_commit(
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(pk1.clone()),
+                    new_shared_lock_mutation(key.clone()),
+                ]),
+                start_ts_1,
+                commit_ts_1,
+                false,
+            )
+            .unwrap();
+
+        cluster.restart_node(node_id, Duration::from_secs(0), false, |_, _| {});
+        thread::sleep(Duration::from_secs(1));
+        cluster.wait_region_replicated(&key, 1);
+
+        let mut restarted_client = cluster.new_client();
+        let start_ts_3 = restarted_client.get_ts();
+        let for_update_ts_3 = restarted_client.get_ts();
+        let (_results, key_errors) = restarted_client
+            .kv_pessimistic_lock(
+                key.clone().into(),
+                vec![key.clone().into()],
+                start_ts_3,
+                3000,
+                for_update_ts_3,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(key_errors.len(), 1);
+        assert!(key_errors[0].has_locked(), "expected persisted shared lock");
+
+        let commit_ts_2 = restarted_client.get_ts();
+        restarted_client
+            .kv_commit(
+                TxnMutations::from_normal(vec![
+                    new_lock_mutation(pk2.clone()),
+                    new_shared_lock_mutation(key.clone()),
+                ]),
+                start_ts_2,
+                commit_ts_2,
+                false,
+            )
+            .unwrap();
+
+        let start_ts_4 = restarted_client.get_ts();
+        let for_update_ts_4 = restarted_client.get_ts();
+        let (_results, key_errors) = restarted_client
+            .kv_pessimistic_lock(
+                key.clone().into(),
+                vec![key.clone().into()],
+                start_ts_4,
+                3000,
+                for_update_ts_4,
+                None,
+            )
+            .unwrap();
+        assert!(
+            key_errors.is_empty(),
+            "key should be lockable after restart and final shared-holder commit"
+        );
+
+        must_written_with_properties(
+            &mut restarted_client,
+            &key,
+            start_ts_1,
+            commit_ts_1,
+            WriteType::Lock,
+        );
+        must_written_with_properties(
+            &mut restarted_client,
+            &key,
+            start_ts_2,
+            commit_ts_2,
+            WriteType::Lock,
+        );
+        cluster.stop();
+    }
+}
+
+#[test]
 fn test_shared_and_exclusive_pessimistic_locks_conflict() {
     test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
