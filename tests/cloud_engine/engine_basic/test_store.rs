@@ -3,7 +3,6 @@
 use kvengine::WRITE_CF;
 use rstest::rstest;
 use test_cloud_server::util::Mutation;
-use test_util::init_log_for_test;
 use tikv_util::debug;
 
 use crate::engine_basic::test_remote_coprocessor::{DagTest, ProductTable, Txn};
@@ -14,8 +13,6 @@ use crate::engine_basic::test_remote_coprocessor::{DagTest, ProductTable, Txn};
 #[case(false)]
 #[case::ia(true)]
 fn test_point_get(#[case] enable_ia: bool) {
-    init_log_for_test();
-
     let make_row = |i| -> (i64, Option<String>, i64) {
         let id = i;
         let name = format!("v:{i}");

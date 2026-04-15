@@ -631,8 +631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "azurite")]
-    // test in Azurite emulator
+    #[ignore = "test in Azurite emulator"]
     async fn test_azblob_storage() {
         use futures_util::stream;
         let mut input = InputConfig::default();

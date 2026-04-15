@@ -42,7 +42,6 @@ use crate::{
 
 #[test]
 fn it_works() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let stores = cluster.get_stores();
@@ -112,7 +111,6 @@ fn it_works() {
 
 #[test]
 fn test_node_id_allocator_rejects_busy_tikv_worker_port() {
-    test_util::init_log_for_test();
     let (node_id, _worker_listener) = (0u16..4000)
         .find_map(|node_id| {
             let worker_listener = TcpListener::bind(("127.0.0.1", 17000 + node_id)).ok()?;
@@ -129,7 +127,6 @@ fn test_node_id_allocator_rejects_busy_tikv_worker_port() {
 #[case(false)]
 #[case::async_commit(true)]
 fn test_client_basic(#[case] async_commit: bool) {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let stores = cluster.get_stores();
@@ -151,7 +148,6 @@ fn test_client_basic(#[case] async_commit: bool) {
 
 #[test]
 fn test_default_keyspace() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let mut client = cluster.new_client();
@@ -163,7 +159,6 @@ fn test_default_keyspace() {
 
 #[test]
 fn test_split_regions() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
@@ -253,7 +248,6 @@ fn test_split_regions() {
 // https://github.com/tidbcloud/cloud-storage-engine/pull/933.
 #[test]
 fn test_client_split_region() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -279,7 +273,6 @@ fn test_client_split_region() {
 
 #[test]
 fn test_txn_client() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
@@ -391,8 +384,6 @@ fn test_txn_client() {
 // when put store.
 #[test]
 fn test_on_real_pd() {
-    test_util::init_log_for_test();
-
     let pd_addrs = match std::env::var("PD_ADDRS") {
         Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
         Err(_) => {
@@ -456,8 +447,6 @@ fn test_on_real_pd() {
 // when put store.
 #[test]
 fn test_pd_control() {
-    test_util::init_log_for_test();
-
     let pd_addrs = match std::env::var("PD_ADDRS") {
         Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
         Err(_) => {
@@ -676,8 +665,6 @@ fn test_pd_control() {
 
 #[test]
 fn test_tikv_worker() {
-    test_util::init_log_for_test();
-
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(3);
@@ -756,7 +743,6 @@ fn test_tikv_worker() {
 
 #[test]
 fn test_builtin_dfs() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(6);
     let cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
         conf.dfs.s3_endpoint = "local".to_string();
@@ -840,7 +826,6 @@ fn test_builtin_dfs() {
 
 #[test]
 fn test_builtin_dfs_create_excludes_learner() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(6);
     let mut cluster = ServerCluster::new(node_ids, |_, conf| {
         conf.dfs.s3_endpoint = "local".to_string();
