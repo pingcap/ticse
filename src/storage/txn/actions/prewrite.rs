@@ -694,7 +694,7 @@ impl<'a> PrewriteMutation<'a> {
                 .into());
             }
             shared_locks.update_lock(lock).map_err(Error::from)?;
-            txn.put_shared_locks(self.key, &shared_locks);
+            txn.put_shared_locks(self.key, &shared_locks, false);
         } else if try_one_pc {
             txn.put_locks_for_1pc(self.key, lock, lock_status.has_pessimistic_lock());
         } else {

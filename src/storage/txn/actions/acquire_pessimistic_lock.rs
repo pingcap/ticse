@@ -116,6 +116,9 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
             }
             Either::Right(shared_locks) => {
                 if !is_shared_lock_req {
+                    if !shared_locks.is_shrink_only() {
+                        return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
+                    }
                     return Err(ErrorInner::KeyIsLocked(
                         shared_locks.into_lock_info(key.into_raw()?),
                     )
@@ -324,11 +327,14 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     // do it when val exists
     if !lock_only_if_exists || val.is_some() {
         if is_shared_lock_req {
-            let mut shared_locks = current_shared_locks.unwrap_or_else(SharedLocks::new);
+            let (mut shared_locks, is_new) = match current_shared_locks {
+                Some(l) => (l, false),
+                None => (SharedLocks::new(), true),
+            };
             shared_locks
                 .insert_lock(lock.into_lock())
                 .map_err(crate::storage::mvcc::Error::from)?;
-            txn.put_shared_locks(key, &shared_locks);
+            txn.put_shared_locks(key, &shared_locks, is_new);
         } else {
             txn.put_pessimistic_lock(key, lock);
         }
@@ -522,7 +528,7 @@ async fn handle_existing_shared_lock<S: Snapshot>(
         shared_locks
             .update_lock(lock.into_lock())
             .map_err(crate::storage::mvcc::Error::from)?;
-        txn.put_shared_locks(key, &shared_locks);
+        txn.put_shared_locks(key, &shared_locks, false);
     } else {
         MVCC_DUPLICATE_CMD_COUNTER_VEC
             .acquire_pessimistic_lock

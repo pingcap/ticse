@@ -5,6 +5,7 @@ use std::fmt;
 
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use kvproto::kvrpcpb::LockInfo;
 use txn_types::{Key, Lock, PessimisticLock, SharedLocks, TimeStamp, Value};
 
 use super::metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM};
@@ -65,6 +66,7 @@ pub struct MvccTxn {
     // `writes`, so it can be further processed. The elements are tuples representing
     // (key, lock, remove_pessimistic_lock)
     pub(crate) locks_for_1pc: Vec<(Key, Lock, bool)>,
+    pub(crate) new_locks: Vec<LockInfo>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -94,6 +96,7 @@ impl MvccTxn {
             modifies: vec![],
             shared_lock_lifecycle: false,
             locks_for_1pc: Vec::new(),
+            new_locks: vec![],
             concurrency_manager,
             guards: vec![],
             backup_ts: None,
@@ -122,6 +125,10 @@ impl MvccTxn {
         std::mem::take(&mut self.guards)
     }
 
+    pub fn take_new_locks(&mut self) -> Vec<LockInfo> {
+        std::mem::take(&mut self.new_locks)
+    }
+
     pub fn write_size(&self) -> usize {
         self.write_size
     }
@@ -144,11 +151,12 @@ impl MvccTxn {
         self.modifies.push(Modify::PessimisticLock(key, lock))
     }
 
-    pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks) {
-        // TODO(shared-lock phase4): align with upstream `put_shared_locks(..., is_new)`
-        // once the cloud fork ports `MvccTxn::new_locks` / lock-manager
-        // notification plumbing for newly acquired locks.
+    pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         self.mark_shared_lock_lifecycle();
+        if is_new {
+            self.new_locks
+                .push(shared_locks.clone().into_lock_info(key.to_raw().unwrap()));
+        }
         let write = Modify::Put(CF_LOCK, key, shared_locks.to_bytes());
         self.write_size += write.size();
         self.modifies.push(write);

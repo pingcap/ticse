@@ -92,6 +92,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let total_keys = keys.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
         let mut encountered_locks = vec![];
+        let mut updated_shared_lock_info = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
         for (k, should_not_exist, is_shared_lock) in keys {
@@ -138,6 +139,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                         request_parameters,
                         k,
                         should_not_exist,
+                        is_shared_lock,
                     );
                     encountered_locks.push(lock_info);
                     // Do not lock previously succeeded keys.
@@ -146,10 +148,21 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     res.push(PessimisticLockKeyResult::Waiting);
                     break;
                 }
+                Err(MvccError(box MvccErrorInner::NotInShrinkMode(mut shared_locks))) => {
+                    let locked_raw_key = k.to_raw()?;
+                    shared_locks.set_shrink_only();
+                    txn.clear();
+                    txn.put_shared_locks(k, &shared_locks, false);
+                    old_values.clear();
+                    res.0.clear();
+                    updated_shared_lock_info = Some(shared_locks.into_lock_info(locked_raw_key));
+                    break;
+                }
                 Err(e) => return Err(Error::from(e)),
             }
         }
 
+        let new_acquired_locks = txn.take_new_locks();
         let modifies = txn.into_modifies();
 
         let mut res = Ok(res);
@@ -171,6 +184,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 res = Err(err)
             }
         }
+        if let Some(lock_info) = updated_shared_lock_info {
+            res = Err(StorageError::from(Error::from(MvccError::from(
+                MvccErrorInner::KeyIsLocked(lock_info),
+            ))));
+        }
 
         let rows = if res.is_ok() { total_keys } else { 0 };
 
@@ -191,6 +209,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             pr,
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
+            new_acquired_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
             known_txn_status: vec![],

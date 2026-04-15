@@ -904,6 +904,25 @@ impl std::fmt::Debug for PessimisticLock {
     }
 }
 
+pub trait LockInfoExt {
+    fn is_shared_lock(&self) -> bool;
+    fn iter_locks(&self) -> Box<dyn Iterator<Item = &LockInfo> + '_>;
+}
+
+impl LockInfoExt for LockInfo {
+    fn is_shared_lock(&self) -> bool {
+        self.lock_type == Op::SharedLock
+    }
+
+    fn iter_locks(&self) -> Box<dyn Iterator<Item = &LockInfo> + '_> {
+        if self.is_shared_lock() {
+            Box::new(self.get_shared_lock_infos().iter())
+        } else {
+            Box::new(std::iter::once(self))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

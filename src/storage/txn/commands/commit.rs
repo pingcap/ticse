@@ -115,6 +115,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             pr,
             lock_info: vec![],
             released_locks,
+            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![(self.lock_ts, self.commit_ts)],

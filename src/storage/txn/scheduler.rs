@@ -59,6 +59,7 @@ use resource_metering::{
 use smallvec::{SmallVec, smallvec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
+    Either,
     deadline::Deadline,
     quota_limiter::QuotaLimiter,
     sys::thread::ThreadBuildWrapper,
@@ -71,7 +72,7 @@ use tracker::{
     GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
     set_tls_trace_ctx, set_tls_tracker_token,
 };
-use txn_types::{Key, TimeStamp};
+use txn_types::{Key, LockInfoExt, TimeStamp, parse_lock};
 
 use crate::{
     command_process_read, command_process_write,
@@ -1180,6 +1181,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         lock_guards: Vec<KeyHandleGuard>,
         pipelined: bool,
         async_apply_prewrite: bool,
+        new_acquired_locks: Vec<kvrpcpb::LockInfo>,
         known_txn_status: Vec<(TimeStamp, TimeStamp)>,
         tag: CommandKind,
     ) {
@@ -1249,7 +1251,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             assert!(pipelined || async_apply_prewrite);
         }
 
-        // TODO: Update lock wait relationships after acquiring some locks.
+        self.on_acquired_locks_finished(new_acquired_locks);
 
         if do_wake_up {
             let keyspace_id = tctx.lock.keyspace_id;
@@ -1363,21 +1365,35 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .load(Ordering::Relaxed);
 
         released_locks.into_iter().for_each(|released_lock| {
-            let (lock_wait_entry, delay_wake_up_future) =
-                match self.inner.lock_wait_queues.pop_for_waking_up(
-                    &released_lock.key,
-                    released_lock.start_ts,
-                    released_lock.commit_ts,
-                    wake_up_delay_duration_ms,
-                ) {
-                    Some(e) => e,
-                    None => return,
-                };
+            let (entries, delay_wake_up_future) = self.inner.lock_wait_queues.pop_for_waking_up(
+                &released_lock.key,
+                released_lock.start_ts,
+                released_lock.commit_ts,
+                wake_up_delay_duration_ms,
+            );
+            if entries.is_empty() {
+                return;
+            }
 
-            if lock_wait_entry.parameters.allow_lock_with_conflict {
-                resumable_wake_up_list.push(lock_wait_entry);
-            } else {
-                legacy_wake_up_list.push((lock_wait_entry, released_lock));
+            let multi_entries = entries.len() > 1;
+            for lock_wait_entry in entries {
+                debug_assert!(
+                    lock_wait_entry.is_shared_lock || !multi_entries,
+                    "when multiple entries exist, all must be shared locks"
+                );
+                if lock_wait_entry.parameters.allow_lock_with_conflict {
+                    resumable_wake_up_list.push(lock_wait_entry);
+                } else {
+                    legacy_wake_up_list.push((
+                        lock_wait_entry,
+                        ReleasedLock::new(
+                            released_lock.start_ts,
+                            released_lock.commit_ts,
+                            released_lock.key.clone(),
+                            released_lock.pessimistic,
+                        ),
+                    ));
+                }
             }
             if let Some(f) = delay_wake_up_future {
                 delay_wake_up_futures.push(f);
@@ -1389,6 +1405,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         resumable_wake_up_list
+    }
+
+    fn on_acquired_locks_finished(&self, new_acquired_locks: Vec<kvrpcpb::LockInfo>) {
+        if new_acquired_locks.is_empty() || self.inner.lock_wait_queues.is_empty() {
+            return;
+        }
+        self.inner
+            .lock_wait_queues
+            .update_lock_wait(new_acquired_locks);
     }
 
     fn wake_up_legacy_pessimistic_locks(
@@ -1610,6 +1635,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             pr,
             lock_info,
             released_locks,
+            new_acquired_locks,
             lock_guards,
             response_policy,
             known_txn_status,
@@ -1690,15 +1716,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 lock_guards,
                 false,
                 false,
+                new_acquired_locks,
                 known_txn_status,
                 tag,
             );
             return;
         }
 
+        let update_shared_lock = Self::has_shared_lock_cf_update(&to_be_write.modifies);
         if (tag == CommandKind::acquire_pessimistic_lock
             || tag == CommandKind::acquire_pessimistic_lock_resumed)
             && pessimistic_lock_mode == PessimisticLockMode::InMemory
+            && !update_shared_lock
             && self.try_write_in_memory_pessimistic_locks(
                 txn_ext.as_deref(),
                 &mut to_be_write,
@@ -1729,6 +1758,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 lock_guards,
                 false,
                 false,
+                new_acquired_locks,
                 known_txn_status,
                 tag,
             );
@@ -1972,6 +2002,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         lock_guards,
                         pipelined,
                         is_async_apply_prewrite,
+                        new_acquired_locks,
                         known_txn_status,
                         tag,
                     );
@@ -2034,6 +2065,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
     }
 
+    fn has_shared_lock_cf_update(modifies: &[Modify]) -> bool {
+        modifies.iter().any(|modify| match modify {
+            kv::Modify::Put(cf, _, value) if *cf == CF_LOCK => {
+                matches!(parse_lock(value), Ok(Either::Right(_)))
+            }
+            _ => false,
+        })
+    }
+
     /// If the task has expired, return `true` and call the callback of
     /// the task with a `DeadlineExceeded` error.
     #[inline]
@@ -2077,6 +2117,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut slot = self.inner.get_task_slot(cid);
         let task_ctx = slot.get_mut(&cid).unwrap();
         let cb = task_ctx.cb.take().unwrap();
+        let is_shared_lock = lock_info.is_shared_lock_request;
 
         let ctx = LockWaitContext::new(
             lock_info.key.clone(),
@@ -2096,6 +2137,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_hash: lock_info.lock_digest.hash,
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
+            is_shared_lock,
             lock_wait_token,
             req_states: ctx.get_shared_states().clone(),
             legacy_wake_up_index: None,
@@ -2110,11 +2152,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         lock_info: WriteResultLockInfo,
         cb: PessimisticLockKeyCallback,
     ) -> Box<LockWaitEntry> {
+        assert!(lock_info.lock_info_pb.lock_type != kvrpcpb::Op::SharedLock);
         Box::new(LockWaitEntry {
             key: lock_info.key,
             lock_hash: lock_info.lock_digest.hash,
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
+            is_shared_lock: false,
             lock_wait_token: lock_info.lock_wait_token,
             // This must be called after an execution fo AcquirePessimisticLockResumed, in which
             // case there must be a valid req_state.
@@ -2161,9 +2205,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         for (result, cb) in original_results.into_iter().zip(original_cbs) {
             if let PessimisticLockKeyResult::Waiting = &result {
                 let lock_info = lock_info_it.next().unwrap();
-                let lock_info_pb = lock_info.lock_info_pb.clone();
-                let entry = self.make_lock_waiting_after_resuming(lock_info, cb);
-                lock_wait_entries.push((entry, lock_info_pb));
+                if lock_info.lock_info_pb.is_shared_lock() {
+                    let err = StorageError::from(Error::from(MvccError::from(
+                        MvccErrorInner::KeyIsLocked(lock_info.lock_info_pb),
+                    )));
+                    results.push(PessimisticLockKeyResult::Failed(err.into()));
+                    cbs.push(cb);
+                } else {
+                    let lock_info_pb = lock_info.lock_info_pb.clone();
+                    let entry = self.make_lock_waiting_after_resuming(lock_info, cb);
+                    lock_wait_entries.push((entry, lock_info_pb));
+                }
             } else {
                 results.push(result);
                 cbs.push(cb);
@@ -2365,7 +2417,7 @@ mod tests {
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
-    use txn_types::{Key, TimeStamp};
+    use txn_types::{Key, LockType, SharedLocks, TimeStamp};
 
     use super::*;
     use crate::{
@@ -2779,6 +2831,48 @@ mod tests {
         let (cb, f) = paired_future_callback();
         scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
         block_on(f).unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_has_shared_lock_cf_update() {
+        let key = Key::from_raw(b"shared-lock");
+        let mut shared_locks = SharedLocks::new();
+        shared_locks
+            .insert_lock(mvcc::Lock::new(
+                LockType::Pessimistic,
+                b"pk".to_vec(),
+                5.into(),
+                1000,
+                None,
+                5.into(),
+                0,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        assert!(
+            Scheduler::<RocksEngine, MockLockManager>::has_shared_lock_cf_update(&[Modify::Put(
+                CF_LOCK,
+                key.clone(),
+                shared_locks.to_bytes()
+            ),])
+        );
+
+        assert!(
+            !Scheduler::<RocksEngine, MockLockManager>::has_shared_lock_cf_update(&[
+                Modify::PessimisticLock(
+                    key,
+                    txn_types::PessimisticLock {
+                        primary: b"pk".to_vec().into_boxed_slice(),
+                        start_ts: 5.into(),
+                        ttl: 1000,
+                        for_update_ts: 5.into(),
+                        min_commit_ts: TimeStamp::zero(),
+                        last_change_ts: TimeStamp::zero(),
+                        versions_to_last_change: 0,
+                    },
+                ),
+            ])
+        );
     }
 
     #[test]

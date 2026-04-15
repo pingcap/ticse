@@ -106,7 +106,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                                 if shared_locks.is_empty() {
                                     Ok(txn.unlock_key(key, true, TimeStamp::zero()))
                                 } else {
-                                    txn.put_shared_locks(key, &shared_locks);
+                                    txn.put_shared_locks(key, &shared_locks, false);
                                     Ok(None)
                                 }
                             } else {
@@ -147,6 +147,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
             pr,
             lock_info: vec![],
             released_locks,
+            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],

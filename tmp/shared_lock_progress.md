@@ -1,6 +1,6 @@
 # Shared Lock Backport Progress
 
-Last updated: 2026-04-13
+Last updated: 2026-04-15
 
 ## Scope Decisions
 
@@ -17,13 +17,140 @@ Last updated: 2026-04-13
 ## Current Status
 
 - Plan document is recorded in `tmp/shared_lock.md`.
-- Phase 1 is completed.
-- Phase 2 is completed.
-- Later phases are not started yet:
-  - normal transaction lifecycle
-  - lock wait / deadlock / scheduler
-  - rfstore shared-lock apply semantics
-  - broader cloud-engine integration coverage beyond Phase 2 scan-lock tests
+- Phase 1 is completed and committed.
+- Phase 2 is completed and committed.
+- Phase 3 implementation is now committed locally and pushed to a remote backup
+  branch.
+- The Phase 3 commit includes the normal lock-CF lifecycle, the cloud
+  apply/custom-log fallback, related tests, and the small review follow-ups.
+- The local worktree also includes post-review follow-ups after the Phase 3 and
+  Phase 4 re-reviews:
+  - versioned compact `Commit` log support for delete-only stale pessimistic
+    unlocks
+  - mixed-batch cloud-engine test coverage for that stale-pessimistic commit
+    case
+  - restored upstream NOTE for `maybe_shared_lock_shrink`
+  - corrected `LockWaitEntry::is_shared_lock` doc comment
+  - explicit v0 compact-commit comment documenting that `commit_lock(...)`
+    still deletes the lock as an apply side effect
+- A minimal cloud apply/custom-log fallback was implemented together with Phase
+  3 because cloud-engine shared-lock commits and rollbacks cannot work without
+  updating `rfstore` apply semantics for holder-level lock-CF mutations.
+- Still not started:
+  - lock wait / deadlock / scheduler semantics
+  - standalone `rfengine` verification phase
+  - broader failpoint coverage for shared-lock waits and recovery
+
+## Fresh Session TL;DR
+
+- The current Phase 3 design is settled on the simpler cloud-engine approach:
+  - keep only batch-level `shared_lock_lifecycle`
+  - do not use `shared_lock_keys`
+  - do not split mixed batches per key
+  - do not emit mixed top-level `ResolveLock` containers from commit/rollback
+- Cloud custom-log rule:
+  - no shared-lock lifecycle in batch -> keep the original compact custom-log
+    path untouched
+  - any shared-lock lifecycle work in batch -> emit the whole batch as
+    `SharedLockModifies`
+- `rfstore::apply` was hardened so mixed batches are still safe:
+  - an ordinary long-value `WriteType::Put` replayed through
+    `SharedLockModifies` falls back to normal `commit_lock(...)` behavior
+- Non-shared compact `Commit` now has one cloud-specific extension:
+  - when a `Commit` batch contains a delete-only stale pessimistic unlock, it
+    emits a versioned compact commit payload so apply can replay the lock
+    removal instead of silently dropping it
+  - ordinary non-shared compact commit batches still keep the legacy v0 stream
+- Mixed-version rollout note:
+  - the versioned compact `Commit` payload is not backward compatible with old
+    binaries that only understand the legacy v0 stream
+  - shared-lock rollout therefore depends on a cluster-version / feature-gate
+    mechanism and must stay disabled until every store in the cluster is
+    upgraded
+- Fair-locking / `allow_lock_with_conflict` / resumed pessimistic-lock handling
+  remains out of scope on cloud engine.
+- Current targeted tests, `make format`, and `make clippy` all pass on the
+  current worktree state.
+
+## Current Checkpoint
+
+- Current working branch: `cfzjywxk/shared_lock`
+- Current Phase 3 commit: `1b39e4d81`
+  - message: `storage: backport shared lock phase 3 cloud lifecycle`
+- Remote backup branch:
+  - `origin/cfzjywxk/shared_lock`
+- `dev` still points at the Phase 2 commit:
+  - `9e6639699` (`storage: backport shared-lock phase 2 read path`)
+- Phase 1 commit in history: `15724ed51`
+- Phase 2 commit in history: `9e6639699`
+- The local worktree may still be dirty because `tmp/` handoff notes are kept
+  locally and are not part of the backup commit.
+- `tmp/shared_lock_handoff.md` records the important discussion conclusions and
+  the reasoning behind the cloud-specific Phase 3 design.
+- The next substantive feature phase is still Phase 4.
+
+## Next Agent Start Here
+
+Before changing code, keep these boundaries in mind:
+
+- Do not revisit txn-file compatibility.
+- Do not enable `allow_lock_with_conflict`.
+- Do not migrate upstream RocksDB/raftstore/raftstore-v2-only tests.
+- Do not redo the cloud apply/custom-log fallback from Phase 3. That part is
+  already implemented in the current worktree.
+
+Before starting Phase 4 logic:
+
+- start from `cfzjywxk/shared_lock` / `origin/cfzjywxk/shared_lock`
+- do not restart from `dev` unless you intentionally want the pre-Phase-3
+  baseline
+
+The next work should start from the Phase 4 section in `tmp/shared_lock.md`,
+with the following concrete entry points:
+
+- `src/storage/lock_manager/lock_waiting_queue.rs`
+- `src/storage/lock_manager/lock_wait_context.rs`
+- `src/server/lock_manager/waiter_manager.rs`
+- `src/server/lock_manager/deadlock.rs`
+- `src/server/lock_manager/mod.rs`
+- `src/storage/txn/scheduler.rs`
+- `src/storage/txn/commands/acquire_pessimistic_lock.rs`
+
+Immediate Phase 4 goals after the current Phase 3 state is stabilized:
+
+- make lock wait queues distinguish shared vs exclusive waiters
+- wake a consecutive shared waiter group together when it reaches queue head
+- expand deadlock / wait-for edges for shared-lock holders instead of only one
+  `lock_digest.ts`
+- port the upstream shrink-only starvation fix into the cloud scheduler path
+- align `MvccTxn::put_shared_locks` with upstream-style `is_new` /
+  `new_locks` plumbing when the lock-manager wake/update path is ported
+- keep fair-locking / `allow_lock_with_conflict` / resumed pessimistic-lock
+  support out of scope unless cloud engine explicitly starts supporting that
+  feature family
+
+Recommended first validation targets for Phase 4:
+
+- extend `tests/cloud_engine/transaction/pessimistic.rs`
+- add lock-wait wakeup coverage under `tests/cloud_engine_failpoints` if needed
+
+Suggested first missing tests after Phase 4 logic lands:
+
+- deadlock between an exclusive waiter and shared holders
+- shared-head wakeup ordering in the lock-wait queue
+- shrink-only conversion / retry behavior for x-lock requests
+- pessimistic rollback of one shared holder while others remain
+- heartbeat rejection on shared secondary locks
+- cleanup on an expired shared holder while others remain
+
+## Recent Validation
+
+- `cargo test -p cloud_server test_non_shared_commit_keeps_compact_commit_log -- --nocapture`
+- `cargo test -p cloud_server test_stale_pessimistic_commit_uses_versioned_commit_log -- --nocapture`
+- `cargo test -p cloud_server test_mixed_commit_with_stale_pessimistic_lock_uses_versioned_commit_log -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_commit_mixed_put_and_stale_pessimistic_lock -- --nocapture`
+- `make format`
+- `make clippy`
 
 ## Phase 1 Completed
 
@@ -174,12 +301,169 @@ Coverage:
 
 All of the above passed after the Phase 2 changes.
 
+## Phase 3 Completed
+
+### 1. Normal transaction lifecycle on the cloud lock-CF path
+
+Implemented in:
+
+- `src/storage/mvcc/txn.rs`
+- `src/storage/txn/actions/acquire_pessimistic_lock.rs`
+- `src/storage/txn/actions/prewrite.rs`
+- `src/storage/txn/actions/commit.rs`
+- `src/storage/txn/actions/cleanup.rs`
+- `src/storage/txn/actions/check_txn_status.rs`
+- `src/storage/txn/commands/acquire_pessimistic_lock.rs`
+- `src/storage/txn/commands/check_txn_status.rs`
+- `src/storage/txn/commands/pessimistic_rollback.rs`
+- `src/storage/txn/commands/txn_heart_beat.rs`
+- `src/storage/txn/commands/mod.rs`
+- `src/storage/mod.rs`
+- `src/storage/mvcc/reader/reader.rs`
+
+Changed:
+
+- `AcquirePessimisticLock` now carries `(Key, should_not_exist, is_shared_lock)`.
+- Shared pessimistic lock requests are propagated from protobuf mutation op
+  `SharedPessimisticLock`.
+- `MvccTxn` now supports writing shared-lock sets back to lock CF and reading
+  pending lock bytes before commit/cleanup resolves against the snapshot.
+- Shared pessimistic locks can coexist with shared holders of different
+  transactions, while exclusive/shared conflicts now return the correct
+  `KeyIsLocked` shared-lock wrapper.
+- Prewrite now accepts `Mutation::SharedLock` on the normal cloud lock-CF path.
+- Commit, cleanup, check-txn-status, heartbeat, and pessimistic rollback now
+  operate on one holder inside `SharedLocks` instead of treating the key as a
+  single opaque lock.
+- Shared secondary locks are rejected in `check_txn_status` / heartbeat with the
+  same primary-mismatch-style boundary expected by the upstream behavior.
+
+### 2. Cloud apply/custom-log support pulled forward
+
+Implemented in:
+
+- `components/cloud_server/src/raftkv.rs`
+- `components/rfstore/src/store/rlog/mod.rs`
+- `components/rfstore/src/store/apply.rs`
+
+Why this landed in Phase 3:
+
+- The cloud engine does not apply normal RocksDB raft commands directly.
+- Shared-lock lifecycle operations can leave a key with:
+  - an updated shared-lock blob in lock CF, or
+  - a write CF update without deleting lock CF immediately
+- The existing custom-log fast paths assumed only whole-key lock deletion or
+  ordinary commit write shapes, which is insufficient for shared-lock holder
+  updates.
+
+What changed:
+
+- Added shared-lock-specific custom log entries for:
+  - `SharedLockModifies`
+  - `SharedLockWritePut`
+  - `SharedLockLockPut`
+  - `SharedLockLockDelete`
+- `TxnExtra` / `WriteData.extra` now carries only one explicit provenance bit:
+  `shared_lock_lifecycle`.
+- `cloud_server::raftkv` uses a simple batch-level rule:
+  - pure non-shared batches still use the original compact top-level
+    `Commit` / `Rollback` / `PessimisticRollback` / `ResolveLock` custom logs
+  - if a batch contains shared-lock lifecycle work, the whole batch uses
+    `SharedLockModifies`
+- `rfstore::apply` now applies shared-lock replay entries by writing or deleting
+  lock/write CF values directly, instead of assuming every lock update is a
+  full delete.
+- `rfstore::apply` also preserves the existing normal commit behavior for
+  ordinary long-value `WriteType::Put` entries replayed through
+  `SharedLockModifies`, so a mixed batch can safely carry both an exclusive
+  primary commit and shared secondary holder updates.
+- `build_check_txn_status` / `build_heartbeat` now hard-fail if shared-lock
+  bytes reach the non-shared builder path without shared-lock provenance, so a
+  missing marker is surfaced as a clear precondition violation.
+- `allow_lock_with_conflict` remains unsupported on cloud engine, so the
+  fair-locking / resumed pessimistic-lock path is not part of the shared-lock
+  backport scope here.
+
+Important handoff note:
+
+- The Phase 5 plan in `tmp/shared_lock.md` predates the actual implementation.
+- Part of that phase is already done by `aa01b89b4`:
+  - custom raft log fallback for shared-lock-related holder updates
+  - apply-side `SharedLockModifies` / `SharedLockWritePut` /
+    `SharedLockLockPut` / `SharedLockLockDelete` handling
+- Future rfstore work should therefore be treated as follow-up audit/coverage,
+  not as a fresh reimplementation of the holder-update path.
+
+### 3. Cloud-engine test/client coverage
+
+Implemented in:
+
+- `components/test_cloud_server/src/client.rs`
+- `tests/cloud_engine/transaction/helper.rs`
+- `tests/cloud_engine/transaction/pessimistic.rs`
+- `tests/cloud_engine/transaction/resolve_lock.rs`
+- `tests/cloud_engine/transaction/check_txn_status.rs`
+
+Added:
+
+- shared pessimistic lock client helper
+- batched resolve-lock client helper
+- shared-lock mutation test helper
+- cloud transaction tests covering:
+  - multi-holder shared-lock lifecycle
+  - shared/exclusive pessimistic conflict
+  - mixed `Put` primary + shared secondary commit
+  - resolve-lock over multiple shared holders on one key
+  - mixed `Put` primary + shared secondary resolve-lock
+  - check-txn-status rejecting a shared secondary lock
+
+### 4. Tests And Validation For Phase 3
+
+- `cargo test --package tests --test cloud_engine --features testexport test_shared_lock_lifecycle_with_multiple_holders`
+- `cargo test --package tests --test cloud_engine --features testexport test_resolve_lock_batch_handles_multiple_shared_holders_on_same_key`
+- `cargo test --package tests --test cloud_engine --features testexport test_shared_and_exclusive_pessimistic_locks_conflict`
+- `cargo test --package tests --test cloud_engine --features testexport test_commit_mixed_put_primary_and_shared_secondary`
+- `cargo test --package tests --test cloud_engine --features testexport test_resolve_lock_mixed_put_primary_and_shared_secondary`
+- `cargo test --package tests --test cloud_engine --features testexport test_check_txn_status_rejects_shared_secondary_lock`
+- `cargo test --package tests --test cloud_engine --features testexport cloud_reader_scan_lock`
+- `make format`
+- `make clippy`
+
+All of the above passed after the Phase 3 changes.
+
+### 5. Phase 3 review follow-up
+
+- Added an explicit safety assertion in `rollback_shared_lock` that the shared
+  sub-lock being rolled back is not the transaction primary key.
+- Added a Phase 4 TODO on `MvccTxn::put_shared_locks` to align the helper with
+  upstream `is_new` / `new_locks` lock-manager notification plumbing when the
+  cloud lock-wait scheduler work is backported.
+- Replaced the earlier shape-gated cloud custom-log fallback with explicit
+  shared-lock provenance so non-shared `WriteType::Lock` commits stay on the
+  compact `Commit` encoding.
+- Simplified the earlier per-key provenance experiment back to the intended
+  cloud-engine design: batch-level `shared_lock_lifecycle`, no
+  `shared_lock_keys`, and no mixed `ResolveLock` container emission.
+- Added mixed-batch regression coverage to prove a long-value `Put` primary and
+  shared secondary can commit or resolve-lock in one request while still
+  applying correctly through `SharedLockModifies`.
+
+## Operational Notes For Future Sessions
+
+- `tmp/shared_lock_progress.md` and `tmp/shared_lock.md` are the intended
+  handoff docs for future Codex/Claude sessions.
+- If updating tracked files under `tmp/`, remember this directory is ignored by
+  git rules and tracked files may still need `git add -f` when staging changes.
+- Phase 4 should preserve the current cloud-engine-only scope:
+  - cloud reader / storage txn / lock manager / scheduler / cloud-engine tests
+  - no txn-file shared-lock semantics
+  - no RocksDB-only test migration
+
 ## Next Recommended Step
 
-Start Phase 3 from `tmp/shared_lock.md`:
+Start Phase 4 from `tmp/shared_lock.md`:
 
-- implement normal transaction lifecycle semantics for shared locks on the
-  lock-CF path
+- implement shared-lock-aware lock wait grouping / wakeup / deadlock edges
 - keep txn-file-specific shared-lock behavior deferred unless requirements
   change
 

@@ -765,6 +765,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 pr,
                 lock_info: vec![],
                 released_locks,
+                new_acquired_locks: vec![],
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: if !one_pc_commit_ts.is_zero() {
@@ -789,6 +790,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 pr,
                 lock_info: vec![],
                 released_locks: ReleasedLocks::new(),
+                new_acquired_locks: vec![],
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: vec![],

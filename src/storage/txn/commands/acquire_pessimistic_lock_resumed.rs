@@ -159,7 +159,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked(lock_info))) => {
                     let mut lock_info =
-                        WriteResultLockInfo::new(lock_info, params, key, should_not_exist);
+                        WriteResultLockInfo::new(lock_info, params, key, should_not_exist, false);
                     lock_info.lock_wait_token = lock_wait_token;
                     lock_info.req_states = Some(req_states);
                     res.push(PessimisticLockKeyResult::Waiting);
@@ -173,7 +173,9 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             };
         }
 
-        if let Some(txn) = txn {
+        let mut new_acquired_locks = vec![];
+        if let Some(mut txn) = txn {
+            new_acquired_locks = txn.take_new_locks();
             if !txn.is_empty() {
                 modifies.extend(txn.into_modifies());
             }
@@ -192,6 +194,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             pr,
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
+            new_acquired_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
             known_txn_status: vec![],
@@ -344,6 +347,7 @@ mod tests {
             lock_hash,
             parameters,
             should_not_exist: false,
+            is_shared_lock: false,
             lock_wait_token: token,
             legacy_wake_up_index: Some(0),
             req_states,

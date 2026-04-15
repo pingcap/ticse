@@ -201,6 +201,109 @@ fn test_commit_mixed_put_primary_and_shared_secondary() {
 }
 
 #[test]
+fn test_commit_mixed_put_and_stale_pessimistic_lock() {
+    test_util::init_log_for_test();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+        cfg.pessimistic_txn.pipelined = false;
+    });
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let primary_key = i_to_key(111);
+    let stale_lock_key = i_to_key(112);
+    let value = i_to_val(111);
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into(), stale_lock_key.clone().into()],
+            start_ts,
+            3000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+
+    must_locked_with_properties(
+        &mut client,
+        &primary_key,
+        &primary_key,
+        start_ts,
+        LockType::Pessimistic,
+    );
+    must_locked_with_properties(
+        &mut client,
+        &stale_lock_key,
+        &primary_key,
+        start_ts,
+        LockType::Pessimistic,
+    );
+
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary_key.clone().into(),
+            None,
+            TxnMutations::from_normal(vec![new_put_mutation(primary_key.clone(), value)]),
+            &mut txn,
+            PrewriteExt::with_for_update_ts(for_update_ts),
+        )
+        .unwrap();
+
+    must_locked_with_properties(
+        &mut client,
+        &primary_key,
+        &primary_key,
+        start_ts,
+        LockType::Put,
+    );
+    must_locked_with_properties(
+        &mut client,
+        &stale_lock_key,
+        &primary_key,
+        start_ts,
+        LockType::Pessimistic,
+    );
+
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit(
+            TxnMutations::from_normal(vec![
+                new_put_mutation(primary_key.clone(), vec![]),
+                new_pessimistic_lock_mutation(stale_lock_key.clone()),
+            ]),
+            start_ts,
+            commit_ts,
+            false,
+        )
+        .unwrap();
+
+    must_unlocked(&mut client, &primary_key);
+    must_unlocked(&mut client, &stale_lock_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+    let stale_lock_info = super::helper::get_mvcc_info(&mut client, &stale_lock_key);
+    assert!(
+        stale_lock_info
+            .as_ref()
+            .is_none_or(|info| info.get_writes().is_empty()),
+        "stale pessimistic commit should only remove the lock: {:?}",
+        stale_lock_info
+    );
+
+    cluster.stop();
+}
+
+#[test]
 fn test_commit_err() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
