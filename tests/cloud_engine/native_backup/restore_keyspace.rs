@@ -443,6 +443,7 @@ fn test_restore_keyspace_impl(
         None,
         runtime,
         truncate_ts,
+        None,
         reporter.clone(),
         object_cache.clone(),
         limiter.clone(),
@@ -489,6 +490,7 @@ fn test_restore_keyspace_impl(
             None,
             runtime,
             Some(truncate_ts_pitr),
+            None,
             reporter,
             object_cache,
             limiter,
@@ -732,6 +734,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             None,
             &runtime,
             None,
+            None,
             reporter.clone(),
             object_cache.clone(),
             limiter.clone(),
@@ -794,6 +797,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             None,
             &runtime,
             Some(truncate_ts_a),
+            None,
             reporter,
             object_cache,
             limiter,
@@ -962,6 +966,7 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
         None,
         &runtime,
         None,
+        None,
         reporter,
         object_cache,
         limiter,
@@ -1102,6 +1107,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
             None,
             &runtime,
             None,
+            None,
             reporter_ks1,
             object_cache_ks1,
             limiter_ks1,
@@ -1131,6 +1137,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
             pd_client_ks2,
             None,
             &runtime,
+            None,
             None,
             reporter_ks2,
             object_cache_ks2,
@@ -1234,6 +1241,7 @@ fn test_restore_keyspace_restore_on_restore() {
         None,
         &runtime,
         None,
+        None,
         reporter.clone(),
         object_cache.clone(),
         limiter.clone(),
@@ -1291,6 +1299,7 @@ fn test_restore_keyspace_restore_on_restore() {
         None,
         &runtime,
         None,
+        None,
         reporter,
         object_cache,
         limiter,
@@ -1310,8 +1319,10 @@ fn test_restore_keyspace_restore_on_restore() {
 /// lightweight backup, the last epoch has no chunk in DFS.
 ///
 /// See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
-#[test]
-fn test_restore_keyspace_with_no_chunk() {
+#[rstest]
+#[case::configured_master_key(false)]
+#[case::cached_master_key_when_decrypt_fails(true)]
+fn test_restore_keyspace_with_no_chunk(#[case] use_cached_master_key: bool) {
     const KEYSPACE_ID: u32 = 1;
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
@@ -1358,8 +1369,21 @@ fn test_restore_keyspace_with_no_chunk() {
         info!("backup_cluster result: {:?}", backup_meta);
     }
 
-    // Restore keyspace.
-    let restore_config = RestoreConfig::default_for_test();
+    // A malformed ciphertext makes any attempt to decrypt the master key fail
+    // locally, so the cached-key case does not depend on a live KMS.
+    let mut restore_config = RestoreConfig::default_for_test();
+    let master_key = use_cached_master_key.then(|| {
+        let master_key = runtime
+            .block_on(restore_config.security.new_master_key())
+            .unwrap();
+        restore_config.security.master_key = cloud_encryption::MasterKeyConfig {
+            vendor: "aws".to_owned(),
+            key_id: "test-key".to_owned(),
+            cipher_text: "%%%not-base64%%%".to_owned(),
+            ..Default::default()
+        };
+        master_key
+    });
     let object_cache = cluster.create_object_cache_randomly();
     let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     restore_keyspace::restore_keyspace(
@@ -1373,6 +1397,7 @@ fn test_restore_keyspace_with_no_chunk() {
         None,
         &runtime,
         None,
+        master_key,
         reporter,
         object_cache,
         limiter,
@@ -1478,6 +1503,7 @@ fn test_restore_keyspace_with_slow_dfs() {
             cluster.get_pd_client(),
             None,
             &runtime,
+            None,
             None,
             reporter.clone(),
             object_cache.clone(),
@@ -1724,6 +1750,7 @@ fn test_restore_keyspace_with_schema(#[case] pitr: bool) {
         None,
         &runtime,
         pitr.then_some(truncate_ts),
+        None,
         reporter,
         object_cache,
         limiter,
@@ -1932,6 +1959,7 @@ fn test_restore_keyspace_with_failed_store(
         None,
         &runtime,
         None,
+        None,
         reporter.clone(),
         object_cache.clone(),
         limiter.clone(),
@@ -1959,6 +1987,7 @@ fn test_restore_keyspace_with_failed_store(
         cluster.get_pd_client(),
         None,
         &runtime,
+        None,
         None,
         reporter,
         object_cache,
@@ -2343,6 +2372,7 @@ fn run_test_restore_packed_backup(
         cluster.get_pd_client(),
         None,
         &runtime,
+        None,
         None,
         Arc::new(DummyStepReporter::default()),
         None,

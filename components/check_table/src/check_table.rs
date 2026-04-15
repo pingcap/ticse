@@ -88,10 +88,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_cfg);
-    let master_key = dfs
-        .get_runtime()
-        .block_on(config.security.new_master_key())
-        .unwrap_or_else(|err| panic!("failed to decrypt master key: {}", err));
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         dfs.clone(),
@@ -184,13 +180,14 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         );
 
         let kv = cluster.get_kvengine();
+        let master_key = kv.get_master_key();
         let shards = cluster.get_shard_metas_before_flush();
         let backup_reader = Arc::new(BackupReader::new(
             check_table_ts,
             kv,
             shards,
             dfs.clone(),
-            master_key.clone(),
+            master_key,
             txn_chunk_manager.clone(),
         ));
         let keyspace_prefix = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);

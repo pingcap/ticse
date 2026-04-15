@@ -111,7 +111,8 @@ Main steps (rough order):
 4. Initialize caches and helpers.
    - block cache, columnar meta cache, meta file cache.
    - transaction chunk manager.
-5. Initialize security manager and master key.
+5. Initialize security manager and decrypt the startup master key shared by
+   load data, native BR restore, and the server context.
 6. Optionally start worker scaler.
 7. Create data directories (if configured).
 8. Create `LoadDataManager` and possibly recover checkpointed tasks.
@@ -177,7 +178,7 @@ Key categories and why they exist:
 
 Dynamic reloading:
 - Only native BR configuration is reloaded by the background worker.
-- Other config fields require restart to take effect.
+- Other config fields, including the startup master key, require restart.
 
 IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
@@ -942,7 +943,8 @@ Main steps (simplified):
    worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Resolve source and target keyspace names through the PD HTTP control
-   endpoint, build restore config, and start restore core.
+   endpoint, then start restore with the worker's startup master key to avoid
+   another KMS decrypt.
 5. Update progress reporter at key steps.
 6. Mark task as Succeed or Error.
 7. Clean working directory on success.
