@@ -12,7 +12,6 @@ use crate::{alloc_node_id, destroy_range};
 
 #[test]
 fn test_delete_range() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
@@ -50,7 +49,6 @@ fn test_delete_range() {
 
 #[test]
 fn test_delete_range_recover() {
-    test_util::init_log_for_test();
     let node_ids = &[alloc_node_id(), alloc_node_id(), alloc_node_id()];
     let (_temp_dir, oss, dfs_config) = oss::prepare_dfs("oss_");
     let mut cluster = ServerCluster::new(node_ids.to_vec(), |_, conf: &mut TikvConfig| {
@@ -79,7 +77,6 @@ fn test_delete_range_recover() {
 
 #[test]
 fn test_delete_range_lost_table_delete() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, conf| {
         // 3 seconds max delay.
@@ -112,7 +109,6 @@ fn test_delete_range_lost_table_delete() {
 
 #[test]
 fn test_delete_range_delay() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, conf| {
         // 10 seconds max delay.
