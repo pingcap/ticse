@@ -1224,6 +1224,7 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::LatencyInspect {
                 factor,
                 send_time,
+                ttl,
                 mut inspector,
             } => {
                 inspector.record_wait_duration(send_time.saturating_elapsed());
@@ -1232,6 +1233,7 @@ impl<'a> StoreMsgHandler<'a> {
                 {
                     if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
                         start_ts: TiInstant::now(),
+                        ttl,
                         inspector,
                     }) {
                         warn!(

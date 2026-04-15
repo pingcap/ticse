@@ -24,6 +24,8 @@ use tikv_util::{
 pub enum Task {
     InspectLatency {
         start_ts: Instant,
+        // Maximum allowed queueing delay before the inspect task becomes stale.
+        ttl: Duration,
         inspector: LatencyInspector,
     },
 }
@@ -245,9 +247,18 @@ impl Runner {
             match task {
                 Task::InspectLatency {
                     start_ts,
+                    ttl,
                     mut inspector,
                 } => {
-                    inspector.record_process_wait_duration(start_ts.saturating_elapsed());
+                    let elapsed = start_ts.saturating_elapsed();
+                    inspector.record_process_wait_duration(elapsed);
+                    // Drop stale inspections instead of reporting a late callback.
+                    // The next tick will observe the unfinished previous tick and
+                    // account it through `record_timeout()`.
+                    if elapsed > ttl {
+                        warn!("disk inspection timeout"; "start_ts" => ?start_ts, "ttl" => ?ttl);
+                        return;
+                    }
                     if let Some(latency) = self.inspect() {
                         inspector.record_process_duration(latency);
                         inspector.finish();
@@ -345,6 +356,7 @@ mod tests {
             );
             runner.run(Task::InspectLatency {
                 start_ts: Instant::now(),
+                ttl: Duration::from_secs(5),
                 inspector,
             });
             let latency = rx.recv().unwrap();
@@ -364,6 +376,7 @@ mod tests {
                 );
                 runner.run(Task::InspectLatency {
                     start_ts: Instant::now(),
+                    ttl: Duration::from_secs(5),
                     inspector,
                 });
                 rx.recv_timeout(Duration::from_secs(1)).unwrap_err();
@@ -379,6 +392,7 @@ mod tests {
 
         let new_task = |inspector| Task::InspectLatency {
             start_ts: Instant::now(),
+            ttl: Duration::from_secs(5),
             inspector,
         };
 
@@ -410,6 +424,7 @@ mod tests {
             );
             runner.run(Task::InspectLatency {
                 start_ts: Instant::now(),
+                ttl: Duration::from_secs(5),
                 inspector,
             });
         }
@@ -435,6 +450,7 @@ mod tests {
         scheduler
             .schedule(Task::InspectLatency {
                 start_ts: Instant::now(),
+                ttl: Duration::from_secs(5),
                 inspector: new_inspector(tx),
             })
             .unwrap();
@@ -454,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_dispatch_worker_isolates_process_wait() {
+    fn test_dedicated_dispatch_worker_isolates_process_wait() {
         // Validate the new topology: even if the shared background worker is
         // blocked, the disk-check outer runnable should still make progress on
         // a dedicated foreground worker and keep process_wait low.
@@ -462,17 +478,18 @@ mod tests {
             .thread_count(1)
             .create();
         let release_blocker = block_worker(&shared_background);
-        let shared_dispatch_worker = Builder::new("disk-check-dispatcher")
+        let dedicated_dispatch_worker = Builder::new("disk-check-dispatcher")
             .thread_count(1)
             .create();
 
         let (runner, _dir) = new_test_runner();
-        let scheduler = shared_dispatch_worker.start("dedicated-raft-disk-check-worker", runner);
+        let scheduler = dedicated_dispatch_worker.start("dedicated-raft-disk-check-worker", runner);
 
         let (tx, rx) = mpsc::sync_channel(1);
         scheduler
             .schedule(Task::InspectLatency {
                 start_ts: Instant::now(),
+                ttl: Duration::from_secs(5),
                 inspector: new_inspector(tx),
             })
             .unwrap();
@@ -480,10 +497,43 @@ mod tests {
         let duration = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(
             duration.process_wait_duration.unwrap_or_default() < Duration::from_millis(100),
-            "shared dispatch worker should keep process_wait off the shared background path: {:?}",
+            "dedicated dispatch worker should keep process_wait off the shared background path: {:?}",
             duration
         );
 
         release_blocker.send(()).unwrap();
+    }
+
+    #[test]
+    fn test_expired_latency_inspect_is_dropped_without_blocking_following_tasks() {
+        let (mut runner, _dir) = new_test_runner();
+        let release_blocker = block_worker(runner.bg_worker.as_ref().unwrap());
+
+        let (stale_tx, stale_rx) = mpsc::sync_channel(1);
+        runner.run(Task::InspectLatency {
+            start_ts: Instant::now(),
+            ttl: Duration::from_millis(50),
+            inspector: new_inspector(stale_tx),
+        });
+
+        std::thread::sleep(Duration::from_millis(100));
+        release_blocker.send(()).unwrap();
+
+        assert_eq!(
+            stale_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_err(),
+            RecvTimeoutError::Disconnected,
+            "expired inspections should drop the inspector without finishing a stale callback",
+        );
+
+        let (fresh_tx, fresh_rx) = mpsc::sync_channel(1);
+        runner.run(Task::InspectLatency {
+            start_ts: Instant::now(),
+            ttl: Duration::from_secs(5),
+            inspector: new_inspector(fresh_tx),
+        });
+
+        fresh_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }
