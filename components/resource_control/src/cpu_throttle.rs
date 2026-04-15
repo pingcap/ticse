@@ -851,9 +851,8 @@ impl CpuTokenHandle {
 
     fn commit_low_priority_allocation(&self, amount_us: u64) {
         if let Some(ref bucket) = self.low_priority_bucket {
-            let old_allocated = self.low_priority_allocated_us.load(Ordering::Acquire);
             self.low_priority_allocated_us
-                .store(old_allocated + amount_us, Ordering::Release);
+                .fetch_add(amount_us, Ordering::AcqRel);
             CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE
                 .set(clamp_gauge_value(bucket.available()));
         }
@@ -865,6 +864,15 @@ impl CpuTokenHandle {
             CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE
                 .set(clamp_gauge_value(bucket.available()));
         }
+    }
+
+    /// Rollback low-priority tokens, refresh metrics, and signal allocation
+    /// failure. Every early-return-false path in `allocate_more` needs
+    /// exactly this sequence, so it lives here to avoid repetition.
+    fn fail_allocation(&self, additional_us: u64) -> bool {
+        self.rollback_low_priority_allocation(additional_us);
+        self.update_available_metrics();
+        false
     }
 
     /// Allocate more tokens during execution (non-blocking)
@@ -884,9 +892,7 @@ impl CpuTokenHandle {
 
         if is_burst {
             if !self.can_dynamic_burst() {
-                self.rollback_low_priority_allocation(additional_us);
-                self.update_available_metrics();
-                return false;
+                return self.fail_allocation(additional_us);
             }
             let mut budget_window = None;
             if let (Some(ref tracker), Some(ref config)) = (&self.burst_usage_tracker, &self.config)
@@ -899,9 +905,7 @@ impl CpuTokenHandle {
                 ) {
                     Ok(window_id) => budget_window = window_id,
                     Err(()) => {
-                        self.rollback_low_priority_allocation(additional_us);
-                        self.update_available_metrics();
-                        return false;
+                        return self.fail_allocation(additional_us);
                     }
                 }
             }
@@ -915,9 +919,7 @@ impl CpuTokenHandle {
                         {
                             tracker.release_global(window_id, additional_us);
                         }
-                        self.rollback_low_priority_allocation(additional_us);
-                        self.update_available_metrics();
-                        return false;
+                        return self.fail_allocation(additional_us);
                     }
                 };
             if !self.global_bucket.try_allocate(additional_us) {
@@ -929,16 +931,11 @@ impl CpuTokenHandle {
                 {
                     tracker.release_global(window_id, additional_us);
                 }
-                self.rollback_low_priority_allocation(additional_us);
-                self.update_available_metrics();
-                return false;
+                return self.fail_allocation(additional_us);
             }
-            let old_global = self.global_allocated_us.load(Ordering::Acquire);
             self.global_allocated_us
-                .store(old_global + additional_us, Ordering::Release);
-            let old_allocated = self.allocated_us.load(Ordering::Acquire);
-            self.allocated_us
-                .store(old_allocated + additional_us, Ordering::Release);
+                .fetch_add(additional_us, Ordering::AcqRel);
+            self.allocated_us.fetch_add(additional_us, Ordering::AcqRel);
             self.commit_low_priority_allocation(additional_us);
             self.update_available_metrics();
             return true;
@@ -950,9 +947,7 @@ impl CpuTokenHandle {
             // allowed, fail fast without touching global bucket (avoid
             // contention)
             if bucket.available() < additional_us && !self.can_dynamic_burst() {
-                self.rollback_low_priority_allocation(additional_us);
-                self.update_available_metrics();
-                return false;
+                return self.fail_allocation(additional_us);
             }
 
             if bucket.try_allocate(additional_us) {
@@ -966,9 +961,7 @@ impl CpuTokenHandle {
                     if !self.global_bucket.try_allocate(additional_us) {
                         // Global exhausted, rollback keyspace allocation
                         bucket.release(additional_us);
-                        self.rollback_low_priority_allocation(additional_us);
-                        self.update_available_metrics();
-                        return false;
+                        return self.fail_allocation(additional_us);
                     }
                     global_tracked = true;
                 } else if self.global_bucket.try_allocate(additional_us) {
@@ -976,17 +969,13 @@ impl CpuTokenHandle {
                 }
 
                 // Update tracking counters
-                let old_keyspace = self.keyspace_allocated_us.load(Ordering::Acquire);
                 self.keyspace_allocated_us
-                    .store(old_keyspace + additional_us, Ordering::Release);
+                    .fetch_add(additional_us, Ordering::AcqRel);
                 if global_tracked {
-                    let old_global = self.global_allocated_us.load(Ordering::Acquire);
                     self.global_allocated_us
-                        .store(old_global + additional_us, Ordering::Release);
+                        .fetch_add(additional_us, Ordering::AcqRel);
                 }
-                let old_allocated = self.allocated_us.load(Ordering::Acquire);
-                self.allocated_us
-                    .store(old_allocated + additional_us, Ordering::Release);
+                self.allocated_us.fetch_add(additional_us, Ordering::AcqRel);
                 self.inflight_add(additional_us);
                 self.commit_low_priority_allocation(additional_us);
                 self.update_available_metrics();
@@ -1006,9 +995,7 @@ impl CpuTokenHandle {
                         ) {
                             Ok(window_id) => budget_window = window_id,
                             Err(()) => {
-                                self.rollback_low_priority_allocation(additional_us);
-                                self.update_available_metrics();
-                                return false;
+                                return self.fail_allocation(additional_us);
                             }
                         }
                     }
@@ -1022,9 +1009,7 @@ impl CpuTokenHandle {
                                 {
                                     tracker.release_global(window_id, additional_us);
                                 }
-                                self.rollback_low_priority_allocation(additional_us);
-                                self.update_available_metrics();
-                                return false;
+                                return self.fail_allocation(additional_us);
                             }
                         };
                     if !self.global_bucket.try_allocate(additional_us) {
@@ -1036,15 +1021,12 @@ impl CpuTokenHandle {
                         {
                             tracker.release_global(window_id, additional_us);
                         }
-                        self.rollback_low_priority_allocation(additional_us);
-                        self.update_available_metrics();
-                        return false;
+                        return self.fail_allocation(additional_us);
                     }
                     // Switch to burst mode
                     self.is_burst.store(true, Ordering::Release);
-                    let old_global = self.global_allocated_us.load(Ordering::Acquire);
                     self.global_allocated_us
-                        .store(old_global + additional_us, Ordering::Release);
+                        .fetch_add(additional_us, Ordering::AcqRel);
 
                     // Log based on debug mode
                     let should_log = if self.config.as_ref().map_or(false, |c| c.debug) {
@@ -1067,31 +1049,22 @@ impl CpuTokenHandle {
                         );
                     }
 
-                    let old_allocated = self.allocated_us.load(Ordering::Acquire);
-                    self.allocated_us
-                        .store(old_allocated + additional_us, Ordering::Release);
+                    self.allocated_us.fetch_add(additional_us, Ordering::AcqRel);
                     self.commit_low_priority_allocation(additional_us);
                     self.update_available_metrics();
                     return true;
                 }
-                self.rollback_low_priority_allocation(additional_us);
-                self.update_available_metrics();
-                return false;
+                return self.fail_allocation(additional_us);
             }
         }
 
         // No keyspace bucket, allocate from global only
         if !self.global_bucket.try_allocate(additional_us) {
-            self.rollback_low_priority_allocation(additional_us);
-            self.update_available_metrics();
-            return false;
+            return self.fail_allocation(additional_us);
         }
-        let old_global = self.global_allocated_us.load(Ordering::Acquire);
         self.global_allocated_us
-            .store(old_global + additional_us, Ordering::Release);
-        let old_allocated = self.allocated_us.load(Ordering::Acquire);
-        self.allocated_us
-            .store(old_allocated + additional_us, Ordering::Release);
+            .fetch_add(additional_us, Ordering::AcqRel);
+        self.allocated_us.fetch_add(additional_us, Ordering::AcqRel);
         self.commit_low_priority_allocation(additional_us);
         self.update_available_metrics();
         true
@@ -2255,9 +2228,6 @@ impl CpuThrottleManager {
 
         match allocation_result {
             Ok((mut handle, is_burst)) => {
-                handle
-                    .allocated_us
-                    .store(estimated_cpu_us, Ordering::Release);
                 handle.low_priority_bucket = Some(self.low_priority_dag_bucket.clone());
                 handle
                     .low_priority_allocated_us
@@ -3350,6 +3320,190 @@ mod tests {
         };
 
         assert!(!handle.allocate_more(1000));
+    }
+
+    #[test]
+    fn test_burst_allocate_more_concurrent_updates_are_atomic() {
+        use std::sync::Barrier;
+
+        let thread_count = 16;
+        let allocations_per_thread = 1000;
+        let expected_total = (thread_count * allocations_per_thread) as u64;
+
+        for _ in 0..4 {
+            let mut config = CpuThrottleConfig::default();
+            config.enable_burst = true;
+            config.burst_threshold = 0.9;
+
+            let capacity = expected_total + 10_000;
+            let global_bucket = Arc::new(CpuTokenBucket::new(
+                capacity,
+                capacity,
+                Duration::from_millis(100),
+                0,
+            ));
+            let cpu_usage_monitor = Arc::new(RwLock::new(CpuUsageMonitor {
+                global_usage_ratio: 0.1,
+                ..CpuUsageMonitor::default()
+            }));
+
+            let handle = Arc::new(CpuTokenHandle {
+                keyspace_id: 1,
+                allocated_us: AtomicU64::new(0),
+                keyspace_allocated_us: AtomicU64::new(0),
+                global_allocated_us: AtomicU64::new(0),
+                actual_used_us: AtomicU64::new(0),
+                global_bucket: global_bucket.clone(),
+                keyspace_bucket: None,
+                low_priority_bucket: None,
+                keyspace_inflight_allocated_us: None,
+                low_priority_allocated_us: AtomicU64::new(0),
+                is_burst: AtomicBool::new(true),
+                request_deadline: Instant::now() + Duration::from_secs(5),
+                skip_throttle: false,
+                keyspace_burst_allowed: true,
+                cpu_usage_monitor: Some(cpu_usage_monitor),
+                config: Some(Arc::new(config)),
+                adaptive_estimator: None,
+                burst_usage_token: None,
+                burst_usage_tracker: None,
+                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            });
+
+            let barrier = Arc::new(Barrier::new(thread_count + 1));
+            let workers: Vec<_> = (0..thread_count)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let handle = handle.clone();
+                    thread::spawn(move || {
+                        barrier.wait();
+                        for _ in 0..allocations_per_thread {
+                            assert!(handle.allocate_more(1));
+                        }
+                    })
+                })
+                .collect();
+
+            barrier.wait();
+
+            for worker in workers {
+                worker.join().unwrap();
+            }
+
+            assert_eq!(handle.allocated(), expected_total);
+            assert_eq!(
+                handle.global_allocated_us.load(Ordering::Acquire),
+                expected_total
+            );
+            assert_eq!(global_bucket.available(), capacity - expected_total);
+
+            drop(handle);
+            assert_eq!(global_bucket.available(), capacity);
+        }
+    }
+
+    #[test]
+    fn test_normal_allocate_more_concurrent_updates_are_atomic() {
+        use std::sync::Barrier;
+
+        let thread_count = 16;
+        let allocations_per_thread = 1000;
+        let expected_total = (thread_count * allocations_per_thread) as u64;
+
+        for _ in 0..4 {
+            let mut config = CpuThrottleConfig::default();
+            config.enable_burst = false;
+            config.enforce_global_limit = true;
+
+            let capacity = expected_total + 10_000;
+            let global_bucket = Arc::new(CpuTokenBucket::new(
+                capacity,
+                capacity,
+                Duration::from_millis(100),
+                0,
+            ));
+            let keyspace_bucket = Arc::new(CpuTokenBucket::new(
+                capacity,
+                capacity,
+                Duration::from_millis(100),
+                0,
+            ));
+            let keyspace_inflight_allocated_us = Arc::new(DashMap::new());
+
+            let handle = Arc::new(CpuTokenHandle {
+                keyspace_id: 1,
+                allocated_us: AtomicU64::new(0),
+                keyspace_allocated_us: AtomicU64::new(0),
+                global_allocated_us: AtomicU64::new(0),
+                actual_used_us: AtomicU64::new(0),
+                global_bucket: global_bucket.clone(),
+                keyspace_bucket: Some(keyspace_bucket.clone()),
+                low_priority_bucket: None,
+                keyspace_inflight_allocated_us: Some(keyspace_inflight_allocated_us.clone()),
+                low_priority_allocated_us: AtomicU64::new(0),
+                is_burst: AtomicBool::new(false),
+                request_deadline: Instant::now() + Duration::from_secs(5),
+                skip_throttle: false,
+                keyspace_burst_allowed: false,
+                cpu_usage_monitor: None,
+                config: Some(Arc::new(config)),
+                adaptive_estimator: None,
+                burst_usage_token: None,
+                burst_usage_tracker: None,
+                last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
+                last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
+            });
+
+            let barrier = Arc::new(Barrier::new(thread_count + 1));
+            let workers: Vec<_> = (0..thread_count)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let handle = handle.clone();
+                    thread::spawn(move || {
+                        barrier.wait();
+                        for _ in 0..allocations_per_thread {
+                            assert!(handle.allocate_more(1));
+                        }
+                    })
+                })
+                .collect();
+
+            barrier.wait();
+
+            for worker in workers {
+                worker.join().unwrap();
+            }
+
+            assert_eq!(handle.allocated(), expected_total);
+            assert_eq!(
+                handle.keyspace_allocated_us.load(Ordering::Acquire),
+                expected_total
+            );
+            assert_eq!(
+                handle.global_allocated_us.load(Ordering::Acquire),
+                expected_total
+            );
+            assert_eq!(global_bucket.available(), capacity - expected_total);
+            assert_eq!(keyspace_bucket.available(), capacity - expected_total);
+
+            let inflight = keyspace_inflight_allocated_us
+                .get(&1)
+                .map(|value| value.load(Ordering::Acquire))
+                .unwrap_or(0);
+            assert_eq!(inflight, expected_total);
+
+            drop(handle);
+
+            assert_eq!(global_bucket.available(), capacity);
+            assert_eq!(keyspace_bucket.available(), capacity);
+
+            let inflight_after_drop = keyspace_inflight_allocated_us
+                .get(&1)
+                .map(|value| value.load(Ordering::Acquire))
+                .unwrap_or(0);
+            assert_eq!(inflight_after_drop, 0);
+        }
     }
 
     #[test]
